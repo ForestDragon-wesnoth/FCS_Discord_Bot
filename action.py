@@ -636,6 +636,9 @@ class Action:
     # from the acting unit's anchor that way. Off unless the action holds
     # `direction_target: true`.
     direction_target: bool = False
+    # #516: whether the actor turns toward its target as the action is
+    # used; None = the action_faces_target rule.
+    faces_target: Optional[bool] = None
     # The arg key the words typed after the target without `=` fill
     # (user design): `default_arg: path` lets `!action hero sprint 2 right
     # up` give args.path = "2 right up". None = such words are refused.
@@ -777,6 +780,16 @@ class Action:
         default_arg = _default_arg_field(raw, target_type, full_path,
                                          problems)
         cooldown = _cooldown_field(raw, full_path, problems)
+        faces_target: Optional[bool] = None
+        ft = raw.get("faces_target")
+        if isinstance(ft, bool):
+            faces_target = ft
+        elif isinstance(ft, str) and ft.strip().lower() in ("true", "false"):
+            faces_target = ft.strip().lower() == "true"
+        elif ft is not None:
+            problems.append(f"`{full_path}.faces_target` is true or false, "
+                            f"not {ft!r}; the action_faces_target rule "
+                            f"applies.")
         return Action(
             name=name, body=body, description=description,
             target_type=target_type,
@@ -794,7 +807,52 @@ class Action:
             condition=condition, condition_message=condition_message,
             target_condition_message=target_condition_message,
             list_note=list_note, cooldown=cooldown,
+            faces_target=faces_target,
         )
+
+
+def action_faces(match: "Match", action: "Action") -> bool:
+    """Whether `action` turns its actor toward its target (#516): its
+    `faces_target` field, else the action_faces_target rule."""
+    if isinstance(getattr(action, "faces_target", None), bool):
+        return action.faces_target
+    return bool(match.rules.get("action_faces_target", True))
+
+
+def face_action_targets(match: "Match", actor_id: str, target: Any) -> None:
+    """Turn the acting unit toward its target as the action is used (#516):
+    toward each target in turn for a list, so it ends facing the last. A
+    glued part turns its body root. A target on another map, the actor's
+    own body, or a cell at its centre leaves the facing as it is."""
+    e = match.entities.get(actor_id)
+    if e is None:
+        return
+    if e.is_glued_part:
+        e = match.body_root(e)
+    items = target if isinstance(target, list) else [target]
+    for t in items:
+        point = None
+        if isinstance(t, Coord):
+            if t.map is not None and t.map != e.map:
+                continue
+            point = (t.x, t.y)
+        elif isinstance(t, str) and t:
+            u = match.entities.get(t)
+            if u is not None:
+                if u.map != e.map or match.body_root(u).id == e.id:
+                    continue
+                bx, by, tw, th = match.body_box(u)
+                point = (bx + (tw - 1) / 2, by + (th - 1) / 2)
+            else:
+                loc = match.find_corpse(t)
+                if loc is None or getattr(loc[3], "name", None) != e.map:
+                    continue
+                point = (loc[0], loc[1])
+        if point is None:
+            continue
+        d = match.facing_toward(e, point[0], point[1])
+        if d is not None and d != e.facing:
+            match.set_entity_facing(e, d)
 
 
 def _cooldown_field(raw: Dict[str, Any], full_path: str,
@@ -2768,6 +2826,11 @@ async def run_action(
     # The teams that see the actor as it begins: they see the action used
     # (recorded on success, below).
     seers = match.teams_seeing(actor_id)
+    # #516: the actor turns toward its target as the action is used (each
+    # attempt, so a choice replay turns it again; a failure rolls it back).
+    # A resolving body (skip_checks) and a reaction's halves don't.
+    faces = not skip_checks and not reaction_half \
+        and action.target_type != "none" and action_faces(match, action)
     body_locals: Dict[str, Any] = {}
     match._action_depth += 1
     try:
@@ -2863,6 +2926,8 @@ async def run_action(
                 dice_token = DICE_LOG.set(dice_rolls)
                 use_token = ACTION_USE_STATE.set(use_state)
                 try:
+                    if faces:
+                        face_action_targets(match, actor_id, target)
                     carried: Dict[str, Any] = dict(preset_locals or {})
                     for kind, src in programs:
                         out_locals: Dict[str, Any] = {}

@@ -51342,3 +51342,460 @@ SCENARIO 1350 — A 2x2 body with an arm: the arm's cooldown counts on the body'
 !assert "passive_get('global', 'flinch', 'turn', unit='arm') != passive_get('global', 'flinch', 'turn', unit='hero')"
 
 Expected: The arm, a glued part of a 2x2 ogre, uses `smash` on the ogre's turn: its cooldown starts, the use counts on the arm, and its end_turn() passes the ogre's turn. The global flinch passive keeps its once-per-turn mark per unit, so the arm and the ogre each flinch once on one turn. The arm's cooldown counts down at the end of the ogre's turn (an attached part rides its body's clock): unusable on the ogre's next turn, ready on the one after.
+
+SCENARIO 1351 — Zone and tile lifetimes: rounds by default, on_expire, expires_into successors (#117, #404)
+------------------------------------------------------------------------------
+
+!match new lt Lt 8 6
+!match use lt
+!ent add hero Hero 20 1 1 10
+!ent add gob Gob 10 8 6 5
+!zone def new fire
+!zone def data fire expires_in 2
+!zone def data fire expires_into ash
+!zone def hook fire on_expire "say('The fire dies down.', about=None)"
+!zone def new ash
+!zone def data ash expires_in 1
+!zone place fire 4 3
+!tile def new ice
+!tile def data ice expires_in 1
+!tile def data ice expires_into water
+!tile def new water
+!tile place ice 2 2
+!tile set 3 3 expires_in 1
+!tile set 3 3 note puddle
+!turn next
+!turn next
+!assert "zone_exists('fire') and zone_get('fire', 'expires_in') == 2"
+!turn next
+?! fire dies down
+!assert "zone_get('fire', 'expires_in') == 1 and tile_template_of(2, 2) == 'water' and not tile_has(3, 3, 'note')"
+!turn next
+!turn next
+?? The fire dies down.
+!assert "not zone_exists('fire') and zone_exists('ash') and zone_cells('ash') == [[4, 3]]"
+!turn next
+!turn next
+!assert "not zone_exists('ash')"
+!zone place fire 5 5
+!zone hook add fire on_expire "zone_set(zone_name, 'expires_in', 3)"
+!turn next
+!turn next
+!turn next
+!turn next
+!assert "zone_exists('fire') and zone_get('fire', 'expires_in') == 3"
+!system set default lifetime_when turn_end
+!zone set fire expires_in 1
+!turn next
+!assert "zone_get('fire', 'expires_in') == 3"
+!turn next
+!assert "zone_get('fire', 'expires_in') == 2"
+!system set default lifetime_tick_formula "'soon'"
+!turn next
+?? not a number
+!assert "zone_get('fire', 'expires_in') == 2"
+!system set default lifetime_when never
+
+Expected: A fire zone placed from a definition with `expires_in: 2` counts down at each round's end (the default lifetime_when): 2 after round 1 starts, 1 at the end of round 1, 0 at the end of round 2, when its on_expire hook prints its line, the zone goes and `ash` (its expires_into definition) takes its cell; ash with 1 expires at the next round's end. An ice tile placed with `expires_in: 1` becomes the `water` template at the first round end, and a hand-set tile with 1 is cleared to bare ground. A zone whose on_expire sets expires_in above 0 again lives on. Under lifetime_when turn_end the count runs at each turn's end; a tick formula giving text keeps the count with a ⚠️.
+
+SCENARIO 1352 — Zone owners: kill credit, zone_owner_lost, stale ids, prefabs (#358)
+------------------------------------------------------------------------------
+
+!match new zo Zo 10 8
+!match use zo
+!ent add hero Hero 20 1 1 10
+!ent add gob Gob 10 5 1 5
+!ent add orc Orc 10 7 1 4
+!zone def new fire
+!zone def hook fire on_stop "deal_damage(self, 30)"
+!zone place fire 3 3 owner=hero
+?? owned by `hero`
+!zone owner fire
+?? owned by `hero`
+!passive add hero credit on_kill "say(entity[self].name + ' gets the kill on ' + victim)"
+!ent tp gob 3 3
+?? Hero gets the kill on gob
+!assert "zone_owner('fire') == 'hero' and last_damage('hero', 'dealt') != None"
+!zone owner fire -
+?? no owner now
+!eval "zone_set_owner('fire', 'hero')"
+!assert "zone_owner('fire') == 'hero'"
+!eval "zone_spawn('fire', [[8, 8]], owner='orc')"
+!assert "zone_owner('fire2') == 'orc'"
+!ent kill hero
+!assert "zone_owner('fire') == 'hero'"
+!ent revive hero
+!assert "zone_owner('fire') == 'hero'"
+!ent kill hero
+!corpse remove hero
+!assert "zone_owner('fire') == None"
+!ent add hero Newcomer 20 1 2 10
+!assert "zone_owner('fire') == None"
+!zone owner fire hero
+!system set default zone_owner_lost clear
+!ent remove orc
+!assert "zone_exists('fire2') and zone_owner('fire2') == None"
+!system set default zone_owner_lost delete
+!ent kill hero
+!assert "not zone_exists('fire')"
+!system set default zone_owner_lost keep
+!ent add ogre Ogre 40 6 5 3
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!zone place fire 9 6 name=pyre owner=ogre
+!prefab save pyre_camp 6 5 9 6
+!prefab stamp pyre_camp 2 6
+!assert "zone_owner('pyre') == 'ogre' and zone_owner('pyre2') == 'ogre2'"
+!zone owner pyre nobody
+?? not found
+!ent info $(zone_owner('pyre')) short
+?? Ogre
+!ent info $(zone_set_owner('pyre', 'ogre2')) short
+?! Ogre
+!assert "zone_owner('pyre') == 'ogre'"
+
+Expected: A fire zone placed with owner=hero deals its on_stop damage as the hero: the hero's on_kill passive fires when the gob dies in it, and the hero's damage records note the hit. `!zone owner` shows, clears (`-`) and sets an owner; zone_set_owner and zone_spawn's owner= set one from formulas. Under zone_owner_lost keep (default) a dead owner's corpse keeps the link and a revive finds it again; once the corpse is removed the zone reads ownerless, and a newcomer under the old id doesn't inherit it. Under clear a removed owner leaves its zone ownerless; under delete the owner's death takes its zone away. A prefab carries a zone with its owner, and the stamp points the copy at the stamped 2x2 ogre's new id. Naming a unit that doesn't exist is refused. zone_owner reads inside `$()`; zone_set_owner changes the match, so `$()` refuses it and the owner stays. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1353 — One-shot hooks composed: once per unit (this_hook_unit), once per trap (zone data), a 2x2 body on a plate (#119)
+------------------------------------------------------------------------------
+
+!match new oh Oh 10 8
+!match use oh
+!ent add hero Hero 30 1 1 10
+!ent add gob Gob 30 1 3 5
+!zone def new snare
+!zone def hook snare on_enter "if get(this_hook_unit, 'caught', False):\n  return\nthis_hook_unit.caught = True\nsay(entity[self].name + ' is snared')"
+!zone place snare 4 1
+!ent tp hero 4 1
+?? Hero is snared
+!ent tp hero 1 1
+!ent tp hero 4 1
+?! snared
+!ent tp hero 1 1
+!ent tp gob 4 1
+?? Gob is snared
+!zone def new mine
+!zone def hook mine on_enter "if zone_has(zone_name, 'spent'):\n  return\nzone_set(zone_name, 'spent', True)\ndeal_damage(self, 10)\nsay('Boom')"
+!zone place mine 6 3
+!ent tp gob 6 3
+?? Boom
+!ent tp gob 1 3
+!ent tp hero 6 3
+?! Boom
+!assert "entity[gob].hp == 20 and entity[hero].hp == 30"
+!tile set 8 6 note plate
+!tile hook add 8 6 on_enter "if get(this_hook_unit, 'pressed', False):\n  return\nthis_hook_unit.pressed = True\nsay(entity[self].name + ' presses the plate')"
+!ent add ogre Ogre 40 2 5 3
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent move ogre 6 right
+?? Ogre presses the plate
+!ent move ogre 6 left
+!ent move ogre 6 right
+?! presses the plate
+!assert "entity[ogre].x == 8"
+!ent dump ogre
+?? tile:main:8,6
+!eval "this_hook_unit.caught = True"
+?? bound only in a tile or zone hook
+
+Expected: A snare zone keeps a mark per unit through this_hook_unit: the hero is snared once however often it walks in, the gob once too. A mine keeps its spent flag in its own zone data, so it goes off once for whoever steps on it first. A 2x2 ogre walking onto a pressure plate tile presses it once (the tile's on_enter fires when one of its covered cells enters the tile); walking off and back on, the per-unit mark keeps it quiet, and its dump lists the mark under `tile:main:8,6`. Outside a tile or zone hook this_hook_unit is refused. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1354 — Passive error limit: a broken passive is switched off after N failures in a row (#463)
+------------------------------------------------------------------------------
+
+!match new pe Pe 8 6
+!match use pe
+!ent add hero Hero 20 1 1 10
+!ent add gob Gob 20 3 1 5
+!system set default passive_error_limit 3
+!gpassive add broken on_turn_start "entity[self].nope = entity[self].nope + 1"
+!turn next
+?? FAILED
+?! switched off
+!turn next
+!turn next
+?? failed 3 times in a row and is switched off
+?? `!gpassive enable broken` switches it on
+!gpassive list
+?? (off)
+!turn next
+?! broken
+!gpassive data broken
+?? __errors
+!gpassive remove broken
+!passive add hero flaky on_turn_start "if entity[self].hp < 15:\n  entity[self].hp = entity[self].nope"
+!ent hp hero 10
+!turn next
+?? FAILED
+!turn next
+!assert "passive_get('hero', 'flaky', '__errors') == 1"
+!ent hp hero 20
+!turn next
+!turn next
+!assert "passive_get('hero', 'flaky', '__errors') == 0"
+!ent set_var gob equipped.charm.passives.hum.when on_turn_start
+!ent set_var gob equipped.charm.passives.hum.formula "entity[self].hp = entity[self].nope"
+!turn next
+!turn next
+!turn next
+!turn next
+!turn next
+!turn next
+?? `!ent set_var gob equipped.charm.passives.hum.enabled true` switches it on
+!assert "entity[gob].equipped.charm.passives.hum.enabled == False"
+
+Expected: With passive_error_limit 3 a global passive that fails on every turn start prints its error twice, then on the third failure in a row is switched off with a line naming `!gpassive enable broken`; `!gpassive list` marks it off and it fires no more; its data keeps the count under `__errors` (reset to 0 when it switched off). A passive that fails only while the hero is hurt counts 1, then a run that works resets the count to 0. An item's passive is switched off in its record (`enabled: false`), the line naming the set_var that switches it on. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1355 — Per-turn scratch vars: this_turn, last_turn, this_round (#243)
+------------------------------------------------------------------------------
+
+!match new sv Sv 8 6
+!match use sv
+!defvar add this_turn {}
+!defvar add last_turn {}
+!defvar add this_round {}
+!ent add hero Hero 20 1 1 10
+!ent add gob Gob 20 6 1 5
+!ent set_var hero actions.sprint.target none
+!ent set_var hero actions.sprint.body "entity[self].this_turn.sprinted = True"
+!ent set_var hero actions.load.target none
+!ent set_var hero actions.load.condition "not get(entity[self].this_turn, 'sprinted', False)"
+!ent set_var hero actions.load.condition_message "can't load after sprinting this turn"
+!ent set_var hero actions.load.body "entity[self].this_round.loaded = True"
+!ent set_var hero actions.cover.target none
+!ent set_var hero actions.cover.condition "not get(entity[self].last_turn, 'covered', False)"
+!ent set_var hero actions.cover.condition_message "took cover last turn"
+!ent set_var hero actions.cover.body "entity[self].this_turn.covered = True"
+!turn next
+!action hero sprint
+!action hero load
+?? can't load after sprinting this turn
+!action hero cover
+!turn next
+!assert "entity[hero].this_turn.sprinted == True"
+!turn next
+!assert "entity[hero].this_turn == {} and entity[hero].last_turn.covered == True and entity[hero].last_turn.sprinted == True"
+!action hero load
+!action hero cover
+?? took cover last turn
+!assert "entity[hero].this_round.loaded == True"
+!turn grant hero
+!turn next
+!assert "entity[hero].last_turn.covered == True"
+!turn next
+!turn next
+!assert "entity[hero].this_round == {} and entity[hero].last_turn == {}"
+!status def stun
+!status data stun skips_turn true
+!action hero sprint
+!status apply hero stun 1 1
+!turn next
+!turn next
+!assert "entity[hero].this_turn == {} and entity[hero].last_turn.sprinted == True"
+!ent add ogre Ogre 40 3 4 1
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!part add ogre arm Arm 10 10
+!ent set_var arm this_turn.swung 1
+!turn set ogre
+!assert "entity[arm].this_turn == {} and entity[arm].last_turn.swung == 1"
+!system set default turn_scratch_var ""
+!ent set_var hero this_turn.kept 1
+!turn set hero
+!assert "entity[hero].this_turn.kept == 1"
+!system set default turn_scratch_var this_turn
+!system set default atb_enabled true
+!ent set_var gob this_turn.x 1
+!turn next
+!turn next
+!turn next
+!turn next
+!assert "entity[gob].this_turn == {} and entity[gob].last_turn.x == 1"
+
+Expected: With this_turn, last_turn and this_round given as default vars, the hero's sprint marks this_turn, so load refuses on the same turn; at the hero's next own turn this_turn moves into last_turn and empties (the gob's turn in between changes nothing), so load works and cover refuses (it took cover last turn). An extra turn leaves the scratch vars alone. this_round empties when the next round starts. A turn a stun skips still empties this_turn into last_turn. The 2x2 ogre's glued arm follows the ogre's turn (`!turn set ogre`). With turn_scratch_var empty nothing is emptied. Under ATB the gob's own turn empties its this_turn too.
+
+SCENARIO 1356 — Actions face their target: on by default, a list in order, cells, a glued part's body, opt-out, rollback (#516)
+------------------------------------------------------------------------------
+
+!match new ft Ft 10 8
+!match use ft
+!ent add hero Hero 20 5 4 10
+!ent add gob Gob 20 8 4 5
+!ent add orc Orc 20 5 1 4
+!ent face hero down
+!ent set_var hero actions.stab.target entity
+!ent set_var hero actions.stab.body "entity[target].hp -= 1"
+!ent set_var hero actions.sweep.target entity_list
+!ent set_var hero actions.sweep.body "for t in target:\n  entity[t].hp -= 1"
+!ent set_var hero actions.throw.target location
+!ent set_var hero actions.throw.body "say('thrown')"
+!ent set_var hero actions.shout.target entity
+!ent set_var hero actions.shout.faces_target false
+!ent set_var hero actions.shout.body "say('hey')"
+!ent set_var hero actions.feint.target entity
+!ent set_var hero actions.feint.body "fail('missed')"
+!action hero stab gob
+!assert "facing_of('hero') == 'right'"
+!action hero sweep gob orc
+!assert "facing_of('hero') == 'up'"
+!action hero throw 2 4
+!assert "facing_of('hero') == 'left'"
+!action hero shout gob
+!assert "facing_of('hero') == 'left'"
+!action hero feint orc
+?? missed
+!assert "facing_of('hero') == 'left'"
+!ent add ogre Ogre 40 1 6 3
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!part add ogre fist Fist 10 10
+!ent set_var fist actions.punch.target entity
+!ent set_var fist actions.punch.body "entity[target].hp -= 1"
+!ent face ogre left
+!action fist punch hero
+!assert "facing_of('ogre') == 'up_right' or facing_of('ogre') == 'right' or facing_of('ogre') == 'up'"
+!assert "facing_of('ogre') != 'left'"
+!system set default action_faces_target false
+!action hero stab gob
+!assert "facing_of('hero') == 'left'"
+!system set default action_faces_target true
+!ent face hero down
+!ent set_var gob actions.peek.before "entity[self].seen = facing_of(actor)"
+!action hero stab gob
+!react gob peek
+!assert "entity[gob].seen == 'right' and facing_of('hero') == 'right'"
+
+Expected: With action_faces_target on (the default) the hero turns toward its target as each action is used: right at the gob, then a sweep over the gob and the orc turns toward each in turn and ends facing up at the orc, a location target turns it toward the cell (left). An action holding `faces_target: false` keeps the facing; a failed action takes the turn back with everything else. The 2x2 ogre's glued fist turns the ogre itself. With the rule off an action turns nobody. A reaction window opened by the action already sees the actor turned toward its target.
+
+SCENARIO 1357 — Composed: declarative targeting, target counts, turn resources (#23, #287, #24)
+------------------------------------------------------------------------------
+
+!match new ct Ct 10 6
+!match use ct
+!defvar add this_turn {}
+!ent add hero Hero 20 2 3 10
+!ent set_var hero team blue
+!ent add gob Gob 20 4 3 5
+!ent set_var gob team red
+!ent add orc Orc 20 9 3 4
+!ent set_var orc team red
+!ent add ally Ally 20 2 5 3
+!ent set_var ally team blue
+!tile set 6 3 opaque true
+!ent set_var hero actions.shoot.target entity
+!ent set_var hero actions.shoot.range 4
+!ent set_var hero actions.shoot.target_condition "entity_distance(self, target) <= this_action.range and has_los(entity_center(self), entity_center(target)) and is_hostile(self, target)"
+!ent set_var hero actions.shoot.target_condition_message "`{target}` is out of range, out of sight or no enemy."
+!ent set_var hero actions.shoot.body "entity[target].hp -= 3"
+!action hero shoot gob
+!action hero shoot orc
+?? `orc` is out of range, out of sight or no enemy.
+!action hero shoot ally
+?? `ally` is out of range, out of sight or no enemy.
+!ent set_var hero actions.shoot.range 10
+!action hero shoot orc
+?? `orc` is out of range, out of sight or no enemy.
+!ent set_var hero actions.volley.target entity_list
+!ent set_var hero actions.volley.max_targets 2
+!ent set_var hero actions.volley.condition "target == None or len(target) <= this_action.max_targets"
+!ent set_var hero actions.volley.condition_message "volley hits at most 2 targets"
+!ent set_var hero actions.volley.body "for t in target:\n  entity[t].hp -= 1"
+!action hero volley gob orc ally
+?? volley hits at most 2 targets
+!action hero volley gob orc
+!assert "entity[gob].hp == 16 and entity[orc].hp == 19"
+!ent set_var hero actions.strike.target entity
+!ent set_var hero actions.strike.cost "if get(entity[self].this_turn, 'standard', 0) >= 1:\n  fail('no standard action left this turn')\nentity[self].this_turn.standard = get(entity[self].this_turn, 'standard', 0) + 1"
+!ent set_var hero actions.strike.list_note "'standard action used' if get(entity[self].this_turn, 'standard', 0) >= 1 else 'standard action ready'"
+!ent set_var hero actions.strike.body "entity[target].hp -= 2"
+!turn next
+!action list hero
+?? standard action ready
+!action hero strike gob
+!action hero strike gob
+?? no standard action left this turn
+!action list hero
+?? standard action used
+!turn next
+!turn next
+!turn next
+!turn next
+!action hero strike gob
+!assert "entity[gob].hp == 12"
+
+Expected: Targeting composes from target_condition and the action's own data (#23): `shoot` keeps its range in `range`, read as this_action.range, with has_los and is_hostile; the orc is out of range, then behind an opaque tile, and an ally is no enemy, each refused in the action's own wording. A list target's count limit (#287) is a condition on len(target) against the action's `max_targets` (`target == None` while `!action list` reads it without a target). A turn resource (#24) is a per-turn scratch mark (this_turn, #243) spent by the action's `cost` and shown by its list note: one strike per turn, ready again at the hero's next turn.
+
+SCENARIO 1358 — Composed: hp change lines, hp following max hp, event lines, one-shot passives (#247, #420, #421, #462)
+------------------------------------------------------------------------------
+
+!match new ev Ev 10 6
+!match use ev
+!gpassive add hp_line on_var_changed target=hp scope=exact "if new_value < old_value:\n  say(entity[self].name + ' takes ' + str(old_value - new_value) + ' damage (' + str(new_value) + '/' + str(entity[self].max_hp) + ')')"
+!gpassive add max_follow on_var_changed target=max_hp scope=exact "if new_value > old_value:\n  entity[self].hp += new_value - old_value"
+!gpassive add arrive on_entity_spawned "say(entity[self].name + ' arrives')"
+!gpassive add leave on_entity_despawned "say(entity[self].name + ' leaves')"
+!gpassive add board on_mounted "say(entity[self].name + ' boards ' + entity[vehicle].name)"
+!gpassive add change on_transformed "say(entity[self].name + ' takes a new form')"
+!ent add hero Hero 20 1 1 10
+?? Hero arrives
+!ent add wolf Wolf 30 8 1 5
+!ent add cart Cart 40 4 3 1
+!ent set_var cart slots.seat.capacity 1
+!eval "entity[hero].hp = 15"
+?? Hero takes 5 damage (15/20)
+!ent set_var hero max_hp 25
+!assert "entity[hero].hp == 20 and entity[hero].max_hp == 25"
+!mount hero cart seat
+?? Hero boards Cart
+!mount dismount hero
+!ent transform hero wolf form
+?? takes a new form
+!ent revert hero form
+!ent remove wolf
+?? Wolf leaves
+!passive add hero bloodied on_var_changed target=hp scope=exact condition="not get(this_passive, 'spent', False) and new_value * 2 <= entity[self].max_hp" "this_passive.spent = True\nsay('Hero is bloodied')"
+!ent hp hero -5
+?! bloodied
+!ent hp hero -5
+?? Hero is bloodied
+!ent hp hero +10
+!ent hp hero -10
+?! bloodied
+!gpassive add first_blood on_var_changed target=hp scope=exact condition="new_value < old_value and not get(this_passive_unit, 'bled', False)" "this_passive_unit.bled = True\nsay(entity[self].name + ' draws first blood')"
+!ent add gob Gob 10 6 5 3
+!ent hp gob -1
+?? Gob draws first blood
+!ent hp gob -1
+?! first blood
+!ent hp cart -1
+?? Cart draws first blood
+
+Expected: Global passives give the event lines with say(), so each is tagged as a line about its unit and a team view that can't see the unit drops it: a raw hp write prints "Hero takes 5 damage (15/20)" (#247), a raised max hp raises hp by the same amount (#420, the `delta` behaviour), and a spawn, a mount, a transform and a despawn each print a line (#421). A one-shot passive (#462) is a condition on the passive's own data plus a formula setting it: the hero's `bloodied` fires the first time its hp reaches half and never again, even after a heal; a global `first_blood` keeps its mark per unit in this_passive_unit, so each unit draws first blood once.
+
+SCENARIO 1359 — Composed: a rest command from a !func and !foreach (#73)
+------------------------------------------------------------------------------
+
+!match new rs Rs 10 6
+!match use rs
+!func def rest u "entity[u].hp = entity[u].max_hp\nentity[u].stamina = 10\nstatus_dispel(u, 'tag:fatigue', 99)"
+!status def tired
+!status tags tired fatigue
+!ent add hero Hero 20 1 1 10
+!ent set_var hero team blue
+!ent set_var hero stamina 2
+!ent add ally Ally 20 2 1 5
+!ent set_var ally team blue
+!ent set_var ally stamina 4
+!ent add gob Gob 20 6 1 3
+!ent set_var gob team red
+!ent set_var gob stamina 1
+!ent hp hero 5
+!ent hp ally 12
+!ent hp gob 3
+!status apply hero tired
+!foreach team=blue ; eval "rest('$id')"
+!assert "entity[hero].hp == 20 and entity[ally].hp == 20 and entity[hero].stamina == 10 and entity[ally].stamina == 10"
+!assert "not status_has('hero', 'tired') and entity[gob].hp == 3 and entity[gob].stamina == 1"
+
+Expected: A rest is a `!func` the GM writes (heal to max hp, refill stamina, take off every status tagged `fatigue`) run per unit by `!foreach` with a selector: the blue team rests, the red gob doesn't. The foreach is one undo step.

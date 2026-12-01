@@ -232,6 +232,9 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
                 continue
             zd = Map._zone_to_dict(z)
             zd["cells"] = [[x - xa, y - ya] for (x, y) in sorted(cells)]
+            # An owner (#358) goes only with its unit.
+            if zd.get("owner") not in saved_ids:
+                zd.pop("owner", None)
             data["zones"][zname] = zd
     data["definitions"] = _collect_definitions(mgr, m, data, definitions_all)
     for lib in list(data["definitions"]):
@@ -501,6 +504,10 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
         if z.get("anchor") and z["anchor"] not in ids:
             raise VTTError(f"Prefab `{name}`: zone `{zname}` is anchored to "
                            f"`{z['anchor']}`, which isn't a unit of the "
+                           f"prefab.")
+        if z.get("owner") is not None and z["owner"] not in ids:
+            raise VTTError(f"Prefab `{name}`: zone `{zname}` is owned by "
+                           f"`{z['owner']}`, which isn't a unit of the "
                            f"prefab.")
     for g, members in d["groups"].items():
         if not isinstance(members, list) or any(i not in ids
@@ -1415,6 +1422,13 @@ def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
             z["anchor"] = idmap.get(anchor)
             if z["anchor"] not in m.entities:
                 continue
+        # The owner (#358) follows its stamped unit's new id.
+        if zd.get("owner"):
+            owner = idmap.get(zd["owner"])
+            if owner in m.entities:
+                z["owner"] = owner
+            else:
+                z.pop("owner", None)
         mp.zones[new] = z
         mp.zone_touch(new)
         if anchor:

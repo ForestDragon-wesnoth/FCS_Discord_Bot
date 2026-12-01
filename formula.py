@@ -3910,6 +3910,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # Zone definitions and tags (zone_spawn makes a zone of a definition,
     # minting its name), and tile tags.
     "zone_tags", "zone_has_tag", "zones_with_tag", "zone_def_of",
+    # Zone owners (#358).
+    "zone_owner", "zone_set_owner",
     "zone_spawn", "tile_tags", "tile_has_tag", "tiles_with_tag",
     # Placing and moving zones (docs/terrain_design.md §3-§4): zone_place
     # makes a one-cell zone of a definition; zone_move jumps, zone_step
@@ -4151,7 +4153,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "create_zone", "delete_zone", "zone_add_cell", "zone_remove_cell",
     "zone_fill", "zone_shift", "zone_set", "zone_del", "zone_spawn",
     "zone_anchor", "zone_unanchor", "zone_grant", "zone_ungrant",
-    "zone_place", "zone_move", "zone_step",
+    "zone_place", "zone_move", "zone_step", "zone_set_owner",
     "watch_add", "watch_remove",
     "passive_add", "passive_remove", "gpassive_add", "gpassive_remove", "team_passive_add", "team_passive_remove", "passive_enable", "gpassive_enable", "team_passive_enable", "watcher_enable", "reveal_cells", "reveal_clear", "part_attach", "part_detach", "part_remove",
     "mount", "dismount", "switch_slot",
@@ -4233,6 +4235,7 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     'zone_exists', 'zone_get', 'zone_has', 'zone_keys', 'zone_names',
     'zone_size', 'zones_at',
     'zone_tags', 'zone_has_tag', 'zones_with_tag', 'zone_def_of',
+    'zone_owner',
     'zone_grants',
     'tile_tags', 'tile_has_tag', 'tiles_with_tag',
     'cells_in_burst', 'cells_in_line', 'cells_in_cone', 'cells_in_rect',
@@ -4614,6 +4617,10 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
                         # matters if the hook moves the entity
                         # mid-fire via a future entity-tp formula).
     "tile_y",           # See tile_x.
+    "this_hook_unit",   # #119: the data a tile or zone hook keeps for the
+                        # unit it fires for (Entity.passive_data, keyed
+                        # tile:<map>:<x>,<y> / zone:<name>), read and
+                        # written by attribute; refused elsewhere.
     "tile_map",         # The map of the firing / tested tile (tile hooks,
                         # tile and corpse conditions). Unit-less map
                         # lookups in the formula default to it.
@@ -4901,7 +4908,42 @@ _ACTION_BUILTINS = frozenset({"cmd", "fail", "choose", "choose_number",
                               "incoming_of", "redirect"})
 # Attribute chains rooted at these bindings resolve at runtime in every
 # formula mode (a reaction's condition reads `incoming.taken`).
-_ANY_MODE_ATTR_ROOTS = frozenset({"incoming"})
+_ANY_MODE_ATTR_ROOTS = frozenset({"incoming", "this_hook_unit"})
+# Of those, the names a program outside actions may assign by attribute
+# (`this_hook_unit.done = True`, #119).
+_ANY_MODE_WRITE_ROOTS = frozenset({"this_hook_unit"})
+
+
+def _attr_root_name(node: ast.AST) -> Optional[str]:
+    """The Name at the root of an attribute chain, None when it isn't one."""
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+class _UnboundHookUnit:
+    """`this_hook_unit` outside a tile or zone hook fired for a unit."""
+
+    __slots__ = ()
+    _WHY = ("this_hook_unit is bound only in a tile or zone hook fired for "
+            "a unit")
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("_"):
+            raise AttributeError(attr)
+        raise FormulaError(self._WHY + ".")
+
+    def __setattr__(self, attr: str, value: Any) -> None:
+        raise FormulaError(self._WHY + ".")
+
+    def proxy_get(self, key: str, default: Any = None) -> Any:
+        raise FormulaError(self._WHY + ".")
+
+    def __repr__(self) -> str:
+        return "None"
+
+
+_UNBOUND_HOOK_UNIT = _UnboundHookUnit()
 # Names that are loopable in action mode WITHOUT being a Call. Lets
 # `for x in target:` work for *_list target types. The runtime will
 # error cleanly if the loop runs against a non-iterable (e.g. for a
@@ -5443,7 +5485,9 @@ class _EntityAccessTransformer(ast.NodeTransformer):
         if self.action_mode:
             if isinstance(target, ast.Attribute) and self._is_action_attr_passthrough(target):
                 return node
-        elif isinstance(target, ast.Attribute) and self.attr_roots \
+        elif isinstance(target, ast.Attribute) \
+                and (self.attr_roots
+                     or _attr_root_name(target) in _ANY_MODE_WRITE_ROOTS) \
                 and self._is_action_attr_passthrough(target):
             # A name bound by attribute outside actions (a passive's
             # this_passive, #10): Python's setattr on the bound proxy.
@@ -5773,6 +5817,8 @@ RULE_ATTR_ROOTS: Dict[str, "frozenset[str]"] = {
     "action_cooldown_start_formula": frozenset({"cooldown", "this_action"}),
     "action_cooldown_tick_formula": frozenset({"cooldown_left",
                                                "this_action"}),
+    # Lifetimes (#117): the zone's or tile's count.
+    "lifetime_tick_formula": frozenset({"expires_in"}),
 }
 
 
@@ -6244,7 +6290,8 @@ class FormulaEngine:
         # args defaults to an empty dict (so attribute access via
         # ArgsProxy never NPEs); everything else defaults to None.
         _CONTEXT_DEFAULTS = {"was_clamped": False, "args": {},
-                             "zone_moved": False}
+                             "zone_moved": False,
+                             "this_hook_unit": _UNBOUND_HOOK_UNIT}
         for name in HOOK_CONTEXT_NAMES:
             val = extras.get(name, _CONTEXT_DEFAULTS.get(name))
             if name == "extra_turn" and name not in extras:
@@ -10664,6 +10711,28 @@ class FormulaEngine:
             is of (`!zone new ... def=`, zone_spawn), or None."""
             return match.zone_def_name(_zone_name(name, "zone_def_of"))
 
+        def _zone_owner(name: Any) -> Any:
+            """zone_owner(zone): the unit the zone names as its owner
+            (#358), None when none (or the owner left for good)."""
+            try:
+                return match.zone_owner(_zone_name(name, "zone_owner"))
+            except VTTError as ex:
+                raise FormulaError(f"zone_owner: {ex}")
+
+        def _zone_set_owner(name: Any, eid: Any = None) -> bool:
+            """zone_set_owner(zone, eid=None): make unit `eid` the zone's
+            owner (#358; None: no owner). The packets its hooks deal
+            default their dealer to the owner; zone_owner_lost decides
+            what the zone does when the owner dies or leaves. True."""
+            owner = None if eid is None else _resolve_entity(
+                eid, "zone_set_owner")[0]
+            try:
+                match.set_zone_owner(_zone_name(name, "zone_set_owner"),
+                                     owner)
+            except VTTError as ex:
+                raise FormulaError(f"zone_set_owner: {ex}")
+            return True
+
         def _zone_grants(name: Any) -> dict:
             """zone_grants(zone): the statuses the zone grants (#136), status
             -> {level, data, linger}: its definition's, each replaced by its
@@ -10704,14 +10773,16 @@ class FormulaEngine:
             return True
 
         def _zone_spawn(definition: Any, cells: Any = None, map: Any = None,
-                        name: Any = None) -> str:
-            """zone_spawn(definition, cells=[], map=None, name=None): make a
-            zone of zone definition `definition` (its data copied in, its
-            hooks / look / tags read live) covering `cells` (a list of
-            [x, y]), on the map `map=` names, else the formula's map.
-            Returns the zone's name: `name`, or one made from the
-            definition's (`poison_cloud`, `poison_cloud2`, ...). A cell off
-            the map refuses the call."""
+                        name: Any = None, owner: Any = None) -> str:
+            """zone_spawn(definition, cells=[], map=None, name=None,
+            owner=None): make a zone of zone definition `definition` (its
+            data copied in, its hooks / look / tags read live) covering
+            `cells` (a list of [x, y]), on the map `map=` names, else the
+            formula's map; `owner=` a unit (#358). Returns the zone's name:
+            `name`, or one made from the definition's (`poison_cloud`,
+            `poison_cloud2`, ...). A cell off the map refuses the call."""
+            own = None if owner is None else _resolve_entity(
+                owner, "zone_spawn")[0]
             if not isinstance(definition, str) or not definition:
                 raise FormulaError("zone_spawn(definition, cells): definition "
                                    "must be a zone definition's name.")
@@ -10743,6 +10814,8 @@ class FormulaEngine:
                 raise FormulaError(f"zone_spawn: {ex}")
             for (cx, cy) in pts:
                 mp.zone_add_cell(zn, cx, cy, create=False)
+            if own is not None:
+                match.set_zone_owner(zn, own)
             return zn
 
         def _tile_tags(x: Any, y: Any) -> list:
@@ -10902,12 +10975,15 @@ class FormulaEngine:
                 raise FormulaError(str(ex))
 
         def _zone_place(definition: Any, x: Any, y: Any, name: Any = None,
-                        map: Any = None) -> str:
-            """zone_place(definition, x, y, name=None, map=None): place a
-            one-cell zone of zone definition `definition` on (x, y) (`!zone
-            place`): an object standing on the ground. Returns its name:
-            `name`, or one made from the definition's (`buzzsaw`,
-            `buzzsaw2`, ...)."""
+                        map: Any = None, owner: Any = None) -> str:
+            """zone_place(definition, x, y, name=None, map=None,
+            owner=None): place a one-cell zone of zone definition
+            `definition` on (x, y) (`!zone place`): an object standing on
+            the ground; `owner=` a unit (#358). Returns its name: `name`,
+            or one made from the definition's (`buzzsaw`, `buzzsaw2`,
+            ...)."""
+            own = None if owner is None else _resolve_entity(
+                owner, "zone_place")[0]
             if not isinstance(definition, str) or not definition:
                 raise FormulaError("zone_place(definition, x, y): definition "
                                    "must be a zone definition's name.")
@@ -10925,6 +11001,8 @@ class FormulaEngine:
             except VTTError as ex:
                 raise FormulaError(f"zone_place: {ex}")
             mp.zone_add_cell(zn, px, py, create=False)
+            if own is not None:
+                match.set_zone_owner(zn, own)
             return zn
 
         def _zone_move(name: Any, dx: Any, dy: Any, hooks: Any = True) -> bool:
@@ -11128,6 +11206,8 @@ class FormulaEngine:
         ns["zone_has_tag"]      = _zone_has_tag
         ns["zones_with_tag"]    = _zones_with_tag
         ns["zone_def_of"]       = _zone_def_of
+        ns["zone_owner"]        = _zone_owner
+        ns["zone_set_owner"]    = _zone_set_owner
         ns["zone_spawn"]        = _zone_spawn
         ns["zone_place"]        = _zone_place
         ns["zone_move"]         = _zone_move
@@ -11949,6 +12029,10 @@ class FormulaEngine:
                                                    ex["status_name"])
             elif ex.get("zone_name"):
                 d_source = f"zone:{ex['zone_name']}"
+                # The zone's owner deals it (#358), while it is in play.
+                owner = match.zone_owner(ex["zone_name"])
+                if owner is not None and owner in match.entities:
+                    d_dealer = owner
             elif ex.get("tile_x") is not None:
                 d_source = (f"tile:{ex.get('tile_x')},{ex.get('tile_y')}"
                             + (f",{ex['tile_map']}" if ex.get("tile_map")

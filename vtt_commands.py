@@ -4792,6 +4792,12 @@ def _parse_scalar(token: str):
         return True
     if token == "false":
         return False
+    # An empty container: a place for marks a formula fills later (the
+    # per-turn scratch vars, #243: `!defvar add this_turn {}`).
+    if token == "{}":
+        return {}
+    if token == "[]":
+        return []
     try:
         return int(token, 10)
     except ValueError:
@@ -13552,7 +13558,8 @@ def _system_diff(ctx: ReplyContext, mgr: MatchManager, a: Any,
 # Expression rules whose names are bound by attribute (formula.
 # RULE_ATTR_ROOTS) and that run as expressions, not as action programs.
 _ATTR_EXPRESSION_RULES = frozenset({"action_cooldown_start_formula",
-                                    "action_cooldown_tick_formula"})
+                                    "action_cooldown_tick_formula",
+                                    "lifetime_tick_formula"})
 
 
 def _lint_one(src: Any, mode: str, known: frozenset,
@@ -27309,8 +27316,9 @@ registry.annotate_sub(
     ),
     desc=(
         "Per-tile ad-hoc hook formulas. The same `when` values as tile "
-        "templates (on_enter / on_exit / on_stop) — see `!tile def` for "
-        "the firing-time semantics. Ad-hoc hooks override the template's "
+        "templates (on_enter / on_exit / on_stop, the time hooks, and "
+        "on_expire when the tile's `expires_in` runs out, #117) — see "
+        "`!tile def` for the firing-time semantics. Ad-hoc hooks override the template's "
         "hook for that one `when` if the tile was placed from a "
         "template; on instances without a template they ARE the only "
         "behavior. Reach for templates first when the same behavior "
@@ -27903,21 +27911,53 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "place":
         if await return_help_if_not_enough_args(ctx, args, 4, "zone", "place"):
             return
-        opts = [a for a in args[4:] if "=" in a]
-        if len(args) - 4 != len(opts) or any(
-                not o.lower().startswith("name=") for o in opts) \
-                or len(opts) > 1:
-            raise VTTError("Usage: `!zone place <definition> <x> <y> "
-                           "[name=<name>] [map=<map>]`.")
-        zname = opts[0].split("=", 1)[1] if opts else None
+        opts: Dict[str, str] = {}
+        for a in args[4:]:
+            k, eq, v = a.partition("=")
+            if not eq or k.lower() not in ("name", "owner") \
+                    or k.lower() in opts:
+                raise VTTError("Usage: `!zone place <definition> <x> <y> "
+                               "[name=<name>] [owner=<unit>] "
+                               "[map=<map>]`.")
+            opts[k.lower()] = v
+        zname = opts.get("name")
+        owner = _resolve_eid(m, opts["owner"]) if opts.get("owner") \
+            else None
         x, y = _parse_xy(args, 2)
         zmp = _one_map(ctx, m, mapspec, strict=True)
         if not zmp.in_bounds(x, y):
             raise VTTError(f"({x},{y}) {zmp.off_text(x, y)}.")
         name = m.create_zone_from_def(zname or None, args[1], zmp)
         zmp.zone_add_cell(name, x, y, create=False)
+        if owner is not None:
+            m.set_zone_owner(name, owner)
         return await ctx.send(f"Placed zone `{name}` of definition "
-                              f"`{args[1]}` at ({x},{y}){_on_map(m, zmp)}.")
+                              f"`{args[1]}` at ({x},{y}){_on_map(m, zmp)}"
+                              + (f", owned by `{owner}`" if owner else "")
+                              + ".")
+
+    # ---- owner <name> [<unit> | -] ----  (#358)
+    if sub == "owner":
+        if await return_help_if_not_enough_args(ctx, args, 2, "zone", "owner"):
+            return
+        name = args[1]
+        if m.find_zone(name) is None:
+            return await ctx.send(f"❌ Zone '{name}' not found.")
+        if len(args) == 2:
+            owner = m.zone_owner(name)
+            return await ctx.send(
+                f"Zone `{name}` is owned by `{owner}`." if owner
+                else f"Zone `{name}` has no owner.")
+        if len(args) > 3:
+            raise VTTError("Usage: `!zone owner <name> [<unit> | -]`.")
+        if args[2] == "-":
+            m.set_zone_owner(name, None)
+            return await ctx.send(f"Zone `{name}` has no owner now.")
+        eid = _resolve_eid(m, args[2])
+        m.set_zone_owner(name, eid)
+        return await ctx.send(
+            f"Zone `{name}` is owned by `{eid}`: the damage and healing its "
+            f"hooks deal come from `{eid}`.")
 
     # ---- move <name> <dx> <dy> | <name> <dir> [n] [face] ----  (§4)
     if sub == "move":
@@ -28161,6 +28201,8 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     view["from_def"] = inh
         if len(m.maps) > 1:
             view["map"] = m.zone_map(name).name
+        if m.zone_owner(name):
+            view["owner"] = m.zone_owner(name)
         if z.get("anchor"):
             view["anchor"] = {
                 "entity": z["anchor"],
@@ -31245,13 +31287,27 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "place",
-    usage="!zone place <definition> <x> <y> [name=<name>] [map=<map>]",
+    usage=("!zone place <definition> <x> <y> [name=<name>] [owner=<unit>] "
+           "[map=<map>]"),
     desc=(
         "Place a one-cell zone of a zone definition: an object standing on "
         "the ground (a trap, a chest, a fire). Named after the definition "
-        "(`buzzsaw`, `buzzsaw2`, ...) unless `name=` gives one. Formula: "
-        "zone_place(definition, x, y)."
+        "(`buzzsaw`, `buzzsaw2`, ...) unless `name=` gives one; `owner=` "
+        "names its owner (`!zone owner`). Formula: "
+        "zone_place(definition, x, y, owner=)."
         + _TILES_OR_ZONES_POINTER
+    ),
+)
+registry.annotate_sub(
+    "zone", "owner",
+    usage="!zone owner <name> [<unit> | -]",
+    desc=(
+        "Show, set or (`-`) clear a zone's owner (#358): a unit. The damage "
+        "and healing the zone's hooks deal come from the owner while it is "
+        "in play (kill credit, on_damage_dealt, the attacker steps), and "
+        "the zone_owner_lost rule decides what the zone does when the "
+        "owner dies or leaves. Formulas: zone_owner(zone), "
+        "zone_set_owner(zone, eid), owner= on zone_spawn / zone_place."
     ),
 )
 registry.annotate_sub(
@@ -31409,7 +31465,9 @@ registry.annotate_sub(
         "even while moving within the zone — the 'gas damages you each "
         "cell you cross' case. TIME hooks (on_round_start / on_round_end "
         "/ on_turn_start / on_turn_end) fire once per zone at the "
-        "lifecycle moment. Inside the body: self = the moving/acting "
+        "lifecycle moment; on_expire fires when the zone's `expires_in` "
+        "runs out (#117, `!help rule lifetime_when`), self unbound. "
+        "Inside the body: self = the moving/acting "
         "entity (or current-turn entity for time hooks), zone_name = the "
         "firing zone, tile_x/tile_y = the crossed/stepped cell (None for "
         "time hooks). Example: "
