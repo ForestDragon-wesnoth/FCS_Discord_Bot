@@ -102,6 +102,19 @@ The first design proposed for both was a hardcoded field set (`charges`,
 data-plus-rule shape, which answers variations no field set would (a
 recharge on a kill, a limit shared by two passives) without engine code.
 
+Why (user): two gains. GMs get more freedom. And the feature stays
+maintainable: hardcoded features have to be taught about each other one
+pair at a time, so making them interact, and extending them later, gets
+exponentially harder as they multiply. A feature built on the shared
+pipelines (vars and containers through `write_var`, statuses through
+`_emit_status_diff`, modifiers, passives, hooks, undo, the journal,
+templates) inherits every interaction those pipelines already have, and
+only adds a few steps at its start or end (a refusal before the body, a
+counter written after it). When a new mechanic would need its own
+storage, its own serialization or its own special cases in other
+subsystems, look for the shape that routes it through an existing
+pipeline first.
+
 ### Privacy keeps the mystery for players; hosts are trusted
 
 Private vars, private templates, fog, POV filters and formula-text hiding
