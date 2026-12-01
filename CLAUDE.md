@@ -76,6 +76,45 @@ not new engine code. Add a shortcut only when GMs would write the same
 composition over and over (lowest_var / highest_var exist because every
 targeting formula needed the same accumulator loop).
 
+### Give the thing a place for its own data; ship the common case as a rule
+
+User direction (bundle #307 / #22 / #391 / #10, the model for later
+features): when a mechanic needs state (a cooldown, a charge count, a
+once-per-turn mark), give the thing that owns it a place to keep data and a
+binding to reach it, then ship only the commonest mechanic as a thin,
+rule-driven shortcut over that data. Everything else composes from it.
+
+- **Cooldowns** (§7.6): an action keeps `cooldown_left` in its own dict
+  (`this_action`, `action_get` / `action_set`), written through `write_var`,
+  so it follows a looted item, shows in `!ent dump` and a GM edits it like
+  any var. The engine part is three gamerules (start formula, tick formula,
+  when) and a refusal. Charges have no engine field: a condition on
+  `this_action.charges`, a cost spending one, a passive refilling it
+  (scenario 1347).
+- **Once-per-turn / per-round passives** (§7.2): no `limit=` field. A passive
+  has its own `data` (`this_passive`), the data it keeps per unit it fires on
+  (`this_passive_unit`) and a `condition`; "once per turn" is a condition
+  comparing a stored turn with `turns_elapsed()` and a formula storing it
+  (scenario 1349).
+
+The first design proposed for both was a hardcoded field set (`charges`,
+`max_charges`, `recharge`, `limit=`, `per=`); the user replaced it with the
+data-plus-rule shape, which answers variations no field set would (a
+recharge on a kill, a limit shared by two passives) without engine code.
+
+Why (user): two gains. GMs get more freedom. And the feature stays
+maintainable: hardcoded features have to be taught about each other one
+pair at a time, so making them interact, and extending them later, gets
+exponentially harder as they multiply. A feature built on the shared
+pipelines (vars and containers through `write_var`, statuses through
+`_emit_status_diff`, modifiers, passives, hooks, undo, the journal,
+templates) inherits every interaction those pipelines already have, and
+only adds a few steps at its start or end (a refusal before the body, a
+counter written after it). When a new mechanic would need its own
+storage, its own serialization or its own special cases in other
+subsystems, look for the shape that routes it through an existing
+pipeline first.
+
 ### Privacy keeps the mystery for players; hosts are trusted
 
 Private vars, private templates, fog, POV filters and formula-text hiding
@@ -1641,6 +1680,43 @@ hardcodes**.
   formula, priority=, target=, scope=, extra_turns=)` / `passive_remove`,
   `gpassive_add` / `_remove`, `team_passive_add` / `_remove` (#394,
   mutating). A silencing status is two hooks calling passive_enable.
+- **Passive conditions and data** (#461, #10, 1349-1350): a passive's
+  `condition` (`condition=` on every passive add, `!passive / !gpassive /
+  !team passive / !defpassive condition`, a held record's `condition`) is an
+  expression read before its formula with the same bindings; false skips
+  the run with no line (`hook_output` kind `skip`), and the shape
+  `entity[self].<path> <op> <number>` is read without the formula engine
+  (`_simple_var_test`). A passive's own `data` (`Passive.data`, saved when
+  non-empty; `!passive ... data <id> [<path> [<value> | -]]`) is
+  `this_passive` in its formulas: one dict for every unit it fires on (a
+  held item passive's lives in its record's `data`, written through
+  write_var; a status's passive's in each bearer's instance under
+  `passive_data.<id>`, `STATUS_PASSIVE_DATA_KEY`). `this_passive_unit` is
+  the data it keeps for the unit it fires on (`Entity.passive_data`, keyed
+  by `passive_unit_key`: `own:` / `global:` / `team:` / `item:<path>:` /
+  `status:<name>:` + id; unit history in UNIT_HISTORY_KEYS, so templates,
+  statblocks, snapshots, prefabs, clones and copies leave it out). Both are
+  `PassiveDataProxy` / `PassiveUnitProxy` (logic.py), bound through
+  `eval_program(action_bindings=, attr_roots=PASSIVE_DATA_ROOTS)`; a
+  non-action program may assign an attribute of an attr root (the
+  transformer's passthrough). `get(this_passive, key, default)` reads with
+  a default (`formula._get` calls a proxy's `proxy_get`). Reads and writes
+  from outside: `passive_get(owner, id, key, default=None, unit=None)` /
+  `passive_set(owner, id, key, value, unit=None)` (owner a unit id,
+  `global`, `team:<t>`). A default passive's copy whose data changed still
+  counts as its default when the defaults sync, and an updated copy keeps
+  its data (`sync_default_passives`' `bare`). Lint reads the formula and
+  the condition with the two roots (`_passive_slots`).
+- **Passive error limit** (#463, 1354): `passive_error_limit` (10, 0 =
+  off) counts a passive's failed runs in a row in its own data under
+  `__errors` (`logic.passive_error_tally`, from `_run_passive_line`; a
+  global passive counts all its units together; a run that works resets
+  it, a skipped one leaves it). At the limit `_passive_switch_off` sets
+  `enabled` false where it lives (own / global / team: the Passive; an
+  item's: its record through write_var; a status's: the instance takes a
+  copy of the status's `passives` with that record off, so later
+  definition edits no longer reach that bearer's copy) and the error line
+  gains a ⚠️ naming how to switch it on.
 - **Var hooks** (`on_var_*`, `on_var_written`, `on_var_write_attempt`): run
   bottom-up for subtree writes; `self` is the CURRENT-TURN unit, and the
   extras carry changed_key / old_value / new_value / intended_value /
@@ -1938,6 +2014,29 @@ hardcodes**.
   shown "(extra)", included in next_turns) show the queue through the
   channel's view; `!match info`, `!list` and the history diff name the
   extra turn's unit as the current one.
+- **`end_turn()`** (#391, user design: a formula, no action field; 1348,
+  1350) sets `Match.end_turn_pending` (saved, undo state, so a failed
+  action's rollback drops it). `vtt_commands._settle_end_turn` runs after
+  each command and each batch / macro / sweep line (beside
+  `_close_unanswered_window`, and after a watcher poll that fired), when no
+  action is running and no reaction exchange is on the stack or queued: it
+  passes the turn as `!turn next` (`_turn_next_text`, shared) under a
+  `⏭ end_turn():` line. A turn change whose hooks ask again passes again,
+  at most the turn order's length + 1 times per command, then a ⚠️. Ending
+  only the acting unit's turn is `if current_id() == self: end_turn()`.
+- **Per-turn scratch vars** (#243, user design, 1355): rules
+  `turn_scratch_var` (`this_turn`), `last_turn_scratch_var` (`last_turn`),
+  `round_scratch_var` (`this_round`), the GM's own vars (outside
+  VAR_NAME_RULES: changing a rule renames nothing; empty = off).
+  `Match._reset_turn_scratch(eid)` at a unit's own turn start, before its
+  on_turn_start (three sites: `_start_current_turn`, the round-mode skip
+  loop, `_atb_start_next`, plus `set_turn`): the unit's and its attached
+  parts' this_turn is copied into last_turn (only when last_turn exists)
+  and emptied; skipped turns count, extra turns don't.
+  `_reset_round_scratch` empties every unit's this_round at each round
+  start (before on_round_start; never under ATB). Only a dict or list the
+  unit holds is touched; nothing is created (`!defvar add this_turn {}`:
+  `_parse_scalar` reads `{}` / `[]` as empty containers).
 - **`!turn set <id>`** (`Match.set_turn`) is a turn change: the acting
   unit's turn ends (turn_end hooks, ticks), <id>'s starts (turn_start,
   schedules, the turn autosave); under ATB <id>'s bar resets as if it had
@@ -2472,6 +2571,61 @@ hardcodes**.
   (`_CROSS_LEVELS`), so a failed outer action restores them too (812, 818,
   856). Writing under an `actions` var needs a host (`!ent set_var` /
   `set_vars` / `delete_var`), so a player can't author an action body.
+- **The use log** (#307, 1345, 1347): `Match.action_log` (saved, undo
+  state, the newest `action.ACTION_LOG_MAX` 2000) gets an entry {unit,
+  name, path, tags, turn, round, outcome} when an action runs to its end
+  (`run_action`'s success tail: typed, use_action, a body's nested action;
+  `use_unit` records a rider's seat action on the rider), and when reactions
+  cancel it and it pays (`cancelled_action_cost pay`, `reactions._cancelled`,
+  outcome `cancelled`); a refunded or failed action records nothing, and a
+  reaction's half (`run_action(reaction_half=True)`) is reactions_used's.
+  `count_use(on)` in the action's own programs overrides that for the log
+  alone (`action.ACTION_USE_STATE`; an exchange carries it from the
+  prepare's run in `ex["count_use"]`). Reads `actions_used(eid,
+  since='own_turn', tag=, name=, path=)` / `actions_used_list` (since:
+  own_turn / turn / round / ever); writes `actions_used_add` /
+  `actions_used_remove`.
+- **An action's own data** (#22, 1346-1347): `this_action` (an
+  `ActionDataProxy`, bound in every program of the action, its conditions,
+  list note and a reaction's condition) reads and writes the action's
+  dict: `write_var` at its full path for an action in vars (a seat action's
+  dict is on its vehicle), a status change of the instance's
+  `action_data.<action>` for a status's action (`STATUS_ACTION_DATA_KEY`;
+  reads fall back to the definition's action). From outside:
+  `action_get(eid, name, key, default=None, path=None)`, `action_set`,
+  `action_var_path` (`find_unit_action`: own, status and seat actions; a
+  shared name needs `path=`).
+- **Cooldowns** (#22, user design, 1346-1347, 1350): an action's `cooldown`
+  (a number, or an expression with self = the actor; `_cooldown_field`).
+  On success (and a paid cancel) `start_cooldown` writes `cooldown_left`
+  (the rule `action_cooldown_start_formula`, binding `cooldown`) and
+  `cooldown_started` (turns_elapsed). `run_action` refuses an action whose
+  `cooldown_left` is above 0 (reason `cooldown`,
+  `action_cooldown_message_format`), a reaction on cooldown isn't offered
+  (`reactions._reaction_open`), and a reaction starts its cooldown on its
+  first half. `fire_status_tick` at the `action_cooldown_when` phase
+  (turn_end default, turn_start, never) calls `tick_cooldowns` for the
+  turn's units (attached parts ride the body's clock; a vehicle outside
+  the turn order counts on its riders' turns; skipped turns count, extra
+  turns don't): each action above 0 takes `action_cooldown_tick_formula`
+  (binding `cooldown_left`), skipped in the turn the cooldown started, so
+  `cooldown: n` keeps it unusable for the holder's next n own turns.
+  `action_cooldown_tags` (default `cooldown`) are added to every action
+  with a cooldown at discovery (source `rule action_cooldown_tags`), an
+  ordinary tag a status can forbid. The two formula rules lint as
+  expressions with their names (`vtt_commands._ATTR_EXPRESSION_RULES`,
+  `formula.RULE_ATTR_ROOTS`).
+- **Facing the target** (#516, user call: on by default, a list in
+  order; 1356): `action_faces_target` (default on) or an action's
+  `faces_target` (wins). `run_action` turns the actor at the start of
+  each attempt, before its first program (`action.face_action_targets`):
+  after the checks, so a typed action with reactions turns during its
+  prepare-only run, before the window opens; a choice replay turns
+  again; a failure rolls it back with everything else; a cancel keeps it.
+  Toward each target in turn (ends facing the last), a cell or a corpse's
+  cell, a unit's body centre; skipped: another map, the actor's own body,
+  `none` targets, a resolving body (`skip_checks`) and reaction halves. A
+  glued part turns its body root.
 - **Action tags** (#234, 916-918): an action's own `tags` stay with
   it; a container's `action_tags` (any dict above the action: the vars
   root, an item, an `actions` dict, a mount slot) reach every action
@@ -3470,6 +3624,43 @@ hardcodes**.
   goes to a tile, then to the zone made later (the scene's stable sort);
   a colour without a glyph tints the cell when it is the highest colour
   there. A parity harness (3,000 random boards, 38,764 cells) matched.
+- **Lifetimes** (#117, #404, user design: rounds by default; 1351): a
+  zone's or tile's data number `expires_in` (`LIFETIME_KEY`, copied in
+  from a definition / template like other data) counts down at
+  `lifetime_when` (round_end default, round_start, turn_end, turn_start,
+  never) by `lifetime_tick_formula` (binding `expires_in`, RULE_ATTR_ROOTS),
+  in `Match.tick_lifetimes`, called at the end of `fire_zone_time_hooks`
+  (so at every time-hook moment; under ATB the round words never count;
+  `_has_round_logic` names it). Tiles are read from the hook index
+  (`_tile_hook_rec`'s 4th field, `expires`). At 0 or less: `expire_zone`
+  / `expire_tile` fire `on_expire` (ZONE_HOOK_NAMES / TILE_HOOK_NAMES,
+  self unbound; a tile without a template doesn't read the ground's),
+  then unless the hook removed it or set expires_in above 0, the zone is
+  deleted / the tile's data cleared, and `expires_into` (#404) makes a
+  zone of that definition on the same cells (the owner carried) or places
+  that tile template. Counting is plain: 1 placed in a round ends at that
+  round's end.
+- **Zone owners** (#358, 1352): a zone's `owner` (`ZONE_OWNER_KEY`, a
+  unit id, saved; `!zone owner <name> [<unit> | -]`, `owner=` on `!zone
+  place` / `zone_place` / `zone_spawn`, `zone_set_owner` mutating,
+  `zone_owner` ARG_SAFE). A packet a zone hook deals defaults its dealer
+  to the owner while it is in play (`formula._packet_defaults`), so kill
+  credit, on_damage_dealt and attacker steps follow. `Entity.remove` calls
+  `_release_owned_zones(id, corpse_kept)` per `zone_owner_lost`: keep
+  (default; kept while the owner's corpse holds the id, cleared when it
+  leaves for good), clear, delete. `Match.zone_owner` reads None once no
+  unit or corpse holds the id, and `Entity.spawn` outside a revive clears
+  any zone still naming the new unit's id (`_forget_stale_owner`), so a
+  later unit never inherits one. Prefabs carry an owner only with its
+  unit and remap it at the stamp (`check_prefab` refuses a stranger).
+- **Per-unit hook data** (#119, user pick (a), 1353): tile and zone hooks
+  fired for a unit bind `this_hook_unit` (a `HookUnitProxy` over the
+  unit's `Entity.passive_data` under `hook_unit_key`: `tile:<map>:<x>,<y>`
+  / `zone:<name>`), so a snare goes off once per unit; once per trap is
+  the zone's own data. It is a HOOK_CONTEXT name and a
+  `formula._ANY_MODE_WRITE_ROOTS` entry (writable by attribute in any
+  program, so every hook validator accepts it); elsewhere it is
+  `_UNBOUND_HOOK_UNIT`, which refuses. A zone rename leaves the old key.
 - **Moving zones** (1149-1151): `Match.zone_move(name, dx, dy)` jumps,
   `zone_step(name, dir, n, face=)` walks a cell at a time (`!zone move
   <name> <dx> <dy> | <dir> [n] [face]`, formulas `zone_move` /
@@ -5677,6 +5868,13 @@ hasn't named the next.
   definition copies its `data` while its level entries (#259, also
   "live for now") are read live. Discuss which fields belong on which
   side, and whether a GM should choose per field.
+
+- **#95 / #374 vision radius and initiative through formulas** (user,
+  at this bundle: "save that question/discussion for later"): proposed
+  `vision_radius_formula` (binding `radius`) and
+  `turnorder_value_formula` (binding `value`), and whether a status
+  change re-sorts the order at once while the latter isn't the default
+  (else only at round end).
 
 ### Deferred (the user wants these tracked)
 

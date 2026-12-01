@@ -1860,7 +1860,7 @@ SIZE_LIMIT = 10 ** 15
 # Unit history kept in a unit's saved dict (Entity.actions_seen) that a
 # NEW unit made from it must not inherit: stripped with the identity keys
 # by templates, statblocks, summon snapshots, prefabs, clones and copies.
-UNIT_HISTORY_KEYS: Tuple[str, ...] = ("actions_seen",)
+UNIT_HISTORY_KEYS: Tuple[str, ...] = ("actions_seen", "passive_data")
 # At most this many recorded action paths per unit and team (each distinct
 # path once).
 ACTIONS_USED_MAX = 1000
@@ -4469,6 +4469,56 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "with a warning on the passive that went too deep."
         ),
     },
+    "turn_scratch_var": {
+        "default": "this_turn",
+        "schema": {"type": "str"},
+        "desc": (
+            "#243: a var (a dotted path) each unit's own turn empties as it "
+            "starts, after copying it into last_turn_scratch_var: a place "
+            "for marks that last until the end of the turn (\"moved this "
+            "turn\", \"used the free action\"). Only a dict or a list the "
+            "unit already holds there is emptied; nothing is created (give "
+            "it with `!defvar add this_turn {}`). Skipped turns empty it, "
+            "extra turns don't; attached parts follow their body's turn. "
+            "The GM's own var: changing the rule renames nothing. Empty = "
+            "off."
+        ),
+    },
+    "last_turn_scratch_var": {
+        "default": "last_turn",
+        "schema": {"type": "str"},
+        "desc": (
+            "#243: where turn_scratch_var's contents go as the unit's next "
+            "own turn starts (\"can't take cover two turns in a row\" "
+            "reads it). Written only when the unit holds this var already. "
+            "Empty = off."
+        ),
+    },
+    "round_scratch_var": {
+        "default": "this_round",
+        "schema": {"type": "str"},
+        "desc": (
+            "#243: a var (a dotted path) emptied on every unit holding a "
+            "dict or list there as each round starts (\"once per round\" "
+            "marks). Under ATB there are no rounds, so it is never "
+            "emptied. Empty = off."
+        ),
+    },
+    "passive_error_limit": {
+        "default": 10,
+        "schema": {"type": "int", "min": 0, "max": 100000},
+        "desc": (
+            "#463: a passive whose runs fail this many times in a row is "
+            "switched off, with a ⚠️ naming how to switch it on again "
+            "(`!passive enable`, `!gpassive enable`, `!team passive "
+            "enable`; a held passive's record takes `enabled: false`). "
+            "The count lives in the passive's own data under `__errors` "
+            "(a global passive counts all its units' runs together) and "
+            "goes back to 0 at a run that works. A status's passive is "
+            "switched off for that bearer: its instance takes a copy of "
+            "the status's `passives` with the record off. 0 = never."
+        ),
+    },
     "var_hook_warning_verbosity": {
         "default": "minimal",
         "schema": {"type": "enum", "choices": ["off", "minimal", "detailed"]},
@@ -6262,6 +6312,135 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Placeholders: {target}, {actor}, {action}, {field}, {filter}, "
             "{target_tags}, {fails} (`don't match `animal`` / `match "
             "`undead``). Empty = the default text."
+        ),
+    },
+    "action_cooldown_start_formula": {
+        "default": "cooldown",
+        "schema": {"type": "str", "formula": "expression"},
+        "desc": (
+            "#22: the value an action's `cooldown_left` takes when it is "
+            "used (on success, and when reactions cancel it unless it is "
+            "refunded), for every action holding a `cooldown` field. "
+            "Bindings: self = the acting unit, `cooldown` (the action's "
+            "`cooldown`: a number, or its expression's value), "
+            "`this_action` (the action's own data), action_name, "
+            "action_tags, action_path. The default gives the field's "
+            "value; a system-wide change goes here (Solis's Efficiency: "
+            "`max(0, cooldown - status_level(self, 'efficiency'))`). A "
+            "result that isn't a number starts no cooldown, with a ⚠️."
+        ),
+    },
+    "action_cooldown_when": {
+        "default": "turn_end",
+        "schema": {"type": "enum",
+                   "choices": ["turn_end", "turn_start", "never"]},
+        "desc": (
+            "#22: when actions' cooldowns count down: at the end (default) "
+            "or start of each of their holder's own turns (skipped turns "
+            "count, extra turns don't; attached parts on their body's "
+            "turn; a vehicle outside the turn order on its riders' turns), "
+            "or never (the GM's own passives count them down). A cooldown "
+            "started during the holder's own turn doesn't count down at "
+            "that same turn, so `cooldown: n` keeps the action unusable "
+            "for the holder's next n own turns."
+        ),
+    },
+    "action_cooldown_tick_formula": {
+        "default": "cooldown_left - 1",
+        "schema": {"type": "str", "formula": "expression"},
+        "desc": (
+            "#22: the new `cooldown_left` of an action at each countdown "
+            "(action_cooldown_when), for each action whose cooldown_left "
+            "is above 0. Bindings: self = the unit holding the action, "
+            "`cooldown_left`, `this_action`, action_name, action_tags, "
+            "action_path. An action is ready again once cooldown_left is "
+            "0 or less (or absent)."
+        ),
+    },
+    "zone_owner_lost": {
+        "default": "keep",
+        "schema": {"type": "enum", "choices": ["keep", "clear", "delete"]},
+        "desc": (
+            "#358: what a zone does when its owner (`!zone owner`, "
+            "owner= on zone_spawn / zone_place / `!zone place`) dies or "
+            "leaves the match: keep (default; it stays and keeps naming "
+            "the owner while the owner's corpse holds the id, so a "
+            "revive finds it again; an owner gone for good leaves it "
+            "ownerless), clear (it stays, ownerless) or delete (it goes, "
+            "no on_expire). The packets a zone's hooks deal default "
+            "their dealer to its owner while the owner is in play, so "
+            "a wall of fire credits its caster with the kill."
+        ),
+    },
+    "action_faces_target": {
+        "default": True,
+        "schema": {"type": "bool"},
+        "desc": (
+            "#516: an action turns its acting unit toward its target as it "
+            "is used, after its checks and before its prepare (so a "
+            "reaction window sees the new facing): toward each target in "
+            "turn for a list target, so it ends facing the last; a "
+            "location or corpse target faces its cell. A glued body part "
+            "turns its body root. A target on another map or the actor's "
+            "own body is skipped. A failed action takes the turn back, a "
+            "cancelled one keeps it. An action's `faces_target` (true / "
+            "false) wins over this rule; reactions' halves never turn."
+        ),
+    },
+    "lifetime_when": {
+        "default": "round_end",
+        "schema": {"type": "enum",
+                   "choices": ["round_end", "round_start", "turn_end",
+                               "turn_start", "never"]},
+        "desc": (
+            "#117: when zones and tiles holding a number `expires_in` in "
+            "their data count down: at each round's end (default), each "
+            "round's start, each turn's end or start (every unit's turn, "
+            "the moments the time hooks fire), or never. Counting is "
+            "plain: `expires_in: 1` placed during a round ends at that "
+            "round's end. Under ATB there are no rounds, so the round "
+            "words never count. At 0 or less the thing expires: its "
+            "`on_expire` hook fires (self unbound; zone_name / zone_map, "
+            "or tile_x / tile_y / tile_map), then, unless the hook "
+            "removed it or set expires_in above 0 again, a zone is "
+            "deleted and a tile's data cleared (the cell shows its "
+            "ground again), and `expires_into` (#404) puts its successor "
+            "there: a zone of that zone definition on the same cells "
+            "(same owner, #358), or that tile template placed on the "
+            "cell. A ground cell without data never expires."
+        ),
+    },
+    "lifetime_tick_formula": {
+        "default": "expires_in - 1",
+        "schema": {"type": "str", "formula": "expression"},
+        "desc": (
+            "#117: the new `expires_in` of a zone or tile at each "
+            "countdown (lifetime_when). Bindings: `expires_in`, and "
+            "zone_name / zone_map or tile_x / tile_y / tile_map; self is "
+            "unbound. A result that isn't a number leaves the count as "
+            "it was, with a ⚠️."
+        ),
+    },
+    "action_cooldown_tags": {
+        "default": "cooldown",
+        "schema": {"type": "str"},
+        "desc": (
+            "#22: tags every action holding a `cooldown` field carries, "
+            "after its own and inherited ones (`!action info` names this "
+            "rule as their source), so one status can forbid every "
+            "action with a cooldown (forbids_actions_with_tag). Ordinary "
+            "tag words: a GM may put them on any action by hand. Empty = "
+            "none."
+        ),
+    },
+    "action_cooldown_message_format": {
+        "default": "`{action}` is on cooldown: {left} more turn(s).",
+        "schema": {"type": "str"},
+        "desc": (
+            "#22: the refusal of an action whose `cooldown_left` is above "
+            "0 (on_action_failed reason `cooldown`). Placeholders: "
+            "{actor}, {action}, {left}, and the acting unit's ({name}, "
+            "{x}, {y}, {team}, its vars). Empty = the default text."
         ),
     },
     "action_condition_message_format": {
@@ -9174,6 +9353,9 @@ TILE_HOOK_NAMES: Set[str] = {
     "on_round_end",
     "on_turn_start",
     "on_turn_end",
+    # The tile's lifetime ran out (#117, lifetime_when): fired before its
+    # data is cleared; self unbound.
+    "on_expire",
 }
 
 # Zone hooks live in zones[name]["hooks"][<name>] as formula strings. A
@@ -9213,6 +9395,8 @@ ZONE_HOOK_NAMES: Set[str] = {
     # §4): once per move and per step, zone_dx / zone_dy / move_dir /
     # zone_covered bound.
     "on_moved",
+    # The zone's lifetime ran out (#117): fired before it is deleted.
+    "on_expire",
 }
 # Reserved top-level keys inside a zone dict (everything else under
 # zones[name]["data"] is free-form GM data). `anchor`/`anchor_radius`/
@@ -9220,9 +9404,17 @@ ZONE_HOOK_NAMES: Set[str] = {
 # re-stamped (a radius around the anchor entity's footprint) whenever
 # the anchor moves. They're reserved so `!zone set` / zone_set can't
 # clobber the binding.
+# Lifetimes (#117, #404): the data keys of a zone or tile counting down
+# (lifetime_when, lifetime_tick_formula) and naming its successor.
+LIFETIME_KEY = "expires_in"
+LIFETIME_INTO_KEY = "expires_into"
+# A zone's owner (#358): a unit id, the default dealer of the packets its
+# hooks deal; zone_owner_lost decides what the zone does when it goes.
+ZONE_OWNER_KEY = "owner"
+
 ZONE_RESERVED_KEYS = frozenset({
     "cells", "data", "hooks", "glyph",
-    "anchor", "anchor_radius", "anchor_metric",
+    "anchor", "anchor_radius", "anchor_metric", ZONE_OWNER_KEY,
 })
 
 # Var hooks distinguished from lifecycle hooks. Useful for code paths that
@@ -9344,10 +9536,26 @@ class Passive:
     # and fires on nothing until enabled again; `fires_on`, which every
     # fire site goes through, answers False for it.
     enabled: bool = True
+    # #461: an expression read before the formula with the same bindings
+    # (`this_passive`, `this_passive_unit` too); false skips the run
+    # silently. "" = always runs.
+    condition: str = ""
+    # #10: the passive's own data (`this_passive` in its formulas, the
+    # !passive data editors, passive_get / passive_set), shared by every
+    # unit it fires on. Saved only when non-empty.
+    data: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         if not isinstance(self.id, str) or not self.id.strip():
             raise VTTError("Passive id must be a non-empty string.")
+        if self.condition is None:
+            self.condition = ""
+        if not isinstance(self.condition, str):
+            raise VTTError("Passive condition must be formula text.")
+        if self.data is None:
+            self.data = {}
+        if not isinstance(self.data, dict):
+            raise VTTError("Passive data must be a dict.")
         if not isinstance(self.enabled, bool):
             raise VTTError("Passive enabled must be true or false.")
         if self.sprite_effects is not None:
@@ -9426,6 +9634,10 @@ class Passive:
             d["sprite_effects"] = jcopy(self.sprite_effects)
         if not self.enabled:
             d["enabled"] = False
+        if self.condition:
+            d["condition"] = self.condition
+        if self.data:
+            d["data"] = jcopy(self.data)
         return d
 
     @staticmethod
@@ -9444,6 +9656,10 @@ class Passive:
                          if isinstance(d.get("extra_turns"), bool) else None),
             sprite_effects=jcopy(d.get("sprite_effects")),
             enabled=d.get("enabled", True) is not False,
+            condition=(d.get("condition") if isinstance(d.get("condition"),
+                                                        str) else ""),
+            data=(jcopy(d["data"]) if isinstance(d.get("data"), dict)
+                  else {}),
         )
 
 
@@ -9899,6 +10115,9 @@ def hook_output(m: Optional["Match"], kind: str, line: str) -> List[str]:
     (#215): kind `fired` (no result) shows under `all`, `result` under `all`
     and `with_result`, `error` always (under `none` as a private line,
     Match.private_lines)."""
+    if kind == "skip":
+        # A passive whose condition was false (#461) prints nothing.
+        return []
     mode = str((m.rules if m is not None else {}).get(
         "hook_output_lines", "all"))
     if kind == "error":
@@ -9983,8 +10202,112 @@ def _run_passive_line(engine, p: "Passive", ctx, *, target_id: str,
         fired = (getattr(ctx, "extras", None) or {}).get("hook_name")
         if isinstance(fired, str) and fired:
             when = fired
+    m = getattr(engine, "_match", None)
+    binds = passive_bindings(m, p, target_id)
+    kind, line = _run_passive_body(engine, p, ctx, m, binds, target_id,
+                                   label, when)
+    if kind == "error":
+        more = passive_error_tally(m, p, target_id, True, label)
+        if more:
+            line += "\n" + more
+    elif kind != "skip":
+        passive_error_tally(m, p, target_id, False, label)
+    return kind, line
+
+
+PASSIVE_ERRORS_KEY = "__errors"
+
+
+def passive_error_tally(m: Optional["Match"], p: "Passive", target_id: str,
+                        failed: bool, label: str) -> str:
+    """#463: count passive `p`'s failed runs in a row in its own data
+    (`__errors`); at passive_error_limit it is switched off, and the
+    returned line says so ("" otherwise). A run that works resets the
+    count."""
+    if m is None:
+        return ""
+    limit = m.rules.get("passive_error_limit", 10)
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        return ""
+    place = passive_place(m, p, target_id)
     try:
-        result = engine.eval_program(p.formula, ctx)
+        n = passive_data_read(m, place, p.id).get(PASSIVE_ERRORS_KEY, 0)
+        n = n if isinstance(n, int) and not isinstance(n, bool) else 0
+        if not failed:
+            if n:
+                m.surface_log(passive_data_write(m, place, p.id,
+                                                 PASSIVE_ERRORS_KEY, 0))
+            return ""
+        n += 1
+        m.surface_log(passive_data_write(m, place, p.id, PASSIVE_ERRORS_KEY,
+                                         0 if n >= limit else n))
+        if n < limit:
+            return ""
+        how = _passive_switch_off(m, place, p)
+    except VTTError:
+        # The passive's holder went away mid-run: nothing left to count.
+        return ""
+    return (f"⚠️ {label} failed {n} times in a row and is switched off "
+            f"(passive_error_limit); {how}")
+
+
+def _passive_switch_off(m: "Match", place: Tuple[str, ...],
+                        p: "Passive") -> str:
+    """Switch passive `p` off where it lives; returns how to switch it on
+    again."""
+    kind = place[0]
+    if kind in ("own", "global", "team"):
+        p.enabled = False
+        if kind == "own":
+            e = m.entities.get(place[1])
+            if e is not None:
+                e.mark_changed()
+            return f"`!passive enable {place[1]} {p.id}` switches it on."
+        if kind == "global":
+            return f"`!gpassive enable {p.id}` switches it on."
+        return f"`!team passive enable {place[1]} {p.id}` switches it on."
+    e = m.entities[place[1]]
+    if kind == "item":
+        path = f"{place[2]}.{PASSIVES_KEY}.{p.id}.enabled"
+        m.surface_log(e.write_var(path, False))
+        return f"`!ent set_var {e.id} {path} true` switches it on."
+    sname = place[2]
+    inst = e.status.get(sname)
+    if not isinstance(inst, dict):
+        raise VTTError("gone")
+    bundle = m.status_field(inst, sname, PASSIVES_KEY)
+    if not isinstance(bundle, dict) or not isinstance(bundle.get(p.id), dict):
+        raise VTTError("gone")
+    before = copy.deepcopy(inst)
+    bundle = copy.deepcopy(bundle)
+    bundle[p.id]["enabled"] = False
+    inst[PASSIVES_KEY] = bundle
+    m.surface_log(m._emit_status_diff(e.id, sname, before,
+                                      copy.deepcopy(inst)))
+    return (f"`{e.id}`'s `{sname}` holds the record switched off "
+            f"(`passives.{p.id}.enabled`).")
+
+
+def _run_passive_body(engine, p: "Passive", ctx, m: Optional["Match"],
+                      binds: Dict[str, Any], target_id: str, label: str,
+                      when: str) -> Tuple[str, str]:
+    """(kind, line) of running passive `p`'s condition and formula."""
+    from formula import FormulaError
+    try:
+        if p.condition.strip():
+            # #461: false skips the run silently. `entity[self].<path> <op>
+            # <number>` over a stored number is read without the formula
+            # engine (a namespace costs ~1 ms per run).
+            unit = m.entities.get(target_id) if m is not None else None
+            fast = _simple_var_test(p.condition, unit) \
+                if unit is not None else None
+            if fast is None:
+                fast = bool(engine.eval_expression(p.condition, ctx,
+                                                   attr_bindings=binds))
+            if not fast:
+                return "skip", ""
+        result = engine.eval_program(p.formula, ctx, action_bindings=binds,
+                                     attr_roots=PASSIVE_DATA_ROOTS)
         if result is None:
             return "fired", f"⚙️ {label} fired on `{target_id}` ({when})"
         return ("result",
@@ -10004,6 +10327,273 @@ def _run_passive_line(engine, p: "Passive", ctx, *, target_id: str,
         return "error", (
             f"💥 {label} on `{target_id}` ({when}) CRASHED{ref}: "
             f"{type(ex).__name__}: {ex}")
+
+
+# ---------------------------------------------------------------------------
+# A passive's own data (#10): this_passive / this_passive_unit
+# ---------------------------------------------------------------------------
+
+# Where a status's passive keeps the data it writes, in each bearer's
+# instance (the definition is shared by every bearer).
+STATUS_PASSIVE_DATA_KEY = "passive_data"
+
+
+def passive_place(m: "Match", p: "Passive", target_id: str
+                  ) -> Tuple[str, ...]:
+    """Where passive `p` firing on `target_id` lives: ("own", unit),
+    ("global",), ("team", team), ("item", unit, container path) or
+    ("status", unit, status name)."""
+    held = getattr(p, "held", None)
+    if held is not None:
+        src, sname = held
+        if sname:
+            return ("status", target_id, sname)
+        return ("item", target_id, src)
+    e = m.entities.get(target_id)
+    if e is not None and e.passives.get(p.id) is p:
+        return ("own", target_id)
+    if m.global_passives.get(p.id) is p:
+        return ("global",)
+    for team, tps in (m.team_passives or {}).items():
+        if tps.get(p.id) is p:
+            return ("team", team)
+    return ("own", target_id)
+
+
+def passive_unit_key(place: Tuple[str, ...], pid: str) -> str:
+    """The key of a passive's per-unit data in Entity.passive_data."""
+    kind = place[0]
+    if kind == "item":
+        return f"item:{place[2]}:{pid}"
+    if kind == "status":
+        return f"status:{place[2]}:{pid}"
+    return f"{kind}:{pid}"
+
+
+def _dig_path(d: Any, path: str) -> Any:
+    for seg in str(path).split("."):
+        if not isinstance(d, dict) or seg not in d:
+            return _MISSING
+        d = d[seg]
+    return d
+
+
+def _set_in(d: Dict[str, Any], path: str, value: Any, what: str) -> None:
+    segs = path.split(".")
+    for seg in segs[:-1]:
+        nxt = d.setdefault(seg, {})
+        if not isinstance(nxt, dict):
+            raise VTTError(f"`{path}` passes through a value that isn't a "
+                           f"dict in {what}.")
+        d = nxt
+    d[segs[-1]] = _own_value(value)
+
+
+def passive_data_read(m: "Match", place: Tuple[str, ...], pid: str
+                      ) -> Dict[str, Any]:
+    """The live data dict of the passive at `place` (an empty dict when it
+    has none; read-only for a held passive's record view)."""
+    kind = place[0]
+    if kind == "global":
+        p = m.global_passives.get(pid)
+        return p.data if p is not None else {}
+    if kind == "team":
+        p = (m.team_passives.get(place[1]) or {}).get(pid)
+        return p.data if p is not None else {}
+    e = m.entities.get(place[1])
+    if e is None:
+        return {}
+    if kind == "own":
+        p = e.passives.get(pid)
+        return p.data if p is not None else {}
+    if kind == "item":
+        got = _dig_path(e.vars, f"{place[2]}.{PASSIVES_KEY}.{pid}.data")
+        return got if isinstance(got, dict) else {}
+    inst = e.status.get(place[2])
+    if not isinstance(inst, dict):
+        return {}
+    mine = _dig_path(inst.get(STATUS_PASSIVE_DATA_KEY), pid)
+    base = _dig_path(m.status_field(inst, place[2], PASSIVES_KEY),
+                     f"{pid}.data")
+    out = dict(base) if isinstance(base, dict) else {}
+    if isinstance(mine, dict):
+        out.update(mine)
+    return out
+
+
+def passive_data_write(m: "Match", place: Tuple[str, ...], pid: str,
+                       key: str, value: Any) -> List[str]:
+    """Write `key` (a dotted path) in the data of the passive at `place`:
+    the Passive's own `data` (a unit's, the match's, a team's), an item
+    record's `data` through write_var, a status's instance
+    `passive_data.<id>` as a status change. Returns the log lines."""
+    check_store_path(key, "passive data path")
+    kind = place[0]
+    what = f"passive `{pid}`'s data"
+    if kind in ("global", "team", "own"):
+        if kind == "global":
+            p = m.global_passives.get(pid)
+        elif kind == "team":
+            p = (m.team_passives.get(place[1]) or {}).get(pid)
+        else:
+            e = m.entities.get(place[1])
+            p = e.passives.get(pid) if e is not None else None
+        if p is None:
+            raise VTTError(f"passive `{pid}` is gone.")
+        _set_in(p.data, key, value, what)
+        if kind == "own":
+            m.entities[place[1]].mark_changed()
+        return []
+    e = m.entities.get(place[1])
+    if e is None:
+        raise VTTError(f"the unit holding passive `{pid}` is gone.")
+    if kind == "item":
+        return e.write_var(f"{place[2]}.{PASSIVES_KEY}.{pid}.data.{key}",
+                           value)
+    sname = place[2]
+    inst = e.status.get(sname)
+    if not isinstance(inst, dict):
+        raise VTTError(f"`{e.id}` no longer holds status `{sname}`, which "
+                       f"holds passive `{pid}`.")
+    before = copy.deepcopy(inst)
+    box = inst.setdefault(STATUS_PASSIVE_DATA_KEY, {})
+    if not isinstance(box, dict):
+        raise VTTError(f"`{e.id}.{sname}.{STATUS_PASSIVE_DATA_KEY}` isn't "
+                       f"a dict.")
+    mine = box.setdefault(pid, {})
+    if not isinstance(mine, dict):
+        raise VTTError(f"`{e.id}.{sname}.{STATUS_PASSIVE_DATA_KEY}.{pid}` "
+                       f"isn't a dict.")
+    _set_in(mine, key, value, what)
+    return m._emit_status_diff(e.id, sname, before, copy.deepcopy(inst))
+
+
+def passive_unit_write(m: "Match", unit_id: str, ukey: str, key: str,
+                       value: Any) -> None:
+    """Write `key` in the data passive `ukey` keeps on unit `unit_id`."""
+    check_store_path(key, "passive data path")
+    e = m.entities.get(unit_id)
+    if e is None:
+        raise VTTError(f"unit `{unit_id}` is gone; its passive data can't "
+                       f"be written.")
+    box = e.passive_data.setdefault(ukey, {})
+    _set_in(box, key, value, "the passive's data on the unit")
+    e.mark_changed()
+
+
+class PassiveDataProxy:
+    """`this_passive` (#10): the passive's own data by attribute, shared by
+    every unit it fires on. `this_passive.turn = turns_elapsed()` writes
+    (passive_data_write); `get(this_passive, 'turn', -1)` reads with a
+    default."""
+
+    __slots__ = ("_m", "_place", "_pid")
+
+    def __init__(self, m: "Match", place: Tuple[str, ...], pid: str):
+        object.__setattr__(self, "_m", m)
+        object.__setattr__(self, "_place", place)
+        object.__setattr__(self, "_pid", pid)
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("_"):
+            raise AttributeError(attr)
+        got = _dig_path(passive_data_read(self._m, self._place, self._pid),
+                        attr)
+        if got is _MISSING:
+            raise AttributeError(f"passive `{self._pid}` has no data at "
+                                 f"'{attr}' (via this_passive).")
+        return got
+
+    def __setattr__(self, attr: str, value: Any) -> None:
+        if attr.startswith("_"):
+            object.__setattr__(self, attr, value)
+            return
+        self._m.surface_log(passive_data_write(self._m, self._place,
+                                               self._pid, attr, value))
+
+    def proxy_get(self, key: str, default: Any = None) -> Any:
+        got = _dig_path(passive_data_read(self._m, self._place, self._pid),
+                        str(key))
+        return default if got is _MISSING else got
+
+
+class PassiveUnitProxy:
+    """`this_passive_unit` (#10): the data the passive keeps for the unit it
+    fires on (Entity.passive_data), so a global passive counts per unit.
+    For a unit's own passive it holds the same as this_passive would."""
+
+    __slots__ = ("_m", "_uid", "_key")
+
+    def __init__(self, m: "Match", unit_id: str, ukey: str):
+        object.__setattr__(self, "_m", m)
+        object.__setattr__(self, "_uid", unit_id)
+        object.__setattr__(self, "_key", ukey)
+
+    def _box(self) -> Dict[str, Any]:
+        e = self._m.entities.get(self._uid)
+        box = e.passive_data.get(self._key) if e is not None else None
+        return box if isinstance(box, dict) else {}
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("_"):
+            raise AttributeError(attr)
+        got = _dig_path(self._box(), attr)
+        if got is _MISSING:
+            raise AttributeError(f"`{self._uid}` holds no data at '{attr}' "
+                                 f"for this passive (via "
+                                 f"this_passive_unit).")
+        return got
+
+    def __setattr__(self, attr: str, value: Any) -> None:
+        if attr.startswith("_"):
+            object.__setattr__(self, attr, value)
+            return
+        passive_unit_write(self._m, self._uid, self._key, attr, value)
+
+    def proxy_get(self, key: str, default: Any = None) -> Any:
+        got = _dig_path(self._box(), str(key))
+        return default if got is _MISSING else got
+
+
+class HookUnitProxy(PassiveUnitProxy):
+    """`this_hook_unit` (#119): the data a tile or zone hook keeps for the
+    unit it fires for, in that unit's Entity.passive_data under
+    `tile:<map>:<x>,<y>` / `zone:<name>` (hook_unit_key), so a pressure
+    plate or a mine can go off once per unit."""
+
+    __slots__ = ()
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("_"):
+            raise AttributeError(attr)
+        got = _dig_path(self._box(), attr)
+        if got is _MISSING:
+            raise AttributeError(f"`{self._uid}` holds no data at '{attr}' "
+                                 f"for this hook (via this_hook_unit).")
+        return got
+
+
+def hook_unit_key(kind: str, mp: "Map", where: Any) -> str:
+    """The key of a tile's (`where` = (x, y)) or zone's (`where` = its
+    name) per-unit hook data in Entity.passive_data (#119)."""
+    if kind == "tile":
+        return f"tile:{mp.name}:{where[0]},{where[1]}"
+    return f"zone:{where}"
+
+
+PASSIVE_DATA_ROOTS = frozenset({"this_passive", "this_passive_unit"})
+
+
+def passive_bindings(m: Optional["Match"], p: "Passive",
+                     target_id: str) -> Dict[str, Any]:
+    """this_passive / this_passive_unit for passive `p` firing on
+    `target_id`."""
+    if m is None:
+        return {}
+    place = passive_place(m, p, target_id)
+    return {"this_passive": PassiveDataProxy(m, place, p.id),
+            "this_passive_unit": PassiveUnitProxy(
+                m, target_id, passive_unit_key(place, p.id))}
 
 
 # -------------------------
@@ -10424,7 +11014,7 @@ WATCHERS_KEY = "watchers"
 # passive_sources roots fires as the unit's own passives while it is there.
 PASSIVES_KEY = "passives"
 HELD_PASSIVE_FIELDS = ("when", "formula", "target", "scope", "priority",
-                       "extra_turns")
+                       "extra_turns", "condition")
 
 
 # The fields that define a match watcher (the rest is its edge state).
@@ -10490,7 +11080,8 @@ def held_passive_spec(pid: str, spec: Any) -> Tuple[Optional["Passive"],
                     scope=spec.get("scope", "deep"),
                     priority=spec.get("priority", 0),
                     extra_turns=spec.get("extra_turns"),
-                    enabled=spec.get("enabled", True))
+                    enabled=spec.get("enabled", True),
+                    condition=spec.get("condition") or "")
     except VTTError as ex:
         return None, str(ex)
     return p, None
@@ -10557,9 +11148,21 @@ def held_passive_write_problem(path: str, value: Any, roots: List[str],
         if isinstance(f, str) and f.strip():
             from formula import validate_program, FormulaError
             try:
-                validate_program(f, known_funcs=frozenset(known_funcs))
+                validate_program(f, known_funcs=frozenset(known_funcs),
+                                 attr_roots=PASSIVE_DATA_ROOTS)
             except FormulaError as ex:
                 return f"passive `{pid}`: its formula doesn't parse: {ex}"
+        c = rec.get("condition")
+        if c is not None and not isinstance(c, str):
+            return f"passive `{pid}`: its condition isn't formula text."
+        if isinstance(c, str) and c.strip():
+            from formula import validate_formula, FormulaError
+            try:
+                validate_formula(c, mode="eval",
+                                 known_funcs=frozenset(known_funcs),
+                                 attr_roots=PASSIVE_DATA_ROOTS)
+            except FormulaError as ex:
+                return f"passive `{pid}`: its condition doesn't parse: {ex}"
     return None
 
 
@@ -11819,6 +12422,12 @@ class Entity:
     # into another match start without it (UNIT_HISTORY_KEYS); a corpse
     # keeps it, so a revive does too.
     actions_seen: Dict[str, List[str]] = field(default_factory=dict)
+    # #10: the data each passive that fired on this unit keeps for it
+    # (`this_passive_unit`), keyed by the passive's place (`own:<id>`,
+    # `global:<id>`, `team:<id>`, `item:<path>:<id>`, `status:<name>:<id>`).
+    # Unit history: stripped from templates, statblocks, snapshots,
+    # prefabs, clones and copies (UNIT_HISTORY_KEYS); saved when non-empty.
+    passive_data: Dict[str, Any] = field(default_factory=dict)
 
     #connect Entity to the Match (so functions like moving an entity can still access map size data, etc.)
     _match: "Match | None" = field(default=None, repr=False, compare=False)
@@ -12192,6 +12801,9 @@ class Entity:
         # A new unit under an id counts its own turns from 0 (#539).
         if not REVIVING.get():
             match.own_turn_counts.pop(self.id, None)
+            # Zones still naming the id's earlier holder as owner forget it
+            # (#358): no unit or corpse holds the id, so the link is stale.
+            match._forget_stale_owner(self.id)
 
         # Fill missing vars from the system's default_entity_vars BEFORE
         # validating placement and vital vars — a default may legitimately
@@ -12391,6 +13003,8 @@ class Entity:
         # both route through here): delete or freeze per the
         # anchored_zone_on_anchor_loss rule.
         m._release_anchored_zones(self.id)
+        # The zones it owns (#358).
+        m._release_owned_zones(self.id, corpse_kept)
         # The body's parts go with it — death and transform already remove
         # the whole subtree; a plain despawn (`!ent remove`, `!part remove`)
         # used to leave each part with part_of naming a gone id, which would
@@ -13321,7 +13935,12 @@ class Entity:
             m = self._match
             known_funcs = frozenset(getattr(m, "formula_functions", None)
                                     or ())
-        validate_formula(p.formula, mode="exec", known_funcs=known_funcs)
+        validate_formula(p.formula, mode="exec", known_funcs=known_funcs,
+                         attr_roots=PASSIVE_DATA_ROOTS)
+        if p.condition:
+            validate_formula(p.condition, mode="eval",
+                             known_funcs=known_funcs,
+                             attr_roots=PASSIVE_DATA_ROOTS)
         self.passives[p.id] = p
         self.mark_changed()
 
@@ -13397,6 +14016,8 @@ class Entity:
             **({"actions_seen": {t: list(p) for t, p in
                                  self.actions_seen.items()}}
                if self.actions_seen else {}),
+            **({"passive_data": jcopy(self.passive_data)}
+               if self.passive_data else {}),
         }
 
     @staticmethod
@@ -13418,6 +14039,10 @@ class Entity:
             mount_slot=data.get("mount_slot", None),
             var_names=checked_var_names(data.get("var_names")),
             actions_seen=_checked_actions_seen(data.get("actions_seen")),
+            passive_data=({str(k): jcopy(v) for k, v in
+                           data["passive_data"].items() if isinstance(v, dict)}
+                          if isinstance(data.get("passive_data"), dict)
+                          else {}),
         )
         for pid, pd in (data.get("passives", {}) or {}).items():
             e.passives[pid] = Passive.from_dict(pd)
@@ -13973,7 +14598,7 @@ class Map:
         memo = getattr(self, "_grant_cells_memo", None)
         if memo is not None and memo[0] == granting:
             return memo[1]
-        cells = {c for c, (_own, tpl, g) in ix.items()
+        cells = {c for c, (_own, tpl, g, _e) in ix.items()
                  if g or (tpl is not None and tpl in granting)}
         object.__setattr__(self, "_grant_cells_memo", (granting, cells))
         return cells
@@ -14423,6 +15048,9 @@ class Map:
         if z.get("tags"):
             out["tags"] = list(z["tags"])
         out.update(copy.deepcopy(zone_grant_fields(z)))
+        # Its owner (#358).
+        if isinstance(z.get(ZONE_OWNER_KEY), str) and z[ZONE_OWNER_KEY]:
+            out[ZONE_OWNER_KEY] = z[ZONE_OWNER_KEY]
         # Aura binding (entity-anchored zone), if present.
         if z.get("anchor"):
             out["anchor"] = z["anchor"]
@@ -14466,6 +15094,9 @@ class Map:
         if tags:
             z["tags"] = tags
         z.update(zone_grant_fields(zdef))
+        owner = zdef.get(ZONE_OWNER_KEY)
+        if isinstance(owner, str) and owner:
+            z[ZONE_OWNER_KEY] = owner
         # Restore an aura binding. The cells were serialized at their
         # last-stamped positions (and re-stamp on the next anchor move),
         # so no recompute is needed at load time.
@@ -14852,10 +15483,22 @@ def _zone_hook_rec(z: Any) -> frozenset:
         if isinstance(hooks, dict) else frozenset()
 
 
+def _lifetime_number(data: Any) -> Optional[Any]:
+    """The number a zone's or tile's data holds at `expires_in` (#117),
+    None when it holds none (a bool isn't one)."""
+    if not isinstance(data, dict):
+        return None
+    v = data.get(LIFETIME_KEY)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not math.isfinite(v):
+        return None
+    return v
+
+
 def _tile_hook_rec(d: Any) -> Optional[Tuple[frozenset, Any, bool]]:
     """A tile's entry in the hook index: (its own hook names, its
-    template's name, whether its own data holds status `grants`, #290),
-    None when it has none of them."""
+    template's name, whether its own data holds status `grants`, #290,
+    whether it holds a lifetime, #117), None when it has none of them."""
     if not isinstance(d, dict):
         return None
     hooks = d.get("hooks")
@@ -14864,9 +15507,11 @@ def _tile_hook_rec(d: Any) -> Optional[Tuple[frozenset, Any, bool]]:
     tpl = d.get("_template")
     tpl = tpl if isinstance(tpl, str) else None
     grants = bool(d.get(HELD_GRANTS_KEY))
-    if not own and tpl is None and not grants:
+    # A lifetime (#117): the countdown reads these cells only.
+    expires = LIFETIME_KEY in d
+    if not own and tpl is None and not grants and not expires:
         return None
-    return own, tpl, grants
+    return own, tpl, grants, expires
 
 
 class TileDict(ChangeDict):
@@ -15406,6 +16051,16 @@ class Match:
     # a skipped turn counts as begun only. Serialized, undo state; a unit
     # leaving for good leaves it, as round_acted.
     own_turn_counts: Dict[str, List[int]] = field(default_factory=dict)
+    # The actions units used (#307, actions_used(); the newest
+    # action.ACTION_LOG_MAX): {unit, name, path, tags, turn, round,
+    # outcome}. Serialized, undo state, so a failed action's rollback drops
+    # its entry.
+    action_log: List[Dict[str, Any]] = field(default_factory=list)
+    # end_turn() (#391): a request for the turn under way to pass once the
+    # outermost action and its reaction exchange have resolved, else at
+    # the end of the command (vtt_commands._settle_end_turn). Serialized,
+    # undo state: a failed action's rollback drops its request.
+    end_turn_pending: bool = False
     _reaction_opened: Optional[float] = field(default=None, repr=False)
     # Game system binding - currently NOT YET DIRECTLY CONNECTED TO A GAMESYSTEM CLASS, JUST COPYING THE DICTIONARY OF RULES FROM IT.
     rules: Dict[str, Any] = field(default_factory=dict)  # denormalized copy for fast access
@@ -21336,6 +21991,62 @@ class Match:
                     del mp.zones[name]
                 mp.zone_touch(name)
 
+    # ---- zone owners (#358) ------------------------------------------------
+    def zone_owner(self, name: str) -> Optional[str]:
+        """The unit zone `name` names as its owner, None when it names
+        none (or no unit or corpse holds the id any longer)."""
+        z = self.find_zone(name)
+        if z is None:
+            raise NotFound(f"Zone '{name}' not found.")
+        owner = z.get(ZONE_OWNER_KEY)
+        if not isinstance(owner, str) or not owner:
+            return None
+        if owner not in self.entities and self.find_corpse(owner) is None:
+            return None
+        return owner
+
+    def set_zone_owner(self, name: str, eid: Optional[str]) -> None:
+        """Make unit `eid` zone `name`'s owner (None: no owner)."""
+        mp = self._zone_owner(name)
+        z = mp._require_zone(name)
+        if eid is None:
+            if z.pop(ZONE_OWNER_KEY, None) is not None:
+                mp.zone_touch(name)
+            return
+        if eid not in self.entities:
+            raise NotFound(f"Entity '{eid}' not found.")
+        z[ZONE_OWNER_KEY] = eid
+        mp.zone_touch(name)
+
+    def owned_zones(self, eid: str) -> List[Tuple["Map", str]]:
+        """The zones naming `eid` as their owner, maps in order."""
+        return [(mp, n) for mp in self.maps.values()
+                for n, z in sorted(mp.zones.items())
+                if isinstance(z, dict) and z.get(ZONE_OWNER_KEY) == eid]
+
+    def _release_owned_zones(self, eid: str, corpse_kept: bool) -> None:
+        """Unit `eid` died or left the match: the zones it owns follow the
+        zone_owner_lost rule. keep: they stay and keep naming it while its
+        corpse holds the id (an owner gone for good leaves them ownerless,
+        so no later unit under the id takes them); clear: ownerless;
+        delete: they go."""
+        mode = str(self.rules.get("zone_owner_lost", "keep"))
+        for mp, name in self.owned_zones(eid):
+            if mode == "delete":
+                mp.delete_zone(name)
+                continue
+            if mode == "keep" and corpse_kept:
+                continue
+            mp.zones[name].pop(ZONE_OWNER_KEY, None)
+            mp.zone_touch(name)
+
+    def _forget_stale_owner(self, eid: str) -> None:
+        """A new unit took id `eid` (a spawn that isn't a revive): zones
+        still naming the id's earlier holder forget it."""
+        for mp, name in self.owned_zones(eid):
+            mp.zones[name].pop(ZONE_OWNER_KEY, None)
+            mp.zone_touch(name)
+
     def _resume_anchored_zones(self, eid: str) -> None:
         """Re-stamp any auras still bound to `eid` after it comes back alive
         (corpse revive / part heal). A no-op unless the aura was suspended
@@ -24385,6 +25096,7 @@ class Match:
                          self.round_start_line()):
                 if line:
                     log.append(line)
+            log.extend(self._reset_round_scratch())
             log.extend(self.fire_hook(
                 "on_round_start",
                 own_only_targets=self._attached_tick_parts(list(self.turn_order))))
@@ -24650,6 +25362,7 @@ class Match:
         if atb:
             log.extend(self._atb_reset_actor(self.entities[eid]))
             self._atb_last_skipped = False
+        log.extend(self._reset_turn_scratch(eid))
         log.extend(self._atb_turn_phase(eid, "turn_start", act=True))
         e = self.entities.get(eid)
         if e is None or not e.is_alive:
@@ -24681,6 +25394,47 @@ class Match:
             # disagrees with the death pipeline): step past it.
             self._advance_index(log)
         self._start_current_turn(log)
+
+    # ---- per-turn scratch vars (#243) ------------------------------------
+    def _reset_turn_scratch(self, eid: str) -> List[str]:
+        """Unit `eid`'s own turn starts: its turn_scratch_var (and its
+        attached parts') goes into last_turn_scratch_var and is emptied."""
+        cur = str(self.rules.get("turn_scratch_var", "this_turn") or "")
+        last = str(self.rules.get("last_turn_scratch_var", "last_turn")
+                   or "")
+        if not cur:
+            return []
+        log: List[str] = []
+        for uid in [eid] + list(self._attached_tick_parts([eid])):
+            e = self.entities.get(uid)
+            if e is None:
+                continue
+            val = _dig_path(e.vars, cur)
+            if not isinstance(val, (dict, list)):
+                continue
+            if last and last != cur \
+                    and _dig_path(e.vars, last) is not _MISSING:
+                log.extend(e.write_var(last, copy.deepcopy(val)))
+                if uid not in self.entities:
+                    continue
+            if val:
+                log.extend(e.write_var(cur, type(val)()))
+        return log
+
+    def _reset_round_scratch(self) -> List[str]:
+        """A round starts: every unit's round_scratch_var is emptied."""
+        var = str(self.rules.get("round_scratch_var", "this_round") or "")
+        if not var:
+            return []
+        log: List[str] = []
+        for uid in list(self.entities):
+            e = self.entities.get(uid)
+            if e is None:
+                continue
+            val = _dig_path(e.vars, var)
+            if isinstance(val, (dict, list)) and val:
+                log.extend(e.write_var(var, type(val)()))
+        return log
 
     def _start_current_turn(self, log: List[str]) -> Optional[str]:
         """Start the turn of the unit at active_index: skip past skippable
@@ -24749,6 +25503,7 @@ class Match:
             order_before = list(self.turn_order)
             idx = self.active_index
             self._mark_acted(cur)
+            log.extend(self._reset_turn_scratch(cur))
             log.extend(self.fire_hook(
                 "on_turn_start", target_ids=[cur],
                 own_only_targets=self._attached_tick_parts([cur])))
@@ -25102,6 +25857,13 @@ class Match:
                     return True
         if any(s.get("kind") == "round" for s in self.scheduled):
             return True
+        # Lifetimes counted at a round phase (#117).
+        if str(self.rules.get("lifetime_when", "round_end")) in whens:
+            for mp in self.maps.values():
+                if any(rec[3] for rec in mp.hook_cells().values()) or any(
+                        _lifetime_number(z.get("data")) is not None
+                        for z in mp.zones.values() if isinstance(z, dict)):
+                    return True
         for tpl in self.tile_templates.values():
             if any(k in (tpl.hooks or {}) for k in rnames):
                 return True
@@ -25168,7 +25930,9 @@ class Match:
                 return None
             # A skipped actor's turn still ELAPSES (bar already reset, status
             # ticks fire) but it performs no action.
-            skipping = self._skipping_statuses(self.entities[new_cur])
+            log.extend(self._reset_turn_scratch(new_cur))
+            skipping = self._skipping_statuses(self.entities.get(new_cur)) \
+                if new_cur in self.entities else set()
             self._atb_last_skipped = bool(skipping)
             if skipping:
                 matched = ", ".join(sorted(skipping))
@@ -25255,6 +26019,7 @@ class Match:
             line = self.round_start_line()
             if line:
                 log.append(line)
+            log.extend(self._reset_round_scratch())
             log.extend(self.fire_hook(
                 "on_round_start",
                 own_only_targets=self._attached_tick_parts(list(self.turn_order))))
@@ -25524,6 +26289,7 @@ class Match:
             # A skipped turn is this round's turn.
             self._mark_acted(cur)
             self._count_own_turn(cur, False)
+            log.extend(self._reset_turn_scratch(cur))
             log.append(self.unit_line(
                 cur, f"⏭️ `{cur}`'s turn skipped ({matched})."))
             log.extend(self.fire_hook(
@@ -25731,7 +26497,8 @@ class Match:
                 formula_src = cand
         if formula_src is None:
             tpl_name = data.get("_template")
-            if not isinstance(tpl_name, str) and when not in TILE_TIME_HOOKS:
+            if not isinstance(tpl_name, str) and when not in TILE_TIME_HOOKS \
+                    and when != "on_expire":
                 tpl_name = self.ground_name(mp)
             if isinstance(tpl_name, str):
                 tpl = self.tile_templates.get(tpl_name)
@@ -25762,6 +26529,9 @@ class Match:
             "hook_name": when,
             "move_kind": MOVE_KIND.get(),
         }
+        if entity_id and entity_id in self.entities:
+            extras["this_hook_unit"] = HookUnitProxy(
+                self, entity_id, hook_unit_key("tile", mp, (x, y)))
         ctx = EvalCtx(
             this=self.current_entity_id(),
             target=entity_id or None,  # "" -> None for unbound `self`
@@ -25864,6 +26634,9 @@ class Match:
             "move_kind": MOVE_KIND.get(),
             **(extra or {}),
         }
+        if entity_id and entity_id in self.entities:
+            extras["this_hook_unit"] = HookUnitProxy(
+                self, entity_id, hook_unit_key("zone", mp, name))
         ctx = EvalCtx(
             this=self.current_entity_id(),
             target=entity_id or None,
@@ -26108,6 +26881,140 @@ class Match:
                 if self.zone_hook_source(mp.zones.get(name), when) is None:
                     continue
                 log.extend(self._fire_zone_time_hook(when, name, cur, mp))
+        # Lifetimes count down at the same moments (#117).
+        log.extend(self.tick_lifetimes(when))
+        return log
+
+    # ---- lifetimes (#117, #404) -------------------------------------------
+    def tick_lifetimes(self, hook: str) -> List[str]:
+        """At the lifetime_when phase (`hook` = on_<phase>): every zone and
+        tile whose data holds a number `expires_in` takes the
+        lifetime_tick_formula's value, then those at 0 or less expire
+        (expire_zone / expire_tile), zones first, each map in order."""
+        want = str(self.rules.get("lifetime_when", "round_end"))
+        if want == "never" or hook != "on_" + want:
+            return []
+        src = str(self.rules.get("lifetime_tick_formula")
+                  or "expires_in - 1")
+        log: List[str] = []
+        due: List[Tuple[str, str, Any]] = []
+        for mname in list(self.maps):
+            mp = self.maps.get(mname)
+            if mp is None:
+                continue
+            for name in sorted(mp.zones):
+                z = mp.zones.get(name)
+                data = z.get("data") if isinstance(z, dict) else None
+                left = _lifetime_number(data)
+                if left is None:
+                    continue
+                new = self._lifetime_step(
+                    src, left, {"zone_name": name, "zone_map": mp.name},
+                    f"zone `{name}`", log)
+                if new is None:
+                    continue
+                data[LIFETIME_KEY] = new
+                mp.zone_changed(name)
+                if new <= 0:
+                    due.append(("zone", mname, name))
+            cells = sorted(c for c, rec in mp.hook_cells().items() if rec[3])
+            for (x, y) in cells:
+                d = mp.tiles.get((x, y))
+                left = _lifetime_number(d)
+                if left is None:
+                    continue
+                new = self._lifetime_step(
+                    src, left, {"tile_x": x, "tile_y": y,
+                                "tile_map": mp.name},
+                    f"tile ({x},{y})", log)
+                if new is None:
+                    continue
+                d[LIFETIME_KEY] = new
+                mp.tile_touch(x, y)
+                if new <= 0:
+                    due.append(("tile", mname, (x, y)))
+        for kind, mname, key in due:
+            mp = self.maps.get(mname)
+            if mp is None:
+                continue
+            if kind == "zone":
+                log.extend(self.expire_zone(key, mp))
+            else:
+                log.extend(self.expire_tile(key[0], key[1], mp))
+        return log
+
+    def _lifetime_step(self, src: str, left: Any, extras: Dict[str, Any],
+                       what: str, log: List[str]) -> Optional[Any]:
+        """lifetime_tick_formula on one zone or tile; None (with a ⚠️ in
+        `log`) when it fails or gives no number."""
+        from formula import FormulaEngine, EvalCtx
+        try:
+            val = FormulaEngine(self).eval_expression(
+                src, EvalCtx(this=self.current_entity_id(), target=None,
+                             extras=extras),
+                attr_bindings={LIFETIME_KEY: left})
+        except Exception as ex:      # noqa: BLE001 - reported in the log
+            log.append(f"⚠️ lifetime_tick_formula on {what} failed: {ex}")
+            return None
+        if isinstance(val, bool) or not isinstance(val, (int, float)) \
+                or not math.isfinite(val):
+            log.append(f"⚠️ lifetime_tick_formula on {what} gave {val!r}, "
+                       f"not a number; its count stays {left!r}.")
+            return None
+        return int(val) if float(val).is_integer() else val
+
+    def expire_zone(self, name: str, mp: "Map") -> List[str]:
+        """Zone `name`'s lifetime ran out: its on_expire hook, then (unless
+        the hook removed it or set expires_in above 0 again) it is deleted
+        and its `expires_into` zone definition (#404) takes its cells, with
+        its owner (#358)."""
+        log = self._fire_zone_hook("on_expire", name, None, None, None, mp)
+        z = mp.zones.get(name)
+        if not isinstance(z, dict):
+            return log
+        left = _lifetime_number(z.get("data"))
+        if left is not None and left > 0:
+            return log
+        into = (z.get("data") or {}).get(LIFETIME_INTO_KEY)
+        cells = [list(c) for c in z.get("cells") or []]
+        owner = z.get(ZONE_OWNER_KEY)
+        self.delete_zone(name)
+        if into is None:
+            return log
+        if not isinstance(into, str) or into not in self.zone_definitions:
+            log.append(f"⚠️ zone `{name}` expired into `{into}`, which is "
+                       f"no zone definition; nothing took its place.")
+            return log
+        new = self.create_zone_from_def(None, into, mp)
+        for x, y in cells:
+            if mp.in_bounds(x, y):
+                mp.zone_add_cell(new, x, y, create=False)
+        if owner is not None:
+            mp.zones[new][ZONE_OWNER_KEY] = owner
+        mp.zone_touch(new)
+        return log
+
+    def expire_tile(self, x: int, y: int, mp: "Map") -> List[str]:
+        """Tile (x, y)'s lifetime ran out: its on_expire hook, then (unless
+        the hook cleared it or set expires_in above 0 again) its data is
+        cleared and its `expires_into` tile template (#404) is placed
+        there."""
+        log = self._fire_tile_hook("on_expire", None, x, y, mp)
+        d = mp.tiles.get((x, y))
+        if not isinstance(d, dict):
+            return log
+        left = _lifetime_number(d)
+        if left is not None and left > 0:
+            return log
+        into = d.get(LIFETIME_INTO_KEY)
+        mp.tiles.pop((x, y), None)
+        if into is None:
+            return log
+        if not isinstance(into, str) or into not in self.tile_templates:
+            log.append(f"⚠️ tile ({x},{y}) expired into `{into}`, which is "
+                       f"no tile template; the cell is bare.")
+            return log
+        self.place_tile_template(into, x, y, mp=mp)
         return log
 
     def _fire_zone_time_hook(self, when: str, name: str,
@@ -26124,11 +27031,15 @@ class Match:
         if formula_src is None:
             return []
         engine = FormulaEngine(self)
+        extras = {"zone_name": name, "tile_x": None, "tile_y": None,
+                  "zone_map": mp.name, "hook_name": when, **(extra or {})}
+        if entity_id and entity_id in self.entities:
+            extras["this_hook_unit"] = HookUnitProxy(
+                self, entity_id, hook_unit_key("zone", mp, name))
         ctx = EvalCtx(
             this=self.current_entity_id(),
             target=entity_id or None,
-            extras={"zone_name": name, "tile_x": None, "tile_y": None,
-                    "zone_map": mp.name, "hook_name": when, **(extra or {})},
+            extras=extras,
         )
         tag = f"for `{entity_id}`" if entity_id else "(no acting entity)"
         # Read before the hook runs: it may remove the unit.
@@ -27787,6 +28698,14 @@ class Match:
                         log.extend(self.count_down_status(eid, sname))
                     finally:
                         STATUS_TICKING.reset(ticking)
+        # Action cooldowns (#22) count down at the action_cooldown_when
+        # phase of their holder's own turn (attached parts on their body's,
+        # skipped turns too); an extra turn doesn't count.
+        if when in ("turn_start", "turn_end") and not extra \
+                and self.rules.get("action_cooldown_when",
+                                   "turn_end") == when:
+            from action import tick_cooldowns
+            log.extend(tick_cooldowns(self, targets))
         return log
 
     def _run_status_tick(self, engine: Any, EvalCtx: Any, FormulaError: Any,
@@ -32267,7 +33186,7 @@ class Match:
             mp = self.maps.get(mname)
             if mp is None:
                 continue
-            cells = sorted(c for c, (own, tpl, _g) in mp.hook_cells().items()
+            cells = sorted(c for c, (own, tpl, _g, _e) in mp.hook_cells().items()
                            if when in own or tpl in tpls)
             for (x, y) in cells:
                 # Skip tiles cleared mid-iteration (e.g. by a previous
@@ -32735,7 +33654,14 @@ class Match:
                 f"Global passive id '{p.id}' already exists in match '{self.id}'."
             )
         from formula import validate_formula
-        validate_formula(p.formula, mode="exec")
+        validate_formula(p.formula, mode="exec",
+                         known_funcs=frozenset(self.formula_functions or ()),
+                         attr_roots=PASSIVE_DATA_ROOTS)
+        if p.condition:
+            validate_formula(p.condition, mode="eval",
+                             known_funcs=frozenset(self.formula_functions
+                                                   or ()),
+                             attr_roots=PASSIVE_DATA_ROOTS)
         self.global_passives[p.id] = p
 
     def remove_global_passive(self, pid: str) -> None:
@@ -32841,6 +33767,13 @@ class Match:
             return out
         old, new = norm(old_specs), norm(new_specs)
         ids = sorted(set(old) | set(new))
+
+        def bare(d: Any) -> Any:
+            """A passive's dict without its data (#10): a counter it keeps
+            doesn't make a copy differ from its default."""
+            if isinstance(d, dict) and "data" in d:
+                d = {k: v for k, v in d.items() if k != "data"}
+            return d
         counts = {pid: [0, 0, 0] for pid in ids}  # [put on, taken off, updated]
 
         def changed(passives: Dict[str, Any], getd) -> bool:
@@ -32849,7 +33782,8 @@ class Match:
             for pid in ids:
                 o, n = old.get(pid), new.get(pid)
                 have = passives.get(pid)
-                if o is not None and n is not None and same_value(o, n):
+                if o is not None and n is not None and same_value(
+                        bare(o), bare(n)):
                     continue
                 if have is None:
                     if n is not None:
@@ -32857,12 +33791,19 @@ class Match:
                         counts[pid][0] += 1
                         hit = True
                     continue
-                if o is None or not same_value(getd(have), o):
+                cur = getd(have)
+                if o is None or not same_value(bare(cur), bare(o)):
                     continue        # the unit's own passive under the id
                 if n is None:
                     del passives[pid]
                     counts[pid][1] += 1
                 else:
+                    kept = cur.get("data") if isinstance(cur, dict) else None
+                    n = dict(n)
+                    if kept:
+                        n["data"] = jcopy(kept)
+                    else:
+                        n.pop("data", None)
                     passives[pid] = n
                     counts[pid][2] += 1
                 hit = True
@@ -33278,6 +34219,8 @@ class Match:
             "reaction_queue": jcopy(self.reaction_queue),
             "reaction_seq": self.reaction_seq,
             "reaction_log": jcopy(self.reaction_log),
+            "action_log": jcopy(self.action_log),
+            "end_turn_pending": bool(self.end_turn_pending),
             "own_turn_at": dict(self.own_turn_at),
             "own_turn_counts": {k: list(v) for k, v in
                                 self.own_turn_counts.items()},
@@ -33512,6 +34455,10 @@ class Match:
         rl = d.get("reaction_log")
         m.reaction_log = ([jcopy(r) for r in rl if isinstance(r, dict)]
                           if isinstance(rl, list) else [])
+        al = d.get("action_log")
+        m.action_log = ([jcopy(r) for r in al if isinstance(r, dict)]
+                        if isinstance(al, list) else [])
+        m.end_turn_pending = d.get("end_turn_pending") is True
         ot = d.get("own_turn_at")
         m.own_turn_at = ({str(k): v for k, v in ot.items()
                           if isinstance(v, int) and not isinstance(v, bool)}

@@ -209,6 +209,11 @@ REACT_ORIGIN: "contextvars.ContextVar[Optional[Tuple[int, bool]]]" = \
 # reaction's half runs as its own action, so it names the reacting unit.
 ACTION_ORIGIN: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = \
     contextvars.ContextVar("vtt_action_origin", default=None)
+# Whether the use of the action whose programs run now is logged (#307):
+# {"count": None (the default: logged unless refunded) | True | False},
+# set by count_use(). run_action sets it around its programs.
+ACTION_USE_STATE: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = \
+    contextvars.ContextVar("vtt_action_use_state", default=None)
 
 
 class _RefundWord(str):
@@ -631,10 +636,17 @@ class Action:
     # from the acting unit's anchor that way. Off unless the action holds
     # `direction_target: true`.
     direction_target: bool = False
+    # #516: whether the actor turns toward its target as the action is
+    # used; None = the action_faces_target rule.
+    faces_target: Optional[bool] = None
     # The arg key the words typed after the target without `=` fill
     # (user design): `default_arg: path` lets `!action hero sprint 2 right
     # up` give args.path = "2 right up". None = such words are refused.
     default_arg: Optional[str] = None
+    # #22: the action's cooldown, a number or an expression (self = the
+    # actor) read when it is used; None = no cooldown. What it puts in
+    # `cooldown_left` is the action_cooldown_start_formula rule's.
+    cooldown: Any = None
     # Set when the action is a reaction (it holds a `before` and / or
     # `after` half).
     reaction: Optional["ReactionSpec"] = None
@@ -767,6 +779,17 @@ class Action:
                 direction_target = False
         default_arg = _default_arg_field(raw, target_type, full_path,
                                          problems)
+        cooldown = _cooldown_field(raw, full_path, problems)
+        faces_target: Optional[bool] = None
+        ft = raw.get("faces_target")
+        if isinstance(ft, bool):
+            faces_target = ft
+        elif isinstance(ft, str) and ft.strip().lower() in ("true", "false"):
+            faces_target = ft.strip().lower() == "true"
+        elif ft is not None:
+            problems.append(f"`{full_path}.faces_target` is true or false, "
+                            f"not {ft!r}; the action_faces_target rule "
+                            f"applies.")
         return Action(
             name=name, body=body, description=description,
             target_type=target_type,
@@ -783,8 +806,83 @@ class Action:
             cancelled_action_cost=cancel_cost, reaction=reaction,
             condition=condition, condition_message=condition_message,
             target_condition_message=target_condition_message,
-            list_note=list_note,
+            list_note=list_note, cooldown=cooldown,
+            faces_target=faces_target,
         )
+
+
+def action_faces(match: "Match", action: "Action") -> bool:
+    """Whether `action` turns its actor toward its target (#516): its
+    `faces_target` field, else the action_faces_target rule."""
+    if isinstance(getattr(action, "faces_target", None), bool):
+        return action.faces_target
+    return bool(match.rules.get("action_faces_target", True))
+
+
+def face_action_targets(match: "Match", actor_id: str, target: Any) -> None:
+    """Turn the acting unit toward its target as the action is used (#516):
+    toward each target in turn for a list, so it ends facing the last. A
+    glued part turns its body root. A target on another map, the actor's
+    own body, or a cell at its centre leaves the facing as it is."""
+    e = match.entities.get(actor_id)
+    if e is None:
+        return
+    if e.is_glued_part:
+        e = match.body_root(e)
+    items = target if isinstance(target, list) else [target]
+    for t in items:
+        point = None
+        if isinstance(t, Coord):
+            if t.map is not None and t.map != e.map:
+                continue
+            point = (t.x, t.y)
+        elif isinstance(t, str) and t:
+            u = match.entities.get(t)
+            if u is not None:
+                if u.map != e.map or match.body_root(u).id == e.id:
+                    continue
+                bx, by, tw, th = match.body_box(u)
+                point = (bx + (tw - 1) / 2, by + (th - 1) / 2)
+            else:
+                loc = match.find_corpse(t)
+                if loc is None or getattr(loc[3], "name", None) != e.map:
+                    continue
+                point = (loc[0], loc[1])
+        if point is None:
+            continue
+        d = match.facing_toward(e, point[0], point[1])
+        if d is not None and d != e.facing:
+            match.set_entity_facing(e, d)
+
+
+def _cooldown_field(raw: Dict[str, Any], full_path: str,
+                    problems: List[str]) -> Any:
+    """An action's `cooldown` (#22): a number of at least 0, or an
+    expression read when the action is used; None when absent. A value of
+    another kind is named in `problems` and gives no cooldown."""
+    import math
+    from formula import normalize_body_source
+    v = raw.get("cooldown")
+    if v is None or v == "":
+        return None
+    if isinstance(v, bool):
+        problems.append(f"`{full_path}.cooldown` is a number or an "
+                        f"expression, not {v!r}; the action has no "
+                        f"cooldown.")
+        return None
+    if isinstance(v, (int, float)):
+        if not math.isfinite(v) or v < 0:
+            problems.append(f"`{full_path}.cooldown` is a number of at "
+                            f"least 0, not {v!r}; the action has no "
+                            f"cooldown.")
+            return None
+        return v
+    if isinstance(v, str):
+        return normalize_body_source(v).strip()
+    problems.append(f"`{full_path}.cooldown` is a number or an expression, "
+                    f"not a {type(v).__name__}; the action has no "
+                    f"cooldown.")
+    return None
 
 
 # Words no default_arg can name: `answer=` feeds choose(), and `map=`
@@ -1002,10 +1100,31 @@ def discover_actions(
             chain = _inherit_tags([], holder_dict, base, probs)
             _add_actions(acts, base, chain, probs, out)
     holder = getattr(entity, "id", None)
+    cd_tags = cooldown_tags(rules)
     for acts in out.values():
         for act in acts:
             act.holder = holder
+            if cd_tags and act.cooldown is not None:
+                # #22: the action_cooldown_tags rule's tags, after its own
+                # and inherited ones; ordinary tag words.
+                for t in cd_tags:
+                    if t not in act.tag_sources:
+                        act.tags.append(t)
+                        act.tag_sources[t] = COOLDOWN_TAGS_SOURCE
     return out
+
+
+COOLDOWN_TAGS_SOURCE = "rule action_cooldown_tags"
+
+
+def cooldown_tags(rules: Dict[str, Any]) -> List[str]:
+    """The tags the action_cooldown_tags rule gives every action with a
+    `cooldown` (#22); words that aren't tags are skipped."""
+    raw = rules.get("action_cooldown_tags", "cooldown")
+    try:
+        return normalize_tags(raw) if raw not in (None, "") else []
+    except VTTError:
+        return []
 
 
 def _add_actions(actions_subtree: Dict[str, Any], base_path: str,
@@ -1264,6 +1383,409 @@ def make_source(entity: "Entity", container_path: str) -> Any:
         return StatusSourceProxy(entity,
                                  container_path[len(STATUS_SOURCE_PREFIX):])
     return SourceProxy(entity, container_path)
+
+
+# ----------------------------------------------------------------------
+# An action's own data (this_action, action_get / action_set, #22)
+# ----------------------------------------------------------------------
+
+# A status-granted action keeps the data it writes in the status instance,
+# under action_data.<action>, so each holder counts on its own (the
+# definition, shared by every holder, stays as written).
+STATUS_ACTION_DATA_KEY = "action_data"
+_MISS = object()
+
+
+def _status_action_names(action: "Action") -> Optional[Tuple[str, str]]:
+    """(status, action name) for an action a status grants, else None."""
+    if not action.full_path.startswith(STATUS_SOURCE_PREFIX):
+        return None
+    rest = action.full_path[len(STATUS_SOURCE_PREFIX):]
+    return rest.rsplit(f".{ACTIONS_KEY}.", 1)[0], action.name
+
+
+def _dig(d: Any, path: str) -> Any:
+    for seg in path.split("."):
+        if not isinstance(d, dict) or seg not in d:
+            return _MISS
+        d = d[seg]
+    return d
+
+
+def action_holder(match: "Match", action: "Action") -> Optional["Entity"]:
+    """The unit whose data holds the action (a vehicle for a seat action,
+    the bearer for a status's)."""
+    return match.entities.get(action.holder) if action.holder else None
+
+
+def action_value(match: "Match", action: "Action", key: str,
+                 default: Any = _MISS) -> Any:
+    """The value at `key` (a dotted path) in the action's own dict, read
+    live; for a status's action the instance's action_data first, then
+    the definition's action (at the instance's level). `default` (else
+    _MISS) when it holds nothing there."""
+    holder = action_holder(match, action)
+    if holder is None:
+        return default
+    st = _status_action_names(action)
+    if st is None:
+        got = _dig(holder.vars, f"{action.full_path}.{key}")
+        return default if got is _MISS else got
+    sname, aname = st
+    inst = holder.status.get(sname)
+    if not isinstance(inst, dict):
+        return default
+    got = _dig(inst.get(STATUS_ACTION_DATA_KEY), f"{aname}.{key}")
+    if got is not _MISS:
+        return got
+    acts = match.status_field(inst, sname, "actions")
+    got = _dig(acts, f"{aname}.{key}")
+    return default if got is _MISS else got
+
+
+def action_write(match: "Match", action: "Action", key: str,
+                 value: Any) -> List[str]:
+    """Write `key` (a dotted path) in the action's own dict through the
+    store chokepoints: write_var for an action in a unit's vars, a status
+    change (hooks, lines) for a status's action, whose data goes into the
+    instance. Returns the log lines."""
+    from logic import check_store_path, _own_value
+    holder = action_holder(match, action)
+    if holder is None:
+        raise VTTError(f"the unit holding action `{action.name}` is gone.")
+    check_store_path(key, "action data path")
+    st = _status_action_names(action)
+    if st is None:
+        return holder.write_var(f"{action.full_path}.{key}", value)
+    sname, aname = st
+    inst = holder.status.get(sname)
+    if not isinstance(inst, dict):
+        raise VTTError(f"`{holder.id}` no longer holds status `{sname}`, "
+                       f"which grants action `{aname}`.")
+    before = copy.deepcopy(inst)
+    owned = _own_value(value)
+    cur = inst.setdefault(STATUS_ACTION_DATA_KEY, {})
+    if not isinstance(cur, dict):
+        raise VTTError(f"`{holder.id}.{sname}.{STATUS_ACTION_DATA_KEY}` "
+                       f"isn't a dict.")
+    cur = cur.setdefault(aname, {})
+    if not isinstance(cur, dict):
+        raise VTTError(f"`{holder.id}.{sname}.{STATUS_ACTION_DATA_KEY}."
+                       f"{aname}` isn't a dict.")
+    segs = key.split(".")
+    for seg in segs[:-1]:
+        nxt = cur.setdefault(seg, {})
+        if not isinstance(nxt, dict):
+            raise VTTError(f"`{key}` passes through a value that isn't a "
+                           f"dict in action `{aname}`'s data.")
+        cur = nxt
+    cur[segs[-1]] = owned
+    return match._emit_status_diff(holder.id, sname, before,
+                                   copy.deepcopy(inst))
+
+
+class ActionDataProxy:
+    """`this_action` (#22): the action's own dict, by attribute.
+    `this_action.cooldown_left` reads it; `this_action.hits -= 1` writes
+    through action_write (write_var for an action in vars, the status
+    instance's action_data for a status's action), so var hooks, status
+    hooks and template tracking see it like any write there."""
+
+    __slots__ = ("_match", "_action")
+
+    def __init__(self, match: "Match", action: "Action"):
+        object.__setattr__(self, "_match", match)
+        object.__setattr__(self, "_action", action)
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("_"):
+            raise AttributeError(attr)
+        got = action_value(self._match, self._action, attr)
+        if got is _MISS:
+            raise AttributeError(
+                f"action `{self._action.name}` has no value at '{attr}' "
+                f"(via this_action).")
+        return got
+
+    def __setattr__(self, attr: str, value: Any) -> None:
+        if attr.startswith("_"):
+            object.__setattr__(self, attr, value)
+            return
+        self._match.surface_log(action_write(self._match, self._action,
+                                             attr, value))
+
+    def proxy_get(self, key: str, default: Any = None) -> Any:
+        """get(this_action, key, default)."""
+        got = action_value(self._match, self._action, str(key))
+        return default if got is _MISS else got
+
+
+# ----------------------------------------------------------------------
+# Cooldowns (#22)
+# ----------------------------------------------------------------------
+
+COOLDOWN_LEFT_KEY = "cooldown_left"
+COOLDOWN_STARTED_KEY = "cooldown_started"
+COOLDOWN_WHENS = ("turn_start", "turn_end", "never")
+
+
+def _number(v: Any) -> Optional[float]:
+    import math
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not math.isfinite(v):
+        return None
+    return v
+
+
+def cooldown_left(match: "Match", action: "Action") -> Any:
+    """The turns of cooldown the action has left: its `cooldown_left`
+    when that is a number above 0, else 0."""
+    v = _number(action_value(match, action, COOLDOWN_LEFT_KEY, None))
+    return v if v is not None and v > 0 else 0
+
+
+def _cooldown_eval(match: "Match", src: str, self_id: str,
+                   action: "Action", attr: Dict[str, Any],
+                   what: str) -> float:
+    from formula import FormulaEngine, EvalCtx
+    extras = {"action_name": action.name,
+              "action_tags": list(action.tags),
+              "action_path": action.full_path}
+    bindings = dict(attr)
+    bindings["this_action"] = ActionDataProxy(match, action)
+    try:
+        val = FormulaEngine(match).eval_expression(
+            src, EvalCtx(this=match.current_entity_id(), target=self_id,
+                         extras=extras),
+            attr_bindings=bindings)
+    except Exception as ex:      # noqa: BLE001 - reported to the caller
+        raise VTTError(f"{what} of `{action.name}` failed: {ex}")
+    num = _number(val)
+    if num is None:
+        raise VTTError(f"{what} of `{action.name}` gave {val!r}, not a "
+                       f"number.")
+    return int(num) if float(num).is_integer() else num
+
+
+def start_cooldown(match: "Match", action: "Action", actor_id: str,
+                   extra_ctx: Optional[Dict[str, Any]] = None) -> List[str]:
+    """After a successful use (or a cancelled one that isn't refunded):
+    the action's `cooldown` (a number, or an expression with self = the
+    actor) through the action_cooldown_start_formula rule into
+    `cooldown_left`, and the turn it started into `cooldown_started`.
+    Nothing for an action without a cooldown. A formula that fails or
+    gives no number starts no cooldown and is named in a ⚠️."""
+    if action.cooldown is None or action_holder(match, action) is None:
+        return []
+    try:
+        if isinstance(action.cooldown, str):
+            base = _cooldown_eval(match, action.cooldown, actor_id, action,
+                                  {}, "the cooldown")
+        else:
+            base = action.cooldown
+        rule = str(match.rules.get("action_cooldown_start_formula")
+                   or "cooldown")
+        left = _cooldown_eval(match, rule, actor_id, action,
+                              {"cooldown": base},
+                              "action_cooldown_start_formula")
+    except VTTError as ex:
+        return [match.unit_tag(actor_id) + f"⚠️ {ex} No cooldown started."]
+    log = list(action_write(match, action, COOLDOWN_LEFT_KEY, left))
+    log += action_write(match, action, COOLDOWN_STARTED_KEY,
+                        match.turns_elapsed)
+    return log
+
+
+def cooldown_refusal(match: "Match", action: "Action",
+                     actor_id: str) -> Optional[str]:
+    """The refusal of an action on cooldown (#22), None when it is ready:
+    action_cooldown_message_format filled with the actor's placeholders
+    plus {actor}, {action}, {left}."""
+    from logic import RULES_REGISTRY
+    if action.cooldown is None and action_value(
+            match, action, COOLDOWN_LEFT_KEY, None) is None:
+        return None
+    left = cooldown_left(match, action)
+    if not left:
+        return None
+    fmt = str(match.rules.get("action_cooldown_message_format") or "") \
+        or RULES_REGISTRY["action_cooldown_message_format"]["default"]
+    actor = match.entities.get(actor_id)
+    extra = {"actor": actor_id, "action": action.name, "left": left}
+    if actor is None:
+        return fmt.replace("{action}", action.name).replace(
+            "{left}", str(left))
+    return match.render_unit_message(fmt, actor_id, actor.name, actor.x,
+                                     actor.y, actor.vars,
+                                     actor.part_of or "", extra=extra)
+
+
+def tick_cooldowns(match: "Match", unit_ids: List[str]) -> List[str]:
+    """The cooldowns of the actions `unit_ids` hold count down (#22), at
+    the action_cooldown_when phase of their own turn: each action whose
+    `cooldown_left` is above 0 takes the action_cooldown_tick_formula's
+    value, unless its cooldown started this very turn (so cooldown n is
+    n of the holder's own turns). A vehicle outside the turn order counts
+    its actions down on the turns of the units riding it."""
+    rules = match.rules
+    src = str(rules.get("action_cooldown_tick_formula")
+              or "cooldown_left - 1")
+    log: List[str] = []
+    holders: List[str] = []
+    for uid in unit_ids:
+        if uid not in holders:
+            holders.append(uid)
+        e = match.entities.get(uid)
+        if e is not None and e.is_mounted and e.mounted_on \
+                and e.mounted_on not in match.turn_order \
+                and e.mounted_on not in holders:
+            holders.append(e.mounted_on)
+    for hid in holders:
+        e = match.entities.get(hid)
+        if e is None:
+            continue
+        for acts in discover_actions(e, rules).values():
+            for act in acts:
+                if hid not in match.entities:
+                    return log
+                left = cooldown_left(match, act)
+                if not left:
+                    continue
+                started = action_value(match, act, COOLDOWN_STARTED_KEY,
+                                       None)
+                if started == match.turns_elapsed:
+                    continue
+                try:
+                    new = _cooldown_eval(match, src, hid, act,
+                                         {"cooldown_left": left},
+                                         "action_cooldown_tick_formula")
+                    log += action_write(match, act, COOLDOWN_LEFT_KEY, new)
+                except VTTError as ex:
+                    log.append(match.unit_tag(hid) + f"⚠️ {ex}")
+    return log
+
+
+def find_unit_action(match: "Match", eid: str, name: Any,
+                     path: Any = None, fn: str = "action_get") -> "Action":
+    """The action `name` unit `eid` can use (its own, a status's, its
+    seat's when it rides), narrowed by its full path; refused when none or
+    several match (naming their paths)."""
+    e = match.entities.get(eid)
+    if e is None:
+        raise NotFound(f"{fn}: no unit `{eid}`.")
+    found = discover_actions(e, match.rules)
+    for n, acts in discover_mount_actions(e, match, match.rules).items():
+        found.setdefault(n, []).extend(acts)
+    acts = lookup_action(found, str(name), match.rules)
+    if path is not None:
+        acts = [a for a in acts if a.full_path == str(path)]
+    if not acts:
+        where = f" at `{path}`" if path is not None else ""
+        raise NotFound(f"{fn}: `{eid}` has no action `{name}`{where}.")
+    if len(acts) > 1:
+        raise VTTError(f"{fn}: `{eid}` has several actions `{name}` ("
+                       + ", ".join(f"`{a.full_path}`" for a in acts)
+                       + "); name one with path=.")
+    return acts[0]
+
+
+# ----------------------------------------------------------------------
+# The action use log (#307)
+# ----------------------------------------------------------------------
+
+# How many uses the match keeps (Match.action_log), newest last.
+ACTION_LOG_MAX = 2000
+ACTION_SINCE_WORDS = ("own_turn", "turn", "round", "ever")
+
+
+def record_action_use(match: "Match", unit: str, name: str, path: str,
+                      tags: Any, outcome: str) -> None:
+    """One use of an action by `unit` (the unit the command named: a rider
+    for its seat's action) into the match's log; `outcome` used (it ran),
+    cancelled (reactions cancelled it and it wasn't refunded) or added
+    (actions_used_add)."""
+    match.action_log.append({
+        "unit": unit, "name": name, "path": path,
+        "tags": [str(t) for t in (tags or [])],
+        "turn": match.turns_elapsed, "round": int(match.round_number),
+        "outcome": outcome,
+    })
+    if len(match.action_log) > ACTION_LOG_MAX:
+        del match.action_log[:len(match.action_log) - ACTION_LOG_MAX]
+
+
+def action_uses(match: "Match", eid: str, since: Any = "own_turn",
+                tag: Any = None, name: Any = None, path: Any = None,
+                fn: str = "actions_used") -> List[Dict[str, Any]]:
+    """The log entries of `eid`'s uses since a point, oldest first:
+    `own_turn` (since its own latest turn began; every one before its
+    first turn), `turn`, `round` (refused under ATB) or `ever`, narrowed by
+    a tag filter, an action name and a full action path."""
+    since = str(since)
+    if since not in ACTION_SINCE_WORDS:
+        raise VTTError(f"{fn}(since=): one of "
+                       f"{', '.join(ACTION_SINCE_WORDS)}, not {since!r}.")
+    if since == "round" and bool(match.rules.get("atb_enabled", False)):
+        raise VTTError(f"{fn}(since='round'): ATB has no rounds; use "
+                       f"'turn', 'own_turn' or 'ever'.")
+    if tag is not None:
+        try:
+            check_tag_filter(tag)
+        except VTTError as ex:
+            raise VTTError(f"{fn}(tag=): {ex}")
+    start = match.own_turn_at.get(eid, 0)
+    out: List[Dict[str, Any]] = []
+    for r in match.action_log:
+        if r.get("unit") != eid:
+            continue
+        if since == "own_turn" and int(r.get("turn", 0)) < start:
+            continue
+        if since == "turn" and int(r.get("turn", 0)) != match.turns_elapsed:
+            continue
+        if since == "round" and int(r.get("round", 0)) != int(
+                match.round_number):
+            continue
+        if name is not None and r.get("name") != str(name):
+            continue
+        if path is not None and r.get("path") != str(path):
+            continue
+        if tag is not None and not tag_filter_matches(r.get("tags") or [],
+                                                      tag):
+            continue
+        out.append(r)
+    return out
+
+
+def remove_action_use(match: "Match", eid: str, name: Any = None,
+                      tag: Any = None, path: Any = None) -> bool:
+    """Take the newest use of `eid` matching the filters out of the log
+    (actions_used_remove). True when one went."""
+    if tag is not None:
+        try:
+            check_tag_filter(tag)
+        except VTTError as ex:
+            raise VTTError(f"actions_used_remove(tag=): {ex}")
+    for i in range(len(match.action_log) - 1, -1, -1):
+        r = match.action_log[i]
+        if r.get("unit") != eid:
+            continue
+        if name is not None and r.get("name") != str(name):
+            continue
+        if path is not None and r.get("path") != str(path):
+            continue
+        if tag is not None and not tag_filter_matches(r.get("tags") or [],
+                                                      tag):
+            continue
+        del match.action_log[i]
+        return True
+    return False
+
+
+def use_unit(actor_id: str, extra_ctx: Optional[Dict[str, Any]]) -> str:
+    """The unit a use is recorded on: the unit the command named (a rider
+    using its seat's action, whichever unit mount_action_actor makes act)."""
+    rider = (extra_ctx or {}).get("rider")
+    return rider if isinstance(rider, str) and rider else actor_id
 
 
 # The partial templates whose on_give is running: a give of one of them
@@ -1935,6 +2457,13 @@ async def run_action(
     fail_out: Optional[Dict[str, Any]] = None,
     target_out: Optional[Dict[str, Any]] = None,
     quiet_fail: bool = False,
+    # #307: `use_state` {"count": None | bool}, what count_use() set (an
+    # exchange carries it from the prepare's run to the body's);
+    # `reaction_half`: a reaction's half, which the action log doesn't
+    # record (reactions_used does) but whose first half starts the
+    # reaction's cooldown.
+    use_state: Optional[Dict[str, Any]] = None,
+    reaction_half: bool = False,
 ) -> Tuple[bool, Optional[str]]:
     """Execute an action body transactionally.
 
@@ -2210,6 +2739,7 @@ async def run_action(
         "reaction_args": ArgsProxy({}),
         "incoming_of": _no_window,
         "redirect": _no_window,
+        "this_action": ActionDataProxy(match, action),
     }
     if extra_bindings:
         bindings.update(extra_bindings)
@@ -2266,6 +2796,13 @@ async def run_action(
                 action_condition_text(action, actor_id, match, target,
                                       err_c), reason="condition"))
 
+    # An action on cooldown (#22) is refused before anything runs. A
+    # reaction's halves are judged when it is offered and picked.
+    if not skip_checks and not reaction_half:
+        cd_msg = cooldown_refusal(match, action, actor_id)
+        if cd_msg is not None:
+            return _finish_action_fail(ActionFail(cd_msg, reason="cooldown"))
+
     # Statuses that forbid the action, or make its targets immune (#234),
     # before the body runs; an immune unit in a list target is dropped.
     refusal = None if skip_checks else _restriction_refusal(
@@ -2289,6 +2826,11 @@ async def run_action(
     # The teams that see the actor as it begins: they see the action used
     # (recorded on success, below).
     seers = match.teams_seeing(actor_id)
+    # #516: the actor turns toward its target as the action is used (each
+    # attempt, so a choice replay turns it again; a failure rolls it back).
+    # A resolving body (skip_checks) and a reaction's halves don't.
+    faces = not skip_checks and not reaction_half \
+        and action.target_type != "none" and action_faces(match, action)
     body_locals: Dict[str, Any] = {}
     match._action_depth += 1
     try:
@@ -2350,7 +2892,13 @@ async def run_action(
             else actor_id
         actor_tag_at_start = match.unit_tag(actor_id)
         actor_gone_stop = False
+        if use_state is None:
+            use_state = {}
+        use_at_start = use_state.get("count")
         while True:
+            # Each attempt (a choice replay) starts from what count_use()
+            # said before the run.
+            use_state["count"] = use_at_start
             if is_top_level:
                 match._choice_cursor = 0
                 match._summon_count = summon_at_start
@@ -2376,7 +2924,10 @@ async def run_action(
                 # attempt's go with it.
                 dice_rolls = []
                 dice_token = DICE_LOG.set(dice_rolls)
+                use_token = ACTION_USE_STATE.set(use_state)
                 try:
+                    if faces:
+                        face_action_targets(match, actor_id, target)
                     carried: Dict[str, Any] = dict(preset_locals or {})
                     for kind, src in programs:
                         out_locals: Dict[str, Any] = {}
@@ -2400,6 +2951,7 @@ async def run_action(
                                 body_out.clear()
                                 body_out.update(out_locals)
                 finally:
+                    ACTION_USE_STATE.reset(use_token)
                     DICE_LOG.reset(dice_token)
                     ACTION_ORIGIN.reset(origin_token)
                     VAR_READER.reset(reader_token)
@@ -2539,6 +3091,13 @@ async def run_action(
                     and len(paths) < ACTIONS_USED_MAX:
                 paths.append(action.full_path)
                 holder.mark_changed()
+    # The use log (#307): a reaction's half is counted by reactions_used;
+    # count_use(False) keeps the use out. Then the action's cooldown (#22)
+    # starts, on the reaction's first half too.
+    if not reaction_half and use_state.get("count") is not False:
+        record_action_use(match, use_unit(actor_id, extra_ctx), action.name,
+                          action.full_path, action.tags, "used")
+    match.surface_log(start_cooldown(match, action, actor_id, extra_ctx))
     # Successful completion. Fire the on_action_used hook AFTER the
     # body's writes have settled (so a passive observing this hook
     # sees post-action state).
@@ -2787,7 +3346,8 @@ def action_condition_ok(action: Action, actor_id: str, match: "Match", *,
                     extras=extras),
             attr_bindings={"source": make_source(actor,
                                                  action.container_path),
-                           "args": ArgsProxy(dict(args or {}))})
+                           "args": ArgsProxy(dict(args or {})),
+                           "this_action": ActionDataProxy(match, action)})
         return bool(ok), ""
     except Exception as ex:      # noqa: BLE001 - reported, not raised
         return False, str(ex)
@@ -2847,7 +3407,8 @@ def action_list_note(action: Action, actor_id: str, match: "Match", *,
                          extras=extras),
             attr_bindings={"source": make_source(actor,
                                                  action.container_path),
-                           "args": ArgsProxy({})})
+                           "args": ArgsProxy({}),
+                           "this_action": ActionDataProxy(match, action)})
     except Exception as ex:      # noqa: BLE001 - shown as (note failed)
         return None, str(ex) or type(ex).__name__
     finally:
@@ -2894,7 +3455,8 @@ def target_condition_ok(action: Action, actor_id: str, tid: Any,
             EvalCtx(this=match.current_entity_id(), target=actor_id,
                     extras={"target": tid, "actor": actor_id,
                             "action_name": action.name,
-                            "action_tags": list(action.tags)}))
+                            "action_tags": list(action.tags)}),
+            attr_bindings={"this_action": ActionDataProxy(match, action)})
         return bool(ok), ""
     except Exception as ex:      # noqa: BLE001 - reported, not raised
         return False, str(ex)

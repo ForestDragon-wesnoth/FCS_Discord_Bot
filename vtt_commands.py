@@ -2,7 +2,7 @@
 # vtt_commands.py
 from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
-from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem
+from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
 from storage import storage_of, valid_id, fmt_bytes, server_label_file
@@ -934,6 +934,7 @@ class CommandRegistry:
             finally:
                 READ_ONLY_EVAL.reset(read_token)
             await _close_unanswered_window(ctx, mgr, name, args)
+            await _settle_end_turn(ctx, mgr)
         except VTTError as e:
             # Inside a batch / macro / sweep / action nobody can be asked:
             # a near-miss name is named in the refusal (W20).
@@ -1597,6 +1598,7 @@ class CommandRegistry:
             finally:
                 READ_ONLY_EVAL.reset(read_token)
             await _close_unanswered_window(ctx, mgr, name, args)
+            await _settle_end_turn(ctx, mgr)
         except VTTError as e:
             await _refuse_with_suggestions(ctx, mgr, name, args, e,
                                            offer=_RUN_DEPTH.get() <= 1)
@@ -1756,6 +1758,8 @@ class CommandRegistry:
                 if getattr(wm, "_watchers_fired", 0) != fired:
                     try:
                         await _close_unanswered_window(ctx, mgr, name, args)
+                        # A watcher's effect may have called end_turn().
+                        await _settle_end_turn(ctx, mgr)
                     except VTTError as e:
                         await ctx.send(f"❌ {e}")
             finally:
@@ -2246,6 +2250,64 @@ _SNAPSHOT_SUBS = frozenset({("turn", "set"), ("turn", "grant"),
 # doesn't serialize it around them.
 _JOURNAL_READS = frozenset({"assert", "dist", "dry", "find", "pending",
                             "roll", "simulate", "whoami"})
+
+
+def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
+    """Advance the turn (`!turn next`, end_turn()) and the reply: the
+    turn-end / round lines and hook output first, whose turn it now is
+    last."""
+    eid, fire_log = m.next_turn()
+    # Output of the changes the turn's hooks made through formulas goes
+    # with the hook lines, ahead of whose turn it now is.
+    fire_log = list(fire_log) + _take_formula_log()
+    if not eid:
+        if not fire_log:
+            return _no_turn_order_text(ctx, m)
+        # The transition ran (hooks fired, units may have died on their
+        # turn start) and left no one to take the turn.
+        return "No one is left to take a turn.\n" + "\n".join(fire_log)
+    e = m.entities.get(eid)
+    pov = _query_pov(ctx, m)
+    if e is None:
+        # Its own turn-start effects (a lethal DoT tick, an on_turn_start
+        # hook) removed it before the reply was built.
+        out = (f"`{eid}`'s turn began, and it was removed by its "
+               f"turn-start effects.")
+        if fire_log:
+            out += "\n" + "\n".join(fire_log)
+        return out
+    now = _turn_now_line(m, pov, eid)
+    lines = list(fire_log) + ([now] if now else [])
+    return "\n".join(lines) if lines else "✅"
+
+
+async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager) -> None:
+    """end_turn() (#391): after a command, or a batch / macro / sweep line,
+    the channel match's pending request passes the turn, once no action is
+    running and no reaction exchange waits. A turn change whose hooks call
+    end_turn() again passes the turn again, at most once per unit in the
+    turn order (and once more) per command, then a ⚠️ drops the rest."""
+    mid = mgr.active_by_channel.get(ctx.channel_key)
+    m = mgr.matches.get(mid) if mid is not None else None
+    if m is None or not m.end_turn_pending \
+            or getattr(m, "_action_depth", 0) > 0 \
+            or m.reaction_stack or m.reaction_queue:
+        return
+    bound = len(m.turn_order) + 1
+    passes = 0
+    while m.end_turn_pending:
+        if passes >= bound:
+            m.end_turn_pending = False
+            await ctx.send(f"⚠️ end_turn() asked again while the turn "
+                           f"passed, {passes} times in one command: the "
+                           f"rest is dropped.")
+            return
+        m.end_turn_pending = False
+        passes += 1
+        await ctx.send("⏭ end_turn():\n" + _turn_next_text(ctx, m))
+        m = mgr.matches.get(mid)
+        if m is None or m.reaction_stack or m.reaction_queue:
+            return
 
 
 async def _close_unanswered_window(ctx: ReplyContext, mgr: MatchManager,
@@ -2926,7 +2988,8 @@ _UNCHANGED = object()
 
 HELD_PASSIVE_USAGE = ('add <passive_id> <when> [target=PATH] '
                       '[scope=exact|children|deep] [priority=<n>] '
-                      '[extra_turns=on|off] "<formula>" | remove <passive_id> '
+                      '[extra_turns=on|off] [condition=<expr>] "<formula>" '
+                      '| remove <passive_id> '
                       '| list | clear')
 
 
@@ -2977,15 +3040,14 @@ def edit_held_passives(words: List[str], bundle: Any, what: str,
     if len(words) < 4:
         raise VTTError(f"Usage: `{usage}`.")
     pid, when = words[1], ",".join(passive_hooks(words[2].lower()))
-    target, scope, prio, xturns, rest = _passive_opts(words[3:])
+    target, scope, prio, xturns, cond, rest = _passive_opts(words[3:])
     formula = normalize_body_source(" ".join(rest).strip())
     if not formula:
         raise VTTError("Passive formula cannot be empty.")
-    try:
-        validate_program(formula, known_funcs=frozenset(known_funcs))
-    except FormulaError as ex:
-        raise VTTError(f"Invalid passive formula: {ex}")
+    _check_passive_formulas(formula, cond, known_funcs)
     rec: Dict[str, Any] = {"when": when, "formula": formula}
+    if cond:
+        rec["condition"] = cond
     if target:
         rec["target"] = target
     if scope != "deep":
@@ -4389,9 +4451,14 @@ def _entity_dump(e: Entity) -> str:
     if e.passives:
         parts.append("**passives:**")
         for pid, p in e.passives.items():
-            parts.append(f"- `{pid}` ({p.when}): `{formula_text(p.formula)}`")
+            parts.append(f"- `{pid}` ({p.when}{_priority_text(p)}): "
+                         f"`{formula_text(p.formula)}`")
     else:
         parts.append("**passives:** (none)")
+    if e.passive_data:
+        # #10: what passives that fired on it keep for it.
+        parts.append("**passive data (this_passive_unit):**")
+        parts.append(f"```json\n{json.dumps(e.passive_data, indent=2, sort_keys=True)}\n```")
     # Body parts attached to this entity (locational damage).
     m = getattr(e, "_match", None)
     body = m.entity_parts(e.id) if m is not None else []
@@ -4725,6 +4792,12 @@ def _parse_scalar(token: str):
         return True
     if token == "false":
         return False
+    # An empty container: a place for marks a formula fills later (the
+    # per-turn scratch vars, #243: `!defvar add this_turn {}`).
+    if token == "{}":
+        return {}
+    if token == "[]":
+        return []
     try:
         return int(token, 10)
     except ValueError:
@@ -4766,10 +4839,16 @@ def _passive_opts(tokens: List[str]):
     one is the formula (`x=1`), and a mistyped option is refused, since it
     would otherwise start the formula and fail as a bare "Syntax error"."""
     target, scope, prio, xturns = "", "deep", 0, None
+    cond = ""
     rest = list(tokens)
-    while len(rest) > 1 and re.fullmatch(r"[A-Za-z_]\w*=\S*", rest[0]):
+    while len(rest) > 1 and (re.fullmatch(r"[A-Za-z_]\w*=\S*", rest[0])
+                             or rest[0].startswith("condition=")):
         key, _, val = rest.pop(0).partition("=")
-        if key == "target":
+        if key == "condition":
+            # #461: an expression read before the formula (quoted when it
+            # holds spaces).
+            cond = normalize_body_source(val).strip()
+        elif key == "target":
             target = val
         elif key == "scope":
             scope = val.lower()
@@ -4779,8 +4858,90 @@ def _passive_opts(tokens: List[str]):
             xturns = _extra_turns_word(val, "extra_turns=")
         else:
             raise VTTError(f"Unknown option `{key}=` (it takes: `target=`, "
-                           f"`scope=`, `priority=`, `extra_turns=`).")
-    return target, scope, prio, xturns, rest
+                           f"`scope=`, `priority=`, `extra_turns=`, "
+                           f"`condition=`).")
+    return target, scope, prio, xturns, cond, rest
+
+
+def _check_passive_formulas(formula: str, condition: str,
+                            known: Any) -> None:
+    """A passive's formula (a program) and condition (an expression), both
+    reading this_passive / this_passive_unit (#10, #461); refused with
+    the reason when either can't run."""
+    roots = PASSIVE_DATA_ROOTS
+    try:
+        validate_program(formula, known_funcs=frozenset(known),
+                         attr_roots=roots)
+    except FormulaError as ex:
+        raise VTTError(f"Invalid passive formula: {ex}")
+    if condition:
+        try:
+            validate_formula(condition, mode="eval",
+                             known_funcs=frozenset(known),
+                             known_params=roots, attr_roots=roots)
+        except FormulaError as ex:
+            raise VTTError(f"Invalid passive condition: {ex}")
+
+
+def _passive_field_edit(sub: str, p: Any, words: List[str], label: str,
+                        known: Any) -> Tuple[bool, str]:
+    """`condition` (#461) and `data` (#10) of a passive, shared by every
+    passive table: (changed, reply). `condition` alone shows it, `-`
+    clears it; `data` alone shows the dict, `data <path>` one value,
+    `data <path> <value>` writes it (a JSON list / dict, or a word read as
+    `!ent set_var` reads it), `data <path> -` deletes it."""
+    if sub == "condition":
+        if not words:
+            return False, (f"{label} condition: "
+                           + (f"`{formula_text(p.condition)}`"
+                              if p.condition else "(none: it always runs)"))
+        src = normalize_body_source(" ".join(words)).strip()
+        if src == "-":
+            p.condition = ""
+            return True, f"{label} runs whenever its hook fires (no condition)."
+        _check_passive_formulas(p.formula, src, known)
+        p.condition = src
+        return True, f"{label} condition = `{src}`."
+    if not words:
+        if not p.data:
+            return False, f"{label} holds no data."
+        return False, (f"{label} data:\n```json\n"
+                       + json.dumps(p.data, indent=2, ensure_ascii=False)
+                       + "\n```")
+    path = words[0]
+    check_store_path(path, "data path")
+    if len(words) == 1:
+        try:
+            got = _get_path(p.data, path)
+        except FormulaError:
+            raise NotFound(f"{label} has no data at `{path}`.")
+        return False, f"{label} data `{path}` = {json.dumps(got)}"
+    raw = " ".join(words[1:])
+    segs = path.split(".")
+    if raw == "-":
+        cur: Any = p.data
+        for seg in segs[:-1]:
+            cur = cur.get(seg) if isinstance(cur, dict) else None
+        if not isinstance(cur, dict) or segs[-1] not in cur:
+            raise NotFound(f"{label} has no data at `{path}`.")
+        del cur[segs[-1]]
+        return True, f"Deleted {label} data `{path}`."
+    if raw[:1] in ("[", "{"):
+        try:
+            value = json.loads(raw)
+        except ValueError as ex:
+            raise VTTError(f"`{raw}` isn't JSON: {ex}")
+    else:
+        value = _parse_scalar(raw)
+    cur = p.data
+    for seg in segs[:-1]:
+        nxt = cur.setdefault(seg, {})
+        if not isinstance(nxt, dict):
+            raise VTTError(f"`{path}` passes through a value that isn't a "
+                           f"dict.")
+        cur = nxt
+    cur[segs[-1]] = _own_value(value)
+    return True, f"{label} data `{path}` = {json.dumps(cur[segs[-1]])}"
 
 
 def _extra_turns_word(word: str, what: str) -> Optional[bool]:
@@ -4812,6 +4973,12 @@ def _priority_text(p) -> str:
     if fx is not None:
         names = [k or "1" for k, _r in sprite_effect_items(fx)]
         out += f" sprite effects {', '.join(names) or 'none'}"
+    cond = getattr(p, "condition", "")
+    if cond:
+        out += f" if `{formula_text(cond)}`"
+    data = getattr(p, "data", None)
+    if data:
+        out += " data " + json.dumps(data, ensure_ascii=False)[:200]
     return out
 
 
@@ -13388,6 +13555,13 @@ def _system_diff(ctx: ReplyContext, mgr: MatchManager, a: Any,
     return "\n".join(out)
 
 
+# Expression rules whose names are bound by attribute (formula.
+# RULE_ATTR_ROOTS) and that run as expressions, not as action programs.
+_ATTR_EXPRESSION_RULES = frozenset({"action_cooldown_start_formula",
+                                    "action_cooldown_tick_formula",
+                                    "lifetime_tick_formula"})
+
+
 def _lint_one(src: Any, mode: str, known: frozenset,
               params: frozenset = frozenset(),
               action_mode: bool = False) -> Optional[str]:
@@ -13396,7 +13570,10 @@ def _lint_one(src: Any, mode: str, known: frozenset,
     if not isinstance(src, str) or not src.strip():
         return None
     try:
-        if action_mode:
+        if action_mode == "attr":
+            validate_formula(src, mode=mode, known_funcs=known,
+                             known_params=params, attr_roots=params)
+        elif action_mode:
             validate_program(src, known_funcs=known, action_mode=True,
                              known_params=params)
         else:
@@ -13456,9 +13633,19 @@ def _status_passive_slots(sname: str, sdef: Any):
     for where, bundle in places:
         for pid, rec in sorted((bundle if isinstance(bundle, dict)
                                 else {}).items()):
-            f = rec.get("formula") if isinstance(rec, dict) else None
-            yield (f"status `{sname}` {where}passive `{pid}`", f, "exec",
-                   frozenset(), False)
+            rec = rec if isinstance(rec, dict) else {}
+            yield from _passive_slots(f"status `{sname}` {where}passive "
+                                      f"`{pid}`", rec.get("formula"),
+                                      rec.get("condition"))
+
+
+def _passive_slots(where: str, formula: Any, condition: Any):
+    """Lint slots of one passive: its formula and its condition (#461),
+    both reading this_passive / this_passive_unit (#10)."""
+    yield where, formula, "exec", PASSIVE_DATA_ROOTS, "attr"
+    if isinstance(condition, str) and condition.strip():
+        yield (f"{where} condition", condition, "eval", PASSIVE_DATA_ROOTS,
+               "attr")
 
 
 def _action_slots(where: str, act: Any):
@@ -13501,14 +13688,16 @@ def _match_formula_slots(m: Match):
         yield (f"function `{fname}`", fn.body, "exec", frozenset(fn.params),
                False)
     for pid, p in sorted(m.global_passives.items()):
-        yield f"global passive `{pid}`", p.formula, "exec", frozenset(), False
+        yield from _passive_slots(f"global passive `{pid}`", p.formula,
+                                  p.condition)
     for team, ps in sorted(m.team_passives.items()):
         for pid, p in sorted(ps.items()):
-            yield (f"team `{team}` passive `{pid}`", p.formula, "exec",
-                   frozenset(), False)
+            yield from _passive_slots(f"team `{team}` passive `{pid}`",
+                                      p.formula, p.condition)
     for eid, e in sorted(m.entities.items()):
         for pid, p in sorted(e.passives.items()):
-            yield f"`{eid}` passive `{pid}`", p.formula, "exec", frozenset(), False
+            yield from _passive_slots(f"`{eid}` passive `{pid}`",
+                                      p.formula, p.condition)
         for _aname, acts in sorted(discover_actions(e, m.rules).items()):
             for act in acts:
                 yield from _action_slots(f"`{eid}` action `{act.full_path}`",
@@ -13543,8 +13732,9 @@ def _match_formula_slots(m: Match):
     for eid, e in sorted(m.entities.items()):
         for src, pid, spec, problem, sname in m.held_passive_entries(e):
             if sname is None and isinstance(spec, dict):
-                yield (f"`{eid}` passive `{pid}` (`{src}`)",
-                       spec.get("formula"), "exec", frozenset(), False)
+                yield from _passive_slots(f"`{eid}` passive `{pid}` "
+                                          f"(`{src}`)", spec.get("formula"),
+                                          spec.get("condition"))
     for sname, sdef in sorted(m.status_definitions.items()):
         yield f"status `{sname}` tick", sdef.get("tick"), "exec", frozenset(), False
         hooks = sdef.get("hooks")
@@ -13675,13 +13865,20 @@ def _system_formula_slots(rule_value: Callable[[str], Any],
             # A rule read with attribute roots (the action list note's
             # `source`) lints as an action's program does.
             from formula import RULE_ATTR_ROOTS
+            if k in _ATTR_EXPRESSION_RULES:
+                # Read as an expression with names bound by attribute
+                # (the cooldown rules' `cooldown`, `this_action`, #22).
+                yield (f"rule `{k}`", rule_value(k), "eval",
+                       RULE_ATTR_ROOTS[k], "attr")
+                continue
             yield (f"rule `{k}`", rule_value(k),
                    "exec" if mode != "expression" or k in RULE_ATTR_ROOTS
                    else "eval", frozenset(), k in RULE_ATTR_ROOTS)
     for spec in rule_value("default_entity_passives") or []:
         if isinstance(spec, dict):
-            yield (f"default passive `{spec.get('id')}`", spec.get("formula"),
-                   "exec", frozenset(), False)
+            yield from _passive_slots(f"default passive `{spec.get('id')}`",
+                                      spec.get("formula"),
+                                      spec.get("condition"))
     for tname, tdef in sorted(_dict(library("tile_templates")).items()):
         tdef = _dict(tdef)
         for when, src in sorted(_dict(tdef.get("hooks")).items()):
@@ -15204,7 +15401,7 @@ registry.annotate_sub(
     "system", "defpassive",
     usage=("!system defpassive <add <system> <id> <when> [target=PATH] "
            "[scope=exact|children|deep] [priority=<n>] "
-           "[extra_turns=on|off] <formula ...> | remove <system> <id> | "
+           "[extra_turns=on|off] [condition=<expr>] <formula ...> | remove <system> <id> | "
            "extra_turns <system> <id> <on|off|default> | "
            "enable <system> <id|all> | disable <system> <id|all> | "
            "priority <system> <id> <n> | list <system> | hooks <system>>"),
@@ -17746,32 +17943,7 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(out)
     sub = args[0].lower()
     if sub == "next":
-        eid, fire_log = m.next_turn()
-        # Output of the changes the turn's hooks made through formulas goes
-        # with the hook lines, ahead of whose turn it now is.
-        fire_log = list(fire_log) + _take_formula_log()
-        if not eid:
-            if not fire_log:
-                return await ctx.send(_no_turn_order_text(ctx, m))
-            # The transition ran (hooks fired, units may have died on their
-            # turn start) and left no one to take the turn.
-            return await ctx.send("No one is left to take a turn.\n"
-                                  + "\n".join(fire_log))
-        e = m.entities.get(eid)
-        pov = _query_pov(ctx, m)
-        if e is None:
-            # Its own turn-start effects (a lethal DoT tick, an on_turn_start
-            # hook) removed it before the reply was built.
-            out = (f"`{eid}`'s turn began, and it was removed by its "
-                   f"turn-start effects.")
-            if fire_log:
-                out += "\n" + "\n".join(fire_log)
-            return await ctx.send(out)
-        now = _turn_now_line(m, pov, eid)
-        # In the order things happened: the turn-end / round lines and hook
-        # output first, whose turn it now is last.
-        lines = list(fire_log) + ([now] if now else [])
-        return await ctx.send("\n".join(lines) if lines else "✅")
+        return await ctx.send(_turn_next_text(ctx, m))
     if sub == "forecast":
         return await ctx.send(_turn_forecast_text(ctx, m, args[1:]))
     if sub == "why":
@@ -24187,7 +24359,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
     if sub == "add":
         # Syntax:
-        #   !passive add <eid> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] "<formula>"
+        #   !passive add <eid> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] "<formula>"
         #
         # target/scope are optional and only meaningful for var hooks
         # (on_var_*). For other hooks they're stored but ignored at fire time.
@@ -24205,7 +24377,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # the formula. Named args may appear in any order but must all
         # come before any formula content so simple cases stay terse
         # (`!pas add ... <formula>` without typing target=/scope=).
-        target_val, scope_val, prio, xturns, formula_parts = _passive_opts(args[4:])
+        target_val, scope_val, prio, xturns, cond, formula_parts = _passive_opts(args[4:])
         # Translate `\n`/`\t` so a multi-line body typed at the CLI
         # (where shlex preserves literal backslash-n) compiles. See
         # formula.normalize_body_source.
@@ -24214,10 +24386,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if not formula:
             raise VTTError("Passive formula cannot be empty.")
         when = ",".join(passive_hooks(when))
-        try:
-            validate_program(formula, known_funcs=frozenset(m.formula_functions.keys()))
-        except FormulaError as ex:
-            raise VTTError(f"Invalid passive formula: {ex}")
+        _check_passive_formulas(formula, cond, frozenset(m.formula_functions.keys()))
         e = m.entities[eid]
         if pid in e.passives:
             raise DuplicateId(f"Passive '{pid}' already exists on entity '{eid}'.")
@@ -24226,7 +24395,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         e.passives[pid] = Passive(
             id=pid, when=when, formula=formula,
             target=target_val, scope=scope_val, priority=prio,
-            extra_turns=xturns,
+            extra_turns=xturns, condition=cond,
         )
         e.mark_changed()
         # Mention target/scope in the ack only for var hooks where they apply
@@ -24287,6 +24456,28 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         reply = _toggle_passives(e.passives, args[2], sub == "enable",
                                  f"`{eid}`")
         e.mark_changed()
+        return await ctx.send(reply)
+
+    if sub in ("condition", "data"):
+        # #461 / #10: a passive's condition and its own data.
+        if await return_help_if_not_enough_args(ctx, args, 3, "passive", sub):
+            return
+        eid = _resolve_eid(m, args[1])
+        if eid not in m.entities:
+            raise NotFound(f"Entity '{eid}' not found.")
+        p = m.entities[eid].passives.get(args[2])
+        if p is None:
+            held = [src for src, hid, *_ in m.held_passive_entries(
+                m.entities[eid]) if hid == args[2]]
+            if held:
+                raise VTTError(f"`{args[2]}` is held by {held[0]}: set its "
+                               f"`{sub}` in its record there.")
+            raise NotFound(f"Passive '{args[2]}' not found on entity '{eid}'.")
+        changed, reply = _passive_field_edit(
+            sub, p, args[3:], f"Passive `{eid}.{p.id}`",
+            m.formula_functions.keys())
+        if changed:
+            m.entities[eid].mark_changed()
         return await ctx.send(reply)
 
     if sub == "extra_turns":
@@ -24406,7 +24597,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 registry.annotate_sub(
     "passive", "add",
-    usage='!passive add <entity_id> <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] "<formula>"',
+    usage='!passive add <entity_id> <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] "<formula>"',
     desc=(
         "Attach a passive to an entity. <when> must be one of the hook names "
         "(see `!passive hooks`), or several joined by commas "
@@ -24423,6 +24614,16 @@ registry.annotate_sub(
         "extra_turns=on|off decides whether an on_turn_* passive fires on "
         "extra turns (#224; default: the extra_turn_passives rule)."
     ),
+)
+registry.annotate_sub(
+    "passive", "condition",
+    usage="!passive condition <entity_id> <passive_id> [<expression ...> | -]",
+    desc="#461: an expression read before the passive's formula, with the same bindings (this_passive and this_passive_unit too); false skips the run without a line. No expression shows it, `-` clears it." + '',
+)
+registry.annotate_sub(
+    "passive", "data",
+    usage="!passive data <entity_id> <passive_id> [<path> [<value ...> | -]]",
+    desc="#10: the passive's own data (`this_passive` in its formulas, passive_get / passive_set), shared by every unit it fires on; the data it keeps per unit is `this_passive_unit`. No path shows the data, a path alone one value, `<path> <value>` writes it (a JSON list / dict, or a word as `!ent set_var` reads it), `<path> -` deletes it." + '',
 )
 registry.annotate_sub(
     "passive", "extra_turns",
@@ -24507,7 +24708,7 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
     if sub == "add":
         # Syntax:
-        #   !gpassive add <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] "<formula>"
+        #   !gpassive add <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] "<formula>"
         #
         # See passive_cmd `add` for the rationale on the named-arg parsing.
         # Globals follow the same per-entity iteration model — for var hooks,
@@ -24518,23 +24719,20 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         pid = args[1]
         when = args[2].lower()
 
-        target_val, scope_val, prio, xturns, formula_parts = _passive_opts(args[3:])
+        target_val, scope_val, prio, xturns, cond, formula_parts = _passive_opts(args[3:])
         # Same `\n`/`\t` normalization as entity-scoped !passive add.
         formula = normalize_body_source(" ".join(formula_parts).strip())
 
         if not formula:
             raise VTTError("Passive formula cannot be empty.")
         when = ",".join(passive_hooks(when))
-        try:
-            validate_program(formula, known_funcs=frozenset(m.formula_functions.keys()))
-        except FormulaError as ex:
-            raise VTTError(f"Invalid passive formula: {ex}")
+        _check_passive_formulas(formula, cond, frozenset(m.formula_functions.keys()))
         if pid in m.global_passives:
             raise DuplicateId(f"Global passive '{pid}' already exists.")
         m.global_passives[pid] = Passive(
             id=pid, when=when, formula=formula,
             target=target_val, scope=scope_val, priority=prio,
-            extra_turns=xturns,
+            extra_turns=xturns, condition=cond,
         )
         scope_note = ""
         if any(h in PATH_HOOKS for h in when.split(",")):
@@ -24573,6 +24771,17 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _check_tail(args, 2, (), f"!gpassive {sub} <passive_id|all>")
         return await ctx.send(_toggle_passives(
             m.global_passives, args[1], sub == "enable", "the match (global)"))
+
+    if sub in ("condition", "data"):
+        if await return_help_if_not_enough_args(ctx, args, 2, "gpassive", sub):
+            return
+        p = m.global_passives.get(args[1])
+        if p is None:
+            raise NotFound(f"Global passive '{args[1]}' not found.")
+        _c, reply = _passive_field_edit(sub, p, args[2:],
+                                        f"Global passive `{p.id}`",
+                                        m.formula_functions.keys())
+        return await ctx.send(reply)
 
     if sub == "extra_turns":
         if await return_help_if_not_enough_args(ctx, args, 3, "gpassive", "extra_turns"):
@@ -24631,7 +24840,7 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 registry.annotate_sub(
     "gpassive", "add",
-    usage='!gpassive add <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] "<formula>"',
+    usage='!gpassive add <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] "<formula>"',
     desc=(
         "Add a global passive. Fires once per entity in turn order on the given "
         "hook (or hooks, joined by commas: `on_turn_start,on_revive`). Inside the formula: `self` = the entity being iterated, "
@@ -24642,6 +24851,16 @@ registry.annotate_sub(
         "deeper), or deep (this path or any descendant). Defaults: target=root, "
         "scope=deep (catches every var-event)."
     ),
+)
+registry.annotate_sub(
+    "gpassive", "condition",
+    usage="!gpassive condition <passive_id> [<expression ...> | -]",
+    desc="#461: an expression read before the passive's formula, with the same bindings (this_passive and this_passive_unit too); false skips the run without a line. No expression shows it, `-` clears it." + '',
+)
+registry.annotate_sub(
+    "gpassive", "data",
+    usage="!gpassive data <passive_id> [<path> [<value ...> | -]]",
+    desc="#10: the passive's own data (`this_passive` in its formulas, passive_get / passive_set), shared by every unit it fires on; the data it keeps per unit is `this_passive_unit`. No path shows the data, a path alone one value, `<path> <value>` writes it (a JSON list / dict, or a word as `!ent set_var` reads it), `<path> -` deletes it." + '',
 )
 registry.annotate_sub(
     "gpassive", "extra_turns",
@@ -25060,21 +25279,18 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
             return
         pid = args[1]
         when = args[2].lower()
-        target_val, scope_val, prio, xturns, formula_parts = _passive_opts(args[3:])
+        target_val, scope_val, prio, xturns, cond, formula_parts = _passive_opts(args[3:])
         formula = normalize_body_source(" ".join(formula_parts).strip())
         if not formula:
             raise VTTError("Passive formula cannot be empty.")
-        try:
-            validate_program(formula, known_funcs=known)
-        except FormulaError as ex:
-            raise VTTError(f"Invalid passive formula: {ex}")
+        _check_passive_formulas(formula, cond, known)
         # Construct the Passive to validate id / when / scope up front
         # (Passive.__post_init__ raises VTTError on a bad hook or scope),
         # then store its serialized form on the rule.
         spec = Passive(
             id=pid, when=when, formula=formula,
             target=target_val, scope=scope_val, priority=prio,
-            extra_turns=xturns,
+            extra_turns=xturns, condition=cond,
         )
         existing = _read_specs()
         if any(isinstance(s, dict) and s.get("id") == pid for s in existing):
@@ -25183,6 +25399,29 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
             f"[refreshed {refreshed} live "
             f"match{'es' if refreshed != 1 else ''}]." + _reach())
 
+    if sub in ("condition", "data"):
+        if await return_help_if_not_enough_args(ctx, args, 2, "defpassive", sub):
+            return
+        pid = args[1]
+        existing = _read_specs()
+        spec = next((sp for sp in existing if isinstance(sp, dict)
+                     and sp.get("id") == pid), None)
+        if spec is None:
+            raise NotFound(
+                f"No default passive '{pid}' in system '{sys_name}'.")
+        p = Passive.from_dict(spec)
+        changed, reply = _passive_field_edit(
+            sub, p, args[2:], f"Default passive `{pid}`", known)
+        if not changed:
+            return await ctx.send(reply)
+        new_list = [p.to_dict() if (isinstance(sp, dict)
+                                    and sp.get("id") == pid) else sp
+                    for sp in existing]
+        refreshed = _write_specs(new_list)
+        return await ctx.send(
+            f"{reply} [refreshed {refreshed} live "
+            f"match{'es' if refreshed != 1 else ''}]." + _reach())
+
     if sub == "extra_turns":
         if await return_help_if_not_enough_args(ctx, args, 3, "defpassive", "extra_turns"):
             return
@@ -25249,7 +25488,7 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
 
 registry.annotate_sub(
     "defpassive", "add",
-    usage='!defpassive add <id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] "<formula>"',
+    usage='!defpassive add <id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] "<formula>"',
     desc=(
         "Add a default passive to the game system: it is copied onto every "
         "entity at creation (add / summon / revive), applied before "
@@ -25261,6 +25500,16 @@ registry.annotate_sub(
         "the id, while default_passives_existing_units is on (default). "
         "Removable per-entity afterward; not re-enforced."
     ),
+)
+registry.annotate_sub(
+    "defpassive", "condition",
+    usage="!defpassive condition <id> [<expression ...> | -]",
+    desc="#461: an expression read before the passive's formula, with the same bindings (this_passive and this_passive_unit too); false skips the run without a line. No expression shows it, `-` clears it." + ' A change reaches the copies already on units that still equal the default (their data aside).',
+)
+registry.annotate_sub(
+    "defpassive", "data",
+    usage="!defpassive data <id> [<path> [<value ...> | -]]",
+    desc="#10: the passive's own data (`this_passive` in its formulas, passive_get / passive_set), shared by every unit it fires on; the data it keeps per unit is `this_passive_unit`. No path shows the data, a path alone one value, `<path> <value>` writes it (a JSON list / dict, or a word as `!ent set_var` reads it), `<path> -` deletes it." + ' A change reaches the copies already on units that still equal the default (their data aside).',
 )
 registry.annotate_sub(
     "defpassive", "extra_turns",
@@ -27067,8 +27316,9 @@ registry.annotate_sub(
     ),
     desc=(
         "Per-tile ad-hoc hook formulas. The same `when` values as tile "
-        "templates (on_enter / on_exit / on_stop) — see `!tile def` for "
-        "the firing-time semantics. Ad-hoc hooks override the template's "
+        "templates (on_enter / on_exit / on_stop, the time hooks, and "
+        "on_expire when the tile's `expires_in` runs out, #117) — see "
+        "`!tile def` for the firing-time semantics. Ad-hoc hooks override the template's "
         "hook for that one `when` if the tile was placed from a "
         "template; on instances without a template they ARE the only "
         "behavior. Reach for templates first when the same behavior "
@@ -27661,21 +27911,53 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "place":
         if await return_help_if_not_enough_args(ctx, args, 4, "zone", "place"):
             return
-        opts = [a for a in args[4:] if "=" in a]
-        if len(args) - 4 != len(opts) or any(
-                not o.lower().startswith("name=") for o in opts) \
-                or len(opts) > 1:
-            raise VTTError("Usage: `!zone place <definition> <x> <y> "
-                           "[name=<name>] [map=<map>]`.")
-        zname = opts[0].split("=", 1)[1] if opts else None
+        opts: Dict[str, str] = {}
+        for a in args[4:]:
+            k, eq, v = a.partition("=")
+            if not eq or k.lower() not in ("name", "owner") \
+                    or k.lower() in opts:
+                raise VTTError("Usage: `!zone place <definition> <x> <y> "
+                               "[name=<name>] [owner=<unit>] "
+                               "[map=<map>]`.")
+            opts[k.lower()] = v
+        zname = opts.get("name")
+        owner = _resolve_eid(m, opts["owner"]) if opts.get("owner") \
+            else None
         x, y = _parse_xy(args, 2)
         zmp = _one_map(ctx, m, mapspec, strict=True)
         if not zmp.in_bounds(x, y):
             raise VTTError(f"({x},{y}) {zmp.off_text(x, y)}.")
         name = m.create_zone_from_def(zname or None, args[1], zmp)
         zmp.zone_add_cell(name, x, y, create=False)
+        if owner is not None:
+            m.set_zone_owner(name, owner)
         return await ctx.send(f"Placed zone `{name}` of definition "
-                              f"`{args[1]}` at ({x},{y}){_on_map(m, zmp)}.")
+                              f"`{args[1]}` at ({x},{y}){_on_map(m, zmp)}"
+                              + (f", owned by `{owner}`" if owner else "")
+                              + ".")
+
+    # ---- owner <name> [<unit> | -] ----  (#358)
+    if sub == "owner":
+        if await return_help_if_not_enough_args(ctx, args, 2, "zone", "owner"):
+            return
+        name = args[1]
+        if m.find_zone(name) is None:
+            return await ctx.send(f"❌ Zone '{name}' not found.")
+        if len(args) == 2:
+            owner = m.zone_owner(name)
+            return await ctx.send(
+                f"Zone `{name}` is owned by `{owner}`." if owner
+                else f"Zone `{name}` has no owner.")
+        if len(args) > 3:
+            raise VTTError("Usage: `!zone owner <name> [<unit> | -]`.")
+        if args[2] == "-":
+            m.set_zone_owner(name, None)
+            return await ctx.send(f"Zone `{name}` has no owner now.")
+        eid = _resolve_eid(m, args[2])
+        m.set_zone_owner(name, eid)
+        return await ctx.send(
+            f"Zone `{name}` is owned by `{eid}`: the damage and healing its "
+            f"hooks deal come from `{eid}`.")
 
     # ---- move <name> <dx> <dy> | <name> <dir> [n] [face] ----  (§4)
     if sub == "move":
@@ -27919,6 +28201,8 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     view["from_def"] = inh
         if len(m.maps) > 1:
             view["map"] = m.zone_map(name).name
+        if m.zone_owner(name):
+            view["owner"] = m.zone_owner(name)
         if z.get("anchor"):
             view["anchor"] = {
                 "entity": z["anchor"],
@@ -31003,13 +31287,27 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "place",
-    usage="!zone place <definition> <x> <y> [name=<name>] [map=<map>]",
+    usage=("!zone place <definition> <x> <y> [name=<name>] [owner=<unit>] "
+           "[map=<map>]"),
     desc=(
         "Place a one-cell zone of a zone definition: an object standing on "
         "the ground (a trap, a chest, a fire). Named after the definition "
-        "(`buzzsaw`, `buzzsaw2`, ...) unless `name=` gives one. Formula: "
-        "zone_place(definition, x, y)."
+        "(`buzzsaw`, `buzzsaw2`, ...) unless `name=` gives one; `owner=` "
+        "names its owner (`!zone owner`). Formula: "
+        "zone_place(definition, x, y, owner=)."
         + _TILES_OR_ZONES_POINTER
+    ),
+)
+registry.annotate_sub(
+    "zone", "owner",
+    usage="!zone owner <name> [<unit> | -]",
+    desc=(
+        "Show, set or (`-`) clear a zone's owner (#358): a unit. The damage "
+        "and healing the zone's hooks deal come from the owner while it is "
+        "in play (kill credit, on_damage_dealt, the attacker steps), and "
+        "the zone_owner_lost rule decides what the zone does when the "
+        "owner dies or leaves. Formulas: zone_owner(zone), "
+        "zone_set_owner(zone, eid), owner= on zone_spawn / zone_place."
     ),
 )
 registry.annotate_sub(
@@ -31167,7 +31465,9 @@ registry.annotate_sub(
         "even while moving within the zone — the 'gas damages you each "
         "cell you cross' case. TIME hooks (on_round_start / on_round_end "
         "/ on_turn_start / on_turn_end) fire once per zone at the "
-        "lifecycle moment. Inside the body: self = the moving/acting "
+        "lifecycle moment; on_expire fires when the zone's `expires_in` "
+        "runs out (#117, `!help rule lifetime_when`), self unbound. "
+        "Inside the body: self = the moving/acting "
         "entity (or current-turn entity for time hooks), zone_name = the "
         "firing zone, tile_x/tile_y = the crossed/stepped cell (None for "
         "time hooks). Example: "
@@ -33472,7 +33772,7 @@ for _subs, _usage in (
         (('get',), '!team get <team> <path>'),
         (('list',), '!team list [team]'),
         (('clear',), '!team clear <team> [path]'),
-        (('passive',), '!team passive <add <team> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] <formula ...> | remove <team> <pid> | list <team> | priority <team> <pid> <n> | extra_turns <team> <pid> <on|off|default> | enable <team> <pid|all> | disable <team> <pid|all> | effect <team> <pid> <add <name> <effect> [<field>=<value> ...] | remove <name> | list | clear>>')):
+        (('passive',), '!team passive <add <team> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] <formula ...> | remove <team> <pid> | list <team> | priority <team> <pid> <n> | extra_turns <team> <pid> <on|off|default> | condition <team> <pid> [<expr ...> | -] | data <team> <pid> [<path> [<value ...> | -]] | enable <team> <pid|all> | disable <team> <pid|all> | effect <team> <pid> <add <name> <effect> [<field>=<value> ...] | remove <name> | list | clear>>')):
     registry.annotate_sub('team', *_subs, usage=_usage)
 
 
@@ -33582,7 +33882,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if await return_help_if_not_enough_args(ctx, args, 6, "team", "passive"):
                 return
             team, pid, when = args[2], args[3], args[4]
-            target_val, scope_val, prio, xturns, words = _passive_opts(args[5:])
+            target_val, scope_val, prio, xturns, cond, words = _passive_opts(args[5:])
             formula = normalize_body_source(" ".join(words).strip())
             try:
                 when = ",".join(passive_hooks(when.lower()))
@@ -33591,15 +33891,17 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if not formula:
                 return await ctx.send("❌ passive formula cannot be empty.")
             try:
-                validate_program(formula, known_funcs=frozenset(m.formula_functions.keys()))
-            except FormulaError as ex:
-                return await ctx.send(f"❌ invalid passive formula: {ex}")
+                _check_passive_formulas(formula, cond,
+                                        m.formula_functions.keys())
+            except VTTError as ex:
+                return await ctx.send(f"❌ {ex}")
             bucket = m.team_passives.setdefault(team, {})
             if pid in bucket:
                 return await ctx.send(f"❌ team `{team}` already has passive `{pid}`.")
             bucket[pid] = Passive(id=pid, when=when, formula=formula,
                                   target=target_val, scope=scope_val,
-                                  priority=prio, extra_turns=xturns)
+                                  priority=prio, extra_turns=xturns,
+                                  condition=cond)
             return await ctx.send(f"Added team passive `{pid}` ({when}) to `{team}`.")
         if psub == "priority":
             if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
@@ -33638,6 +33940,17 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await ctx.send(_toggle_passives(
                 m.team_passives[team], args[3], psub == "enable",
                 f"team `{team}`"))
+        if psub in ("condition", "data"):
+            if await return_help_if_not_enough_args(ctx, args, 4, "team", "passive"):
+                return
+            team, pid = args[2], args[3]
+            p = m.team_passives.get(team, {}).get(pid)
+            if p is None:
+                return await ctx.send(f"❌ team `{team}` has no passive `{pid}`.")
+            _c, reply = _passive_field_edit(psub, p, args[4:],
+                                            f"Team passive `{team}.{pid}`",
+                                            m.formula_functions.keys())
+            return await ctx.send(reply)
         if psub == "extra_turns":
             if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
                 return
@@ -33668,7 +33981,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             for pid, p in bucket.items():
                 lines.append(_format_passive_line(pid, p))
             return await ctx.send("\n".join(lines))
-        return await ctx.send("❌ Usage: `!team passive <add|remove|list|priority|extra_turns|enable|disable|effect> ...`")
+        return await ctx.send("❌ Usage: `!team passive <add|remove|list|priority|extra_turns|condition|data|enable|disable|effect> ...`")
 
     return await _help_fallback(ctx, ["team"], args[0] if args else None)
 
