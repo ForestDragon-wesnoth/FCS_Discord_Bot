@@ -50963,3 +50963,382 @@ SCENARIO 1344 — Looks by state: a bloodied ogre, an open door, a definition's 
 ?! look_condition_reads
 
 Expected: A unit's looks pick per field: below 30 hp the second entry's glyph and legend, below 20 the first entry's glyph and colour (the first entry setting a field wins), drawn over the whole 2x1 body; a two-character glyph and a broken condition are refused. A zone definition's looks read the zone's data (`data.open`, with no formula engine), a zone's own looks come first (a formula condition reading zone_get), and a tile template's looks read the tile's data. Under a disguise fooling blue's view the real looks aren't read; the disguise's own looks are. With look_condition_reads at 0 the door's formula condition isn't read, so the door keeps its base look (`+`) and the map ends with the note; the trap's and the ogre's plain tests need no formula engine and still apply. HARNESS-ALLOWS-ERRORS (the broken condition).
+
+SCENARIO 1345 — The action use log: actions_used, actions_used_list, count_use, adding and removing uses (#307)
+------------------------------------------------------------------------------
+
+!match new au Au 6 4
+!match use au
+!ent add hero Hero 20 1 1 10
+!ent add gob Gob 20 3 1 5
+!ent set_var hero actions.slash.target entity
+!ent set_var hero actions.slash.tags attack
+!ent set_var hero actions.slash.body "entity[target].hp -= 2"
+!ent set_var hero actions.feint.tags attack
+!ent set_var hero actions.feint.body "count_use(False)"
+!ent set_var hero actions.shout.body "say('Hey!')"
+!ent set_var hero actions.combo.target entity
+!ent set_var hero actions.combo.body "use_action(self, 'slash', target)\nuse_action(self, 'slash', target)"
+!turn next
+!action hero slash gob
+!action hero feint
+!action hero shout
+!assert "actions_used('hero') == 2"
+!assert "actions_used('hero', tag='attack') == 1"
+!assert "actions_used_list('hero') == ['slash', 'shout']"
+!action hero combo gob
+!assert "actions_used('hero', name='slash') == 3"
+!assert "actions_used_list('hero') == ['slash', 'shout', 'slash', 'slash', 'combo']"
+!assert "entity[gob].hp == 14"
+!eval "actions_used_remove('hero', name='slash')"
+!assert "actions_used('hero', name='slash') == 2"
+!eval "actions_used_add('gob', 'slash')"
+!assert "actions_used_list('gob', 'ever') == ['slash']"
+!ent set_var hero actions.once.condition "actions_used(self, name='once') < 1"
+!ent set_var hero actions.once.body "say('once')"
+!action hero once
+!action hero once
+?? can't use `once` now
+!turn next
+!turn next
+!assert "actions_used('hero') == 0"
+!assert "actions_used('hero', 'ever') == 5"
+!action hero once
+?! can't use
+!assert "actions_used('hero', 'ever') == 6"
+!undo command
+!assert "actions_used('hero', 'ever') == 5"
+!eval "count_use(False)"
+?? count_use() works only inside an action's own programs
+!assert "actions_used('hero', 'round') == 0"
+
+Expected: A use is logged when an action runs to its end: slash and shout count, feint's count_use(False) keeps it out. A body's use_action calls count too, the nested slashes before their caller. actions_used_remove takes the newest matching use back, actions_used_add records one. A condition limiting `once` to one use per own turn refuses the second, and allows it again on the hero's next turn. An undo takes the use back. count_use outside an action is refused. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1346 — Cooldowns: `cooldown`, the countdown on the holder's own turns, the start and tick rules, derived tags, a forbidding status (#22)
+------------------------------------------------------------------------------
+
+!match new cd Cd 6 4
+!match use cd
+!ent add hero Hero 20 1 1 10
+!ent add gob Gob 20 3 1 5
+!ent set_var hero actions.bash.target entity
+!ent set_var hero actions.bash.cooldown 2
+!ent set_var hero actions.bash.body "entity[target].hp -= 3"
+!turn next
+!action hero bash gob
+!assert "action_get('hero', 'bash', 'cooldown_left') == 2"
+!action hero bash gob
+?? `bash` is on cooldown: 2 more turn(s).
+!assert "entity[gob].hp == 17"
+!turn next
+!assert "action_get('hero', 'bash', 'cooldown_left') == 2"
+!turn next
+!action hero bash gob
+?? on cooldown: 2 more turn(s)
+!turn next
+!assert "action_get('hero', 'bash', 'cooldown_left') == 1"
+!turn next
+!action hero bash gob
+?? on cooldown: 1 more turn(s)
+!turn next
+!turn next
+!assert "action_get('hero', 'bash', 'cooldown_left') == 0"
+!action hero bash gob
+?! cooldown
+!assert "entity[gob].hp == 14"
+!action info hero bash
+?? cooldown
+!system set default action_cooldown_start_formula "max(0, cooldown - entity[self].haste)"
+!ent set_var hero haste 1
+!ent set_var hero actions.bash.cooldown_left 0
+!action hero bash gob
+!assert "action_get('hero', 'bash', 'cooldown_left') == 1"
+!system set default action_cooldown_tick_formula "cooldown_left - 2"
+!turn next
+!assert "action_get('hero', 'bash', 'cooldown_left') == 1"
+!turn next
+!turn next
+!assert "action_get('hero', 'bash', 'cooldown_left') == -1"
+!action hero bash gob
+?! cooldown
+!system set default action_cooldown_tick_formula "cooldown_left - 1"
+!system set default action_cooldown_start_formula cooldown
+!status def shock
+!status forbids_actions_with_tag shock cooldown
+!status apply hero shock
+!ent set_var hero actions.bash.cooldown_left 0
+!action hero bash gob
+?? shock
+!system set default action_cooldown_tags heavy
+!action hero bash gob
+?! shock
+!status dispel hero shock
+!ent set_var hero actions.zap.cooldown "1 + 1"
+!ent set_var hero actions.zap.body "this_action.zaps = get(this_action, 'zaps', 0) + 1"
+!action hero zap
+!assert "action_get('hero', 'zap', 'cooldown_left') == 2 and action_get('hero', 'zap', 'zaps') == 1"
+!ent set_var hero actions.bad.cooldown "'soon'"
+!ent set_var hero actions.bad.body "say('ok')"
+!action hero bad
+?? gave 'soon', not a number. No cooldown started.
+!system set default action_cooldown_when never
+!turn next
+!turn next
+!assert "action_get('hero', 'zap', 'cooldown_left') == 2"
+
+Expected: bash with `cooldown: 2`, used on the hero's turn, stays unusable through the hero's next 2 turns (the countdown at the end of the turn it started is skipped), counting down at the end of each of the hero's own turns, and works on the third. `!action info` lists the `cooldown` tag the action_cooldown_tags rule gives it. A start formula reading a `haste` var shortens the cooldown to 1; a tick formula taking 2 a turn leaves it at 1 through the turn it started and Gob's turn, then takes it to -1 at the end of the hero's next turn, which reads as ready. A status forbidding `cooldown`-tagged actions refuses bash until the rule's tag is renamed. zap's cooldown is an expression, and its body counts in its own data through `this_action`. A cooldown expression that gives no number starts none, with a ⚠️. Under `action_cooldown_when never` nothing counts down. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1347 — Cooldowns on reactions, status actions and seats; a cancelled action's use; charges composed with this_action (#22, #307)
+------------------------------------------------------------------------------
+
+!match new cr Cr 8 6
+!match use cr
+!ent add orc Orc 30 1 1 5
+!ent add hero Hero 30 2 1 3
+!ent add wiz Wizard 20 5 5 1
+!ent set_var orc mana 20
+!ent set_var orc actions.bolt.target entity
+!ent set_var orc actions.bolt.cooldown 1
+!ent set_var orc actions.bolt.cost "entity[self].mana -= 3"
+!ent set_var orc actions.bolt.body "entity[target].hp -= 5"
+!ent set_var hero actions.dodge.cooldown 3
+!ent set_var hero actions.dodge.before "incoming.avoid = True"
+!turn next
+!action orc bolt hero
+?? `!react hero dodge`
+!react hero dodge
+!assert "entity[hero].hp == 30 and action_get('hero', 'dodge', 'cooldown_left') == 3"
+!assert "reactions_used('hero', 'ever') == 1 and actions_used('hero', 'ever') == 0"
+!ent set_var orc actions.bolt.cooldown_left 0
+!action orc bolt hero
+?! `!react hero dodge`
+!assert "entity[hero].hp == 25"
+!ent set_var wiz actions.negate.reacts_on any
+!ent set_var wiz actions.negate.condition true
+!ent set_var wiz actions.negate.before "incoming.cancel = True"
+!ent set_var orc actions.bolt.cooldown_left 0
+!action orc bolt hero
+!react wiz negate
+?? is cancelled
+!assert "actions_used('orc', 'ever') == 1 and action_get('orc', 'bolt', 'cooldown_left') == 0"
+!ent set_var orc actions.bolt.cancelled_action_cost pay
+!action orc bolt hero
+!react wiz negate
+!assert "actions_used('orc', 'ever') == 2 and action_get('orc', 'bolt', 'cooldown_left') == 1"
+!assert "actions_used_list('orc', 'ever') == ['bolt', 'bolt']"
+!ent delete_var wiz actions.negate
+!ent delete_var hero actions.dodge
+!status def rage
+!status action rage roar body "this_action.roars = get(this_action, 'roars', 0) + 1"
+!status action rage roar cooldown 2
+!status apply orc rage
+!status apply hero rage
+!action orc roar
+!action hero roar
+!action hero roar
+?? on cooldown
+!assert "action_get('orc', 'roar', 'roars') == 1 and action_get('hero', 'roar', 'roars') == 1"
+!assert "status_get('orc', 'rage', 'action_data.roar.cooldown_left') == 2"
+!eval "action_var_path('orc', 'roar')"
+?? its data lives in the status
+!ent add tank Tank 30 4 3
+!ent set_var tank slots.gunner.capacity 1
+!ent set_var tank slots.gunner.actions.cannon.target entity
+!ent set_var tank slots.gunner.actions.cannon.cooldown 1
+!ent set_var tank slots.gunner.actions.cannon.body "entity[target].hp -= 4"
+!ent add gun Gunner 10 6 1 2
+!mount gun tank gunner
+!action gun cannon orc
+!assert "action_get('gun', 'cannon', 'cooldown_left') == 1 and entity[tank].slots.gunner.actions.cannon.cooldown_left == 1"
+!assert "actions_used('gun', 'ever') == 1 and actions_used('tank', 'ever') == 0"
+!assert "action_var_path('gun', 'cannon') == 'slots.gunner.actions.cannon'"
+!turn set gun
+!turn next
+!assert "action_get('gun', 'cannon', 'cooldown_left') == 0"
+!ent set_var hero actions.bolt2.charges 2
+!ent set_var hero actions.bolt2.condition "this_action.charges > 0"
+!ent set_var hero actions.bolt2.condition_message "`{action}` has no charges left."
+!ent set_var hero actions.bolt2.cost "this_action.charges -= 1"
+!ent set_var hero actions.bolt2.body "say('zap')"
+!action hero bolt2
+!action hero bolt2
+!action hero bolt2
+?? `bolt2` has no charges left.
+!eval "action_set('hero', 'bolt2', 'charges', 1)"
+!action hero bolt2
+?? zap
+
+Expected: The hero's dodge (cooldown 3) runs as a reaction and starts its cooldown; it is counted by reactions_used, not actions_used. While it cools down the orc's bolt opens no window and hits. The wizard's negate cancels the bolt: refunded (cancelled_action_cost refund) it counts as no use and starts no cooldown; with cancelled_action_cost pay it counts and its cooldown starts. A status's action keeps its data in each bearer's instance (`action_data.roar`), so the orc's and the hero's roars count apart, and action_var_path refuses it. A seat's cannon cools down on the tank, is counted on the gunner, and counts down on the gunner's turns (the tank has none). Charges compose from the action's own data: a condition on `this_action.charges`, a cost spending one, action_set refilling. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1348 — end_turn(): the turn passes after the action and its reactions resolve; failures, batches, passives, loops (#391)
+------------------------------------------------------------------------------
+
+!match new et Et 6 4
+!match use et
+!ent add hero Hero 20 1 1 10
+!ent add gob Gob 20 3 1 5
+!ent set_var hero actions.strike.target entity
+!ent set_var hero actions.strike.body "entity[target].hp -= 4\nend_turn()"
+!ent set_var hero actions.miss.body "end_turn()\nfail('missed')"
+!turn next
+!action hero strike gob
+?? end_turn():
+?? It is now **Gob**'s turn
+!assert "current_id() == 'gob' and entity[gob].hp == 16"
+!undo command
+!assert "current_id() == 'hero' and entity[gob].hp == 20"
+!action hero strike gob
+!turn next
+!action hero miss
+?? missed
+!assert "current_id() == 'hero'"
+!batch !action hero strike gob ; !assert "current_id() == 'gob'" ; !turn next
+!assert "current_id() == 'hero'"
+!ent set_var gob actions.parry.before "entity[self].braced = True"
+!action hero strike gob
+?? `!react gob parry`
+!assert "current_id() == 'hero'"
+!react gob parry
+?? It is now **Gob**'s turn
+!assert "current_id() == 'gob' and entity[gob].hp == 8"
+!ent delete_var gob actions.parry
+!turn next
+!eval "end_turn()"
+?? It is now **Gob**'s turn
+!gpassive add loop on_turn_start "end_turn()"
+!turn next
+?? end_turn() asked again while the turn passed
+!gpassive remove loop
+
+Expected: strike's end_turn() passes the turn once the action has resolved, in the same reply. A failing action's request goes with its rollback. In a batch the turn passes after the line that asked, before the next line. With a reaction window open the request waits, and the `!react` that resolves the window passes the turn. An undo of the action takes the turn change back with it. `!eval "end_turn()"` passes it at the end of the command. A global passive asking for end_turn() at every turn start stops after a bounded number of passes with a ⚠️. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1349 — Passive data and conditions: once per turn, own turn and round, composed (#10, #461)
+------------------------------------------------------------------------------
+
+!match new pd Pd 6 4
+!match use pd
+!ent add hero Hero 30 1 1 10
+!ent add gob Gob 30 3 1 5
+!ent set_var hero team blue
+!ent set_var gob team red
+!gpassive add riposte on_var_changed target=hp scope=exact condition="get(this_passive_unit, 'turn', -1) != turns_elapsed() and new_value < old_value" "this_passive_unit.turn = turns_elapsed()\nsay(entity[self].name + ' ripostes')"
+!turn next
+!ent hp gob -3
+?? Gob ripostes
+!ent hp gob -3
+?! ripostes
+!ent hp hero -3
+?? Hero ripostes
+!assert "passive_get('global', 'riposte', 'turn', unit='gob') == turns_elapsed()"
+!turn next
+!ent hp gob -3
+?? Gob ripostes
+!passive add hero second_wind on_var_changed target=hp scope=exact condition="entity[self].hp < 15 and get(this_passive, 'own', -1) != own_turns(self)" "this_passive.own = own_turns(self)\nentity[self].hp += 5"
+!ent hp hero 14
+!assert "entity[hero].hp == 19"
+!ent hp hero 14
+!assert "entity[hero].hp == 14"
+!turn next
+!ent hp hero 13
+!assert "entity[hero].hp == 18"
+!ent add imp Imp 10 6 1 4
+!ent set_var imp team red
+!team passive add red rally on_turn_start condition="get(this_passive, 'round', 0) != round_number()" "this_passive.round = round_number()\nsay('Red rallies')"
+!turn next
+?? Red rallies
+!turn next
+?! Red rallies
+!assert "passive_get('team:red', 'rally', 'round') == round_number()"
+!passive data hero second_wind
+?? "own": 2
+!passive data hero second_wind own 0
+!assert "passive_get('hero', 'second_wind', 'own') == 0"
+!eval "passive_set('hero', 'second_wind', 'own', 7)"
+!passive data hero second_wind own
+?? = 7
+!passive condition hero second_wind
+?? entity[self].hp < 15
+!passive condition hero second_wind "nope(1) > 0"
+?? Invalid passive condition
+!passive condition hero second_wind -
+?? runs whenever its hook fires
+!passive list hero
+?? data {"own": 7}
+!ent dump gob
+?? passive data (this_passive_unit)
+?? "global:riposte"
+!template save gob gobt
+!template show gobt
+?! global:riposte
+!defpassive add guard on_turn_start "this_passive.n = get(this_passive, 'n', 0) + 1"
+!ent add orc Orc 10 5 1 1
+!turn next
+!turn next
+!turn next
+!assert "passive_get('orc', 'guard', 'n') >= 1"
+!defpassive priority guard 3
+!passive list orc
+?? pri 3
+?? data {"n": 1}
+!status def blessed
+!status passive blessed add tally on_turn_start "this_passive.n = get(this_passive, 'n', 0) + 1"
+!status apply hero blessed
+!status apply gob blessed
+!turn next
+!turn next
+!turn next
+!turn next
+!assert "passive_get('hero', 'tally', 'n') == 1 and passive_get('gob', 'tally', 'n') == 1"
+!assert "status_get('hero', 'blessed', 'passive_data.tally.n') == 1"
+!ent set_var hero equipped.ring.passives.glint.when on_turn_start
+!ent set_var hero equipped.ring.passives.glint.formula "this_passive.n = get(this_passive, 'n', 0) + 1"
+!turn next
+!turn next
+!turn next
+!turn next
+!assert "entity[hero].equipped.ring.passives.glint.data.n == 1"
+!passive remove hero second_wind
+!passive add hero low on_var_changed target=hp scope=exact condition="entity[self].hp < 5" "say('Hero is low')"
+!ent hp hero 10
+?! Hero is low
+!ent hp hero 4
+?? Hero is low
+
+Expected: A global riposte with a condition fires once per unit per turn: its count lives in each unit's this_passive_unit data (read with passive_get's unit=), so the gob and the hero each riposte once on one turn, and the gob again on the next. A unit's own second_wind heals once per own turn (own_turns in its own data); a team passive rallies once per round. `!passive data` shows, writes and passive_set changes a passive's data; `!passive condition` shows, refuses a broken expression and clears. `!passive list` shows the data, `!ent dump` the per-unit data, and a template saved from the gob leaves the per-unit data out. A default passive's copy keeps its data when its default changes. A status's passive counts in each bearer's instance (`passive_data.tally`), an item's passive in its record's `data`. A condition of the shape `entity[self].hp < 5` is read without the formula engine and keeps `low` silent until the hero drops below 5. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1350 — A 2x2 body with an arm: the arm's cooldown counts on the body's turn, per-part passive data, end_turn from the arm (#22, #10, #391)
+------------------------------------------------------------------------------
+
+!match new mt Mt 8 6
+!match use mt
+!ent add ogre Ogre 40 2 2 10
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!part add ogre arm Arm 10 10
+!ent add hero Hero 20 6 2 5
+!ent set_var arm actions.smash.target entity
+!ent set_var arm actions.smash.cooldown 1
+!ent set_var arm actions.smash.body "entity[target].hp -= 5\nend_turn()"
+!gpassive add flinch on_var_changed target=hp scope=exact condition="get(this_passive_unit, 'turn', -1) != turns_elapsed() and new_value < old_value" "this_passive_unit.turn = turns_elapsed()\nsay(entity[self].name + ' flinches')"
+!turn next
+!action arm smash hero
+?? Hero flinches
+?? It is now **Hero**'s turn
+!assert "action_get('arm', 'smash', 'cooldown_left') == 1 and actions_used('arm', 'ever') == 1"
+!ent hp arm -2
+?? Arm flinches
+!ent hp ogre -2
+?? Ogre flinches
+!ent hp arm -2
+?! flinches
+!turn next
+!action arm smash hero
+?? on cooldown: 1 more turn(s)
+!turn next
+!turn next
+!assert "action_get('arm', 'smash', 'cooldown_left') == 0"
+!action arm smash hero
+?? It is now **Hero**'s turn
+!assert "passive_get('global', 'flinch', 'turn', unit='arm') != passive_get('global', 'flinch', 'turn', unit='hero')"
+
+Expected: The arm, a glued part of a 2x2 ogre, uses `smash` on the ogre's turn: its cooldown starts, the use counts on the arm, and its end_turn() passes the ogre's turn. The global flinch passive keeps its once-per-turn mark per unit, so the arm and the ogre each flinch once on one turn. The arm's cooldown counts down at the end of the ogre's turn (an attached part rides its body's clock): unusable on the ogre's next turn, ready on the one after.

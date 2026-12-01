@@ -426,12 +426,13 @@ def _condition_bindings(m: Any, uid: str, act: Any,
     """`source` for a reaction's condition and auto_when: its container,
     read-only (an expression can't assign), as its halves bind it (Y7: a
     condition reading `source.<path>` failed on the attribute rule)."""
-    from action import make_source
+    from action import make_source, ActionDataProxy
     eff, _extra, ract = mount_routing(m, uid, act, via)
     e = m.entities.get(eff)
     if e is None:
         return {}
-    return {"source": make_source(e, ract.container_path)}
+    return {"source": make_source(e, ract.container_path),
+            "this_action": ActionDataProxy(m, act)}
 
 
 _CONDITIONED_TARGETS = ("entity", "entity_list", "location", "location_list")
@@ -548,6 +549,10 @@ def _reaction_open(m: Any, ex: Dict[str, Any], uid: str, act: Any,
     if m.action_restrictions(ACTION_FORBID_FIELDS,
                              m.action_forbid_units(uid), act.name,
                              act.tags, uid):
+        return False
+    # A reaction on cooldown (#22) isn't offered.
+    from action import cooldown_left
+    if cooldown_left(m, act):
         return False
     if spec.condition:
         try:
@@ -1272,7 +1277,7 @@ async def _half(env: _Env, seq: int, n: int, half: str, pays: bool) -> str:
                     mgr=env.mgr, ctx=env.ctx,
                     answers=list(pick.get("answers") or []),
                     extra_ctx=extra_ctx, steps=steps, finish=first,
-                    extra_bindings=extra_bindings)
+                    extra_bindings=extra_bindings, reaction_half=True)
         except ActionEngineFault as ef:
             return False, ("", ef.message)
         except VTTError as err:
@@ -1541,7 +1546,8 @@ async def _body_phase(env: _Env, seq: int) -> str:
                     match=env.m, mgr=env.mgr, ctx=env.ctx, answers=answers,
                     extra_ctx=extra_ctx, steps=("cost", "body"),
                     preset_locals=preset, skip_checks=True,
-                    extra_bindings=bindings, body_out=bout, fail_out=fout)
+                    extra_bindings=bindings, body_out=bout, fail_out=fout,
+                    use_state={"count": ex.get("count_use")})
         except ActionEngineFault as ef:
             return False, ("", ef.message)
         except VTTError as err:
@@ -1620,6 +1626,7 @@ async def _cancelled(env: _Env, seq: int, act: Any,
     why = reason or f"cancelled by {by[0] or 'a reaction'}"
     pay = act.cancelled_action_cost or str(
         m.rules.get("cancelled_action_cost", "refund"))
+    ustate: Dict[str, Any] = {"count": ex.get("count_use")}
     if pay == "pay" and act.cost:
         await env.flush()
         target = target_from_json(ex["target_type"], jcopy(ex.get("target")))
@@ -1635,7 +1642,7 @@ async def _cancelled(env: _Env, seq: int, act: Any,
                         mgr=env.mgr, ctx=env.ctx,
                         extra_ctx=ex.get("mount") or None, steps=("cost",),
                         finish=False, skip_checks=True,
-                        preset_locals=preset)
+                        preset_locals=preset, use_state=ustate)
             except ActionEngineFault as ef:
                 return False, ("", ef.message)
             except VTTError as err:
@@ -1652,6 +1659,21 @@ async def _cancelled(env: _Env, seq: int, act: Any,
     m = env.m
     ex = _ex(m, seq)
     ex["outcome"] = ex["ended"] = "cancelled"
+    # #307 / #22: a cancelled action that pays (cancelled_action_cost pay)
+    # counts as used and starts its cooldown; a refunded one does neither.
+    # count_use() in its prepare or cost decides the log either way.
+    if not ex.get("use_noted"):
+        ex["use_noted"] = True
+        from action import record_action_use, start_cooldown
+        counted = ustate.get("count")
+        if counted is None:
+            counted = pay == "pay"
+        if counted:
+            record_action_use(m, ex["actor"], act.name, act.full_path,
+                              act.tags, "cancelled")
+        if pay == "pay":
+            env.out.extend(start_cooldown(m, act, ex["eff_actor"],
+                                          ex.get("mount") or None))
     m.fire_action_failed(
         action_tags=act.tags, actor_id=ex["eff_actor"],
         action_name=act.name, action_path=act.full_path,
@@ -1822,13 +1844,14 @@ async def _prepare(ctx: Any, mgr: Any, m: Any, action: Any, eff: str,
     pout: Dict[str, Any] = {}
     tout: Dict[str, Any] = {}
     frame: Dict[str, Any] = {}
+    ustate: Dict[str, Any] = {}
     ftoken = PREPARE_FORECAST.set(frame)
     try:
         ok, why = await run_action(
             action, actor_id=eff, target=target, args=args, match=m,
             mgr=mgr, ctx=ctx, answers=answers, extra_ctx=extra_ctx,
             steps=("prepare",), finish=False, prepare_out=pout,
-            target_out=tout)
+            target_out=tout, use_state=ustate)
     except ActionEngineFault as ef:
         return False, ("", ef.message), {}, target, 0
     finally:
@@ -1837,12 +1860,16 @@ async def _prepare(ctx: Any, mgr: Any, m: Any, action: Any, eff: str,
         # What the damage / healing forecasts in `prepare` came to (design
         # §10.1): the exchange puts them in the targets' `incoming`.
         pout[_FORECAST_KEY] = frame
+    if ustate.get("count") is not None:
+        # count_use() in the prepare (#307) reaches the body's run.
+        pout[_USE_KEY] = bool(ustate["count"])
     return ok, why, pout, tout.get("target", target), \
         int(tout.get("answers_used", 0))
 
 
 # Where _prepare hands _new_exchange the forecasts (not a local name).
 _FORECAST_KEY = "\x00forecast"
+_USE_KEY = "\x00count_use"
 
 
 def _new_exchange(m: Any, action: Any, *, actor_id: str, eff: str,
@@ -1854,6 +1881,7 @@ def _new_exchange(m: Any, action: Any, *, actor_id: str, eff: str,
     """The exchange of a prepared action, or (None, refusal)."""
     pout = dict(pout)
     forecast = pout.pop(_FORECAST_KEY, None) or {}
+    count_use = pout.pop(_USE_KEY, None)
     bad = [k for k in pout if k in CONTROL_KEYS]
     if bad:
         return None, (f"its `prepare` can't use `{bad[0]}` as a local: it "
@@ -1886,6 +1914,8 @@ def _new_exchange(m: Any, action: Any, *, actor_id: str, eff: str,
     }
     if APPROVED_BY.get():
         ex["approved_by"] = APPROVED_BY.get()
+    if count_use is not None:
+        ex["count_use"] = bool(count_use)
     for u in affected:
         ex["incoming"][u] = jcopy(base)
     # The forecasts `prepare` made: each target's copy holds what they came

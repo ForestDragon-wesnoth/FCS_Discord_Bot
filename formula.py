@@ -2869,6 +2869,15 @@ def _get(container: Any, key: Any, default: Any = _GET_MISSING) -> Any:
         from action import ArgsProxy      # an action's `args` reads too
         if isinstance(container, ArgsProxy):
             container = dict(object.__getattribute__(container, "_data"))
+        elif callable(getattr(type(container), "proxy_get", None)):
+            # this_action / this_passive / this_passive_unit (#22, #10):
+            # their own data, read live.
+            got = container.proxy_get(key, _GET_MISSING)
+            if got is _GET_MISSING:
+                if default is not _GET_MISSING:
+                    return default
+                raise FormulaError(f"get(...): '{key}' not found.")
+            return got
     if not isinstance(container, (dict, list, tuple)):
         raise FormulaError(
             f"get(container, key): container must be a list or dict, got "
@@ -3946,6 +3955,14 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # Reactions (#36): how many reactions a unit used since a point, and
     # how many it picked in the window open now (W25).
     "reactions_used", "reactions_picked", "reactions_picked_list",
+    # The action use log (#307), an action's own data and cooldowns (#22),
+    # and the deferred turn pass (#391).
+    "actions_used", "actions_used_list", "actions_used_add",
+    "actions_used_remove", "count_use",
+    "action_get", "action_set", "action_var_path",
+    "end_turn",
+    # A passive's own data (#10).
+    "passive_get", "passive_set",
     # The damage pipeline (#25, damage.py): packets through the steps, the
     # forecasts, the saved last packets and the step_ helpers (only inside
     # a damage or healing step).
@@ -4093,6 +4110,9 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
 # (min/max/roll/distance/band/...) are all read-only and always permitted.
 ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "corpse_var_set", "corpse_var_del", "corpse_move",
+    # #307 / #22 / #391: the use log, an action's data, the turn pass.
+    "actions_used_add", "actions_used_remove", "count_use", "action_set",
+    "end_turn", "passive_set",
     # The forecasts run the GM's steps (rolled back after), and the step_
     # helpers only work inside a step.
     "deal_damage", "heal", "damage_forecast", "healing_forecast",
@@ -4146,6 +4166,8 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
 # function as MUTATING (leave it out of this set).
 ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "sprite_effects_of",
+    "actions_used", "actions_used_list", "action_get", "action_var_path",
+    "passive_get",
     "reactions_used", "reactions_picked", "reactions_picked_list",
     "teams", "group_names", "entities_in_cells", "own_turns", "fits_at",
     "free_cells_near", "corpse_cell", "corpses_within",
@@ -4492,7 +4514,7 @@ _LOOPABLE_FUNCS: "frozenset[str]" = frozenset({
     "prefab_names", "size_categories", "next_turns", "extra_turn_queue",
     "void_cells", "status_layers",
     "teams", "group_names", "entities_in_cells", "free_cells_near",
-    "corpses_within", "reactions_picked_list",
+    "corpses_within", "reactions_picked_list", "actions_used_list",
     "range",
     "each",
     "keys",
@@ -4856,7 +4878,9 @@ _ACTION_BINDING_NAMES = frozenset({"source", "args", "target",
                                    # (`!react <eid> <reaction> <target>
                                    # k=v`); `target` / `args` are the
                                    # incoming action's there (#36).
-                                   "reaction_target", "reaction_args"})
+                                   "reaction_target", "reaction_args",
+                                   # The action's own data (#22).
+                                   "this_action"})
 
 
 def _is_python_dunder(name: str) -> bool:
@@ -5419,6 +5443,11 @@ class _EntityAccessTransformer(ast.NodeTransformer):
         if self.action_mode:
             if isinstance(target, ast.Attribute) and self._is_action_attr_passthrough(target):
                 return node
+        elif isinstance(target, ast.Attribute) and self.attr_roots \
+                and self._is_action_attr_passthrough(target):
+            # A name bound by attribute outside actions (a passive's
+            # this_passive, #10): Python's setattr on the bound proxy.
+            return node
         flat = self._flatten(target)
         if flat is None:
             raise FormulaError("Assignment target must be entity[X].path.")
@@ -5740,6 +5769,10 @@ def _set_path(d: Dict[str, Any], path: str, value: Any) -> None:
 # an action's own formulas do: the action list note (W23).
 RULE_ATTR_ROOTS: Dict[str, "frozenset[str]"] = {
     "action_list_note": frozenset({"source", "args"}),
+    # Cooldowns (#22): the action's cooldown and its own data.
+    "action_cooldown_start_formula": frozenset({"cooldown", "this_action"}),
+    "action_cooldown_tick_formula": frozenset({"cooldown_left",
+                                               "this_action"}),
 }
 
 
@@ -11174,7 +11207,7 @@ class FormulaEngine:
         # #55, #392, #393): the twins of their commands. ----
         def _new_passive(fname: str, pid: Any, when: Any, formula: Any,
                          priority: Any, target: Any, scope: Any,
-                         extra_turns: Any) -> Any:
+                         extra_turns: Any, condition: Any = "") -> Any:
             from logic import Passive, VTTError as _VE
             if not isinstance(pid, str) or not pid.strip():
                 raise FormulaError(f"{fname}: the passive id is a text.")
@@ -11183,12 +11216,26 @@ class FormulaEngine:
                                    f"texts.")
             if not formula.strip():
                 raise FormulaError(f"{fname}: the formula is empty.")
+            from logic import PASSIVE_DATA_ROOTS
+            known_f = frozenset(match.formula_functions.keys())
             try:
-                validate_program(formula, known_funcs=frozenset(
-                    match.formula_functions.keys()))
+                validate_program(formula, known_funcs=known_f,
+                                 attr_roots=PASSIVE_DATA_ROOTS)
             except FormulaError as ex:
                 raise FormulaError(f"{fname}: the formula doesn't parse: "
                                    f"{ex}")
+            if condition is None:
+                condition = ""
+            if not isinstance(condition, str):
+                raise FormulaError(f"{fname}: condition is formula text.")
+            if condition.strip():
+                try:
+                    validate_formula(condition, mode="eval",
+                                     known_funcs=known_f,
+                                     attr_roots=PASSIVE_DATA_ROOTS)
+                except FormulaError as ex:
+                    raise FormulaError(f"{fname}: the condition doesn't "
+                                       f"parse: {ex}")
             if extra_turns is not None and not isinstance(extra_turns, bool):
                 raise FormulaError(f"{fname}: extra_turns is True, False "
                                    f"or None.")
@@ -11196,7 +11243,8 @@ class FormulaEngine:
                 return Passive(id=pid, when=when.lower(), formula=formula,
                                target="" if target is None else str(target),
                                scope=str(scope), priority=priority,
-                               extra_turns=extra_turns)
+                               extra_turns=extra_turns,
+                               condition=condition.strip())
             except _VE as ex:
                 raise FormulaError(f"{fname}: {ex}")
 
@@ -11208,16 +11256,19 @@ class FormulaEngine:
 
         def _passive_add(eid_t: Any, pid: Any, when: Any, formula: Any,
                          priority: Any = 0, target: Any = "",
-                         scope: Any = "deep", extra_turns: Any = None
+                         scope: Any = "deep", extra_turns: Any = None,
+                         condition: Any = ""
                          ) -> bool:
             """passive_add(eid, id, when, formula, priority=0, target='',
-            scope='deep', extra_turns=None): give the unit its own passive,
+            scope='deep', extra_turns=None, condition=''): give the unit its own passive,
             as `!passive add` (an ability learned mid-fight). `when` is a
-            hook or several joined by commas. Refused when the unit already
-            has a passive of that id. Returns True."""
+            hook or several joined by commas; `condition` an expression
+            read before the formula (false skips the run, #461). Refused
+            when the unit already has a passive of that id. Returns
+            True."""
             e = _passive_owner("passive_add", eid_t)
             p = _new_passive("passive_add", pid, when, formula, priority,
-                             target, scope, extra_turns)
+                             target, scope, extra_turns, condition)
             if p.id in e.passives:
                 raise FormulaError(f"passive_add: `{e.id}` already has a "
                                    f"passive `{p.id}`.")
@@ -11237,14 +11288,15 @@ class FormulaEngine:
 
         def _gpassive_add(pid: Any, when: Any, formula: Any,
                           priority: Any = 0, target: Any = "",
-                          scope: Any = "deep", extra_turns: Any = None
+                          scope: Any = "deep", extra_turns: Any = None,
+                         condition: Any = ""
                           ) -> bool:
             """gpassive_add(id, when, formula, priority=0, target='',
-            scope='deep', extra_turns=None): a global passive, as
+            scope='deep', extra_turns=None, condition=''): a global passive, as
             `!gpassive add` (it fires for every unit). Refused when the
             match has one of that id. Returns True."""
             p = _new_passive("gpassive_add", pid, when, formula, priority,
-                             target, scope, extra_turns)
+                             target, scope, extra_turns, condition)
             if p.id in match.global_passives:
                 raise FormulaError(f"gpassive_add: the match already has a "
                                    f"global passive `{p.id}`.")
@@ -11268,16 +11320,17 @@ class FormulaEngine:
 
         def _team_passive_add(team: Any, pid: Any, when: Any, formula: Any,
                               priority: Any = 0, target: Any = "",
-                              scope: Any = "deep", extra_turns: Any = None
+                              scope: Any = "deep", extra_turns: Any = None,
+                         condition: Any = ""
                               ) -> bool:
             """team_passive_add(team, id, when, formula, priority=0,
-            target='', scope='deep', extra_turns=None): a passive on every
+            target='', scope='deep', extra_turns=None, condition=''): a passive on every
             unit of `team`, as `!team passive add` (an aura spell buffing a
             side). Refused when the team has one of that id. Returns
             True."""
             t = _team_key("team_passive_add", team)
             p = _new_passive("team_passive_add", pid, when, formula,
-                             priority, target, scope, extra_turns)
+                             priority, target, scope, extra_turns, condition)
             bucket = match.team_passives.setdefault(t, {})
             if p.id in bucket:
                 raise FormulaError(f"team_passive_add: team `{t}` already "
@@ -11614,6 +11667,270 @@ class FormulaEngine:
             except VTTError as ex:
                 raise FormulaError(str(ex))
         ns["reactions_picked_list"] = _reactions_picked_list
+
+        # ---- the action use log (#307), action data (#22), end_turn ----
+        def _actions_used_entries(eid_t: Any, since: Any, tag: Any,
+                                  name: Any, path: Any, fn: str):
+            import action as _action
+            eid, _e = _resolve_entity(eid_t, fn)
+            try:
+                return _action.action_uses(match, eid, since, tag, name,
+                                           path, fn)
+            except VTTError as ex:
+                raise FormulaError(str(ex))
+
+        def _actions_used(eid_t: Any, since: Any = "own_turn",
+                          tag: Any = None, name: Any = None,
+                          path: Any = None) -> int:
+            """actions_used(eid, since='own_turn', tag=None, name=None,
+            path=None): how many actions unit `eid` used (#307): since the
+            start of its own latest turn (`own_turn`; every one before its
+            first turn), this `turn`, this `round` (refused under ATB) or
+            `ever` (the match keeps the newest 2000 uses). `tag` is a tag
+            filter on the actions' tags, `name` an action name (two swords'
+            `slash` both count), `path` one action's full path. A use is
+            an action that ran to its end (typed, use_action, or another
+            action's body), or one reactions cancelled that paid its cost;
+            a failed or refunded one isn't, nor a reaction's half
+            (reactions_used counts those). A rider's seat action counts on
+            the rider. "One attack per turn" is `actions_used(self,
+            tag='attack') < 1` in an action's condition."""
+            return len(_actions_used_entries(eid_t, since, tag, name, path,
+                                             "actions_used"))
+        ns["actions_used"] = _actions_used
+
+        def _actions_used_list(eid_t: Any, since: Any = "own_turn",
+                               tag: Any = None, name: Any = None,
+                               path: Any = None) -> List[str]:
+            """actions_used_list(eid, since='own_turn', tag=None, name=None,
+            path=None): the names of the actions actions_used counts, in
+            the order they were used (an action used twice is listed
+            twice). "Never the same action twice in a row":
+            `len(actions_used_list(self, 'ever')) == 0 or
+            actions_used_list(self, 'ever')[-1] != action_name`.
+            Loopable."""
+            return [str(r.get("name")) for r in _actions_used_entries(
+                eid_t, since, tag, name, path, "actions_used_list")]
+        ns["actions_used_list"] = _actions_used_list
+
+        def _actions_used_add(eid_t: Any, name: Any, path: Any = None,
+                              tags: Any = None) -> bool:
+            """actions_used_add(eid, name, path=None, tags=None): record a
+            use of action `name` by unit `eid` as if it had run (a status
+            that costs the target its attack this turn). `tags` are the
+            use's tags (a list or comma text); without them, the tags (and
+            path) of the unit's action of that name when it has exactly
+            one. Returns True."""
+            import action as _action
+            from logic import normalize_tags
+            eid, _e = _resolve_entity(eid_t, "actions_used_add")
+            if not isinstance(name, str) or not name.strip():
+                raise FormulaError("actions_used_add: `name` is an action "
+                                   "name.")
+            use_path = str(path) if path is not None else ""
+            use_tags = normalize_tags(tags) if tags is not None else []
+            if tags is None or path is None:
+                try:
+                    act = _action.find_unit_action(match, eid, name, path,
+                                                   "actions_used_add")
+                    use_tags = list(act.tags) if tags is None else use_tags
+                    use_path = act.full_path
+                except VTTError:
+                    pass
+            _action.record_action_use(match, eid, name, use_path, use_tags,
+                                      "added")
+            return True
+        ns["actions_used_add"] = _actions_used_add
+
+        def _actions_used_remove(eid_t: Any, name: Any = None,
+                                 tag: Any = None, path: Any = None) -> bool:
+            """actions_used_remove(eid, name=None, tag=None, path=None):
+            take the newest use of unit `eid` matching the filters out of
+            the log, whenever it was ("your next attack this turn is free
+            again"). Returns True when one was removed."""
+            import action as _action
+            eid, _e = _resolve_entity(eid_t, "actions_used_remove")
+            try:
+                return _action.remove_action_use(match, eid, name, tag, path)
+            except VTTError as ex:
+                raise FormulaError(str(ex))
+        ns["actions_used_remove"] = _actions_used_remove
+
+        def _count_use(on: Any = True) -> bool:
+            """count_use(on=True): whether the use of the action running
+            now goes into the action log (actions_used). Only inside an
+            action's own programs (prepare, cost, body); it touches the
+            log alone: the action's cooldown and anything its data counts
+            stay as they are. count_use(False) keeps a free use out;
+            count_use(True) records one that reactions cancelled although
+            it was refunded. The last call wins; a failed action records
+            nothing whatever it said. No effect in a reaction's halves
+            (reactions_used counts reactions). Returns `on`."""
+            import action as _action
+            state = _action.ACTION_USE_STATE.get()
+            if state is None:
+                raise FormulaError("count_use() works only inside an "
+                                   "action's own programs (prepare, cost, "
+                                   "body).")
+            state["count"] = bool(on)
+            return bool(on)
+        ns["count_use"] = _count_use
+
+        def _action_get(eid_t: Any, name: Any, key: Any, default: Any = None,
+                        path: Any = None) -> Any:
+            """action_get(eid, name, key, default=None, path=None): the
+            value at `key` (a dotted path) in the own data of action `name`
+            of unit `eid` (its own, a status's, its seat's when it rides),
+            else `default`. `path` picks one action when several share the
+            name (else refused, naming them). A status's action reads the
+            instance's `action_data.<action>` first, then the status's
+            action. `action_get(self, 'dodge', 'cooldown_left', 0)` is the
+            cooldown left; inside the action, `this_action.<key>` reads the
+            same."""
+            import action as _action
+            eid, _e = _resolve_entity(eid_t, "action_get")
+            if not isinstance(key, str) or not key:
+                raise FormulaError("action_get: `key` is a var path.")
+            try:
+                act = _action.find_unit_action(match, eid, name, path,
+                                               "action_get")
+            except VTTError as ex:
+                raise FormulaError(str(ex))
+            return jcopy(_action.action_value(match, act, key, default))
+        ns["action_get"] = _action_get
+
+        def _action_set(eid_t: Any, name: Any, key: Any, value: Any,
+                        path: Any = None) -> Any:
+            """action_set(eid, name, key, value, path=None): write `value`
+            at `key` (a dotted path) in the own data of action `name` of
+            unit `eid`, through the var chokepoint (hooks, tracking); a
+            status's action writes into the instance's
+            `action_data.<action>`, a seat action onto its vehicle. Charges
+            are composed with it: the action's cost checks and spends
+            `this_action.charges`, a turn passive refills it. Returns
+            `value`."""
+            import action as _action
+            eid, _e = _resolve_entity(eid_t, "action_set")
+            if not isinstance(key, str) or not key:
+                raise FormulaError("action_set: `key` is a var path.")
+            try:
+                act = _action.find_unit_action(match, eid, name, path,
+                                               "action_set")
+                match.surface_log(_action.action_write(match, act, key,
+                                                       value))
+            except VTTError as ex:
+                raise FormulaError(str(ex))
+            return value
+        ns["action_set"] = _action_set
+
+        def _action_var_path(eid_t: Any, name: Any, path: Any = None) -> str:
+            """action_var_path(eid, name, path=None): the var path of
+            action `name`'s dict on the unit that holds it, for
+            entity[...] reads and the container helpers (`var_add(self,
+            action_var_path(self, 'bolt') + '.charges', -1)`). A seat
+            action's dict is on its vehicle; a status's action has none
+            (its data lives in the status: action_get / action_set)."""
+            import action as _action
+            eid, _e = _resolve_entity(eid_t, "action_var_path")
+            try:
+                act = _action.find_unit_action(match, eid, name, path,
+                                               "action_var_path")
+            except VTTError as ex:
+                raise FormulaError(str(ex))
+            if act.full_path.startswith(_action.STATUS_SOURCE_PREFIX):
+                raise FormulaError(
+                    f"action_var_path: `{act.name}` is granted by a status; "
+                    f"its data lives in the status (action_get / "
+                    f"action_set).")
+            return act.full_path
+        ns["action_var_path"] = _action_var_path
+
+        def _end_turn() -> bool:
+            """end_turn(): the turn under way passes (as `!turn next`) once
+            the outermost action running now and its reaction exchange have
+            resolved; outside an action (a passive, a watcher, `!eval`), at
+            the end of the command. A reaction window still waiting keeps
+            the request until the command that resolves it. Nothing passes
+            when the action fails (its rollback drops the request). An
+            extra turn under way is the turn that passes. Ending only the
+            acting unit's turn: `if current_id() == self: end_turn()`.
+            Returns True."""
+            match.end_turn_pending = True
+            return True
+        ns["end_turn"] = _end_turn
+
+        def _passive_where(owner: Any, pid: Any, fn: str):
+            """(place, passive id) of the passive `pid` of `owner`: a unit
+            id (its own passive, else one it holds in a status or an item),
+            `global` or `team:<team>`."""
+            from logic import passive_place
+            if not isinstance(pid, str) or not pid:
+                raise FormulaError(f"{fn}: `id` is a passive id.")
+            if owner == "global":
+                if pid not in match.global_passives:
+                    raise FormulaError(f"{fn}: no global passive `{pid}`.")
+                return ("global",), pid
+            if isinstance(owner, str) and owner.startswith("team:"):
+                team = owner[5:]
+                if pid not in (match.team_passives.get(team) or {}):
+                    raise FormulaError(f"{fn}: team `{team}` has no passive "
+                                       f"`{pid}`.")
+                return ("team", team), pid
+            eid, e = _resolve_entity(owner, fn)
+            if pid in e.passives:
+                return ("own", eid), pid
+            for hp in match.held_passives(e):
+                if hp.id == pid:
+                    return passive_place(match, hp, eid), pid
+            raise FormulaError(f"{fn}: `{eid}` has no passive `{pid}`.")
+
+        def _passive_get(owner: Any, pid: Any, key: Any, default: Any = None,
+                         unit: Any = None) -> Any:
+            """passive_get(owner, id, key, default=None, unit=None): the
+            value at `key` (a dotted path) in passive `id`'s own data, else
+            `default`. `owner` is a unit id (its own passive, else one a
+            status or an item of it holds), `global` or `team:<team>`.
+            With `unit`, the data the passive keeps for that unit
+            (`this_passive_unit` when it fires there) instead."""
+            from logic import (passive_data_read, passive_unit_key,
+                               _dig_path, _MISSING)
+            if not isinstance(key, str) or not key:
+                raise FormulaError("passive_get: `key` is a var path.")
+            place, pid = _passive_where(owner, pid, "passive_get")
+            if unit is not None:
+                uid, ue = _resolve_entity(unit, "passive_get")
+                box = ue.passive_data.get(passive_unit_key(place, pid))
+                got = _dig_path(box if isinstance(box, dict) else {}, key)
+            else:
+                got = _dig_path(passive_data_read(match, place, pid), key)
+            return default if got is _MISSING else jcopy(got)
+        ns["passive_get"] = _passive_get
+
+        def _passive_set(owner: Any, pid: Any, key: Any, value: Any,
+                         unit: Any = None) -> Any:
+            """passive_set(owner, id, key, value, unit=None): write `value`
+            at `key` in passive `id`'s own data (owner as passive_get; a
+            status's passive writes into the bearer's instance, an item's
+            into its record). With `unit`, into the data the passive keeps
+            for that unit. Returns `value`."""
+            from logic import (passive_data_write, passive_unit_write,
+                               passive_unit_key)
+            if not isinstance(key, str) or not key:
+                raise FormulaError("passive_set: `key` is a var path.")
+            place, pid = _passive_where(owner, pid, "passive_set")
+            try:
+                if unit is not None:
+                    uid, _ue = _resolve_entity(unit, "passive_set")
+                    passive_unit_write(match, uid,
+                                       passive_unit_key(place, pid), key,
+                                       value)
+                else:
+                    match.surface_log(passive_data_write(match, place, pid,
+                                                         key, value))
+            except VTTError as ex:
+                raise FormulaError(str(ex))
+            return value
+        ns["passive_set"] = _passive_set
 
         # ---- the damage pipeline (#25, damage.py) ----
         _UNSET = object()
@@ -14016,12 +14333,12 @@ class FormulaEngine:
         full_locals = full_locals | frozenset(preset)
 
         full = _EntityAccessTransformer(
-            full_locals, action_mode=action_mode, locals_ok=True,
-            attr_roots=attr_roots,
+            full_locals | attr_roots, action_mode=action_mode,
+            locals_ok=True, attr_roots=attr_roots,
         ).visit(full)
         ast.fix_missing_locations(full)
         _validate_tree(
-            full, known_funcs=known, known_params=full_locals,
+            full, known_funcs=known, known_params=full_locals | attr_roots,
             action_mode=action_mode,
         )
 
@@ -14048,11 +14365,13 @@ class FormulaEngine:
                 return None
             expr_tree = ast.Expression(body=trailing_expr)
             expr_tree = _EntityAccessTransformer(
-                full_locals, action_mode=action_mode, attr_roots=attr_roots,
+                full_locals | attr_roots, action_mode=action_mode,
+                attr_roots=attr_roots,
             ).visit(expr_tree)
             ast.fix_missing_locations(expr_tree)
             _validate_tree(
-                expr_tree, known_funcs=known, known_params=full_locals,
+                expr_tree, known_funcs=known,
+                known_params=full_locals | attr_roots,
                 action_mode=action_mode,
             )
             try:

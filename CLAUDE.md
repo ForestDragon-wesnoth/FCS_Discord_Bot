@@ -76,6 +76,32 @@ not new engine code. Add a shortcut only when GMs would write the same
 composition over and over (lowest_var / highest_var exist because every
 targeting formula needed the same accumulator loop).
 
+### Give the thing a place for its own data; ship the common case as a rule
+
+User direction (bundle #307 / #22 / #391 / #10, the model for later
+features): when a mechanic needs state (a cooldown, a charge count, a
+once-per-turn mark), give the thing that owns it a place to keep data and a
+binding to reach it, then ship only the commonest mechanic as a thin,
+rule-driven shortcut over that data. Everything else composes from it.
+
+- **Cooldowns** (§7.6): an action keeps `cooldown_left` in its own dict
+  (`this_action`, `action_get` / `action_set`), written through `write_var`,
+  so it follows a looted item, shows in `!ent dump` and a GM edits it like
+  any var. The engine part is three gamerules (start formula, tick formula,
+  when) and a refusal. Charges have no engine field: a condition on
+  `this_action.charges`, a cost spending one, a passive refilling it
+  (scenario 1347).
+- **Once-per-turn / per-round passives** (§7.2): no `limit=` field. A passive
+  has its own `data` (`this_passive`), the data it keeps per unit it fires on
+  (`this_passive_unit`) and a `condition`; "once per turn" is a condition
+  comparing a stored turn with `turns_elapsed()` and a formula storing it
+  (scenario 1349).
+
+The first design proposed for both was a hardcoded field set (`charges`,
+`max_charges`, `recharge`, `limit=`, `per=`); the user replaced it with the
+data-plus-rule shape, which answers variations no field set would (a
+recharge on a kill, a limit shared by two passives) without engine code.
+
 ### Privacy keeps the mystery for players; hosts are trusted
 
 Private vars, private templates, fog, POV filters and formula-text hiding
@@ -1641,6 +1667,33 @@ hardcodes**.
   formula, priority=, target=, scope=, extra_turns=)` / `passive_remove`,
   `gpassive_add` / `_remove`, `team_passive_add` / `_remove` (#394,
   mutating). A silencing status is two hooks calling passive_enable.
+- **Passive conditions and data** (#461, #10, 1349-1350): a passive's
+  `condition` (`condition=` on every passive add, `!passive / !gpassive /
+  !team passive / !defpassive condition`, a held record's `condition`) is an
+  expression read before its formula with the same bindings; false skips
+  the run with no line (`hook_output` kind `skip`), and the shape
+  `entity[self].<path> <op> <number>` is read without the formula engine
+  (`_simple_var_test`). A passive's own `data` (`Passive.data`, saved when
+  non-empty; `!passive ... data <id> [<path> [<value> | -]]`) is
+  `this_passive` in its formulas: one dict for every unit it fires on (a
+  held item passive's lives in its record's `data`, written through
+  write_var; a status's passive's in each bearer's instance under
+  `passive_data.<id>`, `STATUS_PASSIVE_DATA_KEY`). `this_passive_unit` is
+  the data it keeps for the unit it fires on (`Entity.passive_data`, keyed
+  by `passive_unit_key`: `own:` / `global:` / `team:` / `item:<path>:` /
+  `status:<name>:` + id; unit history in UNIT_HISTORY_KEYS, so templates,
+  statblocks, snapshots, prefabs, clones and copies leave it out). Both are
+  `PassiveDataProxy` / `PassiveUnitProxy` (logic.py), bound through
+  `eval_program(action_bindings=, attr_roots=PASSIVE_DATA_ROOTS)`; a
+  non-action program may assign an attribute of an attr root (the
+  transformer's passthrough). `get(this_passive, key, default)` reads with
+  a default (`formula._get` calls a proxy's `proxy_get`). Reads and writes
+  from outside: `passive_get(owner, id, key, default=None, unit=None)` /
+  `passive_set(owner, id, key, value, unit=None)` (owner a unit id,
+  `global`, `team:<t>`). A default passive's copy whose data changed still
+  counts as its default when the defaults sync, and an updated copy keeps
+  its data (`sync_default_passives`' `bare`). Lint reads the formula and
+  the condition with the two roots (`_passive_slots`).
 - **Var hooks** (`on_var_*`, `on_var_written`, `on_var_write_attempt`): run
   bottom-up for subtree writes; `self` is the CURRENT-TURN unit, and the
   extras carry changed_key / old_value / new_value / intended_value /
@@ -1938,6 +1991,16 @@ hardcodes**.
   shown "(extra)", included in next_turns) show the queue through the
   channel's view; `!match info`, `!list` and the history diff name the
   extra turn's unit as the current one.
+- **`end_turn()`** (#391, user design: a formula, no action field; 1348,
+  1350) sets `Match.end_turn_pending` (saved, undo state, so a failed
+  action's rollback drops it). `vtt_commands._settle_end_turn` runs after
+  each command and each batch / macro / sweep line (beside
+  `_close_unanswered_window`, and after a watcher poll that fired), when no
+  action is running and no reaction exchange is on the stack or queued: it
+  passes the turn as `!turn next` (`_turn_next_text`, shared) under a
+  `⏭ end_turn():` line. A turn change whose hooks ask again passes again,
+  at most the turn order's length + 1 times per command, then a ⚠️. Ending
+  only the acting unit's turn is `if current_id() == self: end_turn()`.
 - **`!turn set <id>`** (`Match.set_turn`) is a turn change: the acting
   unit's turn ends (turn_end hooks, ticks), <id>'s starts (turn_start,
   schedules, the turn autosave); under ATB <id>'s bar resets as if it had
@@ -2472,6 +2535,50 @@ hardcodes**.
   (`_CROSS_LEVELS`), so a failed outer action restores them too (812, 818,
   856). Writing under an `actions` var needs a host (`!ent set_var` /
   `set_vars` / `delete_var`), so a player can't author an action body.
+- **The use log** (#307, 1345, 1347): `Match.action_log` (saved, undo
+  state, the newest `action.ACTION_LOG_MAX` 2000) gets an entry {unit,
+  name, path, tags, turn, round, outcome} when an action runs to its end
+  (`run_action`'s success tail: typed, use_action, a body's nested action;
+  `use_unit` records a rider's seat action on the rider), and when reactions
+  cancel it and it pays (`cancelled_action_cost pay`, `reactions._cancelled`,
+  outcome `cancelled`); a refunded or failed action records nothing, and a
+  reaction's half (`run_action(reaction_half=True)`) is reactions_used's.
+  `count_use(on)` in the action's own programs overrides that for the log
+  alone (`action.ACTION_USE_STATE`; an exchange carries it from the
+  prepare's run in `ex["count_use"]`). Reads `actions_used(eid,
+  since='own_turn', tag=, name=, path=)` / `actions_used_list` (since:
+  own_turn / turn / round / ever); writes `actions_used_add` /
+  `actions_used_remove`.
+- **An action's own data** (#22, 1346-1347): `this_action` (an
+  `ActionDataProxy`, bound in every program of the action, its conditions,
+  list note and a reaction's condition) reads and writes the action's
+  dict: `write_var` at its full path for an action in vars (a seat action's
+  dict is on its vehicle), a status change of the instance's
+  `action_data.<action>` for a status's action (`STATUS_ACTION_DATA_KEY`;
+  reads fall back to the definition's action). From outside:
+  `action_get(eid, name, key, default=None, path=None)`, `action_set`,
+  `action_var_path` (`find_unit_action`: own, status and seat actions; a
+  shared name needs `path=`).
+- **Cooldowns** (#22, user design, 1346-1347, 1350): an action's `cooldown`
+  (a number, or an expression with self = the actor; `_cooldown_field`).
+  On success (and a paid cancel) `start_cooldown` writes `cooldown_left`
+  (the rule `action_cooldown_start_formula`, binding `cooldown`) and
+  `cooldown_started` (turns_elapsed). `run_action` refuses an action whose
+  `cooldown_left` is above 0 (reason `cooldown`,
+  `action_cooldown_message_format`), a reaction on cooldown isn't offered
+  (`reactions._reaction_open`), and a reaction starts its cooldown on its
+  first half. `fire_status_tick` at the `action_cooldown_when` phase
+  (turn_end default, turn_start, never) calls `tick_cooldowns` for the
+  turn's units (attached parts ride the body's clock; a vehicle outside
+  the turn order counts on its riders' turns; skipped turns count, extra
+  turns don't): each action above 0 takes `action_cooldown_tick_formula`
+  (binding `cooldown_left`), skipped in the turn the cooldown started, so
+  `cooldown: n` keeps it unusable for the holder's next n own turns.
+  `action_cooldown_tags` (default `cooldown`) are added to every action
+  with a cooldown at discovery (source `rule action_cooldown_tags`), an
+  ordinary tag a status can forbid. The two formula rules lint as
+  expressions with their names (`vtt_commands._ATTR_EXPRESSION_RULES`,
+  `formula.RULE_ATTR_ROOTS`).
 - **Action tags** (#234, 916-918): an action's own `tags` stay with
   it; a container's `action_tags` (any dict above the action: the vars
   root, an item, an `actions` dict, a mount slot) reach every action
