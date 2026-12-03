@@ -2151,6 +2151,7 @@ def parse_target(
     missing_corpse: Optional[Any] = None,
     map_of: Optional[Any] = None,
     directions: bool = False,
+    select: Optional[Any] = None,
 ) -> Tuple[Any, List[str]]:
     """Consume the leading tokens that constitute the target and
     return `(target_value, remaining_tokens)`. The remaining tokens
@@ -2182,6 +2183,14 @@ def parse_target(
     the cell that many steps from the actor's anchor that way; diagonals
     where allow_diagonal_movement is on. A word typed for an action
     without it is refused with the way to opt in.
+
+    `select` (#433): the caller's selector reader. An entity_list or
+    corpse_list target then also takes `!find` selector words
+    (`group:party`, `near:hero:5`, `find:"team=blue hp<5"`, see
+    selector_word), and a location_list target `cells:` words:
+    `select(kind, words, typed=, map_name=)` gives the ids ("entity" /
+    "corpse") or (map name, cells) ("cells") they match, the typed ids
+    first, the matches after them.
     """
     # `missing(eid, token)`: the caller's test for a unit to treat as
     # missing (one the channel's view hides), raising its own refusal.
@@ -2247,19 +2256,44 @@ def parse_target(
             )
         return (_check_on_map(match, x, y, actor, map_name),
                 list(tokens[2:]))
-    if target_type == "entity_list":
-        eids: List[str] = []
+    if target_type in ("entity_list", "corpse_list"):
+        ids: List[str] = []
+        words: List[str] = []
         i = 0
-        while i < len(tokens) and "=" not in tokens[i]:
-            eid = _resolve_eid_for_action(tokens[i], match)
-            check(eid, tokens[i])
-            eids.append(eid)
+        while i < len(tokens):
+            t = tokens[i]
+            if select is not None and selector_word(t):
+                words.append(t)
+            elif "=" in t:
+                break
+            elif target_type == "entity_list":
+                eid = _resolve_eid_for_action(t, match)
+                check(eid, t)
+                ids.append(eid)
+            else:
+                check_corpse(t)
+                ids.append(t)
             i += 1
-        if not eids:
-            raise VTTError("entity_list target needs at least one entity.")
-        return eids, list(tokens[i:])
+        if words:
+            got = select("entity" if target_type == "entity_list"
+                         else "corpse", words, typed=bool(ids))
+            ids += [x for x in got if x not in ids]
+        if not ids:
+            hint = ""
+            if select is not None and i < len(tokens):
+                # A comparison is an action arg here (#433).
+                hint = (f" `{tokens[i]}` is an action arg here: a "
+                        f"comparison selects in `find:\"{tokens[i]}\"`.")
+            raise VTTError(("entity_list target needs at least one entity."
+                            if target_type == "entity_list" else
+                            "corpse_list target needs at least one corpse "
+                            "id.") + hint)
+        return ids, list(tokens[i:])
     if target_type == "location_list":
         coords: List[Coord] = []
+        cwords = ([t for t in tokens if _is_cells_token(t)]
+                  if select is not None else [])
+        tokens = [t for t in tokens if t not in cwords]
         i = 0
         while i + 1 < len(tokens) and "=" not in tokens[i] and "=" not in tokens[i + 1]:
             try:
@@ -2268,6 +2302,15 @@ def parse_target(
                 break
             coords.append(_check_on_map(match, x, y, actor, map_name))
             i += 2
+        if cwords:
+            # The `cells:` words' cells after the typed ones (#433, #455),
+            # on the typed cells' map when there are any.
+            cmap, cells = select("cells", cwords, typed=bool(coords),
+                                 map_name=(coords[0].map if coords
+                                           else map_name))
+            have = {(c.x, c.y) for c in coords}
+            coords += [_check_on_map(match, x, y, actor, cmap)
+                       for x, y in cells if (x, y) not in have]
         if not coords:
             raise VTTError(
                 "location_list target needs at least one paired `<x> <y>`."
@@ -2279,18 +2322,29 @@ def parse_target(
         cid = tokens[0]
         check_corpse(cid)
         return cid, list(tokens[1:])
-    if target_type == "corpse_list":
-        cids: List[str] = []
-        i = 0
-        while i < len(tokens) and "=" not in tokens[i]:
-            check_corpse(tokens[i])
-            cids.append(tokens[i])
-            i += 1
-        if not cids:
-            raise VTTError("corpse_list target needs at least one corpse id.")
-        return cids, list(tokens[i:])
     # Should be unreachable given ALLOWED_TARGET_TYPES.
     raise VTTError(f"unknown target type `{target_type}`.")
+
+
+# The `!find` selector kinds a list target takes as words (#433), plus
+# `find:"<selector words>"` for anything, comparisons included (a bare
+# `team=blue` is an action arg).
+SELECTOR_KINDS = frozenset({
+    "status", "group", "action", "tag", "map", "size", "near", "chain",
+    "within", "zone", "part_of", "riding", "sees", "where", "find"})
+
+
+def selector_word(token: str) -> bool:
+    """Whether `token` is a selector word of a list target: a `!find` kind
+    word (`group:party`, `!status:stunned`), never a unit id (ids hold no
+    `:`)."""
+    body = token[1:] if token.startswith("!") else token
+    kind, sep, _rest = body.partition(":")
+    return bool(sep) and kind in SELECTOR_KINDS
+
+
+def _is_cells_token(token: str) -> bool:
+    return token.startswith("cells:") or token.startswith("!cells:")
 
 
 def _resolve_eid_for_action(token: str, match: "Match") -> str:

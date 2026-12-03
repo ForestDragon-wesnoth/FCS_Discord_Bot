@@ -2170,7 +2170,7 @@ def _queue_use(m: Any, mgr: Any, ctx: Any, action: Any, eid: str,
 
 async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
                      tail: List[str], *, missing=None, missing_corpse=None,
-                     map_of=None) -> None:
+                     map_of=None, select=None) -> None:
     from action import (lookup_action, parse_target, parse_args_tokens,
                         dedupe_targets)
     ex = m.reaction_exchange
@@ -2213,7 +2213,8 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
                                      missing=missing,
                                      missing_corpse=missing_corpse,
                                      map_of=map_of,
-                                     directions=act.direction_target)
+                                     directions=act.direction_target,
+                                     select=select)
     args = parse_args_tokens(remaining, act.default_arg)
     target, dup = dedupe_targets(act.target_type, target, act.name)
     _kept, refused = reaction_target_check(m, ex, uid, act, via, target,

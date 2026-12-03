@@ -18097,8 +18097,9 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if len(args) > 1:
             predicates = _bind_find_maps(
                 ctx, m, [_parse_find_selector(t) for t in args[1:]])
-            ids = [e.id for e in m.entities_in_turn_order()
-                   if _find_match_entity(m, e, predicates, None)]
+            with _selector_view(m, predicates):
+                ids = [e.id for e in m.entities_in_turn_order()
+                       if _find_match_entity(m, e, predicates, None)]
         else:
             ids = list(m.turn_order)
         if not ids:
@@ -21183,6 +21184,41 @@ def _parse_find_predicate(token: str) -> Tuple[str, str, Optional[str]]:
         "action"  — action:NAME            (value is None, key is NAME)
         "<op>"    — one of =, !=, <, <=, >, >=  (key is var path, value is RHS)
     Raises VTTError on malformed input."""
+    if token.startswith("where:"):
+        # where:<expression> (#552): a read-only formula, self = the
+        # candidate; checked here so a bad one is refused before anything
+        # is read.
+        src = token[len("where:"):]
+        if not src.strip():
+            raise VTTError("`where:` needs a formula: "
+                           "`where:\"entity[self].hp < entity[self].max_hp\"`.")
+        _check_where_formula(src)
+        return "where", src, None
+    if token.startswith("zone:"):
+        # zone:<name> (#452): units with a cell in the zone.
+        name = token[len("zone:"):]
+        if not name:
+            raise VTTError("`zone:` predicate needs a zone name.")
+        return "zone", name, None
+    if token.startswith("part_of:"):
+        # part_of:<eid> (#452): the unit's body parts, parts of parts too.
+        name = token[len("part_of:"):]
+        if not name:
+            raise VTTError("`part_of:` predicate needs a unit id.")
+        return "part_of", name, None
+    if token.startswith("riding:"):
+        # riding:<eid>[:<slot>] (#452): the units mounted on it.
+        parts = token[len("riding:"):].split(":")
+        if len(parts) not in (1, 2) or not all(parts):
+            raise VTTError("`riding:` predicate needs `riding:<eid>` or "
+                           "`riding:<eid>:<slot>`.")
+        return "riding", parts[0], (parts[1] if len(parts) > 1 else None)
+    if token.startswith("sees:"):
+        # sees:<eid> (#452): the units it sees (visible_entities).
+        name = token[len("sees:"):]
+        if not name:
+            raise VTTError("`sees:` predicate needs a unit id.")
+        return "sees", name, None
     if token.startswith("status:"):
         name = token[len("status:"):]
         if not name:
@@ -21260,7 +21296,9 @@ def _parse_find_predicate(token: str) -> Tuple[str, str, Optional[str]]:
         f"Unrecognized find predicate `{token}`. Expected `key=value`, "
         f"`key<value`, `status:NAME`, `group:NAME`, `action:NAME`, "
         f"`map:NAME`, `size:<category>[+|-]`, `near:<eid>:<radius>`, "
-        f"`within:<x>:<y>:<radius>` or `chain:<eid>:<count>[:<max_jump>]`."
+        f"`within:<x>:<y>:<radius>`, `chain:<eid>:<count>[:<max_jump>]`, "
+        f"`zone:NAME`, `part_of:<eid>`, `riding:<eid>[:<slot>]`, "
+        f"`sees:<eid>` or `where:\"<formula>\"`."
     )
 
 
@@ -21377,6 +21415,9 @@ def _parse_find_selector(token: str) -> Tuple[bool, List[Tuple[str, str, Optiona
     body = token[1:] if neg else token
     if not body:
         raise VTTError("`!` needs a predicate after it (`!status:stunned`).")
+    if body.startswith("where:"):
+        # A formula is one predicate: a `|` inside it is formula text.
+        return neg, [_parse_find_predicate(body)]
     alts: List[Tuple[str, str, Optional[str]]] = []
     for raw in body.split("|"):
         if not raw:
@@ -21392,8 +21433,11 @@ def _parse_find_selector(token: str) -> Tuple[bool, List[Tuple[str, str, Optiona
             if not alts:
                 raise
         kind, key, _val = alts[-1]
-        if kind in ("status", "group", "action", "map", "tag"):
+        if kind in ("status", "group", "action", "map", "tag", "zone",
+                    "part_of", "sees"):
             alts.append((kind, raw, None))
+        elif kind == "riding":
+            alts.append(_parse_find_predicate("riding:" + raw))
         elif kind == "size":
             alts.append(_parse_find_predicate("size:" + raw))
         elif kind == "near":
@@ -21455,11 +21499,400 @@ def _chain_order(selectors) -> Optional[List[str]]:
     return None
 
 
+def _is_cells_word(tok: str) -> bool:
+    """Whether `tok` is a `cells:` word (#455), negated or not."""
+    return tok.startswith("cells:") or tok.startswith("!cells:")
+
+
+def _select_cells(ctx: ReplyContext, m: Match, words: List[str],
+                  map_name: Optional[str], pov: Optional[str],
+                  default_map: Optional["Map"] = None) -> Tuple["Map",
+                                                                List[Tuple[int, int]]]:
+    """The cells a run of `cells:` words names (#455), on one map, by row:
+    `cells:<x1>:<y1>:<x2>:<y2>`, `cells:zone:<name>`, `cells:tag:<filter>`
+    (the tile's tags, its template's and the ground's included),
+    `cells:all`, `cells:free` (no unit stands there); the words AND
+    together, `!` negates one, at least one is plain. The map: `map_name`,
+    else a zone word's map, else `default_map`, else the channel's. Under
+    a view (`pov`) only the cells it sees, and a zone it can't see reads as
+    missing. Refused past formula_cell_limit cells."""
+    parsed: List[Tuple[bool, str, str]] = []
+    for w in words:
+        neg = w.startswith("!")
+        spec = w[len("!cells:") if neg else len("cells:"):]
+        if not spec:
+            raise VTTError(f"`{w}` needs what to sweep: `cells:<x1>:<y1>:"
+                           f"<x2>:<y2>`, `cells:zone:<name>`, "
+                           f"`cells:tag:<filter>`, `cells:all` or "
+                           f"`cells:free`.")
+        low = spec.lower()
+        if low in ("all", "free"):
+            parsed.append((neg, low, ""))
+        elif spec.startswith("zone:") and spec[5:]:
+            parsed.append((neg, "zone", spec[5:]))
+        elif spec.startswith("tag:") and spec[4:]:
+            check_tag_filter(spec[4:])
+            parsed.append((neg, "tag", spec[4:]))
+        else:
+            parts = spec.split(":")
+            try:
+                nums = [int(p) for p in parts]
+            except ValueError:
+                nums = []
+            if len(nums) != 4:
+                raise VTTError(
+                    f"`{w}`: a cell word is `cells:<x1>:<y1>:<x2>:<y2>`, "
+                    f"`cells:zone:<name>`, `cells:tag:<filter>`, "
+                    f"`cells:all` or `cells:free`.")
+            parsed.append((neg, "rect", ":".join(map(str, nums))))
+    if not any(not neg for neg, _k, _v in parsed):
+        raise VTTError("A cell sweep needs a plain `cells:` word to start "
+                       "from (`!cells:...` only takes cells away).")
+    zones: Dict[str, Any] = {}
+    for _neg, kind, val in parsed:
+        if kind != "zone":
+            continue
+        zm = m.zone_map(val)
+        if zm is None or (pov is not None
+                          and not m.zone_visible_to(val, pov, zm)):
+            raise VTTError(f"`cells:zone:{val}`: no zone named `{val}`" + (
+                " (or this channel's view can't see it)."
+                if pov is not None else "."))
+        zones[val] = zm
+    if map_name is not None:
+        mp = _one_map(ctx, m, map_name)
+    elif zones:
+        mp = next(iter(zones.values()))
+    elif default_map is not None:
+        mp = default_map
+    else:
+        mp = _one_map(ctx, m, None)
+    for zn, zm in zones.items():
+        if zm is not mp:
+            raise VTTError(f"`cells:zone:{zn}` lies on map `{zm.name}`, "
+                           f"not on `{mp.name}`: a sweep covers one map.")
+    W, H = mp.grid_width, mp.grid_height
+    zcells = {zn: {tuple(c) for c in mp.zones[zn]["cells"]} for zn in zones}
+
+    def enum(kind: str, val: str):
+        if kind == "rect":
+            x1, y1, x2, y2 = map(int, val.split(":"))
+            xa, xb = sorted((x1, x2))
+            ya, yb = sorted((y1, y2))
+            xa, ya, xb, yb = max(xa, 1), max(ya, 1), min(xb, W), min(yb, H)
+            return [(x, y) for y in range(ya, yb + 1)
+                    for x in range(xa, xb + 1)]
+        if kind == "zone":
+            return sorted((tuple(c) for c in mp.zones[val]["cells"]),
+                          key=lambda c: (c[1], c[0]))
+        if kind == "tag" and m.ground_template(mp) is None:
+            return sorted(mp.tiles, key=lambda c: (c[1], c[0]))
+        return [(x, y) for y in range(1, H + 1) for x in range(1, W + 1)]
+
+    def size(kind: str, val: str) -> int:
+        if kind == "rect":
+            x1, y1, x2, y2 = map(int, val.split(":"))
+            return (abs(x2 - x1) + 1) * (abs(y2 - y1) + 1)
+        if kind == "zone":
+            return len(mp.zones[val]["cells"])
+        if kind == "tag" and m.ground_template(mp) is None:
+            return len(mp.tiles)
+        return W * H
+
+    def test(kind: str, val: str, x: int, y: int) -> bool:
+        if kind == "rect":
+            x1, y1, x2, y2 = map(int, val.split(":"))
+            return min(x1, x2) <= x <= max(x1, x2) \
+                and min(y1, y2) <= y <= max(y1, y2)
+        if kind == "zone":
+            return (x, y) in zcells[val]
+        if kind == "tag":
+            if pov is not None and not m.tile_visible_to(x, y, pov, mp):
+                return False
+            return tag_filter_matches(m.tile_tags(x, y, mp), val)
+        if kind == "free":
+            occ = m.cell_occupant(x, y, mp=mp)
+            return occ is None or _pov_hides(m, pov, occ)
+        return True
+
+    start = min((p for p in parsed if not p[0]),
+                key=lambda p: size(p[1], p[2]))
+    out = []
+    for x, y in enum(start[1], start[2]):
+        if not mp.in_bounds(x, y):
+            continue
+        if pov is not None and not m._fog_terrain_visible(pov, x, y, mp):
+            continue
+        if all(test(k, v, x, y) != neg for neg, k, v in parsed):
+            out.append((x, y))
+    limit = int(m.rules.get("formula_cell_limit", 100000))
+    if len(out) > limit:
+        raise VTTError(f"The `cells:` words name {len(out)} cells, more "
+                       f"than formula_cell_limit ({limit}) allows.")
+    return mp, out
+
+
+def _target_selector(ctx: ReplyContext, m: Match, notes: List[str]):
+    """The `select` reader a list target's selector words go through
+    (#433, action.parse_target): `!find`'s grammar over the channel's view
+    for everyone (a host too, unless pov_host_names_hidden lets the host
+    name hidden units), `find:"<words>"` holding any selector words. A
+    selector matching nothing is refused when no id was typed, else named
+    in a ⚠️ (into `notes`, with the query's own ⚠️ lines)."""
+    def view() -> Optional[str]:
+        return None if _host_names_hidden(ctx, m) else _query_pov(ctx, m)
+
+    def expand(words: List[str]) -> List[str]:
+        out: List[str] = []
+        for w in words:
+            if w.startswith("!find:"):
+                raise VTTError(f"`{w}`: `!` goes on a word inside "
+                               f"`find:\"...\"`, not on `find:`.")
+            if w.startswith("find:"):
+                inner = split_command_line(w[len("find:"):])
+                if not inner:
+                    raise VTTError("`find:` needs selector words: "
+                                   "`find:\"team=blue hp<5\"`.")
+                if any(_is_cells_word(t) for t in inner):
+                    raise VTTError("`cells:` words name cells: they go "
+                                   "in a location_list target.")
+                out += inner
+            else:
+                out.append(w)
+        return out
+
+    def select(kind: str, words: List[str], typed: bool = False,
+               map_name: Optional[str] = None):
+        pov = view()
+        text = " ".join(words)
+        if kind == "cells":
+            mp, cells = _select_cells(ctx, m, words, map_name, pov)
+            if not cells:
+                if not typed:
+                    raise VTTError(f"`{text}` names no cell.")
+                notes.append(f"⚠️ `{text}` names no cell.")
+            return mp.name, cells
+        preds = _bind_find_maps(ctx, m, [_parse_find_selector(t)
+                                         for t in expand(words)])
+        with m.vision_pass(), _selector_view(m, preds):
+            if kind == "entity":
+                got = [e.id for e in m.entities_in_turn_order()
+                       if not _pov_hides(m, pov, e.id)
+                       and _find_match_entity(m, e, preds, pov)]
+                chain = _chain_order(preds)
+                if chain is not None:
+                    got.sort(key=lambda i: chain.index(i)
+                             if i in chain else len(chain))
+            else:
+                got = [cid for mp_, cx, cy, cid, corpse in m.every_corpse()
+                       if (pov is None or m.corpse_visible_to(
+                           cid, corpse, cx, cy, pov, mp_))
+                       and _find_match_corpse(m, cid, (cx, cy, corpse, mp_),
+                                              preds, pov)]
+        notes.extend(_selector_notes(m, preds, pov))
+        noun = "unit" if kind == "entity" else "corpse"
+        if not got:
+            if not typed:
+                raise VTTError(f"`{text}` matches no {noun}"
+                               + (" this channel's view sees."
+                                  if pov is not None else "."))
+            notes.append(f"⚠️ `{text}` matches no {noun}"
+                         + (" this channel's view sees."
+                            if pov is not None else "."))
+        return got
+
+    return select
+
+
+def _check_where_formula(src: str) -> None:
+    """A `where:` formula (#552) parses as a read-only expression: the
+    `$()` test (ARG_SAFE functions only, no `!func`s), worded for it."""
+    from formula import validate_arg_safe
+    try:
+        validate_arg_safe(src)
+    except FormulaError as ex:
+        raise VTTError("`where:` " + str(ex).replace(
+            "a $() inline argument", "a `where:` selector").replace(
+            "inline $() argument", "formula"))
+
+
+class _WhereState:
+    """One `where:` word's reading over a query: the formula, how many
+    candidates it may still read (the owner limit selector_formula_checks)
+    and the errors it met (no match each; named once at the end)."""
+
+    def __init__(self, src: str) -> None:
+        self.src = src
+        self.left = owner_limit("selector_formula_checks")
+        self.errors = 0
+        self.first: Optional[str] = None
+
+
+def _where_matches(m: Match, cid: str, st: "_WhereState") -> bool:
+    """Whether `where:`'s formula holds with self = `cid` (a unit or a
+    corpse id). Runs inside _selector_view (the caller's private view, secret
+    rules hidden); a runtime error is no match, counted."""
+    if st.left <= 0:
+        raise VTTError(
+            f"`where:` would read more units or corpses than the owner "
+            f"limit selector_formula_checks "
+            f"({owner_limit('selector_formula_checks')}) allows: narrow the "
+            f"query with other words first (they are read before "
+            f"`where:`).")
+    st.left -= 1
+    try:
+        return bool(FormulaEngine(m).eval_expression(
+            st.src, EvalCtx(this=m.current_entity_id(), target=cid)))
+    except (FormulaError, VTTError) as ex:
+        st.errors += 1
+        if st.first is None:
+            st.first = f"`{cid}`: {ex}"
+        return False
+
+
+@contextlib.contextmanager
+def _selector_view(m: Match, selectors):
+    """While a query with a `where:` word matches: the vars read as the
+    command's reader may read them (private ones missing, as in `$()`), and
+    secret rules hidden. Nothing else changes."""
+    if not any(k == "where" for _n, alts in selectors for k, _k, _v in alts):
+        yield
+        return
+    from formula import _IN_ARG_TOKEN
+    token = _IN_ARG_TOKEN.set(True)
+    try:
+        with m.private_view(VAR_READER.get()):
+            yield
+    finally:
+        _IN_ARG_TOKEN.reset(token)
+
+
+def _ref_unit(m: Match, kind: str, key: str, pov: Optional[str]) -> Entity:
+    """The unit a `part_of:` / `riding:` / `sees:` word names, read through
+    the query's view (a hidden one reads as missing, as `near:`)."""
+    eid = _resolve_eid(m, key, view=False)
+    if eid not in m.entities or _pov_hides(m, pov, eid):
+        raise VTTError(f"`{kind}:` reference entity `{key}` not found.")
+    return m.entities[eid]
+
+
+def _bind_find_refs(ctx: ReplyContext, m: Match, selectors) -> list:
+    """The words naming another thing worked out once per query (#452,
+    #552): `zone:` -> (unit ids, map, cells), `part_of:` / `riding:` /
+    `sees:` -> the ids they match, `where:` -> its _WhereState (refused to a
+    non-host while inline_args_access is host: formulas read through fog).
+    Words holding `where:` move to the end, so it reads only candidates
+    every other word let through."""
+    kinds = ("zone", "part_of", "riding", "sees", "where")
+    if not any(k in kinds for _n, alts in selectors for k, _k, _v in alts):
+        return selectors
+    pov = _query_pov(ctx, m)
+    host = _acts_as_host(ctx, m)
+    memo: Dict[Tuple[str, str, Any], Any] = {}
+
+    def resolve(kind: str, key: str, val: Any) -> Any:
+        if kind == "where":
+            if not host and str(m.rules.get("inline_args_access", "all")) \
+                    == "host":
+                raise VTTError("`where:` formulas are host-only on this "
+                               "match (inline_args_access): a formula reads "
+                               "past the channel's view.")
+            return _WhereState(key)
+        if kind == "zone":
+            mp = m.zone_map(key)
+            if mp is None or (pov is not None
+                              and not m.zone_visible_to(key, pov, mp)):
+                raise VTTError(
+                    f"`zone:` no zone named `{key}`" + (
+                        " (or this channel's view can't see it)."
+                        if pov is not None else "."))
+            return (frozenset(m.entities_in_zone(key, mp)), mp.name,
+                    frozenset(tuple(c) for c in mp.zones[key]["cells"]))
+        ref = _ref_unit(m, kind, key, pov)
+        if kind == "part_of":
+            return frozenset(p.id for p in m.entity_part_subtree(ref.id))
+        if kind == "riding":
+            if val is not None:
+                slots = ref.vars.get("slots")
+                if not isinstance(slots, dict) or val not in slots:
+                    raise VTTError(f"`riding:` `{ref.id}` has no seat "
+                                   f"`{val}`.")
+            return frozenset(r.id for r in m.vehicle_riders(ref.id)
+                             if val is None or r.mount_slot == val)
+        # sees: a non-host asks only about the view's own team's units, as
+        # `!map ent_sight`: an enemy's sight answers its vision radius.
+        if pov is not None and not host:
+            root = m.body_root(ref)
+            if root.team is None or str(root.team) != str(pov):
+                raise VTTError(
+                    f"`sees:` reads the sight of your own team's units only "
+                    f"(this channel's team is `{pov}`).")
+        if not ref.is_alive:
+            return frozenset()
+        budget = [int(m.rules.get("formula_cell_limit", 100000))]
+        out = set()
+        for o in m.entities_in_turn_order():
+            if o.id == ref.id or not o.is_alive or o.map != ref.map \
+                    or o.is_glued_part or o.is_hidden_rider:
+                continue
+            if m.unit_sees_unit(ref, o, budget):
+                out.add(o.id)
+        return frozenset(out)
+
+    out = []
+    for neg, alts in selectors:
+        new_alts = []
+        for kind, key, val in alts:
+            if kind in kinds:
+                mk = (kind, key, val)
+                if kind == "where" or mk not in memo:
+                    memo[mk] = resolve(kind, key, val)
+                val = memo[mk]
+            new_alts.append((kind, key, val))
+        out.append((neg, new_alts))
+    plain = [w for w in out if not any(k == "where" for k, _k, _v in w[1])]
+    return plain + [w for w in out if w not in plain]
+
+
+def _with_notes(notes: List[str], text: str) -> str:
+    """A reply with the query's ⚠️ lines after it."""
+    return "\n".join([text] + list(notes)) if notes else text
+
+
+def _selector_notes(m: Match, selectors, pov: Optional[str] = None
+                    ) -> List[str]:
+    """The ⚠️ lines a query ends with: a `where:` formula that failed on
+    some candidates (no match each), and a comparison whose value is the
+    name of a var units hold (`hp<max_hp` compares with the text, #552)."""
+    notes: List[str] = []
+    for _neg, alts in selectors:
+        for kind, key, val in alts:
+            if kind == "where" and isinstance(val, _WhereState) \
+                    and val.errors:
+                notes.append(
+                    f"⚠️ `where:` failed on {val.errors} "
+                    f"{'candidate' if val.errors == 1 else 'candidates'} "
+                    f"(read as no match), first {val.first}")
+            elif kind in _FIND_OPS and isinstance(val, str) and val \
+                    and isinstance(_coerce_for_compare(val), str) \
+                    and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", val) \
+                    and any(
+                        _entity_path_value(m, e, val, pov)[0]
+                        for e in m.entities.values()
+                        if not _pov_hides(m, pov, e.id)):
+                notes.append(
+                    f"⚠️ `{key}{kind}{val}` compares `{key}` with the text "
+                    f"`{val}`, though units hold a var `{val}`. To compare "
+                    f"two vars use `where:`: `where:\"entity[self].{key} "
+                    f"{'==' if kind == '=' else kind} entity[self].{val}\"`.")
+    return notes
+
+
 def _bind_find_maps(ctx: ReplyContext, m: Match, selectors) -> list:
     """`selectors` with each `within:<x>:<y>` cell put on one map: the map
     a plain `map:<name>` word names (every one must exist), else the
     channel's map by the hierarchy."""
-    selectors = _bind_find_chains(ctx, m, selectors)
+    selectors = _bind_find_refs(ctx, m, _bind_find_chains(ctx, m, selectors))
     named = [alts[0][1] for neg, alts in selectors
              if not neg and len(alts) == 1 and alts[0][0] == "map"]
     view = _view_pov(ctx, m, [])
@@ -21580,6 +22013,18 @@ def _find_all_preds(m: Match, e: Entity, predicates: List[Tuple[str, str, Option
             continue
         if kind == "chain":
             if e.id not in (val or ()):
+                return False
+            continue
+        if kind == "zone":
+            if e.id not in val[0]:
+                return False
+            continue
+        if kind in ("part_of", "riding", "sees"):
+            if e.id not in val:
+                return False
+            continue
+        if kind == "where":
+            if not _where_matches(m, e.id, val):
                 return False
             continue
         if kind == "near":
@@ -21710,8 +22155,17 @@ def _find_match_corpse(m: Match, cid: str, loc: Tuple[Any, ...],
         if kind == "action":
             raise VTTError("`action:` doesn't apply to corpses: a corpse "
                            "uses no actions.")
-        if kind == "chain":
-            return False          # a chain bounces among living units
+        if kind in ("chain", "part_of", "riding", "sees"):
+            # A chain bounces among living units; a corpse is no part,
+            # rider or viewer's sight of anyone's (its parts lie in it).
+            return False
+        if kind == "zone":
+            bx, by, bw, bh = _corpse_body_box(m, loc)
+            return mp.name == val[1] and any(
+                (cx, cy) in val[2] for cy in range(by, by + bh)
+                for cx in range(bx, bx + bw))
+        if kind == "where":
+            return _where_matches(m, cid, val)
         if kind in ("near", "within"):
             radius = _coerce_for_compare(val)
             if isinstance(radius, bool) or not isinstance(radius,
@@ -21835,7 +22289,19 @@ def _find_compare(kind: str, lhs: Any, rhs: Any) -> bool:
         "from `<eid>` reaches, each the nearest to the link before within "
         "max_jump cells, listed (and swept by `!foreach`) in chain order: "
         "`!foreach chain:mage:4:3 ; ent damage $id 5`. A chain bounces only "
-        "through units the channel's view sees."
+        "through units the channel's view sees. `zone:NAME` matches the "
+        "units with a cell in the zone (a corpse: a cell of its body), "
+        "`part_of:<eid>` the unit's body parts (parts of parts too, "
+        "destroyed ones included), `riding:<eid>` the units mounted on it "
+        "(`riding:<eid>:<slot>` one seat), `sees:<eid>` the units it sees "
+        "(range, line of sight, stealth; under a team view only your own "
+        "team's units may be asked about). `where:\"<formula>\"` matches "
+        "where a read-only expression holds with self = the unit (a corpse: "
+        "its id, read with corpse_var): `!find where:\"entity[self].hp * 2 "
+        "<= entity[self].max_hp\"`. It reads private vars as missing, is "
+        "host-only under `inline_args_access host`, is read after the "
+        "other words and at most selector_formula_checks times (an owner "
+        "limit); a unit it fails on is no match, named in a ⚠️."
     ),
     snapshot=False,
 )
@@ -21890,7 +22356,7 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
         predicates = _bind_find_maps(
             ctx, m, [_parse_find_selector(t) for t in pred_tokens])
         pov = _query_pov(ctx, m)
-        with m.vision_pass():
+        with m.vision_pass(), _selector_view(m, predicates):
             if scope in ("units", "all"):
                 hits += [("unit", e) for e in m.entities_in_turn_order()
                          if not _pov_hides(m, pov, e.id)
@@ -21905,6 +22371,7 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
                         hits.append(("corpse", (cid, loc)))
     except VTTError as ex:
         return await ctx.send(f"❌ {ex}")
+    notes = _selector_notes(m, predicates, pov)
 
     def hit_id(h) -> str:
         return h[1].id if h[0] == "unit" else h[1][0]
@@ -21931,7 +22398,7 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
     if output == "count" or aggregates:
         head = f"**{len(hits)}** {'match' if len(hits) == 1 else 'matches'}."
         if not aggregates:
-            return await ctx.send(head)
+            return await ctx.send(_with_notes(notes, head))
         lines = [head]
         for kind, path in aggregates:
             # The numbers the caller may read (private vars read as
@@ -21957,10 +22424,10 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
             note = (f" ({len(nums)} of {len(hits)} hold a number)"
                     if len(nums) < len(hits) else "")
             lines.append(f"{kind} `{path}`: **{val}**{note}")
-        return await ctx.send("\n".join(lines))
+        return await ctx.send(_with_notes(notes, "\n".join(lines)))
     if not hits:
-        return await ctx.send("No corpses match." if scope == "dead"
-                              else "No entities match.")
+        return await ctx.send(_with_notes(notes, "No corpses match." if scope == "dead"
+                              else "No entities match."))
     chain = _chain_order(predicates)
     if chain is not None and not sort_var:
         # A chain lists its links in bounce order (W18).
@@ -21985,7 +22452,7 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
         hits.sort(key=_sort_key, reverse=sort_desc)
     if output == "ids":
         # Plain space-separated ids, ready to paste into another command.
-        return await ctx.send(" ".join(hit_id(h) for h in hits))
+        return await ctx.send(_with_notes(notes, " ".join(hit_id(h) for h in hits)))
     word = "match" if len(hits) == 1 else "matches"
     lines = [f"**{len(hits)} {word}:**"]
     for h in hits:
@@ -22015,7 +22482,7 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
                 cells.append(f"{col}={v if found else '—'}")
             row += "  [" + ", ".join(cells) + "]"
         lines.append(row)
-    return await ctx.send("\n".join(lines))
+    return await ctx.send(_with_notes(notes, "\n".join(lines)))
 
 
 # ---- !roll --------------------------------------------------------------
@@ -22702,7 +23169,15 @@ def _split_foreach_commands(cmd_tokens: List[str]) -> List[List[str]]:
         "a player's invocation queues for approval as usual. The check is "
         "default-deny — an alias, a `$`-token in the command/subcommand "
         "position, or a nested `batch`/`run`/`macro`/`eval`/`foreach` all count "
-        "as mutating, so spell read-only commands out."
+        "as mutating, so spell read-only commands out. CELL SWEEPS: "
+        "`cells:` words sweep cells instead of units, `$x $y $map $i $n` "
+        "substituted: `cells:<x1>:<y1>:<x2>:<y2>`, `cells:zone:<name>`, "
+        "`cells:tag:<filter>` (the tile's tags), `cells:all`, `cells:free` "
+        "(no unit stands there); they AND together, `!` takes one away, and "
+        "`map:<name>` picks the map (else a zone word's, else this "
+        "channel's): `!foreach cells:zone:gas cells:free ; zone place fire "
+        "$x $y`. A cell sweep takes no unit words and no `$id`; at most "
+        "formula_cell_limit cells and macro_step_limit commands."
     ),
 )
 async def foreach_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
@@ -22777,42 +23252,52 @@ async def _foreach_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     scope = "units"
     if sel_tokens[0].lower() in ("dead", "all"):
         scope, sel_tokens = sel_tokens[0].lower(), sel_tokens[1:]
+    # A non-host's sweep (only reachable when every inner command is
+    # read-only) sees what `!find` would: $id/$x/$y would otherwise hand
+    # out hidden units' positions. A host's sweep acts on the real board.
+    pov = None if _acts_as_host(ctx, m) else _query_pov(ctx, m)
+    if any(_is_cells_word(t) for t in sel_tokens):
+        return await _foreach_cells(ctx, mgr, m, scope, sel_tokens,
+                                    commands, pov)
     targets: List[Tuple[str, str, int, int, str, str]] = []
+    notes: List[str] = []
     try:
         predicates = _bind_find_maps(
             ctx, m, [_parse_find_selector(t) for t in sel_tokens])
-        # A non-host's sweep (only reachable when every inner command is
-        # read-only) sees what `!find` would: $id/$x/$y would otherwise hand
-        # out hidden units' positions. A host's sweep acts on the real board.
-        pov = None if _acts_as_host(ctx, m) else _query_pov(ctx, m)
-        # Snapshot the substitution values up front so the target set is
-        # fixed even if the per-entity commands move / kill / spawn
-        # entities.
-        if scope in ("units", "all"):
-            targets += [(e.id, e.name, e.x, e.y, (e.team or ""), e.map or "")
-                        for e in m.entities_in_turn_order()
-                        if not _pov_hides(m, pov, e.id)
-                        and _find_match_entity(m, e, predicates, pov)]
-            chain = _chain_order(predicates)
-            if chain is not None:
-                # A chain sweeps its links in bounce order (W18).
-                targets.sort(key=lambda t: chain.index(t[0])
-                             if t[0] in chain else len(chain))
-        if scope in ("dead", "all"):
-            team_var = str(m.rules.get("team_var", "team"))
-            for mp_, cx, cy, cid, corpse in m.every_corpse():
-                if pov is not None and not m.corpse_visible_to(
-                        cid, corpse, cx, cy, pov, mp_):
-                    continue
-                loc = (cx, cy, corpse, mp_)
-                if not _find_match_corpse(m, cid, loc, predicates, pov):
-                    continue
-                ent = corpse.get("entity") or {}
-                _f, team = _corpse_path_value(m, loc, team_var)
-                targets.append((cid, str(ent.get("name") or cid), cx, cy,
-                                "" if team is None else str(team), mp_.name))
+        with _selector_view(m, predicates):
+            # Snapshot the substitution values up front so the target set
+            # is fixed even if the per-entity commands move / kill / spawn
+            # entities.
+            if scope in ("units", "all"):
+                targets += [(e.id, e.name, e.x, e.y, (e.team or ""),
+                             e.map or "")
+                            for e in m.entities_in_turn_order()
+                            if not _pov_hides(m, pov, e.id)
+                            and _find_match_entity(m, e, predicates, pov)]
+                chain = _chain_order(predicates)
+                if chain is not None:
+                    # A chain sweeps its links in bounce order (W18).
+                    targets.sort(key=lambda t: chain.index(t[0])
+                                 if t[0] in chain else len(chain))
+            if scope in ("dead", "all"):
+                team_var = str(m.rules.get("team_var", "team"))
+                for mp_, cx, cy, cid, corpse in m.every_corpse():
+                    if pov is not None and not m.corpse_visible_to(
+                            cid, corpse, cx, cy, pov, mp_):
+                        continue
+                    loc = (cx, cy, corpse, mp_)
+                    if not _find_match_corpse(m, cid, loc, predicates, pov):
+                        continue
+                    ent = corpse.get("entity") or {}
+                    _f, team = _corpse_path_value(m, loc, team_var)
+                    targets.append((cid, str(ent.get("name") or cid), cx,
+                                    cy, "" if team is None else str(team),
+                                    mp_.name))
+        notes = _selector_notes(m, predicates, pov)
     except VTTError as ex:
         return await ctx.send(f"❌ {ex}")
+    if notes:
+        await ctx.send("\n".join(notes))
     if not targets:
         return await ctx.send(("No corpses match" if scope == "dead"
                                else "No entities match") + "; nothing to do.")
@@ -22830,6 +23315,66 @@ async def _foreach_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     == ASSERT_STOP:
                 return await _stop_after_assert(
                     ctx, f"foreach (at `{eid}`)", total - i)
+
+
+_UNIT_TOKEN_RE = re.compile(r"\$(id|name|team)")
+
+
+async def _foreach_cells(ctx: ReplyContext, mgr: MatchManager, m: Match,
+                         scope: str, sel_tokens: List[str],
+                         commands: List[List[str]],
+                         pov: Optional[str]) -> Any:
+    """`!foreach cells:... ; <command>` (#455): the commands run once per
+    cell the `cells:` words name, with `$x $y $map $i $n`. A `map:<name>`
+    word picks the map; a unit word, `dead` / `all` and the unit tokens
+    `$id` / `$name` / `$team` are refused (a cell has none)."""
+    if scope != "units":
+        return await ctx.send(f"❌ A cell sweep takes no `{scope}`: it walks "
+                              f"cells, not units or corpses.")
+    map_name = None
+    words = []
+    for t in sel_tokens:
+        if _is_cells_word(t):
+            words.append(t)
+        elif t.startswith("map:") and t[4:] and map_name is None:
+            map_name = t[4:]
+        else:
+            return await ctx.send(
+                f"❌ `{t}`: a cell sweep takes `cells:` words and one "
+                f"`map:<name>`; unit words go in a sweep of their own.")
+    for cmd in commands:
+        for t in cmd:
+            hit = _UNIT_TOKEN_RE.search(t)
+            if hit:
+                return await ctx.send(
+                    f"❌ `{hit.group(0)}` names a unit, and a cell sweep has "
+                    f"none: it takes `$x $y $map $i $n`.")
+    try:
+        mp, cells = _select_cells(ctx, m, words, map_name, pov)
+    except VTTError as ex:
+        return await ctx.send(f"❌ {ex}")
+    if not cells:
+        return await ctx.send("No cells match; nothing to do.")
+    steps = int(m.rules.get("macro_step_limit", 10000))
+    if len(cells) * len(commands) > steps:
+        return await ctx.send(
+            f"❌ The sweep would run {len(cells) * len(commands)} commands "
+            f"({len(cells)} cells), more than macro_step_limit ({steps}) "
+            f"allows.")
+    total = len(cells)
+    noun = "cell" if total == 1 else "cells"
+    ncmd = (f"{len(commands)} command(s) each" if len(commands) > 1
+            else "1 command")
+    await ctx.send(f"foreach: applying {ncmd} to {total} {noun}"
+                   f"{_on_map(m, mp)}...")
+    for i, (x, y) in enumerate(cells, 1):
+        for cmd in commands:
+            sub = [_foreach_subst(t, "", "", x, y, "", i, total, mp.name)
+                   for t in cmd]
+            if await registry.dispatch_no_snapshot(sub[0], sub[1:], ctx,
+                                                   mgr) == ASSERT_STOP:
+                return await _stop_after_assert(
+                    ctx, f"foreach (at ({x},{y}))", total - i)
 
 
 @registry.command("state", access="all", usage="!state [full]", desc="Show match summary, entities, and map from this channel's POV. `!state full` (host-gated) forces the omniscient view.")
@@ -34693,9 +35238,16 @@ async def react_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
     def map_of(spec: str) -> str:
         return _resolve_maps(ctx, m, spec)[0].name
-    await reactions.react_pick(ctx, mgr, m, uid, args[1], list(args[2:]),
-                               missing=missing, missing_corpse=missing_corpse,
-                               map_of=map_of)
+    sel_notes: List[str] = []
+    try:
+        await reactions.react_pick(ctx, mgr, m, uid, args[1],
+                                   list(args[2:]), missing=missing,
+                                   missing_corpse=missing_corpse,
+                                   map_of=map_of,
+                                   select=_target_selector(ctx, m, sel_notes))
+    finally:
+        if sel_notes:
+            await ctx.send("\n".join(sel_notes))
 
 
 # `!react set` options: option -> (the unit's var, the rule, its words).
@@ -36509,6 +37061,7 @@ async def _run_action_dispatch(
         else:
             pruned.append(tok)
     # Parse the target tokens off the front, then args off the rest.
+    sel_notes: List[str] = []
     try:
         def missing(eid: str, token: str) -> None:
             # A unit the view hides reads like a missing one.
@@ -36524,6 +37077,7 @@ async def _run_action_dispatch(
             action.target_type, pruned, m, actor_id, missing=missing,
             missing_corpse=missing_corpse, map_of=map_of,
             directions=action.direction_target,
+            select=_target_selector(ctx, m, sel_notes),
         )
         try:
             args_dict = parse_args_tokens(remaining, action.default_arg)
@@ -36535,6 +37089,8 @@ async def _run_action_dispatch(
     from action import dedupe_targets
     target_value, dup_note = dedupe_targets(action.target_type, target_value,
                                             action.name)
+    if sel_notes:
+        await ctx.send("\n".join(sel_notes))
     if dup_note:
         await ctx.send(dup_note)
     # The use_action formula primitive needs ctx/mgr to find a

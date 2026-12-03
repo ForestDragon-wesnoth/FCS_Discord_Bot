@@ -11852,6 +11852,14 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
                 "hold counted together (~1 ms each); past it the rest keep "
                 "their state until the next command, with a warning.",
     },
+    "selector_formula_checks": {
+        "default": 2000, "min": 1, "max": 1000000,
+        "desc": "How many units (or corpses) one selector's `where:` "
+                "formula (#552) may read through the formula engine (~1 ms "
+                "each; read only after every other word of the selector "
+                "matched). Past it the query is refused, naming this limit: "
+                "narrow it with other words first.",
+    },
     "look_condition_reads": {
         "default": 2000, "min": 0, "max": 1000000,
         "desc": "How many `looks` conditions (#264, #402) one map render "

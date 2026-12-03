@@ -51983,3 +51983,328 @@ SCENARIO 1363 — group_tp: a recall action, a portal hook, the return value, re
 ?? not found
 
 Expected: A `recall` action holding a location target calls group_tp with near=2: the party (the hero, a 2x2 ogre, an elf) lands in formation with its corner on (7,5), and the body counts the three members the call returned. group_tp returns [id, x, y] per member, with the map's name added when the call took the group to another map; a formation that doesn't fit is refused naming the member. A portal zone on `vault` whose on_enter calls group_tp takes the whole party back to `main` when the hero teleports onto it, in the shape it has at that moment: the hero already stands on the portal at (5,5), so with the box's corner on (2,2) the hero lands on (5,6) and the ogre on (2,3). Inside `$()` group_tp is refused (it changes the match) and nobody moves. An unknown group is refused. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1364 — zone:, part_of:, riding:, sees: selectors, on units, corpses and through a team view (#452)
+------------------------------------------------------------------------------
+
+!match new sel Sel 12 8
+!match use sel
+!ent add ogre Ogre 40 3 3 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre team red
+!part add ogre arm Arm 10 10
+!part add arm hand Hand 5 5
+!ent add cart Cart 30 2 7 1
+!ent set_var cart team red
+!ent set_var cart slots.seat.capacity 2
+!ent set_var cart slots.top.capacity 1
+!ent add imp Imp 5 1 1 1
+!ent set_var imp team red
+!mount imp cart seat
+!ent add gob Gob 8 6 3 4
+!ent set_var gob team red
+!ent add hero Hero 20 9 3 6
+!ent set_var hero team blue
+!ent set_var hero fog_vision_radius 4
+!ent add scout Scout 10 12 8 2
+!ent set_var scout team blue
+!zone new gas
+!zone fill gas 4 4 6 4
+!zone new den
+!zone fill den 1 1 2 1
+!find zone:gas ids
+?? ogre
+?! gob
+!foreach zone:gas ; ent set_var $id gassed true
+!assert "entity[ogre].gassed == True and not var_has('gob', 'gassed')"
+!find part_of:ogre ids
+?? arm hand
+!find part_of:arm ids
+?? hand
+?! arm
+!find team=red !part_of:ogre !riding:cart ids
+?? ogre gob cart
+!find riding:cart ids
+?? imp
+!find riding:cart:top
+?? No entities match
+!find riding:cart:nope
+?? `riding:` `cart` has no seat `nope`
+!find sees:hero ids
+?? gob
+?! scout
+!find zone:gas|den ids
+?? ogre
+!match bind pov=blue
+!match fog on
+!as player ana
+!find sees:hero ids
+?? gob
+!find sees:gob
+?? own team's units only
+!find sees:ogre
+?? `sees:` reference entity `ogre` not found
+!find zone:gas ids
+?? No entities match
+!find zone:den
+?? no zone named `den` (or this channel's view can't see it)
+!find zone:nothing
+?? no zone named `nothing` (or this channel's view can't see it)
+!as host
+!match unbind
+!match use sel
+!ent tp gob 5 4
+!ent kill gob
+!find dead zone:gas ids
+?? gob
+!find dead part_of:ogre
+?? No corpses match
+
+Expected: `zone:gas` matches the units with any cell in the zone: the 2x2 ogre covers (4,4) of the gas band, the goblin at (6,3) stands outside it, and a sweep over `zone:gas` marks only the ogre. `part_of:ogre` matches its whole part subtree (the arm and the hand on the arm), `part_of:arm` the hand alone. Negated, `!part_of:ogre !riding:cart` keeps the red units outside the ogre's body and the cart's seats. `riding:cart` matches the imp in its seat, `riding:cart:top` the empty top seat's riders (none), and a seat the cart lacks is refused. `sees:hero` matches the goblin in the hero's radius 4 and not the scout 5 cells away. A `|` alternative reuses the kind (`zone:gas|den`). Under a fogged blue view a player may ask what the blue hero sees, while a red unit's sight is refused (an enemy's sight would answer its vision radius) and a red unit the view can't see reads as missing. A zone the view sees is read as usual, the units in it through the view (the ogre in the gas lies outside the hero's sight, so the player's `zone:gas` matches nothing); a zone inside the fog and a zone that doesn't exist give the same reply. On corpses `zone:` measures the body's cells (the goblin killed inside the gas), and `part_of:` matches no corpse. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1365 — where: formulas in selectors, the var-name warning, privacy and limits (#552)
+------------------------------------------------------------------------------
+
+!match new wh Wh 10 6
+!match use wh
+!ent add ogre Ogre 40 2 2 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre team red
+!ent add gob Gob 4 6 2 4
+!ent set_var gob max_hp 20
+!ent set_var gob team red
+!ent set_var gob secret 7
+!ent add hero Hero 20 8 2 6
+!ent set_var hero team blue
+!ent hp ogre 10
+!find "where:entity[self].hp * 2 <= entity[self].max_hp" ids
+?? ogre gob
+?! hero
+!find team=red "where:entity[self].hp < 5" ids
+?? gob
+?! ogre
+!foreach "where:entity[self].hp * 2 <= entity[self].max_hp" ; ent set_var $id wounded true
+!assert "entity[ogre].wounded == True and entity[gob].wounded == True and not var_has('hero', 'wounded')"
+!find hp<max_hp
+?? ⚠️ `hp<max_hp` compares `hp` with the text `max_hp`
+?? `where:"entity[self].hp < entity[self].max_hp"`
+!find "where:entity[self].secret > 1" ids
+?? gob
+!find "where:entity[self].secret > 1"
+?? failed on 2 candidates
+!find "where:kill('gob')"
+?? function 'kill' changes game state and is banned in a `where:` selector
+!assert "exists('gob')"
+!find "where:entity[self].hp +"
+?? `where:` formula must be a read-only expression
+!find "!where:entity[self].team == 'red'" ids
+?? hero
+?! gob
+!ent kill gob
+!find dead "where:corpse_var(self, 'max_hp') == 20" ids
+?? gob
+!system set default private_vars secret
+!as player ana
+!find "where:entity[self].secret > 1"
+?? No entities match
+!find "where:var_has(self, 'secret')"
+?? No entities match
+!find dead "where:corpse_var(self, 'secret') == 7"
+?? No corpses match
+!as host
+!find dead "where:corpse_var(self, 'secret') == 7" ids
+?? gob
+!system set default inline_args_access host
+!as player ana
+!find "where:entity[self].hp > 0"
+?? `where:` formulas are host-only on this match (inline_args_access)
+!as host
+!find "where:entity[self].hp > 0" ids
+?? hero ogre
+!owner ceiling selector_formula_checks 1
+!find "where:entity[self].hp > 0"
+?? the owner limit selector_formula_checks
+!find team=blue "where:entity[self].hp > 0" ids
+?? hero
+!owner ceiling selector_formula_checks reset
+
+Expected: `where:` matches the units whose formula holds with self = the unit: the ogre at 10/40 and the goblin at 4/20 are at half health or below, the hero isn't; other words narrow first (`team=red` before `where:`), and `!foreach` sweeps the same set. `hp<max_hp` still compares hp with the text `max_hp`, and the reply ends with a ⚠️ naming the `where:` form for two vars. A formula reading a var some units lack matches the units holding it and counts the others as failed in one ⚠️. A formula calling a function that changes the match is refused before anything runs, as is one that doesn't parse; `!where:` negates. On corpses self is the corpse's id, read with corpse_var. With `secret` private, a player's `where:` reads it as missing on the units and corpses alike, while the host still reads it. Under `inline_args_access host` a player's `where:` is refused. With the owner limit selector_formula_checks at 1, a `where:` reading the two living units is refused naming the limit, and the same formula behind `team=blue` reads one unit and runs. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1366 — cell sweeps: !foreach cells:... over rectangles, zones, tags, free cells and maps (#455)
+------------------------------------------------------------------------------
+
+!match new cs Cs 8 6
+!match use cs
+!ent add ogre Ogre 40 3 2 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre team red
+!tile def new lava
+!tile def tags lava hot
+!foreach cells:2:2:4:3 ; tile place lava $x $y
+?? applying 1 command to 6 cells
+!assert "tile_template_of(2, 2) == 'lava' and tile_template_of(4, 3) == 'lava' and tile_template_of(5, 3) == None"
+!tile tags 7 5 hot
+!foreach cells:tag:hot ; tile set $x $y heat $i
+?? to 7 cells
+!assert "tile_get(2, 2, 'heat') == 1 and tile_get(7, 5, 'heat') == 7"
+!foreach cells:2:2:4:3 cells:free ; tile set $x $y open $n
+?? to 2 cells
+!assert "tile_get(2, 2, 'open') == 2 and tile_get(2, 3, 'open') == 2 and not tile_has(3, 2, 'open')"
+!foreach cells:tag:hot !cells:2:2:4:3 ; tile set $x $y lone true
+?? to 1 cell
+!assert "tile_get(7, 5, 'lone') == True and not tile_has(2, 2, 'lone')"
+!zone new pit
+!zone fill pit 6 1 8 1
+!foreach cells:zone:pit ; tile set $x $y deep true
+?? to 3 cells
+!assert "tile_get(8, 1, 'deep') == True"
+!foreach cells:1:1:2:1 ; ent info $id
+?? `$id` names a unit, and a cell sweep has none
+!foreach cells:1:1:2:1 team=red ; tile set $x $y a 1
+?? a cell sweep takes `cells:` words and one `map:<name>`
+!foreach dead cells:1:1:2:1 ; tile set $x $y a 1
+?? A cell sweep takes no `dead`
+!foreach !cells:1:1:2:1 ; tile set $x $y a 1
+?? needs a plain `cells:` word
+!foreach cells:1:1 ; tile set $x $y a 1
+?? a cell word is `cells:<x1>:<y1>:<x2>:<y2>`
+!foreach cells:zone:nope ; tile set $x $y a 1
+?? no zone named `nope`
+!map new deck 3 2
+!foreach cells:all map:deck ; tile set $x $y wet true map=deck
+?? to 6 cells on `deck`
+!assert "tile_get(3, 2, 'wet', map='deck') == True"
+!foreach cells:zone:pit map:deck ; tile set $x $y a 1
+?? `cells:zone:pit` lies on map `main`, not on `deck`
+!system set default macro_step_limit 5
+!foreach cells:all map:deck ; tile set $x $y b 1 map=deck
+?? more than macro_step_limit (5)
+!system set default macro_step_limit 10000
+!system set default formula_cell_limit 4
+!foreach cells:all map:deck ; tile set $x $y b 1 map=deck
+?? more than formula_cell_limit (4)
+!system set default formula_cell_limit 100000
+!assert "not tile_has(1, 1, 'b', map='deck')"
+!ent add scout Scout 10 1 6 1 map=main
+!ent set_var scout team blue
+!ent set_var scout fog_vision_radius 1
+!match bind pov=blue
+!match fog on map=main
+!as player ana
+!foreach cells:all map:main ; tile info $x $y map=$map
+?? to 4 cells on `main`
+!foreach cells:tag:hot map:main ; tile info $x $y map=$map
+?? No cells match
+!as host
+
+Expected: `cells:2:2:4:3` sweeps the six cells of that rectangle row by row and places the lava template on each. `cells:tag:hot` reads each tile's tags, its template's included: the six lava cells plus a hand-tagged cell at (7,5), `$i` counting them in row order. `cells:free` leaves out the four cells the 2x2 ogre covers, so the rectangle keeps (2,2) and (2,3) with `$n` 2. A negated word takes cells away (the hot cells outside the rectangle: only (7,5)), and `cells:zone:pit` sweeps the zone's cells. A cell sweep has no unit: `$id` is refused, as are a unit word beside the cell words, `dead`, a sweep of negated words only, a malformed rectangle and a missing zone. `map:deck` picks another map (the reply names it), and a zone on `main` can't be swept on `deck`. A sweep running more commands than macro_step_limit, or naming more cells than formula_cell_limit, is refused before anything runs. A player's read-only sweep under a fogged blue view covers only the cells that view sees: the four cells around the scout in the corner, and none of the hot lava cells. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1367 — selectors as list targets: entity, corpse and location lists (#433)
+------------------------------------------------------------------------------
+
+!match new lt Lt 12 8
+!match use lt
+!ent add ogre Ogre 40 3 3 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre team red
+!ent add gob Gob 8 6 3 4
+!ent set_var gob team red
+!ent add wolf Wolf 9 2 8 4
+!ent set_var wolf team red
+!ent add hero Hero 20 9 3 6
+!ent set_var hero team blue
+!ent set_var hero actions.bless.target entity_list
+!ent set_var hero actions.bless.body "for t in target:\n  entity[t].blessed = True\nsay('blessing ' + list_text(target))"
+!ent set_var hero actions.bless.faces_target false
+!zone new gas
+!zone fill gas 4 4 6 4
+!ent group new pack
+!ent group add pack gob wolf
+!action hero bless group:pack
+?? blessing gob and wolf
+!assert "entity[gob].blessed == True and entity[wolf].blessed == True and not var_has('ogre', 'blessed')"
+!action hero bless hero zone:gas
+?? blessing hero and ogre
+!action hero bless group:pack near:hero:3
+?? blessing gob
+?! wolf
+!action hero bless find:"team=red hp<9"
+?? blessing gob
+?! wolf
+!action hero bless hero group:nobody
+?? ⚠️ `group:nobody` matches no unit
+?? blessing hero
+!action hero bless group:nobody
+?? `group:nobody` matches no unit
+?! blessing
+!action hero bless gob group:pack
+?? blessing gob and wolf
+?! more than once
+!action hero bless !find:"x"
+?? `!` goes on a word inside
+!action hero bless team=red
+?? `team=red`
+!ent set_var hero actions.loot.target corpse_list
+!ent set_var hero actions.loot.body "say('looting ' + list_text(target))"
+!ent set_var hero actions.loot.faces_target false
+!ent kill ogre
+!ent kill wolf
+!action hero loot zone:gas
+?? looting ogre
+?! wolf
+!action hero loot team=red
+?? `team=red`
+!action hero loot find:"team=red"
+?? looting wolf and ogre
+!ent set_var hero actions.burn.target location_list
+!ent set_var hero actions.burn.body "for c in target:\n  tile_set(c.x, c.y, 'burnt', True)\nsay(str(len(target)) + ' cells burn')"
+!ent set_var hero actions.burn.faces_target false
+!action hero burn cells:zone:gas
+?? 3 cells burn
+!assert "tile_get(5, 4, 'burnt') == True"
+!action hero burn 1 1 cells:zone:gas cells:4:4:4:4
+?? 2 cells burn
+!action hero burn cells:12:8:12:8 !cells:all
+?? names no cell
+!ent set_var hero fog_vision_radius 4
+!ent revive ogre
+!match bind pov=blue
+!match fog on
+!action hero bless team=red group:pack
+?? `team=red` is an action arg here: a comparison selects in `find:"team=red"`
+!action hero bless find:"team=red"
+?? blessing gob
+?! ogre
+!match var set pov_host_names_hidden true
+!action hero bless find:"team=red"
+?? blessing ogre and gob
+
+Expected: An entity_list target takes selector words: `group:pack` blesses the goblin and the wolf. A typed id comes first and the selector's matches follow it (`hero zone:gas`, the 2x2 ogre covering a gas cell). Selector words AND together as in `!find` (the pack members within 3 of the hero: the goblin), and `find:"..."` holds any selector, comparisons included. A selector matching nothing beside a typed id adds a ⚠️ and the action runs on the id; alone it is refused. A typed id the selector also matches is merged without the duplicate warning. `!find:` is refused (the `!` goes inside), and a bare `team=red` stays an action arg (a target holding no unit before it is refused, pointing at `find:`). A corpse_list target reads selector words against the corpses (the ogre's corpse lies in the gas, the wolf's doesn't). A location_list target takes `cells:` words: the gas band's three cells; typed cells come first and the words AND together (the gas cell (4,4)); a set naming no cell is refused. In a channel with a blue team view under fog, the host's selector reads what the view sees (the ogre at (3,3) is outside the hero's radius), until the match var pov_host_names_hidden lets the host's selectors read the real board (the reply's action line still names the hidden ogre `someone` to the channel). HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1368 — selector words in a reaction's list target (#433)
+------------------------------------------------------------------------------
+
+!match new rx Rx 8 8
+!match use rx
+!ent add orc Orc 30 1 1 5
+!ent add hero Hero 30 2 1 3
+!ent add imp Imp 10 4 4 2
+!ent add bat Bat 10 5 4 2
+!ent group new foes
+!ent group add foes imp bat
+!ent set_var orc actions.slash.target entity
+!ent set_var orc actions.slash.body "entity[target].hp = entity[target].hp - 3"
+!ent set_var hero actions.volley.target entity_list
+!ent set_var hero actions.volley.after "for t in each(reaction_target):\n  entity[t].hp -= 2"
+!action orc slash hero
+!react hero volley group:nobody
+?? `group:nobody` matches no unit
+!react hero volley group:foes
+?? Hero picks `volley`
+!assert "entity[imp].hp == 8 and entity[bat].hp == 8"
+
+Expected: A reaction whose own target is an entity_list takes selector words in its `!react` pick, as an action does: `group:nobody` is refused (nothing picked, the window stays open), `group:foes` picks the volley on the imp and the bat, and the after half deals 2 to each. HARNESS-ALLOWS-ERRORS

@@ -2800,6 +2800,45 @@ hardcodes**.
   where a corpse lies (#454, 1198-1199); `sum:` / `avg:` / `min:` / `max:<var>` print
   the count and the total over the matches holding a finite number there,
   read through the query view and the var reader (#453, 1193).
+  Words naming another thing (#452, 1364) resolve once per query in
+  `_bind_find_refs` (beside `_bind_find_chains`): `zone:<name>` (units
+  with a cell in it, `entities_in_zone`; a corpse by its body's cells; a
+  zone the query view can't see reads as missing), `part_of:<eid>` (the
+  whole part subtree, destroyed parts included), `riding:<eid>[:<slot>]`
+  (direct riders; an unknown seat refused), `sees:<eid>` (range, LOS and
+  stealth, `unit_sees_unit`; a non-host under a team view asks only about
+  its own team's units, as `!map ent_sight`); on corpses only `zone:`
+  matches. `where:"<expr>"` (#552, 1365): a read-only expression
+  (`_check_where_formula`: the `$()` test), self = the candidate (a
+  corpse's id), read in `_selector_view` (the reader's `private_view`,
+  secret rules hidden as in `$()`), refused to a non-host under
+  `inline_args_access host`; words holding it move last, each reading
+  counts against the owner limit `selector_formula_checks` (2000) and past
+  it the query is refused (`_WhereState`); a runtime error is no match,
+  counted in one ⚠️, and a comparison whose value names a var the units
+  hold (`hp<max_hp`) ends with a ⚠️ naming `where:` (`_selector_notes`).
+  A `|` inside a `where:` formula is formula text.
+- **Cell sweeps** (#455, 1366): `!foreach cells:<x1>:<y1>:<x2>:<y2> |
+  cells:zone:<name> | cells:tag:<filter> | cells:all | cells:free ; ...`
+  (`_select_cells`, `_foreach_cells`): words AND, `!` takes cells away
+  (one plain word needed), `map:<name>` picks the map, else a zone word's
+  (a zone on another map is refused), else the channel's; `tag:` reads
+  `tile_tags` (template and ground included), `free` no `cell_occupant`
+  the view sees; the smallest plain word is enumerated, the others
+  tested; a view sees only its cells. Tokens `$x $y $map $i $n`; `$id` /
+  `$name` / `$team`, unit words and `dead` / `all` are refused; refused
+  past formula_cell_limit cells or macro_step_limit commands (cells x
+  commands).
+- **Selectors as list targets** (#433, 1367-1368): `action.parse_target(...,
+  select=)`; an entity_list / corpse_list target takes `!find` kind words
+  (`action.selector_word`, `SELECTOR_KINDS`: never an id, ids hold no
+  `:`) and `find:"<words>"` (comparisons included; a bare `team=blue`
+  stays an action arg), a location_list target `cells:` words.
+  `vtt_commands._target_selector` reads them through the channel's view
+  for everyone (a host too, unless pov_host_names_hidden), the words AND
+  together, typed ids first, matches merged after them without the
+  duplicate warning; a selector matching nothing is refused when no id was
+  typed, else a ⚠️. `!action` and `!react` pass it.
 - **Command twins of formula functions** (W18, user picks, 1272-1274):
   `!ent clear_var` (var_clear), `!say [to=<team>] <text>` (say / say_to:
   posted here and, through the R5 post queue `mgr._window_posts`, to every
