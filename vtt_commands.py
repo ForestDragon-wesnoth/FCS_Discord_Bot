@@ -15472,7 +15472,7 @@ _ENT_GROUP_ITERABLE_SUBS = {
     "info", "dump", "remove", "del", "rm", "face",
     "hp", "init", "set_var", "set_vars", "delete_var", "delete_var_silent",
 }
-_ENT_GROUP_REJECTING_SUBS = {"add", "tp", "rename", "clone", "diff"}
+_ENT_GROUP_REJECTING_SUBS = {"add", "rename", "clone", "diff"}
 
 
 _ENT_HP_USAGE = "!ent hp <id> <n | =n | +n | -n | max> [bypass_clamp=yes]"
@@ -15548,6 +15548,8 @@ async def _ent_group_dispatch(ctx, args, mgr, m, sub: str):
         )
     if sub == "move":
         return await _ent_move_group(ctx, args, mgr, m)
+    if sub == "tp":
+        return await _ent_tp_group(ctx, args, mgr, m)
     if sub in _ENT_GROUP_ITERABLE_SUBS:
         group_name = args[1][len("group:"):]
         try:
@@ -15583,6 +15585,70 @@ async def _ent_group_dispatch(ctx, args, mgr, m, sub: str):
         f"❌ !ent {sub} either doesn't support group targets, or isn't a "
         f"recognized subcommand."
     )
+
+
+_ENT_TP_USAGE = "!ent tp <id|group:NAME> <x> <y> [<map>] [near=<r>]"
+
+
+def _pop_near_opt(args: List[str]) -> Tuple[List[str], Optional[int]]:
+    """`args` without a `near=<r>` word, and r (a whole number >= 0)."""
+    near = None
+    rest = []
+    for a in args:
+        if a.lower().startswith("near=") and not a.startswith("$("):
+            try:
+                near = int(a[5:])
+            except ValueError:
+                raise VTTError(f"near= takes a whole number of cells, not "
+                               f"`{a[5:]}`.")
+            if near < 0:
+                raise VTTError("near= can't be negative.")
+        else:
+            rest.append(a)
+    return rest, near
+
+
+async def _ent_tp_group(ctx, args, mgr, m):
+    """`!ent tp group:NAME <x> <y> [<map>] [near=<r>]` (#604): the group
+    keeps its shape, the top-left corner of the box around its members'
+    bodies landing on the cell; all or nothing."""
+    if await return_help_if_not_enough_args(ctx, args, 4, "ent", "tp"):
+        return
+    args, near = _pop_near_opt(args)
+    args, mapspec = _pop_map_opt(args)
+    if len(args) >= 5:
+        if mapspec is not None:
+            raise VTTError("Name the map once: `!ent tp group:NAME <x> <y> "
+                           "<map>` or `map=<map>`.")
+        mapspec, args = args[4], args[:4]
+    _check_tail(args, 4, (), _ENT_TP_USAGE)
+    group_name = args[1][len("group:"):]
+    try:
+        x = int(args[2]); y = int(args[3])
+    except ValueError:
+        return await ctx.send("❌ x and y must be integers.")
+    members = m.group_members(group_name)
+    if not members:
+        return await ctx.send(f"Group `{group_name}` is empty; no-op.")
+    tmp = _one_map(ctx, m, mapspec) if mapspec is not None else None
+    try:
+        limit = int(m.rules.get("formula_cell_limit", 100000))
+    except (TypeError, ValueError):
+        limit = 100000
+    moved, corner, hook_log = m.teleport_group(
+        group_name, x, y, tmp.name if tmp is not None else None, near,
+        cell_limit=limit)
+    where = f" on map `{tmp.name}`" if tmp is not None and len(m.maps) > 1 \
+        else ""
+    msg = (f"Teleported group `{group_name}` ({len(moved)} "
+           f"{'members' if len(moved) != 1 else 'member'}) with its corner "
+           f"at ({corner[0]},{corner[1]}){where}"
+           + (f", the nearest fit to ({x},{y})" if corner != (x, y) else "")
+           + ": " + ", ".join(f"`{eid}` ({ex},{ey})" for eid, ex, ey in moved)
+           + ".")
+    if hook_log:
+        msg = msg + "\n" + "\n".join(hook_log)
+    return await ctx.send(msg)
 
 
 async def _ent_move_group(ctx, args, mgr, m):
@@ -16521,6 +16587,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "tp":#and len(args) >= 4:
         if await return_help_if_not_enough_args(ctx, args, 4, "ent", "tp"):
             return
+        if any(a.lower().startswith("near=") for a in args[4:]):
+            raise VTTError("`near=` is for a group teleport (`!ent tp "
+                           "group:NAME <x> <y> near=<r>`).")
         args, mapspec = _pop_map_opt(args)
         if len(args) >= 5:
             # `!ent tp <id> <x> <y> <map>`: the map as a fifth word.
@@ -16528,7 +16597,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 raise VTTError("Name the map once: `!ent tp <id> <x> <y> "
                                "<map>` or `map=<map>`.")
             mapspec, args = args[4], args[:4]
-        _check_tail(args, 4, (), "!ent tp <id> <x> <y> [<map>]")
+        _check_tail(args, 4, (), _ENT_TP_USAGE)
         try:
             x = int(args[2]); y = int(args[3])
         except ValueError:
@@ -17588,11 +17657,20 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "ent", "tp",
-    usage="!ent tp <id> <x> <y> [<map>]",
+    usage=_ENT_TP_USAGE,
     desc=("Teleport entity to an absolute cell (requires free cell). A map "
           "name (or `map=<name>`) moves it to that map with its whole body "
           "(parts, riders, segments, auras); the hooks see from_map / to_map "
-          "and on_entity_changed_map fires.")
+          "and on_entity_changed_map fires. A `group:NAME` target (#604) "
+          "keeps the group's shape: the top-left corner of the box around "
+          "its members' bodies lands on the cell and each member keeps its "
+          "offset. All or nothing: a member that would land off the map, on "
+          "a unit that stays or on a tp-blocked cell refuses the whole "
+          "teleport, naming each such member; `near=<r>` instead takes the "
+          "nearest corner within r cells where everyone fits. Members ignore "
+          "each other's cells; riders and body parts follow the group-walk "
+          "rules (mount_group_move_mode); the members must stand on one map. "
+          "Formula: group_tp(group, x, y).")
 )
 registry.annotate_sub(
     "ent", "move",

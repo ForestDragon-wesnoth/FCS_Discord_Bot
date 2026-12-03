@@ -51799,3 +51799,187 @@ SCENARIO 1359 — Composed: a rest command from a !func and !foreach (#73)
 !assert "not status_has('hero', 'tired') and entity[gob].hp == 3 and entity[gob].stamina == 1"
 
 Expected: A rest is a `!func` the GM writes (heal to max hp, refill stamina, take off every status tagged `fatigue`) run per unit by `!foreach` with a selector: the blue team rests, the red gob doesn't. The foreach is one undo step.
+
+SCENARIO 1360 — Group teleport in formation: shape kept, members ignore each other, refusals name members, near= (#604)
+------------------------------------------------------------------------------
+
+!match new gt Gt 12 8
+!match use gt
+!ent add hero Hero 20 2 2 10
+!ent add ogre Ogre 40 3 3 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent add elf Elf 15 5 2 4
+!ent add rock Rock 50 10 7 1
+!ent group new party
+!ent group add party hero ogre elf
+!tile set 5 4 note glyph
+!tile hook add 5 4 on_enter "say(entity[self].name + ' lands on the rune')"
+!ent tp group:party 3 2
+?? Teleported group `party` (3 members) with its corner at (3,2)
+?? Ogre lands on the rune
+!assert "entity[hero].x == 3 and entity[hero].y == 2 and entity[ogre].x == 4 and entity[ogre].y == 3 and entity[elf].x == 6 and entity[elf].y == 2"
+!ent tp group:party 8 6
+?? teleport refused, nobody moved
+?? `ogre` at (9,7): (10,7) is occupied by `rock`
+?! `elf`
+!assert "entity[hero].x == 3 and entity[ogre].x == 4"
+!ent tp group:party 11 2
+?? `elf` at (14,2)
+!tile set 8 3 block true
+!ent tp group:party 6 2
+?? (8,3) blocks it
+!ent tp group:party 8 6 near=2
+?? the nearest fit to (8,6)
+!assert "entity[ogre].x + 1 < entity[rock].x or entity[ogre].y + 1 < entity[rock].y"
+!assert "entity[elf].x - entity[hero].x == 3 and entity[ogre].x - entity[hero].x == 1 and entity[ogre].y - entity[hero].y == 1"
+!ent tp group:party 1 1 near=0
+!assert "entity[hero].x == 1 and entity[hero].y == 1"
+!undo command
+!assert "entity[hero].x == 7 and entity[hero].y == 6"
+!tile hook add 2 6 on_enter "summon({'name': 'Block', 'vars': {'hp': 5}}, 4, 8)"
+!ent tp group:party 2 6
+?? teleport undone: a hook on the way left no room
+!assert "entity[hero].x == 7 and entity[hero].y == 6 and entity[ogre].x == 8 and len(entities_at(4, 8)) == 0"
+!ent tp hero 5 5 near=2
+?? `near=` is for a group teleport
+!ent tp group:party 20 20 near=3
+?? fits nowhere within 3 cell(s)
+!ent tp group:nobody 1 1
+?? not found
+
+Expected: The party (the hero, a 2x2 ogre and an elf) teleports with the top-left corner of the box around their bodies on (3,2), each member at its old offset; the members' old cells don't block each other, and the rune tile's on_enter fires for the ogre landing on it. A teleport whose formation would put the ogre on the rock (the refusal names only the ogre), the ogre and the elf off the map, or the ogre onto a blocking tile is refused whole, naming each member that doesn't fit and why, and nobody moves. near=2 takes the nearest corner where everyone fits, keeping the offsets. A hook on the hero's landing cell that summons a block onto a cell the ogre was to land on undoes the whole teleport, the summon too. `near=` on a single unit is refused; a formation that fits nowhere within near= cells is refused naming where it was tried. `!undo command` takes a group teleport back as one step. An unknown group is refused. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1361 — Group teleport: riders, glued and located parts, a snake (#604)
+------------------------------------------------------------------------------
+
+!match new gr Gr 16 10
+!match use gr
+!ent add cart Cart 40 2 2 1
+!ent set_var cart slots.seat.capacity 1
+!ent add hero Hero 20 2 3 10
+!mount hero cart seat
+!ent add wagon Wagon 40 6 2 1
+!ent set_var wagon slots.seat.capacity 1
+!ent add elf Elf 15 6 3 4
+!mount elf wagon seat
+!ent add ogre Ogre 40 3 5 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!part add ogre arm Arm 10 10
+!ent add mech Mech 60 6 5 3
+!part add mech turret Turret 20 20
+!part locate turret 7 6
+!ent group new band
+!ent group add band cart hero elf ogre arm mech turret
+!ent tp group:band 4 6
+?? Teleported group `band` (4 members)
+!assert "entity[cart].x == 4 and entity[cart].y == 6 and entity[hero].x == entity[cart].x and entity[hero].y == entity[cart].y"
+!assert "entity[elf].x == 6 and entity[elf].y == 2"
+!assert "entity[ogre].x == 5 and entity[ogre].y == 9 and entity[arm].x == entity[ogre].x"
+!assert "entity[mech].x == 8 and entity[mech].y == 9 and entity[turret].x == 9 and entity[turret].y == 10"
+!system set default mount_group_move_mode abort
+!ent tp group:band 1 1
+?? teleport aborted
+?? are riding a vehicle
+!system set default mount_group_move_mode skip
+!ent group new limb
+!ent group add limb arm
+!ent tp group:limb 1 1
+?? `arm` is a body part sitting on `ogre`'s body
+!ent add d Destroyer 60 12 2 2
+!ent face d right
+!part segment d s0 Seg0 0 0
+!part segment d s1 Seg1 0 0
+!ent group new worm
+!ent group add worm d s0
+!ent tp group:worm 13 5
+?? (1 member)
+!assert "entity[d].x == 13 and entity[d].y == 5 and entity[s0].y == 5 and entity[s1].y == 5 and entity[s0].x == 12 and entity[s1].x == 11"
+
+Expected: The band holds a cart with the hero riding it, the elf riding a wagon that isn't in the group, a 2x2 ogre with its glued arm, and a mech with its located turret. Under mount_group_move_mode skip the hero rides along in its cart and the elf stays aboard the wagon where it is; the arm rides the ogre's body; the turret, a member itself, keeps its offset from the mech. Four members move, with the box's corner (the cart's cell) on (4,6). Under abort the riders refuse the whole teleport. A glued part in a group without its body is refused. A snake head teleported with one of its segments in the group re-lays the whole snake behind it (the head faces right, so the segments run left).
+
+SCENARIO 1362 — Group teleport across maps: whole bodies carried, one map per group, undo (#604)
+------------------------------------------------------------------------------
+
+!match new gx Gx 10 8
+!match use gx
+!ent add hero Hero 20 2 2 10
+!ent add ogre Ogre 40 4 2 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!part add ogre claw Claw 10 10
+!part locate claw 6 4
+!map new deck 8 6
+!ent group new party
+!ent group add party hero ogre
+!gpassive add hop on_entity_changed_map "say(entity[self].name + ' crosses to ' + to_map)"
+!ent tp group:party 1 1 deck
+?? on map `deck`
+?? Hero crosses to deck
+?? Ogre crosses to deck
+!assert "map_of('hero') == 'deck' and map_of('ogre') == 'deck' and map_of('claw') == 'deck'"
+!assert "entity[hero].x == 1 and entity[hero].y == 1 and entity[ogre].x == 3 and entity[claw].x == 5 and entity[claw].y == 3"
+!undo command
+!assert "map_of('hero') == 'main' and map_of('ogre') == 'main' and map_of('claw') == 'main' and entity[claw].x == 6"
+!ent tp group:party 1 1 deck
+!ent tp group:party 6 1 main
+!assert "map_of('hero') == 'main' and entity[hero].x == 6 and entity[ogre].x == 8 and entity[claw].x == 10"
+!ent tp group:party 5 1 deck
+?? `ogre` at (7,1): its part `claw` (9,3) outside 8x6
+?! crosses to
+!assert "map_of('hero') == 'main'"
+!ent tp group:party 1 1 deck near=2
+?? (1,1) on map `deck`
+!ent tp ogre 4 4 main
+!ent tp group:party 1 1
+?? stand on 2 maps
+!ent group new limb
+!ent group add limb claw
+!ent tp group:limb 1 1 deck
+?? `claw` is a body part of `ogre`
+
+Expected: The party (the hero and a 2x2 ogre whose located claw stands apart) teleports to map `deck` with its corner on (1,1): each member keeps its offset, the claw is carried at its offset from the ogre, and on_entity_changed_map fires per member. `!undo command` brings the whole party and the claw back to `main` as one step; the teleport is done again. Back on `main` with the corner at (6,1) the claw lands at (10,3). A corner at (5,1) on deck fits the ogre but would put its claw off the 8x6 map, so the teleport is refused whole, naming the claw, and nobody crosses; near=2 from (1,1) lands right there. With the ogre on another map than the hero, the group stands on two maps and is refused. A located part alone can't change maps without its body. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1363 — group_tp: a recall action, a portal hook, the return value, refused in $() (#604)
+------------------------------------------------------------------------------
+
+!match new gf Gf 12 8
+!match use gf
+!ent add hero Hero 20 2 2 10
+!ent add ogre Ogre 40 3 3 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent add elf Elf 15 6 2 4
+!ent group new party
+!ent group add party hero ogre elf
+!map new vault 8 6
+!ent set_var hero actions.recall.target location
+!ent set_var hero actions.recall.body "landed = group_tp('party', target, near=2)\nsay(str(len(landed)) + ' answer the call')"
+!ent set_var hero actions.recall.faces_target false
+!action hero recall 7 5
+?? 3 answer the call
+!assert "entity[hero].x == 7 and entity[hero].y == 5 and entity[ogre].x == 8 and entity[ogre].y == 6 and entity[elf].x == 11 and entity[elf].y == 5"
+!eval "group_tp('party', 1, 1)"
+?? ['hero', 1, 1]
+?? ['ogre', 2, 2]
+!eval "group_tp('party', 1, 1, map='vault')"
+?? ['hero', 1, 1, 'vault']
+!eval "group_tp('party', 7, 1)"
+?? `elf` at (11,1): (11,1) outside 8x6
+!assert "map_of('hero') == 'vault' and entity[hero].x == 1"
+!zone place portal_def 6 6 map=main
+?? No zone definition
+!zone def new portal
+!zone def hook portal on_enter "if self == 'hero':\n  group_tp('party', 2, 2, map='main')"
+!zone place portal 5 5 map=vault
+!ent tp hero 5 5
+?? Teleported `hero` to (5,5)
+!assert "map_of('hero') == 'main' and map_of('elf') == 'main' and entity[hero].x == 5 and entity[hero].y == 6 and entity[ogre].x == 2 and entity[ogre].y == 3"
+!ent info $(group_tp('party', 4, 4)) short
+?? banned in a $() inline argument
+!assert "entity[hero].x == 5 and entity[hero].y == 6"
+!eval "group_tp('nobody', 1, 1)"
+?? not found
+
+Expected: A `recall` action holding a location target calls group_tp with near=2: the party (the hero, a 2x2 ogre, an elf) lands in formation with its corner on (7,5), and the body counts the three members the call returned. group_tp returns [id, x, y] per member, with the map's name added when the call took the group to another map; a formation that doesn't fit is refused naming the member. A portal zone on `vault` whose on_enter calls group_tp takes the whole party back to `main` when the hero teleports onto it, in the shape it has at that moment: the hero already stands on the portal at (5,5), so with the box's corner on (2,2) the hero lands on (5,6) and the ogre on (2,3). Inside `$()` group_tp is refused (it changes the match) and nobody moves. An unknown group is refused. HARNESS-ALLOWS-ERRORS

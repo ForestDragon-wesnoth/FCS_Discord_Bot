@@ -37453,6 +37453,43 @@ class Match:
     # the validation walks each entity step-by-step so per-step hooks
     # could be added here later without restructuring.
     @_move_kind("walk")
+    def _group_movers(self, group_name: str, members: List[str],
+                      verb: str) -> List[str]:
+        """The members of a group move or teleport that move themselves:
+        riders left out per mount_group_move_mode ('skip': their vehicle
+        carries them; 'abort': the whole move is refused), and a glued or
+        region body part left out when its body is a member too (the body
+        carries it), refused when it isn't."""
+        # Mounts: a member riding a vehicle has its position controlled by
+        # the vehicle, not the group, so it must not be force-moved here.
+        mounted = [eid for eid in members if self.entities[eid].is_mounted]
+        if mounted:
+            mode = str(self.rules.get("mount_group_move_mode", "skip"))
+            if mode == "abort":
+                raise VTTError(
+                    f"Group '{group_name}' {verb} aborted: member(s) "
+                    f"{', '.join(repr(e) for e in mounted)} are riding a "
+                    f"vehicle (dismount first, or set "
+                    f"mount_group_move_mode=skip)."
+                )
+            skip = set(mounted)
+            members = [eid for eid in members if eid not in skip]
+        sitting = [eid for eid in members
+                   if self.entities[eid].is_part
+                   and not self.entities[eid].is_located_part]
+        if sitting:
+            roots = {eid: self.body_root(self.entities[eid]).id
+                     for eid in sitting}
+            alone = [eid for eid in sitting if roots[eid] not in members]
+            if alone:
+                raise VTTError(
+                    f"Group '{group_name}' {verb} refused: "
+                    + ", ".join(f"`{eid}` is a body part sitting on "
+                                f"`{roots[eid]}`'s body" for eid in alone)
+                    + " (move the body, or `!part locate` the part first).")
+            members = [eid for eid in members if eid not in roots]
+        return members
+
     def move_group_dirs(
         self, group_name: str, moves: List[Tuple[str, int]],
         *, fire_hooks: bool = True,
@@ -37476,47 +37513,10 @@ class Match:
         members = self.group_members(group_name)
         if not members:
             raise NotFound(f"Group '{group_name}' has no members to move.")
-        # Mounts: a member riding a vehicle has its position controlled by the
-        # vehicle, not the group, so it must not be force-moved here (the
-        # group path hand-rolls move_to and would otherwise desync the rider
-        # off its mount). Per mount_group_move_mode: 'abort' refuses the whole
-        # move; 'skip' (default) drops the riders (they stay aboard — and if
-        # their vehicle is itself a group member it carries them normally).
-        mounted = [eid for eid in members if self.entities[eid].is_mounted]
-        if mounted:
-            mode = str(self.rules.get("mount_group_move_mode", "skip"))
-            if mode == "abort":
-                raise VTTError(
-                    f"Group '{group_name}' move aborted: member(s) "
-                    f"{', '.join(repr(e) for e in mounted)} are riding a "
-                    f"vehicle (dismount first, or set "
-                    f"mount_group_move_mode=skip)."
-                )
-            skip = set(mounted)
-            members = [eid for eid in members if eid not in skip]
-            if not members:
-                total = sum(max(1, int(n)) for _, n in moves)
-                return 0, total, []
-        # A glued or region body part moves only with its body: left out
-        # when its body is in the group too (the body carries it), else
-        # refused as a single move of it is.
-        sitting = [eid for eid in members
-                   if self.entities[eid].is_part
-                   and not self.entities[eid].is_located_part]
-        if sitting:
-            roots = {eid: self.body_root(self.entities[eid]).id
-                     for eid in sitting}
-            alone = [eid for eid in sitting if roots[eid] not in members]
-            if alone:
-                raise VTTError(
-                    f"Group '{group_name}' move refused: "
-                    + ", ".join(f"`{eid}` is a body part sitting on "
-                                f"`{roots[eid]}`'s body" for eid in alone)
-                    + " (move the body, or `!part locate` the part first).")
-            members = [eid for eid in members if eid not in roots]
-            if not members:
-                total = sum(max(1, int(n)) for _, n in moves)
-                return 0, total, []
+        members = self._group_movers(group_name, members, "move")
+        if not members:
+            total = sum(max(1, int(n)) for _, n in moves)
+            return 0, total, []
         allow_diag_move = bool(self.rules.get("allow_diagonal_movement", False))
         allow_diag_face = bool(self.rules.get("allow_diagonal_facing", False))
         member_set = set(members)
@@ -37646,6 +37646,234 @@ class Match:
                 ))
         total_steps = sum(max(1, int(n)) for _, n in moves)
         return len(members), total_steps, log
+
+    # ---- group teleport in formation (#604) -------------------------------
+    @_move_kind("tp")
+    def teleport_group(self, group_name: str, x: int, y: int,
+                       map_name: Optional[str] = None,
+                       near: Optional[int] = None, *,
+                       fire_hooks: bool = True,
+                       cell_limit: Optional[int] = None
+                       ) -> Tuple[List[Tuple[str, int, int]], Tuple[int, int],
+                                  List[str]]:
+        """Teleport group `group_name` keeping its shape (#604): the top-left
+        corner of the box around the members' bodies lands on (x, y) of map
+        `map_name` (None: the members' own map) and every member keeps its
+        offset from it. Riders and sitting body parts as for a group walk
+        (_group_movers); a snake segment or a part another member carries
+        goes with it. All or nothing: every member must land on the map,
+        clear of units that stay (members ignore each other's cells) and
+        not tp-blocked; refused naming each member that doesn't fit and why.
+        With `near`, the nearest corner within that many cells where the
+        whole formation fits (ties by row, then column). Hooks fire per
+        member in group order as for single teleports (another map:
+        move_to_map); a hook that leaves no room for a later member rolls
+        the whole teleport back. Returns ([(id, x, y)] of the moved
+        members, the corner used, log)."""
+        members = self.group_members(group_name)
+        if not members:
+            raise NotFound(f"Group '{group_name}' has no members to move.")
+        members = self._group_movers(group_name, members, "teleport")
+        if not members:
+            return [], (x, y), []
+        maps = {self.entities[eid].map for eid in members}
+        if len(maps) > 1:
+            by_map: Dict[str, List[str]] = {}
+            for eid in members:
+                by_map.setdefault(self.entities[eid].map, []).append(eid)
+            raise VTTError(
+                f"Group '{group_name}' teleport refused: its members stand on "
+                f"{len(by_map)} maps ("
+                + "; ".join(f"`{mn}`: " + ", ".join(f"`{i}`" for i in ids)
+                            for mn, ids in sorted(by_map.items()))
+                + "), so the formation has no one shape.")
+        src = self.get_map(next(iter(maps)))
+        dest = src if map_name is None else self.get_map(map_name)
+        cross = dest is not src
+        member_set = set(members)
+        # Members another member carries move with it: a snake's segments
+        # (re-laid behind the head); on another map, the whole carried body.
+        carried_by: Dict[str, str] = {}
+        for eid in members:
+            e = self.entities[eid]
+            for u in self.carried_body(e)[1:]:
+                if u.id in member_set and u.id not in carried_by and (
+                        cross or u.vars.get("__segment")):
+                    carried_by[u.id] = eid
+        movers = [eid for eid in members if eid not in carried_by]
+        if cross:
+            alone = [eid for eid in movers if self.entities[eid].part_of]
+            if alone:
+                raise VTTError(
+                    f"Group '{group_name}' teleport refused: "
+                    + ", ".join(
+                        f"`{eid}` is a body part of "
+                        f"`{self.body_root(self.entities[eid]).id}`"
+                        for eid in alone)
+                    + "; a body goes to another map whole (add the body to "
+                      "the group).")
+        cells_now = {eid: self.entity_cells(self.entities[eid])
+                     for eid in movers}
+        bx = min(c[0] for cs in cells_now.values() for c in cs)
+        by = min(c[1] for cs in cells_now.values() for c in cs)
+        offsets = {eid: (self.entities[eid].x - bx, self.entities[eid].y - by)
+                   for eid in movers}
+        # What moves: the movers' bodies, but on the same map a located part
+        # stays where it stands (a teleport leaves it), so it still counts
+        # as in the way unless it is a member itself.
+        moving: Set[str] = set(member_set)
+        for eid in movers:
+            for u in self.carried_body(self.entities[eid]):
+                if cross or not (u.vars.get("__part_located")
+                                 and not u.vars.get("__segment")):
+                    moving.add(u.id)
+        ignore = tuple(sorted(moving))
+        checked = [0]
+
+        def problems(cx0: int, cy0: int, first_only: bool) -> List[str]:
+            out: List[str] = []
+            for eid in movers:
+                e = self.entities[eid]
+                ox, oy = offsets[eid]
+                ax, ay = cx0 + ox, cy0 + oy
+                body = [(e, ax, ay)]
+                if cross:
+                    body += [(p, ax + p.x - e.x, ay + p.y - e.y)
+                             for p in self.carried_body(e)[1:]
+                             if p.vars.get("__part_located")
+                             and not p.vars.get("__segment")
+                             and not p.is_mounted]
+                why = None
+                for u, ux, uy in body:
+                    cells = self.entity_cells(u, ux, uy)
+                    checked[0] += len(cells)
+                    if cell_limit is not None and checked[0] > cell_limit:
+                        raise VTTError(
+                            f"teleporting group '{group_name}' would test "
+                            f"more than {cell_limit} cells "
+                            f"(formula_cell_limit); give a smaller near=.")
+                    who = "" if u is e else f"its part `{u.id}` "
+                    for cx, cy in cells:
+                        if not dest.in_bounds(cx, cy):
+                            why = (f"{who}({cx},{cy}) "
+                                   f"{dest.off_text(cx, cy)}")
+                            break
+                        if not u.is_cell_stackable:
+                            occ = self.cell_occupant(cx, cy, ignore, dest)
+                            if occ is not None:
+                                why = (f"{who}({cx},{cy}) is "
+                                       f"{self.occupied_text(occ)}")
+                                break
+                        if self._check_block(u.id, cx, cy, "tp", dest):
+                            why = f"{who}({cx},{cy}) blocks it"
+                            break
+                    if why:
+                        break
+                if why is None and cross:
+                    for head in [u for u in self.carried_body(e)
+                                 if self.snake_segments(u.id)]:
+                        hx, hy = ax + head.x - e.x, ay + head.y - e.y
+                        lost = [sg.id for sg, spot in self._snake_layout(
+                            head, dest, hx, hy, ignore) if spot is None]
+                        if lost:
+                            why = ("no room for segment(s) "
+                                   + ", ".join(f"`{i}`" for i in lost))
+                            break
+                if why:
+                    out.append(f"`{eid}` at ({ax},{ay}): {why}")
+                    if first_only:
+                        return out
+            return out
+
+        corner = (x, y)
+        bad = problems(x, y, False)
+        if bad and near:
+            found = None
+            best: Optional[Tuple[float, int, int]] = None
+            for r in self._ring_radii(x, y, max(0, int(near)), dest):
+                if r == 0:
+                    continue
+                for gx, gy in self._ring_cells(x, y, r, dest):
+                    key = ((gx - x) ** 2 + (gy - y) ** 2, gy, gx)
+                    if best is not None and key >= best:
+                        continue
+                    if not problems(gx, gy, True):
+                        best = key
+                if best is not None and (r + 0.5) ** 2 > best[0]:
+                    break
+            if best is not None:
+                found = (best[2], best[1])
+            if found is None:
+                raise Occupied(
+                    f"Group '{group_name}' teleport refused: the formation "
+                    f"fits nowhere within {near} cell(s) of ({x},{y}) on map "
+                    f"`{dest.name}`; at ({x},{y}): " + "; ".join(bad) + ".")
+            corner, bad = found, []
+        if bad:
+            raise Occupied(
+                f"Group '{group_name}' teleport refused, nobody moved: "
+                + "; ".join(bad) + ".")
+        pre = self.to_dict(include_history=False)
+        hist = self.history.mark()
+        log: List[str] = []
+        moved: List[Tuple[str, int, int]] = []
+        try:
+            for eid in movers:
+                e = self.entities.get(eid)
+                if e is None:
+                    continue          # an earlier member's hook removed it
+                ax, ay = corner[0] + offsets[eid][0], \
+                    corner[1] + offsets[eid][1]
+                if cross:
+                    log.extend(self.move_to_map(e, ax, ay, dest.name,
+                                                fire_hooks=fire_hooks))
+                else:
+                    log.extend(self._group_tp_one(e, ax, ay, dest, ignore,
+                                                  fire_hooks))
+                if eid in self.entities:
+                    moved.append((eid, ax, ay))
+        except VTTError as ex:
+            from action import _rollback_match
+            _rollback_match(self, None, pre)
+            self.history.rewind(hist)
+            raise VTTError(
+                f"Group '{group_name}' teleport undone: a hook on the way "
+                f"left no room ({ex}).")
+        return moved, corner, log
+
+    def _group_tp_one(self, e: "Entity", x: int, y: int, mp: "Map",
+                      ignore: Tuple[str, ...], fire_hooks: bool) -> List[str]:
+        """One member of a group teleport on its own map (Entity.tp's hook
+        order), its landing checked again against the units that stay: an
+        earlier member's hook may have put one there."""
+        for cx, cy in self.entity_cells(e, x, y):
+            if not mp.in_bounds(cx, cy):
+                raise OutOfBounds(f"({cx},{cy}) {mp.off_text(cx, cy)}")
+            if not e.is_cell_stackable:
+                occ = self.cell_occupant(cx, cy, ignore, mp)
+                if occ is not None:
+                    raise Occupied(f"`{e.id}` would land on ({cx},{cy}), "
+                                   f"{self.occupied_text(occ)}")
+        log: List[str] = []
+        old_x, old_y = e.x, e.y
+        old_cells = self.entity_cells(e, old_x, old_y)
+        new_cells = self.entity_cells(e, x, y)
+        if (old_x, old_y) == (x, y):
+            return log
+        if fire_hooks:
+            log.extend(self.fire_footprint_tile_exit(e.id, old_cells, new_cells))
+            log.extend(self.fire_footprint_zone_exit(e.id, old_cells, new_cells))
+            if e.id not in self.entities:
+                return log
+        e.move_to(x, y)
+        if fire_hooks:
+            log.extend(self.fire_footprint_tile_enter(e.id, old_cells, new_cells))
+            log.extend(self.fire_footprint_tile_stop(e.id, new_cells))
+            log.extend(self.fire_footprint_zone_enter(e.id, old_cells,
+                                                      new_cells, True))
+            if e.id in self.entities:
+                log.extend(self.fire_entity_moved(e.id, old_x, old_y, x, y))
+        return log
 
     def _surface_mark(self) -> Tuple[Optional[List[str]], int]:
         """Where surface_log puts lines now (the action buffer, else the

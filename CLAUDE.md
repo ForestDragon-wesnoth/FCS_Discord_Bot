@@ -3153,6 +3153,28 @@ hardcodes**.
   refusal names its root, `Match.body_root`). `!ent swap` checks the two
   new footprints against each other. The raw `move_to` and spawns are
   never gated.
+- **Group teleport** (#604, user design, 1360-1363): `!ent tp group:NAME
+  <x> <y> [<map>] [near=<r>]` / `group_tp(group, x, y, map=None,
+  near=None)` (mutating; returns [id, x, y(, map)] per member) through
+  `Match.teleport_group`. The top-left corner of the box around the
+  movers' bodies lands on the cell (user call: no lead member), each
+  keeping its offset. `_group_movers` (shared with the group walk) drops
+  riders per `mount_group_move_mode` and glued / region parts whose body
+  is a member (refused alone); a snake segment of a member head, and on
+  another map anything a member carries (`carried_body`), goes with it;
+  members standing on two maps are refused; on another map a part alone
+  is refused. All or nothing: every mover's cells (on another map its
+  located parts' too, and room for its segments) on the map, clear of
+  units that stay (the movers' bodies ignored; on the same map a located
+  part that isn't a member stays and counts) and not tp-blocked; the
+  refusal names each member and why (`occupied_text`). `near=` searches
+  Chebyshev rings for the nearest corner where everyone fits (ties by
+  row, column), cells tested charged to `formula_cell_limit`. Commit per
+  mover in group order: same map `_group_tp_one` (Entity.tp's hook
+  order, the landing re-checked), another map `move_to_map`; a hook that
+  leaves no room for a later mover rolls the whole teleport back
+  (`_rollback_match` + history rewind). `near=` on a single unit is
+  refused. Rotate / flip: idea #629.
 - **Blocking:** a cell blocks a mover when its tile or a covering zone or a
   corpse evaluates truthy: tile `block` data > template > `tile_block_condition`;
   zone `block` data > `zone_block_condition`; `corpse_block_condition`
