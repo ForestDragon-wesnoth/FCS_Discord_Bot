@@ -387,7 +387,7 @@ SCENARIO 16 — Silent removal bypasses hooks
 !ent add hero Hero 30 4 4 10
 !ent set_var hero secret 42
 !passive add hero observer on_var_removed target=secret scope=exact "entity[self].observed = 1"
-!ent delete_var_silent hero secret
+!ent unset_var_silent hero secret
 !ent info hero short
 
 Expected: secret is gone from vars (silent delete worked) but `observed`
@@ -1023,7 +1023,7 @@ SCENARIO 49 — Silent deletion bypasses hooks
 !ent set_var hero observed 0
 !ent set_var hero junk 42
 !passive add hero watch on_var_removed target=junk scope=exact "entity[self].observed = 1"
-!ent delete_var_silent hero junk
+!ent unset_var_silent hero junk
 !ent info hero short
 
 Expected: junk is removed from vars, but the watching passive does NOT
@@ -9068,7 +9068,7 @@ SCENARIO 357 — zones: footprint (fill/add/remove/shift), data, glyph rendering
 !match use mzone1
 !ent add hero Hero 30 2 2 5
 !zone fill gas 2 2 4 4
-!zone remove gas 2 2
+!zone cell remove gas 2 2
 !zone add gas 5 5
 !zone set gas dmg 4
 !zone glyph gas ~
@@ -29298,7 +29298,7 @@ SCENARIO 907 — Tile template rename and tags; a zone's block read through its 
 !zone def data wall block true
 !zone new w def=wall
 !zone fill w 4 1 4 4
-!zone del w block
+!zone unset w block
 !map cell 4 2 for=hero
 ?? Blocks movement: zone `w`: always
 !ent tp hero 4 2
@@ -31550,7 +31550,7 @@ SCENARIO 948 — A player's unknown subcommand is refused at once
 !func def dmg a "a * 7 + 3"
 !as player bob
 !func show dmg
-?? ❌ `!func show` isn't a valid command (unknown subcommand, or arguments missing).
+?? ❌ `!func show` isn't a valid command: `show` is no `!func` subcommand.
 ?! needs host approval
 !func info dmg
 ?? a * 7 + 3
@@ -42195,8 +42195,8 @@ SCENARIO 1168 — Refusals that lacked their ❌ stop a strict batch
 !match use rf
 !ent add hero Hero 30 2 2 3
 !ent add gob Goblin 10 5 2 2
-!batch strict !ent push gob 2 right ; !ent hp hero -1
-?? ❌ Push distance must be an integer, got 'right'.
+!batch strict !ent push gob right far ; !ent hp hero -1
+?? ❌ Push distance must be an integer, got 'far'.
 ?? ⏹ strict batch stopped at line 1
 !assert "entity[hero].hp == 30"
 !batch strict !undo sideways ; !ent hp hero -1
@@ -42207,7 +42207,7 @@ SCENARIO 1168 — Refusals that lacked their ❌ stop a strict batch
 ?? ❌ Expected a number
 ?? ⏹ strict batch stopped at line 1
 !assert "entity[hero].hp == 30"
-!simulate 2 !batch !ent push gob 2 right ; !ent hp hero -1
+!simulate 2 !batch !ent push gob right far ; !ent hp hero -1
 ?? ❗ 2 run(s) had a ❌ / ❓ reply
 !ent push gob right 2
 ?? Pushed
@@ -47200,7 +47200,7 @@ SCENARIO 1272 — !say, !say to=<team>, !log add, !ent clear_var (W18)
 !ent clear_var hero bag.zz
 ?? ❌ `hero` has no var at `bag.zz`.
 !ent clear_var hero team
-?? not a container: `!ent delete_var hero team` deletes it.
+?? not a container: `!ent unset_var hero team` deletes it.
 
 Expected: `!say` posts a narration line here and in every other channel
 bound to the match, each naming units as its view sees them (blue sees
@@ -49028,7 +49028,9 @@ SCENARIO 1306 — parse_moves(): the `!ent move` grammar as a step list, its ref
 !eval "parse_moves('0 right')"
 ?? parse_moves(text): A step count must be at least 1, got 0.
 !eval "parse_moves('2')"
-?? parse_moves(text): Count must be followed by a direction.
+?? parse_moves(text): The count 2 has no direction
+!eval "parse_moves('up 2, left')"
+?? ['up', 'up', 'left']
 !eval "parse_moves('2 sideways')"
 ?? parse_moves(text): 'sideways' is not a direction.
 !eval "parse_moves(5)"
@@ -49045,7 +49047,8 @@ SCENARIO 1306 — parse_moves(): the `!ent move` grammar as a step list, its ref
 ?? parse_moves(text)
 
 Expected: parse_moves reads the `!ent move` grammar (spaces or commas, a
-count before a direction, every alias) and returns one full direction
+count before a direction or right after one at the end of the move or
+of a comma group, `up 2, left` (#584), every alias) and returns one full direction
 name per step. It is a pure function, so a `$()` argument may use it.
 A count below 1, a count with no direction, a word that isn't a
 direction and a non-text argument are refused with the wording `!ent
@@ -50750,7 +50753,7 @@ SCENARIO 1341 — Deleted matches go to the trash; `!match restore` (#440)
 !match bind
 !match delete tr
 ?? Deleting **Tr** (`tr`) removes 2 units, 1 map
-?? and unbinds 1 channel. `!match delete tr confirm` goes ahead
+?? and unbinds 1 channel. `!match remove tr confirm` goes ahead
 !match list
 ?? tr
 !match delete tr confirm
@@ -52308,3 +52311,454 @@ SCENARIO 1368 — selector words in a reaction's list target (#433)
 !assert "entity[imp].hp == 8 and entity[bat].hp == 8"
 
 Expected: A reaction whose own target is an entity_list takes selector words in its `!react` pick, as an action does: `group:nobody` is refused (nothing picked, the window stays open), `group:foes` picks the volley on the imp and the bat, and the after half deals 2 to each. HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1369 — actor_requires_tags / actor_refuses_tags: who may use an action, typed, from a formula and as a reaction (#356)
+-------------------------------------------------------------------------------------------------------------------------------
+
+!match new at At 10 8
+!match use at
+!ent add drake Drake 40 2 2 5
+!ent set_var drake footprint_w 2
+!ent set_var drake footprint_h 2
+!part add drake wing Wing 10 10
+!ent add gob Gob 10 6 2 3
+!ent set_var gob tags undead
+!ent add hero Hero 20 6 5 4
+!status def wings
+!status grants_unit_tags wings flyer
+!ent set_var drake actions.swoop.target entity
+!ent set_var drake actions.swoop.tags melee
+!ent set_var drake actions.swoop.actor_requires_tags flyer
+!ent set_var drake actions.swoop.body "entity[target].hp -= 3"
+!ent set_var wing actions.flap.target none
+!ent set_var wing actions.flap.actor_requires_tags flyer
+!ent set_var wing actions.flap.body "entity['drake'].flaps = 1"
+!ent set_var gob actions.mend.target none
+!ent set_var gob actions.mend.actor_refuses_tags undead
+!ent set_var gob actions.mend.body "entity[self].hp += 1"
+!ent set_var hero actions.dodge.reacts_to melee
+!ent set_var hero actions.dodge.actor_requires_tags flyer
+!ent set_var hero actions.dodge.before "incoming.dodged = True"
+!action info drake swoop
+?? Actor must match: `flyer`
+!action drake swoop gob
+?? `drake` can't use `swoop`: its tags (none) don't match `flyer`.
+!assert "entity[gob].hp == 10"
+!action list drake
+?? 🚫 `drake`'s tags don't fit
+!status apply drake wings
+!action drake swoop gob
+?? `Drake` used action `swoop`
+!assert "entity[gob].hp == 7"
+!action wing flap
+!assert "entity[drake].flaps == 1"
+!action gob mend
+?? `gob` can't use `mend`: its tags (undead) match `undead`.
+!eval "use_action('gob', 'mend')"
+?? False
+!assert "entity[gob].hp == 7"
+!action drake swoop hero
+?! reactions are offered
+!assert "entity[hero].hp == 17"
+!status apply hero wings
+!action drake swoop hero
+?? reactions are offered before it resolves
+?? `!react hero dodge`
+!react hero pass
+!assert "entity[hero].hp == 14"
+
+Expected: `swoop` asks its actor for the tag `flyer` (`!action info`
+names it under "Actor must match"). The drake holds no tags, so the
+typed action is refused with action_actor_tags_message_format and
+changes nothing; `!action list` marks it. A `wings` status granting
+`flyer` lets it through (gob 10 -> 7). The wing, a body part, carries its
+body's granted tags, so its own `flap` (also asking for `flyer`) runs.
+`mend` refuses actors tagged `undead`: the undead goblin is refused
+typed and through use_action (False, hp unchanged). A reaction asks the
+REACTING unit: the hero's `dodge` wants `flyer`, so the first swoop at
+the hero opens no window (17); once the hero has wings the window offers
+`dodge` (passed: 14).
+
+
+SCENARIO 1370 — actions_need_own_turn: typed actions wait for their unit's turn; own_turn overrides; formulas, passives and reactions stay free (#308)
+----------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ot Ot 10 8
+!match use ot
+!ent add ann Ann 30 1 1 9
+!ent add bob Bob 30 3 1 5
+!ent set_var ann actions.poke.target entity
+!ent set_var ann actions.poke.tags melee
+!ent set_var ann actions.poke.body "entity[target].hp -= 1"
+!ent set_var ann actions.rally.target none
+!ent set_var ann actions.rally.own_turn true
+!ent set_var ann actions.rally.body "entity[self].rallied = 1"
+!ent set_var bob actions.poke.target entity
+!ent set_var bob actions.poke.body "entity[target].hp -= 1"
+!ent set_var bob actions.wave.target none
+!ent set_var bob actions.wave.own_turn false
+!ent set_var bob actions.wave.body "entity[self].waved = 1"
+!ent set_var bob actions.relay.target entity
+!ent set_var bob actions.relay.own_turn false
+!ent set_var bob actions.relay.body "if not use_action('bob', 'poke', target):\n    fail('the poke was refused')"
+!ent set_var bob actions.riposte.reacts_to melee
+!ent set_var bob actions.riposte.after "entity[actor].hp -= 2"
+!system set default actions_need_own_turn true
+!action bob poke ann
+!assert "entity[ann].hp == 29"
+!turn next
+?? Ann
+!action bob poke ann
+?? `bob` can use `poke` only on its own turn.
+!assert "entity[ann].hp == 29"
+!action info bob poke
+?? Own turn:    typed only on its unit's turn (the actions_need_own_turn rule)
+!action info bob wave
+?? Own turn:    any time (its `own_turn` field)
+!action bob wave
+!assert "entity[bob].waved == 1"
+!action bob relay ann
+?? the poke was refused
+!assert "entity[ann].hp == 29"
+!eval "use_action('bob', 'poke', 'ann')"
+!assert "entity[ann].hp == 28"
+!action ann poke bob
+?? `!react bob riposte`
+!react bob riposte
+!assert "entity[bob].hp == 29 and entity[ann].hp == 26"
+!gpassive add tick on_turn_start "if current_id() == 'ann':\n    use_action('bob', 'poke', 'ann')"
+!turn next
+?? Bob
+!action bob poke ann
+!assert "entity[ann].hp == 25"
+!action ann poke bob
+?? `ann` can use `poke` only on its own turn.
+!turn next
+?? Ann
+!assert "entity[ann].hp == 24"
+!system set default actions_need_own_turn false
+!turn next
+!action ann poke bob
+!react bob pass
+!action ann rally
+?? `ann` can use `rally` only on its own turn.
+
+Expected: With actions_need_own_turn on, every unit may act before the
+first turn (bob's poke: ann 29). On ann's turn bob's typed `poke` is
+refused with action_own_turn_message_format and changes nothing; `!action
+info` shows the own-turn line. `wave` holds `own_turn: false` and runs.
+`relay` (own_turn false) is typed, so the use_action in its body is
+checked too: the poke inside is refused and relay fails. `!eval` isn't a
+typed action: its use_action runs (28). Ann acts on her turn and bob's
+`riposte` reaction answers it on her turn (bob 29, ann 26). A global
+passive calling use_action for bob at ann's turn start is free: on bob's
+turn bob pokes (25), ann is refused, and at ann's next turn start the
+passive pokes her (24). With the rule off ann pokes on bob's turn, but
+`rally` holds `own_turn: true` and is still refused there.
+
+
+SCENARIO 1371 — Own turns across a body: a 2x2 ogre's part, a cart and its rider (#308)
+---------------------------------------------------------------------------------------
+
+!match new ob Ob 12 8
+!match use ob
+!ent add ogre Ogre 40 2 2 9
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!part add ogre arm Arm 10 10
+!ent add cart Cart 30 6 2
+!ent set_var cart slots.seat.capacity 1
+!ent add imp Imp 5 9 2 5
+!mount imp cart seat
+!ent add gob Gob 8 9 6 1
+!ent set_var arm actions.grab.target none
+!ent set_var arm actions.grab.body "entity[self].grabbed = 1"
+!ent set_var cart actions.roll.target none
+!ent set_var cart actions.roll.body "entity[self].rolled = 1"
+!ent set_var imp actions.jab.target none
+!ent set_var imp actions.jab.body "entity[self].jabbed = 1"
+!ent set_var gob actions.yell.target none
+!ent set_var gob actions.yell.body "entity[self].yelled = 1"
+!system set default actions_need_own_turn true
+!turn next
+?? Ogre
+!action arm grab
+!assert "entity[arm].grabbed == 1"
+!action cart roll
+?? `cart` can use `roll` only on its own turn.
+!action gob yell
+?? `gob` can use `yell` only on its own turn.
+!turn next
+?? Imp
+!action cart roll
+!action imp jab
+!action arm grab
+?? `arm` can use `grab` only on its own turn.
+!assert "entity[cart].rolled == 1 and entity[imp].jabbed == 1"
+!turn next
+?? Gob
+!action gob yell
+!action imp jab
+?? `imp` can use `jab` only on its own turn.
+
+Expected: The ogre covers 2x2 cells and its arm, a body part, acts on
+the ogre's turn. The cart has no initiative, so it never has a turn of
+its own: it acts on the turn of the imp riding it, and refuses on the
+ogre's. On the imp's turn the imp and its cart act and the arm is
+refused; on the goblin's turn only the goblin acts.
+
+
+SCENARIO 1372 — !tile clear: one cell, a rectangle, cells: words, the whole map with confirm (#595)
+-------------------------------------------------------------------------------------------------
+
+!match new tc Tc 8 6
+!match use tc
+!tile def new lava
+!tile def tags lava hot
+!tile fill 1 1 8 6 floor 1
+!tile place lava 2 2
+!tile place lava 3 2
+!tile place lava 7 5
+!zone new pit
+!zone fill pit 5 1 6 2
+!ent add ogre Ogre 40 5 4 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!tile clear 1 1
+?? (1,1)
+!assert "not tile_has(1, 1, 'floor')"
+!tile clear rect 1 3 2 4
+!assert "not tile_has(1, 3, 'floor') and not tile_has(2, 4, 'floor') and tile_has(3, 3, 'floor')"
+!tile clear cells:zone:pit
+!assert "not tile_has(5, 1, 'floor') and not tile_has(6, 2, 'floor') and tile_has(7, 1, 'floor')"
+!tile clear cells:tag:hot
+!assert "tile_template_of(2, 2) == None and tile_template_of(7, 5) == None"
+!tile clear all
+?? confirm
+!assert "tile_has(8, 6, 'floor')"
+!tile clear all confirm
+!assert "not tile_has(8, 6, 'floor') and not tile_has(5, 4, 'floor')"
+!tile clear 9 9
+?? ❌
+!ent tp ogre 5 4
+?? Teleported
+
+Expected: `!tile clear <x> <y>` clears one cell, `rect` a rectangle,
+`cells:` words the cells `!foreach` would sweep (the pit zone's four
+cells, then the tiles tagged `hot` through their template). `all` alone
+only says how many tiles it would clear and asks for `confirm`; with it
+every tile goes, the cells under the 2x2 ogre too. A cell off the map is
+refused.
+
+
+SCENARIO 1373 — Forgiving forms: bare !undo, count and direction in either order, passive options after the formula, macro lines split on ;, bare !ent status (#584)
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ff Ff 10 8
+!match use ff
+!ent add hero Hero 20 1 1 5
+!ent add ogre Ogre 40 4 4 3
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent hp hero 15
+!undo
+?? `!undo command 1`
+!assert "entity[hero].hp == 15"
+!ent move hero 2 right
+!assert "entity[hero].x == 3"
+!ent move hero right 2
+!assert "entity[hero].x == 5"
+!ent move hero down 2, left
+!assert "entity[hero].x == 4 and entity[hero].y == 3"
+!ent push ogre right 2
+!assert "entity[ogre].x == 6"
+!ent push ogre 2 left
+!assert "entity[ogre].x == 4"
+!passive add hero warm on_turn_start "entity[self].warm = 1" priority=5 condition="entity[self].hp > 0"
+?? warm
+!passive list hero
+?? pri 5
+?? entity[self].hp > 0
+!macro set greet "ent set_var hero said 1 ; ent set_var hero said2 2"
+!macro run greet
+!assert "entity[hero].said == 1 and entity[hero].said2 == 2"
+!macro set many "batch ent set_var hero a 1 ; ent set_var hero b 2"
+!macro run many
+!assert "entity[hero].a == 1 and entity[hero].b == 2"
+!status apply hero burn
+!ent status hero
+?? burn
+
+Expected: A bare `!undo` on a surface that can't ask yes / no names
+`!undo command 1` and changes nothing. `!ent move` takes the count
+before or after the direction, comma groups too (`down 2, left`);
+`!ent push` takes either order, here on a 2x2 ogre. Passive options
+(`priority=`, `condition=`) may follow the formula. `!macro set` splits a
+one-line body on `;` into lines, except from a `batch` on, which keeps
+the rest of the line. A bare `!ent status <id>` lists the statuses.
+
+
+SCENARIO 1374 — Optional slots by name, zone hooks name-first, a vehicle's only seat, a prefab of the whole map (#598)
+-------------------------------------------------------------------------------------------------------------------
+
+!match new nv Nv 8 6
+!match use nv
+!ent add gob Gob 10 2 2 3
+!ent add cart Cart 30 4 2
+!ent set_var cart footprint_w 2
+!ent set_var cart slots.seat.capacity 1
+!ent add imp Imp 5 7 5 1
+!status def burn
+!status apply gob burn level=2 duration=3
+!assert "status_level('gob', 'burn') == 2 and status_duration('gob', 'burn') == 3"
+!status apply gob burn duration=4
+?? `duration=` needs `level` before it
+!status apply gob burn level=2 4
+?? `level` is given twice
+!zone new gas
+!zone fill gas 1 1 2 2
+!zone hook gas on_enter "entity[self].gassed = 1"
+?? on_enter
+!zone hook gas
+?? on_enter
+!ent tp imp 1 1
+!assert "entity[imp].gassed == 1"
+!mount imp cart
+?? mounted `cart` in slot `seat`
+!mount dismount imp
+!ent set_var cart slots.roof.capacity 1
+!mount imp cart
+?? ❌
+!tile fill 1 1 8 6 floor 1
+!prefab save whole
+?? whole
+!prefab show whole text
+?? 8x6
+
+Expected: `level=` / `duration=` fill the optional slots of `!status
+apply` by name; a later slot named while an earlier one stays empty is
+refused, as is a slot given both ways. `!zone hook <name> <when>
+<formula>` sets a hook without `add`, and `!zone hook <name>` lists them.
+`!mount imp cart` picks the cart's only seat (the 2x2 cart), and is
+refused once the cart has two. `!prefab save <name>` with no rectangle
+saves the whole map.
+
+
+SCENARIO 1375 — Refusals show the closest forms, offer the words reordered, and point to the command that does it (#562, #597)
+----------------------------------------------------------------------------------------------------------------------------
+
+!match new nf Nf 8 6
+!match use nf
+!ent add hero Hero 20 1 1 5
+!zone def new crate
+!zone def crate glyph C
+?? `!zone def glyph crate C`
+?? ?pick
+?pick !zone def glyph crate C
+!zone def info crate
+?? C
+!ent teleport hero 3 3
+?? 💡 To move a unit to a cell: `!ent tp <id> <x> <y>`
+!status remove hero burn
+?? 💡 To take a status off a unit: `!ent status <id> remove <name>`
+!status add hero burn
+?? 💡 To give a unit a status: `!status apply <eid> <name> [level] [duration]`
+!ent tp hero
+?? `!ent tp <id|group:NAME> <x> <y>
+?! `!ent add
+!zone frobnicate
+?? `!help zone` lists all
+!batch strict zone def crate sprite box.png extra ; ent hp hero 5
+?! ?pick
+!assert "entity[hero].hp == 20"
+
+Expected: `!zone def crate glyph C` has every word of `!zone def glyph
+<name> <char|->` in another order: the refusal shows that form and
+offers `!zone def glyph crate C`, which `?pick` runs (the definition's
+glyph is then C). A word that is no subcommand but names what another
+command does points there (`!ent teleport` → `!ent tp`, `!status add` →
+`!status apply`), and so does a subcommand typed with words another
+command takes (`!status remove hero burn` → `!ent status hero remove
+burn`). Missing arguments show only the closest forms of the subcommand;
+an unknown one names the help. Inside a strict batch the refusal is a ❌
+and stops it; the reordered words are named in the text and no offer is
+made there. HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1376 — One verb per meaning: remove deletes a thing, unset a data key; the old words still run (#561)
+-------------------------------------------------------------------------------------------------------------
+
+!match new vb Vb 10 8
+!match use vb
+!ent add ogre Ogre 40 2 2 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre loot.gold 5
+!ent unset_var ogre loot.gold
+!assert "not var_has('ogre', 'loot.gold')"
+!ent set_var ogre loot.gold 5
+!ent delete_var ogre loot.gold
+!assert "not var_has('ogre', 'loot.gold')"
+!zone new gas
+!zone fill gas 1 1 3 3
+!zone set gas dmg 2
+!zone unset gas dmg
+!assert "not zone_has('gas', 'dmg')"
+!zone cell remove gas 3 3
+!zone cell add gas 5 5
+!assert "zone_size('gas') == 9 and cell_in_zone(5, 5, 'gas') and not cell_in_zone(3, 3, 'gas')"
+!zone cell del gas 5 5
+!assert "zone_size('gas') == 8"
+!zone remove gas
+!assert "not zone_exists('gas')"
+!tile set 4 4 mud 1
+!tile unset 4 4 mud
+!assert "not tile_has(4, 4, 'mud')"
+!tile set 4 4 mud 1
+!tile del 4 4 mud
+!assert "not tile_has(4, 4, 'mud')"
+!map var set weather rain
+!map var del weather
+!assert "not map_var_has('weather')"
+!status def burn
+!status level burn 2 heat 4
+!status level burn 2 unset heat
+!status level burn 3 heat 4
+!status level burn 3 drop
+!status info burn
+?! heat
+!status apply ogre burn
+!ent status ogre set burn ember 1
+!ent status ogre unset burn ember
+!ent status ogre del-status burn
+!assert "not status_has('ogre', 'burn')"
+!status rm burn
+!status list
+?! burn
+!zone def new trap
+!zone def data trap armed 1
+!zone def del-data trap armed
+!zone def info trap
+?! armed
+!template save ogre brute
+!template folder new beasts
+!template folder delete beasts
+!template rm brute
+!template list
+?! brute
+!match new spare Spare 4 4
+!match delete spare
+?? `!match remove spare confirm`
+!match remove spare confirm
+!match list
+?! spare
+
+Expected: `remove` deletes a thing (a zone, a template, a status
+definition, a match, a folder, a level entry) and `unset` a data key (a
+var, a zone's or tile's data, a level entry's field, a status instance's
+field, a map var); `del`, `delete`, `drop` and `rm` are aliases of
+`remove` (of `unset` where the command only deletes data, as `!tile del`
+and `!map var del`), and the old nested words (`delete_var`, `del-data`,
+`del-status`) still run. A zone's single cells are `!zone cell add |
+remove`. `!match delete` asks for confirm naming `!match remove`.

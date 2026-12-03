@@ -230,7 +230,7 @@ special tokens or a hardcoded id.
 
 Functions are stored on the match (serialized with save/load) and can be
 seeded from a GameSystem's function library at match creation. Manage them
-with: !func def, !func del, !func list, !func info.
+with: !func def, !func remove, !func list, !func info.
 
 Example — define damage math once, use it in many passives:
 
@@ -14416,6 +14416,19 @@ class FormulaEngine:
         return value
 
     def eval_program(self, src: str, ctx: EvalCtx,
+                     *, action_mode: bool = False, **kw: Any) -> Any:
+        """eval_program_impl with ACTION_PROGRAM set to whether the program
+        is an action's (a body, a half, a damage step): a use_action it
+        makes is judged as the action's (#308), one from a passive or a
+        hook the action set off as theirs."""
+        token = ACTION_PROGRAM.set(action_mode)
+        try:
+            return self._eval_program_impl(src, ctx, action_mode=action_mode,
+                                           **kw)
+        finally:
+            ACTION_PROGRAM.reset(token)
+
+    def _eval_program_impl(self, src: str, ctx: EvalCtx,
                      *, action_mode: bool = False,
                      action_bindings: Optional[Dict[str, Any]] = None,
                      locals_out: Optional[Dict[str, Any]] = None,
@@ -14585,6 +14598,13 @@ def resolve_arg_token(token: str, match, self_id: Optional[str] = None) -> str:
     rules = getattr(match, "rules", None) or {}
     return _stringify(val, int(rules.get("formula_size_limit",
                                          _DEFAULT_SIZE_LIMIT)))
+
+
+# Whether the program running now is an action's (eval_program): an action
+# a use_action() starts from it is judged by actions_need_own_turn (#308)
+# when the outer action was typed.
+ACTION_PROGRAM: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_action_program", default=False)
 
 
 # True while a `$()` command argument evaluates (resolve_arg_token): secret

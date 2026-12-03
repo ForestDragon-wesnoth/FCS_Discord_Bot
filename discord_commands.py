@@ -1087,12 +1087,12 @@ class _ConfirmView(discord.ui.View):
         if not await self._mine(interaction):
             return
         m = self._mgr.matches.get(self._mid)
-        if self._stamp is not None and (
-                m is None or m.turns_elapsed != self._stamp):
+        stale = (vtt_commands.undo_offer_stale(m, self._stamp)
+                 if self._stamp is not None else None)
+        if stale:
             await _click_reply(
-                interaction, "❌ The turn has moved on since this question, "
-                f"so `{_shown_cmd(self._name, self._args)}` would undo to "
-                "another point. Ask again with `!undo`.", ephemeral=True)
+                interaction, f"❌ `{_shown_cmd(self._name, self._args)}`: "
+                f"{stale}", ephemeral=True)
             await self._disable(interaction)
             return
         await self._disable(interaction)

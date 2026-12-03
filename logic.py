@@ -1754,13 +1754,21 @@ def parse_move_words(text: str) -> List[Tuple[str, int]]:
     `!ent move` and the parse_moves() formula function. Raises VTTError
     naming the word it can't read; diagonals aren't judged here (the walk
     checks allow_diagonal_movement)."""
-    tokens = str(text).replace(",", " ").split()
+    tokens = str(text).replace(",", " , ").split()
     moves: List[Tuple[str, int]] = []
+    # Whether the last move is a bare direction a count after it may still
+    # take (#584: `right 2` as well as `2 right`).
+    open_last = False
     i = 0
     while i < len(tokens):
         t = tokens[i]
+        if t == ",":
+            open_last = False
+            i += 1
+            continue
         if normalize_direction(t) is not None:
             moves.append((t, 1))
+            open_last = True
             i += 1
             continue
         try:
@@ -1770,13 +1778,24 @@ def parse_move_words(text: str) -> List[Tuple[str, int]]:
         if n < 1:
             # The walk ran max(1, n) steps: `0 right` moved one.
             raise VTTError(f"A step count must be at least 1, got {n}.")
-        if i + 1 >= len(tokens):
-            raise VTTError("Count must be followed by a direction.")
-        d = tokens[i + 1]
-        if normalize_direction(d) is None:
-            raise VTTError(f"'{d}' is not a direction.")
-        moves.append((d, n))
-        i += 2
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else ","
+        if nxt != ",":
+            # A count before a direction (`2 right`) wins.
+            if normalize_direction(nxt) is None:
+                raise VTTError(f"'{nxt}' is not a direction.")
+            moves.append((nxt, n))
+            open_last = False
+            i += 2
+            continue
+        # A count ending the move or a comma group counts the direction
+        # just before it (`right 2`).
+        if not open_last:
+            raise VTTError(f"The count {n} has no direction: put it "
+                           f"before one (`{n} right`) or right after one "
+                           f"(`right {n}`).")
+        moves[-1] = (moves[-1][0], n)
+        open_last = False
+        i += 1
     return moves
 
 
@@ -3820,7 +3839,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "default": "refuse",
         "schema": {"type": "enum", "choices": ["refuse", "kill"]},
         "desc": (
-            "What `!map delete` does with units still on the map. "
+            "What `!map remove` does with units still on the map. "
             "'refuse' (default) lists them and deletes nothing; 'kill' runs "
             "the kill function (default_kill_function_effects + the death "
             "pipeline) on each, then deletes the map. Either way the map's "
@@ -4428,8 +4447,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Whether a template or prefab folder is deleted once nothing is "
             "left in it: when its last entry is deleted, moved or renamed "
             "away (parent folders too, while they are left empty). Off: "
-            "folders stay until `!template folder delete` / `!prefab folder "
-            "delete`, so a GM can lay out folders before filling them. Read "
+            "folders stay until `!template folder remove` / `!prefab folder "
+            "remove`, so a GM can lay out folders before filling them. Read "
             "from the channel's match, else the channel's default system."
         ),
     },
@@ -6312,6 +6331,43 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Placeholders: {target}, {actor}, {action}, {field}, {filter}, "
             "{target_tags}, {fails} (`don't match `animal`` / `match "
             "`undead``). Empty = the default text."
+        ),
+    },
+    "actions_need_own_turn": {
+        "default": False,
+        "schema": {"type": "bool"},
+        "desc": (
+            "#308: on, a typed `!action` (and an action its programs start "
+            "with use_action) is refused off its actor's turn, worded by "
+            "action_own_turn_message_format. An action's `own_turn` field "
+            "(true / false) overrides the rule either way. The actor's turn: "
+            "it holds the turn or an extra turn; a body part on its body's "
+            "turn; a rider on its vehicle's turn and a vehicle on any of its "
+            "riders'. Before the first `!turn next` every unit may act. "
+            "Reactions, passives, hooks, watchers, schedules and `!eval` "
+            "start actions freely, and hosts get no bypass (set `own_turn` "
+            "false on an action, or `!turn set`)."
+        ),
+    },
+    "action_own_turn_message_format": {
+        "default": "`{actor}` can use `{action}` only on its own turn.",
+        "schema": {"type": "str"},
+        "desc": (
+            "The refusal of an own-turn action used off its actor's turn "
+            "(#308, actions_need_own_turn). Placeholders: {actor}, "
+            "{action}. Empty = the default text."
+        ),
+    },
+    "action_actor_tags_message_format": {
+        "default": ("`{actor}` can't use `{action}`: its tags "
+                    "({actor_tags}) {fails}."),
+        "schema": {"type": "str"},
+        "desc": (
+            "The refusal of an action whose acting unit fails the action's "
+            "actor_requires_tags or actor_refuses_tags filter (#356; a "
+            "reaction failing it isn't offered). Placeholders: {actor}, "
+            "{action}, {field}, {filter}, {actor_tags}, {fails} (`don't "
+            "match `flyer`` / `match `undead``). Empty = the default text."
         ),
     },
     "action_cooldown_start_formula": {
@@ -8386,6 +8442,7 @@ MAP_RESERVED_NAMES = frozenset({
     "colors", "cell", "preview", "ent_sight", "background", "border", "mode",
     "scene", "image", "color", "teamcolor", "resize", "layer", "autoupdate",
     "legend", "coords", "pan", "center", "new", "list", "delete", "rename",
+    "remove", "del", "drop", "rm",
     "copy", "use", "var", "fog", "unseen", "attach", "detach", "void",
     "shape", "raycast", "random", "ground"})
 
@@ -10687,6 +10744,7 @@ TAG_FIELD_KEYS = frozenset({
     "tags", "inner_tags", "exclude_inherited_tags", "action_tags",
     "exclude_inherited_action_tags", GRANTS_UNIT_TAGS, "not_tags",
     "target_requires_tags", "target_refuses_tags",
+    "actor_requires_tags", "actor_refuses_tags",
     "forbids_actions_with_tag", "immune_to_actions_with_tag",
     STATUS_UNIT_TAG_BLOCK})
 _TAG_TOKEN_KEYS = frozenset({"removes", "blocked_by", "status_immune",
@@ -13757,7 +13815,7 @@ class Entity:
         removing one raises VTTError, since the engine assumes they always
         exist (a missing hp breaks combat math). This is the chokepoint behind
         the `var_del` / `var_clear` / `item_consume` formula primitives (whose
-        delete paths all route here) and the `!ent delete_var` command, so the
+        delete paths all route here) and the `!ent unset_var` command, so the
         protection is uniform. The vital-var property setters (max_hp /
         initiative = None) pass allow_protected=True for an intentional unset.
 
@@ -25032,6 +25090,43 @@ class Match:
         stack (an action whose step paused at a react point sits below the
         exchange it opened), None when no window is open."""
         return self.reaction_stack[-1] if self.reaction_stack else None
+
+    def acts_on_turn(self, eid: str) -> bool:
+        """Whether unit `eid` may act as on its own turn now (#308): no
+        turn has begun yet, or it holds the turn (an extra turn too), or
+        the turn's unit is its body (a body part acts on its body's turn)
+        or its vehicle, or rides it (a vehicle acts on its riders'
+        turns)."""
+        if self.turns_elapsed == 0:
+            return True
+        cur = self.current_entity_id()
+        if cur is None:
+            return False
+
+        def up(uid: str) -> Set[str]:
+            # The unit, the bodies it belongs to and the vehicles it rides.
+            seen: Set[str] = set()
+            todo = [uid]
+            while todo:
+                u = todo.pop()
+                if u in seen or u not in self.entities:
+                    continue
+                seen.add(u)
+                e = self.entities[u]
+                todo += [x for x in (e.part_of, e.mounted_on) if x]
+            return seen
+
+        if cur in up(eid):
+            return True
+        # A vehicle on a rider's turn.
+        c = self.entities.get(cur)
+        seen: Set[str] = set()
+        while c is not None and c.mounted_on and c.id not in seen:
+            seen.add(c.id)
+            if c.mounted_on == eid:
+                return True
+            c = self.entities.get(c.mounted_on)
+        return False
 
     def current_entity_id(self) -> Optional[str]:
         """The unit whose turn it is: during an extra turn (#224) the unit

@@ -350,7 +350,12 @@ Each of these was learned from a shipped bug.
 - **A command / subcommand:** an exact `annotate_sub` usage (the stray-word
   check and Tab completion read it; a NEW placeholder name that names
   something — a unit, a template, a rule — goes in `completion.py`'s slot
-  tables, or it completes from the general name pool); alias spellings in `_SUB_ALIASES`; player-available reads
+  tables, or it completes from the general name pool); the verb table
+  (#561: `remove` deletes a thing, `unset` a data key, `clear` empties,
+  §7.7); alias spellings in `_SUB_ALIASES`, alias words deeper in the
+  command in `_NESTED_ALIASES` (both applied by `_canonical_sub` before
+  the access tables read the words, so a table names the canonical
+  word); player-available reads
   in `READ_ONLY_SUBCOMMANDS[root]` (a two-word read form of a gated
   subcommand in `_READ_ONLY_FORMS`); a host-only READ in `_HOST_READS` (or a
   pause with `pause_affects_hosts` holds it); a read form of an elevated arg
@@ -1448,7 +1453,7 @@ hardcodes**.
   (`logic.WARNED_ONCE` / `warn_once(key)`, a set `_run_top` gives each
   outer command).
 - **Commands:** `!ent` add / remove / rename / info / dump / diff / set_var /
-  set_vars / delete_var / hp / init / tp / move / push / pull / swap / face /
+  set_vars / unset_var / hp / init / tp / move / push / pull / swap / face /
   kill / revive / clone / copy / transfer / transform / revert / status /
   group / action / store_entity_into_var. `!ent info <id>` is the
   player-facing description, `!ent info <id> short` the card (§7.22).
@@ -2414,7 +2419,7 @@ hardcodes**.
   `status_field`) and the application reply. Entries can't set
   `STATUS_LEVEL_EXCLUDED` (stack, max_level, tags, removes, blocked_by,
   hooks, data, level: how a status arrives or what kind it is). `!status
-  level <name> list | <level> drop | <level> del <field> | <level>
+  level <name> list | <level> remove | <level> unset <field> | <level>
   <field> <value ...>` (and `!system status level`): a known field runs
   its own `!status` subcommand on a scratch definition holding the entry
   (`_LEVEL_FIELD_SUBS`, same validation), anything else is a data path.
@@ -2570,7 +2575,7 @@ hardcodes**.
   the other matches first for every enclosing action level
   (`_CROSS_LEVELS`), so a failed outer action restores them too (812, 818,
   856). Writing under an `actions` var needs a host (`!ent set_var` /
-  `set_vars` / `delete_var`), so a player can't author an action body.
+  `set_vars` / `unset_var`), so a player can't author an action body.
 - **The use log** (#307, 1345, 1347): `Match.action_log` (saved, undo
   state, the newest `action.ACTION_LOG_MAX` 2000) gets an entry {unit,
   name, path, tags, turn, round, outcome} when an action runs to its end
@@ -2660,6 +2665,29 @@ hardcodes**.
   in the action's `target_condition_message` when it has one (filled as
   condition_message plus {target}, `action.target_condition_text`; a
   reaction's pick and halves too, #10, 1317).
+- **Actor tag filters** (#356, 1369): `actor_requires_tags` /
+  `actor_refuses_tags` (tag filters, §7.20) read against the ACTING
+  unit's tags (`unit_tags`: own, granted, its body root's, engine tags),
+  checked in `_restriction_refusal` after the forbid lists (reason
+  `actor_tags`, `action_actor_tags_message_format`, `action.
+  actor_tag_lines`); a reaction whose reacting unit fails them isn't
+  offered (`reactions._reaction_open`). `!action info` shows "Actor must
+  match / can't match", `!action list` marks the action.
+- **Own-turn actions** (#308, user design, 1370-1371): the rule
+  `actions_need_own_turn` (off), or an action's `own_turn` (true / false,
+  wins either way; `action.needs_own_turn`), refuses an action used off
+  its unit's turn (reason `own_turn`, `action_own_turn_message_format`,
+  in `run_action` after the cooldown check). It judges TYPED actions only:
+  a typed `!action` / `!ent action` (`action.TYPED_ACTION`, set by
+  `_run_action_dispatch`, carried by an exchange as `ex["typed"]` so a
+  body resolved later by `!react` keeps it) and the use_action calls its
+  own programs make (`formula.ACTION_PROGRAM`); reaction halves, passives,
+  hooks, watchers and `!eval` act any time. `Match.acts_on_turn`: before
+  the first turn every unit may act; then the turn's unit (an extra turn
+  too), a body part on its body's turn, a rider on its vehicle's turn, a
+  vehicle on any rider's turn (a vehicle outside the turn order acts on
+  its riders'). No host bypass (user call). `!action info` names the
+  setting and its source.
 - **List notes and refusals** (W23, the Solis / FCS1 request, 1311-1313):
   the rule `action_list_note` (an expression; empty = none) or an
   action's `list_note` (replacing it; "" = no note) gives a note at the
@@ -2839,6 +2867,54 @@ hardcodes**.
   together, typed ids first, matches merged after them without the
   duplicate warning; a selector matching nothing is refused when no id was
   typed, else a ⚠️. `!action` and `!react` pass it.
+- **One verb per meaning** (#561, user design, 1376): `remove` deletes a
+  thing (a unit, zone, template, match, map, definition, folder, level
+  entry, hook), `unset` deletes a data key (`!ent unset_var`, `!zone
+  unset`, `!tile unset`, `!match var unset`, `!map var unset`, `!status
+  level <n> <l> unset <field>`, `!ent status <id> unset`, `unset_data` of
+  tile / zone definitions), `clear` empties; `cancel`, `ungrant`, `!match
+  resume drop` and `!system unset` keep their words. `del` / `delete` /
+  `drop` / `rm` are aliases of `remove` (`_SUB_ALIASES`), of `unset` where
+  the command only deletes data (`!tile del`, `!map var del`), and the old
+  nested words (`delete_var`, `del-data`, `del-hook`, `del-status`, a level
+  entry's `drop` / `del`, `folder delete`) still run (`_NESTED_ALIASES`).
+  `_canonical_sub` rewrites both right after alias resolution in `_run`
+  and `dispatch_no_snapshot`, so handlers, usage strings and the access
+  tables (ELEVATED_ARGS, `_LIBRARY_EDITS`, the journal tables) see one
+  word. A zone's single cells are `!zone cell add | remove <name> <x>
+  <y>` (`!zone add` stays the short add); `!zone remove <name>` deletes
+  the zone.
+- **Refusals that point somewhere** (#562, #597, 1375): a stray-word or
+  missing-argument refusal shows the one or two usage forms closest to the
+  words typed (`_rank_forms`: the form's literal words typed, then a form
+  the words fit) and "the closest of N forms; `!help ...` lists all"; when
+  the typed words fill a form in another order (`_reordered`) it names that
+  order, and a typed top-level command offers it as a pick
+  (`offer_suggestions`, the W20 offer; batch / macro lines only name it).
+  An unknown subcommand gets the closest subcommands by spelling and, from
+  the hand-written `_CROSS_REFS` table, the command that does what the
+  word suggests (`!ent teleport` → `!ent tp`); the stray refusal of a real
+  subcommand carries the table's pointer too (`!status remove hero burn`
+  → `!ent status hero remove burn`).
+- **Forgiving forms** (#584, #598, user picks, 1373-1374): `!ent move` /
+  `!ent push` take count and direction in either order (`logic.
+  parse_move_words`: a count before a direction wins, a count ending the
+  move or a comma group counts the direction before it); passive options
+  (`target=`, `scope=`, `priority=`, `extra_turns=`, `condition=`) on
+  either side of the formula; `!macro set` splits a one-line body on `;`
+  (`_macro_body_lines`, the rest of the line kept from a `batch` /
+  `foreach` piece on); a bare `!ent status <id>` lists; a bare `!undo`
+  asks yes / no for `!undo command 1` (`offer_confirm` with a `("command",
+  seq)` stamp, `undo_offer_stale`; else `prompt_choice`; elsewhere it names
+  the command). `_slot_keywords`: an optional single-word slot of the one
+  usage form the words pick (`[level]`) may be given as `level=2`, never a
+  key the form takes as an option itself or a literal flag
+  (`_FLAG_WORDS`); a later slot named while an earlier one stays empty, or
+  a slot given both ways, is refused. `!zone hook <name> <when> <formula>`
+  / `!tile hook <x> <y> <when> <formula>` set a hook without `add` (the
+  bare name / cell lists them); `!mount <rider> <vehicle>` takes a
+  vehicle's only seat; `!prefab save <name>` without a rectangle saves the
+  whole map.
 - **Command twins of formula functions** (W18, user picks, 1272-1274):
   `!ent clear_var` (var_clear), `!say [to=<team>] <text>` (say / say_to:
   posted here and, through the R5 post queue `mgr._window_posts`, to every
@@ -2877,7 +2953,7 @@ hardcodes**.
   `dispatch_no_snapshot` refuse, also inside a batch / macro / foreach it
   runs, what a match rollback can't undo (`_dry_refusal`): server-wide
   edits, files, template writes, undo / history (kept across a rollback),
-  approvals, `!match delete/pause/resume`, a nested `!dry` (768). Before
+  approvals, `!match remove/pause/resume`, a nested `!dry` (768). Before
   it lists the changes a dry run settles sizes and zone grants, polls the
   watchers (their lines print with the command's; grants settle again
   when one fired) and sweeps `__delete_when_empty` maps, as the command
@@ -3488,7 +3564,7 @@ hardcodes**.
   formats over the snapshot (`_corpse_description`,
   `_corpse_read_context`; vars through `corpse_reader_vars`). Writes
   (`Match.corpse_var_set` / `corpse_var_del`; `!ent set_var` /
-  `delete_var`, `var_move` / `var_copy` with either end a corpse,
+  `unset_var`, `var_move` / `var_copy` with either end a corpse,
   `corpse_var_set` / `corpse_var_del`): store checks only (whole-number
   vitals that can't be deleted, text team, checked tags, no reserved or
   derived size var, a footprint still on the map), no clamps, var hooks
@@ -3509,7 +3585,7 @@ hardcodes**.
 - **`!corpse`** (W18, user design, 1271): shorthands over the corpse forms,
   each running the existing command with the `!ent` subcommand names
   (`corpse_cmd`): `list` (`!find dead`, the channel's map or `map=`),
-  `info` / `get` / `set_var` / `delete_var` / `tp` / `var_move` (the
+  `info` / `get` / `set_var` / `unset_var` / `tp` / `var_move` (the
   destination path defaulting to the source's) / `revive`, `remove <id>
   ...` (several, one undo step), `clear [map=]` (every corpse the view sees
   on the map). A living unit's id is refused; Tab offers corpses.
@@ -3611,7 +3687,11 @@ hardcodes**.
   serialization cache's marks, `TileDict.also`, 1080). Formulas place a template with `tile_place(template,
   x, y, data=None)` (`!tile place`: replaces the cell's data,
   `data` overrides fields; mutating) and read it back with
-  `tile_template_of(x, y)` (892). `!tile def rename` takes the placed tiles
+  `tile_template_of(x, y)` (892). `!tile clear <x> <y> | rect <x1> <y1>
+  <x2> <y2> | <cells:word ...> | all [confirm]` (#595, 1372) clears the
+  data of a cell, a rectangle or the cells `cells:` words name
+  (`_select_cells`, as `!foreach` sweeps them); `all` without `confirm`
+  only counts. `!tile def rename` takes the placed tiles
   along (`Match.rename_tile_template`); deleting a used template needs
   `confirm` and detaches them (`_template` cleared, their data stays, so
   a later template of the name takes none of them over;
@@ -4362,7 +4442,7 @@ hardcodes**.
   (`CON`, `NUL`, `COM1`, ...) the bot could not write on Windows; a match
   id differing from an existing one only by case is refused
   (`_check_match_id_case`: one file on Windows / macOS).
-- **Match trash** (#440, 1341): `!match delete <id>` first refuses with
+- **Match trash** (#440, 1341): `!match remove <id>` first refuses with
   what goes (`_match_delete_preview`: units, maps, undo snapshots, journal
   entries, bound channels; a ❌, so a strict batch stops), `confirm`
   deletes. The match is kept 24 h with its undo history
@@ -4542,7 +4622,7 @@ hardcodes**.
   other matches are saved first (`logic.CROSS_MATCH_GUARD`, set by
   `run_action`), so a failed action restores the destination too. The
   command journals as state (`logic.JOURNAL_AS_STATE`); `!match link` and
-  `!match delete` are journal state commands too (842-843). Each match has
+  `!match remove` are journal state commands too (842-843). Each match has
   a `uid` (new for a clone, kept by a restore); a link stores the uid it
   was made to (`link_stamps`, `MatchManager.link_trusts`), so an undo or a
   replay can't extend trust to a later match under a freed id; `!match

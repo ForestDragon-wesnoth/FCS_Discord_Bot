@@ -58,7 +58,7 @@ zone's own name.
 
 ## 3. Commands and formulas (PR 1)
 
-- `!zone def new | data | del-data | hook | del-hook | glyph | color |
+- `!zone def new | data | unset_data | hook | remove_hook | glyph | color |
   sprite | legend | tags | del [confirm] | list | info | copy | rename`,
   the grammar of `!tile def` (plus the dedicated look fields zones have).
 - `!zone new <name> def=<d>` copies the definition's data into the new
