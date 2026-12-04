@@ -1856,8 +1856,8 @@ EVENT_LOG_DEFAULT_FORMATS: Dict[str, str] = {
     "revive":         "✨ {name} (`{entity}`) was revived.",
     "spawn":          "➕ {name} (`{entity}`) spawned at ({x},{y}).",
     "move":           "👣 {name} (`{entity}`) moved ({from_x},{from_y})→({to_x},{to_y}).",
-    "damage":         "🩸 {name} (`{entity}`) took {amounts}{?attacker?} from {attacker_name}{/?}.",
-    "healing":        "💚 {name} (`{entity}`) received {amounts}{?giver?} from {giver_name}{/?}.",
+    "damage":         "🩸 {name} (`{entity}`) took {effective}{?surplus?} ({surplus} overkill){/?}{?attacker?} from {attacker_name}{/?}.",
+    "healing":        "💚 {name} (`{entity}`) recovered {effective}{?surplus?} ({surplus} over){/?}{?giver?} from {giver_name}{/?}.",
     "hp_change":      "❤️ {name} (`{entity}`) {var} {old}→{new}.",
     "status_added":   "🔆 {name} (`{entity}`) gained status `{status}`.",
     "status_removed": "🔅 {name} (`{entity}`) lost status `{status}`.",
@@ -1946,11 +1946,12 @@ VAR_READER: "contextvars.ContextVar[Optional[VarReader]]" = (
     contextvars.ContextVar("vtt_var_reader", default=None))
 # The damage pipeline (#25, damage.py): (match id, unit id) while a packet
 # writes that unit's pools, so its hp write logs no hp_change entry (the
-# packet logs its own); and (match id, target id, dealer id) around the
-# packet's death check, so on_death binds `killer`.
+# packet logs its own); and (match id, target id, dealer id, source)
+# around the packet's death check, so on_death binds `killer` and
+# `death_cause` and the death line names them (#515).
 PACKET_WRITE: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = (
     contextvars.ContextVar("vtt_packet_write", default=None))
-PACKET_KILLER: "contextvars.ContextVar[Optional[Tuple[str, str, Optional[str]]]]" = (
+PACKET_KILLER: "contextvars.ContextVar[Optional[Tuple[Any, ...]]]" = (
     contextvars.ContextVar("vtt_packet_killer", default=None))
 # One top-level command's memo of which units hold anything private
 # (privacy_applies), per match: a `!foreach` of `$()` reads scans each unit
@@ -6740,7 +6741,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": "The least a pool's healing can come to; as damage_component_floor.",
     },
     "damage_message_format": {
-        "default": "🩸 **{name}** (`{id}`) takes {amounts}{?attacker?} from {attacker}{/?}.",
+        "default": "🩸 **{name}** (`{id}`) takes {effective}{?surplus?} ({surplus} overkill){/?}{?attacker?} from {attacker}{/?}.",
         "schema": {"type": "str"},
         "desc": (
             "The line a damage packet prints (deal_damage, `!ent damage`) "
@@ -6750,7 +6751,12 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "{amounts} (`18 damage and 5 stamina damage`), "
             "{damage_taken.<pool>} (what the steps decided), "
             "{damage_lost.<pool>} (what the var moved: 20 taken on 5 hp is "
-            "lost 5), {components} (`12 slash, 5 fire`), {attacker} (its "
+            "lost 5), {effective} (#586: what the pools really changed by, "
+            "damage past damage_overkill_floor or stopped by a clamp left "
+            "out: `10 damage`), {surplus} (the rest, over every pool; "
+            "empty at 0, so `{?surplus?} ({surplus} overkill){/?}` shows "
+            "only a real one), {effective.<pool>} / {surplus.<pool>}, "
+            "{components} (`12 slash, 5 fire`), {attacker} (its "
             "name as the channel's view sees it; empty without one) and "
             "{source}; `{?key?}...{/?}` shows its text only when key isn't "
             "empty. Hidden from a channel whose view can't see the unit. "
@@ -6758,12 +6764,27 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "healing_message_format": {
-        "default": "💚 **{name}** (`{id}`) receives {amounts}{?healing_giver?} from {healing_giver}{/?}.",
+        "default": "💚 **{name}** (`{id}`) recovers {effective}{?surplus?} ({surplus} over){/?}{?healing_giver?} from {healing_giver}{/?}.",
         "schema": {"type": "str"},
         "desc": (
             "The line a healing packet prints (heal, `!ent heal`) unless it "
             "is quiet or the call gives its own `message=`; as damage_message_format, with {healing_received.<pool>}, "
-            "{healing_gained.<pool>} and {healing_giver}."
+            "{healing_gained.<pool>} and {healing_giver}; {effective} names "
+            "each pool by its var (`9 hp and 3 stamina`) and {surplus} is "
+            "the overheal a clamp stopped."
+        ),
+    },
+    "damage_overkill_floor": {
+        "default": "0",
+        "schema": {"type": "str"},
+        "desc": (
+            "#586: damage that takes a pool below this number counts as "
+            "overkill, not as the pool's real change: a 10-hp unit hit for "
+            "100 reads `takes 10 damage (90 overkill)` with or without a "
+            "clamp, and one already at -5 hit for 10 `takes 0 damage (10 "
+            "overkill)`. A number, or `none` (only what a clamp stopped is "
+            "overkill). Read by {effective} / {surplus} in "
+            "damage_message_format, the event log and last_damage."
         ),
     },
     "damage_hook_recursion_limit": {
@@ -7510,7 +7531,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "death_message_format": {
-        "default": "💀 **{name}** (`{id}`) died.",
+        "default": "💀 **{name}** (`{id}`) died{?killed_by?} ({killed_by}){/?}.",
         "schema": {"type": "str"},
         "desc": (
             "The line printed for EVERY death, whatever caused it (a command, "
@@ -7518,9 +7539,17 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "for a destroyed body part. Placeholders: {name}, {id}, {x}, {y} "
             "(where it died), {team}, {part_of} (the parent of a part, else "
             "empty), {round}, {match}, and any of the unit's vars by name or "
-            "dotted path ({max_hp}, {stats.str}; missing = empty). Hidden "
-            "from a channel whose view can't see the unit, its corpse or "
-            "the cell. Empty = no line."
+            "dotted path ({max_hp}, {stats.str}; missing = empty), and "
+            "what killed it (#515): {killer} (the unit credited, a damage "
+            "packet's dealer or the unit whose action's programs killed, "
+            "named as the channel's view sees it), {cause} (the packet's "
+            "source as a name: a status, an action, a zone, a tile's "
+            "template, a GM's own text) and {killed_by} (`Hero's "
+            "fireball`, `burn`, `Hero`); all three are empty when nothing "
+            "is known (a host's `!ent kill`, a raw hp write). "
+            "`{?key?}...{/?}` keeps its text only when key isn't empty, "
+            "and nests. Hidden from a channel whose view can't see the "
+            "unit, its corpse or the cell. Empty = no line."
         ),
     },
     "status_change_lines": {
@@ -8187,6 +8216,7 @@ _FORMAT_RULE_CHECKS = {
     "damage_default_pool": _check_pool_rule,
     "healing_default_pool": _check_pool_rule,
     "damage_component_floor": _check_component_floor,
+    "damage_overkill_floor": _check_component_floor,
     "healing_component_floor": _check_component_floor,
     "part_heal_to_main_percent_default": _check_heal_share_rule,
     "damage_step_default_filter": _check_filter_rule,
@@ -30940,9 +30970,9 @@ class Match:
             # packet's kill credit is kept for that later check.
             if entity_id not in self._dying_ids \
                     and entity_id in self.entities:
-                credit = PACKET_KILLER.get()
-                if credit is not None and credit[0] != self.id:
-                    credit = None
+                killer, source = self.kill_credit(entity_id)
+                credit = ((self.id, entity_id, killer, source)
+                          if killer or source else None)
                 if credit is not None or entity_id not in self._death_recheck:
                     self._death_recheck[entity_id] = credit
             return []
@@ -31035,21 +31065,83 @@ class Match:
         src = inst.get(STATUS_SOURCE_KEY) if isinstance(inst, dict) else None
         return src if isinstance(src, str) and src in self.entities else None
 
-    def packet_killer(self, eid: str) -> Optional[str]:
-        """The dealer of the damage packet whose death check is running,
-        when `eid` is its target or of its target's body (a vital part
-        taking the body with it): on_death's `killer` (#25). None
+    def kill_credit(self, eid: str) -> Tuple[Optional[str], Optional[str]]:
+        """(killer, cause) of a death of `eid` now: the dealer and source
+        of the damage packet whose death check is running, when `eid` is
+        its target or of its target's body (a vital part taking the body
+        with it; #25, #515); else, inside an action's programs, the acting
+        unit and the action (#515: a body's own hp write kills as kill()
+        does), never crediting a unit with its own death. (None, None)
         otherwise."""
         cur = PACKET_KILLER.get()
-        if cur is None or cur[0] != self.id or cur[2] is None:
-            return None
-        if eid == cur[1]:
-            return cur[2]
-        e, t = self.entities.get(eid), self.entities.get(cur[1])
-        if e is not None and t is not None and \
-                self.body_root(e).id == self.body_root(t).id:
-            return cur[2]
-        return None
+        if cur is not None and cur[0] == self.id:
+            hit = eid == cur[1]
+            if not hit:
+                e, t = self.entities.get(eid), self.entities.get(cur[1])
+                hit = (e is not None and t is not None and
+                       self.body_root(e).id == self.body_root(t).id)
+            if hit:
+                # The dealer may have died since (a chain of deaths
+                # drained later): it is still the killer, named by its
+                # corpse.
+                killer = cur[2]
+                source = cur[3] if len(cur) > 3 else None
+                return killer, (source if isinstance(source, str)
+                                and source else None)
+        from action import ACTION_ORIGIN as _ORIGIN
+        origin = _ORIGIN.get()
+        if origin and origin[0] != eid and origin[0] in self.entities:
+            return origin[0], f"action:{origin[1]}"
+        return None, None
+
+    def packet_killer(self, eid: str) -> Optional[str]:
+        """on_death's `killer`: kill_credit's unit."""
+        return self.kill_credit(eid)[0]
+
+    def cause_label(self, source: Optional[str]) -> str:
+        """A packet source as a death line names it (#515): a status's or
+        an action's name, a zone's name, a tile's template (else `the tile
+        at (x,y)`), any other text as given; "" for none and for a host's
+        command (`command`)."""
+        if not isinstance(source, str) or source in ("", "command",
+                                                     "explain"):
+            # A host's `!ent damage` names no cause.
+            return ""
+        kind, _, rest = source.partition(":")
+        if kind == "status" and rest:
+            return rest
+        if kind == "action" and rest:
+            return rest.rsplit(".", 1)[-1]
+        if kind == "zone" and rest:
+            return rest
+        if kind == "tile" and rest:
+            bits = rest.split(",")
+            try:
+                x, y = int(bits[0]), int(bits[1])
+            except (ValueError, IndexError):
+                return source
+            mp = self.maps.get(bits[2]) if len(bits) > 2 else None
+            if mp is None and len(self.maps) == 1:
+                mp = next(iter(self.maps.values()))
+            tpl = (self.tile_template_for(x, y, mp) if mp is not None
+                   else None)
+            name = getattr(tpl, "name", None)
+            return name if name else f"the tile at ({x},{y})"
+        return source
+
+    def death_line_extra(self, eid: str) -> Dict[str, Any]:
+        """The #515 placeholders of a death line for unit `eid`: {killer}
+        (a name marker, each view reads the name it may see), {cause}
+        (cause_label) and {killed_by} (`Hero's fireball`, `burn`,
+        `Hero`); empty when nothing is known."""
+        killer, source = self.kill_credit(eid)
+        if killer == eid:
+            killer = None
+        cause = self.cause_label(source)
+        name = self.say_name(killer) if killer else ""
+        killed_by = (f"{name}'s {cause}" if name and cause
+                     else name or cause)
+        return {"killer": name, "cause": cause, "killed_by": killed_by}
 
     def _process_death(self, entity_id: str) -> List[str]:
         """Run the death pipeline for `entity_id` (_process_death_one), then,
@@ -31143,12 +31235,14 @@ class Match:
         # between the two (a stack overflow in the copy above) left the
         # guard up, and no unit of the match could die until a restart.
         lost_pairs: List[Tuple[str, str]] = []
-        killer = self.packet_killer(entity_id)
+        killer, cause_src = self.kill_credit(entity_id)
+        line_extra = self.death_line_extra(entity_id)
         self._death_processing += 1
         self._dying_ids.add(entity_id)
         try:
             log = self.fire_hook("on_death", target_ids=[entity_id],
-                                 extras={"killer": killer})
+                                 extras={"killer": killer,
+                                         "death_cause": cause_src})
             # Re-check entity still exists — a paranoid on_death passive
             # could have already removed the entity, in which case the
             # corpse/delete step has nothing to do.
@@ -31156,7 +31250,8 @@ class Match:
                 self.log_event("death", entity=entity_id, name=dead_name,
                                x=dead_x, y=dead_y)
                 self._announce("death_message_format", entity_id, dead_name,
-                               dead_x, dead_y, dead_vars, map_name=dead_map)
+                               dead_x, dead_y, dead_vars, map_name=dead_map,
+                               extra=line_extra)
                 return log
             result = self._effective_death_result(e)
             # What a zone held on the body goes with its life (#136): the
@@ -31197,7 +31292,8 @@ class Match:
             self.log_event("death", entity=entity_id, name=dead_name,
                            x=dead_x, y=dead_y)
             self._announce("death_message_format", entity_id, dead_name,
-                           dead_x, dead_y, dead_vars, map_name=dead_map)
+                           dead_x, dead_y, dead_vars, map_name=dead_map,
+                           extra=line_extra)
         finally:
             self._death_processing = max(0, self._death_processing - 1)
             self._dying_ids.discard(entity_id)
@@ -31220,23 +31316,29 @@ class Match:
                 and self.entities.get(entity_id) is not e:
             log.extend(self.fire_hook(
                 "on_kill", target_ids=[killer],
-                extras={"victim": entity_id, "killer": killer}))
+                extras={"victim": entity_id, "killer": killer,
+                        "death_cause": cause_src}))
         return log
 
     _MSG_FMT_RE = re.compile(r"\{([\w.]+)\}")
-    _MSG_COND_RE = re.compile(r"\{\?([\w.]+)\?\}(.*?)\{/\?\}", re.DOTALL)
+    # The innermost `{?key?}...{/?}` first (its text holds no other
+    # opening), so conditionals nest: `{?cause?} ({?killer?}...{/?}){/?}`.
+    _MSG_COND_RE = re.compile(
+        r"\{\?([\w.]+)\?\}((?:(?!\{\?[\w.]+\?\}).)*?)\{/\?\}", re.DOTALL)
 
     def _announce(self, rule: str, eid: str, name: str, x: Any, y: Any,
                   unit_vars: Dict[str, Any], part_of: str = "",
-                  map_name: Optional[str] = None) -> None:
+                  map_name: Optional[str] = None,
+                  extra: Optional[Dict[str, Any]] = None) -> None:
         """Show the `rule` line (death_message_format /
         revive_message_format) for unit `eid`, tagged for the channel-view
-        filter, through surface_log (the running command shows it last)."""
+        filter, through surface_log (the running command shows it last).
+        `extra`: placeholders beyond the unit's (a death's #515 ones)."""
         fmt = str(self.rules.get(rule, "") or "")
         if not fmt:
             return
         text = self.render_unit_message(fmt, eid, name, x, y, unit_vars,
-                                        part_of=part_of)
+                                        part_of=part_of, extra=extra)
         self.surface_log([f"{UNIT_LINE_TAG}{self.id}|{eid}|{x}|{y}|"
                           f"{map_name or ''}{UNIT_LINE_TAG}{text}"])
 
@@ -31271,6 +31373,10 @@ class Match:
                 None if team in (None, "") else str(team))
 
         def look(key: str) -> Tuple[bool, Any]:
+            if key in extra:
+                # A flat dotted key (`effective.hp`, #586) beside a text
+                # under its head.
+                return True, extra[key]
             if key in fixed:
                 if key == "team" and hidden(team_var):
                     return True, private_text
@@ -31372,7 +31478,8 @@ class Match:
         origin = _ORIGIN.get()
         if (held is None or held[0] != self.id) and origin \
                 and origin[0] != eid and origin[0] in self.entities:
-            credit_tok = PACKET_KILLER.set((self.id, eid, origin[0]))
+            credit_tok = PACKET_KILLER.set((self.id, eid, origin[0],
+                                            f"action:{origin[1]}"))
         try:
             return self._kill_entity(eid, before)
         finally:
@@ -31589,9 +31696,12 @@ class Match:
         self.log_event("part_destroyed", entity=p.id, name=p.name,
                        part_of=p.part_of or "")
         self._announce("death_message_format", p.id, p.name, p.x, p.y,
-                       p.vars, part_of=p.part_of or "", map_name=p.map)
+                       p.vars, part_of=p.part_of or "", map_name=p.map,
+                       extra=self.death_line_extra(p.id))
+        killer, cause_src = self.kill_credit(p.id)
         log = self.fire_hook("on_death", target_ids=[p.id],
-                             extras={"killer": self.packet_killer(p.id)})
+                             extras={"killer": killer,
+                                     "death_cause": cause_src})
         # A destroyed limb that carries riders: the mount-death rules, as
         # for any vehicle's death (keep leaves them aboard the dead limb).
         if p.id in self.entities and self.vehicle_riders(p.id):
@@ -31613,7 +31723,8 @@ class Match:
                     "on_part_destroyed", target_ids=[root.id],
                     extras={"destroyed_part": p.id,
                             "part_parent": p.part_of,
-                            "killer": self.packet_killer(p.id)}))
+                            "killer": killer,
+                            "death_cause": cause_src}))
         # A destroyed limb LINGERS attached (it doesn't route through
         # Entity.remove), so resolve its anchored auras here too — same
         # delete/freeze/suspend rule as any anchor loss. Idempotent if a

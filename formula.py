@@ -4792,6 +4792,12 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
     # dealer of the damage packet that killed (None otherwise).
     "damage_taken", "damage_lost", "healing_received", "healing_gained",
     "killer",
+    "death_cause",      # on_death / on_kill / on_part_destroyed (#515):
+                        # the source of what killed the unit (a packet's
+                        # `status:burn`, `action:actions.fireball`,
+                        # `zone:fire`, `tile:3,4`, a GM's own text; the
+                        # action a body's own write or kill() ran), else
+                        # None.
     # on_kill (#387): the unit killed; on_part_destroyed (#388): the part
     # and the part it hung from.
     "victim", "destroyed_part", "part_parent",

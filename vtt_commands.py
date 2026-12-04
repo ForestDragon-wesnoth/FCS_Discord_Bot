@@ -3762,10 +3762,14 @@ def _paused_msg(m) -> str:
 #   {?key?}...{/?}     conditional section; renders inner only if value is truthy
 #                      (None/""/{}/[]  are falsy; 0 and False are too — standard Python bool())
 #   \n                 literal backslash-n in rule string becomes a real newline
-# No nesting of conditionals in v1; sequential conditionals work fine.
+# Conditionals nest (the innermost is read first).
 
 import re as _re
-_TMPL_COND_RE = _re.compile(r"\{\?([a-zA-Z_][\w.]*)\?\}(.*?)\{/\?\}", _re.DOTALL)
+# The innermost conditional first (its text holds no other opening), so
+# conditionals nest.
+_TMPL_COND_RE = _re.compile(
+    r"\{\?([a-zA-Z_][\w.]*)\?\}((?:(?!\{\?[a-zA-Z_][\w.]*\?\}).)*?)\{/\?\}",
+    _re.DOTALL)
 _TMPL_PLACE_RE = _re.compile(r"\{([a-zA-Z_][\w.]*)\}")
 
 

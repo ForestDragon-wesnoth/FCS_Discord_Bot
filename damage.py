@@ -561,7 +561,8 @@ def run_packet(m: Any, kind: str, target: str, damage: Any, *,
         if held:
             m._death_check_deferred_ids.discard(target)
     if held and target in m.entities:
-        token = PACKET_KILLER.set((m.id, target, result["dealer"]))
+        token = PACKET_KILLER.set((m.id, target, result["dealer"],
+                                     result["source"]))
         try:
             result["log"].extend(m.check_death(target))
         finally:
@@ -841,7 +842,8 @@ def _part_destroyed(m: Any, kind: str, result: Dict[str, Any]) -> None:
     hp = unit_var(p, p._vital_var_names()[0])
     if not isinstance(hp, (int, float)) or isinstance(hp, bool) or hp > 0:
         return
-    token = PACKET_KILLER.set((m.id, p.id, result["dealer"]))
+    token = PACKET_KILLER.set((m.id, p.id, result["dealer"],
+                                 result["source"]))
     try:
         result["log"].extend(m._process_part_death(p))
     finally:
@@ -872,6 +874,7 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
             old = unit_var(e, p)
             if isinstance(old, bool) or not isinstance(old, (int, float)):
                 continue
+            result.setdefault("before", {})[p] = old
             new = old - amount if kind == "damage" else old + amount
             if kind == "damage" and p == hp_var and e.is_part and new < 0 \
                     and old >= 0:
@@ -887,11 +890,83 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
                 result["lost"][p] = amount
     finally:
         PACKET_WRITE.reset(token)
+    _effective(m, kind, result)
     if kind == "damage" and target in m.entities:
         log.extend(_break_statuses(m, result))
     if target in m.entities:
         _announce_packet(m, kind, result, quiet, message)
     _log_packet(m, kind, result)
+
+
+def _tidy(v: Any) -> Any:
+    """A whole number as an int, else two decimals at most."""
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            return v
+        if v == int(v):
+            return int(v)
+        return round(v, 2)
+    return v
+
+
+def overkill_floor(m: Any) -> Optional[float]:
+    """damage_overkill_floor: the number below which damage counts as
+    overkill (#586), None for `none`."""
+    raw = str(m.rules.get("damage_overkill_floor", "0")).strip().lower()
+    if raw == "none":
+        return None
+    try:
+        f = float(raw)
+    except ValueError:
+        return 0.0
+    return f if math.isfinite(f) else 0.0
+
+
+def _effective(m: Any, kind: str, result: Dict[str, Any]) -> None:
+    """#586: per pool, `effective` (what the pool really changed by) and
+    `surplus` (what was dealt past it: damage that took the pool below
+    damage_overkill_floor or that a clamp stopped, healing past a clamp).
+    A pool the packet didn't write (dropped) has neither; an
+    indestructible unit's hp takes nothing, all surplus."""
+    eff: Dict[str, Any] = {}
+    sur: Dict[str, Any] = {}
+    floor = overkill_floor(m) if kind == "damage" else None
+    before = result.get("before") or {}
+    for p, amount in result["taken"].items():
+        if p not in result["lost"]:
+            continue
+        lost = result["lost"][p]
+        e_val = lost
+        if kind == "damage" and floor is not None and p in before \
+                and isinstance(amount, (int, float)) and amount > 0 \
+                and isinstance(lost, (int, float)):
+            old = before[p]
+            now = old - lost
+            e_val = max(0, old - max(now, floor)) if old > floor else 0
+            e_val = min(e_val, lost) if lost >= 0 else e_val
+        e_val = _tidy(e_val)
+        eff[p] = e_val
+        over = (amount - e_val) if isinstance(amount, (int, float)) \
+            and amount > 0 and isinstance(e_val, (int, float)) else 0
+        sur[p] = _tidy(max(0, over))
+    result["effective"] = eff
+    result["surplus"] = sur
+
+
+def effective_text(m: Any, kind: str, eff: Dict[str, Any]) -> str:
+    """`10 damage and 3 stamina damage` (as amounts_text); healing names
+    each pool by its var: `9 hp and 3 stamina` (#586)."""
+    if kind == "damage":
+        return amounts_text(m, kind, eff)
+    shown = {p: v for p, v in eff.items() if v} \
+        or dict(list(eff.items())[:1])
+    return " and ".join(f"{v} {p}" for p, v in shown.items()) \
+        or "nothing"
+
+
+def surplus_total(result: Dict[str, Any]) -> Any:
+    return _tidy(sum(v for v in (result.get("surplus") or {}).values()
+                     if isinstance(v, (int, float))))
 
 
 def counted_damage(result: Dict[str, Any], flt: Any) -> float:
@@ -1011,8 +1086,17 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
     e = m.entities[result["target"]]
     first = info["units"][0]
     dealer = result["dealer"]
+    eff = result.get("effective") or {}
+    sur = result.get("surplus") or {}
+    total = surplus_total(result)
     extra = {
         "amounts": amounts_text(m, kind, result["taken"]),
+        # #586: the real change and what went past it; `{surplus}` is
+        # empty at 0, so `{?surplus?}...{/?}` shows only a real surplus.
+        "effective": effective_text(m, kind, eff),
+        "surplus": total if total else "",
+        **{f"effective.{p}": v for p, v in eff.items()},
+        **{f"surplus.{p}": v for p, v in sur.items()},
         info["taken"]: dict(result["taken"]),
         info["lost"]: dict(result["lost"]),
         info["raw"]: dict(result["raw"]),
@@ -1037,7 +1121,12 @@ def _log_packet(m: Any, kind: str, result: Dict[str, Any]) -> None:
                    (m._entity_name(dealer) if dealer else "")},
                 source=result["source"] or "",
                 amounts=amounts_text(m, kind, result["taken"]),
-                taken=dict(result["taken"]), lost=dict(result["lost"]))
+                taken=dict(result["taken"]), lost=dict(result["lost"]),
+                effective=effective_text(m, kind,
+                                         result.get("effective") or {}),
+                surplus=surplus_total(result),
+                effective_pools=dict(result.get("effective") or {}),
+                surplus_pools=dict(result.get("surplus") or {}))
 
 
 def hook_extras(kind: str, result: Dict[str, Any]) -> Dict[str, Any]:
@@ -1106,6 +1195,8 @@ def packet_record(m: Any, kind: str, result: Dict[str, Any]
         info["raw"]: dict(result["raw"]),
         info["taken"]: dict(result["taken"]),
         info["lost"]: dict(result["lost"]),
+        "effective": dict(result.get("effective") or {}),
+        "surplus": dict(result.get("surplus") or {}),
         "components": jcopy(result["components"]),
         "turn": m.turns_elapsed,
     }
