@@ -3501,7 +3501,22 @@ hardcodes**.
   deleted) and strips the tag from the rest. Turn-start deaths read
   "⏭ The turn passes ..." with the death line pulled in before it
   (`_pull_surfaced`). A new line about one unit should be tagged the same
-  way; turn-flow lines name no unit (769).
+  way; turn-flow lines name no unit (769). A death line names what killed
+  (#515, 1378): `Match.kill_credit(eid)` gives (killer, source), the
+  dealer and source of the packet whose death check runs
+  (`PACKET_KILLER` = (match, target, dealer, source); its target or its
+  body), else inside an action's programs the acting unit and
+  `action:<path>` (`action.ACTION_ORIGIN`: a body's own hp write credits
+  its actor as kill() does, user call), never a unit for its own death;
+  a dealer that died since (a drained chain) stays the killer. Held
+  death checks keep that credit (`_death_recheck`). `death_line_extra`
+  fills `{killer}` (a say() name marker), `{cause}` (`cause_label`: a
+  status's / action's / zone's name, a tile's template else "the tile at
+  (x,y)", a GM's own source text; nothing for a host's `command`) and
+  `{killed_by}` ("Hero's fireball", "burn", "Hero"; the default line
+  `died (Hero's fireball)`). on_death, on_kill and on_part_destroyed bind
+  `death_cause` (the raw source). Message and log conditionals nest
+  (`_MSG_COND_RE` / `_TMPL_COND_RE` read the innermost first).
 - **Death** (`_process_death`): `death_result` (corpse / delete, per-unit
   `__death_result`); a corpse is a record in its map's corpse store
   (`Map.corpses[<id>]`: `x` / `y` its anchor cell, the unit's snapshot as
@@ -5828,7 +5843,26 @@ in full: 1123-1139).
   of its positive components; removed_by `damage`), the packet's line
   (`*_message_format`, `Match.render_unit_message`: unit placeholders,
   `{amounts}`, `{damage_taken.<pool>}`, `{components}`, `{attacker}` as a
-  say() name marker, `{?key?}...{/?}`; tagged as a line about the target;
+  say() name marker, `{?key?}...{/?}`; the real change (#586, 1377:
+  `_effective` per pool after the writes, from the value before each
+  write: damage that takes a pool below the rule `damage_overkill_floor`
+  (0; `none` = only a clamp) or that a clamp stopped is `surplus`, the
+  rest `effective`; healing's surplus is what a clamp stopped; an
+  indestructible unit's hp takes nothing) as `{effective}` (damage as
+  amounts_text, healing naming each pool by its var: "9 hp"),
+  `{surplus}` (total, empty at 0) and the flat keys `{effective.<pool>}`
+  / `{surplus.<pool>}` (`render_unit_message` reads a flat dotted extra
+  key first); default lines "takes 10 damage (90 overkill)", "recovers
+  9 hp (41 over)", the event-log entries and packet records carry them;
+  `{breakdown}` (#359, 1379: kept only when the format names it and
+  `damage_breakdown_visibility` / `healing_breakdown_visibility` isn't
+  none: the starting components, each step that changed the total, the
+  pools' total, from the steps' trace; the text or a whole
+  `{?breakdown?}...{/?}` section wrapped in a `logic.VIEW_PIECE_RE`
+  marker kept for channels without a team view (`hosts`), plus the
+  target's and dealer's body teams (`own`), unwrapped for `all`;
+  `_filter_unit_lines` reads the channel's own view, whatever
+  pov_filters_queries says); tagged as a line about the target;
   `quiet` skips it; a call's `message=` replaces the format for that
   packet, "" none: deal_damage / heal / damage_part / damage_spread,
   `!ent damage|heal ... message=`, refused beside `quiet`; so a lethal
@@ -5853,6 +5887,23 @@ in full: 1123-1139).
   ends the packet (`skipped` "gone", a note). Packets dealt from the hooks nest
   `Match._damage_hook_depth` deep, past `damage_hook_recursion_limit`
   (16, ceiling) no hooks, one ⚠️ per chain.
+- **Grouped lines** (#422, 1380): `damage_line_grouping` per_packet
+  (default) / per_action. Under per_action `run_action` sets
+  `damage.GROUP_FRAME` around each attempt's programs (`group_begin` /
+  `group_end`); a packet the action's own programs deal
+  (`formula.ACTION_PROGRAM` set, no damage step running, no damage-hook
+  nesting; never one with `message=` or `quiet`) is counted
+  (`_group_add`: per target per pool, hits merged) instead of printing,
+  the first of a kind leaving a placeholder in the surfaced lines, which
+  `group_end` replaces with one line per kind
+  (`damage_group_message_format` / `healing_group_message_format`:
+  {actor}, {action}, {targets}, {count}; each target a
+  `*_group_target_format` piece: {name}, {effective}, {total},
+  {surplus}, {hits}), so the deaths it caused read after it. A piece is
+  a `logic.GROUP_PIECE_RE` marker the reply filter keeps only for views
+  that see its unit (say() names resolved first), joined with commas; a
+  line left with none is dropped. Passives, hooks and steps keep their
+  own lines; a nested action groups its own.
 - **Body parts** (design §10.5): a packet on a part (also `damage_part`,
   `damage_spread`, which route through it) plans the share BEFORE writing
   (`_plan_share`, so a bad knob refuses the hit; worked in exact

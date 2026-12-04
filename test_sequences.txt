@@ -52763,3 +52763,262 @@ field, a map var); `del`, `delete`, `drop` and `rm` are aliases of
 and `!map var del`), and the old nested words (`delete_var`, `del-data`,
 `del-status`) still run. A zone's single cells are `!zone cell add |
 remove`. `!match delete` asks for confirm naming `!match remove`.
+
+
+SCENARIO 1377 — Damage and healing lines show the real change: overkill, overheal, damage_overkill_floor, per-pool numbers, the log and last_damage (#586)
+------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new rc RC 10 8
+!match use rc
+!ent add ogre Ogre 40 2 2 5
+!ent set_vars ogre footprint_w=2 footprint_h=2 stamina=6
+!ent add gob Gob 10 6 2 4
+!ent add cleric Cleric 20 8 6 3
+!ent add hero Hero 30 1 6 9
+!ent damage gob 100 from=hero
+?? 🩸 **Gob** (`gob`) takes 10 damage (90 overkill) from Hero.
+!ent hp ogre 21
+!ent set_var ogre max_hp 30
+!ent heal ogre 50 from=cleric
+?? 💚 **Ogre** (`ogre`) recovers 9 hp (41 over) from Cleric.
+!ent damage ogre 4 pool=stamina
+?? 🩸 **Ogre** (`ogre`) takes 4 stamina damage.
+!ent damage ogre 10 pool=stamina
+?? takes 2 stamina damage (8 overkill)
+!ent heal ogre 3 pool=stamina
+?? recovers 3 stamina.
+!log 4
+?? recovered 9 hp (41 over) from Cleric.
+?? took 2 stamina damage (8 overkill).
+!system set default damage_overkill_floor none
+!ent add rat Rat 5 9 1 2
+!ent damage rat 20
+?? 🩸 **Rat** (`rat`) takes 20 damage.
+?! overkill
+!assert "not is_alive('rat') and corpse_var('rat', 'hp') == -15"
+!system set default damage_overkill_floor 0
+!ent add golem Golem 20 9 4 1
+!clamp add golem hp min=5 mode=hard
+!ent damage golem 30
+?? takes 15 damage (15 overkill)
+!assert "last_damage('golem', 'taken')['surplus']['hp'] == 15 and last_damage('golem', 'taken')['effective']['hp'] == 15"
+!system set default damage_message_format "{name}: {effective.hp} of {damage_taken.hp}{?surplus.hp?}, {surplus.hp} wasted{/?}"
+!ent damage golem 3
+?? Golem: 0 of 3, 3 wasted
+!system set default damage_overkill_floor nope
+?? is a number or `none`
+
+Expected: A 10-hp goblin hit for 100 reads "takes 10 damage (90
+overkill)": damage that takes a pool below damage_overkill_floor (0) is
+overkill. Healing past the max_hp clamp is overheal: the 2x2 ogre at
+21/30 healed for 50 "recovers 9 hp (41 over)" (a healing line names each
+pool by its var). A second pool (stamina 6) reads "4 stamina damage",
+then "2 stamina damage (8 overkill)" at 2, and healing it "recovers 3
+stamina". The event log's lines read the same. With the floor `none`
+only a clamp stops damage, so the rat hit for 20 at 5 hp goes to -15 and
+reads "takes 20 damage" with no overkill. A hard clamp at 5 makes the
+rest overkill even under the floor (last_damage's record carries the
+per-pool `effective` and `surplus`). A custom format reads the per-pool
+numbers ({effective.hp}, {surplus.hp}). A floor that isn't a number is
+refused.
+
+
+SCENARIO 1378 — Death lines name what killed: actions, a body's own write, statuses, zones, tiles, a GM's source, death_cause, a hidden killer (#515)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new dk DK 12 8
+!match use dk
+!ent add hero Hero 30 1 1 9
+!ent set_var hero team blue
+!ent add g1 Goblin 5 3 1 5
+!ent add g2 Goblin 5 4 1 5
+!ent add g3 Goblin 5 5 1 5
+!ent add g4 Goblin 5 6 1 5
+!ent add g5 Goblin 5 7 1 5
+!ent add g6 Goblin 5 8 1 5
+!ent add g7 Goblin 5 9 1 5
+!ent add boss Boss 40 3 4 4
+!ent set_vars boss footprint_w=2 footprint_h=2
+!part add boss arm Arm 5 5
+!ent set_var arm vital false
+!match var set log ""
+!gpassive add why on_death "match.log = match.log + self + ':' + str(killer) + '/' + str(death_cause) + ' '"
+!ent set_var hero kills 0
+!gpassive add tally on_kill "entity[self].kills += 1"
+!ent set_var hero actions.fireball.target entity
+!ent set_var hero actions.fireball.body "deal_damage(target, 20)"
+!ent set_var hero actions.stab.target entity
+!ent set_var hero actions.stab.body "entity[target].hp -= 50"
+!action hero fireball g1
+?? 💀 **Goblin** (`g1`) died (Hero's fireball).
+!action hero stab g2
+?? 💀 **Goblin** (`g2`) died (Hero's stab).
+!status def burn
+!status tick burn "deal_damage(self, 9)"
+!status when burn turn_start
+!status apply g3 burn source=hero
+!zone new fire
+!zone add fire 6 1
+!zone hook fire on_stop "deal_damage(self, 9)"
+!zone owner fire hero
+!ent tp g4 6 2
+!ent tp g4 6 1
+?? 💀 **Goblin** (`g4`) died (Hero's fire).
+!tile def new lava
+!tile def hook lava on_enter "deal_damage(self, 9)"
+!tile place lava 7 2
+!ent tp g5 7 2
+?? 💀 **Goblin** (`g5`) died (lava).
+!eval "deal_damage('g6', 9, source='a falling rock')"
+?? 💀 **Goblin** (`g6`) died (a falling rock).
+!ent kill g7
+?? 💀 **Goblin** (`g7`) died.
+!turn set g3
+?? 💀 **Goblin** (`g3`) died (Hero's burn).
+!action hero fireball arm
+?? 💀 **Arm** (`arm`) died (Hero's fireball).
+!assert "match.log == 'g1:hero/action:actions.fireball g2:hero/action:actions.stab g4:hero/zone:fire g5:None/tile:7,2,main g6:None/a falling rock g7:None/None g3:hero/status:burn arm:hero/action:actions.fireball '"
+!assert "entity[hero].kills == 4"
+!ent set_var hero actions.sneak.target entity
+!ent set_var hero actions.sneak.body "deal_damage(target, 99)"
+!system set default entity_visibility_condition "pov_team == 'blue' or self != 'hero'"
+!match bind pov=red
+!system set default pov_host_names_hidden true
+!action hero sneak boss
+?? 💀 **Boss** (`boss`) died (someone's sneak).
+?! Hero
+
+Expected: on_death binds `killer` and the new `death_cause` (the raw
+source), and the death line names both: an action's packet "(Hero's
+fireball)", an action body's own hp write credits its actor as kill()
+does "(Hero's stab)", a zone's hook dealt by its owner "(Hero's fire)",
+a tile hook names the tile's template "(lava)", a GM's own source text
+as given "(a falling rock)", a host's `!ent kill` nothing. The burn Hero
+applied kills g3 at its turn start "(Hero's burn)". A destroyed body part
+(the 2x2 boss's arm) names its killer too. on_kill counts Hero's four
+kills (the zone's owner, not the tile; a destroyed limb is no kill). The killer is a name marker: in
+a red-view channel whose view hides Hero, the boss "died
+(someone's sneak)".
+
+
+SCENARIO 1379 — {breakdown}: the steps that changed a hit, shown to the views the visibility rule names (#359)
+--------------------------------------------------------------------------------------------------------------
+
+!match new bd BD 10 8
+!match use bd
+!ent add hero Hero 30 1 1 9
+!ent set_var hero team blue
+!ent add gob Gob 90 3 1 5
+!ent set_var gob team red
+!ent add orc Orc 90 5 4 4
+!ent set_vars orc team=green footprint_w=2 footprint_h=2
+!damage step add sharp side=attacker "step_scale(2)"
+!damage step add armor side=defender "step_reduce(4)"
+!damage step add ward side=defender filter=fire "step_reduce(100)"
+!system set default damage_message_format "🩸 {name} takes {effective}{?breakdown?} [{breakdown}]{/?}."
+!ent damage gob 6 from=hero tags=slash
+?? 🩸 Gob takes 8 damage [6 slash, +6 sharp, −4 armor = 8].
+!match bind pov=red
+!ent damage gob 6 from=hero
+?? 🩸 Gob takes 8 damage.
+?! [
+!system set default damage_breakdown_visibility own
+!ent damage gob 6 from=hero
+?? [6, +6 sharp, −4 armor = 8]
+!ent damage orc 6 from=hero
+?? 🩸 Orc takes 8 damage.
+?! [
+!match bind pov=green
+!ent damage orc 6 from=hero
+?? [6, +6 sharp, −4 armor = 8]
+!system set default damage_breakdown_visibility all
+!match bind pov=red
+!ent damage orc 6 from=hero
+?? [6, +6 sharp, −4 armor = 8]
+!system set default damage_breakdown_visibility none
+!ent damage orc 6 from=hero
+?! [
+!match unbind
+!match use bd
+!system set default damage_breakdown_visibility hosts
+!ent damage gob 6 from=hero
+?? [6, +6 sharp, −4 armor = 8]
+!system set default healing_message_format "💚 {name}: {breakdown}"
+!healing step add blessed side=giver "step_add(2)"
+!ent heal gob 3 from=hero
+?? 💚 Gob: 3, +2 blessed = 5
+!system set default healing_breakdown_visibility nope
+?? none, hosts, own, all
+
+Expected: `sharp` doubles the attacker's hit and `armor` takes 4 off; the
+`ward` step matches nothing (no fire) and is left out. In a channel
+without a team view the line shows "[6 slash, +6 sharp, −4 armor = 8]".
+Under `hosts` (the default) a red-view channel reads the line without
+the section. `own` adds the target's and the attacker's teams: red reads
+the goblin's breakdown, not the 2x2 orc's, which green reads. `all`
+shows it everywhere, `none` nowhere. Healing has its own rule and steps.
+
+
+SCENARIO 1380 — Grouped lines: one line per action, merged hits, deaths after it, hidden targets, hooks and nested actions keep their own lines (#422)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new gl GL 12 8
+!match use gl
+!ent add hero Hero 30 1 1 9
+!ent set_vars hero team=blue fog_vision_radius=4
+!ent add gob Gob 10 3 1 5
+!ent add gob2 Gob 60 4 1 5
+!ent add ogre Ogre 40 10 6 3
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!ent set_var hero actions.fireball.target entity_list
+!ent set_var hero actions.fireball.body "for t in target:\n    deal_damage(t, 12)\ndeal_damage(target[1], 3)\nheal(self, 5)"
+!ent set_var hero actions.combo.target entity
+!ent set_var hero actions.combo.body "deal_damage(target, 1)\nuse_action(self, 'jab', target)"
+!ent set_var hero actions.jab.target entity
+!ent set_var hero actions.jab.body "deal_damage(target, 2)"
+!ent set_var hero actions.shout.target entity
+!ent set_var hero actions.shout.body "deal_damage(target, 1, message='{name} hears a shout.')"
+!gpassive add thorns on_damage_taken "if self == 'gob2' and attacker:\n    deal_damage(attacker, 1, attacker=self)"
+!action hero fireball gob gob2
+?? 🩸 **Gob** (`gob`) takes 10 damage (2 overkill) from Hero.
+!system set default damage_line_grouping per_action
+!ent revive gob
+!ent hp hero 28
+!action hero fireball gob gob2 ogre
+?? 🩸 Hero's fireball: Gob −10 (2 overkill), Gob −15 (2 hits), Ogre −12.
+?? 💀 **Gob** (`gob`) died (Hero's fireball).
+?? 🩸 **Hero** (`hero`) takes 1 damage from Gob.
+?? 💚 Hero's fireball: Hero +4 (1 over).
+!assert "entity[gob2].hp == 30 and entity[ogre].hp == 28 and entity[hero].hp == 30"
+!action hero combo gob2
+?? 🩸 Hero's combo: Gob −1.
+?? 🩸 Hero's jab: Gob −2.
+!action hero shout gob2
+?? Gob hears a shout.
+!match fog on
+!as view blue
+!ent set_var hero actions.blast.target none
+!ent set_var hero actions.blast.body "deal_damage('gob2', 1)\ndeal_damage('ogre', 4)"
+!action hero blast
+?? 🩸 Hero's blast: Gob −1.
+?! Ogre
+!ent set_var hero actions.snipe.target none
+!ent set_var hero actions.snipe.body "deal_damage('ogre', 4)"
+!action hero snipe
+?! 🩸
+!system set default damage_group_target_format "{name} {effective}"
+!as view clear
+!action hero blast
+?? 🩸 Hero's blast: Gob 1 damage, Ogre 4 damage.
+
+Expected: With damage_line_grouping per_packet (the default) every
+packet prints its own line. Under per_action the fireball's packets read
+as one line per kind, where the first packet's line would have been:
+the goblin's overkill, the second goblin's two hits merged (12 + 3), the
+2x2 ogre; the goblin's death line and the thorns passive's own hit
+(hooks keep their lines: two thorns hits on Hero) come after it, then
+the grouped healing line (+4, 1 over). A nested action (`combo` calling `jab`) groups its own
+packets; a packet given message= keeps its own line. Under a blue view
+that can't see the ogre, its piece is left out, and a line with only
+hidden targets (`snipe`) isn't shown. The piece format reads
+{effective} too.
