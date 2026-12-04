@@ -635,6 +635,14 @@ capabilities `!server perms` and per-role `!host access ... role=`).
     - Privacy: queries are host tools; output in a team-view channel goes through `formula_text_visibility` and the var reader.
   - Build order: the slot registry and the index, read-only; where-used (#203) on it, checked against `_mentions_note` on every rename in the scenario suite; delete warnings, then rewriting renames (#204, #492), then the lints (#279, #427, #524).
   - Open question: whether a delete of something still used is refused or warned; a warning with the list and a `confirm` is recommended.
+  - Built together with it (user: the library bookkeeping bundle waits for the index): #203 where-used search, #492 `!func rename`, #370 `!template usedby`, #613 rolling out a partial's edit, #524 unused definitions, #273 descriptions on GM definitions. The answers proposed for them (not yet confirmed by the user):
+    - Base: one slot registry for every place a formula lives, shared by lint, the leak probe, the rename notes and these commands; parsed on demand first, the cache later.
+    - #203: plain text by default, plus `call:<fn>`, `var:<path>` and `quoted:<name>` modes from the parse; the channel's match with its units by default, `system`, `templates` and `prefabs` widening it; host only, hits capped.
+    - #492: calls rewritten by span, the name in function-name positions (`map_with`, `filter_with`, `sort_by`) too, macro and alias lines as whole-word text rewrites listed apart, other quoted mentions in a ⚠️; `!func rename` covers the match, `!system func rename` the system; templates and prefabs (server-wide, maybe another system's same-named function) listed, left as written. `!func remove` of a called function refuses until `confirm`, naming the callers.
+    - #524: a mention anywhere counts as a use (functions called or named, statuses quoted / held / granted, tables quoted or `@`-named, macros run, tile templates placed or used as ground, zone definitions used, declared tags carried); the header says runtime-built names can't be followed.
+    - #273: macros, aliases and tables become records (`{body, description}`) so promote, sync, import and export carry the text; one text up to 500 characters, lists show its first line.
+    - #370: templates and prefabs for anyone who may read the partial; living units, grouped by match, only to a host of that match outside a team view.
+    - #613: "differs" = a trial resync (rolled back) would change the container; `resync all` all or nothing, one undo step, `preview` lists the paths; living units only, corpses named; `!template remove` of a partial units still hold refuses until `confirm`.
 - **#570 Custom resolution pipelines.** The damage pipeline's machinery for kinds the GM declares: a to-hit bonus, a movement cost, a morale check.
   - Today: `damage.KINDS` holds two kinds, damage and healing. Each has a step library (`Match.damage_steps` / `healing_steps`, also system libraries), steps with side, order, filter and description (`normalize_step`, `ordered_steps`), the `step_` helpers reading `STEP_FRAME`, and `!damage explain`.
   - (The entry arrived cut off at this point; the design, surface and open questions are still to come.)
@@ -653,6 +661,7 @@ capabilities `!server perms` and per-role `!host access ... role=`).
 ## Suggested groupings
 
 - **Formula ergonomics:** #89, #194
+- **Library bookkeeping, with the formula index:** #568, then #203, #492, #370, #613, #524, #273
 - **Status bundle:** #114, #115, #150, #621, #625
 - **Zone bundle:** #117, #118, #119
 - **Discord table play:** #128, #148, #182, then #28 and #198
