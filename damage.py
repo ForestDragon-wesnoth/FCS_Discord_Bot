@@ -33,11 +33,12 @@ from __future__ import annotations
 from fractions import Fraction
 import contextvars
 import math
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from logic import (VTTError, NotFound, jcopy, check_tag, check_tag_filter,
                    tag_filter_matches, VAR_NAME_RULES, _check_var_path_rule,
-                   _dict_path_get)
+                   _dict_path_get, view_piece)
 
 
 def unit_var(e: Any, path: str) -> Any:
@@ -598,6 +599,13 @@ def _packet(m: Any, kind: str, target: str, damage: Any, *,
                                f"isn't dealt.")
         return result
     comps = build_components(m, kind, damage, pool, tags)
+    # #359: the steps keep a trace for {breakdown} only when the line
+    # names it and some view may read it.
+    if not forecast and not quiet and wants_breakdown(m, kind, message):
+        result["start_components"] = jcopy(comps)
+        if trace is None:
+            trace = []
+        result["trace"] = trace
     packet = {"target": target, "dealer": dealer, "source": source,
               "tags": check_tags(packet_tags, "packet tags")}
     result["packet_tags"] = list(packet["tags"])
@@ -1069,6 +1077,65 @@ def components_text(m: Any, kind: str, comps: List[Dict[str, Any]]) -> str:
     return ", ".join(component_text(c, dpool) for c in comps)
 
 
+def wants_breakdown(m: Any, kind: str, message: Optional[str]) -> bool:
+    """Whether a packet's line asks for {breakdown} and some view may
+    read it (#359)."""
+    if str(m.rules.get(f"{kind}_breakdown_visibility", "hosts")) == "none":
+        return False
+    fmt = message if message is not None else \
+        str(m.rules.get(f"{kind}_message_format", "") or "")
+    return "breakdown" in fmt
+
+
+def breakdown_text(m: Any, kind: str, result: Dict[str, Any]) -> str:
+    """#359: the starting components, each step that changed the total
+    with its change, and what the pools took: `12 slash + 5 fire, −4
+    armor = 13`. "" without a trace."""
+    trace = result.get("trace")
+    start = result.get("start_components")
+    if trace is None or start is None:
+        return ""
+    try:
+        dpool = resolve_pool(m, None, kind)
+    except VTTError:
+        dpool = None
+    bits = [" + ".join(component_text(c, dpool) for c in start)
+            or f"no {kind_info(kind)['noun']}"]
+    for t in trace:
+        if t.get("status") != "ran":
+            continue
+        delta = (sum(c["amount"] for c in t.get("after") or [])
+                 - sum(c["amount"] for c in t.get("before") or []))
+        delta = _tidy(delta)
+        if delta:
+            sign = "+" if delta > 0 else "\u2212"
+            bits.append(f"{sign}{abs(delta)} {t['step']}")
+    total = _tidy(sum(v for v in result["taken"].values()
+                      if isinstance(v, (int, float))))
+    return ", ".join(bits) + f" = {total}"
+
+
+def _breakdown_teams(m: Any, kind: str, result: Dict[str, Any]) -> Any:
+    """The team views that read the breakdown besides channels without a
+    team view, or True for every view."""
+    vis = str(m.rules.get(f"{kind}_breakdown_visibility", "hosts"))
+    if vis == "all":
+        return True
+    if vis != "own":
+        return []
+    teams = []
+    for eid in (result["target"], result["dealer"]):
+        e = m.entities.get(eid) if eid else None
+        t = m.body_team(e) if e is not None else None
+        if t not in (None, "") and str(t) not in teams:
+            teams.append(str(t))
+    return teams
+
+
+_BREAKDOWN_SECTION = re.compile(
+    r"\{\?breakdown\?\}((?:(?!\{\?[\w.]+\?\}).)*?)\{/\?\}", re.DOTALL)
+
+
 def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
                      quiet: bool, message: Optional[str] = None) -> None:
     """The packet's line (the call's `message`, else
@@ -1104,10 +1171,43 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
         first: (m.say_name(dealer) if dealer is not None else ""),
         "source": result["source"] or "",
     }
+    if "breakdown" in fmt:
+        fmt = _fill_breakdown(m, kind, result, fmt, e, extra)
     text = m.render_unit_message(fmt, e.id, e.name, e.x, e.y, e.vars,
                                  part_of=e.part_of or "", extra=extra)
     result["line"] = text
     m.surface_log([m.unit_tag(e.id) + text])
+
+
+def _fill_breakdown(m: Any, kind: str, result: Dict[str, Any], fmt: str,
+                    e: Any, extra: Dict[str, Any]) -> str:
+    """#359: `{breakdown}` and every `{?breakdown?}...{/?}` section of
+    `fmt`, marked so only the views damage_breakdown_visibility names read
+    them (a section goes whole for the others). Returns the format with
+    each section replaced by a placeholder `extra` fills."""
+    text = breakdown_text(m, kind, result)
+    teams = _breakdown_teams(m, kind, result)
+
+    def marked(t: str) -> str:
+        if not t or teams is True:
+            return t
+        return view_piece(m.id, teams, t)
+    n = [0]
+
+    def section(mo: Any) -> str:
+        key = f"breakdown__{n[0]}"
+        n[0] += 1
+        if not text:
+            extra[key] = ""
+        else:
+            inner = m.render_unit_message(
+                mo.group(1), e.id, e.name, e.x, e.y, e.vars,
+                part_of=e.part_of or "", extra=dict(extra, breakdown=text))
+            extra[key] = marked(inner)
+        return "{" + key + "}"
+    fmt = _BREAKDOWN_SECTION.sub(section, fmt)
+    extra["breakdown"] = marked(text)
+    return fmt
 
 
 def _log_packet(m: Any, kind: str, result: Dict[str, Any]) -> None:

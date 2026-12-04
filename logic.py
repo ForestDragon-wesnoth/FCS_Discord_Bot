@@ -1027,6 +1027,20 @@ DICE_ROLL_SEP = " · "
 # reply filter drops the line for them.
 STATUS_HIDE_RE = re.compile("\u2063\\$([^|\u2063]*)\\|([^\u2063]*)\u2063")
 STATUS_HIDE_SEP = "\u001f"
+# A piece of a line only some views read (#359 `{breakdown}`):
+#   UNIT_LINE_TAG "&<match>|<teams>|<text>" UNIT_LINE_TAG
+# shown whole to a channel without a team view and to the views of
+# <teams> (joined with STATUS_HIDE_SEP), dropped (text and all) elsewhere.
+VIEW_PIECE_RE = re.compile("\u2063&([^|\u2063]*)\|([^|\u2063]*)\|([^\u2063]*)\u2063")
+
+
+def view_piece(match_id: str, teams: Any, text: str) -> str:
+    """`text` marked as read only by channels without a team view and the
+    views of `teams` (VIEW_PIECE_RE)."""
+    clean = str(text).replace("\u2063", "").replace("|", "/")
+    return (f"\u2063&{match_id}|"
+            f"{STATUS_HIDE_SEP.join(str(t) for t in teams if t)}|"
+            f"{clean}\u2063")
 # How many say(private=True) lines a match keeps waiting for a host (the
 # oldest go first).
 HELD_SAY_MAX = 200
@@ -1053,6 +1067,7 @@ def say_plain_text(text: str) -> str:
     text = SAY_TEAM_RE.sub("", text).replace(SAY_OPEN_MARK, "")
     text = join_dice_rolls(text, lambda _m, _u: True)
     text = STATUS_HIDE_RE.sub("", text)
+    text = VIEW_PIECE_RE.sub("", text)
     return UNIT_LINE_RE.sub("", text)
 
 
@@ -6756,7 +6771,11 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "out: `10 damage`), {surplus} (the rest, over every pool; "
             "empty at 0, so `{?surplus?} ({surplus} overkill){/?}` shows "
             "only a real one), {effective.<pool>} / {surplus.<pool>}, "
-            "{components} (`12 slash, 5 fire`), {attacker} (its "
+            "{components} (`12 slash, 5 fire`), {breakdown} (#359: what "
+            "each step changed, `12 slash + 5 fire, −4 armor = 13`, read by "
+            "the views damage_breakdown_visibility names; not in the "
+            "default line: add `{?breakdown?} [{breakdown}]{/?}`), "
+            "{attacker} (its "
             "name as the channel's view sees it; empty without one) and "
             "{source}; `{?key?}...{/?}` shows its text only when key isn't "
             "empty. Hidden from a channel whose view can't see the unit. "
@@ -6773,6 +6792,29 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "each pool by its var (`9 hp and 3 stamina`) and {surplus} is "
             "the overheal a clamp stopped."
         ),
+    },
+    "damage_breakdown_visibility": {
+        "default": "hosts",
+        "schema": {"type": "str", "choices": ["none", "hosts", "own",
+                                              "all"]},
+        "desc": (
+            "#359: who reads {breakdown} in damage_message_format (each "
+            "step that changed the total: `12 slash + 5 fire, −4 armor = "
+            "13`): none (always empty), hosts (channels without a team "
+            "view), own (those and the views of the target's and the "
+            "attacker's teams), all. A view that may not read it gets an "
+            "empty {breakdown}, and a `{?breakdown?}...{/?}` section goes "
+            "whole. The steps keep their trace only when some view may "
+            "read it and the line names it."
+        ),
+    },
+    "healing_breakdown_visibility": {
+        "default": "hosts",
+        "schema": {"type": "str", "choices": ["none", "hosts", "own",
+                                              "all"]},
+        "desc": ("#359: who reads {breakdown} in healing_message_format; as "
+                 "damage_breakdown_visibility (own: the receiver's and the "
+                 "giver's teams)."),
     },
     "damage_overkill_floor": {
         "default": "0",
