@@ -38,7 +38,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from logic import (VTTError, NotFound, jcopy, check_tag, check_tag_filter,
                    tag_filter_matches, VAR_NAME_RULES, _check_var_path_rule,
-                   _dict_path_get, view_piece)
+                   _dict_path_get, view_piece, group_piece)
 
 
 def unit_var(e: Any, path: str) -> Any:
@@ -1146,6 +1146,9 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
     result["line"] = None
     if quiet:
         return
+    if message is None and _group_add(m, kind, result):
+        result["line"] = "(grouped)"
+        return
     fmt = message if message is not None else \
         str(m.rules.get(f"{kind}_message_format", "") or "")
     if not fmt:
@@ -1208,6 +1211,112 @@ def _fill_breakdown(m: Any, kind: str, result: Dict[str, Any], fmt: str,
     fmt = _BREAKDOWN_SECTION.sub(section, fmt)
     extra["breakdown"] = marked(text)
     return fmt
+
+
+# ----------------------------------------------------------------------
+# Grouped lines (#422): damage_line_grouping per_action
+# ----------------------------------------------------------------------
+
+# The running action's group (set by action.run_action around its
+# programs while damage_line_grouping is per_action): {match, actor,
+# action, kinds: {kind: {targets: {eid: {...}}, list, sentinel}}}.
+GROUP_FRAME: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = (
+    contextvars.ContextVar("vtt_damage_group", default=None))
+_GROUP_SEQ = [0]
+
+
+def group_begin(m: Any, actor: str, action: str) -> Optional[Dict[str, Any]]:
+    """A group for an action's packets, or None under per_packet."""
+    if str(m.rules.get("damage_line_grouping", "per_packet")) != "per_action":
+        return None
+    _GROUP_SEQ[0] += 1
+    return {"match": m.id, "actor": actor, "action": action,
+            "seq": _GROUP_SEQ[0], "kinds": {}}
+
+
+def _group_add(m: Any, kind: str, result: Dict[str, Any]) -> bool:
+    """Count this packet into the running action's group when the
+    action's own programs dealt it (not a passive, a hook or a step):
+    the first packet of a kind leaves a placeholder where its line would
+    have printed. False = print it on its own."""
+    fr = GROUP_FRAME.get()
+    if fr is None or fr["match"] != m.id or STEP_FRAME.get() is not None \
+            or m._damage_hook_depth:
+        return False
+    from formula import ACTION_PROGRAM
+    if not ACTION_PROGRAM.get():
+        return False
+    g = fr["kinds"].get(kind)
+    if g is None:
+        lst, _n = m._surface_mark()
+        if lst is None:
+            return False
+        sentinel = f"\u2063G{fr['seq']}-{kind}\u2063"
+        lst.append(sentinel)
+        g = fr["kinds"][kind] = {"targets": {}, "list": lst,
+                                 "sentinel": sentinel}
+    ent = g["targets"].setdefault(result["target"], {
+        "effective": {}, "surplus": {}, "hits": 0})
+    ent["hits"] += 1
+    for key in ("effective", "surplus"):
+        for p, v in (result.get(key) or {}).items():
+            if isinstance(v, (int, float)):
+                ent[key][p] = _tidy(ent[key].get(p, 0) + v)
+    return True
+
+
+def group_end(m: Any, fr: Optional[Dict[str, Any]]) -> None:
+    """Put each kind's grouped line where its placeholder is (#422): the
+    {kind}_group_message_format with {targets} the target pieces, each a
+    GROUP_PIECE marker the reply filter keeps only for views that see that
+    unit (the line goes when none is left)."""
+    if not fr:
+        return
+    for kind, g in fr["kinds"].items():
+        lst, sentinel = g["list"], g["sentinel"]
+        try:
+            at = lst.index(sentinel)
+        except ValueError:
+            continue
+        line = _group_line(m, kind, fr, g)
+        if line:
+            lst[at] = line
+        else:
+            del lst[at]
+
+
+def _group_line(m: Any, kind: str, fr: Dict[str, Any],
+                g: Dict[str, Any]) -> str:
+    gfmt = str(m.rules.get(f"{kind}_group_message_format", "") or "")
+    tfmt = str(m.rules.get(f"{kind}_group_target_format", "") or "")
+    if not gfmt:
+        return ""
+    pieces = []
+    for eid, ent in g["targets"].items():
+        e = m.entities.get(eid)
+        total = _tidy(sum(v for v in ent["effective"].values()))
+        over = _tidy(sum(v for v in ent["surplus"].values()))
+        extra = {
+            "effective": effective_text(m, kind, ent["effective"]),
+            "total": total, "surplus": over if over else "",
+            "hits": ent["hits"] if ent["hits"] > 1 else "",
+            **{f"effective.{p}": v for p, v in ent["effective"].items()},
+            **{f"surplus.{p}": v for p, v in ent["surplus"].items()},
+        }
+        text = m.render_unit_message(
+            tfmt, eid, m.say_name(eid), getattr(e, "x", ""),
+            getattr(e, "y", ""), e.vars if e is not None else {},
+            part_of=(e.part_of or "") if e is not None else "", extra=extra)
+        pieces.append(group_piece(m.id, eid, text))
+    if not pieces:
+        return ""
+    actor = m.entities.get(fr["actor"])
+    return m.render_unit_message(
+        gfmt, fr["actor"], m.say_name(fr["actor"]),
+        getattr(actor, "x", ""), getattr(actor, "y", ""),
+        actor.vars if actor is not None else {},
+        extra={"actor": m.say_name(fr["actor"]), "action": fr["action"],
+               "targets": "".join(pieces), "count": len(pieces)})
 
 
 def _log_packet(m: Any, kind: str, result: Dict[str, Any]) -> None:

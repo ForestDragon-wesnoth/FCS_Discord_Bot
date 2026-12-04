@@ -3020,6 +3020,11 @@ async def _run_action_impl(
                 reader_token = VAR_READER.set(None)
                 origin_token = ACTION_ORIGIN.set((actor_id,
                                                   action.full_path))
+                # #422: the packets this attempt's own programs deal, one
+                # grouped line per kind under damage_line_grouping.
+                import damage as _damage_mod
+                group = _damage_mod.group_begin(match, actor_id, action.name)
+                group_token = _damage_mod.GROUP_FRAME.set(group)
                 # The dice this attempt rolls (#520); a replayed or failed
                 # attempt's go with it.
                 dice_rolls = []
@@ -3051,6 +3056,8 @@ async def _run_action_impl(
                                 body_out.clear()
                                 body_out.update(out_locals)
                 finally:
+                    _damage_mod.GROUP_FRAME.reset(group_token)
+                    _damage_mod.group_end(match, group)
                     ACTION_USE_STATE.reset(use_token)
                     DICE_LOG.reset(dice_token)
                     ACTION_ORIGIN.reset(origin_token)

@@ -1034,6 +1034,33 @@ STATUS_HIDE_SEP = "\u001f"
 VIEW_PIECE_RE = re.compile("\u2063&([^|\u2063]*)\|([^|\u2063]*)\|([^\u2063]*)\u2063")
 
 
+# One target's piece of a grouped damage line (#422):
+#   UNIT_LINE_TAG "~<match>|<unit>|<text>" UNIT_LINE_TAG
+# The reply filter keeps the pieces of the units the channel's view sees,
+# joined with GROUP_PIECE_SEP, and drops a line left with none. Its text
+# may hold say() name markers, which the filter resolves first.
+GROUP_PIECE_RE = re.compile("\u2063~([^|\u2063]*)\|([^|\u2063]*)\|([^\u2063]*)\u2063")
+GROUP_PIECE_SEP = ", "
+
+
+def group_piece(match_id: str, eid: str, text: str) -> str:
+    return f"\u2063~{match_id}|{eid}|{text}\u2063"
+
+
+def join_group_pieces(line: str, shown: Any) -> Optional[str]:
+    """`line` with its group pieces (GROUP_PIECE_RE) replaced by the texts
+    of those `shown(match_id, unit)` keeps, joined with GROUP_PIECE_SEP;
+    None when it had pieces and keeps none."""
+    found = list(GROUP_PIECE_RE.finditer(line))
+    if not found:
+        return line
+    kept = [mo.group(3) for mo in found if shown(mo.group(1), mo.group(2))]
+    if not kept:
+        return None
+    return (line[:found[0].start()] + GROUP_PIECE_SEP.join(kept)
+            + line[found[-1].end():])
+
+
 def view_piece(match_id: str, teams: Any, text: str) -> str:
     """`text` marked as read only by channels without a team view and the
     views of `teams` (VIEW_PIECE_RE)."""
@@ -1068,6 +1095,7 @@ def say_plain_text(text: str) -> str:
     text = join_dice_rolls(text, lambda _m, _u: True)
     text = STATUS_HIDE_RE.sub("", text)
     text = VIEW_PIECE_RE.sub("", text)
+    text = join_group_pieces(text, lambda _m, _u: True) or ""
     return UNIT_LINE_RE.sub("", text)
 
 
@@ -6815,6 +6843,55 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": ("#359: who reads {breakdown} in healing_message_format; as "
                  "damage_breakdown_visibility (own: the receiver's and the "
                  "giver's teams)."),
+    },
+    "damage_line_grouping": {
+        "default": "per_packet",
+        "schema": {"type": "str", "choices": ["per_packet", "per_action"]},
+        "desc": (
+            "#422: per_packet prints a line per damage / healing packet; "
+            "per_action gathers the packets an action's own programs deal "
+            "(its body and cost, the functions they call; not what "
+            "passives, hooks or damage steps deal during it, and a nested "
+            "action has its own) into one line per kind, "
+            "damage_group_message_format / healing_group_message_format, "
+            "printed where the first packet's line would have been, so the "
+            "deaths it caused read after it. Hits on one unit merge. Each "
+            "target's piece shows only to views that see that unit; a "
+            "packet given message= or quiet keeps its own way."
+        ),
+    },
+    "damage_group_message_format": {
+        "default": "🩸 {actor}'s {action}: {targets}.",
+        "schema": {"type": "str"},
+        "desc": (
+            "#422: the grouped damage line of an action under "
+            "damage_line_grouping per_action. Placeholders: the acting "
+            "unit's, {actor} (its name as the view sees it), {action}, "
+            "{targets} (the damage_group_target_format pieces the view may "
+            "see, joined with commas) and {count}. Empty = no line."
+        ),
+    },
+    "damage_group_target_format": {
+        "default": "{name} \u2212{total}{?surplus?} ({surplus} overkill){/?}{?hits?} ({hits} hits){/?}",
+        "schema": {"type": "str"},
+        "desc": (
+            "#422: one target's piece of a grouped damage line: the "
+            "target's placeholders ({name} as the view sees it), "
+            "{effective} (`8 damage`), {total} (its number over every "
+            "pool), {surplus} (empty at 0), {effective.<pool>} / "
+            "{surplus.<pool>}, {hits} (how many packets hit it; empty for "
+            "one)."
+        ),
+    },
+    "healing_group_message_format": {
+        "default": "💚 {actor}'s {action}: {targets}.",
+        "schema": {"type": "str"},
+        "desc": "#422: the grouped healing line; as damage_group_message_format.",
+    },
+    "healing_group_target_format": {
+        "default": "{name} +{total}{?surplus?} ({surplus} over){/?}{?hits?} ({hits} hits){/?}",
+        "schema": {"type": "str"},
+        "desc": "#422: one target's piece of a grouped healing line; as damage_group_target_format.",
     },
     "damage_overkill_floor": {
         "default": "0",
