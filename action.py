@@ -120,6 +120,8 @@ ACTIONS_KEY = "actions"
 # The container path of an action a status grants (#412): `status:<name>`
 # (no var path holds a `:`), so `source` reads and writes the instance.
 STATUS_SOURCE_PREFIX = "status:"
+# A zone's actions (#338) sit at `zone:<name>.actions.<action>`.
+ZONE_SOURCE_PREFIX = "zone:"
 
 # Action tags (#234). An action's own `tags` stay with it; a container's
 # `action_tags` (any dict above an action: the vars root, an item, an
@@ -148,7 +150,12 @@ ALLOWED_TARGET_TYPES = frozenset({
     # / has_corpse(target) / corpse_at(target). `corpse_list` accepts
     # multiple ids (loopable in the body).
     "corpse", "corpse_list",
+    # Zone targets (#311): a zone's name, checked and seen through the
+    # channel's view; the body reads `target.name`, `.cells`, `.map`,
+    # `.def`, `.owner` (ZoneTarget), and the zone functions take it whole.
+    "zone", "zone_list",
 })
+ZONE_TARGET_TYPES = ("zone", "zone_list")
 
 # Reserved bindings the action body language injects into the eval
 # namespace. The GM cannot use these as vars keys at the affected paths
@@ -861,6 +868,19 @@ def face_action_targets(match: "Match", actor_id: str, target: Any) -> None:
             if t.map is not None and t.map != e.map:
                 continue
             point = (t.x, t.y)
+        elif isinstance(t, ZoneTarget):
+            # Toward the zone's cell nearest the actor's body (#311).
+            if t.map != e.map:
+                continue
+            body = set(map(tuple, match.entity_cells(e)))
+            cells = [c for c in t.cells if tuple(c) not in body]
+            if not cells:
+                continue
+            bx, by, tw, th = match.body_box(e)
+            cx, cy = bx + (tw - 1) / 2, by + (th - 1) / 2
+            point = tuple(min(cells, key=lambda c: (
+                max(abs(c[0] - cx), abs(c[1] - cy)),
+                abs(c[0] - cx) + abs(c[1] - cy), c[1], c[0])))
         elif isinstance(t, str) and t:
             u = match.entities.get(t)
             if u is not None:
@@ -1124,6 +1144,10 @@ def discover_actions(
                            if v is not None}
             chain = _inherit_tags([], holder_dict, base, probs)
             _add_actions(acts, base, chain, probs, out)
+    # Actions the zones in reach offer (#338).
+    if m is not None:
+        for n, acts in zone_actions_offered(m, entity).items():
+            out.setdefault(n, []).extend(acts)
     holder = getattr(entity, "id", None)
     cd_tags = cooldown_tags(rules)
     for acts in out.values():
@@ -1140,6 +1164,90 @@ def discover_actions(
 
 
 COOLDOWN_TAGS_SOURCE = "rule action_cooldown_tags"
+
+
+def zone_action_list(match: "Match", zname: str) -> Dict[str, List[Action]]:
+    """The actions zone `zname` grants (#338) as Actions at
+    `zone:<name>.actions.<action>`, its `action_tags` reaching them."""
+    acts = match.zone_actions(zname)
+    out: Dict[str, List[Action]] = {}
+    if not acts:
+        return out
+    base = f"{ZONE_SOURCE_PREFIX}{zname}"
+    probs: List[str] = []
+    tags = match.zone_action_setting(zname, ACTION_TAGS_KEY)
+    chain = _inherit_tags([], {ACTION_TAGS_KEY: tags} if tags else {},
+                          base, probs)
+    _add_actions(acts, base, chain, probs, out)
+    return out
+
+
+def zone_reach_distance(match: "Match", e: "Entity",
+                        zname: str) -> Optional[int]:
+    """The fewest cells between any cell of `e`'s body and any cell of
+    zone `zname` (Chebyshev, 0 = inside it); None on another map or for a
+    zone without cells."""
+    mp = match.zone_map(zname)
+    if mp is None or mp.name != e.map:
+        return None
+    cells = mp.zones[zname].get("cells") or ()
+    if not cells:
+        return None
+    body = match.entity_cells(e)
+    best: Optional[int] = None
+    for bx, by in body:
+        for zx, zy in cells:
+            d = max(abs(bx - zx), abs(by - zy))
+            if best is None or d < best:
+                best = d
+                if best == 0:
+                    return 0
+    return best
+
+
+def zone_action_reach(match: "Match", zname: str, action: "Action") -> int:
+    """How far from zone `zname` its action may be used: the action's own
+    `reach`, else the zone's (or its definition's) `action_reach`."""
+    raw = match.zone_actions(zname).get(action.name) or {}
+    v = raw.get("reach")
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+        return v
+    return match.zone_action_setting(zname, "action_reach")
+
+
+def zone_actions_offered(match: "Match", e: "Entity"
+                         ) -> Dict[str, List[Action]]:
+    """The actions the zones on `e`'s map offer it (#338): each zone its
+    body team's view sees, whose action's reach takes in `e`'s body. A
+    dead unit, a glued part and a hidden rider are offered none."""
+    out: Dict[str, List[Action]] = {}
+    if not e.is_alive or e.is_glued_part or e.is_hidden_rider \
+            or e.id not in match.entities:
+        return out
+    mp = match.map_of(e)
+    names = match.zones_with_actions(mp)
+    if not names:
+        return out
+    team = match.body_team(e)
+    for zn in names:
+        if team not in (None, "") and not match.zone_visible_to(
+                zn, str(team), mp):
+            continue
+        dist = zone_reach_distance(match, e, zn)
+        if dist is None:
+            continue
+        for n, acts in zone_action_list(match, zn).items():
+            for a in acts:
+                if dist <= zone_action_reach(match, zn, a):
+                    out.setdefault(n, []).append(a)
+    return out
+
+
+def zone_of_action(action: "Action") -> Optional[str]:
+    """The zone granting `action` (#338), else None."""
+    if not action.container_path.startswith(ZONE_SOURCE_PREFIX):
+        return None
+    return action.container_path[len(ZONE_SOURCE_PREFIX):]
 
 
 def cooldown_tags(rules: Dict[str, Any]) -> List[str]:
@@ -1430,10 +1538,52 @@ class StatusSourceProxy:
                 e.id, self._status, before, copy.deepcopy(inst)))
 
 
+class ZoneSourceProxy:
+    """`source` of an action a zone grants (#338): the zone's data.
+    `source.open` reads it; `source.open = true` writes through the zone
+    store (its clamps, #364)."""
+
+    __slots__ = ("_m", "_zone")
+
+    def __init__(self, match: "Match", zname: str):
+        object.__setattr__(self, "_m", match)
+        object.__setattr__(self, "_zone", zname)
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("_"):
+            raise AttributeError(attr)
+        try:
+            found, v = self._m.store_read("zone", self._zone, attr)
+        except VTTError as ex:
+            raise AttributeError(str(ex))
+        if not found:
+            raise AttributeError(f"zone `{self._zone}` has no value at "
+                                 f"'{attr}' (via source).")
+        return copy.deepcopy(v)
+
+    def proxy_get(self, key: Any, default: Any = None) -> Any:
+        """get(source, key, default): a path of the zone's data."""
+        try:
+            found, v = self._m.store_read("zone", self._zone, str(key))
+        except VTTError:
+            return default
+        return copy.deepcopy(v) if found else default
+
+    def __setattr__(self, attr: str, value: Any) -> None:
+        if attr.startswith("_"):
+            object.__setattr__(self, attr, value)
+            return
+        self._m.store_write("zone", self._zone, attr, value)
+
+
 def make_source(entity: "Entity", container_path: str) -> Any:
     """`source` for an action at `container_path` on `entity`: its var
-    container (SourceProxy), or its status instance for an action a status
-    grants (#412)."""
+    container (SourceProxy), its status instance for an action a status
+    grants (#412), or the zone's data for a zone's action (#338)."""
+    if container_path.startswith(ZONE_SOURCE_PREFIX) \
+            and getattr(entity, "_match", None) is not None:
+        return ZoneSourceProxy(entity._match,
+                               container_path[len(ZONE_SOURCE_PREFIX):])
     if container_path.startswith(STATUS_SOURCE_PREFIX):
         return StatusSourceProxy(entity,
                                  container_path[len(STATUS_SOURCE_PREFIX):])
@@ -1448,6 +1598,7 @@ def make_source(entity: "Entity", container_path: str) -> Any:
 # under action_data.<action>, so each holder counts on its own (the
 # definition, shared by every holder, stays as written).
 STATUS_ACTION_DATA_KEY = "action_data"
+ZONE_ACTION_DATA_KEY = "action_data"
 _MISS = object()
 
 
@@ -1479,6 +1630,20 @@ def action_value(match: "Match", action: "Action", key: str,
     live; for a status's action the instance's action_data first, then
     the definition's action (at the instance's level). `default` (else
     _MISS) when it holds nothing there."""
+    zname = zone_of_action(action)
+    if zname is not None:
+        # A zone's action (#338): the zone's own action_data first, then
+        # the action's dict (the zone's or its definition's).
+        try:
+            found, data = match.store_read("zone", zname, "")
+        except VTTError:
+            return default
+        got = _dig(data.get(ZONE_ACTION_DATA_KEY) if isinstance(data, dict)
+                   else None, f"{action.name}.{key}")
+        if got is not _MISS:
+            return got
+        got = _dig(match.zone_actions(zname), f"{action.name}.{key}")
+        return default if got is _MISS else got
     holder = action_holder(match, action)
     if holder is None:
         return default
@@ -1505,10 +1670,21 @@ def action_write(match: "Match", action: "Action", key: str,
     change (hooks, lines) for a status's action, whose data goes into the
     instance. Returns the log lines."""
     from logic import check_store_path, _own_value
+    check_store_path(key, "action data path")
+    zname = zone_of_action(action)
+    if zname is not None:
+        # A zone's action (#338): its data under action_data.<action>.
+        if value is None:
+            match.store_delete("zone", zname,
+                               f"{ZONE_ACTION_DATA_KEY}.{action.name}.{key}")
+        else:
+            match.store_write("zone", zname,
+                              f"{ZONE_ACTION_DATA_KEY}.{action.name}.{key}",
+                              value)
+        return []
     holder = action_holder(match, action)
     if holder is None:
         raise VTTError(f"the unit holding action `{action.name}` is gone.")
-    check_store_path(key, "action data path")
     st = _status_action_names(action)
     if st is None:
         return holder.write_var(f"{action.full_path}.{key}", value)
@@ -1581,6 +1757,8 @@ class ActionDataProxy:
 
 COOLDOWN_LEFT_KEY = "cooldown_left"
 COOLDOWN_STARTED_KEY = "cooldown_started"
+# Who used a zone's action (#338): its cooldown counts on that unit's turns.
+COOLDOWN_USER_KEY = "cooldown_user"
 COOLDOWN_WHENS = ("turn_start", "turn_end", "never")
 
 
@@ -1656,6 +1834,9 @@ def start_cooldown(match: "Match", action: "Action", actor_id: str,
     log = list(action_write(match, action, COOLDOWN_LEFT_KEY, left))
     log += action_write(match, action, COOLDOWN_STARTED_KEY,
                         match.turns_elapsed)
+    if zone_of_action(action) is not None:
+        # A zone's action (#338) counts down on its user's turns.
+        log += action_write(match, action, COOLDOWN_USER_KEY, actor_id)
     return log
 
 
@@ -1706,37 +1887,50 @@ def tick_cooldowns(match: "Match", unit_ids: List[str],
                 and e.mounted_on not in match.turn_order \
                 and e.mounted_on not in holders:
             holders.append(e.mounted_on)
+    # The zones' actions (#338) count on the turns of the unit that used
+    # them, wherever it stands now.
+    zone_acts: List[Tuple[str, "Action"]] = []
+    for mp in match.maps.values():
+        for zn in match.zones_with_actions(mp):
+            for acts in zone_action_list(match, zn).values():
+                for act in acts:
+                    user = action_value(match, act, COOLDOWN_USER_KEY, None)
+                    if user in holders:
+                        act.holder = user
+                        zone_acts.append((user, act))
     for hid in holders:
         e = match.entities.get(hid)
         if e is None:
             continue
-        for acts in discover_actions(e, rules).values():
-            for act in acts:
-                if hid not in match.entities:
-                    return log
-                left = cooldown_left(match, act)
-                if not left:
+        mine = [a for acts in discover_actions(e, rules).values()
+                for a in acts if zone_of_action(a) is None]
+        mine += [a for u, a in zone_acts if u == hid]
+        for act in mine:
+            if hid not in match.entities:
+                return log
+            left = cooldown_left(match, act)
+            if not left:
+                continue
+            started = action_value(match, act, COOLDOWN_STARTED_KEY,
+                                   None)
+            if when == "turn_start":
+                # The first own turn start after the use is the first of
+                # its n turns: it doesn't count (L65: counting it made
+                # `cooldown: n` block n - 1 turns, 1 none). The stamp
+                # goes once spent.
+                if started is not None:
+                    log += action_write(match, act, COOLDOWN_STARTED_KEY,
+                                        None)
                     continue
-                started = action_value(match, act, COOLDOWN_STARTED_KEY,
-                                       None)
-                if when == "turn_start":
-                    # The first own turn start after the use is the first of
-                    # its n turns: it doesn't count (L65: counting it made
-                    # `cooldown: n` block n - 1 turns, 1 none). The stamp
-                    # goes once spent.
-                    if started is not None:
-                        log += action_write(match, act, COOLDOWN_STARTED_KEY,
-                                            None)
-                        continue
-                elif started == match.turns_elapsed:
-                    continue
-                try:
-                    new = _cooldown_eval(match, src, hid, act,
-                                         {"cooldown_left": left},
-                                         "action_cooldown_tick_formula")
-                    log += action_write(match, act, COOLDOWN_LEFT_KEY, new)
-                except VTTError as ex:
-                    log.append(match.unit_tag(hid) + f"⚠️ {ex}")
+            elif started == match.turns_elapsed:
+                continue
+            try:
+                new = _cooldown_eval(match, src, hid, act,
+                                     {"cooldown_left": left},
+                                     "action_cooldown_tick_formula")
+                log += action_write(match, act, COOLDOWN_LEFT_KEY, new)
+            except VTTError as ex:
+                log.append(match.unit_tag(hid) + f"⚠️ {ex}")
     return log
 
 
@@ -2146,6 +2340,72 @@ class Coord:
         yield self.y
 
 
+class ZoneTarget(str):
+    """A `zone` / `zone_list` target (#311): the zone's name (so every zone
+    function takes it, a var stores it as text and a reply prints it) with
+    read-only attributes read live from the match: `.name`, `.cells`
+    ([x, y] lists, sorted), `.map`, `.def` (its definition, or None) and
+    `.owner` (#358). A zone deleted since reads as no cells."""
+
+    def __new__(cls, name: str, match: Any) -> "ZoneTarget":
+        obj = super().__new__(cls, name)
+        obj._m = match
+        return obj
+
+    def _zone(self) -> Optional[Dict[str, Any]]:
+        mp = self._m.zone_map(str(self))
+        return None if mp is None else mp.zones.get(str(self))
+
+    @property
+    def name(self) -> str:
+        return str(self)
+
+    @property
+    def cells(self) -> List[List[int]]:
+        z = self._zone()
+        return [[x, y] for x, y in sorted(z.get("cells") or ())] if z else []
+
+    @property
+    def map(self) -> Optional[str]:
+        mp = self._m.zone_map(str(self))
+        return mp.name if mp is not None else None
+
+    @property
+    def owner(self) -> Optional[str]:
+        return self._m.zone_owner(str(self))
+
+    def __getattr__(self, attr: str) -> Any:
+        # `def` is a Python keyword: `target.def` reads through here.
+        if attr == "def":
+            z = self._zone()
+            d = (z or {}).get("def")
+            return d if isinstance(d, str) and d else None
+        raise AttributeError(attr)
+
+    def store_value(self) -> str:
+        return str(self)
+
+    def __deepcopy__(self, memo: Any) -> "ZoneTarget":
+        return ZoneTarget(str(self), self._m)
+
+    def __copy__(self) -> "ZoneTarget":
+        return self
+
+    def __reduce__(self) -> Any:
+        return (str, (str(self),))
+
+
+def zone_targets(target_type: str, value: Any, match: Any) -> Any:
+    """A zone / zone_list target's names as ZoneTargets bound to `match`
+    (the runner binds them); anything else as it is."""
+    if target_type == "zone" and isinstance(value, str):
+        return ZoneTarget(str(value), match)
+    if target_type == "zone_list" and isinstance(value, list):
+        return [ZoneTarget(str(v), match) if isinstance(v, str) else v
+                for v in value]
+    return value
+
+
 class ArgsProxy:
     """Body-language binding over the GM-supplied args dict. Attribute
     access only — `args.amount` reads, `args.amount = ...` writes
@@ -2251,6 +2511,7 @@ def parse_target(
     map_of: Optional[Any] = None,
     directions: bool = False,
     select: Optional[Any] = None,
+    missing_zone: Optional[Any] = None,
 ) -> Tuple[Any, List[str]]:
     """Consume the leading tokens that constitute the target and
     return `(target_value, remaining_tokens)`. The remaining tokens
@@ -2298,6 +2559,13 @@ def parse_target(
             missing(eid, token)
         elif eid not in match.entities:
             raise NotFound(f"Entity '{eid}' not found.")
+
+    # `missing_zone(name)`: the same for a zone (#311).
+    def check_zone(name: str) -> None:
+        if missing_zone is not None:
+            missing_zone(name)
+        elif match.zone_map(name) is None:
+            raise NotFound(f"Zone '{name}' not found.")
 
     # `missing_corpse(cid)`: the same for a corpse (one the view hides).
     def check_corpse(cid: str) -> None:
@@ -2421,6 +2689,21 @@ def parse_target(
         cid = tokens[0]
         check_corpse(cid)
         return cid, list(tokens[1:])
+    if target_type == "zone":
+        if not tokens or "=" in tokens[0]:
+            raise VTTError("expected a zone name after the action name.")
+        check_zone(tokens[0])
+        return tokens[0], list(tokens[1:])
+    if target_type == "zone_list":
+        names: List[str] = []
+        i = 0
+        while i < len(tokens) and "=" not in tokens[i]:
+            check_zone(tokens[i])
+            names.append(tokens[i])
+            i += 1
+        if not names:
+            raise VTTError("zone_list target needs at least one zone name.")
+        return names, list(tokens[i:])
     # Should be unreachable given ALLOWED_TARGET_TYPES.
     raise VTTError(f"unknown target type `{target_type}`.")
 
@@ -2539,6 +2822,11 @@ def coerce_target(target_type: str, value: Any, match: "Match",
             raise NotFound(f"No corpse with id {v!r}.")
         return v
 
+    def _zid(v: Any) -> str:
+        if not isinstance(v, str) or match.zone_map(v) is None:
+            raise NotFound(f"No zone {v!r}.")
+        return str(v)
+
     def _many(each: Any, what: str) -> List[Any]:
         if not isinstance(value, (list, tuple)) or not value:
             raise VTTError(f"action `{name}` takes a non-empty list of "
@@ -2561,6 +2849,10 @@ def coerce_target(target_type: str, value: Any, match: "Match",
         return _cid(value)
     if target_type == "corpse_list":
         return _many(_cid, "corpse ids")
+    if target_type == "zone":
+        return _zid(value)
+    if target_type == "zone_list":
+        return _many(_zid, "zone names")
     return value
 
 
@@ -2668,6 +2960,8 @@ async def _run_action_impl(
     actor = match.entities.get(actor_id)
     if actor is None:
         raise NotFound(f"Action actor '{actor_id}' not found.")
+    # A zone target binds as a ZoneTarget (#311): the name, with `.cells`.
+    target = zone_targets(action.target_type, target, match)
 
     # Snapshot pre-state for transactional rollback on failure. The
     # match-history layer handles serialization; we just stash the
@@ -2905,6 +3199,8 @@ async def _run_action_impl(
         "incoming_of": _no_window,
         "redirect": _no_window,
         "this_action": ActionDataProxy(match, action),
+        # The zone granting the action (#338), else None.
+        "source_zone": zone_of_action(action),
     }
     if extra_bindings:
         bindings.update(extra_bindings)
@@ -3354,7 +3650,8 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
     hidden_text = str(match.rules.get("private_var_text", "?"))
 
     def is_unit(v: Any) -> bool:
-        return isinstance(v, str) and (v in match.entities
+        return isinstance(v, str) and not isinstance(v, ZoneTarget) \
+            and (v in match.entities
                                        or match.find_corpse(v) is not None)
 
     def unit_path(eid: str, path: str) -> str:
@@ -3387,6 +3684,8 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
         return text_of(cur)
 
     def text_of(v: Any) -> str:
+        if isinstance(v, ZoneTarget):
+            return str(v)
         if is_unit(v):
             return match.say_name(v)
         if isinstance(v, Coord):
@@ -3420,6 +3719,11 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
             return text_of(base)
         if isinstance(base, Coord):
             return str(getattr(base, rest, "")) if rest in ("x", "y", "map") else ""
+        if isinstance(base, ZoneTarget):
+            # `{target.name}`, `{target.map}`, `{target.owner}`.
+            v = getattr(base, rest, None) if rest in (
+                "name", "map", "owner", "def") else None
+            return "" if v is None else str(v)
         if isinstance(base, (list, tuple)):
             return ", ".join(unit_path(t, rest) if is_unit(t) else ""
                              for t in base)
@@ -3466,11 +3770,13 @@ def _restriction_refusal(action: Action, actor_id: str, target: Any,
                     ACTION_IMMUNE_FIELDS, match.action_immune_units(tid),
                     action.name, action.tags, actor_id, tid)]
 
-    corpse_target = action.target_type in ("corpse", "corpse_list")
+    corpse_target: Any = action.target_type in ("corpse", "corpse_list")
+    if action.target_type in ZONE_TARGET_TYPES:
+        corpse_target = "zone"
 
     def refusals(tid: str) -> Tuple[str, List[str]]:
         # (reason, lines): immunity first (units only), then the target tag
-        # filters (units and corpses).
+        # filters (units, corpses and zones).
         if not corpse_target:
             lines = immune_lines(tid)
             if lines:
@@ -3479,11 +3785,12 @@ def _restriction_refusal(action: Action, actor_id: str, target: Any,
                                   corpse_target)
         return ("target_tags", lines) if lines else ("", [])
 
-    if action.target_type in ("entity", "corpse") and isinstance(target, str):
+    if action.target_type in ("entity", "corpse", "zone") \
+            and isinstance(target, str):
         reason, lines = refusals(target)
         if lines:
             return reason, "\n".join(lines), target, []
-    elif action.target_type in ("entity_list", "corpse_list") \
+    elif action.target_type in ("entity_list", "corpse_list", "zone_list") \
             and isinstance(target, list):
         kept: List[Any] = []
         dropped: List[str] = []
@@ -3641,7 +3948,10 @@ def target_condition_ok(action: Action, actor_id: str, tid: Any,
                     extras={"target": tid, "actor": actor_id,
                             "action_name": action.name,
                             "action_tags": list(action.tags)}),
-            attr_bindings={"this_action": ActionDataProxy(match, action)})
+            # A zone target's `.cells` / `.name` read by attribute (#311).
+            attr_bindings={"this_action": ActionDataProxy(match, action),
+                           **({"target": tid} if isinstance(tid, ZoneTarget)
+                              else {})})
         return bool(ok), ""
     except Exception as ex:      # noqa: BLE001 - reported, not raised
         return False, str(ex)
@@ -3682,13 +3992,13 @@ def _target_condition_refusal(action: Action, actor_id: str, target: Any,
     # A location target is judged too (#540: `fits_at(self, target)` on a
     # teleport), `target` bound to the cell.
     if action.target_type not in ("entity", "entity_list", "location",
-                                  "location_list"):
+                                  "location_list", "zone", "zone_list"):
         return None
 
     def line(tid: Any, err: str) -> str:
         return target_condition_text(action, actor_id, match, tid,
                                      err) + "."
-    if action.target_type in ("entity", "location") \
+    if action.target_type in ("entity", "location", "zone") \
             and not isinstance(target, list):
         ok, err = target_condition_ok(action, actor_id, target, match)
         return None if ok else ("target_condition", line(target, err),
@@ -3727,7 +4037,12 @@ def _target_tag_lines(action: Action, actor_id: str, tid: str,
     if action.target_requires_tags is None and \
             action.target_refuses_tags is None:
         return []
-    if corpse:
+    if corpse == "zone":
+        # A zone target (#311): its tags, its definition's included.
+        if match.zone_map(tid) is None:
+            return []
+        tags = match.zone_tags(tid)
+    elif corpse:
         loc = match.find_corpse(tid)
         tags = match.corpse_tags(loc[2]) if loc and isinstance(loc[2], dict) \
             else []
