@@ -953,7 +953,13 @@ visibility formula or note that writes fails as a formula error there:
 a player's `!action list` once ran a writing `!func` and made undo steps
 and journal entries in their name. Discord board refreshes, roster boards
 and GUI redraws hold READ_ONLY_EVAL too (L70: a look condition's write
-landed after the command's commit).
+landed after the command's commit). Every EXPRESSION formula reads only
+(L67, user call): `FormulaEngine.eval_expression` runs under
+READ_ONLY_EVAL (value `formula.EXPRESSION_READ`, its own refusal text)
+unless the caller passes `writes=True` (the engine's own call of a
+writer, `!status counter`); conditions, rule formulas, looks, watcher
+conditions and what a `!func` they call would write are refused there.
+`!eval` runs a program and still writes.
 
 **Identifier surfaces** resolved at runtime: `_ALLOWED_FUNCS` (pure helpers),
 `_MATCH_FUNC_NAMES` (match-bound), `HOOK_CONTEXT_NAMES` (bindings a fire site
@@ -1901,7 +1907,9 @@ hardcodes**.
   `args.<key>` / `get(args, k)` (a missing key reads None;
   `eval_program(attr_roots=)`), so a match-level body names a unit with
   `entity[args.unit]`; a match-level body naming `self` is stored with a
-  ⚠️ (`schedule_self_note`: it fails when it runs) (1332).
+  ⚠️ (`schedule_self_note`: it fails when it runs) (1332). A unit's turn
+  schedules travel with `!ent transfer` / `transfer_entity` (copy_entity's
+  move; a name the destination holds is minted anew; 1402).
 
 ### 7.3 Turns, rounds and ATB
 
@@ -2322,7 +2330,9 @@ hardcodes**.
   ones and, on a despawn, ends the others (`end_sourced_statuses`,
   removed_by `source`); a death ends them in `_process_death_one` after
   its guard (the pairs taken before the removal), a destroyed part in
-  `_process_part_death`. A revive brings nothing back.
+  `_process_part_death`. A revive brings nothing back. A status applied
+  with a source already lost (a destroyed body part as `source=`) ends at
+  once under remove (`apply_status`, 1401).
 - **Ticks on the applier's clock** (#310, 1260): tick_when
   `source_turn_start` / `source_turn_end` (`SOURCE_TICK_WHENS`, a
   definition or level entry). `fire_status_tick` at a turn phase adds a
@@ -2838,7 +2848,9 @@ hardcodes**.
   sweep whose every inner command is player-available downgrades to `all`
   (`_foreach_read_only`, default-deny: aliases, `$` in the command position,
   self-dispatching commands and elevated args keep it gated). A non-host's
-  sweep skips units their POV can't see (486-490, 557-558, 564-565).
+  sweep skips units their POV can't see, and so does a host's in a
+  channel with a team view unless pov_host_names_hidden (1402)
+  (486-490, 557-558, 564-565).
 - **`!find`** selectors: `var<op>value`, `status:`, `group:`, `action:`,
   `map:`, `near:<eid>:<r>` (a unit the query POV can't see reads as
   missing; only its map), `within:<x>:<y>:<r>` (on one map, §7.8), a
@@ -3544,7 +3556,16 @@ hardcodes**.
   (x,y)", a GM's own source text; nothing for a host's `command`) and
   `{killed_by}` ("Hero's fireball", "burn", "Hero"; the default line
   `died (Hero's fireball)`). on_death, on_kill and on_part_destroyed bind
-  `death_cause` (the raw source). Message and log conditionals nest
+  `death_cause` (the raw source). A cause a team view can't see (a status
+hidden from it on the dying unit, a zone or tile it can't see, an action
+of an actor it can't see; `Match.cause_hidden_teams`) reads `…` there
+(`Hero's …`, `someone's …`; V35): the pieces are `view_piece`s, the `…`
+one `only=True` (`VIEW_PIECE_ONLY`: not for a channel without a team
+view), and a packet line's `{source}` is left out the same way
+(`damage._source_text`). A kill a death's hooks make outside any action
+(and a dealer-less packet there) is credited to that death's killer
+(`logic.DEATH_KILLER`, set around the death's pipeline and its riders'
+and carried maps' handling; L71). Message and log conditionals nest
   (`_MSG_COND_RE` / `_TMPL_COND_RE` read the innermost first).
 - **Death** (`_process_death`): `death_result` (corpse / delete, per-unit
   `__death_result`); a corpse is a record in its map's corpse store
@@ -4013,6 +4034,9 @@ hardcodes**.
   All through `Match._visibility_visible`; `entity_visible_to` etc. Your own
   team's units (root body's team) are always visible to you while
   `pov_own_team_visible` is on (`own_team_unit`).
+- **Own corpses** (V39): `corpse_visible_to` shows a corpse whose team
+  (at death) is the view's while `pov_own_team_visible` is on, past fog
+  and corpse_visibility_condition.
 - **Fog** (per map: the `fog` map var, `!match fog on|off [map=]`, §7.8;
   `Match.fog_on(mp)`): a team sees
   the union of cells within each alive member's `fog_vision_radius` var
@@ -4508,7 +4532,11 @@ hardcodes**.
   trash under `deleted_matches/` (`_match_trash_keep`, the rerun trash's
   pattern; `!server wipe undo` ignores it), in memory with persistence
   off. `!match trash` (a player read) lists them newest first, numbering
-  copies of one id; `!match restore <id> [n]` (its owner or an
+  copies of one id; kept copies (deleted and rerun matches) count toward
+  the server's own limit (`Storage.kept_usage`, user call X30): a commit or
+  a template save needing room cuts the oldest first (`_room_by_kept`),
+  `!server storage` lists them, and a copy that can't fit isn't kept
+  (1403); `!match restore <id> [n]` (its owner or an
   administrator) brings one back unbound (user call), refused while an id
   is taken or its system is gone. Kept copies (deleted and rerun matches)
   go through `Storage.keep_trash_copy`: compact JSON, counted in the
@@ -4918,6 +4946,9 @@ hardcodes**.
   match is replaced after the run and kept 24 h (`reruns/` in the server
   trash, memory without persistence): `!match rerun undo` restores its
   state and journal. The rerun is no undo step (`_RERUN_FRESH`).
+  A var-name rule (VAR_NAME_RULES, MAP_VAR_NAME_RULES) whose value
+  differs from the one the journal's starting system chain recorded is
+  named in a ⚠️ (`_rerun_var_name_changes`, 1402).
   `_rerun_handover`: the new history numbers on from the old sequence and
   the journal files are rewritten (a reused sequence or segment number
   read or appended to the old match's files).
@@ -5798,6 +5829,12 @@ lists what isn't built; 1093-1122).
   under it (`COMMAND_USER`), so the action's log entries name who started
   it whoever's answer closed the window (L57, 1249). `!as channel <key>`
   (CLI / harness) types into another channel.
+- **Forecast line** (W28, 1403): under a before window's heading, per
+  unit whose `incoming` copy holds a forecast (damage_taken /
+  healing_received), `reaction_window_incoming_format` (default `{name}:
+  {incoming} if nobody reacts.`; {damage}, {healing}, {incoming}; empty =
+  none), tagged as about the unit (`reactions._incoming_lines`, in
+  `_open` and `window_text`).
 - **Resolution** (`_advance`, phases before -> before_run -> body ->
   after_open -> after -> after_run -> done, so a paused step resumes
   where it stopped; `_drive` runs the stack, then the queue): picks

@@ -23,7 +23,7 @@ from logic import (TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_K
 from logic import STATUS_DURATION_MODES, STATUS_TICK_WHENS, STATUS_LAYERS_KEY, status_layers_of, TRANSFORM_STATUS_FLAGS, STATUS_SOURCE_LOST_MODES, SOURCE_TICK_WHENS, TRANSFORM_MODE_KEY, glyph_problem
 from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY_FOLDER_DEPTH,
                    folder_within)
-from logic import VIEW_PIECE_RE, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
+from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
 from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
@@ -7499,7 +7499,8 @@ async def _owner_storage(ctx, args: List[str], mgr: MatchManager):
         if not valid_id(key):
             raise VTTError(f"`{key}` isn't a server key.")
         return await ctx.send(
-            f"Server `{key}`: {fmt_bytes(st.server_usage(key))} of "
+            f"Server `{key}`: "
+            f"{fmt_bytes(st.server_usage(key) + st.kept_usage(key))} of "
             f"{fmt_bytes(st.server_limit(key))}.")
     lines = [f"**Total:** {fmt_bytes(st.global_usage())} of "
              f"{fmt_bytes(st.global_limit())} "
@@ -7511,7 +7512,8 @@ async def _owner_storage(ctx, args: List[str], mgr: MatchManager):
             names[key] = st.label_on_disk(key) or key
         label = f"**{names[key]}** (`{key}`)" if key in names and names[key] != key \
             else f"`{key}`"
-        lines.append(f"- {label}: {fmt_bytes(st.server_usage(key))} of "
+        lines.append(f"- {label}: "
+                     f"{fmt_bytes(st.server_usage(key) + st.kept_usage(key))} of "
                      f"{fmt_bytes(st.server_limit(key))}")
     return await ctx.send("\n".join(lines))
 
@@ -7683,7 +7685,8 @@ async def server_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                   "is no storage use to show.")
         parts = st.server_breakdown(mgr.guild_key)
         shown = parts[:_STORAGE_ROWS]
-        lines = [f"This server uses {fmt_bytes(st.server_usage(mgr.guild_key))} "
+        used = st.server_usage(mgr.guild_key) + st.kept_usage(mgr.guild_key)
+        lines = [f"This server uses {fmt_bytes(used)} "
                  f"of its {fmt_bytes(st.server_limit(mgr.guild_key))} storage "
                  f"limit."]
         lines += [f"- {label}: {fmt_bytes(n)}" for label, n in shown]
@@ -12356,6 +12359,27 @@ def _rerun_kept(mgr: MatchManager, mid: str
         return None, None
 
 
+def _rerun_var_name_changes(mgr: MatchManager, sysname: str,
+                            chain: Any) -> List[str]:
+    """The var-name rules (VAR_NAME_RULES, MAP_VAR_NAME_RULES) whose value
+    the system chain recorded when the journal began differs from the one
+    `sysname` gives now, each as `rule old -> new`."""
+    from logic import VAR_NAME_RULES, MAP_VAR_NAME_RULES, RULES_REGISTRY
+    if not isinstance(chain, dict) or sysname not in mgr.systems:
+        return []
+    out: List[str] = []
+    for rule in tuple(VAR_NAME_RULES) + tuple(MAP_VAR_NAME_RULES):
+        then = RULES_REGISTRY[rule]["default"]
+        for sd in chain.values():        # root first: the nearest wins
+            own = (sd.get("settings") or {}) if isinstance(sd, dict) else {}
+            if rule in own:
+                then = own[rule]
+        now = mgr.system_value(mgr.systems[sysname], rule)
+        if not same_value(then, now):
+            out.append(f"`{rule}` `{then}` → `{now}`")
+    return out
+
+
 async def _match_rerun(ctx: ReplyContext, args: List[str],
                        mgr: MatchManager):
     """`!match rerun [<id>]` / `!match rerun undo [<id>]` (W19)."""
@@ -12413,6 +12437,7 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
             int(mp0.get("height") or mp0.get("grid_height"))
     except (TypeError, ValueError):
         w, h = m.get_map().grid_width, m.get_map().grid_height
+    renamed = _rerun_var_name_changes(mgr, sysname, start.get("systems"))
     # The old match steps aside while the new one runs under its id.
     old = mgr.matches.pop(mid)
     refused: List[str] = []
@@ -12501,6 +12526,11 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
                     f"and its journal ({ran} command(s))")
     out = [f"🔁 Rebuilt `{mid}` from system `{sysname}` and ran {ran} "
            f"journal command{'s' if ran != 1 else ''} again."]
+    if renamed:
+        out.append("⚠️ Var-name rules changed since the journal began, so "
+                   "its commands now name vars the units hold under other "
+                   "names: " + ", ".join(renamed) + ". A command naming the "
+                   "old var writes a new var of that name.")
     if refused:
         out.append(f"⚠️ {len(refused)} command{'s' if len(refused) != 1 else ''} "
                    f"now refuse{'s' if len(refused) == 1 else ''}:")
@@ -19036,9 +19066,11 @@ def _filter_unit_lines_now(text: str, ctx: ReplyContext,
             vpov = _view_pov(ctx, m, []) if m is not None else None
 
             def _piece(mo: Any) -> str:
-                if vpov is None:
-                    return mo.group(3)
                 teams = [t for t in mo.group(2).split(STATUS_HIDE_SEP) if t]
+                if vpov is None:
+                    # V35: a piece for some views only (the text a hidden
+                    # cause leaves) isn't an omniscient channel's.
+                    return "" if VIEW_PIECE_ONLY in teams else mo.group(3)
                 return mo.group(3) if str(vpov) in teams else ""
             line = VIEW_PIECE_RE.sub(_piece, line)
         if DICE_ROLL_RE.search(line):
@@ -23783,8 +23815,12 @@ async def _foreach_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         scope, sel_tokens = sel_tokens[0].lower(), sel_tokens[1:]
     # A non-host's sweep (only reachable when every inner command is
     # read-only) sees what `!find` would: $id/$x/$y would otherwise hand
-    # out hidden units' positions. A host's sweep acts on the real board.
-    pov = None if _acts_as_host(ctx, m) else _query_pov(ctx, m)
+    # out hidden units' positions. A host's sweep in a channel with a team
+    # view (one players read) skips them too, unless pov_host_names_hidden
+    # lets a host act with hidden units there; elsewhere it acts on the
+    # real board.
+    pov = (None if _acts_as_host(ctx, m) and _host_names_hidden(ctx, m)
+           else _query_pov(ctx, m))
     if any(_is_cells_word(t) for t in sel_tokens):
         return await _foreach_cells(ctx, mgr, m, scope, sel_tokens,
                                     commands, pov)
@@ -31646,7 +31682,8 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             with _quiet_status_lines(m, (eid, sname)):
                 new = FormulaEngine(m).eval_expression(
                     f"{prim}('{eid}', '{sname}', {value}, '{field}')",
-                    EvalCtx(this=m.current_entity_id(), target=eid))
+                    EvalCtx(this=m.current_entity_id(), target=eid),
+                    writes=True)
         except FormulaError as ex:
             return await ctx.send(f"❌ {ex}")
         e = m.entities.get(eid)

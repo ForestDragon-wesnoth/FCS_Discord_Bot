@@ -818,6 +818,8 @@ def window_text(m: Any, ex: Dict[str, Any]) -> List[str]:
           and pt.get("by") else "")
     lines = [f"⏳ Reactions to {_action_line(m, ex)}{by} ("
              f"{'before' if phase == 'before' else 'after'} it resolves):"]
+    if phase == "before":
+        lines += _incoming_lines(m, ex)
     for p in ex.get("picks") or []:
         if p.get("phase") != phase:
             continue
@@ -831,6 +833,38 @@ def window_text(m: Any, ex: Dict[str, Any]) -> List[str]:
         lines.append("Nobody is still to answer.")
     lines.append("A host closes the window with `!react skip`.")
     return lines
+
+
+def _incoming_lines(m: Any, ex: Dict[str, Any]) -> List[str]:
+    """W28: per unit the `prepare` forecast damage or healing on, what it
+    takes if nobody reacts (reaction_window_incoming_format), from its
+    incoming copy as it stands; each line tagged as about that unit."""
+    from damage import amounts_text, kind_info
+    fmt = str(m.rules.get("reaction_window_incoming_format", "") or "")
+    if not fmt.strip():
+        return []
+    out: List[str] = []
+    for uid, copy_ in (ex.get("incoming") or {}).items():
+        if not uid or not isinstance(copy_, dict):
+            continue
+        bits: Dict[str, str] = {}
+        for kind in ("damage", "healing"):
+            taken = copy_.get(kind_info(kind)["taken"])
+            if isinstance(taken, dict) and taken:
+                bits[kind] = amounts_text(m, kind, taken)
+        if not bits:
+            continue
+        e = m.entities.get(uid)
+        line = m.render_unit_message(
+            fmt, uid, _name(m, uid), e.x if e else "", e.y if e else "",
+            e.vars if e else {}, extra={
+                "damage": bits.get("damage", ""),
+                "healing": bits.get("healing", ""),
+                "incoming": " and ".join(
+                    bits[k] for k in ("damage", "healing") if k in bits)})
+        if line.strip():
+            out.append(m.unit_tag(uid) + line)
+    return out
 
 
 # ----------------------------------------------------------------------
@@ -1366,7 +1400,8 @@ def _open(env: _Env, seq: int, phase: str) -> bool:
     if not waiting(ex):
         env.out += notes + lines
         return False
-    window = notes + [_head(m, ex)] + lines + [_FOOT]
+    window = notes + [_head(m, ex)] + (
+        _incoming_lines(m, ex) if phase == "before" else []) + lines + [_FOOT]
     if env.inline:
         raise ReactPointNeeded(jcopy(ex), window)
     env.window = window

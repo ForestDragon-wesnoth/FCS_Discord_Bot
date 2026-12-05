@@ -1222,7 +1222,7 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
         info["raw"]: dict(result["raw"]),
         "components": components_text(m, kind, result["components"]),
         first: (m.say_name(dealer) if dealer is not None else ""),
-        "source": result["source"] or "",
+        "source": _source_text(m, result, e.id),
     }
     if "breakdown" in fmt:
         fmt = _fill_breakdown(m, kind, result, fmt, e, extra)
@@ -1230,6 +1230,20 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
                                  part_of=e.part_of or "", extra=extra)
     result["line"] = text
     m.surface_log([m.unit_tag(e.id) + text])
+
+
+def _source_text(m: Any, result: Dict[str, Any], about: str) -> str:
+    """A packet line's {source}, left out for the views the source is
+    hidden from (V35: a hidden status, zone, tile or actor)."""
+    from logic import view_piece
+    src = result.get("source") or ""
+    if not src:
+        return ""
+    hidden = m.cause_hidden_teams(src, about, result.get("dealer"))
+    if not hidden:
+        return src
+    return view_piece(m.id, [t for t in m._line_teams() if t not in hidden],
+                      src)
 
 
 def _fill_breakdown(m: Any, kind: str, result: Dict[str, Any], fmt: str,

@@ -4313,6 +4313,9 @@ ARG_SAFE_FUNC_NAMES: "frozenset[str]" = frozenset(_ALLOWED_FUNCS) | ARG_SAFE_MAT
 # Set by the command runner to the command's name; "" = no guard.
 READ_ONLY_EVAL: "contextvars.ContextVar[str]" = contextvars.ContextVar(
     "READ_ONLY_EVAL", default="")
+# READ_ONLY_EVAL's value while an expression formula runs (L67: a
+# condition, a rule's formula, a look reads; its writes are refused).
+EXPRESSION_READ = "\x00expression"
 # Mutating only through what they call (a `!func`, a lambda), and those
 # calls are guarded themselves.
 _READ_GUARD_FREE = frozenset({"map_with", "filter_with", "sort_by"})
@@ -4344,6 +4347,12 @@ def _read_only_namespace(ns: Dict[str, Any], why: str) -> None:
     entity / match var writers, with one refusing the call (READ_ONLY_EVAL)."""
     def refusing(name: str, fn: Any = None) -> Any:
         def _refused(*_a: Any, **_k: Any) -> Any:
+            if why == EXPRESSION_READ:
+                raise FormulaError(
+                    f"{name} changes the match, and this formula is an "
+                    f"expression (a condition, a rule's formula, a look), "
+                    f"which only reads; a change belongs in a program (an "
+                    f"action, a passive, a watcher's effect, a hook).")
             raise FormulaError(
                 f"{name} changes the match, and this formula runs inside a "
                 f"read (`!{why}`), which changes nothing.")
@@ -14443,10 +14452,25 @@ class FormulaEngine:
 
     def eval_expression(self, src: str, ctx: EvalCtx, *,
                         attr_bindings: Optional[Dict[str, Any]] = None,
+                        writes: bool = False,
                         ) -> Any:
         """Evaluate an expression. `attr_bindings` binds names read by
         attribute (`source.cooldown`): a reaction's condition reads its
-        container as its halves do (Y7)."""
+        container as its halves do (Y7). An expression only reads (L67):
+        a function that changes the match, a var write, and everything a
+        `!func` it calls would change are refused (READ_ONLY_EVAL), unless
+        `writes` (the engine's own calls of a writer, a host's command
+        built on one)."""
+        if writes or READ_ONLY_EVAL.get():
+            return self._eval_expression(src, ctx, attr_bindings)
+        token = READ_ONLY_EVAL.set(EXPRESSION_READ)
+        try:
+            return self._eval_expression(src, ctx, attr_bindings)
+        finally:
+            READ_ONLY_EVAL.reset(token)
+
+    def _eval_expression(self, src: str, ctx: EvalCtx,
+                         attr_bindings: Optional[Dict[str, Any]]) -> Any:
         # Fresh per-evaluation accounting so the !eval / passive-runner
         # caller sees only what THIS formula touched. eval_expression /
         # eval_program are the two entry points, so resetting here (vs.

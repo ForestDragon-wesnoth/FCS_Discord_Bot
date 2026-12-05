@@ -1105,9 +1105,18 @@ def resolve_unit_choice(line: str, shown: Any) -> str:
     return rest
 
 
-def view_piece(match_id: str, teams: Any, text: str) -> str:
+# A VIEW_PIECE_RE teams entry: the piece is for the named teams' views
+# only, not for a channel without a team view (V35's text for the views a
+# death's cause is hidden from).
+VIEW_PIECE_ONLY = "\u0001only"
+
+
+def view_piece(match_id: str, teams: Any, text: str,
+               only: bool = False) -> str:
     """`text` marked as read only by channels without a team view and the
-    views of `teams` (VIEW_PIECE_RE)."""
+    views of `teams` (VIEW_PIECE_RE); with `only`, by those views alone."""
+    if only:
+        teams = [VIEW_PIECE_ONLY] + [t for t in teams if t]
     # say() name markers inside stay whole (the filter resolves them
     # before it reads the piece); the rest loses the marker characters.
     parts, last = [], 0
@@ -2075,6 +2084,12 @@ PACKET_WRITE: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = (
     contextvars.ContextVar("vtt_packet_write", default=None))
 PACKET_KILLER: "contextvars.ContextVar[Optional[Tuple[Any, ...]]]" = (
     contextvars.ContextVar("vtt_packet_killer", default=None))
+# (match id, killer id) while a death's pipeline runs (its on_death and
+# the rest): a kill its hooks make outside any action and outside a damage
+# packet of their own is credited to that death's killer (L71), so a chain
+# set off by the hero's blow is the hero's.
+DEATH_KILLER: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = (
+    contextvars.ContextVar("vtt_death_killer", default=None))
 # One top-level command's memo of which units hold anything private
 # (privacy_applies), per match: a `!foreach` of `$()` reads scans each unit
 # once, not once per line (X21). write_var / remove_var drop the written
@@ -5093,7 +5108,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "roster (!list / !state / !turn) and in queries — even where fog "
             "or entity_visibility_condition would hide them (a body part "
             "counts as its root body's team). A passenger inside a vehicle "
-            "(a hidden rider) is listed but not drawn: it's inside. Off: a "
+            "(a hidden rider) is listed but not drawn: it's inside. Its "
+            "own units' corpses show too (the team the unit held when it "
+            "died), past fog and corpse_visibility_condition. Off: a "
             "team's own units follow fog and the condition like anyone "
             "else's (write the condition with `entity[self].team == "
             "pov_team or ...` to exempt them selectively)."
@@ -6722,6 +6739,24 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "this, or has nothing available left. Limits across windows "
             "(once per round, once until the unit's next turn) go in a "
             "reaction's condition with reactions_used()."
+        ),
+    },
+    "reaction_window_incoming_format": {
+        "default": "{name}: {incoming} if nobody reacts.",
+        "schema": {"type": "str"},
+        "desc": (
+            "The line under a reaction window's heading for each unit the "
+            "action's `prepare` forecast damage or healing on (a "
+            "damage_forecast / healing_forecast it made): what the unit "
+            "takes if nobody reacts, from its `incoming` copy (a before "
+            "half that changes incoming.damage_taken changes it). "
+            "Placeholders: the unit message ones ({name} as each view "
+            "sees the unit), {damage} (`18 damage`, `18 damage and 5 "
+            "stamina damage`; empty without a damage forecast), {healing} "
+            "(`5 healing`; empty without one) and {incoming} (both, joined "
+            "with `and`); `{?damage?}...{/?}` keeps text only with a "
+            "damage forecast. A line about a unit the channel's view can't "
+            "see is left out. Empty = no line."
         ),
     },
     "reaction_tiebreak": {
@@ -23585,9 +23620,6 @@ class Match:
         if pov_team is None:
             return True
         mp = mp or self.get_map()
-        if not any(self._fog_terrain_visible(pov_team, cx, cy, mp)
-                   for cx, cy in self.corpse_cells(x, y, corpse, mp)):
-            return False
         team_var = str(self.rules.get("team_var", "team"))
         corpse_team = ""
         ent = corpse.get("entity") if isinstance(corpse, dict) else None
@@ -23595,6 +23627,14 @@ class Match:
             cv = ent.get("vars", {})
             if isinstance(cv, dict):
                 corpse_team = str(cv.get(team_var, "") or "")
+        # A team's own fallen keep showing to it, as its living units do
+        # under pov_own_team_visible (V39).
+        if corpse_team and corpse_team == str(pov_team) and bool(
+                self.rules.get("pov_own_team_visible", True)):
+            return True
+        if not any(self._fog_terrain_visible(pov_team, cx, cy, mp)
+                   for cx, cy in self.corpse_cells(x, y, corpse, mp)):
+            return False
         return self._visibility_visible(
             "corpse_visibility_condition", pov_team,
             extras={"corpse_team": corpse_team, "tile_x": x, "tile_y": y,
@@ -29036,6 +29076,13 @@ class Match:
             del e.status[other]
             log = log + self._emit_status_diff(eid, other, ob, None,
                                                removed_by="removes")
+        # A source already lost (a destroyed body part named as source=)
+        # can't be lost again later: a status that ends with its source
+        # ends now (removed_by `source`).
+        if eid in self.entities and name in e.status and \
+                source is not None and self.status_source_lost(
+                    e.status[name]):
+            log = log + self.end_sourced_statuses([(eid, name)])
         return warns + log
 
     def dispel_statuses(self, eid: str, token: Any,
@@ -31517,12 +31564,24 @@ class Match:
                 # corpse.
                 killer = cur[2]
                 source = cur[3] if len(cur) > 3 else None
-                return killer, (source if isinstance(source, str)
-                                and source else None)
+                source = (source if isinstance(source, str)
+                          and source else None)
+                if killer is not None:
+                    return killer, source
+                # A packet with no dealer (a passive's own deal_damage)
+                # inside another death's hooks: that death's killer (L71).
+                chain = DEATH_KILLER.get()
+                if chain is not None and chain[0] == self.id \
+                        and chain[1] != eid:
+                    return chain[1], source
+                return None, source
         from action import ACTION_ORIGIN as _ORIGIN
         origin = _ORIGIN.get()
         if origin and origin[0] != eid and origin[0] in self.entities:
             return origin[0], f"action:{origin[1]}"
+        chain = DEATH_KILLER.get()
+        if chain is not None and chain[0] == self.id and chain[1] != eid:
+            return chain[1], None
         return None, None
 
     def packet_killer(self, eid: str) -> Optional[str]:
@@ -31572,7 +31631,63 @@ class Match:
         name = self.say_name(killer) if killer else ""
         killed_by = (f"{name}'s {cause}" if name and cause
                      else name or cause)
+        hidden = self.cause_hidden_teams(source, eid, killer) if cause \
+            else []
+        if hidden:
+            # V35: a view the cause is hidden from reads `…` in its place
+            # (`someone's …` for a killer it can't see either).
+            seeing = [t for t in self._line_teams() if t not in hidden]
+            cause_p = view_piece(self.id, seeing, cause)
+            if name:
+                killed_by = (name + view_piece(self.id, seeing,
+                                               f"'s {cause}")
+                             + view_piece(self.id, hidden, "'s …",
+                                          only=True))
+            else:
+                killed_by = cause_p + view_piece(self.id, hidden, "…",
+                                                 only=True)
+            cause = cause_p
         return {"killer": name, "cause": cause, "killed_by": killed_by}
+
+    def cause_hidden_teams(self, source: Any, about: Optional[str],
+                           killer: Optional[str] = None) -> List[str]:
+        """The team views (of _line_teams) a packet or death source can't be
+        shown to (V35): a status the views can't see on unit `about`, a
+        zone or a tile they can't see, an action of an actor (`killer`,
+        else the action's holder) they can't see. Other sources show."""
+        if not isinstance(source, str) or ":" not in source:
+            return []
+        kind, _, rest = source.partition(":")
+        teams = self._line_teams()
+        if kind == "status" and rest:
+            e = self.entities.get(about) if about else None
+            inst = e.status.get(rest) if e is not None else None
+            if inst is None:
+                return []
+            return [t for t in teams if not self.status_visible_to(
+                rest, inst, t, eid=about)]
+        if kind == "zone" and rest:
+            if self.zone_map(rest) is None:
+                return []
+            return [t for t in teams if not self.zone_visible_to(rest, t)]
+        if kind == "tile" and rest:
+            mname, _, cell = rest.rpartition(":")
+            try:
+                tx, ty = (int(v) for v in cell.split(","))
+            except ValueError:
+                return []
+            mp = self.maps.get(mname) if mname else None
+            if mname and mp is None:
+                return []
+            return [t for t in teams
+                    if not self.tile_visible_to(tx, ty, t, mp)]
+        if kind == "action":
+            actor = killer or rest.partition(".")[0]
+            if actor not in self.entities:
+                return []
+            return [t for t in teams
+                    if not self.entity_visible_to(actor, t)]
+        return []
 
     def _process_death(self, entity_id: str) -> List[str]:
         """Run the death pipeline for `entity_id` (_process_death_one), then,
@@ -31670,6 +31785,8 @@ class Match:
         line_extra = self.death_line_extra(entity_id)
         self._death_processing += 1
         self._dying_ids.add(entity_id)
+        chain_tok = (DEATH_KILLER.set((self.id, killer))
+                     if killer is not None else None)
         try:
             log = self.fire_hook("on_death", target_ids=[entity_id],
                                  extras={"killer": killer,
@@ -31728,18 +31845,27 @@ class Match:
         finally:
             self._death_processing = max(0, self._death_processing - 1)
             self._dying_ids.discard(entity_id)
-        log.extend(self.end_sourced_statuses(lost_pairs))
-        # Its riders, then the occupants of the maps it carried. Outside
-        # the death guard, so a death effect that kills a rider or an
-        # occupant (or a unit near it) runs that death.
-        log.extend(self._mount_vehicle_died(entity_id, dead_vars, dead_box,
-                                            dead_map))
-        for pid, pvars, pbox, pmap in dead_vehicles:
-            log.extend(self._mount_vehicle_died(pid, pvars, pbox, pmap))
-        log.extend(self._map_vehicle_died(entity_id, dead_vars, dead_box,
-                                          dead_map))
-        # An aura it anchored went with it or froze (#136).
-        log.extend(self.sync_zone_grants())
+            if chain_tok is not None:
+                DEATH_KILLER.reset(chain_tok)
+        chain_tok = (DEATH_KILLER.set((self.id, killer))
+                     if killer is not None else None)
+        try:
+            log.extend(self.end_sourced_statuses(lost_pairs))
+            # Its riders, then the occupants of the maps it carried.
+            # Outside the death guard, so a death effect that kills a rider
+            # or an occupant (or a unit near it) runs that death, credited
+            # to this death's killer (L71).
+            log.extend(self._mount_vehicle_died(entity_id, dead_vars,
+                                                dead_box, dead_map))
+            for pid, pvars, pbox, pmap in dead_vehicles:
+                log.extend(self._mount_vehicle_died(pid, pvars, pbox, pmap))
+            log.extend(self._map_vehicle_died(entity_id, dead_vars,
+                                              dead_box, dead_map))
+            # An aura it anchored went with it or froze (#136).
+            log.extend(self.sync_zone_grants())
+        finally:
+            if chain_tok is not None:
+                DEATH_KILLER.reset(chain_tok)
         # The killer's on_kill (#387), once the death has run its course:
         # not for a killer gone by now or one that killed itself.
         if killer is not None and killer != entity_id \
@@ -41099,6 +41225,11 @@ class MatchManager:
             _rollback_match(dest, self, pre_dest)
             raise
         if move:
+            # Its turn schedules (schedule_on) travel with it: they count
+            # its own turns, which go on in the destination.
+            carried = [jcopy(sc) for sc in src.scheduled
+                       if sc.get("kind") == "turn" and sc.get("eid") in idmap
+                       and sc.get("eid") in order]
             before = src.find_corpse(eid)
             for oid in reversed(order):  # children first
                 if oid in src.entities:
@@ -41109,6 +41240,13 @@ class MatchManager:
                 log.append(f"💀 `{eid}` died as it left **{src.name}**; "
                            f"it was not transferred.")
                 return None, log
+            taken_names = {sc.get("name") for sc in dest.scheduled}
+            for sc in carried:
+                sc["eid"] = idmap[sc["eid"]]
+                if sc.get("name") in taken_names:
+                    sc["name"] = dest._mint_schedule_name()
+                taken_names.add(sc["name"])
+                dest.scheduled.append(sc)
         new_ids = {idmap[o] for o in order if idmap.get(o) in dest.entities}
         if new_ids:
             log.extend(dest.sync_zone_grants(new_ids))

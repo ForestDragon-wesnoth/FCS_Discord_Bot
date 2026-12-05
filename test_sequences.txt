@@ -52885,7 +52885,7 @@ SCENARIO 1378 — Death lines name what killed: actions, a body's own write, sta
 !match bind pov=red
 !system set default pov_host_names_hidden true
 !action hero sneak boss
-?? 💀 **Boss** (`boss`) died (someone's sneak).
+?? 💀 **Boss** (`boss`) died (someone's …).
 ?! Hero
 
 Expected: on_death binds `killer` and the new `death_cause` (the raw
@@ -52898,7 +52898,7 @@ applied kills g3 at its turn start "(Hero's burn)". A destroyed body part
 (the 2x2 boss's arm) names its killer too. on_kill counts Hero's four
 kills (the zone's owner, not the tile; a destroyed limb is no kill). The killer is a name marker: in
 a red-view channel whose view hides Hero, the boss "died
-(someone's sneak)".
+(someone's …)": the action's name would tell the hidden actor (V35).
 
 
 SCENARIO 1379 — {breakdown}: the steps that changed a hit, shown to the views the visibility rule names (#359)
@@ -53702,3 +53702,209 @@ again stops at kill_hook_recursion_limit with one warning, and the
 victim ends as a corpse. A format holding the invisible marker
 character (U+2063) prints without it.
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1399 — A death's cause and a packet's source per view; a team's own corpses past fog (V35, V39)
+--------------------------------------------------------------------------------
+!match new cv CV 14 8
+!match use cv
+!ent add hero Hero 30 2 2 9
+!ent set_vars hero team=red fog_vision_radius=3
+!ent add ally Ally 20 3 2 5
+!ent set_var ally team red
+!ent add scout Scout 20 12 6 4
+!ent set_vars scout team=red fog_vision_radius=1
+!ent add spy Spy 20 12 2 3
+!ent set_var spy team blue
+!status def curse
+!status visibility curse "pov_team != 'red'"
+!status apply ally curse
+!match fog on
+!system set default damage_message_format "🩸 {name} takes {amounts} [{source}]."
+!match bind pov=red
+!eval "deal_damage('ally', 99, source='status:curse')"
+?? 🩸 Ally takes 99 damage [].
+?? 💀 **Ally** (`ally`) died (…).
+?! curse
+!match bind pov=omniscient
+!ent revive ally
+!status apply ally curse
+!eval "deal_damage('ally', 99, source='status:curse')"
+?? 🩸 Ally takes 99 damage [status:curse].
+?? 💀 **Ally** (`ally`) died (curse).
+!match bind pov=red
+!ent kill scout
+!find dead
+?? scout
+!corpse list
+?? Scout
+!system set default pov_own_team_visible false
+!find dead
+?! scout
+!system unset default pov_own_team_visible
+!system unset default damage_message_format
+
+Expected: The curse is hidden from red. Its packet's `{source}` is left
+out of the damage line in the red channel, and the death line reads
+"died (…)" where an omniscient channel reads "died (curse)". The
+scout dies far outside the hero's sight: red still finds its corpse
+under fog (a team's own corpses show while pov_own_team_visible is on),
+and no longer once the rule is off.
+
+SCENARIO 1400 — Expression formulas only read: conditions, a passive's condition, a `!func` they call (L67)
+--------------------------------------------------------------------------------
+!match new ex EX 8 6
+!match use ex
+!ent add hero Hero 30 2 2 9
+!ent add gob Gob 10 4 2 3
+!func def bump - "entity[gob].hp = 1\n1"
+!ent set_var hero actions.poke.target none
+!ent set_var hero actions.poke.condition "bump() == 1"
+!ent set_var hero actions.poke.body "say('poked')"
+!action hero poke
+?? changes the match, and this formula is an expression
+!assert "entity[gob].hp == 10"
+!ent set_var hero actions.poke.condition "kill('gob') or True"
+!action hero poke
+?? kill() changes the match
+!assert "is_alive('gob')"
+!passive add hero chat on_turn_start condition="say('xyzzy') == None" "say('ran')"
+!turn next
+?! ran
+?! xyzzy
+!watch add w "deal_damage('gob', 3) > 0" "say('fired')"
+!ent hp gob 9
+!assert "entity[gob].hp == 9"
+!eval "bump()"
+!assert "entity[gob].hp == 1"
+
+Expected: An action's condition calling a `!func` that writes is refused
+(the gob keeps 10 hp), as is one calling kill(). A passive's condition
+that calls say() fails, so neither the condition's line nor the
+passive's prints. A watcher's condition that deals damage changes
+nothing. `!eval` runs a program and may still write through the same
+`!func`.
+HARNESS-ALLOWS-ERRORS (the refused conditions are the point)
+
+SCENARIO 1401 — Deaths a death sets off outside any action credit its killer; a destroyed part as a status's source (L71, #267)
+--------------------------------------------------------------------------------
+!match new kc KC 10 8
+!match use kc
+!ent add hero Hero 30 1 1 9
+!ent set_var hero kills 0
+!passive add hero count on_kill "entity[self].kills += 1"
+!ent add barrel Barrel 5 3 1 1
+!ent add gob Gob 10 5 1 1
+!ent add barrel2 Barrel 5 3 3 1
+!ent add gob2 Gob 10 5 3 1
+!passive add barrel boom on_death "kill('gob')"
+!passive add barrel2 boom on_death "deal_damage('gob2', 99)"
+!passive add gob note on_death "entity[hero].saw = killer"
+!ent damage barrel 99 from=hero
+?? 💀 **Gob** (`gob`) died (Hero).
+!assert "entity[hero].saw == 'hero'"
+!ent damage barrel2 99 from=hero
+?? 💀 **Gob** (`gob2`) died (Hero).
+!assert "entity[hero].kills == 4"
+!ent add boss Boss 40 7 5 2
+!ent add arm Arm 5 8 5 1
+!part attach boss arm
+!ent kill arm
+!status def hex
+!status if_source_lost hex remove
+!status def mark
+!status apply hero hex source=arm
+!status apply hero mark source=arm
+!assert "not status_has('hero', 'hex') and status_has('hero', 'mark')"
+
+Expected: The hero's blow (a host's `!ent damage ... from=hero`) kills a
+barrel whose on_death kills a goblin with kill() (a passive, outside any
+action): the goblin's death
+names the hero, its on_death reads `killer` = hero, and the hero's
+on_kill counts it. A second barrel's on_death deals a packet with no
+dealer: the goblin it kills is the hero's too. Four kills. A hex
+applied with an already destroyed arm as its source, ending with its
+source, ends at once; a mark that keeps stays.
+
+SCENARIO 1402 — A host's sweep in a team-view channel; turn schedules travel with a transfer; a rerun names changed var-name rules (pass 84 items)
+--------------------------------------------------------------------------------
+!match new hs HS 14 8
+!match use hs
+!ent add hero Hero 30 2 2 9
+!ent set_vars hero team=red fog_vision_radius=2
+!ent add spy Spy 20 12 6 3
+!ent set_var spy team blue
+!match fog on
+!match bind pov=red
+!foreach team=blue ; ent set_var $id seen 1
+?? No entities match
+!system set default pov_host_names_hidden true
+!foreach team=blue ; ent set_var $id seen 1
+?? applying 1 command to 1 entity
+!system unset default pov_host_names_hidden
+!match bind pov=omniscient
+!match new hs2 HS2 8 6
+!match use hs
+!schedule turn spy 1 "entity[self].pinged = 1"
+!ent transfer spy hs2 3 3
+!match use hs2
+!schedule list
+?? spy
+!turn next
+!assert "entity[spy].pinged == 1"
+!system new rs2
+!match new rr2 RR 6 6 rs2
+!match use rr2
+!ent add a A 20 1 1 5
+!ent set_var a tags quick
+!system set rs2 tags_var labels
+!match rerun
+?? ⚠️ Var-name rules changed since the journal began
+?? `tags_var` `tags` → `labels`
+
+Expected: In a channel with red's team view, a host's `!foreach` skips
+the blue spy red can't see, unless pov_host_names_hidden lets a host
+act with hidden units there. A turn schedule on the spy goes with it to
+another match and fires on its turn there. A rerun after tags_var
+changed names the change: the journal's `tags` commands now write a var
+of that name.
+
+SCENARIO 1403 — A reaction window says what the forecast comes to; kept match copies count toward the server's limit (W28, X30)
+--------------------------------------------------------------------------------
+!match new rw RW 8 8
+!match use rw
+!ent add orc Orc 30 1 1 5
+!ent add hero Hero 30 2 1 3
+!ent set_var orc actions.cleave.target entity
+!ent set_var orc actions.cleave.tags melee
+!ent set_var orc actions.cleave.prepare "f = damage_forecast(target, 9)"
+!ent set_var orc actions.cleave.body "deal_damage(target, 9)"
+!ent set_var hero actions.block.reacts_to melee
+!ent set_var hero actions.block.before "incoming.damage_taken.hp = 2"
+!action orc cleave hero
+?? Hero: 9 damage if nobody reacts.
+!react hero pass
+!system set default reaction_window_incoming_format "{?damage?}{name} braces for {damage}.{/?}"
+!action orc cleave hero
+?? Hero braces for 9 damage.
+!react hero block
+!assert "entity[hero].hp == 12"
+!system unset default reaction_window_incoming_format
+!match new big BG 30 30
+!match remove big confirm
+!server storage
+?? kept matches (trash)
+!owner limit local 0.05
+!ent add z Z 5 5 5 1
+?? cut the 1 oldest kept match copy (`!match trash`) to make room.
+!match trash
+?! big
+!owner limit local reset
+
+Expected: The orc's prepare forecasts 9 damage on the hero, and the
+window names it under its heading: "Hero: 9 damage if nobody reacts."
+A format of the GM's own reads the same placeholders (the block's
+before half changes its incoming copy, not the hit the body deals: the
+hero ends at 12). A deleted match kept in
+the trash is part of the server's storage use, and once the server's
+limit is lowered under that use, the next command that grows the
+server cuts the kept copy first (`!match trash` no longer lists it).
