@@ -1031,7 +1031,7 @@ STATUS_HIDE_SEP = "\u001f"
 #   UNIT_LINE_TAG "&<match>|<teams>|<text>" UNIT_LINE_TAG
 # shown whole to a channel without a team view and to the views of
 # <teams> (joined with STATUS_HIDE_SEP), dropped (text and all) elsewhere.
-VIEW_PIECE_RE = re.compile("\u2063&([^|\u2063]*)\|([^|\u2063]*)\|([^\u2063]*)\u2063")
+VIEW_PIECE_RE = re.compile("\u2063&([^|\u2063]*)\\|([^|\u2063]*)\\|([^\u2063]*)\u2063")
 
 
 # One target's piece of a grouped damage line (#422):
@@ -1039,7 +1039,7 @@ VIEW_PIECE_RE = re.compile("\u2063&([^|\u2063]*)\|([^|\u2063]*)\|([^\u2063]*)\u2
 # The reply filter keeps the pieces of the units the channel's view sees,
 # joined with GROUP_PIECE_SEP, and drops a line left with none. Its text
 # may hold say() name markers, which the filter resolves first.
-GROUP_PIECE_RE = re.compile("\u2063~([^|\u2063]*)\|([^|\u2063]*)\|([^\u2063]*)\u2063")
+GROUP_PIECE_RE = re.compile("\u2063~([^|\u2063]*)\\|([^|\u2063]*)\\|([^\u2063]*)\u2063")
 GROUP_PIECE_SEP = ", "
 
 
@@ -1923,6 +1923,31 @@ SIZE_LIMIT = 10 ** 15
 # NEW unit made from it must not inherit: stripped with the identity keys
 # by templates, statblocks, summon snapshots, prefabs, clones and copies.
 UNIT_HISTORY_KEYS: Tuple[str, ...] = ("actions_seen", "passive_data")
+
+# The stamp an action's cooldown keeps of the turn it started (#22), the
+# match's own turn count: a unit entering another match (a copy, a
+# transfer, a template) leaves it behind (L73: it matched the new match's
+# clock by chance and skipped a countdown).
+COOLDOWN_STAMP_KEY = "cooldown_started"
+
+
+def strip_cooldown_stamps(node: Any) -> None:
+    """Drop every action's cooldown stamp under `node` (a unit's vars),
+    in place."""
+    if isinstance(node, dict):
+        for key in ("actions", "action_data"):   # a status's actions too
+            acts = node.get(key)
+            if isinstance(acts, dict):
+                for a in acts.values():
+                    if isinstance(a, dict):
+                        a.pop(COOLDOWN_STAMP_KEY, None)
+        for k, v in node.items():
+            if isinstance(v, (dict, list)) and k not in ("actions",
+                                                         "action_data"):
+                strip_cooldown_stamps(v)
+    elif isinstance(node, list):
+        for v in node:
+            strip_cooldown_stamps(v)
 # At most this many recorded action paths per unit and team (each distinct
 # path once).
 ACTIONS_USED_MAX = 1000
@@ -10346,11 +10371,16 @@ def _run_passive_safely(engine, p: "Passive", ctx, *, target_id: str,
     """
     m = getattr(engine, "_match", None)
     tag = _hook_line_tag(m, target_id)
-    lines = hook_output(m, *_run_passive_line(engine, p, ctx,
-                                              target_id=target_id,
-                                              is_global=is_global,
-                                              label=label))
-    return Match.tag_lines(tag or _hook_line_tag(m, target_id), lines)
+    mark = m._surface_mark() if m is not None else None
+    kind, line = _run_passive_line(engine, p, ctx, target_id=target_id,
+                                   is_global=is_global, label=label)
+    lines = Match.tag_lines(tag or _hook_line_tag(m, target_id),
+                            hook_output(m, kind, line))
+    if kind == "error" and m is not None:
+        # What the passive printed before it failed reads before the
+        # failure (pass 80: the FAILED line came first).
+        lines = m._take_surfaced(mark) + lines
+    return lines
 
 
 def _hook_line_tag(m: Any, eid: str) -> str:
@@ -10442,11 +10472,12 @@ def passive_error_tally(m: Optional["Match"], p: "Passive", target_id: str,
         if not failed:
             if n:
                 m.surface_log(passive_data_write(m, place, p.id,
-                                                 PASSIVE_ERRORS_KEY, 0))
+                                                 PASSIVE_ERRORS_KEY, 0,
+                                                 quiet=True))
             return ""
         n += 1
         m.surface_log(passive_data_write(m, place, p.id, PASSIVE_ERRORS_KEY,
-                                         0 if n >= limit else n))
+                                         0 if n >= limit else n, quiet=True))
         if n < limit:
             return ""
         how = _passive_switch_off(m, place, p)
@@ -10628,11 +10659,15 @@ def passive_data_read(m: "Match", place: Tuple[str, ...], pid: str
 
 
 def passive_data_write(m: "Match", place: Tuple[str, ...], pid: str,
-                       key: str, value: Any) -> List[str]:
+                       key: str, value: Any, quiet: bool = False
+                       ) -> List[str]:
     """Write `key` (a dotted path) in the data of the passive at `place`:
     the Passive's own `data` (a unit's, the match's, a team's), an item
     record's `data` through write_var, a status's instance
-    `passive_data.<id>` as a status change. Returns the log lines."""
+    `passive_data.<id>` as a status change. Returns the log lines.
+    `quiet` (the engine's error tally, L64) writes in place with no var
+    hook or status event: a failing on_var_written item passive saw its
+    own tally as a new write and failed again, 131 times in one command."""
     check_store_path(key, "passive data path")
     kind = place[0]
     what = f"passive `{pid}`'s data"
@@ -10654,8 +10689,11 @@ def passive_data_write(m: "Match", place: Tuple[str, ...], pid: str,
     if e is None:
         raise VTTError(f"the unit holding passive `{pid}` is gone.")
     if kind == "item":
-        return e.write_var(f"{place[2]}.{PASSIVES_KEY}.{pid}.data.{key}",
-                           value)
+        path = f"{place[2]}.{PASSIVES_KEY}.{pid}.data.{key}"
+        if quiet:
+            e._set_path(path, _own_value(value))
+            return []
+        return e.write_var(path, value)
     sname = place[2]
     inst = e.status.get(sname)
     if not isinstance(inst, dict):
@@ -10671,6 +10709,9 @@ def passive_data_write(m: "Match", place: Tuple[str, ...], pid: str,
         raise VTTError(f"`{e.id}.{sname}.{STATUS_PASSIVE_DATA_KEY}.{pid}` "
                        f"isn't a dict.")
     _set_in(mine, key, value, what)
+    if quiet:
+        e.mark_changed()
+        return []
     return m._emit_status_diff(e.id, sname, before, copy.deepcopy(inst))
 
 
@@ -11221,7 +11262,7 @@ WATCHERS_KEY = "watchers"
 # passive_sources roots fires as the unit's own passives while it is there.
 PASSIVES_KEY = "passives"
 HELD_PASSIVE_FIELDS = ("when", "formula", "target", "scope", "priority",
-                       "extra_turns", "condition")
+                       "extra_turns", "condition", "enabled")
 
 
 # The fields that define a match watcher (the rest is its edge state).
@@ -11856,6 +11897,30 @@ def _default_literal(node: Any, where: str) -> Any:
                    f"formula.")
 
 
+def _top_level_pieces(text: str) -> List[str]:
+    """`text` cut at the commas outside quotes and brackets."""
+    out, cur, depth, quote = [], [], 0, None
+    for ch in text:
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in "'\"":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
 def parse_func_params(token: str) -> Tuple[List[str], Dict[str, Any]]:
     """The parameter list of `!func def` / `!system func def`: one word of
     comma-separated names, each with an optional default (`a,b=0,c='x'`),
@@ -11866,13 +11931,18 @@ def parse_func_params(token: str) -> Tuple[List[str], Dict[str, Any]]:
         return [], {}
     if "=" not in text:
         return [p.strip() for p in text.split(",") if p.strip()], {}
-    try:
-        tree = _ast.parse(f"lambda {text}: 0", mode="eval")
-    except SyntaxError as ex:
-        if "follows parameter with default" in str(ex.msg) \
-                or "non-default argument" in str(ex.msg):
+    # The order is judged on the pieces themselves (L62: Python 3.13 words
+    # its own refusal differently, and the check read the words).
+    seen_default = False
+    for piece in _top_level_pieces(text):
+        has = "=" in piece
+        if seen_default and not has and piece.strip():
             raise VTTError(f"parameters `{text}`: a parameter without a "
                            f"default can't follow one with a default.")
+        seen_default = seen_default or has
+    try:
+        tree = _ast.parse(f"lambda {text}: 0", mode="eval")
+    except SyntaxError:
         raise VTTError(f"parameters `{text}` don't parse: names separated "
                        f"by commas, each with an optional default "
                        f"(`a,b=0,c='x'`).")
@@ -12066,6 +12136,15 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
                 "each; read only after every other word of the selector "
                 "matched). Past it the query is refused, naming this limit: "
                 "narrow it with other words first.",
+    },
+    "lifetime_formula_checks": {
+        "default": 2000, "min": 0, "max": 1000000,
+        "desc": "How many zones and tiles one lifetime countdown (#117) "
+                "may read through lifetime_tick_formula (about 1 ms each). "
+                "A formula of the shape `expires_in - <number>` (the "
+                "default) is worked out without the formula engine and "
+                "isn't counted. Past it the rest keep their count until "
+                "the next countdown, with a warning (X29).",
     },
     "look_condition_reads": {
         "default": 2000, "min": 0, "max": 1000000,
@@ -13019,6 +13098,9 @@ class Entity:
             # Zones still naming the id's earlier holder as owner forget it
             # (#358): no unit or corpse holds the id, so the link is stale.
             match._forget_stale_owner(self.id)
+            # ... and has used nothing yet (L66: the action and reaction
+            # logs are keyed by id), and isn't anyone's `me` (L72).
+            match.forget_unit_history(self.id)
 
         # Fill missing vars from the system's default_entity_vars BEFORE
         # validating placement and vital vars — a default may legitimately
@@ -13201,6 +13283,8 @@ class Entity:
             m.round_acted = [x for x in m.round_acted if x != self.id]
         if (despawn or not (corpse_kept or self.part_of)):
             m.own_turn_counts.pop(self.id, None)
+            # A player's `me` stops naming a unit that left for good (L72).
+            m.forget_unit_focus(self.id)
             # An open or queued exchange whose actor leaves for good doesn't
             # resolve (H2: it named its actor by id, so a unit added later
             # under the id answered the window with its own action).
@@ -13218,8 +13302,11 @@ class Entity:
         # both route through here): delete or freeze per the
         # anchored_zone_on_anchor_loss rule.
         m._release_anchored_zones(self.id)
-        # The zones it owns (#358).
-        m._release_owned_zones(self.id, corpse_kept)
+        # The zones it owns (#358). A body part its body's corpse holds is
+        # kept as the body is (pass 81: under `keep` it lost its zones,
+        # though a revive brings the part back).
+        m._release_owned_zones(self.id, corpse_kept or any(
+            mp.corpse_holds_part(self.id) for mp in m.maps.values()))
         # The body's parts go with it — death and transform already remove
         # the whole subtree; a plain despawn (`!ent remove`, `!part remove`)
         # used to leave each part with part_of naming a gone id, which would
@@ -15698,6 +15785,11 @@ def _zone_hook_rec(z: Any) -> frozenset:
         if isinstance(hooks, dict) else frozenset()
 
 
+# lifetime_tick_formula of the shape `expires_in - <number>` (X29).
+_LIFETIME_FAST = re.compile(
+    r"^\s*" + LIFETIME_KEY + r"\s*-\s*((?:0|[1-9]\d*)(?:\.\d+)?)\s*$")
+
+
 def _lifetime_number(data: Any) -> Optional[Any]:
     """The number a zone's or tile's data holds at `expires_in` (#117),
     None when it holds none (a bool isn't one)."""
@@ -16874,6 +16966,11 @@ class Match:
 
     def delete_zone(self, name: str) -> None:
         self._zone_owner(name).delete_zone(name)
+        # Its per-unit hook marks go too: a later zone of the name starts
+        # fresh (L63).
+        key = f"zone:{name}"
+        if any(key in e.passive_data for e in self.entities.values()):
+            self.rekey_hook_unit_data(lambda k: None if k == key else k)
 
     def _zone_for_write(self, name: str, create: bool,
                         mp: Optional["Map"]) -> "Map":
@@ -17035,6 +17132,7 @@ class Match:
                     extra={"zone_moved": True, "zone_dx": dx, "zone_dy": dy,
                            "move_dir": move_dir, "zone_covered": covered}))
 
+    @_move_kind("zone")
     def _zone_stop_hooks(self, name: str, start: Dict[str, Set[Any]],
                          log: List[str]) -> None:
         """At the end of a zone's move: on_stop once and on_cell_stop per
@@ -18134,6 +18232,38 @@ class Match:
             del e.status[sname]
             e.mark_changed()
 
+    def rekey_hook_unit_data(self, fn: Callable[[str], Optional[str]]
+                             ) -> None:
+        """Move every unit's and corpse's per-unit hook data (#119,
+        `this_hook_unit`, keyed by hook_unit_key) through `fn` (a key ->
+        its new key, None = drop): a zone rename, a map rename and a resize
+        move the tiles and zones the keys name (L63: a resized plate fired
+        again for a unit it had marked)."""
+        def move(box: Any) -> bool:
+            if not isinstance(box, dict):
+                return False
+            changed = False
+            for k in [k for k in box if k.startswith(("tile:", "zone:"))]:
+                nk = fn(k)
+                if nk == k:
+                    continue
+                v = box.pop(k)
+                if nk is not None:
+                    box[nk] = v
+                changed = True
+            return changed
+        for e in self.entities.values():
+            if move(e.passive_data):
+                e.mark_changed()
+        for mp, _x, _y, cid, corpse in self.every_corpse():
+            touched = False
+            for body in [corpse.get("entity")] + list(
+                    corpse.get("parts") or []):
+                if isinstance(body, dict):
+                    touched = move(body.get("passive_data")) or touched
+            if touched:
+                mp.corpse_changed(cid)
+
     def rename_zone_in_grants(self, old: str, new: str) -> None:
         """A renamed zone's name in the grant markers of every unit."""
         for e in self.entities.values():
@@ -18566,6 +18696,10 @@ class Match:
                 corpse["maps"] = [new if k == old else k for k in kept]
         for st in stores:
             n += _rename_map_coords(st, old, new)
+        pre = f"tile:{old}:"
+        self.rekey_hook_unit_data(
+            lambda k: f"tile:{new}:{k[len(pre):]}" if k.startswith(pre)
+            else k)
         for e in self.entities.values():
             e.mark_changed()
         for m2 in self.maps.values():
@@ -19591,6 +19725,20 @@ class Match:
         mp.tiles = {(x + ox, y + oy): cell
                     for (x, y), cell in mp.tiles.items()
                     if in_new(x + ox, y + oy)}
+        # Per-unit hook marks of this map's tiles follow them (L63).
+        tpre = f"tile:{mp.name}:"
+
+        def _tile_key(k: str) -> Optional[str]:
+            if not k.startswith(tpre):
+                return k
+            try:
+                x, y = (int(v) for v in k[len(tpre):].split(","))
+            except ValueError:
+                return k
+            if not in_new(x + ox, y + oy):
+                return None
+            return f"{tpre}{x + ox},{y + oy}"
+        self.rekey_hook_unit_data(_tile_key)
         dropped_tiles = old_tiles - len(mp.tiles)
         dropped_corpses: List[str] = []
         kept_corpses: Dict[str, Dict[str, Any]] = {}
@@ -22255,6 +22403,23 @@ class Match:
             mp.zones[name].pop(ZONE_OWNER_KEY, None)
             mp.zone_touch(name)
 
+    def forget_unit_focus(self, eid: str) -> None:
+        """Drop every user's `!ent focus` naming unit `eid` (L72)."""
+        for user in [u for u, f in self.unit_focus.items() if f == eid]:
+            del self.unit_focus[user]
+
+    def forget_unit_history(self, eid: str) -> None:
+        """A new unit takes id `eid` (not a revive): the action and
+        reaction use logs and the users' focus naming an earlier holder of
+        the id go."""
+        if any(r.get("unit") == eid for r in self.action_log):
+            self.action_log = [r for r in self.action_log
+                               if r.get("unit") != eid]
+        if any(r.get("unit") == eid for r in self.reaction_log):
+            self.reaction_log = [r for r in self.reaction_log
+                                 if r.get("unit") != eid]
+        self.forget_unit_focus(eid)
+
     def _forget_stale_owner(self, eid: str) -> None:
         """A new unit took id `eid` (a spawn that isn't a revive): zones
         still naming the id's earlier holder forget it."""
@@ -23431,7 +23596,10 @@ class Match:
         if isinstance(t, int) and self.turns_elapsed >= t:
             return False
         r = lim.get("round")
-        if isinstance(r, int) and self.round_number > r:
+        if isinstance(r, int) and (self.round_number > r or bool(
+                self.rules.get("atb_enabled", False))):
+            # Under ATB rounds stop: a round limit set before the switch
+            # ends with the round model (L68: it never expired).
             return False
         return True
 
@@ -25248,6 +25416,11 @@ class Match:
         turns)."""
         if self.turns_elapsed == 0:
             return True
+        # The acting unit left mid-turn: the pointer names its successor,
+        # whose turn hasn't begun (no turn-start hooks, ticks or skip
+        # check yet), so nobody holds a turn until `!turn next` (L74).
+        if self.extra_turn is None and self.turn_vacated:
+            return False
         cur = self.current_entity_id()
         if cur is None:
             return False
@@ -27150,6 +27323,28 @@ class Match:
                   or "expires_in - 1")
         log: List[str] = []
         due: List[Tuple[str, str, Any]] = []
+        # `expires_in - n` (the default) needs no formula engine; anything
+        # else reads through it, at most lifetime_formula_checks times
+        # (X29: 1.6 ms a tile made a round end of 40,000 tiles 75 s).
+        fast = _LIFETIME_FAST.match(src)
+        step = None
+        if fast:
+            step = float(fast.group(1))
+            step = int(step) if step.is_integer() else step
+        budget = {"left": owner_limit("lifetime_formula_checks"),
+                  "skipped": 0}
+
+        def _next(left: Any, extras: Dict[str, Any], what: str) -> Any:
+            if step is not None:
+                v = left - step
+                return int(v) if isinstance(v, float) and v.is_integer() \
+                    else v
+            if budget["left"] <= 0:
+                budget["skipped"] += 1
+                return None
+            budget["left"] -= 1
+            return self._lifetime_step(src, left, extras, what, log)
+
         for mname in list(self.maps):
             mp = self.maps.get(mname)
             if mp is None:
@@ -27160,9 +27355,8 @@ class Match:
                 left = _lifetime_number(data)
                 if left is None:
                     continue
-                new = self._lifetime_step(
-                    src, left, {"zone_name": name, "zone_map": mp.name},
-                    f"zone `{name}`", log)
+                new = _next(left, {"zone_name": name, "zone_map": mp.name},
+                            f"zone `{name}`")
                 if new is None:
                     continue
                 data[LIFETIME_KEY] = new
@@ -27175,16 +27369,21 @@ class Match:
                 left = _lifetime_number(d)
                 if left is None:
                     continue
-                new = self._lifetime_step(
-                    src, left, {"tile_x": x, "tile_y": y,
-                                "tile_map": mp.name},
-                    f"tile ({x},{y})", log)
+                new = _next(left, {"tile_x": x, "tile_y": y,
+                                   "tile_map": mp.name}, f"tile ({x},{y})")
                 if new is None:
                     continue
                 d[LIFETIME_KEY] = new
                 mp.tile_touch(x, y)
                 if new <= 0:
                     due.append(("tile", mname, (x, y)))
+        if budget["skipped"]:
+            log.append(f"⚠️ lifetime_tick_formula read "
+                       f"{owner_limit('lifetime_formula_checks')} zones and "
+                       f"tiles (the owner limit lifetime_formula_checks); "
+                       f"{budget['skipped']} more keep their count until "
+                       f"the next countdown. The default `expires_in - 1` "
+                       f"has no such limit.")
         for kind, mname, key in due:
             mp = self.maps.get(mname)
             if mp is None:
@@ -28932,9 +29131,14 @@ class Match:
                     # status never counted down).
                     src = global_src
                 if src is not None:
-                    log.extend(self._run_status_tick(
+                    mark = self._surface_mark()
+                    tick_log = self._run_status_tick(
                         engine, EvalCtx, FormulaError, src, eid, sname,
-                        when, this_id))
+                        when, this_id)
+                    # The tick's own say() lines read before what follows
+                    # it (pass 80: the countdown's "loses burn" came
+                    # first).
+                    log.extend(tick_log + self._take_surfaced(mark))
                 # Automatic durations (#233): after the tick, at the
                 # status's duration_when.
                 e = self.entities.get(eid)
@@ -28957,7 +29161,7 @@ class Match:
                 and self.rules.get("action_cooldown_when",
                                    "turn_end") == when:
             from action import tick_cooldowns
-            log.extend(tick_cooldowns(self, targets))
+            log.extend(tick_cooldowns(self, targets, when))
         return log
 
     def _run_status_tick(self, engine: Any, EvalCtx: Any, FormulaError: Any,
@@ -29811,6 +30015,7 @@ class Match:
                           saved_by_name: Optional[str],
                           notes: Optional[List[str]]) -> Dict[str, Any]:
         d = self.capture_statblock(e, template_ids=True)
+        strip_cooldown_stamps(d)          # this match's clock (L73)
         ax, ay = e.x, e.y
         Match._shift_snake_path_vars(d.get("vars") or {}, -ax, -ay)
         # Containers built from partial templates are saved as the partial's
@@ -37826,6 +38031,7 @@ class Match:
     def move_group_dirs(
         self, group_name: str, moves: List[Tuple[str, int]],
         *, fire_hooks: bool = True,
+        only: Optional[Callable[[str], bool]] = None,
     ) -> Tuple[int, int, List[str]]:
         """Move every member of `group_name` through `moves` atomically.
 
@@ -37844,6 +38050,9 @@ class Match:
         member's path has been proven legal.
         """
         members = self.group_members(group_name)
+        if only is not None:
+            # The members a caller's view sees (V34).
+            members = [x for x in members if only(x)]
         if not members:
             raise NotFound(f"Group '{group_name}' has no members to move.")
         members = self._group_movers(group_name, members, "move")
@@ -37986,7 +38195,8 @@ class Match:
                        map_name: Optional[str] = None,
                        near: Optional[int] = None, *,
                        fire_hooks: bool = True,
-                       cell_limit: Optional[int] = None
+                       cell_limit: Optional[int] = None,
+                       only: Optional[Callable[[str], bool]] = None
                        ) -> Tuple[List[Tuple[str, int, int]], Tuple[int, int],
                                   List[str]]:
         """Teleport group `group_name` keeping its shape (#604): the top-left
@@ -38004,6 +38214,9 @@ class Match:
         the whole teleport back. Returns ([(id, x, y)] of the moved
         members, the corner used, log)."""
         members = self.group_members(group_name)
+        if only is not None:
+            # The members a caller's view sees (V34).
+            members = [x for x in members if only(x)]
         if not members:
             raise NotFound(f"Group '{group_name}' has no members to move.")
         members = self._group_movers(group_name, members, "teleport")
@@ -38148,6 +38361,7 @@ class Match:
                 + "; ".join(bad) + ".")
         pre = self.to_dict(include_history=False)
         hist = self.history.mark()
+        mark = self._surface_mark()
         log: List[str] = []
         moved: List[Tuple[str, int, int]] = []
         try:
@@ -38169,6 +38383,9 @@ class Match:
             from action import _rollback_match
             _rollback_match(self, None, pre)
             self.history.rewind(hist)
+            # The undone hooks' lines go with them (L76: a death line for
+            # a unit the rollback brought back).
+            self._take_surfaced(mark)
             raise VTTError(
                 f"Group '{group_name}' teleport undone: a hook on the way "
                 f"left no room ({ex}).")
@@ -39271,6 +39488,10 @@ def check_template(data: Any, name: str,
         d.pop(k)
     for k in UNIT_HISTORY_KEYS:
         d.pop(k, None)
+    strip_cooldown_stamps(d.get("vars"))
+    for part in d.get("parts") or []:
+        if isinstance(part, dict):
+            strip_cooldown_stamps(part.get("vars"))
     if dropped:
         notes.append(f"Dropped {', '.join(f'`{k}`' for k in dropped)}: a "
                      f"template carries no identity or position (its name is "
@@ -40767,6 +40988,10 @@ class MatchManager:
             # A unit arriving in another match has used nothing there.
             ne = Entity.from_dict(dict(oe.to_dict(), id=idmap[oid],
                                        actions_seen={}))
+            # Its cooldowns' "used this turn" stamps were the old match's
+            # clock (L73).
+            strip_cooldown_stamps(ne.vars)
+            strip_cooldown_stamps(ne.status)
             # Mount linkage does NOT survive a cross-match copy/transfer: the
             # vehicle lives in the SOURCE match (transferring a vehicle ejects
             # its riders, so the pair can't travel together). Carrying a stale

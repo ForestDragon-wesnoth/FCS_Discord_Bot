@@ -65,7 +65,7 @@ from logic import (GameSystem, is_file_id, Match, MatchManager,
                    LEGACY_IDS_OK, owner_limit, unreachable_id,
                    check_role_perms, state_text, LOCAL_WORKSPACE,
                    check_library_folder, folder_ancestors,
-                   LIBRARY_FOLDER_DEPTH)
+                   LIBRARY_FOLDER_DEPTH, write_text_file)
 from match_history import MatchHistory, HistoryError, _now_iso
 from journal import start_header
 
@@ -1907,6 +1907,17 @@ class Storage:
                 if not os.path.isdir(sdir):
                     continue
                 for entry in os.listdir(sdir):
+                    if entry in self.KEPT_MATCH_DIRS:
+                        kdir = os.path.join(sdir, entry)
+                        for f in (os.listdir(kdir) if os.path.isdir(kdir)
+                                  else []):
+                            try:
+                                stamp = float(f.split("-", 1)[0])
+                            except ValueError:
+                                continue
+                            if now - stamp > TRASH_SECONDS:
+                                _remove_path(os.path.join(kdir, f))
+                        continue
                     try:
                         stamp = float(entry.split("-", 1)[0])
                     except ValueError:
@@ -1925,6 +1936,41 @@ class Storage:
                 if valid_id(server) and os.path.isdir(
                         os.path.join(self.root, server, lib, TRASH_DIR)):
                     self.template_trash(server, lib=lib)
+
+    # The folders of a server's trash holding single kept matches (#440
+    # deleted matches, `!match rerun`'s replaced ones), each file named
+    # `<time stamp>-<match id>.json`.
+    KEPT_MATCH_DIRS = ("deleted_matches", "reruns")
+
+    def keep_trash_copy(self, key: str, kind: str, mid: str,
+                        rec: Dict[str, Any]) -> Optional[str]:
+        """Write a kept match `rec` into server `key`'s trash folder `kind`
+        (KEPT_MATCH_DIRS) as compact JSON, after dropping that folder's
+        copies past 24 hours, and count it in the trash's usage at once
+        (X30: indented copies 7x a match file, counted only after the next
+        purge, which skipped these folders). Returns a note instead of
+        writing when the copy would pass the bot's total limit."""
+        d = os.path.join(self._trash_root(), key, kind)
+        os.makedirs(d, exist_ok=True)
+        before = _dir_size(d)
+        now = time.time()
+        for f in os.listdir(d):
+            try:
+                if now - float(f.partition("-")[0]) > TRASH_SECONDS:
+                    os.remove(os.path.join(d, f))
+            except (ValueError, OSError):
+                continue
+        text = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+        size = len(text.encode("utf-8"))
+        pruned = _dir_size(d)
+        self._usage[TRASH_DIR] = max(
+            0, self._usage.get(TRASH_DIR, 0) + pruned - before)
+        if self.global_usage() + size > self.global_limit():
+            return (f"⚠️ No copy was kept: it would pass the bot's total "
+                    f"storage limit ({fmt_bytes(self.global_limit())}).")
+        write_text_file(os.path.join(d, f"{rec['at']:.3f}-{mid}.json"), text)
+        self._usage[TRASH_DIR] = self._usage.get(TRASH_DIR, 0) + size
+        return None
 
     def trash_entries(self, key: str) -> List[Tuple[float, str, str]]:
         """(time, scope, path) of server `key`'s trash entries, newest first."""

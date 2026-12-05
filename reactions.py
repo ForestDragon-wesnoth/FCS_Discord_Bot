@@ -547,12 +547,15 @@ def _reaction_open(m: Any, ex: Dict[str, Any], uid: str, act: Any,
             m, m.entities[uid]) == "none" and _unseen_by_side(m, ex, uid):
         return False
     if m.action_restrictions(ACTION_FORBID_FIELDS,
-                             m.action_forbid_units(uid), act.name,
-                             act.tags, uid):
+                             m.action_forbid_units(uid, via,
+                                                   uid if via else None),
+                             act.name, act.tags, uid):
         return False
-    # A reaction whose actor tag filters (#356) turn the unit down.
+    # A reaction whose actor tag filters (#356) turn the unit down: the
+    # unit the seat's reaction runs as (L75: under mount_action_actor
+    # `vehicle` the offer read the rider's tags, the pick the vehicle's).
     from action import actor_tag_lines
-    if actor_tag_lines(act, uid, m):
+    if actor_tag_lines(act, mount_routing(m, uid, act, via)[0], m):
         return False
     # A reaction on cooldown (#22) isn't offered.
     from action import cooldown_left
