@@ -1001,6 +1001,10 @@ def _bounded_move_hooks(fn):
 # layer, which knows the channel's view, can drop it where that view can't
 # see the unit (vtt_commands._filter_unit_lines) and strips it everywhere.
 UNIT_LINE_TAG = "\u2063"
+# The characters the reply markers are built from (UNIT_LINE_TAG and the
+# unit-choice / group marks), taken out of GM-written formats.
+_MARKER_CHARS = {0x2063: None, 0x2064: None, 0x2065: None, 0x2066: None,
+                 0x2067: None}
 UNIT_LINE_RE = re.compile("\u2063([^|\u2063]*)\\|([^|\u2063]*)\\|(-?\\d+)\\|(-?\\d+)\\|([^|\u2063]*)\u2063")
 
 # say() lines (#215) carry more markers, each read and stripped by the same
@@ -1050,21 +1054,70 @@ def group_piece(match_id: str, eid: str, text: str) -> str:
 def join_group_pieces(line: str, shown: Any) -> Optional[str]:
     """`line` with its group pieces (GROUP_PIECE_RE) replaced by the texts
     of those `shown(match_id, unit)` keeps, joined with GROUP_PIECE_SEP;
-    None when it had pieces and keeps none."""
+    None when it had pieces and keeps none. GROUP_COUNT_MARK becomes the
+    number kept (V36: `{count}` counted the pieces a view drops too)."""
     found = list(GROUP_PIECE_RE.finditer(line))
     if not found:
-        return line
+        return line.replace(GROUP_COUNT_MARK, "0")
     kept = [mo.group(3) for mo in found if shown(mo.group(1), mo.group(2))]
     if not kept:
         return None
     return (line[:found[0].start()] + GROUP_PIECE_SEP.join(kept)
-            + line[found[-1].end():])
+            + line[found[-1].end():]).replace(GROUP_COUNT_MARK,
+                                              str(len(kept)))
+
+
+# A grouped line's text in two forms (V36): the first for a view that sees
+# unit <eid>, the second for one that doesn't (its {actor} the hidden-unit
+# text, its other placeholders empty), \u2064 between them. The target
+# pieces follow it once, between GROUP_TARGETS_OPEN marks, and take the
+# GROUP_TARGETS_MARK's place in the form chosen.
+UNIT_CHOICE_RE = re.compile(
+    "\u2063\\^([^|\u2063]*)\\|([^|\u2063]*)\\|([^\u2063\u2064]*)\u2064"
+    "([^\u2063]*)\u2063")
+GROUP_TARGETS_MARK = "\u2065"
+GROUP_TARGETS_OPEN = "\u2066"
+GROUP_COUNT_MARK = "\u2067"
+_BLOCK_RE = re.compile(GROUP_TARGETS_OPEN + "(.*?)" + GROUP_TARGETS_OPEN,
+                       re.S)
+
+
+def unit_choice(match_id: str, eid: str, seen: str, hidden: str) -> str:
+    """The UNIT_CHOICE_RE marker of `seen` / `hidden`."""
+    def clean(t: str) -> str:
+        # say() name markers inside stay: the filter resolves them first.
+        return str(t).replace("\u2064", "")
+    return f"\u2063^{match_id}|{eid}|{clean(seen)}\u2064{clean(hidden)}\u2063"
+
+
+def resolve_unit_choice(line: str, shown: Any) -> str:
+    """`line` with its unit choice resolved by `shown(match_id, unit)` and
+    the target pieces put in the chosen form."""
+    mo = UNIT_CHOICE_RE.search(line)
+    if mo is None:
+        return line
+    text = mo.group(3) if shown(mo.group(1), mo.group(2)) else mo.group(4)
+    rest = line[:mo.start()] + text + line[mo.end():]
+    bo = _BLOCK_RE.search(rest)
+    if bo is not None:
+        rest = (rest[:bo.start()] + rest[bo.end():]).replace(
+            GROUP_TARGETS_MARK, bo.group(1))
+    return rest
 
 
 def view_piece(match_id: str, teams: Any, text: str) -> str:
     """`text` marked as read only by channels without a team view and the
     views of `teams` (VIEW_PIECE_RE)."""
-    clean = str(text).replace("\u2063", "").replace("|", "/")
+    # say() name markers inside stay whole (the filter resolves them
+    # before it reads the piece); the rest loses the marker characters.
+    parts, last = [], 0
+    for mo in SAY_NAME_RE.finditer(str(text)):
+        parts.append(str(text)[last:mo.start()].replace("\u2063", "")
+                     .replace("|", "/"))
+        parts.append(mo.group(0))
+        last = mo.end()
+    parts.append(str(text)[last:].replace("\u2063", "").replace("|", "/"))
+    clean = "".join(parts)
     return (f"\u2063&{match_id}|"
             f"{STATUS_HIDE_SEP.join(str(t) for t in teams if t)}|"
             f"{clean}\u2063")
@@ -1095,6 +1148,7 @@ def say_plain_text(text: str) -> str:
     text = join_dice_rolls(text, lambda _m, _u: True)
     text = STATUS_HIDE_RE.sub("", text)
     text = VIEW_PIECE_RE.sub("", text)
+    text = resolve_unit_choice(text, lambda _m, _u: True)
     text = join_group_pieces(text, lambda _m, _u: True) or ""
     return UNIT_LINE_RE.sub("", text)
 
@@ -6929,6 +6983,17 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "overkill)`. A number, or `none` (only what a clamp stopped is "
             "overkill). Read by {effective} / {surplus} in "
             "damage_message_format, the event log and last_damage."
+        ),
+    },
+    "kill_hook_recursion_limit": {
+        "default": 16,
+        "schema": {"type": "int", "min": 1, "max": 64, "ceiling": True},
+        "desc": (
+            "How deep on_kill passives may nest (a kill made by an on_kill "
+            "passive whose own kill fires on_kill again, a revive-and-kill "
+            "loop): past it the deaths still happen but fire no on_kill, "
+            "with one warning (L71: the loop ran until Python's own limit "
+            "and left the victim dead in the unit list)."
         ),
     },
     "damage_hook_recursion_limit": {
@@ -13243,6 +13308,11 @@ class Entity:
             # A handler may already have removed (or killed) the unit.
             if self._match is not m or self.id not in m.entities:
                 return log
+        # Where and as what it was last, for the reply filter (V37, L79).
+        if len(m._gone_units) > 4096:
+            m._gone_units.clear()
+        m._gone_units[self.id] = (str(self.name), int(self.x), int(self.y),
+                                  str(self.map or ""))
         # The riders it carries leave it while `self` is still in the match,
         # so the eject search can use its footprint. A death defers them
         # (`defer_riders`): Match._mount_vehicle_died runs their effects
@@ -16824,6 +16894,19 @@ class Match:
     # each thing's chosen look fields, the condition budget, the window.
     _looks_memo: Optional[Dict[Any, Any]] = field(
         default=None, repr=False, compare=False)
+    # The name, cell and map of each unit when it left the match (death
+    # without a corpse, despawn), for the reply filter: a say() name marker
+    # or a group piece naming it is judged by that cell and prints that
+    # name (V37, L79: a dealer deleted by its own death read by its raw id
+    # to every view, a target deleted by the hit lost its piece). Runtime
+    # only: a reply is filtered in the command that made it.
+    _gone_units: Dict[str, Tuple[str, int, int, str]] = field(
+        default_factory=dict, repr=False, compare=False)
+    # on_kill nesting (L71, kill_hook_recursion_limit) and its warning
+    # latch. Runtime guards.
+    _kill_hook_depth: int = field(default=0, repr=False, compare=False)
+    _kill_hook_warned: bool = field(default=False, repr=False,
+                                    compare=False)
     # Where every unit stands (UnitIndex, #154): cell lookups read it.
     # Runtime-only, rebuilt from the units on first use.
     _spatial: "UnitIndex" = field(default_factory=lambda: UnitIndex(),
@@ -26966,32 +27049,52 @@ class Match:
         # otherwise "(no acting entity)" for time hooks during a wrap.
         tag = f"for `{entity_id}`" if entity_id else "(no acting entity)"
         # Read before the hook runs: it may remove the unit.
+        # Who may read the trace (V38).
+        _seen = lambda t: self.tile_visible_to(x, y, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
             result = engine.eval_program(formula_src, ctx)
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ tile ({x},{y}) hook `{when}` {tag} FAILED: {ex}"))
         except Exception as ex:
             # Defensive: any non-FormulaError exception is a bug, but
             # don't bring down the move on it.
             ref = crash_ref(f"tile ({x},{y}) hook `{when}` {tag}", ex)
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ tile ({x},{y}) hook `{when}` {tag} "
                 f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, self._hook_fired(
+        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
             f"⚙️ tile ({x},{y}) hook `{when}` fired {tag}", result))
 
     def _hook_lines_about(self, entity_id: Optional[str], about: str,
-                          lines: List[str]) -> List[str]:
+                          lines: List[str],
+                          seen: Optional[Callable[[str], bool]] = None
+                          ) -> List[str]:
         """A tile or zone hook's lines (fired, result, error) tagged as
         lines about the unit it fired for, like a passive's
         (_run_passive_safely): a channel whose view can't see that unit
         drops them. They used to name a hidden unit, and print what the
         hook returned about it, in a team's channel. `about` is the tag
-        read before the hook ran (it may have removed the unit)."""
+        read before the hook ran (it may have removed the unit). `seen`
+        (a team -> whether its view sees the zone or tile) marks the lines
+        for the views that don't (V38: the trace named a hidden zone and a
+        hook on a hidden cell)."""
+        if lines and seen is not None:
+            hidden = []
+            for t in self._line_teams():
+                try:
+                    ok = seen(t)
+                except Exception:      # noqa: BLE001 - gone: shown
+                    ok = True
+                if not ok:
+                    hidden.append(t)
+            if hidden:
+                mark = (f"{UNIT_LINE_TAG}${self.id}|"
+                        f"{STATUS_HIDE_SEP.join(hidden)}{UNIT_LINE_TAG}")
+                lines = [mark + ln for ln in lines]
         return Match.tag_lines(
             about or _hook_line_tag(self, entity_id or ""), lines)
 
@@ -27069,20 +27172,22 @@ class Match:
         )
         tag = f"for `{entity_id}`" if entity_id else "(no acting entity)"
         # Read before the hook runs: it may remove the unit.
+        # Who may read the trace (V38).
+        _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
             result = engine.eval_program(formula_src, ctx)
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ zone `{name}` hook `{when}` {tag} FAILED: {ex}"))
         except Exception as ex:
             ref = crash_ref(f"zone `{name}` hook `{when}` {tag}", ex)
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ zone `{name}` hook `{when}` {tag} "
                 f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, self._hook_fired(
+        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
             f"⚙️ zone `{name}` hook `{when}` fired {tag}", result))
 
     def fire_zone_exit_hooks(self, entity_id: Optional[str],
@@ -27494,20 +27599,22 @@ class Match:
         )
         tag = f"for `{entity_id}`" if entity_id else "(no acting entity)"
         # Read before the hook runs: it may remove the unit.
+        # Who may read the trace (V38).
+        _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
             result = engine.eval_program(formula_src, ctx)
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ zone `{name}` hook `{when}` {tag} FAILED: {ex}"))
         except Exception as ex:
             ref = crash_ref(f"zone `{name}` hook `{when}` {tag}", ex)
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ zone `{name}` hook `{when}` {tag} "
                 f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, self._hook_fired(
+        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
             f"⚙️ zone `{name}` hook `{when}` fired {tag}", result))
 
     # ---- status definitions (self-describing statuses) --------------
@@ -31638,10 +31745,25 @@ class Match:
         if killer is not None and killer != entity_id \
                 and killer in self.entities \
                 and self.entities.get(entity_id) is not e:
-            log.extend(self.fire_hook(
-                "on_kill", target_ids=[killer],
-                extras={"victim": entity_id, "killer": killer,
-                        "death_cause": cause_src}))
+            limit = self.rules.get("kill_hook_recursion_limit", 16)
+            limit = limit if isinstance(limit, int) else 16
+            if self._kill_hook_depth >= limit:
+                if not self._kill_hook_warned:
+                    self._kill_hook_warned = True
+                    log.append(f"⚠️ on_kill passives nest past "
+                               f"kill_hook_recursion_limit ({limit}): the "
+                               f"deaths go on without them in this chain.")
+                return log
+            self._kill_hook_depth += 1
+            try:
+                log.extend(self.fire_hook(
+                    "on_kill", target_ids=[killer],
+                    extras={"victim": entity_id, "killer": killer,
+                            "death_cause": cause_src}))
+            finally:
+                self._kill_hook_depth -= 1
+                if self._kill_hook_depth == 0:
+                    self._kill_hook_warned = False
         return log
 
     _MSG_FMT_RE = re.compile(r"\{([\w.]+)\}")
@@ -31726,8 +31848,12 @@ class Match:
         def sub(mo):
             found, v = look(mo.group(1))
             return "" if not found or v is None else str(v)
-        text = fmt.replace("\\n", "\n")
-        for _ in range(4):
+        # The engine's own marker characters can't come from a format (a GM
+        # text holding U+2063 printed it or broke a line's markers).
+        text = str(fmt).translate(_MARKER_CHARS).replace("\\n", "\n")
+        # Each pass settles the innermost conditionals; as many passes as
+        # the format nests (pass 83: a fifth level printed its markup).
+        for _ in range(text.count("{/?}") + 1):
             new = self._MSG_COND_RE.sub(cond, text)
             if new == text:
                 break
@@ -31820,12 +31946,14 @@ class Match:
             k_ctx = EvalCtx(this=self.current_entity_id(), target=eid)
             try:
                 engine.eval_program(effects, k_ctx)
-            except FormulaError:
+            except FormulaError as ex:
                 # A malformed effects formula is the GM's bug; the
                 # unconditional death below still fires, so kill stays
-                # useful. Swallow rather than turn every kill into a
-                # hard failure across the whole match.
-                pass
+                # useful. Named in a ⚠️, as a failing passive is (L82: it
+                # was swallowed without a word).
+                self.surface_log([self.unit_tag(eid)
+                                  + f"⚠️ default_kill_function_effects for "
+                                    f"`{eid}` failed: {ex}"])
         # The effects formula (or a side-effect passive) may have already
         # tripped natural death and removed the entity; only run the
         # pipeline if it's still present.
@@ -32807,9 +32935,11 @@ class Match:
                 r_ctx = EvalCtx(this=self.current_entity_id(), target=e.id)
                 try:
                     engine.eval_program(effects, r_ctx)
-                except FormulaError:
-                    # GM bug; don't make every revive into a hard error.
-                    pass
+                except FormulaError as ex:
+                    # GM bug; the revive goes on, named in a ⚠️ (L82).
+                    self.surface_log([self.unit_tag(e.id)
+                                      + f"⚠️ default_revive_function_effects "
+                                        f"for `{e.id}` failed: {ex}"])
         finally:
             self._death_check_suppressed_ids.discard(e.id)
         # on_revive fires with death checks active again — by now the
@@ -38491,7 +38621,14 @@ class Match:
         else:
             loc = self.find_corpse(eid)
             if loc is None:
-                return eid
+                gone = self._gone_units.get(eid)
+                if gone is None:
+                    return eid
+                # A unit that left without a corpse: the name it had (V37:
+                # it read as its raw id); the filter judges its last cell.
+                name = gone[0]
+                name = str(name).replace(UNIT_LINE_TAG, "")
+                return f"{UNIT_LINE_TAG}#{self.id}|{eid}|{name}{UNIT_LINE_TAG}"
             # A corpse record keeps the unit under `entity` (Y9: its
             # top-level `name` doesn't exist, so a dead unit read by id).
             rec = loc[2] if isinstance(loc[2], dict) else {}

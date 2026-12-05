@@ -23,7 +23,7 @@ from logic import (TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_K
 from logic import STATUS_DURATION_MODES, STATUS_TICK_WHENS, STATUS_LAYERS_KEY, status_layers_of, TRANSFORM_STATUS_FLAGS, STATUS_SOURCE_LOST_MODES, SOURCE_TICK_WHENS, TRANSFORM_MODE_KEY, glyph_problem
 from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY_FOLDER_DEPTH,
                    folder_within)
-from logic import VIEW_PIECE_RE, GROUP_PIECE_RE, join_group_pieces
+from logic import VIEW_PIECE_RE, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
 from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
@@ -3866,7 +3866,7 @@ def _render_template(tmpl: str, ctx: Dict[str, Any],
             return ""
         return inner
     # Run multiple times in case conditional bodies become eligible for more (rare).
-    for _ in range(4):
+    for _ in range(s.count("{/?}") + 1):
         new_s = _TMPL_COND_RE.sub(_cond_sub, s)
         if new_s == s:
             break
@@ -5827,8 +5827,11 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 label = a[len("label="):]
             elif a.startswith("pov="):
                 # pov=<team> restricts this channel to a team's view;
-                # pov=omniscient (or pov=) clears it back to seeing all.
+                # pov=omniscient (or pov=, or pov=none, the word that
+                # clears a setting elsewhere) clears it back to seeing all.
                 pov = a[len("pov="):]
+                if pov.lower() == "none":
+                    pov = "omniscient"
             else:
                 positional.append(a)
         target_mid = positional[0] if positional else mgr.get_active_for_channel(ctx.channel_key)
@@ -18879,7 +18882,14 @@ def _say_name_text(m: Optional["Match"], pov: Optional[str], mid: str,
     """A say() name marker's text in this channel (#215): the unit's name,
     its disguise's name to a view the disguise fools, the
     say_hidden_unit_name text to a view that can't see it."""
-    if m is None or m.id != mid or eid not in m.entities:
+    if m is None or m.id != mid:
+        return name
+    if eid not in m.entities:
+        # A unit dead or gone since the line was made is judged by its
+        # corpse, else by the cell it left (V37: its name printed to every
+        # view).
+        if pov is not None and not _dice_roll_shown(m, pov, mid, eid):
+            return str(m.rules.get("say_hidden_unit_name", "someone"))
         return name
     e = m.entities[eid]
     if pov is not None:
@@ -18935,7 +18945,16 @@ def _dice_roll_shown(m: Optional["Match"], pov: Optional[str], mid: str,
         return not _pov_hides(m, pov, eid)
     loc = m.find_corpse(eid)
     if loc is None:
-        return False
+        # Gone without a corpse in this command: the cell it left (L79: a
+        # target the hit deleted lost its grouped piece for every view).
+        gone = m._gone_units.get(eid)
+        if gone is None:
+            return False
+        _n, gx, gy, gmap = gone
+        mp = m.maps.get(gmap) if gmap else (
+            next(iter(m.maps.values())) if len(m.maps) == 1 else None)
+        return (mp is not None and mp.in_bounds(gx, gy)
+                and m.tile_visible_to(gx, gy, pov, mp))
     x, y, corpse, mp = loc
     return m.corpse_visible_to(eid, corpse, x, y, pov, mp)
 
@@ -19028,6 +19047,11 @@ def _filter_unit_lines_now(text: str, ctx: ReplyContext,
                 line, lambda mid, eid: _dice_roll_shown(m, pov, mid, eid))
             if line is None:
                 continue
+        if UNIT_CHOICE_RE.search(line):
+            # A grouped line's actor part as this view sees the actor (V36).
+            m, pov = seen()
+            line = resolve_unit_choice(
+                line, lambda mid, eid: _dice_roll_shown(m, pov, mid, eid))
         if GROUP_PIECE_RE.search(line):
             # A grouped damage line (#422): the targets this view sees.
             m, pov = seen()

@@ -39768,7 +39768,7 @@ SCENARIO 1115 — Units gone before the window closes (#36)
 !react ally cheer
 !ent remove ally
 !react hero pass
-?? `ally`'s `cheer` doesn't run: the reaction or its unit is gone
+?? Ally's `cheer` doesn't run: the reaction or its unit is gone
 !assert "entity[hero].hp == 26"
 !action orc slash hero
 !ent remove orc
@@ -53567,3 +53567,138 @@ marks the ram usable while it requires `wooden` (the cart's tag) and
 names the cart as the unit whose tags don't fit once it requires
 `pilot`, matching what `!action` does each time.
 HARNESS-ALLOWS-ERRORS (the refused ram is the point)
+
+SCENARIO 1397 — Grouped lines and kill credit per view: a hidden actor, a target the hit deleted, a dealer that died in the same command (V36, L79, V37)
+--------------------------------------------------------------------------------
+!match new pv PV 14 14
+!match use pv
+!ent add hero Hero 30 2 2 9
+!ent set_vars hero team=red fog_vision_radius=4
+!ent add ally Ally 20 3 2 4
+!ent set_var ally team red
+!ent add spy Spy 20 12 12 3
+!ent set_var spy team blue
+!ent set_var spy actions.zqxrain.target entity_list
+!ent set_var spy actions.zqxrain.body "for t in target:\n    deal_damage(t, 3)"
+!ent add gob Gob 10 4 4 2
+!ent set_vars gob team=blue __death_result=delete
+!ent set_var hero actions.volley.target entity_list
+!ent set_var hero actions.volley.body "for t in target:\n    deal_damage(t, 12)"
+!system set default damage_line_grouping per_action
+!system set default damage_group_message_format "🩸 {actor} [{id}|{hp}] {action} hits {count}: {targets}."
+!match fog on
+!as view red
+!eval "use_action('spy', 'zqxrain', ['hero', 'ally'])"
+?? 🩸 someone [|]  hits 2: Hero −3, Ally −3.
+?! zqxrain
+?! spy
+!eval "use_action('hero', 'volley', ['gob', 'spy'])"
+?? 🩸 Hero [hero|27] volley hits 1: Gob −10 (2 overkill).
+?! Spy
+!as view clear
+!ent add ba Barrel 5 7 7 1
+!ent set_var ba __death_result delete
+!ent add bb Barrel2 5 8 7 1
+!passive add ba boom on_death "deal_damage('bb', 50, attacker=self)"
+!ent damage ba 10
+?? died (Barrel)
+?! (ba)
+!ent add zqxmine Mine 5 12 10 1
+!ent set_vars zqxmine team=blue __death_result=delete
+!passive add zqxmine boom on_death "deal_damage('ally', 50, attacker=self)"
+!as view red
+!eval "kill('zqxmine')"
+?? died (someone)
+?! zqxmine
+?! Mine
+
+Expected: Under per_action grouping and a red view, the hidden spy's
+grouped line reads its actor as "someone" with its own placeholders and
+its action's name empty; the count is the targets red sees. The hero's
+volley deletes the goblin it kills: red still reads the hit on the
+goblin it watched die (judged by the cell it left) and counts one
+target, the spy's hit dropped. A barrel deleted by its death kills
+another: the death line names it "Barrel", not its id. A hidden blue
+mine deleted on death kills the red ally: red reads "died (someone)".
+
+SCENARIO 1398 — Hook traces per view, a passive's packet during an action, breakdown sections with conditionals, failing kill / revive rules, deep conditionals, `pov=none`, on_kill loops (V38, L80, L81, L82, L71, pass 83 items)
+--------------------------------------------------------------------------------
+!match new hv HV 14 14
+!match use hv
+!ent add hero Hero 80 2 2 9
+!ent set_vars hero team=red fog_vision_radius=5
+!ent add ally Ally 20 3 2 4
+!ent set_var ally team red
+!zone new zqxpit
+!zone add zqxpit 4 2
+!zone hook zqxpit on_enter "entity[self].stung = 1"
+!system set default zone_visibility_condition "zone_name != 'zqxpit' or pov_team != 'red'"
+!match fog on
+!match bind pov=red
+!ent move ally 1 right
+?! zqxpit
+!match bind pov=none
+!ent move ally 1 left
+!ent move ally 1 right
+?? zqxpit
+!ent add gob Gob 60 6 6 2
+!passive add gob thorns on_damage_taken "deal_damage(attacker, 40, attacker=self)"
+!ent set_var hero actions.stab.target entity
+!ent set_var hero actions.stab.body "deal_damage(target, 5)"
+!system set default damage_message_format "🩸 {name} takes {amounts} [{attacker}|{source}]."
+!action hero stab gob
+?? 🩸 Gob takes 5 damage [Hero|action:actions.stab].
+?? 🩸 Hero takes 40 damage [Gob|].
+!system unset default damage_message_format
+!passive remove gob thorns
+!damage step add sharp side=attacker "for c in components:\n    c.amount = c.amount * 2"
+!system set default damage_message_format "🩸 {name} takes {effective}{?breakdown?} [{breakdown}{?attacker?} by {attacker}{/?}]{/?}."
+!ent damage gob 6 from=hero
+?? [6, +6 sharp = 12 by Hero]
+!match bind pov=red
+!ent damage gob 6 from=hero
+?? 🩸 Gob takes 12 damage.
+?! by Hero
+!match bind pov=omniscient
+!system unset default damage_message_format
+!system set default death_message_format "💀 {?name?}a{?name?}b{?name?}c{?name?}d{?name?}e{/?}{/?}{/?}{/?}{/?} {name} died."
+!ent add n5 N5 5 9 9 1
+!ent kill n5
+?? 💀 abcde N5 died.
+!system unset default death_message_format
+!system set default default_revive_function_effects "entity[self].hp = 1 / 0"
+!ent revive n5
+?? default_revive_function_effects for `n5` failed
+!system unset default default_revive_function_effects
+!ent add n6 N6 5 10 9 1
+!system set default default_kill_function_effects "entity[self].gone = 1 / 0"
+!ent kill n6
+?? default_kill_function_effects for `n6` failed
+!system unset default default_kill_function_effects
+!ent add r4 R4 5 11 11 1
+!ent set_var hero actions.slay.target entity
+!ent set_var hero actions.slay.body "kill(target)"
+!passive add hero loop on_kill "revive(victim)\nkill(victim)"
+!action hero slay r4
+?? kill_hook_recursion_limit (16)
+!eval "has_corpse('r4')"
+?? True
+!system set default death_message_format "💀 {name} died ⁣x."
+!ent revive r4
+!passive remove hero loop
+!ent kill r4
+?? 💀 R4 died x.
+
+Expected: The zqxpit zone is hidden from red: its hook trace doesn't
+reach the red channel, and reaches an omniscient one (`pov=none` clears
+the view as `pov=omniscient` does). The goblin's thorns passive hits
+back during the hero's stab: its packet has the goblin as attacker and
+no source (the action's source is for the action's own programs). A
+`{?breakdown?}` section holding an inner conditional goes whole for a
+view the breakdown is hidden from. Five nested conditionals all
+resolve. Failing revive and kill effects rules are named in a ⚠️ and
+the revive / kill go on. An on_kill passive that revives and kills
+again stops at kill_hook_recursion_limit with one warning, and the
+victim ends as a corpse. A format holding the invisible marker
+character (U+2063) prints without it.
+HARNESS-ALLOWS-ERRORS

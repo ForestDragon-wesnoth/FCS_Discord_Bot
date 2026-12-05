@@ -951,7 +951,9 @@ aside: what they call is guarded) and the var writers with a refusal
 (`_read_only_namespace`, keeping docstrings for `!help`). A condition,
 visibility formula or note that writes fails as a formula error there:
 a player's `!action list` once ran a writing `!func` and made undo steps
-and journal entries in their name.
+and journal entries in their name. Discord board refreshes, roster boards
+and GUI redraws hold READ_ONLY_EVAL too (L70: a look condition's write
+landed after the command's commit).
 
 **Identifier surfaces** resolved at runtime: `_ALLOWED_FUNCS` (pure helpers),
 `_MATCH_FUNC_NAMES` (match-bound), `HOOK_CONTEXT_NAMES` (bindings a fire site
@@ -1011,7 +1013,12 @@ its arguments.
 
 **Action mode** (`action_mode=True`) adds: `source.<path>`, `args.<key>`, `target.x` etc. (any bare-Name root)
 pass through to runtime attribute resolution — Python dunders (`__x__`) are
-rejected there, engine dunder vars (`__follows`) are fine; `for x in target`
+rejected there, engine dunder vars (`__follows`) are fine, and a name with
+ONE leading underscore (`_x`) is refused in every passthrough (F25, 1381:
+`source._entity`, `this_action._match`, `this_passive._m`, `incoming._m`
+reached the live Match past every store check; a GM key of that shape is
+read with `get(x, '_key')`, SourceProxy / StatusSourceProxy take
+`proxy_get`); `for x in target`
 when target is a list; the builtins `cmd`, `fail`, `choose`, `choose_number`.
 
 **Body sources** from chat contain a literal backslash-n: every body-accepting
@@ -1594,7 +1601,13 @@ hardcodes**.
   as lines about the unit it fired on (`logic._hook_line_tag`: where it
   stands, else its corpse's cell), so a channel whose view can't see it
   drops them (987); a tile's or zone's hook lines (`fired for <unit>`)
-  the same way (`Match._hook_lines_about`, 1159).
+  the same way (`Match._hook_lines_about`, 1159), and also carry a
+  STATUS_HIDE_RE marker naming the team views that can't see the zone or
+  the cell (`seen=`, V38). A unit gone from the match (`Match._gone_units`:
+  its name, cell and map when it left, runtime) is judged in name markers,
+  dice rolls and group pieces by its corpse, else by that cell, and named
+  by that name (V37, L79). The reply filter runs inside a vision pass per
+  match (X33: 20 s at 4000 units before).
 - **Several hooks per passive** (#489, 1268-1269): `when` may list hooks
   joined by commas (`on_turn_start,on_revive`), on every passive add;
   `logic.passive_hooks` checks the list (an empty word, a hook twice, or
@@ -1721,7 +1734,12 @@ hardcodes**.
   item's: its record through write_var; a status's: the instance takes a
   copy of the status's `passives` with that record off, so later
   definition edits no longer reach that bearer's copy) and the error line
-  gains a ⚠️ naming how to switch it on.
+  gains a ⚠️ naming how to switch it on. The count is written in place
+  with no var hook or status event (`passive_data_write(quiet=True)`, L64:
+  a failing on_var_written item passive saw its own count as a write); the
+  held-passive cache keys `enabled` with the record's other fields
+  (`HELD_PASSIVE_FIELDS`). A failing passive's own say() lines read before
+  its FAILED line, a status tick's before its countdown (`_surface_mark`).
 - **Var hooks** (`on_var_*`, `on_var_written`, `on_var_write_attempt`): run
   bottom-up for subtree writes; `self` is the CURRENT-TURN unit, and the
   extras carry changed_key / old_value / new_value / intended_value /
@@ -2589,7 +2607,9 @@ hardcodes**.
   prepare's run in `ex["count_use"]`). Reads `actions_used(eid,
   since='own_turn', tag=, name=, path=)` / `actions_used_list` (since:
   own_turn / turn / round / ever); writes `actions_used_add` /
-  `actions_used_remove`.
+  `actions_used_remove`. A new unit under an id (not a revive) starts with
+  no uses: `Entity.spawn` drops the id's action and reaction log entries
+  and any user's focus on it (`Match.forget_unit_history`, L66, L72).
 - **An action's own data** (#22, 1346-1347): `this_action` (an
   `ActionDataProxy`, bound in every program of the action, its conditions,
   list note and a reaction's condition) reads and writes the action's
@@ -2614,7 +2634,12 @@ hardcodes**.
   the turn order counts on its riders' turns; skipped turns count, extra
   turns don't): each action above 0 takes `action_cooldown_tick_formula`
   (binding `cooldown_left`), skipped in the turn the cooldown started, so
-  `cooldown: n` keeps it unusable for the holder's next n own turns.
+  `cooldown: n` keeps it unusable for the holder's next n own turns; under
+  `turn_start` the first own turn start after the use is skipped instead,
+  and its stamp cleared (L65). `cooldown_started` (`logic.COOLDOWN_STAMP_KEY`)
+  is the match's clock: copies, transfers, templates and prefabs strip it
+  (`strip_cooldown_stamps`, L73). A cooldown past `COOLDOWN_MAX` (1e9)
+  turns starts none, with a ⚠️.
   `action_cooldown_tags` (default `cooldown`) are added to every action
   with a cooldown at discovery (source `rule action_cooldown_tags`), an
   ordinary tag a status can forbid. The two formula rules lint as
@@ -2842,7 +2867,11 @@ hardcodes**.
   secret rules hidden as in `$()`), refused to a non-host under
   `inline_args_access host`; words holding it move last, each reading
   counts against the owner limit `selector_formula_checks` (2000) and past
-  it the query is refused (`_WhereState`); a runtime error is no match,
+  it the query is refused (`_WhereState`); one budget per QUERY (X32,
+  `_query_budget`): the readings of all its `where:` words together, and
+  one formula_cell_limit of cells shared by every area builder they call
+  (`formula.QUERY_CELL_BUDGET`, charged by `_cell_budget`) and every
+  `sees:` sight line; a runtime error is no match,
   counted in one ⚠️, and a comparison whose value names a var the units
   hold (`hp<max_hp`) ends with a ⚠️ naming `where:` (`_selector_notes`).
   A `|` inside a `where:` formula is formula text.
@@ -3561,7 +3590,12 @@ hardcodes**.
   on_death binds `killer` for it too; a host's `!ent kill` has none.
   **on_kill** (#387, 1264) fires on the killer (own, team, global
   passives) at the end of `_process_death_one`, `victim` / `killer`
-  bound; not for a killer gone by then or killing itself.
+  bound; not for a killer gone by then or killing itself. on_kill passives
+  nest at most `kill_hook_recursion_limit` (16, ceiling) deep, then the
+  deaths go on without them, one ⚠️ (L71: revive-and-kill ran to Python's
+  limit). A failing default_kill_function_effects /
+  default_revive_function_effects is named in a ⚠️ and the kill / revive
+  goes on (L82).
   **on_part_destroyed** (#388, 1265) fires on the body root from
   `_process_part_death` (not in a cascade), before a vital part's kill,
   with `destroyed_part`, `part_parent`, `killer` (`part` is a function,
@@ -3795,7 +3829,11 @@ hardcodes**.
   deleted / the tile's data cleared, and `expires_into` (#404) makes a
   zone of that definition on the same cells (the owner carried) or places
   that tile template. Counting is plain: 1 placed in a round ends at that
-  round's end.
+  round's end. A tick formula of the shape `expires_in - <n>` (the
+  default) is worked out without the formula engine (`_LIFETIME_FAST`);
+  any other reads at most the owner limit `lifetime_formula_checks`
+  (2000) zones and tiles per countdown, the rest keeping their count with
+  a ⚠️ (X29: 40,000 tiles took 75 s a round end).
 - **Zone owners** (#358, 1352): a zone's `owner` (`ZONE_OWNER_KEY`, a
   unit id, saved; `!zone owner <name> [<unit> | -]`, `owner=` on `!zone
   place` / `zone_place` / `zone_spawn`, `zone_set_owner` mutating,
@@ -3816,7 +3854,9 @@ hardcodes**.
   the zone's own data. It is a HOOK_CONTEXT name and a
   `formula._ANY_MODE_WRITE_ROOTS` entry (writable by attribute in any
   program, so every hook validator accepts it); elsewhere it is
-  `_UNBOUND_HOOK_UNIT`, which refuses. A zone rename leaves the old key.
+  `_UNBOUND_HOOK_UNIT`, which refuses. The keys move with a resize, a map
+  rename and a zone rename, and go with a deleted zone
+  (`Match.rekey_hook_unit_data`, L63).
 - **Moving zones** (1149-1151): `Match.zone_move(name, dx, dy)` jumps,
   `zone_step(name, dir, n, face=)` walks a cell at a time (`!zone move
   <name> <dx> <dy> | <dir> [n] [face]`, formulas `zone_move` /
@@ -4058,8 +4098,9 @@ hardcodes**.
   (`_deny_notice`, `mgr._window_posts`), or is the reply when the host
   denies from that channel. `!approve <id|all> always` (#399) runs the
   request, then stores the per-player override `@<user> <command sub>` =
-  all (`_always_key`: the subcommand when the first word is one, else the
-  command; `_approve_always`), journaled as a stored state of its own
+  all (`_always_key`: the subcommand when the first word is one, an
+  elevated word (`map full`, X31) like one, else the command;
+  `_approve_always`), journaled as a stored state of its own
   (`_journal_outside`), since no command of the journal replays it. Who
   may: the rule `approve_always_access` (hosts default, owner, off; user
   call: any host, switchable off).
@@ -4084,7 +4125,9 @@ hardcodes**.
   focus; a journal entry records `me` when it differs from its `uid`, and
   replays set it) in `_resolve_eid`, action targets
   (`_resolve_eid_for_action`) and `!ent`'s first unit slot. `me` is a
-  RESERVED_IDS entry; formulas keep `self`.
+  RESERVED_IDS entry; formulas keep `self`. A focus drops when its unit
+  leaves for good (`Match.forget_unit_focus`) and when a new unit takes the
+  id; `!ent focus` names a focused corpse (L72).
 - **Hosts:** `Match.owner` + `cohosts` (`!host add/remove/list`, owner
   only), plus every holder of the `gm` capability (§3 "Role
   capabilities"; `caller_hosts`). A check on the caller's host authority
@@ -4467,7 +4510,10 @@ hardcodes**.
   off. `!match trash` (a player read) lists them newest first, numbering
   copies of one id; `!match restore <id> [n]` (its owner or an
   administrator) brings one back unbound (user call), refused while an id
-  is taken or its system is gone.
+  is taken or its system is gone. Kept copies (deleted and rerun matches)
+  go through `Storage.keep_trash_copy`: compact JSON, counted in the
+  trash's usage at once, no copy past the global limit (a note says so),
+  and `purge_trash` walks `deleted_matches/` and `reruns/` (X30).
 - **Systems and rules:** a `GameSystem` holds rule overrides, tile
   templates, functions, aliases, default vars / passives / clamps. A match
   copies its system's rules into `match.rules` at creation and on every
@@ -5903,7 +5949,13 @@ in full: 1123-1139).
   a `logic.GROUP_PIECE_RE` marker the reply filter keeps only for views
   that see its unit (say() names resolved first), joined with commas; a
   line left with none is dropped. Passives, hooks and steps keep their
-  own lines; a nested action groups its own.
+  own lines; a nested action groups its own. The line is a
+  `logic.UNIT_CHOICE_RE` marker holding two renderings, for a view that
+  sees the actor and for one that doesn't ({actor} the hidden-unit text,
+  its placeholders and {action} empty), the pieces once after it
+  (GROUP_TARGETS_OPEN) and `{count}` the pieces the view keeps
+  (GROUP_COUNT_MARK; V36). A GM format's marker characters are stripped
+  (`_MARKER_CHARS`), and message conditionals nest to any depth.
 - **Body parts** (design §10.5): a packet on a part (also `damage_part`,
   `damage_spread`, which route through it) plans the share BEFORE writing
   (`_plan_share`, so a bad knob refuses the hit; worked in exact
@@ -5947,9 +5999,11 @@ in full: 1123-1139).
   reaching its body), else None (`copy_key(bystander=False)`: a splash
   beside the target read the target's copy, #6, 1315).
 - **Defaults** (formula.py `_packet_defaults`): a status tick (`status:<n>`),
-  a zone hook, a tile hook, else `action.ACTION_ORIGIN` (set by run_action
+  a zone hook, a tile hook, else, inside the action's own programs
+  (`formula.ACTION_PROGRAM`), `action.ACTION_ORIGIN` (set by run_action
   around its programs: the actor and `action:<path>`; a reaction's half is
-  its own action, so the reacting unit).
+  its own action, so the reacting unit). A passive or hook firing while an
+  action runs names no source of its own (L80).
 - **Surface**: `deal_damage`, `heal`, `damage_forecast`,
   `healing_forecast` (mutating), `last_damage(eid, taken|dealt)`,
   `last_healing(eid, received|given)` (read), `step_*` (mutating);

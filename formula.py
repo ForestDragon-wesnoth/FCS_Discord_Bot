@@ -12145,7 +12145,11 @@ class FormulaEngine:
                 d_source = (f"tile:{ex.get('tile_x')},{ex.get('tile_y')}"
                             + (f",{ex['tile_map']}" if ex.get("tile_map")
                                else ""))
-            else:
+            elif ACTION_PROGRAM.get():
+                # The action's own programs (body, cost, the `!func`s they
+                # call); a passive or hook firing while an action runs
+                # names no source of its own (L80: thorns that killed the
+                # attacker read "died (Gob's stab)").
                 origin = _action.ACTION_ORIGIN.get()
                 if origin is not None:
                     d_dealer, d_source = origin[0], f"action:{origin[1]}"

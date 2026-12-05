@@ -34,7 +34,7 @@ from fractions import Fraction
 import contextvars
 import math
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from logic import (VTTError, NotFound, jcopy, check_tag, check_tag_filter,
                    tag_filter_matches, VAR_NAME_RULES, _check_var_path_rule,
@@ -961,12 +961,18 @@ def _effective(m: Any, kind: str, result: Dict[str, Any]) -> None:
     result["surplus"] = sur
 
 
-def effective_text(m: Any, kind: str, eff: Dict[str, Any]) -> str:
+def effective_text(m: Any, kind: str, eff: Dict[str, Any],
+                   sur: Optional[Dict[str, Any]] = None) -> str:
     """`10 damage and 3 stamina damage` (as amounts_text); healing names
-    each pool by its var: `9 hp and 3 stamina` (#586)."""
+    each pool by its var: `9 hp and 3 stamina` (#586). A pool that took
+    nothing but went past its clamp is named too, so `{surplus}` reads
+    beside the pool it belongs to (pass 84: "recovers 5 stamina (3
+    over)", the 3 being hp's)."""
     if kind == "damage":
         return amounts_text(m, kind, eff)
-    shown = {p: v for p, v in eff.items() if v} \
+    sur = sur or {}
+    shown = {p: v for p, v in eff.items()
+             if v or (isinstance(sur.get(p), (int, float)) and sur[p] > 0)} \
         or dict(list(eff.items())[:1])
     return " and ".join(f"{v} {p}" for p, v in shown.items()) \
         or "nothing"
@@ -1110,6 +1116,19 @@ def breakdown_text(m: Any, kind: str, result: Dict[str, Any]) -> str:
         if delta:
             sign = "+" if delta > 0 else "\u2212"
             bits.append(f"{sign}{abs(delta)} {t['step']}")
+        else:
+            # A step that moved the hit to other pools keeps the total
+            # (pass 84: it was left out).
+            def pools(cs: Any) -> Dict[str, Any]:
+                out: Dict[str, Any] = {}
+                for c in cs or []:
+                    out[str(c.get("pool"))] = out.get(str(c.get("pool")),
+                                                      0) + c["amount"]
+                return {p: v for p, v in out.items() if v}
+            after = pools(t.get("after"))
+            if pools(t.get("before")) != after and after:
+                bits.append(f"{t['step']} \u2192 "
+                            + " and ".join(sorted(after)))
     total = _tidy(sum(v for v in result["taken"].values()
                       if isinstance(v, (int, float))))
     return ", ".join(bits) + f" = {total}"
@@ -1132,8 +1151,39 @@ def _breakdown_teams(m: Any, kind: str, result: Dict[str, Any]) -> Any:
     return teams
 
 
-_BREAKDOWN_SECTION = re.compile(
-    r"\{\?breakdown\?\}((?:(?!\{\?[\w.]+\?\}).)*?)\{/\?\}", re.DOTALL)
+_COND_OPEN = re.compile(r"\{\?[\w.]+\?\}")
+_BREAKDOWN_OPEN = "{?breakdown?}"
+_COND_CLOSE = "{/?}"
+
+
+def _sub_breakdown_sections(fmt: str, fn: Callable[[str], str]) -> str:
+    """`fmt` with every `{?breakdown?}...{/?}` section replaced by
+    fn(its body), the body read to its own closing mark past any
+    conditional it holds (L81: a section holding one was left to the
+    generic renderer, which kept it around an empty breakdown)."""
+    out: List[str] = []
+    i = 0
+    while True:
+        a = fmt.find(_BREAKDOWN_OPEN, i)
+        if a < 0:
+            out.append(fmt[i:])
+            return "".join(out)
+        j, depth = a + len(_BREAKDOWN_OPEN), 1
+        while depth:
+            mo = _COND_OPEN.search(fmt, j)
+            c = fmt.find(_COND_CLOSE, j)
+            if c < 0:
+                out.append(fmt[i:])      # unclosed: left as written
+                return "".join(out)
+            if mo is not None and mo.start() < c:
+                depth += 1
+                j = mo.end()
+            else:
+                depth -= 1
+                j = c + len(_COND_CLOSE)
+        out.append(fmt[i:a])
+        out.append(fn(fmt[a + len(_BREAKDOWN_OPEN):j - len(_COND_CLOSE)]))
+        i = j
 
 
 def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
@@ -1163,7 +1213,7 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
         "amounts": amounts_text(m, kind, result["taken"]),
         # #586: the real change and what went past it; `{surplus}` is
         # empty at 0, so `{?surplus?}...{/?}` shows only a real surplus.
-        "effective": effective_text(m, kind, eff),
+        "effective": effective_text(m, kind, eff, sur),
         "surplus": total if total else "",
         **{f"effective.{p}": v for p, v in eff.items()},
         **{f"surplus.{p}": v for p, v in sur.items()},
@@ -1197,18 +1247,18 @@ def _fill_breakdown(m: Any, kind: str, result: Dict[str, Any], fmt: str,
         return view_piece(m.id, teams, t)
     n = [0]
 
-    def section(mo: Any) -> str:
+    def section(body: str) -> str:
         key = f"breakdown__{n[0]}"
         n[0] += 1
         if not text:
             extra[key] = ""
         else:
             inner = m.render_unit_message(
-                mo.group(1), e.id, e.name, e.x, e.y, e.vars,
+                body, e.id, e.name, e.x, e.y, e.vars,
                 part_of=e.part_of or "", extra=dict(extra, breakdown=text))
             extra[key] = marked(inner)
         return "{" + key + "}"
-    fmt = _BREAKDOWN_SECTION.sub(section, fmt)
+    fmt = _sub_breakdown_sections(fmt, section)
     extra["breakdown"] = marked(text)
     return fmt
 
@@ -1297,7 +1347,8 @@ def _group_line(m: Any, kind: str, fr: Dict[str, Any],
         total = _tidy(sum(v for v in ent["effective"].values()))
         over = _tidy(sum(v for v in ent["surplus"].values()))
         extra = {
-            "effective": effective_text(m, kind, ent["effective"]),
+            "effective": effective_text(m, kind, ent["effective"],
+                                        ent["surplus"]),
             "total": total, "surplus": over if over else "",
             "hits": ent["hits"] if ent["hits"] > 1 else "",
             **{f"effective.{p}": v for p, v in ent["effective"].items()},
@@ -1310,13 +1361,24 @@ def _group_line(m: Any, kind: str, fr: Dict[str, Any],
         pieces.append(group_piece(m.id, eid, text))
     if not pieces:
         return ""
+    from logic import (unit_choice, GROUP_TARGETS_MARK, GROUP_TARGETS_OPEN,
+                       GROUP_COUNT_MARK)
     actor = m.entities.get(fr["actor"])
-    return m.render_unit_message(
+    seen = m.render_unit_message(
         gfmt, fr["actor"], m.say_name(fr["actor"]),
         getattr(actor, "x", ""), getattr(actor, "y", ""),
         actor.vars if actor is not None else {},
         extra={"actor": m.say_name(fr["actor"]), "action": fr["action"],
-               "targets": "".join(pieces), "count": len(pieces)})
+               "targets": GROUP_TARGETS_MARK, "count": GROUP_COUNT_MARK})
+    # For a view that can't see the actor (V36): the hidden-unit text for
+    # {actor}, nothing of its own placeholders or its action's name.
+    hidden_name = str(m.rules.get("say_hidden_unit_name", "someone"))
+    hidden = m.render_unit_message(
+        gfmt, "", hidden_name, "", "", {},
+        extra={"actor": hidden_name, "action": "",
+               "targets": GROUP_TARGETS_MARK, "count": GROUP_COUNT_MARK})
+    return (unit_choice(m.id, fr["actor"], seen, hidden)
+            + GROUP_TARGETS_OPEN + "".join(pieces) + GROUP_TARGETS_OPEN)
 
 
 def _log_packet(m: Any, kind: str, result: Dict[str, Any]) -> None:
@@ -1332,7 +1394,8 @@ def _log_packet(m: Any, kind: str, result: Dict[str, Any]) -> None:
                 amounts=amounts_text(m, kind, result["taken"]),
                 taken=dict(result["taken"]), lost=dict(result["lost"]),
                 effective=effective_text(m, kind,
-                                         result.get("effective") or {}),
+                                         result.get("effective") or {},
+                                         result.get("surplus") or {}),
                 surplus=surplus_total(result),
                 effective_pools=dict(result.get("effective") or {}),
                 surplus_pools=dict(result.get("surplus") or {}))

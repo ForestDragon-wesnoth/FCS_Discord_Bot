@@ -3984,6 +3984,7 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
         "_dying_ids", "_death_recheck", "_death_depth", "_death_draining",
         "_death_check_deferred_ids", "_deleting_maps",
         "_alive_eval_depth", "_vision_memo", "_looks_memo", "_spatial", "_uflags", "_size_touch",
+        "_gone_units", "_kill_hook_depth", "_kill_hook_warned",
         "_request_seq", "pending_requests", "held_commands",
         # Wall clock of the open reaction window (expiry; runtime).
         "_reaction_opened",
