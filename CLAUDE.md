@@ -1421,7 +1421,7 @@ hardcodes**.
   `STORE_DEPTH_LIMIT`, total items `STORE_SIZE_LIMIT`, integer digits
   `STORE_INT_DIGITS` (a value past them couldn't be saved or printed).
 - **Unit ids** follow `ID_RE`; `RESERVED_IDS` (self / this / current /
-  parent) and ids `entity[X]` would read as something else
+  parent / me / match) and ids `entity[X]` would read as something else
   (`unreachable_id`: hook and action bindings such as target / actor /
   rider, Python keywords, True / None) are refused at creation
   (`Entity.__post_init__`) and as template names; `mint_entity_id` skips
@@ -1492,6 +1492,31 @@ hardcodes**.
   leave subtrees. `!ent var_add <id> <path> <n>` / `var_move` / `var_copy
   <id> <path> <dest id> <dest path>` are the typed container helpers
   (undo steps; a player's go to the approval queue) (1178).
+- **Stores** (#436, user design, 1404): a store name stands where a unit
+  id goes in the container helpers (`var_add`, `var_move`, `var_copy`,
+  `item_add` / `item_consume`, `var_sum_field`, `var_keys`, `var_sum`,
+  `var_clear`; `!ent var_add|var_move|var_copy|clear_var`, either end of
+  a move or copy): `team:<t>` (team data), `zone:<name>` (a zone's data),
+  `map:<name>` (map vars), `match` (match vars; `match` is a RESERVED_IDS
+  entry). Tiles aren't stores. `logic.parse_store_ref`,
+  `Match.store_root / store_read / store_write / store_delete` (the
+  store's own writer: `team_set`, `Map.zone_set_path`,
+  `match_var_write`, `map_var_write`); formula.py reaches either kind
+  through its "end" helpers (`_var_end`, `_end_read`, `_end_write`,
+  `_end_delete`; a corpse is the third kind). Store writes fire no var
+  hooks; a missing zone or map is refused, a team store is made on its
+  first write. `vtt_commands._ent_store_end` checks the view (a zone the
+  view can't see, a team's data under team_data_visibility).
+- **Store clamps** (#364, 1405): each store keeps its own clamps:
+  `__clamps` (`STORE_CLAMPS_KEY`, `store_clamp_key_error`: no other write
+  may touch it) in team data and map vars, a `clamps` field on a zone
+  (plus its definition's, read live, the zone's own path winning; `!zone
+  def clamp <d> <path> ... | remove <path> | list`), `Match.clamps` for
+  the match (saved). `!clamp add|remove|list <store> ...`
+  (`_clamp_store`); every store write applies them
+  (`Match._store_clamped`, `_apply_clamp` with the store's root, so a
+  bound path such as `max=max_hp` reads the same store). The writers
+  report the stored value (`!team set`, `!zone set`, team_add).
 - **Container helpers** (the engine has no inventory concept): `var_add`,
   `var_move` (looting), `var_copy`, `var_sum_field`, `item_add` /
   `item_consume` (drops the container at 0; `amount_field` rule; `var_move`
@@ -1789,9 +1814,16 @@ hardcodes**.
   passive listens), whether or not the tile or zone holds a hook;
   bindings tile_x / tile_y / tile_map, zone_name / zone_map (tags are
   read with `zone_tags()` / `tile_tags()`, functions of those names).
-- **Event bus:** `emit(name, payload, target)` / `!emit`. Global handlers
+- **Event bus:** `emit(name, payload, target, zone=None)` / `!emit ...
+  [zone=<zone>]`. Global handlers
   fire ONCE (self = target, else the current unit); a directed event also
-  fires the target's team + own handlers. Payload via `event_get` /
+  fires the target's team + own handlers. Zones answer too (#438, 1407):
+  a zone's or its definition's `event:<name>` hook (`is_zone_hook`,
+  `!zone hook` / `!zone def hook`) fires once per emit after the
+  passives, maps in order and zones in creation order (a zone deleted
+  meanwhile skipped), self = the target else the current unit,
+  `zone_name` / `event_name` bound (`_fire_zone_hook(extra=)`); `zone=`
+  fires that zone alone. Payload via `event_get` /
   `event_has`; `event_name` binding; `event_recursion_limit`.
   `declare_winner` emits `match_outcome` (winner / reason / round) — the bus
   was chosen because `fire_hook` runs globals once PER TARGET unit
@@ -3946,6 +3978,28 @@ and carried maps' handling; L71). Message and log conditionals nest
   binding kept, resumes on revive or a part heal). The binding is by id, so
   a suspended aura also resumes around a LATER unit that reuses the id
   (left as-is) (388-389, 519-520).
+- **Status auras** (#439, user design, 1408-1409): a status's `aura`
+  field `{definition, radius, metric}` (`status_field`, so level entries
+  set their own; `!status aura <name> <zone_def> [radius=] [metric=] |
+  <name> -`, a level field too; `status_aura_spec`) gives every living
+  unit holding it a zone of that definition anchored to it (an aura
+  around its whole body), owned by it (#358), named in the instance as
+  `__aura` (`STATUS_AURA_KEY`) and marked on the zone as `status_aura:
+  {unit, status}` (`ZONE_STATUS_AURA_KEY`). `Match.sync_status_auras`
+  reconciles both sides: a holder without its zone (or with one out of
+  date: another unit's, another map, another definition) gets a new one;
+  a changed radius or metric re-stamps; a marked zone nobody holds is
+  deleted. Run from `_emit_status_diff` when either side of the change
+  carries the field, `Entity.spawn` (after held grants), `Entity.remove`
+  (deaths too) and the end of each command that changed the match
+  (`_settle_after`, when `status_auras_possible`), one sync at a time per
+  match (`AURA_SYNCING`: a nested call asks the running one for another
+  pass, at most ZONE_GRANT_PASSES). A missing definition is a ⚠️ when the
+  status arrives (not from the end-of-command sweep). Statblocks,
+  templates and prefabs strip `__aura` (`without_zone_grants`); a prefab
+  leaves the aura zones out and carries the zone definitions a carried
+  status's aura names (`prefab._aura_definitions`); `!zone copy` drops
+  the mark.
 - **Status-granting zones** (#136, 961-964): a zone's / definition's
   `grants` (status -> {level, data, linger}; `!zone grant | ungrant |
   grant_condition | grant_bodies`, the same under `!zone def` and `!system
@@ -5671,6 +5725,16 @@ dump` is the raw data for the GM.
   `private_var_host_reminder` (default on), at most once per
   `private_var_reminder_cooldown` minutes (10) per host and channel
   (runtime, wall clock: a reply, never match state).
+  **Private zone and tile data** (#437, 1406): rules `private_zone_data`
+  and `private_tile_data` (hosts only) and `team_private_zone_data`
+  (hosts and the view of the zone owner's team, `Match.zone_data_team`),
+  the private_vars path syntax, plus `__private_container` inside the
+  data (`data_privacy_spec`, `Match.reader_data` / `data_path_hidden`).
+  Covered: `!zone info`, `!zone list` keys, `!map cell`, `!tile info`,
+  `!zone def info` / `!tile def info` data, and the zone / tile functions
+  under a reader (`zone_get` / `has` / `keys`, `tile_get` / `has` /
+  `keys`: a hidden path reads as missing, through `match._view_reader`).
+  All three are SECRET_RULES and count for `_match_has_private`.
   Scope (user call): private vars hide the obvious where players expect
   to look; they needn't be airtight. A player working around them (a
   mutating `!eval` through an access override, a clamp's path in `!clamp

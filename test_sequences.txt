@@ -53908,3 +53908,282 @@ hero ends at 12). A deleted match kept in
 the trash is part of the server's storage use, and once the server's
 limit is lowered under that use, the next command that grows the
 server cuts the kept copy first (`!match trash` no longer lists it).
+
+SCENARIO 1404 — Container helpers on team, match, map and zone stores (#436)
+--------------------------------------------------------------------------------
+!match new st ST 8 8
+!match use st
+!ent add hero Hero 30 2 2 5 team=red
+!ent set_var hero bag.potion.amount 3
+!team set red stash.gold 10
+!ent var_add team:red stash.gold 5
+?? 15
+!ent var_move hero bag.potion team:red stash.potion
+!assert "team_get('red', 'stash.potion.amount') == 3 and not var_has('hero', 'bag.potion')"
+!zone new chest
+!zone cell add chest 4 4
+!zone set chest loot.gem.amount 2
+!ent var_copy zone:chest loot.gem hero bag.gem
+!assert "get(entity[hero].bag, 'gem.amount') == 2 and zone_get('chest', 'loot.gem.amount') == 2"
+!eval "item_add('match', 'pot', 4)"
+!eval "item_consume('team:red', 'stash.potion', 1)"
+!assert "match_var_get('pot.amount') == 4 and team_get('red', 'stash.potion.amount') == 2"
+!eval "var_move('zone:chest', 'loot.gem', 'map:main', 'hoard.gem')"
+!assert "map_var_get('hoard.gem.amount') == 2 and not zone_has('chest', 'loot.gem')"
+!eval "var_sum_field('team:red', 'stash', 'amount')"
+?? = `2`
+!eval "var_keys('match')"
+?? pot
+!ent clear_var team:red stash
+!assert "team_get('red', 'stash') == {}"
+!ent var_add match nope.deep 1
+!ent var_add team:blue gold 1
+!ent var_add zone:ghost gold 1
+?? ❌
+!eval "var_add('map:nowhere', 'x', 1)"
+?? ❌
+!ent add match M 5 5 5 1
+?? ❌
+
+Expected: A store name stands where a unit id goes in the container
+helpers: `team:<t>` (team data), `zone:<name>` (a zone's data),
+`map:<name>` (map vars), `match` (match vars). The hero's potion moves
+into the red team's stash, the chest's gem is copied into the hero's
+bag and later moved into the map's hoard, item_add / item_consume
+count in the match and team stores, var_sum_field and var_keys read
+them, and `!ent clear_var team:red stash` empties the stash. A missing
+zone or map is refused; `match` can't be a unit id.
+
+SCENARIO 1405 — Clamps on stores: team data, match vars, a zone and its definition (#364)
+--------------------------------------------------------------------------------
+!match new sc SC 8 8
+!match use sc
+!ent add hero Hero 30 2 2 5 team=red
+!team set red mana 5
+!clamp add team:red mana min=0 max=20 mode=hard
+!team add red mana 50
+?? 20
+!eval "team_add('red', 'mana', -99)"
+!assert "team_get('red', 'mana') == 0"
+!clamp add match doom max=10 mode=hard
+!match var set doom 40
+?? 10
+!eval "var_add('match', 'doom', 5)"
+!assert "match_var_get('doom') == 10"
+!zone def new door
+!zone def data door max_hp 12
+!zone def clamp door hp max=max_hp mode=hard
+!zone place door 4 4 name=gate
+!zone set gate hp 99
+?? 12
+!clamp list zone:gate
+?? (from its definition)
+!clamp add zone:gate hp max=5 mode=hard
+!zone set gate hp 99
+!assert "zone_get('gate', 'hp') == 5"
+!as restart
+!team add red mana 50
+!assert "team_get('red', 'mana') == 20"
+!clamp remove team:red mana
+!team add red mana 50
+!assert "team_get('red', 'mana') == 70"
+!team set red __clamps.x 1
+?? ❌
+!clamp add zone:nowhere hp max=1
+?? ❌
+
+Expected: A clamp lives on its store. The red team's mana stops at 20
+and at 0 whether a command or a formula writes it; the match's doom
+stops at 10 through `!match var set` and var_add. A zone definition's
+clamp reaches its zones live, its bound read in the zone's own data
+(`max=max_hp` reads the gate's max_hp, 12); `!clamp list` marks it as
+coming from the definition, and the zone's own clamp on the same path
+wins (5). Store clamps are saved: after a restart the mana cap still
+holds, and removing it lets mana grow past 20. The `__clamps` key
+can't be written as data; a clamp on a missing zone is refused.
+
+SCENARIO 1406 — Private zone and tile data per view (#437)
+--------------------------------------------------------------------------------
+!match new pz PZ 8 8
+!match use pz
+!ent add hero Hero 30 2 2 5 team=red
+!ent add orc Orc 30 6 6 5 team=blue
+!zone new chest
+!zone cell add chest 3 3
+!zone owner chest orc
+!zone set chest loot.gem 1
+!zone set chest label Chest
+!zone set chest plan.route north
+!zone new trap
+!zone cell add trap 4 4
+!zone set trap dmg 5
+!zone set trap secret.__private_container yes
+!zone set trap secret.trigger pressure
+!tile set 5 5 key brass
+!tile set 5 5 note "a worn tile"
+!system set default private_zone_data loot
+!system set default team_private_zone_data plan
+!system set default private_tile_data key
+!match bind pov=red
+!zone info chest
+?? label
+?! gem
+?! route
+!zone info trap
+?! pressure
+!tile info 5 5
+?? worn
+?! brass
+!assert "not zone_has('chest', 'loot') and zone_get('trap', 'dmg') == 5"
+!assert "not tile_has(5, 5, 'key') and tile_get(5, 5, 'note') == 'a worn tile'"
+!match bind pov=blue
+!zone info chest
+?? route
+?! gem
+!match bind pov=omniscient
+!zone info chest
+?? gem
+!zone info trap
+?? pressure
+!assert "zone_get('chest', 'loot.gem') == 1 and tile_get(5, 5, 'key') == 'brass'"
+
+Expected: `private_zone_data` (loot), `team_private_zone_data` (plan)
+and `private_tile_data` (key) take paths as private_vars does, and a
+`__private_container: yes` inside the data hides that container. Under
+red's view `!zone info` shows the chest's label but neither its loot
+nor its plan, the trap's secret is gone, `!tile info` shows the note
+but not the key, and the zone / tile functions read a hidden path as
+missing. Blue owns the chest (its owner `orc` is blue), so blue's view
+reads the plan but not the loot. The omniscient view reads all of it.
+
+SCENARIO 1407 — Zones answer events: a definition's hook, `zone=`, order after passives (#438)
+--------------------------------------------------------------------------------
+!match new ev EV 8 6
+!match use ev
+!ent add hero Hero 30 2 2 9
+!zone def new door
+!zone def data door open false
+!zone def hook door event:lever_pulled "zone_set(zone_name, 'open', not zone_get(zone_name, 'open'))\nsay(f'{zone_name} toggles, pulled by {self}')"
+!zone place door 4 4 name=door1
+!zone place door 5 4 name=door2
+!zone new lever
+!zone cell add lever 2 3
+!zone hook lever on_enter "emit('lever_pulled', target=self)"
+!ent tp hero 2 3
+?? door1 toggles, pulled by hero
+!assert "zone_get('door1', 'open') and zone_get('door2', 'open')"
+!emit lever_pulled zone=door2
+!assert "zone_get('door1', 'open') and not zone_get('door2', 'open')"
+!gpassive add first event:lever_pulled "say('passive first')"
+!emit lever_pulled to=hero
+?? passive first
+!zone remove door1
+!emit lever_pulled
+?! door1
+?? door2 toggles
+!zone hook door2 event:lever_pulled "zone_get(zone_name, 'missing')"
+!emit lever_pulled
+?? hook `event:lever_pulled` for `hero` FAILED
+!emit lever_pulled zone=ghost
+?? ❌
+
+Expected: A zone hook `event:<name>` (on the zone, or on its
+definition, read live) fires once per emit. The lever's on_enter emits
+lever_pulled at the hero, and both doors of the `door` definition
+toggle, `self` the event's target. `!emit ... zone=door2` fires that
+zone alone. A global passive on the event fires first, then the zones
+in creation order; a removed zone fires nothing. A hook that fails
+prints its FAILED line and the emit goes on; naming a missing zone is
+refused.
+
+SCENARIO 1408 — A status carries an aura: made, re-stamped by level, dropped at removal and death, back at revive (#439)
+--------------------------------------------------------------------------------
+!match new au AU 12 10
+!match use au
+!ent add ogre Ogre 30 3 3 9
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!ent add elf Elf 20 8 3 5
+!status def holy
+!status def blessed
+!zone def new holy_ring
+!zone def grant holy_ring blessed level=1
+!status aura holy holy_ring radius=1
+?? zone of `holy_ring` radius 1
+!status level holy 3 aura holy_ring radius=2
+!status apply ogre holy 1
+?? Ogre gains blessed
+!assert "zone_names() == ['holy_ring'] and zone_owner('holy_ring') == 'ogre'"
+!assert "len(zone_cells('holy_ring')) == 16 and not status_has('elf', 'blessed')"
+!status apply ogre holy 3
+!assert "len(zone_cells('holy_ring')) == 36"
+!ent tp ogre 6 3
+?? Elf gains blessed
+!ent status ogre remove holy
+?? Elf loses blessed
+!assert "zone_names() == []"
+!status apply ogre holy 1
+!ent kill ogre
+?? Elf loses blessed
+!assert "zone_names() == []"
+!ent revive ogre
+?? Elf gains blessed
+!assert "len(zone_names()) == 1 and zone_owner(zone_names()[0]) == 'ogre'"
+!status aura holy -
+?? Elf loses blessed
+!assert "zone_names() == []"
+
+Expected: `holy` carries a zone of `holy_ring` (which grants blessed)
+at radius 1, radius 2 from level 3. Applied to the 2x2 ogre, one zone
+named from the definition rings its whole body (16 cells), owned by
+the ogre, which stands in it and gains blessed. Level 3 widens it to
+36 cells. The zone follows the ogre: moving next to the elf gives the
+elf blessed. Removing the status, the ogre's death and clearing the
+field each delete the zone (blessed leaves the elf); a revive brings
+the zone back with the status.
+
+SCENARIO 1409 — Status auras: spawns and stamps make their own, copies and prefabs, a missing definition, refusals (#439)
+--------------------------------------------------------------------------------
+!match new aw AW 12 10
+!match use aw
+!ent add ogre Ogre 30 3 3 9
+!ent add elf Elf 20 8 3 5
+!status def holy
+!zone def new holy_ring
+!status aura holy holy_ring radius=1
+!status apply ogre holy
+!template save ogre ogre_t
+!template spawn ogre_t 1 8
+!assert "len(zone_names()) == 2 and zone_owner('holy_ring2') == 'ogre_t'"
+!zone copy holy_ring copy1
+!zone list
+?? `copy1`: 9 cell(s) — def `holy_ring`
+!prefab save ring 1 1 12 10
+?? 💾
+!prefab show ring
+?? zone definition `holy_ring`
+!match new aw2 AW2 12 10
+!match use aw2
+!prefab stamp ring 1 1
+!assert "sorted(zone_names()) == ['copy1', 'holy_ring', 'holy_ring2'] and zone_owner('holy_ring2') == 'ogre_t'"
+!match use aw
+!status aura holy nope radius=1
+?? No zone definition `nope` yet
+!status apply elf holy
+?? which this match lacks
+!assert "not zone_exists('holy_ring') and len(zone_names()) == 1"
+!status aura holy holy_ring radius=x
+?? ❌ radius must be a whole number
+!status aura holy holy_ring radius=1 metric=bad
+?? ❌ metric must be one of
+!status aura holy holy_ring speed=3
+?? ❌ Unexpected `speed=3`
+
+Expected: A unit spawned from a template holding the status gets its
+own aura zone (`holy_ring2`, owned by `ogre_t`). `!zone copy` of an
+aura zone makes a plain zone (no anchor, no status mark). A prefab
+leaves the status auras out (the plain copy1 goes with it) and carries
+the zone definition the status names, so a stamp in a new match makes
+one aura per stamped holder anew. A field naming a definition the match lacks
+says so when it is set and when the status arrives, and its zones go.
+A radius that isn't a whole number, an unknown metric and an unknown
+option are refused (HARNESS-ALLOWS-ERRORS).

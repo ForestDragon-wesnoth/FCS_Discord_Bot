@@ -2158,6 +2158,23 @@ def privacy_spec(rules: Dict[str, Any], *roots: Any
     return out
 
 
+def data_privacy_spec(rules: Dict[str, Any], kind: str
+                      ) -> Dict[str, Tuple[set, set]]:
+    """#437: level -> (paths, keys) for a zone's data (`zone`) or a tile's
+    (`tile`), from private_zone_data / team_private_zone_data /
+    private_tile_data."""
+    rule_of = {"zone": (("private", "private_zone_data"),
+                        ("team", "team_private_zone_data")),
+               "tile": (("private", "private_tile_data"),)}[kind]
+    out: Dict[str, Tuple[set, set]] = {"private": (set(), set()),
+                                       "team": (set(), set())}
+    for level, rule in rule_of:
+        words = _private_words(rules.get(rule, ""))
+        out[level] = ({w for w in words if not w.startswith("*.")},
+                      {w[2:] for w in words if w.startswith("*.")})
+    return out
+
+
 def _container_level(value: Any) -> Optional[str]:
     """The level a `__private_container` flag in dict `value` gives."""
     if not isinstance(value, dict) or PRIVATE_CONTAINER_KEY not in value:
@@ -4496,6 +4513,45 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "`__team_private_vars` list, and `__private_container: team` "
             "makes a container team-private. A path both lists name is "
             "private."
+        ),
+    },
+    "private_zone_data": {
+        "default": "",
+        "schema": {"type": "str"},
+        "secret": True,
+        "desc": (
+            "#437: paths of a zone's data hosts alone read (a chest's "
+            "`loot`, a trap's `damage`), with private_vars' syntax: a "
+            "dotted path or `*.<key>` (that key at any depth), separated by "
+            "commas or spaces. `__private_container: yes` (or `team`) "
+            "inside the data hides that container too. Covers `!zone "
+            "info`, `!map cell`, the zone functions in `$()` (a hidden path "
+            "reads as missing) and a zone definition's `info` (its data is "
+            "where a zone's comes from)."
+        ),
+    },
+    "team_private_zone_data": {
+        "default": "",
+        "schema": {"type": "str"},
+        "secret": True,
+        "desc": (
+            "#437: paths of a zone's data hosts and the team of the zone's "
+            "owner (#358: the owner's body's team) read, private to "
+            "everyone else; a zone with no owner reads it as private. The "
+            "same syntax as private_zone_data; a path both rules name is "
+            "private."
+        ),
+    },
+    "private_tile_data": {
+        "default": "",
+        "schema": {"type": "str"},
+        "secret": True,
+        "desc": (
+            "#437: paths of a tile's data (and its template's) hosts alone "
+            "read, with private_vars' syntax; `__private_container` inside "
+            "the data hides that container. Covers `!tile info`, `!map "
+            "cell`, the tile functions in `$()` and `!tile def info`. Tiles "
+            "have no owner, so there is no team-private form."
         ),
     },
     "private_var_text": {
@@ -8449,6 +8505,9 @@ _FORMAT_RULE_CHECKS = {
     "transform_keep_vars": _check_var_path_list,
     "private_vars": _check_private_paths,
     "team_private_vars": _check_private_paths,
+    "private_zone_data": _check_private_paths,
+    "team_private_zone_data": _check_private_paths,
+    "private_tile_data": _check_private_paths,
     "size_categories": _check_size_scale,
     "modifier_stat_caps": _check_stat_caps,
     "modifier_op_priority": _check_op_priority,
@@ -8634,7 +8693,61 @@ def _default_facing_for(
 # ---------- Special/reserved id registry (like how "this" or "current" is the entity whose turn it is right now, "self" is usually the entity directly affected ay a command regardless of turn order") ----------
 
 
-RESERVED_IDS: Set[str] = {"current", "this", "self", "parent", "me"}
+RESERVED_IDS: Set[str] = {"current", "this", "self", "parent", "me", "match"}
+
+# A store other than a unit (#436): `team:<t>` (team data), `zone:<name>`
+# (a zone's data), `map:<name>` (map vars) and `match` (match vars), named
+# wherever the container helpers and `!clamp` take a unit. `match` is a
+# reserved id, so the bare word never names a unit.
+STORE_KINDS: Tuple[str, ...] = ("team", "zone", "map", "match")
+# Where team data and map vars keep their clamps (#364): a reserved key
+# no ordinary write may touch; zones and the match keep a `clamps` field.
+STORE_CLAMPS_KEY = "__clamps"
+
+
+def _dict_set_path(d: Dict[str, Any], path: str, value: Any) -> None:
+    """Set a dotted path in a plain dict, making the dicts on the way."""
+    keys = path.split(".")
+    cur = d
+    for k in keys[:-1]:
+        node = cur.get(k)
+        if not isinstance(node, dict):
+            node = cur[k] = {}
+        cur = node
+    cur[keys[-1]] = value
+
+
+def _store_clamps_from(raw: Any) -> Dict[str, Dict[str, Any]]:
+    """A saved clamp table (path -> ClampSpec dict), unusable entries
+    dropped."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw, dict):
+        for path, spec in raw.items():
+            if isinstance(path, str) and isinstance(spec, dict):
+                out[path] = copy.deepcopy(spec)
+    return out
+
+
+def parse_store_ref(token: Any) -> Optional[Tuple[str, str]]:
+    """(kind, name) for a store reference (`team:red`, `zone:chest`,
+    `map:main`, `match`), else None (a unit or corpse id)."""
+    if not isinstance(token, str):
+        return None
+    if token == "match":
+        return ("match", "")
+    kind, sep, name = token.partition(":")
+    if sep and kind in ("team", "zone", "map") and name:
+        return (kind, name)
+    return None
+
+
+def store_clamp_key_error(path: Any, where: str) -> Optional[str]:
+    """A write at or under the reserved clamp key of a team's data or a
+    map's vars (`!clamp` edits it)."""
+    if isinstance(path, str) and path.split(".", 1)[0] == STORE_CLAMPS_KEY:
+        return (f"{where}: `{STORE_CLAMPS_KEY}` holds the store's clamps; "
+                f"edit them with `!clamp`.")
+    return None
 
 # The user whose `me` (#400) the running command means: its typer, the
 # requester of an approved command, the holder of a held one, a replayed
@@ -9619,6 +9732,12 @@ def is_event_hook(when: Any) -> bool:
     return (isinstance(when, str)
             and when.startswith(_EVENT_WHEN_PREFIX)
             and len(when) > len(_EVENT_WHEN_PREFIX))
+
+def is_zone_hook(when: Any) -> bool:
+    """A hook name a zone (or zone definition) may hold: a ZONE_HOOK_NAMES
+    entry, or `event:<name>` (#438: the zone answers that event)."""
+    return when in ZONE_HOOK_NAMES or is_event_hook(when)
+
 
 def passive_hooks(when: Any) -> List[str]:
     """The hooks a passive's `when` names (#489): one hook, or several
@@ -11740,6 +11859,9 @@ def normalize_zone_def(raw: Any) -> Dict[str, Any]:
     if isinstance(raw.get(SPRITE_EFFECTS_KEY), (list, dict)):
         out[SPRITE_EFFECTS_KEY] = copy.deepcopy(raw[SPRITE_EFFECTS_KEY])
     out.update(zone_grant_fields(raw))
+    clamps = _store_clamps_from(raw.get("clamps"))
+    if clamps:
+        out["clamps"] = clamps
     return out
 
 
@@ -11824,8 +11946,11 @@ def without_zone_grants(status: Any) -> Any:
         if isinstance(v, dict):
             if ZONE_GRANT_KEY in v:
                 continue
-            if STATUS_SOURCE_KEY in v:
-                v = {a: b for a, b in v.items() if a != STATUS_SOURCE_KEY}
+            # Who applied it, and the aura zone a status made (#439): a
+            # unit made from the dict makes its own.
+            if STATUS_SOURCE_KEY in v or STATUS_AURA_KEY in v:
+                v = {a: b for a, b in v.items()
+                     if a not in (STATUS_SOURCE_KEY, STATUS_AURA_KEY)}
         out[k] = v
     return out
 
@@ -13292,6 +13417,9 @@ class Entity:
         grant_log: List[str] = []
         if match.held_status_grants(self):
             grant_log = match.sync_zone_grants({self.id})
+        # The auras its statuses carry (#439), before the spawn hooks.
+        if self.status:
+            grant_log = grant_log + match.sync_status_auras()
         # The partials it arrives holding, before a spawn hook gives it
         # more (a hook's give reports its own, #7).
         arrived = {(p, n) for p, n, _c in template_marker_list(self.vars)}
@@ -13423,6 +13551,9 @@ class Entity:
                                        defer_riders=defer_riders))
         self._match = None
         m._rebuild_turn_order()
+        # Its status auras (#439) go with it, whatever the anchor-loss rule
+        # keeps of an ordinary aura; a revive makes them again.
+        log.extend(m.sync_status_auras())
         # A death ends them in Match._process_death, outside its guard.
         if despawn:
             log.extend(m.end_sourced_statuses(source_gone))
@@ -14577,6 +14708,37 @@ DEFAULT_MAP_NAME = "main"
 # Distance metrics an aura (an entity-anchored zone) may use.
 AURA_METRICS = ("square_radius", "manhattan", "euclidean")
 
+# Status-carried auras (#439): a status definition's (or level entry's)
+# `aura` field, {definition, radius, metric}, makes one zone of that zone
+# definition anchored to each unit holding the status, its name recorded
+# in the instance (STATUS_AURA_KEY) and the zone marking its holder
+# (ZONE_STATUS_AURA_KEY: {unit, status}); Match.sync_status_auras makes and
+# deletes them.
+# Matches whose status auras are syncing now (match id -> another pass
+# asked for), so a sync a zone's grants set off asks the running one to
+# read again instead of nesting.
+AURA_SYNCING: "contextvars.ContextVar[Dict[str, bool]]" = \
+    contextvars.ContextVar("AURA_SYNCING")
+STATUS_AURA_FIELD = "aura"
+STATUS_AURA_KEY = "__aura"
+ZONE_STATUS_AURA_KEY = "status_aura"
+
+
+def status_aura_spec(raw: Any) -> Optional[Dict[str, Any]]:
+    """A usable aura field ({definition, radius, metric}), else None."""
+    if not isinstance(raw, dict):
+        return None
+    d = raw.get("definition")
+    if not isinstance(d, str) or not d:
+        return None
+    r = raw.get("radius", 0)
+    if isinstance(r, bool) or not isinstance(r, int) or r < 0:
+        return None
+    metric = raw.get("metric", "square_radius")
+    if metric not in AURA_METRICS:
+        return None
+    return {"definition": d, "radius": r, "metric": metric}
+
 
 def line_span(x1: int, y1: int, x2: int, y2: int, width: int, height: int
               ) -> Optional[Tuple[int, int, int, int]]:
@@ -15458,6 +15620,12 @@ class Map:
         # Its owner (#358).
         if isinstance(z.get(ZONE_OWNER_KEY), str) and z[ZONE_OWNER_KEY]:
             out[ZONE_OWNER_KEY] = z[ZONE_OWNER_KEY]
+        # Its clamps (#364).
+        if z.get("clamps"):
+            out["clamps"] = _store_clamps_from(z["clamps"])
+        # The status aura it is (#439).
+        if isinstance(z.get(ZONE_STATUS_AURA_KEY), dict):
+            out[ZONE_STATUS_AURA_KEY] = dict(z[ZONE_STATUS_AURA_KEY])
         # Aura binding (entity-anchored zone), if present.
         if z.get("anchor"):
             out["anchor"] = z["anchor"]
@@ -15504,6 +15672,14 @@ class Map:
         owner = zdef.get(ZONE_OWNER_KEY)
         if isinstance(owner, str) and owner:
             z[ZONE_OWNER_KEY] = owner
+        clamps = _store_clamps_from(zdef.get("clamps"))
+        if clamps:
+            z["clamps"] = clamps
+        aura = zdef.get(ZONE_STATUS_AURA_KEY)
+        if isinstance(aura, dict) and isinstance(aura.get("unit"), str) \
+                and isinstance(aura.get("status"), str):
+            z[ZONE_STATUS_AURA_KEY] = {"unit": aura["unit"],
+                                       "status": aura["status"]}
         # Restore an aura binding. The cells were serialized at their
         # last-stamped positions (and re-stamp on the next anchor move),
         # so no recompute is needed at load time.
@@ -16569,6 +16745,9 @@ class Match:
     # observe them); a global passive that needs to react should watch
     # the entity-side effect it triggers. Serialized with the match.
     vars: Dict[str, Any] = field(default_factory=dict)
+    # Clamps on the match vars (#364): path -> ClampSpec dict, applied by
+    # match_var_write as a unit's are by write_var.
+    clamps: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     # Scheduled / delayed effects queue. Each entry is a dict:
     #   {name, kind, body, eid?, fire_round? / turns_left?}
@@ -17090,6 +17269,118 @@ class Match:
         if any(key in e.passive_data for e in self.entities.values()):
             self.rekey_hook_unit_data(lambda k: None if k == key else k)
 
+    def status_auras_possible(self) -> bool:
+        """Whether any status definition (or level entry) holds an aura
+        field, or any zone is a status's aura: else sync_status_auras has
+        nothing to do."""
+        for d in self.status_definitions.values():
+            if not isinstance(d, dict):
+                continue
+            if STATUS_AURA_FIELD in d:
+                return True
+            levels = d.get(STATUS_LEVELS_FIELD)
+            if isinstance(levels, dict) and any(
+                    isinstance(v, dict) and STATUS_AURA_FIELD in v
+                    for v in levels.values()):
+                return True
+        return any(isinstance(z.get(ZONE_STATUS_AURA_KEY), dict)
+                   for mp in self.maps.values() for z in mp.zones.values())
+
+    def sync_status_auras(self, warn: bool = True) -> List[str]:
+        """#439: every living unit holding a status whose aura field
+        (status_field: instance, definition, level entries) is usable holds
+        one zone of the field's zone definition, anchored to it at the
+        field's radius and metric, owned by it (#358); its name is the
+        instance's STATUS_AURA_KEY. A status aura zone nobody holds (the
+        status gone, the unit dead or gone, the field cleared) is deleted.
+        Returns warning lines (a missing zone definition, once per command)."""
+        if not self.status_auras_possible():
+            return []
+        running = AURA_SYNCING.get(None)
+        token = None
+        if running is None:
+            running = {}
+            token = AURA_SYNCING.set(running)
+        elif self.id in running:
+            # A sync this one set off (a grant settling on the new zone's
+            # units changes a status): the running one reads again.
+            running[self.id] = True
+            return []
+        log: List[str] = []
+        try:
+            for _ in range(ZONE_GRANT_PASSES):
+                running[self.id] = False
+                log.extend(self._sync_status_auras_once(warn))
+                if not running[self.id]:
+                    break
+        finally:
+            running.pop(self.id, None)
+            if token is not None:
+                AURA_SYNCING.reset(token)
+        return log
+
+    def _sync_status_auras_once(self, warn: bool) -> List[str]:
+        log: List[str] = []
+        live: Dict[str, Tuple["Map", Dict[str, Any]]] = {}
+        for mp in self.maps.values():
+            for zn, z in mp.zones.items():
+                if isinstance(z.get(ZONE_STATUS_AURA_KEY), dict):
+                    live[zn] = (mp, z)
+        claimed: Set[str] = set()
+        for e in list(self.entities.values()):
+            if not e.is_alive or e.id not in self.entities:
+                continue
+            for sname, inst in list(e.status.items()):
+                if not isinstance(inst, dict):
+                    continue
+                spec = status_aura_spec(
+                    self.status_field(inst, sname, STATUS_AURA_FIELD))
+                if spec is None:
+                    continue
+                zn = inst.get(STATUS_AURA_KEY)
+                entry = live.get(zn) if isinstance(zn, str) else None
+                mark = entry[1].get(ZONE_STATUS_AURA_KEY) if entry else None
+                if entry is not None and (
+                        mark.get("unit") != e.id
+                        or mark.get("status") != sname
+                        or entry[0].name != e.map
+                        or entry[1].get("def") != spec["definition"]):
+                    entry = None       # another's, or out of date: anew
+                if entry is None:
+                    if spec["definition"] not in self.zone_definitions:
+                        if warn and warn_once(("aura", self.id, sname,
+                                      spec["definition"])):
+                            log.append(
+                                f"⚠️ status `{sname}`'s aura names zone "
+                                f"definition `{spec['definition']}`, which "
+                                f"this match lacks: no aura is made.")
+                        continue
+                    mp = self.map_of(e)
+                    zn = self.create_zone_from_def(
+                        None, spec["definition"], mp)
+                    z = mp.zones[zn]
+                    z[ZONE_STATUS_AURA_KEY] = {"unit": e.id, "status": sname}
+                    z[ZONE_OWNER_KEY] = e.id
+                    mp.zone_changed(zn)
+                    self.anchor_zone(zn, e.id, spec["radius"],
+                                     spec["metric"], mp)
+                    inst[STATUS_AURA_KEY] = zn
+                    e.mark_changed()
+                    live[zn] = (mp, z)
+                else:
+                    z = entry[1]
+                    if (z.get("anchor") != e.id
+                            or z.get("anchor_radius") != spec["radius"]
+                            or z.get("anchor_metric") != spec["metric"]):
+                        # A level whose entry changes the radius re-stamps.
+                        self.anchor_zone(zn, e.id, spec["radius"],
+                                         spec["metric"], entry[0])
+                claimed.add(zn)
+        for zn, (mp, _z) in live.items():
+            if zn not in claimed and zn in mp.zones:
+                self.delete_zone(zn)
+        return log
+
     def _zone_for_write(self, name: str, create: bool,
                         mp: Optional["Map"]) -> "Map":
         """The map of zone `name`, creating the zone on `mp` (None = the
@@ -17369,8 +17660,9 @@ class Match:
 
     def zone_set_path(self, name: str, path: str, value: Any, *,
                       create: bool = True, mp: Optional["Map"] = None) -> None:
-        self._zone_for_write(name, create, mp).zone_set_path(
-            name, path, value, create=False)
+        owner = self._zone_for_write(name, create, mp)
+        value = self._store_clamped("zone", name, path, value)
+        owner.zone_set_path(name, path, value, create=False)
 
     def zone_del_path(self, name: str, path: str) -> None:
         self._zone_owner(name).zone_del_path(name, path)
@@ -21737,6 +22029,9 @@ class Match:
         """Set a dotted path in a team's data dict (creating it + nested
         dicts as needed)."""
         check_store_path(path, "team path")
+        msg = store_clamp_key_error(path, f"team `{team}`")
+        if msg:
+            raise VTTError(msg)
         check_no_value_ancestor(self.team_data.get(str(team), {}), path,
                                 f"team `{team}`")
         # The tags every member carries (`grants_unit_tags` at the top of
@@ -21749,6 +22044,7 @@ class Match:
                                f"nothing nests under it.")
             value = checked_tag_list(value, f"team `{team}` {path}",
                                      engine_ok=(seg0 == "tags"))
+        value = self._store_clamped("team", str(team), str(path), value)
         owned = _own_value(value)
         cur = self.team_data.setdefault(str(team), {})
         segs = str(path).split(".")
@@ -21773,7 +22069,244 @@ class Match:
                            f"number.")
         new = cur + delta
         self.team_set(team, path, new)
-        return new
+        # The value stored, after a clamp (#364).
+        return self.team_get(team, path, new)
+
+    # ---------- stores beyond units (#436, #364) ----------
+    # A store is a team's data, a zone's data, a map's vars or the match
+    # vars, named `team:<t>`, `zone:<name>`, `map:<name>` or `match`
+    # (parse_store_ref). The container helpers read and write them through
+    # these; each store's own writer (team_set, Map.zone_set_path through
+    # Match.zone_set_path, map_var_write, match_var_write) applies its
+    # clamps. Writes fire no var hooks: these stores never did.
+
+    def store_label(self, kind: str, name: str) -> str:
+        return {"team": f"team `{name}`", "zone": f"zone `{name}`",
+                "map": f"map `{name}`"}.get(kind, "the match")
+
+    def store_root(self, kind: str, name: str) -> Dict[str, Any]:
+        """The dict a store's paths start in. A team with no data reads as
+        empty; a zone or map that doesn't exist is refused."""
+        if kind == "team":
+            d = self.team_data.get(name)
+            return d if isinstance(d, dict) else {}
+        if kind == "zone":
+            mp = self.zone_map(name)
+            if mp is None:
+                raise NotFound(f"Zone '{name}' not found.")
+            return mp.zones[name]["data"]
+        if kind == "map":
+            mp = self.maps.get(name)
+            if mp is None:
+                raise NotFound(f"Map `{name}` not found.")
+            return mp.vars
+        return self.vars
+
+    def store_read(self, kind: str, name: str, path: str
+                   ) -> Tuple[bool, Any]:
+        """(found, value) at a dotted path of a store ("" = its root)."""
+        cur: Any = self.store_root(kind, name)
+        if path:
+            for k in path.split("."):
+                if not isinstance(cur, dict) or k not in cur:
+                    return False, None
+                cur = cur[k]
+        return True, cur
+
+    def store_write(self, kind: str, name: str, path: str,
+                    value: Any) -> Any:
+        """Write a store path through the store's own writer (its checks
+        and clamps); returns the value stored."""
+        if kind == "team":
+            self.team_set(name, path, value)
+        elif kind == "zone":
+            self.store_root(kind, name)
+            self.zone_set_path(name, path, value, create=False)
+        elif kind == "map":
+            mp = self.maps.get(name)
+            if mp is None:
+                raise NotFound(f"Map `{name}` not found.")
+            self.map_var_write(mp, path, value)
+        else:
+            self.match_var_write(path, value)
+        return self.store_read(kind, name, path)[1]
+
+    def store_delete(self, kind: str, name: str, path: str) -> bool:
+        """Delete a store path; False when it wasn't there."""
+        found, _v = self.store_read(kind, name, path)
+        if not found:
+            return False
+        msg = store_clamp_key_error(path, self.store_label(kind, name))
+        if msg and kind in ("team", "map"):
+            raise VTTError(msg)
+        if kind == "zone":
+            self.zone_del_path(name, path)
+            return True
+        root = self.store_root(kind, name)
+        keys = path.split(".")
+        cur: Any = root
+        for k in keys[:-1]:
+            cur = cur[k]
+        del cur[keys[-1]]
+        return True
+
+    # Store clamps (#364): team data and map vars keep them under
+    # STORE_CLAMPS_KEY, a zone in its `clamps` field (its definition's read
+    # live, the zone's own winning per path, as hooks), the match in
+    # Match.clamps. A bound path is read in the same store.
+    def store_clamps(self, kind: str, name: str) -> Dict[str, Dict[str, Any]]:
+        if kind == "team":
+            d = (self.team_data.get(name) or {}).get(STORE_CLAMPS_KEY)
+            return d if isinstance(d, dict) else {}
+        if kind == "map":
+            mp = self.maps.get(name)
+            d = mp.vars.get(STORE_CLAMPS_KEY) if mp is not None else None
+            return d if isinstance(d, dict) else {}
+        if kind == "zone":
+            mp = self.zone_map(name)
+            if mp is None:
+                return {}
+            z = mp.zones[name]
+            out: Dict[str, Dict[str, Any]] = {}
+            zd = self.zone_definitions.get(z.get("def")) \
+                if isinstance(z.get("def"), str) else None
+            if isinstance(zd, dict) and isinstance(zd.get("clamps"), dict):
+                out.update(zd["clamps"])
+            if isinstance(z.get("clamps"), dict):
+                out.update(z["clamps"])
+            return out
+        return self.clamps
+
+    def store_own_clamps(self, kind: str, name: str,
+                         create: bool = False) -> Optional[Dict[str, Any]]:
+        """The dict holding a store's OWN clamps (a zone's, not its
+        definition's), made when `create`."""
+        if kind == "team":
+            d = self.team_data.get(name)
+            if d is None:
+                if not create:
+                    return None
+                d = self.team_data[name] = {}
+        elif kind == "map":
+            mp = self.maps.get(name)
+            if mp is None:
+                raise NotFound(f"Map `{name}` not found.")
+            d = mp.vars
+        elif kind == "zone":
+            mp = self.zone_map(name)
+            if mp is None:
+                raise NotFound(f"Zone '{name}' not found.")
+            z = mp.zones[name]
+            if not isinstance(z.get("clamps"), dict):
+                if not create:
+                    return None
+                z["clamps"] = {}
+            mp.zone_changed(name)
+            return z["clamps"]
+        else:
+            return self.clamps
+        c = d.get(STORE_CLAMPS_KEY)
+        if not isinstance(c, dict):
+            if not create:
+                return None
+            c = d[STORE_CLAMPS_KEY] = {}
+        return c
+
+    def store_clamp_set(self, kind: str, name: str, spec: "ClampSpec") -> None:
+        derived = derived_clamp_error(spec.path, self.rules)
+        if derived:
+            raise VTTError(derived)
+        d = self.store_own_clamps(kind, name, create=True)
+        d[spec.path] = spec.to_dict()
+
+    def store_clamp_remove(self, kind: str, name: str, path: str) -> bool:
+        d = self.store_own_clamps(kind, name)
+        if not d or path not in d:
+            return False
+        del d[path]
+        if not d and kind in ("team", "map"):
+            root = (self.team_data.get(name) if kind == "team"
+                    else self.maps[name].vars)
+            root.pop(STORE_CLAMPS_KEY, None)
+        elif not d and kind == "zone":
+            mp = self.zone_map(name)
+            mp.zones[name].pop("clamps", None)
+            mp.zone_changed(name)
+        return True
+
+    def _store_clamped(self, kind: str, name: str, path: str,
+                       value: Any) -> Any:
+        """`value` after the store's clamp on `path`, if any (soft and
+        hard as on units; a bound path read in the same store)."""
+        raw = self.store_clamps(kind, name).get(path)
+        if not isinstance(raw, dict):
+            return value
+        try:
+            spec = ClampSpec.from_dict(raw)
+        except (VTTError, KeyError):
+            return value
+        try:
+            root = self.store_root(kind, name)
+        except VTTError:
+            root = {}
+        old = _path_resolve(root, path)
+        out, _clamped = _apply_clamp(spec, old, value, root)
+        return out
+
+    def match_var_write(self, path: str, value: Any) -> Any:
+        """Write a match var (formulas' `match.<path>`, match_var_set,
+        `!match var set`): the store checks, then its clamp."""
+        check_store_path(path, "match var")
+        check_no_value_ancestor(self.vars, path, "match var")
+        value = self._store_clamped("match", "", path, value)
+        owned = _own_value(value)
+        _dict_set_path(self.vars, path, owned)
+        return owned
+
+    def map_var_write(self, mp: "Map", path: str, value: Any) -> Any:
+        """Write a map var (map_var_set, `!map var set`; the caller has
+        read a setting's value): the clamp key refused, then its clamp."""
+        msg = store_clamp_key_error(path, f"map `{mp.name}`")
+        if msg:
+            raise VTTError(msg)
+        check_store_path(path, "map var")
+        check_no_value_ancestor(mp.vars, path, "map var")
+        value = self._store_clamped("map", mp.name, path, value)
+        owned = _own_value(value)
+        _dict_set_path(mp.vars, path, owned)
+        return owned
+
+    # ---------- private zone and tile data (#437) ----------
+    def zone_data_team(self, name: str) -> Optional[str]:
+        """The team that reads a zone's team-private data: its owner's
+        body team (#358), else None."""
+        owner = self.zone_owner(name)
+        e = self.entities.get(owner) if owner else None
+        return self.body_team(e) if e is not None else None
+
+    def reader_data(self, kind: str, data: Any, reader: Optional[VarReader],
+                    team: Optional[str] = None) -> Any:
+        """A zone's or tile's data (`kind`) as `reader` may read it: a copy
+        without the private paths (`data` itself when nothing applies)."""
+        if reader is None or not isinstance(data, dict):
+            return data
+        return redact_vars(data_privacy_spec(self.rules, kind), data, team,
+                           reader)[0]
+
+    def data_path_hidden(self, kind: str, data: Any, path: str,
+                         reader: Optional[VarReader],
+                         team: Optional[str] = None) -> bool:
+        """Whether `reader` may not read `path` of a zone's or tile's
+        data."""
+        if reader is None or not isinstance(data, dict) or not path:
+            return False
+        level = path_privacy(data_privacy_spec(self.rules, kind), data, path)
+        if level is not None and not reader_sees(level, reader, team):
+            note = PRIVATE_WITHHELD.get()
+            if note is not None and reader.host:
+                note.append(True)
+            return True
+        return False
 
     # ---------- condition-watchers (edge-triggered) ----------
     # Three kinds share one pass: a match watcher (one condition, one edge
@@ -27180,8 +27713,10 @@ class Match:
         entity (or None -> unbound), this = current entity, zone_name =
         `name`, tile_x/tile_y = (x,y) (the crossed/stepped cell), and
         hook_name = `when`. No-ops (returns []) for an unknown `when`, a
-        missing zone, or a zone with no hook of that name."""
-        if when not in ZONE_HOOK_NAMES:
+        missing zone, or a zone with no hook of that name. `when` may be
+        `event:<name>` (#438, from emit_event: no cell, so tile_x / tile_y
+        are None)."""
+        if not is_zone_hook(when):
             return []
         mp = self._map_for(mp, self.entities.get(entity_id) if entity_id else None)
         z = mp.zones.get(name)
@@ -29670,6 +30205,12 @@ class Match:
                 old_value=before, new_value=after,
             )
             log += self._take_surfaced(mark) + hook_log
+        # A status carrying an aura (#439) makes, re-stamps or drops its
+        # zone with the change.
+        if any(isinstance(v, dict) and status_aura_spec(self.status_field(
+                v, status_name, STATUS_AURA_FIELD)) is not None
+               for v in (before, after)):
+            log.extend(self.sync_status_auras())
         # Death-check chokepoint for status mutations. Death conditions
         # can reference statuses (status_has / status_get) — without
         # this, adding a 'doomed' status wouldn't trigger the death
@@ -34109,7 +34650,8 @@ class Match:
         return log
 
     def emit_event(self, name: str, payload: Optional[Dict[str, Any]] = None,
-                   target: Optional[str] = None) -> List[str]:
+                   target: Optional[str] = None,
+                   zone: Optional[str] = None) -> List[str]:
         """Fire the custom event `name` — the GM-extensible event bus. Runs
         every passive whose `when` is 'event:<name>':
           - GLOBAL passives fire ONCE (self = `target` if given, else the
@@ -34120,6 +34662,11 @@ class Match:
         and effect stay explicit). `payload` (a dict) is readable inside a
         handler via event_get / event_has; `event_name` is bound. Re-entrancy
         (a handler that emits) is capped by the event_recursion_limit rule.
+        Then every zone whose own hooks or definition hold `event:<name>`
+        (#438) fires once, maps in order and zones in creation order, with
+        the global handlers' self, zone_name / zone_map / event_name bound;
+        a zone an earlier handler deleted is skipped. `zone` fires that
+        zone alone (no passive runs).
         Returns one log line per fired handler."""
         when = _EVENT_WHEN_PREFIX + str(name)
         limit = int(self.rules.get("event_recursion_limit", 64))
@@ -34150,8 +34697,9 @@ class Match:
             # unit); a directed event also fires the target's team and own
             # handlers (self = target). All by priority; a handler that
             # removed the target stops its own handlers afterward.
-            for p, kind in self._ordered_passives(
-                    target, lambda p: p.fires_on(when)):
+            for p, kind in (self._ordered_passives(
+                    target, lambda p: p.fires_on(when)) if zone is None
+                    else []):
                 if kind in ("own", "held") and target not in self.entities:
                     continue
                 if kind == "global":
@@ -34161,6 +34709,18 @@ class Match:
                     log.extend(_run_passive_safely(
                         engine, p, tctx, target_id=target,
                         is_global=kind == "team"))
+            # The zones answering it (#438): levers and doors are objects.
+            listeners = [(mp, zn) for mp in list(self.maps.values())
+                         for zn in list(mp.zones)
+                         if zone is None or zn == zone]
+            for mp, zn in listeners:
+                z = mp.zones.get(zn)
+                if z is None or self.zone_hook_source(z, when) is None:
+                    continue
+                unit = gself if gself in self.entities else None
+                log.extend(self._fire_zone_hook(
+                    when, zn, unit, None, None, mp,
+                    extra={"event_name": str(name)}))
         finally:
             self._event_stack.pop()
             self._event_depth -= 1
@@ -35068,6 +35628,7 @@ class Match:
                 for team, d in self.team_passives.items()
             },
             "vars": copy.deepcopy(self.vars),
+            "clamps": copy.deepcopy(self.clamps),
             "scheduled": copy.deepcopy(self.scheduled),
             "event_log": copy.deepcopy(self.event_log),
             "owner": self.owner,
@@ -35387,6 +35948,7 @@ class Match:
                 }
         raw_vars = d.get("vars", {})
         m.vars = copy.deepcopy(raw_vars) if isinstance(raw_vars, dict) else {}
+        m.clamps = _store_clamps_from(d.get("clamps"))
         raw_sched = d.get("scheduled", [])
         m.scheduled = (
             [e for e in copy.deepcopy(raw_sched) if isinstance(e, dict)]

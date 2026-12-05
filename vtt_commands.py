@@ -2,6 +2,7 @@
 # vtt_commands.py
 from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
+from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
@@ -30,7 +31,7 @@ from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LIN
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps
-from logic import WARNED_ONCE, warn_once, near_names, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
+from logic import is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
 from formula import resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL
@@ -1859,6 +1860,17 @@ async def _settle_after(ctx: ReplyContext, mgr: MatchManager, name: str,
         return None
     pre_active_mid = mid
     m_post = mgr.matches[pre_active_mid]
+    aura_ran = False
+    if (getattr(m_post, "_action_depth", 0) == 0
+            and not _settles_nothing(name, args)
+            and m_post.status_auras_possible()):
+        # Status auras (#439): an edit of a status's aura field, or what
+        # a path the chokepoints don't cover left behind.
+        aura_ran = True
+        try:
+            m_post.surface_log(m_post.sync_status_auras(warn=False))
+        except VTTError as e:
+            await ctx.send(f"❌ settling status auras: {e}")
     grants = m_post._grants_present()
     if (getattr(m_post, "_action_depth", 0) == 0
             and (grants or m_post.sizes_on())):
@@ -1895,7 +1907,7 @@ async def _settle_after(ctx: ReplyContext, mgr: MatchManager, name: str,
                 await ctx.send(f"💥 Unexpected error{ref} while "
                                f"settling zone grants: {e}")
             post_state = None
-    return post_state
+    return None if aura_ran else post_state
 
 
 registry = CommandRegistry()
@@ -6335,8 +6347,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 return
             path = args[2]
             value = _parse_scalar(args[3])
-            check_no_value_ancestor(m.vars, path, "match var")
-            _set_path(m.vars, path, value)
+            value = m.match_var_write(path, value)
             return await ctx.send(f"match var `{path}` = {value!r}")
         if vsub == "get":
             if await return_help_if_not_enough_args(ctx, args, 3, "match", "var"):
@@ -15649,6 +15660,9 @@ registry.annotate_sub(
         "variants <system> <name> [<sprite ...> | -] | "
         "draw <system> <name> [fill | outline | -] | "
         "legend <system> <name> <text ...> | tags <system> <name> <tag ...> | "
+        "clamp <system> <name> <path> [max=N|varpath] [min=N|varpath] "
+        "[mode=soft|hard] | clamp <system> <name> remove <path> | "
+        "clamp <system> <name> list | "
         "grant <system> <name> <status> [level=<n>] [linger=<n>] "
         "[<key>=<value> ...] | ungrant <system> <name> <status> | "
         "grant_condition <system> <name> [<formula ...>] | "
@@ -16556,11 +16570,17 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             and not _acts_as_host(ctx, m) and _query_pov(ctx, m) is not None):
         if sub == "revive":
             _query_corpse(ctx, m, args[1])
+        elif sub in _ENT_STORE_SUBS and parse_store_ref(args[1]):
+            # A store (#436): checked by _ent_store_end below.
+            if sub in ("var_move", "var_copy") and len(args) >= 4 \
+                    and not parse_store_ref(args[3]):
+                _query_unit_or_corpse(ctx, m, args[3])
         elif sub in _ENT_CORPSE_SUBS:
             # These name a corpse too (#535, #268, #329): one the view
             # shows passes, a hidden one reads like a missing unit.
             _query_unit_or_corpse(ctx, m, args[1])
-            if sub in ("var_move", "var_copy") and len(args) >= 4:
+            if sub in ("var_move", "var_copy") and len(args) >= 4 \
+                    and not parse_store_ref(args[3]):
                 _query_unit_or_corpse(ctx, m, args[3])
         else:
             _query_eid(ctx, m, args[1])
@@ -16743,6 +16763,24 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 4, "ent", "var_add"):
             return
         _check_tail(args, 4, (), "!ent var_add <id> <path> <n>")
+        sref = _ent_store_end(ctx, m, args[1])
+        if sref is not None:
+            path = str(args[2])
+            check_store_path(path, "var path")
+            delta = _parse_scalar(args[3])
+            if isinstance(delta, bool) or not isinstance(
+                    delta, (int, float)) or not math.isfinite(delta):
+                raise VTTError("`<n>` must be a number (negative to "
+                               "subtract).")
+            found, cur = m.store_read(*sref, path)
+            if not found:
+                cur = 0
+            elif isinstance(cur, bool) or not isinstance(cur, (int, float)):
+                raise VTTError(f"{m.store_label(*sref)} `{path}` holds "
+                               f"{cur!r}, which isn't a number to add to.")
+            now = m.store_write(*sref, path, cur + delta)
+            return await ctx.send(f"{m.store_label(*sref)} `{path}`: "
+                                  f"{cur!r} -> {now!r}")
         eid = _resolve_eid(m, args[1])
         if eid not in m.entities:
             raise NotFound(f"Entity '{args[1]}' not found.")
@@ -16848,6 +16886,24 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                                 "clear_var"):
             return
         _check_tail(args, 3, (), "!ent clear_var <id> <path>")
+        sref = _ent_store_end(ctx, m, args[1])
+        if sref is not None:
+            path = str(args[2])
+            check_store_path(path, "var path")
+            label = m.store_label(*sref)
+            found, cur = m.store_read(*sref, path)
+            if not found:
+                raise NotFound(f"{label} has no value at `{path}`.")
+            if not isinstance(cur, dict):
+                raise VTTError(f"{label} `{path}` holds {cur!r}, not a "
+                               f"container.")
+            removed = [str(k) for k in list(cur)
+                       if m.store_delete(*sref, f"{path}.{k}")]
+            return await ctx.send(
+                f"Cleared {label} `{path}`: removed "
+                + (", ".join(f"`{k}`" for k in removed) if removed
+                   else "nothing (it was empty)")
+                + "; the container stays, empty.")
         eid = _resolve_eid(m, args[1])
         if eid not in m.entities:
             raise NotFound(f"Entity '{args[1]}' not found.")
@@ -16908,29 +16964,40 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return
         _check_tail(args, 5, (), f"!ent {sub} <id> <path> <dest_id> "
                                  f"<dest_path>")
-        # Either end may be a corpse (#268): looting a body.
-        src_cid = _typed_corpse(ctx, m, args[1])
-        dest_cid = _typed_corpse(ctx, m, args[3])
-        src_id = src_cid or _resolve_eid(m, args[1])
-        dest_id = dest_cid or _resolve_eid(m, args[3])
-        for tok, rid, cid_ in ((args[1], src_id, src_cid),
-                               (args[3], dest_id, dest_cid)):
-            if cid_ is None and rid not in m.entities:
+        # Either end may be a corpse (#268): looting a body; or a store
+        # (#436): a party stash, a chest's loot.
+        src_ref = _ent_store_end(ctx, m, args[1])
+        dest_ref = _ent_store_end(ctx, m, args[3])
+        src_cid = None if src_ref else _typed_corpse(ctx, m, args[1])
+        dest_cid = None if dest_ref else _typed_corpse(ctx, m, args[3])
+        src_id = (str(args[1]) if src_ref
+                  else src_cid or _resolve_eid(m, args[1]))
+        dest_id = (str(args[3]) if dest_ref
+                   else dest_cid or _resolve_eid(m, args[3]))
+        for tok, rid, cid_, ref_ in ((args[1], src_id, src_cid, src_ref),
+                                     (args[3], dest_id, dest_cid, dest_ref)):
+            if ref_ is None and cid_ is None and rid not in m.entities:
                 raise NotFound(f"Entity '{tok}' not found.")
         src_path, dest_path = str(args[2]), str(args[4])
         for p_ in (src_path, dest_path):
             check_store_path(p_, "var path")
-        msg = reserved_var_path_error(dest_path, f"!ent {sub} (destination)")
-        if sub == "var_move":
+        msg = (None if dest_ref else reserved_var_path_error(
+            dest_path, f"!ent {sub} (destination)"))
+        if sub == "var_move" and not src_ref:
             msg = msg or reserved_var_path_error(src_path,
                                                  f"!ent {sub} (source)")
         if msg:
             raise VTTError(msg)
-        se = m.entities.get(src_id) if src_cid is None else None
-        de = m.entities.get(dest_id) if dest_cid is None else None
-        found, val = _resolve_dotted_var(
-            se.vars if se is not None else (m.corpse_vars_of(src_id) or {}),
-            src_path)
+        se = (m.entities.get(src_id) if src_cid is None and not src_ref
+              else None)
+        de = (m.entities.get(dest_id) if dest_cid is None and not dest_ref
+              else None)
+        if src_ref:
+            found, val = m.store_read(*src_ref, src_path)
+        else:
+            found, val = _resolve_dotted_var(
+                se.vars if se is not None
+                else (m.corpse_vars_of(src_id) or {}), src_path)
         if not found:
             raise NotFound(f"`{src_id}` has no var at `{src_path}`.")
         if sub == "var_move" and src_id == dest_id:
@@ -16941,23 +17008,30 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 raise VTTError(f"`{dest_path}` is inside `{src_path}`, which "
                                f"the move deletes.")
         with template_route("move" if sub == "var_move" else "copy"):
-            if de is not None:
+            log: List[str] = []
+            if dest_ref:
+                m.store_write(*dest_ref, dest_path, copy.deepcopy(val))
+            elif de is not None:
                 log = list(de.write_var(dest_path, copy.deepcopy(val)))
             else:
-                log = []
                 m.corpse_var_set(dest_id, dest_path, copy.deepcopy(val))
             if sub == "var_move":
-                if src_cid is not None:
+                if src_ref:
+                    m.store_delete(*src_ref, src_path)
+                elif src_cid is not None:
                     m.corpse_var_del(src_id, src_path)
                 elif src_id in m.entities:
                     log.extend(m.entities[src_id].remove_var(src_path))
         verb = "Moved" if sub == "var_move" else "Copied"
 
-        def who(rid: str, cid_: Optional[str]) -> str:
-            return f"corpse `{rid}`" if cid_ is not None else f"`{rid}`"
+        def who(rid: str, cid_: Optional[str], ref_: Any, path: str) -> str:
+            if ref_:
+                return f"{m.store_label(*ref_)} `{path}`"
+            return (f"corpse `{rid}`" if cid_ is not None
+                    else f"`{rid}`") + f" vars.{path}"
         return await ctx.send("\n".join(
-            [f"{verb} {who(src_id, src_cid)} vars.{src_path} to "
-             f"{who(dest_id, dest_cid)} vars.{dest_path}."] + log))
+            [f"{verb} {who(src_id, src_cid, src_ref, src_path)} to "
+             f"{who(dest_id, dest_cid, dest_ref, dest_path)}."] + log))
 
     if sub == "why":
         # #408: a host read (_HOST_READS), as `!ent dump`.
@@ -19224,8 +19298,18 @@ def _match_has_private(m: "Match") -> bool:
     """Whether anything on `m` is private or team-private: a rule entry, or
     a unit or corpse holding its own lists or a private container."""
     if any(str(m.rules.get(r, "") or "").strip()
-           for r in ("private_vars", "team_private_vars")):
+           for r in ("private_vars", "team_private_vars",
+                     "private_zone_data", "team_private_zone_data",
+                     "private_tile_data")):
         return True
+    # A zone's or tile's data holding a private container (#437).
+    for mp in m.maps.values():
+        for z in mp.zones.values():
+            if privacy_applies({}, z.get("data")):
+                return True
+        for t in mp.tiles.values():
+            if privacy_applies({}, t):
+                return True
     if any(privacy_applies(m.unit_privacy(e), e.vars)
            for e in m.entities.values()):
         return True
@@ -19319,6 +19403,30 @@ def _query_unit_or_corpse(ctx: ReplyContext, m: "Match", token: str
 # The `!ent` subcommands whose first id may name a corpse.
 _ENT_CORPSE_SUBS = frozenset({"info", "get", "set_var", "unset_var", "tp",
                               "var_move", "var_copy"})
+# The `!ent` container commands that take a store in a unit's place (#436:
+# `team:<t>`, `zone:<name>`, `map:<name>`, `match`).
+_ENT_STORE_SUBS = frozenset({"var_add", "clear_var", "var_move", "var_copy"})
+
+
+def _ent_store_end(ctx: ReplyContext, m: "Match", token: Any
+                   ) -> Optional[Tuple[str, str]]:
+    """(kind, name) when `token` names a store (#436), checked: the zone or
+    map exists, and a non-host's view may see the zone and read the team's
+    data; None for a unit or corpse id."""
+    ref = parse_store_ref(token)
+    if ref is None:
+        return None
+    kind, name = ref
+    if kind == "zone":
+        pov = None if _acts_as_host(ctx, m) else _query_pov(ctx, m)
+        if m.zone_map(name) is None or (
+                pov is not None and not m.zone_visible_to(name, pov)):
+            raise NotFound(f"Zone '{name}' not found.")
+    elif kind == "map" and name not in m.maps:
+        raise NotFound(f"Map `{name}` not found.")
+    elif kind == "team" and not _team_data_readable(ctx, m, name):
+        raise VTTError(f"team `{name}`'s data is hidden from this channel.")
+    return ref
 
 
 def _typed_corpse(ctx: ReplyContext, m: "Match", token: str
@@ -19466,7 +19574,8 @@ def _visible_tile_data(m, x: int, y: int, pov: Optional[str],
     tile or it's hidden."""
     if (x, y) not in mp.tiles or not m.tile_visible_to(x, y, pov, mp):
         return None
-    return mp.tiles[(x, y)]
+    # #437: without the private paths its reader may not read.
+    return m.reader_data("tile", mp.tiles[(x, y)], VAR_READER.get())
 
 
 def _cell_spec_source(m, x: int, y: int, key: str,
@@ -20599,7 +20708,7 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         if setting == "tags":
             note_stored_tags(m.system_name, mp.vars.get(args[2]), value,
                              "tags")
-        _set_path(mp.vars, args[2], _own_value(value))
+        value = m.map_var_write(mp, args[2], value)
         return await ctx.send(f"{where} var `{args[2]}` = {value!r}")
     if vsub == "get":
         _check_tail(args, 3, (), "!map var get <path>")
@@ -20614,6 +20723,9 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         _check_tail(args, 3, (), "!map var unset <path>")
         if len(args) < 3:
             raise VTTError("Usage: `!map var unset <path>`.")
+        msg = store_clamp_key_error(args[2], where)
+        if msg:
+            raise VTTError(msg)
         keys = args[2].split(".")
         cur: Any = mp.vars
         for k in keys[:-1]:
@@ -26186,6 +26298,10 @@ async def clamp_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             raise NotFound(f"Entity '{eid}' not found.")
         return await ctx.send("\n".join(m.clamp_why(eid, args[2])))
 
+    if sub in ("add", "remove", "del", "rm", "list") and len(args) >= 2 \
+            and parse_store_ref(args[1]) is not None:
+        return await _clamp_store(ctx, m, sub, args)
+
     if sub == "add":
         # !clamp add <eid> <path> [max=...] [min=...] [mode=hard|soft]
         if await return_help_if_not_enough_args(ctx, args, 4, "clamp", "add"):
@@ -26256,7 +26372,7 @@ async def clamp_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await ctx.send("\n".join(lines))
         # All entities
         any_found = False
-        lines = ["**All entity-level clamps in this match:**"]
+        lines = ["**All clamps in this match (units, then stores):**"]
         pov = _query_pov(ctx, m)
         for eid, e in m.entities.items():
             if not e.clamps or _pov_hides(m, pov, eid):
@@ -26264,11 +26380,93 @@ async def clamp_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             any_found = True
             for path, c in e.clamps.items():
                 lines.append(_format_clamp_line(f"{eid}.{path}", c))
+        # The stores' own clamps (#364), as each store may be read here.
+        for ref in _clamp_store_refs(ctx, m):
+            for path, raw in m.store_clamps(*ref).items():
+                try:
+                    c = ClampSpec.from_dict(raw)
+                except (VTTError, KeyError):
+                    continue
+                any_found = True
+                lines.append(_format_clamp_line(
+                    f"{_store_ref_text(ref)} {path}", c))
         if not any_found:
             return await ctx.send("No entity-level clamps in this match.")
         return await ctx.send("\n".join(lines))
 
     raise VTTError(f"Unknown !clamp subcommand: {sub}")
+
+
+def _store_ref_text(ref: Tuple[str, str]) -> str:
+    return "match" if ref[0] == "match" else f"{ref[0]}:{ref[1]}"
+
+
+def _clamp_store_refs(ctx: ReplyContext, m: "Match") -> List[Tuple[str, str]]:
+    """The stores whose clamps `!clamp list` shows: the match, each map,
+    each zone the view sees, each team whose data it may read."""
+    pov = None if _acts_as_host(ctx, m) else _query_pov(ctx, m)
+    refs: List[Tuple[str, str]] = [("match", "")]
+    refs += [("map", n) for n in m.maps]
+    for mp in m.maps.values():
+        refs += [("zone", z) for z in mp.zones
+                 if pov is None or m.zone_visible_to(z, pov, mp)]
+    refs += [("team", t) for t in sorted(m.team_data)
+             if _team_data_readable(ctx, m, t)]
+    return refs
+
+
+async def _clamp_store(ctx: ReplyContext, m: "Match", sub: str,
+                       args: List[str]) -> Any:
+    """`!clamp add|remove|list <store> ...` (#364): a store's own clamps
+    (team data, a zone's data, a map's vars, the match vars), applied at
+    each write of the store; a bound path is read in the same store."""
+    ref = _ent_store_end(ctx, m, args[1])
+    label = m.store_label(*ref)
+    if sub == "list":
+        _check_tail(args, 2, (), "!clamp list [<eid>|<store>]")
+        own = m.store_own_clamps(*ref) or {}
+        rows = []
+        for path, raw in m.store_clamps(*ref).items():
+            try:
+                c = ClampSpec.from_dict(raw)
+            except (VTTError, KeyError):
+                continue
+            src = "" if path in own else " (from its definition)"
+            rows.append(_format_clamp_line(path, c) + src)
+        if not rows:
+            return await ctx.send(f"{label} has no clamps.")
+        return await ctx.send(f"**Clamps on {label}:**\n" + "\n".join(rows))
+    if sub == "add":
+        if await return_help_if_not_enough_args(ctx, args, 4, "clamp", "add"):
+            return
+        path = args[2]
+        check_store_path(path, "clamp path")
+        parsed = _parse_clamp_args(args[3:])
+        if "max" not in parsed and "min" not in parsed:
+            raise VTTError(
+                "Clamp must specify at least one of max=... or min=...")
+        spec = ClampSpec(path=path, max=parsed.get("max"),
+                         min=parsed.get("min"),
+                         mode=parsed.get("mode", "soft"))
+        if path in (m.store_own_clamps(*ref) or {}):
+            raise DuplicateId(
+                f"{label} already has a clamp on '{path}'. Remove it first "
+                f"with !clamp remove, or replace by remove+add.")
+        m.store_clamp_set(*ref, spec)
+        root = m.store_root(*ref)
+        missing = [b for b in (spec.max, spec.min) if isinstance(b, str)
+                   and not _resolve_dotted_var(root, b)[0]]
+        note = (f"\n⚠️ {label} has no value at "
+                f"{', '.join(f'`{b}`' for b in missing)}: that bound applies "
+                f"once it exists." if missing else "")
+        return await ctx.send(f"Added clamp on {label} `{path}` "
+                              f"({_format_clamp_line(path, spec)})" + note)
+    if await return_help_if_not_enough_args(ctx, args, 3, "clamp", "remove"):
+        return
+    _check_tail(args, 3, (), "!clamp remove <eid|store> <path>")
+    if not m.store_clamp_remove(*ref, args[2]):
+        raise NotFound(f"No clamp of its own on '{args[2]}' for {label}.")
+    return await ctx.send(f"Removed clamp on {label} `{args[2]}`.")
 
 
 registry.annotate_sub(
@@ -26281,13 +26479,21 @@ registry.annotate_sub(
         "(e.g. max=max_hp) that resolves dynamically at write time. "
         "Mode defaults to 'soft' (engages only when crossing the bound from "
         "the legal side); 'hard' always enforces. Entity-level clamps "
-        "completely override system-level clamps on the same path."
+        "completely override system-level clamps on the same path. In the "
+        "unit's place a STORE (#364): `team:<t>` (team data), "
+        "`zone:<name>` (a zone's data; its definition's clamps, `!zone def "
+        "clamp`, apply too, the zone's own winning), `map:<name>` (map vars) "
+        "or `match` (match vars): a shared mana pool stops at 0, a door's "
+        "`hp` at its own `max_hp` (a bound path is read in the same store). "
+        "Applied at every write of the store (commands, formulas, the "
+        "container helpers)."
     ),
 )
 registry.annotate_sub(
     "clamp", "remove",
     usage="!clamp remove <eid> <path>",
-    desc="Remove an entity-level clamp. Aliases: del, rm.",
+    desc=("Remove an entity-level clamp, or a store's own (`team:<t>`, "
+          "`zone:<name>`, `map:<name>`, `match`). Aliases: del, rm."),
 )
 registry.annotate_sub(
     "clamp", "why",
@@ -26301,7 +26507,10 @@ registry.annotate_sub(
 registry.annotate_sub(
     "clamp", "list",
     usage="!clamp list [eid]",
-    desc="List entity-level clamps for one entity (if eid given) or all.",
+    desc=("List entity-level clamps for one entity (if eid given) or all, "
+          "with the stores' clamps (#364) the channel may read; a store "
+          "(`team:<t>`, `zone:<name>`, `map:<name>`, `match`) lists its own "
+          "and, for a zone, its definition's."),
 )
 
 
@@ -28120,7 +28329,11 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 if isinstance(t, dict) and t.get("_template") == name
             )
             import json as _json
-            view = {"data": tpl.data, "hooks": tpl.hooks}
+            # #437: private_tile_data hides from players what the
+            # template's tiles hide.
+            view = {"data": m.reader_data("tile", tpl.data,
+                                          VAR_READER.get()),
+                    "hooks": tpl.hooks}
             if tpl.tags:
                 view["tags"] = tpl.tags
             if tpl.grants:
@@ -29008,7 +29221,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # zone on the cells the aura covers now.
         new = {k: copy.deepcopy(v) for k, v in z.items()
                if k not in ("cells", "anchor", "anchor_radius",
-                            "anchor_metric")}
+                            "anchor_metric", "status_aura")}
         new["cells"] = kept
         dest.zones[new_name] = new
         dest.zone_touch(new_name)
@@ -29174,6 +29387,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             m.zone_set_path(name, path, value, mp=_new_zone_map(name))
         except VTTError as ex:
             return await ctx.send(f"❌ {ex}")
+        value = m.zone_get_path(name, path)
         return await ctx.send(f"zone `{name}`.{path} = {value!r}"
                               + _cell_formula_warning(m, path, value))
 
@@ -29482,7 +29696,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         cells = m.zone_cell_list(name)
         view = {
             "cells": cells,
-            "data": z.get("data") or {},
+            # #437: without the private paths its reader may not read.
+            "data": m.reader_data("zone", z.get("data") or {},
+                                  VAR_READER.get(), m.zone_data_team(name)),
             "hooks": sorted((z.get("hooks") or {}).keys()),
         }
         for key in ZONE_LOOK_FIELDS:
@@ -29567,8 +29783,10 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             tags = m.zone_tags(name)
             if tags:
                 extras.append(f"tags: {', '.join(tags)}")
-            if z.get("data"):
-                extras.append(f"data: {', '.join(sorted(z['data'].keys()))}")
+            zdata = m.reader_data("zone", z.get("data") or {},
+                                  VAR_READER.get(), m.zone_data_team(name))
+            if zdata:
+                extras.append(f"data: {', '.join(sorted(zdata.keys()))}")
             if hooks:
                 extras.append(f"hooks: {', '.join(hooks)}")
             g = m.zone_look(z, "glyph")
@@ -29599,7 +29817,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             # #598: the zone first, as every other zone edit takes it:
             # `!zone hook lava on_enter "..."` sets, `!zone hook lava`
             # lists.
-            if len(args) >= 4 and args[2] in ZONE_HOOK_NAMES:
+            if len(args) >= 4 and is_zone_hook(args[2]):
                 args = ["hook", "add"] + list(args[1:])
                 hsub = "add"
             elif len(args) == 2:
@@ -29613,10 +29831,11 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             name = args[2]
             when = args[3]
             formula_src = normalize_body_source(" ".join(args[4:]).strip())
-            if when not in ZONE_HOOK_NAMES:
+            if not is_zone_hook(when):
                 allowed = ", ".join(sorted(ZONE_HOOK_NAMES))
                 return await ctx.send(
-                    f"❌ Unknown zone hook '{when}'. Allowed: {allowed}."
+                    f"❌ Unknown zone hook '{when}'. Allowed: {allowed}, "
+                    f"or `event:<name>` (the zone answers emit)."
                 )
             if not formula_src:
                 return await ctx.send("❌ hook formula cannot be empty.")
@@ -29946,6 +30165,7 @@ _ZONE_DEF_SUBS = {"new": 2, "data": 4, "unset_data": 3, "hook": 4,
                   "face": 3, "reapply": 2, "layer": 3,
                   "looks": 2, "variants": 2, "draw": 2,
                   "legend": 3, "tags": 2, "rename": 3, "copy": 3,
+                  "clamp": 3,
                   **_GRANT_SUBS}
 _ZONE_DEF_DELETES = ("del", "delete", "remove", "rm", "drop")
 # The older spellings of the definition and template data / hook removers.
@@ -29953,16 +30173,23 @@ _DEF_SUB_ALIASES = {"del-data": "unset_data", "del_data": "unset_data",
                     "del-hook": "remove_hook", "del_hook": "remove_hook"}
 
 
-def _zone_def_dict_view(d: Dict[str, Any]) -> Dict[str, Any]:
+def _zone_def_dict_view(d: Dict[str, Any],
+                        m: Optional["Match"] = None) -> Dict[str, Any]:
     """A zone definition as `info` prints it: data, hooks, tags and the
-    look fields set."""
-    view: Dict[str, Any] = {"data": d.get("data") or {},
+    look fields set; its data read as the command's reader may (#437,
+    with `m`'s rules)."""
+    data = d.get("data") or {}
+    if m is not None:
+        data = m.reader_data("zone", data, VAR_READER.get())
+    view: Dict[str, Any] = {"data": data,
                             "hooks": d.get("hooks") or {},
                             "tags": d.get("tags") or []}
     for key in ZONE_LOOK_FIELDS:
         if key in d:
             view[key] = d[key]
     view.update(_grant_view(d))
+    if d.get("clamps"):
+        view["clamps"] = d["clamps"]
     return _hide_formula_fields(view)
 
 
@@ -30055,6 +30282,47 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
     if sub in ("looks", "variants", "draw"):
         return _look_field_edit(d, sub, args[2:],
                                 f"zone definition `{name}`", m)
+    if sub == "clamp":
+        # #364: clamps every zone of the definition applies to its data,
+        # read live (a zone's own clamp on a path wins).
+        what = f"zone definition `{name}`"
+        word = args[2].lower()
+        clamps = d.get("clamps") if isinstance(d.get("clamps"), dict) else {}
+        if word == "list":
+            _check_tail(args, 3, ("list",), prefix.format(sub="clamp")
+                        + " <name> list")
+            rows = []
+            for path, raw in clamps.items():
+                try:
+                    rows.append(_format_clamp_line(
+                        path, ClampSpec.from_dict(raw)))
+                except (VTTError, KeyError):
+                    continue
+            return (f"**Clamps of {what}:**\n" + "\n".join(rows)
+                    if rows else f"{what} has no clamps.")
+        if word in ("remove", "del", "rm"):
+            _check_tail(args, 4, ("remove", "del", "rm"),
+                        prefix.format(sub="clamp") + " <name> remove <path>")
+            if len(args) < 4 or args[3] not in clamps:
+                raise NotFound(f"{what} has no clamp on "
+                               f"`{args[3] if len(args) > 3 else ''}`.")
+            del clamps[args[3]]
+            if not clamps:
+                d.pop("clamps", None)
+            return f"Removed {what}'s clamp on `{args[3]}`."
+        path = args[2]
+        check_store_path(path, "clamp path")
+        parsed = _parse_clamp_args(args[3:])
+        if "max" not in parsed and "min" not in parsed:
+            raise VTTError(
+                "Clamp must specify at least one of max=... or min=...")
+        spec = ClampSpec(path=path, max=parsed.get("max"),
+                         min=parsed.get("min"),
+                         mode=parsed.get("mode", "soft"))
+        d["clamps"] = dict(clamps, **{path: spec.to_dict()})
+        return (f"{what} clamps `{path}` ({_format_clamp_line(path, spec)}); "
+                f"its zones read it live, a zone's own clamp on the path "
+                f"winning (`!clamp add zone:<name> ...`).")
     if sub == "layer":
         _check_tail(args, 3, (), prefix.format(sub="layer") + " <name> <n|->")
         if args[2] in ("-", "none", "clear"):
@@ -30104,9 +30372,10 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
         return f"Removed zone definition `{name}`.{args[2]}."
     if sub == "hook":
         when = args[2]
-        if when not in ZONE_HOOK_NAMES:
+        if not is_zone_hook(when):
             raise VTTError(f"Unknown zone hook '{when}'. Allowed: "
-                           f"{', '.join(sorted(ZONE_HOOK_NAMES))}.")
+                           f"{', '.join(sorted(ZONE_HOOK_NAMES))}, or "
+                           f"`event:<name>` (the zone answers emit).")
         body = normalize_body_source(" ".join(args[3:]).strip())
         if not body:
             raise VTTError("hook formula cannot be empty (`"
@@ -30203,7 +30472,7 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
             f"**zone definition `{args[2]}`** ({len(used)} zone(s)"
             + (": " + ", ".join(f"`{z}`" for z in used[:10])
                + (" ..." if len(used) > 10 else "") if used else "")
-            + f")\n```json\n{json.dumps(_zone_def_dict_view(d), indent=2, sort_keys=True, default=str)}\n```")
+            + f")\n```json\n{json.dumps(_zone_def_dict_view(d, m), indent=2, sort_keys=True, default=str)}\n```")
     if dsub in _ZONE_DEF_DELETES:
         if await return_help_if_not_enough_args(ctx, args, 3, "zone", "def"):
             return
@@ -30289,6 +30558,19 @@ registry.annotate_sub(
           "immune, `!ent replace` drops it. An instance's own "
           "`on_transform` key and level entries (`!status level`) "
           "override the definition's."),
+)
+registry.annotate_sub(
+    "status", "aura",
+    usage=("!status aura <name> <zone_def> [radius=<n>] [metric=<m>] | "
+           "<name> -"),
+    desc=("#439: every unit holding the status carries a zone of the "
+          "definition anchored to it (an aura around each of its body "
+          "cells, radius 0 = the body; metric square_radius, manhattan or "
+          "euclidean), owned by the holder. Made when the status arrives "
+          "(applied, a spawn or revive holding it), re-stamped when a "
+          "level entry changes the radius, deleted when the status ends "
+          "or the holder dies. `-` removes the field. A level entry may "
+          "set its own (`!status level <name> <n> aura ...`)."),
 )
 registry.annotate_sub(
     "status", "if_source_lost",
@@ -30550,7 +30832,7 @@ _STATUS_DEF_SUBS = {"def": 2, "rename": 3, "copy": 3, "remove": 2, "tick": 3,
                     "action": 3, "action_tags": 2,
                     "removed_on_damage": 3,
                     "break_at_damage": 3, "damage_filter": 2,
-                    "tick_priority": 3}
+                    "tick_priority": 3, STATUS_AURA_FIELD: 3}
 
 # `!status level` (#259): a level entry's field -> the `!status`
 # subcommand that edits that field of a definition (run on a scratch
@@ -30577,6 +30859,7 @@ _LEVEL_FIELD_SUBS = {"tick": "tick", "tick_when": "when", "when": "when",
                      "damage_filter": "damage_filter",
                      "tick_priority": "tick_priority",
                      "max_duration": "maxduration",
+                     STATUS_AURA_FIELD: STATUS_AURA_FIELD,
                      **{f: f for f in ACTION_RESTRICTION_FIELDS},
                      **{f + UNLESS_SUFFIX: f + UNLESS_SUFFIX
                         for f in ACTION_RESTRICTION_FIELDS}}
@@ -31171,6 +31454,51 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         m.status_definitions[name][sub] = int(n) if n == int(n) else n
         return (f"`{name}` tick_priority = {m.status_definitions[name][sub]}"
                 f": a unit's statuses tick highest first.")
+
+    if sub == STATUS_AURA_FIELD:
+        # #439: a zone of a definition anchored to every unit holding the
+        # status (`Match.sync_status_auras`).
+        if await return_help_if_not_enough_args(ctx, args, 3, "status", sub):
+            return ""
+        name, val = args[1], args[2]
+        if name not in m.status_definitions:
+            return f"❌ No status definition `{name}`."
+        usage = (prefix.format(sub=sub)
+                 + " <name> <zone_def> [radius=<n>] [metric=<m>] | <name> -")
+        if val.lower() in ("-", "default", "clear", "none"):
+            _check_tail(args, 3, (), usage)
+            m.status_definitions[name].pop(sub, None)
+            return (f"`{name}` aura cleared: units holding it lose their "
+                    f"aura zones.")
+        opts = {}
+        for w in args[3:]:
+            k, eq, v = w.partition("=")
+            if not eq or k not in ("radius", "metric") or k in opts:
+                return f"❌ Unexpected `{w}` — usage: `{usage}`"
+            opts[k] = v
+        check_zone_def_name(val)
+        rec = {"definition": val}
+        if "radius" in opts:
+            try:
+                rec["radius"] = int(opts["radius"])
+            except ValueError:
+                rec["radius"] = -1
+            if rec["radius"] < 0:
+                return "❌ radius must be a whole number of 0 or more."
+        if "metric" in opts:
+            if opts["metric"] not in AURA_METRICS:
+                return (f"❌ metric must be one of: "
+                        f"{', '.join(AURA_METRICS)}.")
+            rec["metric"] = opts["metric"]
+        spec = status_aura_spec(rec)
+        m.status_definitions[name][sub] = rec
+        # (A level entry's scratch definition holds no zone library.)
+        zdefs = getattr(m, "zone_definitions", None)
+        note = ("" if zdefs is None or val in zdefs else
+                f" ⚠️ No zone definition `{val}` yet: no aura is made until "
+                f"one exists.")
+        return (f"`{name}` aura = zone of `{val}` radius {spec['radius']} "
+                f"({spec['metric']}) around each unit holding it." + note)
 
     if sub in ("resist_affects", "resist_rounding", "on_transform",
                "if_source_lost", "duration_mode", "duration_when"):
@@ -32496,6 +32824,9 @@ _ZONE_DEF_USAGE = (
     "!zone def draw <name> [fill | outline | -] | "
     "!zone def legend <name> <text ...> | "
     "!zone def tags <name> <tag ...> | "
+    "!zone def clamp <name> <path> [max=N|varpath] [min=N|varpath] "
+    "[mode=soft|hard] | !zone def clamp <name> remove <path> | "
+    "!zone def clamp <name> list | "
     "!zone def grant <name> <status> [level=<n>] [linger=<n>] "
     "[<key>=<value> ...] | !zone def ungrant <name> <status> | "
     "!zone def grant_condition <name> [<formula ...>] | "
@@ -35102,7 +35433,7 @@ async def watch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 @registry.command(
     "emit",
-    usage="!emit <name> [to=<eid>] [key=value ...]",
+    usage="!emit <name> [to=<eid>] [zone=<zone>] [key=value ...]",
     desc=(
         "Fire a custom EVENT on the event bus. Every passive subscribed via "
         "`when` = `event:<name>` runs: global passives fire once; passing "
@@ -35113,7 +35444,13 @@ async def watch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         "Subscribe a handler with `!ent passive add <eid> event:<name> "
         "\"<formula>\"` (or !gpassive / !team passive). The same event fires "
         "from formulas via emit(name, payload, target). Decouples cause from "
-        "effect — the GM's extensible hook surface."
+        "effect — the GM's extensible hook surface. Zones answer events too "
+        "(#438): a zone (or zone definition) holding an `event:<name>` hook "
+        "(`!zone hook <zone> event:<name> \"<formula>\"`) fires once per "
+        "emit, after the passives, with zone_name / zone_map / event_name "
+        "bound and self = the target (else the current unit): a lever emits "
+        "`lever_pulled` and the door's own hook opens it. `zone=<zone>` "
+        "fires that zone's hook alone."
     ),
 )
 async def emit_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
@@ -35125,19 +35462,27 @@ async def emit_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if not name.strip():
         return await ctx.send("❌ An event needs a name.")
     target = None
+    zone: Optional[str] = None
     payload: Dict[str, Any] = {}
     for tok in args[1:]:
         if "=" not in tok:
             return await ctx.send(
-                f"❌ `{tok}` must be in key=value form (payload, or to=<eid>).")
+                f"❌ `{tok}` must be in key=value form (payload, to=<eid> "
+                f"or zone=<zone>).")
         k, _, v = tok.partition("=")
         if not k:
             return await ctx.send(f"❌ `{tok}` has an empty key.")
         if k == "to":
             target = _resolve_eid(m, v)
+        elif k == "zone":
+            zone = v
+            pov = None if _acts_as_host(ctx, m) else _query_pov(ctx, m)
+            if m.zone_map(v) is None or (
+                    pov is not None and not m.zone_visible_to(v, pov)):
+                return await ctx.send(f"❌ zone `{v}`: not found.")
         else:
             payload[k] = _parse_scalar(v)
-    log = m.emit_event(name, payload or None, target)
+    log = m.emit_event(name, payload or None, target, zone=zone)
     fired = len([x for x in log if x])
     at = f" at `{target}`" if target else ""
     tail = ("\n" + "\n".join(x for x in log if x)) if any(log) else ""
@@ -35182,6 +35527,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return
         team, path, value = args[1], args[2], _parse_scalar(args[3])
         m.team_set(team, path, value)
+        value = m.team_get(team, path, value)
         return await ctx.send(f"team `{team}`.{path} = {value!r}")
 
     if sub == "add":
@@ -35241,6 +35587,9 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         team = args[1]
         if len(args) >= 3:
             # A dotted path, as `!team set` / `get` / `add` take.
+            msg = store_clamp_key_error(args[2], f"team `{team}`")
+            if msg:
+                return await ctx.send(f"❌ {msg}")
             keys = args[2].split(".")
             cur: Any = m.team_data.get(team, {})
             for k in keys[:-1]:
