@@ -550,6 +550,10 @@ def _reaction_open(m: Any, ex: Dict[str, Any], uid: str, act: Any,
                              m.action_forbid_units(uid), act.name,
                              act.tags, uid):
         return False
+    # A reaction whose actor tag filters (#356) turn the unit down.
+    from action import actor_tag_lines
+    if actor_tag_lines(act, uid, m):
+        return False
     # A reaction on cooldown (#22) isn't offered.
     from action import cooldown_left
     if cooldown_left(m, act):
@@ -1537,8 +1541,12 @@ async def _body_phase(env: _Env, seq: int) -> str:
 
     async def run():
         from damage import PACKET_EXCHANGE
+        from action import TYPED_ACTION
         otoken = REACT_ORIGIN.set(origin)
         xtoken = PACKET_EXCHANGE.set((env.m.id, seq))
+        # The body judges what it starts as the command that began the
+        # exchange did (#308), whichever command resolves it.
+        ttoken = TYPED_ACTION.set(bool(ex.get("typed")))
         try:
             with env.runtime():
                 return await run_action(
@@ -1557,6 +1565,7 @@ async def _body_phase(env: _Env, seq: int) -> str:
             # answer, and every `!react skip` ran the broken formula again.
             return False, ("", str(err))
         finally:
+            TYPED_ACTION.reset(ttoken)
             PACKET_EXCHANGE.reset(xtoken)
             REACT_ORIGIN.reset(otoken)
     st, res = await _run_step(env, seq, "body", run)
@@ -1898,7 +1907,9 @@ def _new_exchange(m: Any, action: Any, *, actor_id: str, eff: str,
     except VTTError as err:
         return None, str(err)
     m.reaction_seq += 1
+    from action import TYPED_ACTION
     ex: Dict[str, Any] = {
+        "typed": TYPED_ACTION.get(),
         "seq": m.reaction_seq, "phase": "before", "depth": depth,
         "actor": actor_id, "eff_actor": eff,
         "holder_unit": actor_id, "path": action.full_path, "via": via,
@@ -2170,7 +2181,7 @@ def _queue_use(m: Any, mgr: Any, ctx: Any, action: Any, eid: str,
 
 async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
                      tail: List[str], *, missing=None, missing_corpse=None,
-                     map_of=None) -> None:
+                     map_of=None, select=None) -> None:
     from action import (lookup_action, parse_target, parse_args_tokens,
                         dedupe_targets)
     ex = m.reaction_exchange
@@ -2213,7 +2224,8 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
                                      missing=missing,
                                      missing_corpse=missing_corpse,
                                      map_of=map_of,
-                                     directions=act.direction_target)
+                                     directions=act.direction_target,
+                                     select=select)
     args = parse_args_tokens(remaining, act.default_arg)
     target, dup = dedupe_targets(act.target_type, target, act.name)
     _kept, refused = reaction_target_check(m, ex, uid, act, via, target,

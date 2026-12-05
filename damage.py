@@ -33,11 +33,12 @@ from __future__ import annotations
 from fractions import Fraction
 import contextvars
 import math
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from logic import (VTTError, NotFound, jcopy, check_tag, check_tag_filter,
                    tag_filter_matches, VAR_NAME_RULES, _check_var_path_rule,
-                   _dict_path_get)
+                   _dict_path_get, view_piece, group_piece)
 
 
 def unit_var(e: Any, path: str) -> Any:
@@ -561,7 +562,8 @@ def run_packet(m: Any, kind: str, target: str, damage: Any, *,
         if held:
             m._death_check_deferred_ids.discard(target)
     if held and target in m.entities:
-        token = PACKET_KILLER.set((m.id, target, result["dealer"]))
+        token = PACKET_KILLER.set((m.id, target, result["dealer"],
+                                     result["source"]))
         try:
             result["log"].extend(m.check_death(target))
         finally:
@@ -597,6 +599,13 @@ def _packet(m: Any, kind: str, target: str, damage: Any, *,
                                f"isn't dealt.")
         return result
     comps = build_components(m, kind, damage, pool, tags)
+    # #359: the steps keep a trace for {breakdown} only when the line
+    # names it and some view may read it.
+    if not forecast and not quiet and wants_breakdown(m, kind, message):
+        result["start_components"] = jcopy(comps)
+        if trace is None:
+            trace = []
+        result["trace"] = trace
     packet = {"target": target, "dealer": dealer, "source": source,
               "tags": check_tags(packet_tags, "packet tags")}
     result["packet_tags"] = list(packet["tags"])
@@ -841,7 +850,8 @@ def _part_destroyed(m: Any, kind: str, result: Dict[str, Any]) -> None:
     hp = unit_var(p, p._vital_var_names()[0])
     if not isinstance(hp, (int, float)) or isinstance(hp, bool) or hp > 0:
         return
-    token = PACKET_KILLER.set((m.id, p.id, result["dealer"]))
+    token = PACKET_KILLER.set((m.id, p.id, result["dealer"],
+                                 result["source"]))
     try:
         result["log"].extend(m._process_part_death(p))
     finally:
@@ -872,6 +882,7 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
             old = unit_var(e, p)
             if isinstance(old, bool) or not isinstance(old, (int, float)):
                 continue
+            result.setdefault("before", {})[p] = old
             new = old - amount if kind == "damage" else old + amount
             if kind == "damage" and p == hp_var and e.is_part and new < 0 \
                     and old >= 0:
@@ -887,11 +898,83 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
                 result["lost"][p] = amount
     finally:
         PACKET_WRITE.reset(token)
+    _effective(m, kind, result)
     if kind == "damage" and target in m.entities:
         log.extend(_break_statuses(m, result))
     if target in m.entities:
         _announce_packet(m, kind, result, quiet, message)
     _log_packet(m, kind, result)
+
+
+def _tidy(v: Any) -> Any:
+    """A whole number as an int, else two decimals at most."""
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            return v
+        if v == int(v):
+            return int(v)
+        return round(v, 2)
+    return v
+
+
+def overkill_floor(m: Any) -> Optional[float]:
+    """damage_overkill_floor: the number below which damage counts as
+    overkill (#586), None for `none`."""
+    raw = str(m.rules.get("damage_overkill_floor", "0")).strip().lower()
+    if raw == "none":
+        return None
+    try:
+        f = float(raw)
+    except ValueError:
+        return 0.0
+    return f if math.isfinite(f) else 0.0
+
+
+def _effective(m: Any, kind: str, result: Dict[str, Any]) -> None:
+    """#586: per pool, `effective` (what the pool really changed by) and
+    `surplus` (what was dealt past it: damage that took the pool below
+    damage_overkill_floor or that a clamp stopped, healing past a clamp).
+    A pool the packet didn't write (dropped) has neither; an
+    indestructible unit's hp takes nothing, all surplus."""
+    eff: Dict[str, Any] = {}
+    sur: Dict[str, Any] = {}
+    floor = overkill_floor(m) if kind == "damage" else None
+    before = result.get("before") or {}
+    for p, amount in result["taken"].items():
+        if p not in result["lost"]:
+            continue
+        lost = result["lost"][p]
+        e_val = lost
+        if kind == "damage" and floor is not None and p in before \
+                and isinstance(amount, (int, float)) and amount > 0 \
+                and isinstance(lost, (int, float)):
+            old = before[p]
+            now = old - lost
+            e_val = max(0, old - max(now, floor)) if old > floor else 0
+            e_val = min(e_val, lost) if lost >= 0 else e_val
+        e_val = _tidy(e_val)
+        eff[p] = e_val
+        over = (amount - e_val) if isinstance(amount, (int, float)) \
+            and amount > 0 and isinstance(e_val, (int, float)) else 0
+        sur[p] = _tidy(max(0, over))
+    result["effective"] = eff
+    result["surplus"] = sur
+
+
+def effective_text(m: Any, kind: str, eff: Dict[str, Any]) -> str:
+    """`10 damage and 3 stamina damage` (as amounts_text); healing names
+    each pool by its var: `9 hp and 3 stamina` (#586)."""
+    if kind == "damage":
+        return amounts_text(m, kind, eff)
+    shown = {p: v for p, v in eff.items() if v} \
+        or dict(list(eff.items())[:1])
+    return " and ".join(f"{v} {p}" for p, v in shown.items()) \
+        or "nothing"
+
+
+def surplus_total(result: Dict[str, Any]) -> Any:
+    return _tidy(sum(v for v in (result.get("surplus") or {}).values()
+                     if isinstance(v, (int, float))))
 
 
 def counted_damage(result: Dict[str, Any], flt: Any) -> float:
@@ -994,6 +1077,65 @@ def components_text(m: Any, kind: str, comps: List[Dict[str, Any]]) -> str:
     return ", ".join(component_text(c, dpool) for c in comps)
 
 
+def wants_breakdown(m: Any, kind: str, message: Optional[str]) -> bool:
+    """Whether a packet's line asks for {breakdown} and some view may
+    read it (#359)."""
+    if str(m.rules.get(f"{kind}_breakdown_visibility", "hosts")) == "none":
+        return False
+    fmt = message if message is not None else \
+        str(m.rules.get(f"{kind}_message_format", "") or "")
+    return "breakdown" in fmt
+
+
+def breakdown_text(m: Any, kind: str, result: Dict[str, Any]) -> str:
+    """#359: the starting components, each step that changed the total
+    with its change, and what the pools took: `12 slash + 5 fire, −4
+    armor = 13`. "" without a trace."""
+    trace = result.get("trace")
+    start = result.get("start_components")
+    if trace is None or start is None:
+        return ""
+    try:
+        dpool = resolve_pool(m, None, kind)
+    except VTTError:
+        dpool = None
+    bits = [" + ".join(component_text(c, dpool) for c in start)
+            or f"no {kind_info(kind)['noun']}"]
+    for t in trace:
+        if t.get("status") != "ran":
+            continue
+        delta = (sum(c["amount"] for c in t.get("after") or [])
+                 - sum(c["amount"] for c in t.get("before") or []))
+        delta = _tidy(delta)
+        if delta:
+            sign = "+" if delta > 0 else "\u2212"
+            bits.append(f"{sign}{abs(delta)} {t['step']}")
+    total = _tidy(sum(v for v in result["taken"].values()
+                      if isinstance(v, (int, float))))
+    return ", ".join(bits) + f" = {total}"
+
+
+def _breakdown_teams(m: Any, kind: str, result: Dict[str, Any]) -> Any:
+    """The team views that read the breakdown besides channels without a
+    team view, or True for every view."""
+    vis = str(m.rules.get(f"{kind}_breakdown_visibility", "hosts"))
+    if vis == "all":
+        return True
+    if vis != "own":
+        return []
+    teams = []
+    for eid in (result["target"], result["dealer"]):
+        e = m.entities.get(eid) if eid else None
+        t = m.body_team(e) if e is not None else None
+        if t not in (None, "") and str(t) not in teams:
+            teams.append(str(t))
+    return teams
+
+
+_BREAKDOWN_SECTION = re.compile(
+    r"\{\?breakdown\?\}((?:(?!\{\?[\w.]+\?\}).)*?)\{/\?\}", re.DOTALL)
+
+
 def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
                      quiet: bool, message: Optional[str] = None) -> None:
     """The packet's line (the call's `message`, else
@@ -1004,6 +1146,9 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
     result["line"] = None
     if quiet:
         return
+    if message is None and _group_add(m, kind, result):
+        result["line"] = "(grouped)"
+        return
     fmt = message if message is not None else \
         str(m.rules.get(f"{kind}_message_format", "") or "")
     if not fmt:
@@ -1011,8 +1156,17 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
     e = m.entities[result["target"]]
     first = info["units"][0]
     dealer = result["dealer"]
+    eff = result.get("effective") or {}
+    sur = result.get("surplus") or {}
+    total = surplus_total(result)
     extra = {
         "amounts": amounts_text(m, kind, result["taken"]),
+        # #586: the real change and what went past it; `{surplus}` is
+        # empty at 0, so `{?surplus?}...{/?}` shows only a real surplus.
+        "effective": effective_text(m, kind, eff),
+        "surplus": total if total else "",
+        **{f"effective.{p}": v for p, v in eff.items()},
+        **{f"surplus.{p}": v for p, v in sur.items()},
         info["taken"]: dict(result["taken"]),
         info["lost"]: dict(result["lost"]),
         info["raw"]: dict(result["raw"]),
@@ -1020,10 +1174,149 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
         first: (m.say_name(dealer) if dealer is not None else ""),
         "source": result["source"] or "",
     }
+    if "breakdown" in fmt:
+        fmt = _fill_breakdown(m, kind, result, fmt, e, extra)
     text = m.render_unit_message(fmt, e.id, e.name, e.x, e.y, e.vars,
                                  part_of=e.part_of or "", extra=extra)
     result["line"] = text
     m.surface_log([m.unit_tag(e.id) + text])
+
+
+def _fill_breakdown(m: Any, kind: str, result: Dict[str, Any], fmt: str,
+                    e: Any, extra: Dict[str, Any]) -> str:
+    """#359: `{breakdown}` and every `{?breakdown?}...{/?}` section of
+    `fmt`, marked so only the views damage_breakdown_visibility names read
+    them (a section goes whole for the others). Returns the format with
+    each section replaced by a placeholder `extra` fills."""
+    text = breakdown_text(m, kind, result)
+    teams = _breakdown_teams(m, kind, result)
+
+    def marked(t: str) -> str:
+        if not t or teams is True:
+            return t
+        return view_piece(m.id, teams, t)
+    n = [0]
+
+    def section(mo: Any) -> str:
+        key = f"breakdown__{n[0]}"
+        n[0] += 1
+        if not text:
+            extra[key] = ""
+        else:
+            inner = m.render_unit_message(
+                mo.group(1), e.id, e.name, e.x, e.y, e.vars,
+                part_of=e.part_of or "", extra=dict(extra, breakdown=text))
+            extra[key] = marked(inner)
+        return "{" + key + "}"
+    fmt = _BREAKDOWN_SECTION.sub(section, fmt)
+    extra["breakdown"] = marked(text)
+    return fmt
+
+
+# ----------------------------------------------------------------------
+# Grouped lines (#422): damage_line_grouping per_action
+# ----------------------------------------------------------------------
+
+# The running action's group (set by action.run_action around its
+# programs while damage_line_grouping is per_action): {match, actor,
+# action, kinds: {kind: {targets: {eid: {...}}, list, sentinel}}}.
+GROUP_FRAME: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = (
+    contextvars.ContextVar("vtt_damage_group", default=None))
+_GROUP_SEQ = [0]
+
+
+def group_begin(m: Any, actor: str, action: str) -> Optional[Dict[str, Any]]:
+    """A group for an action's packets, or None under per_packet."""
+    if str(m.rules.get("damage_line_grouping", "per_packet")) != "per_action":
+        return None
+    _GROUP_SEQ[0] += 1
+    return {"match": m.id, "actor": actor, "action": action,
+            "seq": _GROUP_SEQ[0], "kinds": {}}
+
+
+def _group_add(m: Any, kind: str, result: Dict[str, Any]) -> bool:
+    """Count this packet into the running action's group when the
+    action's own programs dealt it (not a passive, a hook or a step):
+    the first packet of a kind leaves a placeholder where its line would
+    have printed. False = print it on its own."""
+    fr = GROUP_FRAME.get()
+    if fr is None or fr["match"] != m.id or STEP_FRAME.get() is not None \
+            or m._damage_hook_depth:
+        return False
+    from formula import ACTION_PROGRAM
+    if not ACTION_PROGRAM.get():
+        return False
+    g = fr["kinds"].get(kind)
+    if g is None:
+        lst, _n = m._surface_mark()
+        if lst is None:
+            return False
+        sentinel = f"\u2063G{fr['seq']}-{kind}\u2063"
+        lst.append(sentinel)
+        g = fr["kinds"][kind] = {"targets": {}, "list": lst,
+                                 "sentinel": sentinel}
+    ent = g["targets"].setdefault(result["target"], {
+        "effective": {}, "surplus": {}, "hits": 0})
+    ent["hits"] += 1
+    for key in ("effective", "surplus"):
+        for p, v in (result.get(key) or {}).items():
+            if isinstance(v, (int, float)):
+                ent[key][p] = _tidy(ent[key].get(p, 0) + v)
+    return True
+
+
+def group_end(m: Any, fr: Optional[Dict[str, Any]]) -> None:
+    """Put each kind's grouped line where its placeholder is (#422): the
+    {kind}_group_message_format with {targets} the target pieces, each a
+    GROUP_PIECE marker the reply filter keeps only for views that see that
+    unit (the line goes when none is left)."""
+    if not fr:
+        return
+    for kind, g in fr["kinds"].items():
+        lst, sentinel = g["list"], g["sentinel"]
+        try:
+            at = lst.index(sentinel)
+        except ValueError:
+            continue
+        line = _group_line(m, kind, fr, g)
+        if line:
+            lst[at] = line
+        else:
+            del lst[at]
+
+
+def _group_line(m: Any, kind: str, fr: Dict[str, Any],
+                g: Dict[str, Any]) -> str:
+    gfmt = str(m.rules.get(f"{kind}_group_message_format", "") or "")
+    tfmt = str(m.rules.get(f"{kind}_group_target_format", "") or "")
+    if not gfmt:
+        return ""
+    pieces = []
+    for eid, ent in g["targets"].items():
+        e = m.entities.get(eid)
+        total = _tidy(sum(v for v in ent["effective"].values()))
+        over = _tidy(sum(v for v in ent["surplus"].values()))
+        extra = {
+            "effective": effective_text(m, kind, ent["effective"]),
+            "total": total, "surplus": over if over else "",
+            "hits": ent["hits"] if ent["hits"] > 1 else "",
+            **{f"effective.{p}": v for p, v in ent["effective"].items()},
+            **{f"surplus.{p}": v for p, v in ent["surplus"].items()},
+        }
+        text = m.render_unit_message(
+            tfmt, eid, m.say_name(eid), getattr(e, "x", ""),
+            getattr(e, "y", ""), e.vars if e is not None else {},
+            part_of=(e.part_of or "") if e is not None else "", extra=extra)
+        pieces.append(group_piece(m.id, eid, text))
+    if not pieces:
+        return ""
+    actor = m.entities.get(fr["actor"])
+    return m.render_unit_message(
+        gfmt, fr["actor"], m.say_name(fr["actor"]),
+        getattr(actor, "x", ""), getattr(actor, "y", ""),
+        actor.vars if actor is not None else {},
+        extra={"actor": m.say_name(fr["actor"]), "action": fr["action"],
+               "targets": "".join(pieces), "count": len(pieces)})
 
 
 def _log_packet(m: Any, kind: str, result: Dict[str, Any]) -> None:
@@ -1037,7 +1330,12 @@ def _log_packet(m: Any, kind: str, result: Dict[str, Any]) -> None:
                    (m._entity_name(dealer) if dealer else "")},
                 source=result["source"] or "",
                 amounts=amounts_text(m, kind, result["taken"]),
-                taken=dict(result["taken"]), lost=dict(result["lost"]))
+                taken=dict(result["taken"]), lost=dict(result["lost"]),
+                effective=effective_text(m, kind,
+                                         result.get("effective") or {}),
+                surplus=surplus_total(result),
+                effective_pools=dict(result.get("effective") or {}),
+                surplus_pools=dict(result.get("surplus") or {}))
 
 
 def hook_extras(kind: str, result: Dict[str, Any]) -> Dict[str, Any]:
@@ -1106,6 +1404,8 @@ def packet_record(m: Any, kind: str, result: Dict[str, Any]
         info["raw"]: dict(result["raw"]),
         info["taken"]: dict(result["taken"]),
         info["lost"]: dict(result["lost"]),
+        "effective": dict(result.get("effective") or {}),
+        "surplus": dict(result.get("surplus") or {}),
         "components": jcopy(result["components"]),
         "turn": m.turns_elapsed,
     }

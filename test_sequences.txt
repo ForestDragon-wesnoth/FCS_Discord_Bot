@@ -387,7 +387,7 @@ SCENARIO 16 — Silent removal bypasses hooks
 !ent add hero Hero 30 4 4 10
 !ent set_var hero secret 42
 !passive add hero observer on_var_removed target=secret scope=exact "entity[self].observed = 1"
-!ent delete_var_silent hero secret
+!ent unset_var_silent hero secret
 !ent info hero short
 
 Expected: secret is gone from vars (silent delete worked) but `observed`
@@ -1023,7 +1023,7 @@ SCENARIO 49 — Silent deletion bypasses hooks
 !ent set_var hero observed 0
 !ent set_var hero junk 42
 !passive add hero watch on_var_removed target=junk scope=exact "entity[self].observed = 1"
-!ent delete_var_silent hero junk
+!ent unset_var_silent hero junk
 !ent info hero short
 
 Expected: junk is removed from vars, but the watching passive does NOT
@@ -9068,7 +9068,7 @@ SCENARIO 357 — zones: footprint (fill/add/remove/shift), data, glyph rendering
 !match use mzone1
 !ent add hero Hero 30 2 2 5
 !zone fill gas 2 2 4 4
-!zone remove gas 2 2
+!zone cell remove gas 2 2
 !zone add gas 5 5
 !zone set gas dmg 4
 !zone glyph gas ~
@@ -29298,7 +29298,7 @@ SCENARIO 907 — Tile template rename and tags; a zone's block read through its 
 !zone def data wall block true
 !zone new w def=wall
 !zone fill w 4 1 4 4
-!zone del w block
+!zone unset w block
 !map cell 4 2 for=hero
 ?? Blocks movement: zone `w`: always
 !ent tp hero 4 2
@@ -31550,7 +31550,7 @@ SCENARIO 948 — A player's unknown subcommand is refused at once
 !func def dmg a "a * 7 + 3"
 !as player bob
 !func show dmg
-?? ❌ `!func show` isn't a valid command (unknown subcommand, or arguments missing).
+?? ❌ `!func show` isn't a valid command: `show` is no `!func` subcommand.
 ?! needs host approval
 !func info dmg
 ?? a * 7 + 3
@@ -40231,7 +40231,7 @@ SCENARIO 1126 — Healing pipeline: giver and receiver steps, a curse, last_heal
 !assert "get(last_healing('hero'), 'healing_giver') == 'cleric' and get(last_healing('hero'), 'healing_received') == {'hp': 15}"
 !assert "get(last_healing('cleric', 'given'), 'healing_receiver') == 'hero'"
 !ent heal hero 20
-?? (`hero`) receives 10 healing.
+?? (`hero`) recovers 10 hp.
 !assert "entity[hero].hp == 55"
 !ent heal hero 200 from=cleric
 !assert "entity[hero].hp == 100"
@@ -40407,8 +40407,8 @@ SCENARIO 1130 — Damage hooks and lines: the thorns recipe, damage_taken vs dam
 !passive add a tally on_damage_dealt "entity[self].dealt = get(damage_taken, 'hp')\nentity[self].moved = get(damage_lost, 'hp')\nentity[self].src = damage_source"
 !clamp add t hp min=0 mode=hard
 !ent damage t 40 from=a
-?? takes 40 damage from A.
-?? died.
+?? takes 25 damage (15 overkill) from A.
+?? died (A).
 !assert "entity[a].dealt == 40 and entity[a].moved == 25 and entity[a].src == 'command'"
 !assert "entity[a].hp == 26"
 !ent add u U 30 3 3 3
@@ -40547,7 +40547,7 @@ SCENARIO 1133 — The event log: damage / healing entries per packet, hp_change 
 !ent hp t +3
 !log
 ?? 🩸 T (`t`) took 5 damage from A.
-?? 💚 T (`t`) received 2 healing from A.
+?? 💚 T (`t`) recovered 2 hp from A.
 ?? ❤️ T (`t`) hp 27→20.
 ?? ❤️ T (`t`) hp 20→23.
 ?! hp 30→25
@@ -40653,12 +40653,12 @@ SCENARIO 1135 — Body-part shares: per-tag percents, heal shares, share modes, 
 ?? 'tags': ['part_share']
 ?? 'tags': ['fire', 'true_damage']
 !ent heal arm 6
-?? 💚 **Boss** (`boss`) receives 3 healing.
+?? 💚 **Boss** (`boss`) recovers 3 hp.
 !assert "entity[boss].hp == 47 and entity[arm].hp == 18"
 !system set default part_heal_to_main_percent_default 25
 !ent hp arm 10
 !ent heal arm 8
-?? 💚 **Boss** (`boss`) receives 2 healing.
+?? 💚 **Boss** (`boss`) recovers 2 hp.
 !assert "entity[boss].hp == 49 and entity[arm].hp == 18"
 !ent set_var arm heal_to_main_percent 0
 !ent heal arm 2
@@ -40679,8 +40679,8 @@ SCENARIO 1135 — Body-part shares: per-tag percents, heal shares, share modes, 
 !ent add k K 10 8 8 1
 !ent damage arm 30 from=k
 ?? 🩸 **Boss** (`boss`) takes 6 damage from K.
-?? 💀 **Arm** (`arm`) died.
-?? 💀 **Boss** (`boss`) died.
+?? 💀 **Arm** (`arm`) died (K).
+?? 💀 **Boss** (`boss`) died (K).
 !assert "match.kills == 'arm:k boss:k '"
 !system set default part_heal_to_main_percent_default sometimes
 ?? ❌
@@ -40831,7 +40831,7 @@ SCENARIO 1139 — A killing blow fires the damage hooks first: endure, a lethal 
 !assert "entity[t].hp == 1 and entity[t].endure == 0 and entity[t].rage == 8"
 !gpassive add credit on_death "match.last = fmt('{s}:{k}', s=self, k=killer)"
 !ent damage t 50 from=a
-?? died.
+?? died (A).
 !assert "has_corpse('t') and entity[a].kills == 1 and match.last == 't:a'"
 !log type=death
 ?? T (`t`) died
@@ -41839,9 +41839,9 @@ SCENARIO 1160 — A barrel chain: lethal damage dealt from on_death kills, one d
 !system set default hook_output_lines none
 !ent add archer Archer 20 12 6 8
 !ent damage b1 10 from=archer
-?? 💀 **Barrel** (`b1`) died.
-?? 💀 **Keg** (`keg`) died.
-?? 💀 **Barrel** (`b4`) died.
+?? 💀 **Barrel** (`b1`) died (Archer).
+?? 💀 **Keg** (`keg`) died (Barrel).
+?? 💀 **Barrel** (`b4`) died (Keg).
 ?? 🩸 **Hero** (`hero`) takes 10 damage from Barrel.
 !assert "match.deaths == 'b1<archer b2<b1 b3<b2 keg<b3 b4<keg '"
 !assert "entity[hero].hp == 20 and has_corpse('keg') and len(all_corpses()) == 5"
@@ -41863,7 +41863,8 @@ run, one unit after another in the order they were hit: b2 dies and its
 explosion reaches b3, b3's the 2x2 keg (within 1 of its nearest cell),
 the keg's b4, b4's the hero, who survives at 20. Each on_death reads its
 `killer`: the archer for b1, then each barrel for the next (`b1<archer
-b2<b1 b3<b2 keg<b3 b4<keg`). Before, b2 stayed in the match alive at -5 hp
+b2<b1 b3<b2 keg<b3 b4<keg`), and each death line names it (#515: "died
+(Archer)", the keg "died (Barrel)"). Before, b2 stayed in the match alive at -5 hp
 and the chain stopped there. One `!undo command` takes the whole chain
 back. With death_chain_limit 2 the first death may set off two more (b2,
 b3); the keg, brought to -2 hp by b3, is named in the warning and stays,
@@ -42195,8 +42196,8 @@ SCENARIO 1168 — Refusals that lacked their ❌ stop a strict batch
 !match use rf
 !ent add hero Hero 30 2 2 3
 !ent add gob Goblin 10 5 2 2
-!batch strict !ent push gob 2 right ; !ent hp hero -1
-?? ❌ Push distance must be an integer, got 'right'.
+!batch strict !ent push gob right far ; !ent hp hero -1
+?? ❌ Push distance must be an integer, got 'far'.
 ?? ⏹ strict batch stopped at line 1
 !assert "entity[hero].hp == 30"
 !batch strict !undo sideways ; !ent hp hero -1
@@ -42207,7 +42208,7 @@ SCENARIO 1168 — Refusals that lacked their ❌ stop a strict batch
 ?? ❌ Expected a number
 ?? ⏹ strict batch stopped at line 1
 !assert "entity[hero].hp == 30"
-!simulate 2 !batch !ent push gob 2 right ; !ent hp hero -1
+!simulate 2 !batch !ent push gob right far ; !ent hp hero -1
 ?? ❗ 2 run(s) had a ❌ / ❓ reply
 !ent push gob right 2
 ?? Pushed
@@ -47200,7 +47201,7 @@ SCENARIO 1272 — !say, !say to=<team>, !log add, !ent clear_var (W18)
 !ent clear_var hero bag.zz
 ?? ❌ `hero` has no var at `bag.zz`.
 !ent clear_var hero team
-?? not a container: `!ent delete_var hero team` deletes it.
+?? not a container: `!ent unset_var hero team` deletes it.
 
 Expected: `!say` posts a narration line here and in every other channel
 bound to the match, each naming units as its view sees them (blue sees
@@ -49028,7 +49029,9 @@ SCENARIO 1306 — parse_moves(): the `!ent move` grammar as a step list, its ref
 !eval "parse_moves('0 right')"
 ?? parse_moves(text): A step count must be at least 1, got 0.
 !eval "parse_moves('2')"
-?? parse_moves(text): Count must be followed by a direction.
+?? parse_moves(text): The count 2 has no direction
+!eval "parse_moves('up 2, left')"
+?? ['up', 'up', 'left']
 !eval "parse_moves('2 sideways')"
 ?? parse_moves(text): 'sideways' is not a direction.
 !eval "parse_moves(5)"
@@ -49045,7 +49048,8 @@ SCENARIO 1306 — parse_moves(): the `!ent move` grammar as a step list, its ref
 ?? parse_moves(text)
 
 Expected: parse_moves reads the `!ent move` grammar (spaces or commas, a
-count before a direction, every alias) and returns one full direction
+count before a direction or right after one at the end of the move or
+of a comma group, `up 2, left` (#584), every alias) and returns one full direction
 name per step. It is a pure function, so a `$()` argument may use it.
 A count below 1, a count with no direction, a word that isn't a
 direction and a non-text argument are refused with the wording `!ent
@@ -50750,7 +50754,7 @@ SCENARIO 1341 — Deleted matches go to the trash; `!match restore` (#440)
 !match bind
 !match delete tr
 ?? Deleting **Tr** (`tr`) removes 2 units, 1 map
-?? and unbinds 1 channel. `!match delete tr confirm` goes ahead
+?? and unbinds 1 channel. `!match remove tr confirm` goes ahead
 !match list
 ?? tr
 !match delete tr confirm
@@ -51799,3 +51803,1222 @@ SCENARIO 1359 — Composed: a rest command from a !func and !foreach (#73)
 !assert "not status_has('hero', 'tired') and entity[gob].hp == 3 and entity[gob].stamina == 1"
 
 Expected: A rest is a `!func` the GM writes (heal to max hp, refill stamina, take off every status tagged `fatigue`) run per unit by `!foreach` with a selector: the blue team rests, the red gob doesn't. The foreach is one undo step.
+
+SCENARIO 1360 — Group teleport in formation: shape kept, members ignore each other, refusals name members, near= (#604)
+------------------------------------------------------------------------------
+
+!match new gt Gt 12 8
+!match use gt
+!ent add hero Hero 20 2 2 10
+!ent add ogre Ogre 40 3 3 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent add elf Elf 15 5 2 4
+!ent add rock Rock 50 10 7 1
+!ent group new party
+!ent group add party hero ogre elf
+!tile set 5 4 note glyph
+!tile hook add 5 4 on_enter "say(entity[self].name + ' lands on the rune')"
+!ent tp group:party 3 2
+?? Teleported group `party` (3 members) with its corner at (3,2)
+?? Ogre lands on the rune
+!assert "entity[hero].x == 3 and entity[hero].y == 2 and entity[ogre].x == 4 and entity[ogre].y == 3 and entity[elf].x == 6 and entity[elf].y == 2"
+!ent tp group:party 8 6
+?? teleport refused, nobody moved
+?? `ogre` at (9,7): (10,7) is occupied by `rock`
+?! `elf`
+!assert "entity[hero].x == 3 and entity[ogre].x == 4"
+!ent tp group:party 11 2
+?? `elf` at (14,2)
+!tile set 8 3 block true
+!ent tp group:party 6 2
+?? (8,3) blocks it
+!ent tp group:party 8 6 near=2
+?? the nearest fit to (8,6)
+!assert "entity[ogre].x + 1 < entity[rock].x or entity[ogre].y + 1 < entity[rock].y"
+!assert "entity[elf].x - entity[hero].x == 3 and entity[ogre].x - entity[hero].x == 1 and entity[ogre].y - entity[hero].y == 1"
+!ent tp group:party 1 1 near=0
+!assert "entity[hero].x == 1 and entity[hero].y == 1"
+!undo command
+!assert "entity[hero].x == 7 and entity[hero].y == 6"
+!tile hook add 2 6 on_enter "summon({'name': 'Block', 'vars': {'hp': 5}}, 4, 8)"
+!ent tp group:party 2 6
+?? teleport undone: a hook on the way left no room
+!assert "entity[hero].x == 7 and entity[hero].y == 6 and entity[ogre].x == 8 and len(entities_at(4, 8)) == 0"
+!ent tp hero 5 5 near=2
+?? `near=` is for a group teleport
+!ent tp group:party 20 20 near=3
+?? fits nowhere within 3 cell(s)
+!ent tp group:nobody 1 1
+?? not found
+
+Expected: The party (the hero, a 2x2 ogre and an elf) teleports with the top-left corner of the box around their bodies on (3,2), each member at its old offset; the members' old cells don't block each other, and the rune tile's on_enter fires for the ogre landing on it. A teleport whose formation would put the ogre on the rock (the refusal names only the ogre), the ogre and the elf off the map, or the ogre onto a blocking tile is refused whole, naming each member that doesn't fit and why, and nobody moves. near=2 takes the nearest corner where everyone fits, keeping the offsets. A hook on the hero's landing cell that summons a block onto a cell the ogre was to land on undoes the whole teleport, the summon too. `near=` on a single unit is refused; a formation that fits nowhere within near= cells is refused naming where it was tried. `!undo command` takes a group teleport back as one step. An unknown group is refused. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1361 — Group teleport: riders, glued and located parts, a snake (#604)
+------------------------------------------------------------------------------
+
+!match new gr Gr 16 10
+!match use gr
+!ent add cart Cart 40 2 2 1
+!ent set_var cart slots.seat.capacity 1
+!ent add hero Hero 20 2 3 10
+!mount hero cart seat
+!ent add wagon Wagon 40 6 2 1
+!ent set_var wagon slots.seat.capacity 1
+!ent add elf Elf 15 6 3 4
+!mount elf wagon seat
+!ent add ogre Ogre 40 3 5 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!part add ogre arm Arm 10 10
+!ent add mech Mech 60 6 5 3
+!part add mech turret Turret 20 20
+!part locate turret 7 6
+!ent group new band
+!ent group add band cart hero elf ogre arm mech turret
+!ent tp group:band 4 6
+?? Teleported group `band` (4 members)
+!assert "entity[cart].x == 4 and entity[cart].y == 6 and entity[hero].x == entity[cart].x and entity[hero].y == entity[cart].y"
+!assert "entity[elf].x == 6 and entity[elf].y == 2"
+!assert "entity[ogre].x == 5 and entity[ogre].y == 9 and entity[arm].x == entity[ogre].x"
+!assert "entity[mech].x == 8 and entity[mech].y == 9 and entity[turret].x == 9 and entity[turret].y == 10"
+!system set default mount_group_move_mode abort
+!ent tp group:band 1 1
+?? teleport aborted
+?? are riding a vehicle
+!system set default mount_group_move_mode skip
+!ent group new limb
+!ent group add limb arm
+!ent tp group:limb 1 1
+?? `arm` is a body part sitting on `ogre`'s body
+!ent add d Destroyer 60 12 2 2
+!ent face d right
+!part segment d s0 Seg0 0 0
+!part segment d s1 Seg1 0 0
+!ent group new worm
+!ent group add worm d s0
+!ent tp group:worm 13 5
+?? (1 member)
+!assert "entity[d].x == 13 and entity[d].y == 5 and entity[s0].y == 5 and entity[s1].y == 5 and entity[s0].x == 12 and entity[s1].x == 11"
+
+Expected: The band holds a cart with the hero riding it, the elf riding a wagon that isn't in the group, a 2x2 ogre with its glued arm, and a mech with its located turret. Under mount_group_move_mode skip the hero rides along in its cart and the elf stays aboard the wagon where it is; the arm rides the ogre's body; the turret, a member itself, keeps its offset from the mech. Four members move, with the box's corner (the cart's cell) on (4,6). Under abort the riders refuse the whole teleport. A glued part in a group without its body is refused. A snake head teleported with one of its segments in the group re-lays the whole snake behind it (the head faces right, so the segments run left).
+
+SCENARIO 1362 — Group teleport across maps: whole bodies carried, one map per group, undo (#604)
+------------------------------------------------------------------------------
+
+!match new gx Gx 10 8
+!match use gx
+!ent add hero Hero 20 2 2 10
+!ent add ogre Ogre 40 4 2 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!part add ogre claw Claw 10 10
+!part locate claw 6 4
+!map new deck 8 6
+!ent group new party
+!ent group add party hero ogre
+!gpassive add hop on_entity_changed_map "say(entity[self].name + ' crosses to ' + to_map)"
+!ent tp group:party 1 1 deck
+?? on map `deck`
+?? Hero crosses to deck
+?? Ogre crosses to deck
+!assert "map_of('hero') == 'deck' and map_of('ogre') == 'deck' and map_of('claw') == 'deck'"
+!assert "entity[hero].x == 1 and entity[hero].y == 1 and entity[ogre].x == 3 and entity[claw].x == 5 and entity[claw].y == 3"
+!undo command
+!assert "map_of('hero') == 'main' and map_of('ogre') == 'main' and map_of('claw') == 'main' and entity[claw].x == 6"
+!ent tp group:party 1 1 deck
+!ent tp group:party 6 1 main
+!assert "map_of('hero') == 'main' and entity[hero].x == 6 and entity[ogre].x == 8 and entity[claw].x == 10"
+!ent tp group:party 5 1 deck
+?? `ogre` at (7,1): its part `claw` (9,3) outside 8x6
+?! crosses to
+!assert "map_of('hero') == 'main'"
+!ent tp group:party 1 1 deck near=2
+?? (1,1) on map `deck`
+!ent tp ogre 4 4 main
+!ent tp group:party 1 1
+?? stand on 2 maps
+!ent group new limb
+!ent group add limb claw
+!ent tp group:limb 1 1 deck
+?? `claw` is a body part of `ogre`
+
+Expected: The party (the hero and a 2x2 ogre whose located claw stands apart) teleports to map `deck` with its corner on (1,1): each member keeps its offset, the claw is carried at its offset from the ogre, and on_entity_changed_map fires per member. `!undo command` brings the whole party and the claw back to `main` as one step; the teleport is done again. Back on `main` with the corner at (6,1) the claw lands at (10,3). A corner at (5,1) on deck fits the ogre but would put its claw off the 8x6 map, so the teleport is refused whole, naming the claw, and nobody crosses; near=2 from (1,1) lands right there. With the ogre on another map than the hero, the group stands on two maps and is refused. A located part alone can't change maps without its body. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1363 — group_tp: a recall action, a portal hook, the return value, refused in $() (#604)
+------------------------------------------------------------------------------
+
+!match new gf Gf 12 8
+!match use gf
+!ent add hero Hero 20 2 2 10
+!ent add ogre Ogre 40 3 3 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent add elf Elf 15 6 2 4
+!ent group new party
+!ent group add party hero ogre elf
+!map new vault 8 6
+!ent set_var hero actions.recall.target location
+!ent set_var hero actions.recall.body "landed = group_tp('party', target, near=2)\nsay(str(len(landed)) + ' answer the call')"
+!ent set_var hero actions.recall.faces_target false
+!action hero recall 7 5
+?? 3 answer the call
+!assert "entity[hero].x == 7 and entity[hero].y == 5 and entity[ogre].x == 8 and entity[ogre].y == 6 and entity[elf].x == 11 and entity[elf].y == 5"
+!eval "group_tp('party', 1, 1)"
+?? ['hero', 1, 1]
+?? ['ogre', 2, 2]
+!eval "group_tp('party', 1, 1, map='vault')"
+?? ['hero', 1, 1, 'vault']
+!eval "group_tp('party', 7, 1)"
+?? `elf` at (11,1): (11,1) outside 8x6
+!assert "map_of('hero') == 'vault' and entity[hero].x == 1"
+!zone place portal_def 6 6 map=main
+?? No zone definition
+!zone def new portal
+!zone def hook portal on_enter "if self == 'hero':\n  group_tp('party', 2, 2, map='main')"
+!zone place portal 5 5 map=vault
+!ent tp hero 5 5
+?? Teleported `hero` to (5,5)
+!assert "map_of('hero') == 'main' and map_of('elf') == 'main' and entity[hero].x == 5 and entity[hero].y == 6 and entity[ogre].x == 2 and entity[ogre].y == 3"
+!ent info $(group_tp('party', 4, 4)) short
+?? banned in a $() inline argument
+!assert "entity[hero].x == 5 and entity[hero].y == 6"
+!eval "group_tp('nobody', 1, 1)"
+?? not found
+
+Expected: A `recall` action holding a location target calls group_tp with near=2: the party (the hero, a 2x2 ogre, an elf) lands in formation with its corner on (7,5), and the body counts the three members the call returned. group_tp returns [id, x, y] per member, with the map's name added when the call took the group to another map; a formation that doesn't fit is refused naming the member. A portal zone on `vault` whose on_enter calls group_tp takes the whole party back to `main` when the hero teleports onto it, in the shape it has at that moment: the hero already stands on the portal at (5,5), so with the box's corner on (2,2) the hero lands on (5,6) and the ogre on (2,3). Inside `$()` group_tp is refused (it changes the match) and nobody moves. An unknown group is refused. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1364 — zone:, part_of:, riding:, sees: selectors, on units, corpses and through a team view (#452)
+------------------------------------------------------------------------------
+
+!match new sel Sel 12 8
+!match use sel
+!ent add ogre Ogre 40 3 3 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre team red
+!part add ogre arm Arm 10 10
+!part add arm hand Hand 5 5
+!ent add cart Cart 30 2 7 1
+!ent set_var cart team red
+!ent set_var cart slots.seat.capacity 2
+!ent set_var cart slots.top.capacity 1
+!ent add imp Imp 5 1 1 1
+!ent set_var imp team red
+!mount imp cart seat
+!ent add gob Gob 8 6 3 4
+!ent set_var gob team red
+!ent add hero Hero 20 9 3 6
+!ent set_var hero team blue
+!ent set_var hero fog_vision_radius 4
+!ent add scout Scout 10 12 8 2
+!ent set_var scout team blue
+!zone new gas
+!zone fill gas 4 4 6 4
+!zone new den
+!zone fill den 1 1 2 1
+!find zone:gas ids
+?? ogre
+?! gob
+!foreach zone:gas ; ent set_var $id gassed true
+!assert "entity[ogre].gassed == True and not var_has('gob', 'gassed')"
+!find part_of:ogre ids
+?? arm hand
+!find part_of:arm ids
+?? hand
+?! arm
+!find team=red !part_of:ogre !riding:cart ids
+?? ogre gob cart
+!find riding:cart ids
+?? imp
+!find riding:cart:top
+?? No entities match
+!find riding:cart:nope
+?? `riding:` `cart` has no seat `nope`
+!find sees:hero ids
+?? gob
+?! scout
+!find zone:gas|den ids
+?? ogre
+!match bind pov=blue
+!match fog on
+!as player ana
+!find sees:hero ids
+?? gob
+!find sees:gob
+?? own team's units only
+!find sees:ogre
+?? `sees:` reference entity `ogre` not found
+!find zone:gas ids
+?? No entities match
+!find zone:den
+?? no zone named `den` (or this channel's view can't see it)
+!find zone:nothing
+?? no zone named `nothing` (or this channel's view can't see it)
+!as host
+!match unbind
+!match use sel
+!ent tp gob 5 4
+!ent kill gob
+!find dead zone:gas ids
+?? gob
+!find dead part_of:ogre
+?? No corpses match
+
+Expected: `zone:gas` matches the units with any cell in the zone: the 2x2 ogre covers (4,4) of the gas band, the goblin at (6,3) stands outside it, and a sweep over `zone:gas` marks only the ogre. `part_of:ogre` matches its whole part subtree (the arm and the hand on the arm), `part_of:arm` the hand alone. Negated, `!part_of:ogre !riding:cart` keeps the red units outside the ogre's body and the cart's seats. `riding:cart` matches the imp in its seat, `riding:cart:top` the empty top seat's riders (none), and a seat the cart lacks is refused. `sees:hero` matches the goblin in the hero's radius 4 and not the scout 5 cells away. A `|` alternative reuses the kind (`zone:gas|den`). Under a fogged blue view a player may ask what the blue hero sees, while a red unit's sight is refused (an enemy's sight would answer its vision radius) and a red unit the view can't see reads as missing. A zone the view sees is read as usual, the units in it through the view (the ogre in the gas lies outside the hero's sight, so the player's `zone:gas` matches nothing); a zone inside the fog and a zone that doesn't exist give the same reply. On corpses `zone:` measures the body's cells (the goblin killed inside the gas), and `part_of:` matches no corpse. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1365 — where: formulas in selectors, the var-name warning, privacy and limits (#552)
+------------------------------------------------------------------------------
+
+!match new wh Wh 10 6
+!match use wh
+!ent add ogre Ogre 40 2 2 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre team red
+!ent add gob Gob 4 6 2 4
+!ent set_var gob max_hp 20
+!ent set_var gob team red
+!ent set_var gob secret 7
+!ent add hero Hero 20 8 2 6
+!ent set_var hero team blue
+!ent hp ogre 10
+!find "where:entity[self].hp * 2 <= entity[self].max_hp" ids
+?? ogre gob
+?! hero
+!find team=red "where:entity[self].hp < 5" ids
+?? gob
+?! ogre
+!foreach "where:entity[self].hp * 2 <= entity[self].max_hp" ; ent set_var $id wounded true
+!assert "entity[ogre].wounded == True and entity[gob].wounded == True and not var_has('hero', 'wounded')"
+!find hp<max_hp
+?? ⚠️ `hp<max_hp` compares `hp` with the text `max_hp`
+?? `where:"entity[self].hp < entity[self].max_hp"`
+!find "where:entity[self].secret > 1" ids
+?? gob
+!find "where:entity[self].secret > 1"
+?? failed on 2 candidates
+!find "where:kill('gob')"
+?? function 'kill' changes game state and is banned in a `where:` selector
+!assert "exists('gob')"
+!find "where:entity[self].hp +"
+?? `where:` formula must be a read-only expression
+!find "!where:entity[self].team == 'red'" ids
+?? hero
+?! gob
+!ent kill gob
+!find dead "where:corpse_var(self, 'max_hp') == 20" ids
+?? gob
+!system set default private_vars secret
+!as player ana
+!find "where:entity[self].secret > 1"
+?? No entities match
+!find "where:var_has(self, 'secret')"
+?? No entities match
+!find dead "where:corpse_var(self, 'secret') == 7"
+?? No corpses match
+!as host
+!find dead "where:corpse_var(self, 'secret') == 7" ids
+?? gob
+!system set default inline_args_access host
+!as player ana
+!find "where:entity[self].hp > 0"
+?? `where:` formulas are host-only on this match (inline_args_access)
+!as host
+!find "where:entity[self].hp > 0" ids
+?? hero ogre
+!owner ceiling selector_formula_checks 1
+!find "where:entity[self].hp > 0"
+?? the owner limit selector_formula_checks
+!find team=blue "where:entity[self].hp > 0" ids
+?? hero
+!owner ceiling selector_formula_checks reset
+
+Expected: `where:` matches the units whose formula holds with self = the unit: the ogre at 10/40 and the goblin at 4/20 are at half health or below, the hero isn't; other words narrow first (`team=red` before `where:`), and `!foreach` sweeps the same set. `hp<max_hp` still compares hp with the text `max_hp`, and the reply ends with a ⚠️ naming the `where:` form for two vars. A formula reading a var some units lack matches the units holding it and counts the others as failed in one ⚠️. A formula calling a function that changes the match is refused before anything runs, as is one that doesn't parse; `!where:` negates. On corpses self is the corpse's id, read with corpse_var. With `secret` private, a player's `where:` reads it as missing on the units and corpses alike, while the host still reads it. Under `inline_args_access host` a player's `where:` is refused. With the owner limit selector_formula_checks at 1, a `where:` reading the two living units is refused naming the limit, and the same formula behind `team=blue` reads one unit and runs. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1366 — cell sweeps: !foreach cells:... over rectangles, zones, tags, free cells and maps (#455)
+------------------------------------------------------------------------------
+
+!match new cs Cs 8 6
+!match use cs
+!ent add ogre Ogre 40 3 2 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre team red
+!tile def new lava
+!tile def tags lava hot
+!foreach cells:2:2:4:3 ; tile place lava $x $y
+?? applying 1 command to 6 cells
+!assert "tile_template_of(2, 2) == 'lava' and tile_template_of(4, 3) == 'lava' and tile_template_of(5, 3) == None"
+!tile tags 7 5 hot
+!foreach cells:tag:hot ; tile set $x $y heat $i
+?? to 7 cells
+!assert "tile_get(2, 2, 'heat') == 1 and tile_get(7, 5, 'heat') == 7"
+!foreach cells:2:2:4:3 cells:free ; tile set $x $y open $n
+?? to 2 cells
+!assert "tile_get(2, 2, 'open') == 2 and tile_get(2, 3, 'open') == 2 and not tile_has(3, 2, 'open')"
+!foreach cells:tag:hot !cells:2:2:4:3 ; tile set $x $y lone true
+?? to 1 cell
+!assert "tile_get(7, 5, 'lone') == True and not tile_has(2, 2, 'lone')"
+!zone new pit
+!zone fill pit 6 1 8 1
+!foreach cells:zone:pit ; tile set $x $y deep true
+?? to 3 cells
+!assert "tile_get(8, 1, 'deep') == True"
+!foreach cells:1:1:2:1 ; ent info $id
+?? `$id` names a unit, and a cell sweep has none
+!foreach cells:1:1:2:1 team=red ; tile set $x $y a 1
+?? a cell sweep takes `cells:` words and one `map:<name>`
+!foreach dead cells:1:1:2:1 ; tile set $x $y a 1
+?? A cell sweep takes no `dead`
+!foreach !cells:1:1:2:1 ; tile set $x $y a 1
+?? needs a plain `cells:` word
+!foreach cells:1:1 ; tile set $x $y a 1
+?? a cell word is `cells:<x1>:<y1>:<x2>:<y2>`
+!foreach cells:zone:nope ; tile set $x $y a 1
+?? no zone named `nope`
+!map new deck 3 2
+!foreach cells:all map:deck ; tile set $x $y wet true map=deck
+?? to 6 cells on `deck`
+!assert "tile_get(3, 2, 'wet', map='deck') == True"
+!foreach cells:zone:pit map:deck ; tile set $x $y a 1
+?? `cells:zone:pit` lies on map `main`, not on `deck`
+!system set default macro_step_limit 5
+!foreach cells:all map:deck ; tile set $x $y b 1 map=deck
+?? more than macro_step_limit (5)
+!system set default macro_step_limit 10000
+!system set default formula_cell_limit 4
+!foreach cells:all map:deck ; tile set $x $y b 1 map=deck
+?? more than formula_cell_limit (4)
+!system set default formula_cell_limit 100000
+!assert "not tile_has(1, 1, 'b', map='deck')"
+!ent add scout Scout 10 1 6 1 map=main
+!ent set_var scout team blue
+!ent set_var scout fog_vision_radius 1
+!match bind pov=blue
+!match fog on map=main
+!as player ana
+!foreach cells:all map:main ; tile info $x $y map=$map
+?? to 4 cells on `main`
+!foreach cells:tag:hot map:main ; tile info $x $y map=$map
+?? No cells match
+!as host
+
+Expected: `cells:2:2:4:3` sweeps the six cells of that rectangle row by row and places the lava template on each. `cells:tag:hot` reads each tile's tags, its template's included: the six lava cells plus a hand-tagged cell at (7,5), `$i` counting them in row order. `cells:free` leaves out the four cells the 2x2 ogre covers, so the rectangle keeps (2,2) and (2,3) with `$n` 2. A negated word takes cells away (the hot cells outside the rectangle: only (7,5)), and `cells:zone:pit` sweeps the zone's cells. A cell sweep has no unit: `$id` is refused, as are a unit word beside the cell words, `dead`, a sweep of negated words only, a malformed rectangle and a missing zone. `map:deck` picks another map (the reply names it), and a zone on `main` can't be swept on `deck`. A sweep running more commands than macro_step_limit, or naming more cells than formula_cell_limit, is refused before anything runs. A player's read-only sweep under a fogged blue view covers only the cells that view sees: the four cells around the scout in the corner, and none of the hot lava cells. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1367 — selectors as list targets: entity, corpse and location lists (#433)
+------------------------------------------------------------------------------
+
+!match new lt Lt 12 8
+!match use lt
+!ent add ogre Ogre 40 3 3 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre team red
+!ent add gob Gob 8 6 3 4
+!ent set_var gob team red
+!ent add wolf Wolf 9 2 8 4
+!ent set_var wolf team red
+!ent add hero Hero 20 9 3 6
+!ent set_var hero team blue
+!ent set_var hero actions.bless.target entity_list
+!ent set_var hero actions.bless.body "for t in target:\n  entity[t].blessed = True\nsay('blessing ' + list_text(target))"
+!ent set_var hero actions.bless.faces_target false
+!zone new gas
+!zone fill gas 4 4 6 4
+!ent group new pack
+!ent group add pack gob wolf
+!action hero bless group:pack
+?? blessing gob and wolf
+!assert "entity[gob].blessed == True and entity[wolf].blessed == True and not var_has('ogre', 'blessed')"
+!action hero bless hero zone:gas
+?? blessing hero and ogre
+!action hero bless group:pack near:hero:3
+?? blessing gob
+?! wolf
+!action hero bless find:"team=red hp<9"
+?? blessing gob
+?! wolf
+!action hero bless hero group:nobody
+?? ⚠️ `group:nobody` matches no unit
+?? blessing hero
+!action hero bless group:nobody
+?? `group:nobody` matches no unit
+?! blessing
+!action hero bless gob group:pack
+?? blessing gob and wolf
+?! more than once
+!action hero bless !find:"x"
+?? `!` goes on a word inside
+!action hero bless team=red
+?? `team=red`
+!ent set_var hero actions.loot.target corpse_list
+!ent set_var hero actions.loot.body "say('looting ' + list_text(target))"
+!ent set_var hero actions.loot.faces_target false
+!ent kill ogre
+!ent kill wolf
+!action hero loot zone:gas
+?? looting ogre
+?! wolf
+!action hero loot team=red
+?? `team=red`
+!action hero loot find:"team=red"
+?? looting wolf and ogre
+!ent set_var hero actions.burn.target location_list
+!ent set_var hero actions.burn.body "for c in target:\n  tile_set(c.x, c.y, 'burnt', True)\nsay(str(len(target)) + ' cells burn')"
+!ent set_var hero actions.burn.faces_target false
+!action hero burn cells:zone:gas
+?? 3 cells burn
+!assert "tile_get(5, 4, 'burnt') == True"
+!action hero burn 1 1 cells:zone:gas cells:4:4:4:4
+?? 2 cells burn
+!action hero burn cells:12:8:12:8 !cells:all
+?? names no cell
+!ent set_var hero fog_vision_radius 4
+!ent revive ogre
+!match bind pov=blue
+!match fog on
+!action hero bless team=red group:pack
+?? `team=red` is an action arg here: a comparison selects in `find:"team=red"`
+!action hero bless find:"team=red"
+?? blessing gob
+?! ogre
+!match var set pov_host_names_hidden true
+!action hero bless find:"team=red"
+?? blessing ogre and gob
+
+Expected: An entity_list target takes selector words: `group:pack` blesses the goblin and the wolf. A typed id comes first and the selector's matches follow it (`hero zone:gas`, the 2x2 ogre covering a gas cell). Selector words AND together as in `!find` (the pack members within 3 of the hero: the goblin), and `find:"..."` holds any selector, comparisons included. A selector matching nothing beside a typed id adds a ⚠️ and the action runs on the id; alone it is refused. A typed id the selector also matches is merged without the duplicate warning. `!find:` is refused (the `!` goes inside), and a bare `team=red` stays an action arg (a target holding no unit before it is refused, pointing at `find:`). A corpse_list target reads selector words against the corpses (the ogre's corpse lies in the gas, the wolf's doesn't). A location_list target takes `cells:` words: the gas band's three cells; typed cells come first and the words AND together (the gas cell (4,4)); a set naming no cell is refused. In a channel with a blue team view under fog, the host's selector reads what the view sees (the ogre at (3,3) is outside the hero's radius), until the match var pov_host_names_hidden lets the host's selectors read the real board (the reply's action line still names the hidden ogre `someone` to the channel). HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1368 — selector words in a reaction's list target (#433)
+------------------------------------------------------------------------------
+
+!match new rx Rx 8 8
+!match use rx
+!ent add orc Orc 30 1 1 5
+!ent add hero Hero 30 2 1 3
+!ent add imp Imp 10 4 4 2
+!ent add bat Bat 10 5 4 2
+!ent group new foes
+!ent group add foes imp bat
+!ent set_var orc actions.slash.target entity
+!ent set_var orc actions.slash.body "entity[target].hp = entity[target].hp - 3"
+!ent set_var hero actions.volley.target entity_list
+!ent set_var hero actions.volley.after "for t in each(reaction_target):\n  entity[t].hp -= 2"
+!action orc slash hero
+!react hero volley group:nobody
+?? `group:nobody` matches no unit
+!react hero volley group:foes
+?? Hero picks `volley`
+!assert "entity[imp].hp == 8 and entity[bat].hp == 8"
+
+Expected: A reaction whose own target is an entity_list takes selector words in its `!react` pick, as an action does: `group:nobody` is refused (nothing picked, the window stays open), `group:foes` picks the volley on the imp and the bat, and the after half deals 2 to each. HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1369 — actor_requires_tags / actor_refuses_tags: who may use an action, typed, from a formula and as a reaction (#356)
+-------------------------------------------------------------------------------------------------------------------------------
+
+!match new at At 10 8
+!match use at
+!ent add drake Drake 40 2 2 5
+!ent set_var drake footprint_w 2
+!ent set_var drake footprint_h 2
+!part add drake wing Wing 10 10
+!ent add gob Gob 10 6 2 3
+!ent set_var gob tags undead
+!ent add hero Hero 20 6 5 4
+!status def wings
+!status grants_unit_tags wings flyer
+!ent set_var drake actions.swoop.target entity
+!ent set_var drake actions.swoop.tags melee
+!ent set_var drake actions.swoop.actor_requires_tags flyer
+!ent set_var drake actions.swoop.body "entity[target].hp -= 3"
+!ent set_var wing actions.flap.target none
+!ent set_var wing actions.flap.actor_requires_tags flyer
+!ent set_var wing actions.flap.body "entity['drake'].flaps = 1"
+!ent set_var gob actions.mend.target none
+!ent set_var gob actions.mend.actor_refuses_tags undead
+!ent set_var gob actions.mend.body "entity[self].hp += 1"
+!ent set_var hero actions.dodge.reacts_to melee
+!ent set_var hero actions.dodge.actor_requires_tags flyer
+!ent set_var hero actions.dodge.before "incoming.dodged = True"
+!action info drake swoop
+?? Actor must match: `flyer`
+!action drake swoop gob
+?? `drake` can't use `swoop`: its tags (none) don't match `flyer`.
+!assert "entity[gob].hp == 10"
+!action list drake
+?? 🚫 `drake`'s tags don't fit
+!status apply drake wings
+!action drake swoop gob
+?? `Drake` used action `swoop`
+!assert "entity[gob].hp == 7"
+!action wing flap
+!assert "entity[drake].flaps == 1"
+!action gob mend
+?? `gob` can't use `mend`: its tags (undead) match `undead`.
+!eval "use_action('gob', 'mend')"
+?? False
+!assert "entity[gob].hp == 7"
+!action drake swoop hero
+?! reactions are offered
+!assert "entity[hero].hp == 17"
+!status apply hero wings
+!action drake swoop hero
+?? reactions are offered before it resolves
+?? `!react hero dodge`
+!react hero pass
+!assert "entity[hero].hp == 14"
+
+Expected: `swoop` asks its actor for the tag `flyer` (`!action info`
+names it under "Actor must match"). The drake holds no tags, so the
+typed action is refused with action_actor_tags_message_format and
+changes nothing; `!action list` marks it. A `wings` status granting
+`flyer` lets it through (gob 10 -> 7). The wing, a body part, carries its
+body's granted tags, so its own `flap` (also asking for `flyer`) runs.
+`mend` refuses actors tagged `undead`: the undead goblin is refused
+typed and through use_action (False, hp unchanged). A reaction asks the
+REACTING unit: the hero's `dodge` wants `flyer`, so the first swoop at
+the hero opens no window (17); once the hero has wings the window offers
+`dodge` (passed: 14).
+
+
+SCENARIO 1370 — actions_need_own_turn: typed actions wait for their unit's turn; own_turn overrides; formulas, passives and reactions stay free (#308)
+----------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ot Ot 10 8
+!match use ot
+!ent add ann Ann 30 1 1 9
+!ent add bob Bob 30 3 1 5
+!ent set_var ann actions.poke.target entity
+!ent set_var ann actions.poke.tags melee
+!ent set_var ann actions.poke.body "entity[target].hp -= 1"
+!ent set_var ann actions.rally.target none
+!ent set_var ann actions.rally.own_turn true
+!ent set_var ann actions.rally.body "entity[self].rallied = 1"
+!ent set_var bob actions.poke.target entity
+!ent set_var bob actions.poke.body "entity[target].hp -= 1"
+!ent set_var bob actions.wave.target none
+!ent set_var bob actions.wave.own_turn false
+!ent set_var bob actions.wave.body "entity[self].waved = 1"
+!ent set_var bob actions.relay.target entity
+!ent set_var bob actions.relay.own_turn false
+!ent set_var bob actions.relay.body "if not use_action('bob', 'poke', target):\n    fail('the poke was refused')"
+!ent set_var bob actions.riposte.reacts_to melee
+!ent set_var bob actions.riposte.after "entity[actor].hp -= 2"
+!system set default actions_need_own_turn true
+!action bob poke ann
+!assert "entity[ann].hp == 29"
+!turn next
+?? Ann
+!action bob poke ann
+?? `bob` can use `poke` only on its own turn.
+!assert "entity[ann].hp == 29"
+!action info bob poke
+?? Own turn:    typed only on its unit's turn (the actions_need_own_turn rule)
+!action info bob wave
+?? Own turn:    any time (its `own_turn` field)
+!action bob wave
+!assert "entity[bob].waved == 1"
+!action bob relay ann
+?? the poke was refused
+!assert "entity[ann].hp == 29"
+!eval "use_action('bob', 'poke', 'ann')"
+!assert "entity[ann].hp == 28"
+!action ann poke bob
+?? `!react bob riposte`
+!react bob riposte
+!assert "entity[bob].hp == 29 and entity[ann].hp == 26"
+!gpassive add tick on_turn_start "if current_id() == 'ann':\n    use_action('bob', 'poke', 'ann')"
+!turn next
+?? Bob
+!action bob poke ann
+!assert "entity[ann].hp == 25"
+!action ann poke bob
+?? `ann` can use `poke` only on its own turn.
+!turn next
+?? Ann
+!assert "entity[ann].hp == 24"
+!system set default actions_need_own_turn false
+!turn next
+!action ann poke bob
+!react bob pass
+!action ann rally
+?? `ann` can use `rally` only on its own turn.
+
+Expected: With actions_need_own_turn on, every unit may act before the
+first turn (bob's poke: ann 29). On ann's turn bob's typed `poke` is
+refused with action_own_turn_message_format and changes nothing; `!action
+info` shows the own-turn line. `wave` holds `own_turn: false` and runs.
+`relay` (own_turn false) is typed, so the use_action in its body is
+checked too: the poke inside is refused and relay fails. `!eval` isn't a
+typed action: its use_action runs (28). Ann acts on her turn and bob's
+`riposte` reaction answers it on her turn (bob 29, ann 26). A global
+passive calling use_action for bob at ann's turn start is free: on bob's
+turn bob pokes (25), ann is refused, and at ann's next turn start the
+passive pokes her (24). With the rule off ann pokes on bob's turn, but
+`rally` holds `own_turn: true` and is still refused there.
+
+
+SCENARIO 1371 — Own turns across a body: a 2x2 ogre's part, a cart and its rider (#308)
+---------------------------------------------------------------------------------------
+
+!match new ob Ob 12 8
+!match use ob
+!ent add ogre Ogre 40 2 2 9
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!part add ogre arm Arm 10 10
+!ent add cart Cart 30 6 2
+!ent set_var cart slots.seat.capacity 1
+!ent add imp Imp 5 9 2 5
+!mount imp cart seat
+!ent add gob Gob 8 9 6 1
+!ent set_var arm actions.grab.target none
+!ent set_var arm actions.grab.body "entity[self].grabbed = 1"
+!ent set_var cart actions.roll.target none
+!ent set_var cart actions.roll.body "entity[self].rolled = 1"
+!ent set_var imp actions.jab.target none
+!ent set_var imp actions.jab.body "entity[self].jabbed = 1"
+!ent set_var gob actions.yell.target none
+!ent set_var gob actions.yell.body "entity[self].yelled = 1"
+!system set default actions_need_own_turn true
+!turn next
+?? Ogre
+!action arm grab
+!assert "entity[arm].grabbed == 1"
+!action cart roll
+?? `cart` can use `roll` only on its own turn.
+!action gob yell
+?? `gob` can use `yell` only on its own turn.
+!turn next
+?? Imp
+!action cart roll
+!action imp jab
+!action arm grab
+?? `arm` can use `grab` only on its own turn.
+!assert "entity[cart].rolled == 1 and entity[imp].jabbed == 1"
+!turn next
+?? Gob
+!action gob yell
+!action imp jab
+?? `imp` can use `jab` only on its own turn.
+
+Expected: The ogre covers 2x2 cells and its arm, a body part, acts on
+the ogre's turn. The cart has no initiative, so it never has a turn of
+its own: it acts on the turn of the imp riding it, and refuses on the
+ogre's. On the imp's turn the imp and its cart act and the arm is
+refused; on the goblin's turn only the goblin acts.
+
+
+SCENARIO 1372 — !tile clear: one cell, a rectangle, cells: words, the whole map with confirm (#595)
+-------------------------------------------------------------------------------------------------
+
+!match new tc Tc 8 6
+!match use tc
+!tile def new lava
+!tile def tags lava hot
+!tile fill 1 1 8 6 floor 1
+!tile place lava 2 2
+!tile place lava 3 2
+!tile place lava 7 5
+!zone new pit
+!zone fill pit 5 1 6 2
+!ent add ogre Ogre 40 5 4 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!tile clear 1 1
+?? (1,1)
+!assert "not tile_has(1, 1, 'floor')"
+!tile clear rect 1 3 2 4
+!assert "not tile_has(1, 3, 'floor') and not tile_has(2, 4, 'floor') and tile_has(3, 3, 'floor')"
+!tile clear cells:zone:pit
+!assert "not tile_has(5, 1, 'floor') and not tile_has(6, 2, 'floor') and tile_has(7, 1, 'floor')"
+!tile clear cells:tag:hot
+!assert "tile_template_of(2, 2) == None and tile_template_of(7, 5) == None"
+!tile clear all
+?? confirm
+!assert "tile_has(8, 6, 'floor')"
+!tile clear all confirm
+!assert "not tile_has(8, 6, 'floor') and not tile_has(5, 4, 'floor')"
+!tile clear 9 9
+?? ❌
+!ent tp ogre 5 4
+?? Teleported
+
+Expected: `!tile clear <x> <y>` clears one cell, `rect` a rectangle,
+`cells:` words the cells `!foreach` would sweep (the pit zone's four
+cells, then the tiles tagged `hot` through their template). `all` alone
+only says how many tiles it would clear and asks for `confirm`; with it
+every tile goes, the cells under the 2x2 ogre too. A cell off the map is
+refused.
+
+
+SCENARIO 1373 — Forgiving forms: bare !undo, count and direction in either order, passive options after the formula, macro lines split on ;, bare !ent status (#584)
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ff Ff 10 8
+!match use ff
+!ent add hero Hero 20 1 1 5
+!ent add ogre Ogre 40 4 4 3
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent hp hero 15
+!undo
+?? `!undo command 1`
+!assert "entity[hero].hp == 15"
+!ent move hero 2 right
+!assert "entity[hero].x == 3"
+!ent move hero right 2
+!assert "entity[hero].x == 5"
+!ent move hero down 2, left
+!assert "entity[hero].x == 4 and entity[hero].y == 3"
+!ent push ogre right 2
+!assert "entity[ogre].x == 6"
+!ent push ogre 2 left
+!assert "entity[ogre].x == 4"
+!passive add hero warm on_turn_start "entity[self].warm = 1" priority=5 condition="entity[self].hp > 0"
+?? warm
+!passive list hero
+?? pri 5
+?? entity[self].hp > 0
+!macro set greet "ent set_var hero said 1 ; ent set_var hero said2 2"
+!macro run greet
+!assert "entity[hero].said == 1 and entity[hero].said2 == 2"
+!macro set many "batch ent set_var hero a 1 ; ent set_var hero b 2"
+!macro run many
+!assert "entity[hero].a == 1 and entity[hero].b == 2"
+!status apply hero burn
+!ent status hero
+?? burn
+
+Expected: A bare `!undo` on a surface that can't ask yes / no names
+`!undo command 1` and changes nothing. `!ent move` takes the count
+before or after the direction, comma groups too (`down 2, left`);
+`!ent push` takes either order, here on a 2x2 ogre. Passive options
+(`priority=`, `condition=`) may follow the formula. `!macro set` splits a
+one-line body on `;` into lines, except from a `batch` on, which keeps
+the rest of the line. A bare `!ent status <id>` lists the statuses.
+
+
+SCENARIO 1374 — Optional slots by name, zone hooks name-first, a vehicle's only seat, a prefab of the whole map (#598)
+-------------------------------------------------------------------------------------------------------------------
+
+!match new nv Nv 8 6
+!match use nv
+!ent add gob Gob 10 2 2 3
+!ent add cart Cart 30 4 2
+!ent set_var cart footprint_w 2
+!ent set_var cart slots.seat.capacity 1
+!ent add imp Imp 5 7 5 1
+!status def burn
+!status apply gob burn level=2 duration=3
+!assert "status_level('gob', 'burn') == 2 and status_duration('gob', 'burn') == 3"
+!status apply gob burn duration=4
+?? `duration=` needs `level` before it
+!status apply gob burn level=2 4
+?? `level` is given twice
+!zone new gas
+!zone fill gas 1 1 2 2
+!zone hook gas on_enter "entity[self].gassed = 1"
+?? on_enter
+!zone hook gas
+?? on_enter
+!ent tp imp 1 1
+!assert "entity[imp].gassed == 1"
+!mount imp cart
+?? mounted `cart` in slot `seat`
+!mount dismount imp
+!ent set_var cart slots.roof.capacity 1
+!mount imp cart
+?? ❌
+!tile fill 1 1 8 6 floor 1
+!prefab save whole
+?? whole
+!prefab show whole text
+?? 8x6
+
+Expected: `level=` / `duration=` fill the optional slots of `!status
+apply` by name; a later slot named while an earlier one stays empty is
+refused, as is a slot given both ways. `!zone hook <name> <when>
+<formula>` sets a hook without `add`, and `!zone hook <name>` lists them.
+`!mount imp cart` picks the cart's only seat (the 2x2 cart), and is
+refused once the cart has two. `!prefab save <name>` with no rectangle
+saves the whole map.
+
+
+SCENARIO 1375 — Refusals show the closest forms, offer the words reordered, and point to the command that does it (#562, #597)
+----------------------------------------------------------------------------------------------------------------------------
+
+!match new nf Nf 8 6
+!match use nf
+!ent add hero Hero 20 1 1 5
+!zone def new crate
+!zone def crate glyph C
+?? `!zone def glyph crate C`
+?? ?pick
+?pick !zone def glyph crate C
+!zone def info crate
+?? C
+!ent teleport hero 3 3
+?? 💡 To move a unit to a cell: `!ent tp <id> <x> <y>`
+!status remove hero burn
+?? 💡 To take a status off a unit: `!ent status <id> remove <name>`
+!status add hero burn
+?? 💡 To give a unit a status: `!status apply <eid> <name> [level] [duration]`
+!ent tp hero
+?? `!ent tp <id|group:NAME> <x> <y>
+?! `!ent add
+!zone frobnicate
+?? `!help zone` lists all
+!batch strict zone def crate sprite box.png extra ; ent hp hero 5
+?! ?pick
+!assert "entity[hero].hp == 20"
+
+Expected: `!zone def crate glyph C` has every word of `!zone def glyph
+<name> <char|->` in another order: the refusal shows that form and
+offers `!zone def glyph crate C`, which `?pick` runs (the definition's
+glyph is then C). A word that is no subcommand but names what another
+command does points there (`!ent teleport` → `!ent tp`, `!status add` →
+`!status apply`), and so does a subcommand typed with words another
+command takes (`!status remove hero burn` → `!ent status hero remove
+burn`). Missing arguments show only the closest forms of the subcommand;
+an unknown one names the help. Inside a strict batch the refusal is a ❌
+and stops it; the reordered words are named in the text and no offer is
+made there. HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1376 — One verb per meaning: remove deletes a thing, unset a data key; the old words still run (#561)
+-------------------------------------------------------------------------------------------------------------
+
+!match new vb Vb 10 8
+!match use vb
+!ent add ogre Ogre 40 2 2 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre loot.gold 5
+!ent unset_var ogre loot.gold
+!assert "not var_has('ogre', 'loot.gold')"
+!ent set_var ogre loot.gold 5
+!ent delete_var ogre loot.gold
+!assert "not var_has('ogre', 'loot.gold')"
+!zone new gas
+!zone fill gas 1 1 3 3
+!zone set gas dmg 2
+!zone unset gas dmg
+!assert "not zone_has('gas', 'dmg')"
+!zone cell remove gas 3 3
+!zone cell add gas 5 5
+!assert "zone_size('gas') == 9 and cell_in_zone(5, 5, 'gas') and not cell_in_zone(3, 3, 'gas')"
+!zone cell del gas 5 5
+!assert "zone_size('gas') == 8"
+!zone remove gas
+!assert "not zone_exists('gas')"
+!tile set 4 4 mud 1
+!tile unset 4 4 mud
+!assert "not tile_has(4, 4, 'mud')"
+!tile set 4 4 mud 1
+!tile del 4 4 mud
+!assert "not tile_has(4, 4, 'mud')"
+!map var set weather rain
+!map var del weather
+!assert "not map_var_has('weather')"
+!status def burn
+!status level burn 2 heat 4
+!status level burn 2 unset heat
+!status level burn 3 heat 4
+!status level burn 3 drop
+!status info burn
+?! heat
+!status apply ogre burn
+!ent status ogre set burn ember 1
+!ent status ogre unset burn ember
+!ent status ogre del-status burn
+!assert "not status_has('ogre', 'burn')"
+!status rm burn
+!status list
+?! burn
+!zone def new trap
+!zone def data trap armed 1
+!zone def del-data trap armed
+!zone def info trap
+?! armed
+!template save ogre brute
+!template folder new beasts
+!template folder delete beasts
+!template rm brute
+!template list
+?! brute
+!match new spare Spare 4 4
+!match delete spare
+?? `!match remove spare confirm`
+!match remove spare confirm
+!match list
+?! spare
+
+Expected: `remove` deletes a thing (a zone, a template, a status
+definition, a match, a folder, a level entry) and `unset` a data key (a
+var, a zone's or tile's data, a level entry's field, a status instance's
+field, a map var); `del`, `delete`, `drop` and `rm` are aliases of
+`remove` (of `unset` where the command only deletes data, as `!tile del`
+and `!map var del`), and the old nested words (`delete_var`, `del-data`,
+`del-status`) still run. A zone's single cells are `!zone cell add |
+remove`. `!match delete` asks for confirm naming `!match remove`.
+
+
+SCENARIO 1377 — Damage and healing lines show the real change: overkill, overheal, damage_overkill_floor, per-pool numbers, the log and last_damage (#586)
+------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new rc RC 10 8
+!match use rc
+!ent add ogre Ogre 40 2 2 5
+!ent set_vars ogre footprint_w=2 footprint_h=2 stamina=6
+!ent add gob Gob 10 6 2 4
+!ent add cleric Cleric 20 8 6 3
+!ent add hero Hero 30 1 6 9
+!ent damage gob 100 from=hero
+?? 🩸 **Gob** (`gob`) takes 10 damage (90 overkill) from Hero.
+!ent hp ogre 21
+!ent set_var ogre max_hp 30
+!ent heal ogre 50 from=cleric
+?? 💚 **Ogre** (`ogre`) recovers 9 hp (41 over) from Cleric.
+!ent damage ogre 4 pool=stamina
+?? 🩸 **Ogre** (`ogre`) takes 4 stamina damage.
+!ent damage ogre 10 pool=stamina
+?? takes 2 stamina damage (8 overkill)
+!ent heal ogre 3 pool=stamina
+?? recovers 3 stamina.
+!log 4
+?? recovered 9 hp (41 over) from Cleric.
+?? took 2 stamina damage (8 overkill).
+!system set default damage_overkill_floor none
+!ent add rat Rat 5 9 1 2
+!ent damage rat 20
+?? 🩸 **Rat** (`rat`) takes 20 damage.
+?! overkill
+!assert "not is_alive('rat') and corpse_var('rat', 'hp') == -15"
+!system set default damage_overkill_floor 0
+!ent add golem Golem 20 9 4 1
+!clamp add golem hp min=5 mode=hard
+!ent damage golem 30
+?? takes 15 damage (15 overkill)
+!assert "last_damage('golem', 'taken')['surplus']['hp'] == 15 and last_damage('golem', 'taken')['effective']['hp'] == 15"
+!system set default damage_message_format "{name}: {effective.hp} of {damage_taken.hp}{?surplus.hp?}, {surplus.hp} wasted{/?}"
+!ent damage golem 3
+?? Golem: 0 of 3, 3 wasted
+!system set default damage_overkill_floor nope
+?? is a number or `none`
+
+Expected: A 10-hp goblin hit for 100 reads "takes 10 damage (90
+overkill)": damage that takes a pool below damage_overkill_floor (0) is
+overkill. Healing past the max_hp clamp is overheal: the 2x2 ogre at
+21/30 healed for 50 "recovers 9 hp (41 over)" (a healing line names each
+pool by its var). A second pool (stamina 6) reads "4 stamina damage",
+then "2 stamina damage (8 overkill)" at 2, and healing it "recovers 3
+stamina". The event log's lines read the same. With the floor `none`
+only a clamp stops damage, so the rat hit for 20 at 5 hp goes to -15 and
+reads "takes 20 damage" with no overkill. A hard clamp at 5 makes the
+rest overkill even under the floor (last_damage's record carries the
+per-pool `effective` and `surplus`). A custom format reads the per-pool
+numbers ({effective.hp}, {surplus.hp}). A floor that isn't a number is
+refused.
+
+
+SCENARIO 1378 — Death lines name what killed: actions, a body's own write, statuses, zones, tiles, a GM's source, death_cause, a hidden killer (#515)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new dk DK 12 8
+!match use dk
+!ent add hero Hero 30 1 1 9
+!ent set_var hero team blue
+!ent add g1 Goblin 5 3 1 5
+!ent add g2 Goblin 5 4 1 5
+!ent add g3 Goblin 5 5 1 5
+!ent add g4 Goblin 5 6 1 5
+!ent add g5 Goblin 5 7 1 5
+!ent add g6 Goblin 5 8 1 5
+!ent add g7 Goblin 5 9 1 5
+!ent add boss Boss 40 3 4 4
+!ent set_vars boss footprint_w=2 footprint_h=2
+!part add boss arm Arm 5 5
+!ent set_var arm vital false
+!match var set log ""
+!gpassive add why on_death "match.log = match.log + self + ':' + str(killer) + '/' + str(death_cause) + ' '"
+!ent set_var hero kills 0
+!gpassive add tally on_kill "entity[self].kills += 1"
+!ent set_var hero actions.fireball.target entity
+!ent set_var hero actions.fireball.body "deal_damage(target, 20)"
+!ent set_var hero actions.stab.target entity
+!ent set_var hero actions.stab.body "entity[target].hp -= 50"
+!action hero fireball g1
+?? 💀 **Goblin** (`g1`) died (Hero's fireball).
+!action hero stab g2
+?? 💀 **Goblin** (`g2`) died (Hero's stab).
+!status def burn
+!status tick burn "deal_damage(self, 9)"
+!status when burn turn_start
+!status apply g3 burn source=hero
+!zone new fire
+!zone add fire 6 1
+!zone hook fire on_stop "deal_damage(self, 9)"
+!zone owner fire hero
+!ent tp g4 6 2
+!ent tp g4 6 1
+?? 💀 **Goblin** (`g4`) died (Hero's fire).
+!tile def new lava
+!tile def hook lava on_enter "deal_damage(self, 9)"
+!tile place lava 7 2
+!ent tp g5 7 2
+?? 💀 **Goblin** (`g5`) died (lava).
+!eval "deal_damage('g6', 9, source='a falling rock')"
+?? 💀 **Goblin** (`g6`) died (a falling rock).
+!ent kill g7
+?? 💀 **Goblin** (`g7`) died.
+!turn set g3
+?? 💀 **Goblin** (`g3`) died (Hero's burn).
+!action hero fireball arm
+?? 💀 **Arm** (`arm`) died (Hero's fireball).
+!assert "match.log == 'g1:hero/action:actions.fireball g2:hero/action:actions.stab g4:hero/zone:fire g5:None/tile:7,2,main g6:None/a falling rock g7:None/None g3:hero/status:burn arm:hero/action:actions.fireball '"
+!assert "entity[hero].kills == 4"
+!ent set_var hero actions.sneak.target entity
+!ent set_var hero actions.sneak.body "deal_damage(target, 99)"
+!system set default entity_visibility_condition "pov_team == 'blue' or self != 'hero'"
+!match bind pov=red
+!system set default pov_host_names_hidden true
+!action hero sneak boss
+?? 💀 **Boss** (`boss`) died (someone's sneak).
+?! Hero
+
+Expected: on_death binds `killer` and the new `death_cause` (the raw
+source), and the death line names both: an action's packet "(Hero's
+fireball)", an action body's own hp write credits its actor as kill()
+does "(Hero's stab)", a zone's hook dealt by its owner "(Hero's fire)",
+a tile hook names the tile's template "(lava)", a GM's own source text
+as given "(a falling rock)", a host's `!ent kill` nothing. The burn Hero
+applied kills g3 at its turn start "(Hero's burn)". A destroyed body part
+(the 2x2 boss's arm) names its killer too. on_kill counts Hero's four
+kills (the zone's owner, not the tile; a destroyed limb is no kill). The killer is a name marker: in
+a red-view channel whose view hides Hero, the boss "died
+(someone's sneak)".
+
+
+SCENARIO 1379 — {breakdown}: the steps that changed a hit, shown to the views the visibility rule names (#359)
+--------------------------------------------------------------------------------------------------------------
+
+!match new bd BD 10 8
+!match use bd
+!ent add hero Hero 30 1 1 9
+!ent set_var hero team blue
+!ent add gob Gob 90 3 1 5
+!ent set_var gob team red
+!ent add orc Orc 90 5 4 4
+!ent set_vars orc team=green footprint_w=2 footprint_h=2
+!damage step add sharp side=attacker "step_scale(2)"
+!damage step add armor side=defender "step_reduce(4)"
+!damage step add ward side=defender filter=fire "step_reduce(100)"
+!system set default damage_message_format "🩸 {name} takes {effective}{?breakdown?} [{breakdown}]{/?}."
+!ent damage gob 6 from=hero tags=slash
+?? 🩸 Gob takes 8 damage [6 slash, +6 sharp, −4 armor = 8].
+!match bind pov=red
+!ent damage gob 6 from=hero
+?? 🩸 Gob takes 8 damage.
+?! [
+!system set default damage_breakdown_visibility own
+!ent damage gob 6 from=hero
+?? [6, +6 sharp, −4 armor = 8]
+!ent damage orc 6 from=hero
+?? 🩸 Orc takes 8 damage.
+?! [
+!match bind pov=green
+!ent damage orc 6 from=hero
+?? [6, +6 sharp, −4 armor = 8]
+!system set default damage_breakdown_visibility all
+!match bind pov=red
+!ent damage orc 6 from=hero
+?? [6, +6 sharp, −4 armor = 8]
+!system set default damage_breakdown_visibility none
+!ent damage orc 6 from=hero
+?! [
+!match unbind
+!match use bd
+!system set default damage_breakdown_visibility hosts
+!ent damage gob 6 from=hero
+?? [6, +6 sharp, −4 armor = 8]
+!system set default healing_message_format "💚 {name}: {breakdown}"
+!healing step add blessed side=giver "step_add(2)"
+!ent heal gob 3 from=hero
+?? 💚 Gob: 3, +2 blessed = 5
+!system set default healing_breakdown_visibility nope
+?? none, hosts, own, all
+
+Expected: `sharp` doubles the attacker's hit and `armor` takes 4 off; the
+`ward` step matches nothing (no fire) and is left out. In a channel
+without a team view the line shows "[6 slash, +6 sharp, −4 armor = 8]".
+Under `hosts` (the default) a red-view channel reads the line without
+the section. `own` adds the target's and the attacker's teams: red reads
+the goblin's breakdown, not the 2x2 orc's, which green reads. `all`
+shows it everywhere, `none` nowhere. Healing has its own rule and steps.
+
+
+SCENARIO 1380 — Grouped lines: one line per action, merged hits, deaths after it, hidden targets, hooks and nested actions keep their own lines (#422)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new gl GL 12 8
+!match use gl
+!ent add hero Hero 30 1 1 9
+!ent set_vars hero team=blue fog_vision_radius=4
+!ent add gob Gob 10 3 1 5
+!ent add gob2 Gob 60 4 1 5
+!ent add ogre Ogre 40 10 6 3
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!ent set_var hero actions.fireball.target entity_list
+!ent set_var hero actions.fireball.body "for t in target:\n    deal_damage(t, 12)\ndeal_damage(target[1], 3)\nheal(self, 5)"
+!ent set_var hero actions.combo.target entity
+!ent set_var hero actions.combo.body "deal_damage(target, 1)\nuse_action(self, 'jab', target)"
+!ent set_var hero actions.jab.target entity
+!ent set_var hero actions.jab.body "deal_damage(target, 2)"
+!ent set_var hero actions.shout.target entity
+!ent set_var hero actions.shout.body "deal_damage(target, 1, message='{name} hears a shout.')"
+!gpassive add thorns on_damage_taken "if self == 'gob2' and attacker:\n    deal_damage(attacker, 1, attacker=self)"
+!action hero fireball gob gob2
+?? 🩸 **Gob** (`gob`) takes 10 damage (2 overkill) from Hero.
+!system set default damage_line_grouping per_action
+!ent revive gob
+!ent hp hero 28
+!action hero fireball gob gob2 ogre
+?? 🩸 Hero's fireball: Gob −10 (2 overkill), Gob −15 (2 hits), Ogre −12.
+?? 💀 **Gob** (`gob`) died (Hero's fireball).
+?? 🩸 **Hero** (`hero`) takes 1 damage from Gob.
+?? 💚 Hero's fireball: Hero +4 (1 over).
+!assert "entity[gob2].hp == 30 and entity[ogre].hp == 28 and entity[hero].hp == 30"
+!action hero combo gob2
+?? 🩸 Hero's combo: Gob −1.
+?? 🩸 Hero's jab: Gob −2.
+!action hero shout gob2
+?? Gob hears a shout.
+!match fog on
+!as view blue
+!ent set_var hero actions.blast.target none
+!ent set_var hero actions.blast.body "deal_damage('gob2', 1)\ndeal_damage('ogre', 4)"
+!action hero blast
+?? 🩸 Hero's blast: Gob −1.
+?! Ogre
+!ent set_var hero actions.snipe.target none
+!ent set_var hero actions.snipe.body "deal_damage('ogre', 4)"
+!action hero snipe
+?! 🩸
+!system set default damage_group_target_format "{name} {effective}"
+!as view clear
+!action hero blast
+?? 🩸 Hero's blast: Gob 1 damage, Ogre 4 damage.
+
+Expected: With damage_line_grouping per_packet (the default) every
+packet prints its own line. Under per_action the fireball's packets read
+as one line per kind, where the first packet's line would have been:
+the goblin's overkill, the second goblin's two hits merged (12 + 3), the
+2x2 ogre; the goblin's death line and the thorns passive's own hit
+(hooks keep their lines: two thorns hits on Hero) come after it, then
+the grouped healing line (+4, 1 over). A nested action (`combo` calling `jab`) groups its own
+packets; a packet given message= keeps its own line. Under a blue view
+that can't see the ogre, its piece is left out, and a line with only
+hidden targets (`snipe`) isn't shown. The piece format reads
+{effective} too.

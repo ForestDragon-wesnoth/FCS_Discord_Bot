@@ -230,7 +230,7 @@ special tokens or a hardcoded id.
 
 Functions are stored on the match (serialized with save/load) and can be
 seeded from a GameSystem's function library at match creation. Manage them
-with: !func def, !func del, !func list, !func info.
+with: !func def, !func remove, !func list, !func info.
 
 Example — define damage math once, use it in many passives:
 
@@ -3630,6 +3630,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # validation failure (off-grid, occupied) so a formula can guard
     # with try-equivalent patterns (a status, a flag var, etc.).
     "move_entity",
+    # A group teleported in formation (#604; !ent tp group:NAME).
+    "group_tp",
     # Single-step move in a named direction; returns True if the step
     # succeeded (within bounds, destination free), False if blocked.
     # Honors allow_diagonal_movement just like !ent move.
@@ -4127,6 +4129,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "tile_set", "tile_del", "tile_clear", "tile_place",
     "tile_face", "zone_face",
     "move_entity", "move_step", "push_entity", "pull_entity", "swap_entities",
+    "group_tp",
     "fire_tile_hook",
     "absorb_damage",
     "status_set", "status_del", "status_add", "status_remove",
@@ -4789,6 +4792,12 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
     # dealer of the damage packet that killed (None otherwise).
     "damage_taken", "damage_lost", "healing_received", "healing_gained",
     "killer",
+    "death_cause",      # on_death / on_kill / on_part_destroyed (#515):
+                        # the source of what killed the unit (a packet's
+                        # `status:burn`, `action:actions.fireball`,
+                        # `zone:fire`, `tile:3,4`, a GM's own text; the
+                        # action a body's own write or kill() ran), else
+                        # None.
     # on_kill (#387): the unit killed; on_part_destroyed (#388): the part
     # and the part it hung from.
     "victim", "destroyed_part", "part_parent",
@@ -6755,6 +6764,52 @@ class FormulaEngine:
             self._note_affected(eid)
             return (x, y)
 
+        def _group_tp(group: Any, x: Any, y: Any = None, map: Any = None,
+                      near: Any = None) -> list:
+            """group_tp(group, x, y, map=None, near=None) / group_tp(group,
+            coord): teleport a group keeping its shape (#604, `!ent tp
+            group:NAME`): the top-left corner of the box around its
+            members' bodies lands on (x, y) and each member keeps its
+            offset. All or nothing (a member landing off the map, on a unit
+            that stays or on a tp-blocked cell refuses it, naming each);
+            `near=` takes the nearest corner within that many cells where
+            everyone fits. Riders and body parts follow the group-walk
+            rules; the members must stand on one map; another map moves
+            each body whole. Returns the cells the members landed on, as
+            [id, x, y] (the map's name added on another map)."""
+            if not isinstance(group, str) or not group:
+                raise FormulaError("group_tp(group, x, y): group must be a "
+                                   "group's name.")
+            if y is None and (isinstance(x, (list, tuple))
+                              or hasattr(x, "x")):
+                c = x
+                x, y = _coord_x(c), _coord_y(c)
+                if map is None:
+                    map = _coord_map(c)
+            for v, n in ((x, "x"), (y, "y")):
+                if not isinstance(v, int) or isinstance(v, bool):
+                    raise FormulaError(f"group_tp(group, x, y): {n} must be "
+                                       f"int, got {type(v).__name__}.")
+            if near is not None and (not isinstance(near, int)
+                                     or isinstance(near, bool) or near < 0):
+                raise FormulaError("group_tp(...): near= must be a whole "
+                                   "number of cells, 0 or more.")
+            dest = _map_arg(map, "group_tp") if map is not None else None
+            try:
+                src = {match.entities[i].map for i in
+                       match.group_members(group) if i in match.entities}
+                moved, _corner, log = match.teleport_group(
+                    group, x, y, dest.name if dest is not None else None,
+                    near, cell_limit=cell_limit)
+            except VTTError as ex:
+                raise FormulaError(f"group_tp: {ex}")
+            match.surface_log(log)
+            for eid, _x, _y in moved:
+                self._note_affected(eid)
+            tag = dest is not None and src != {dest.name}
+            return [[eid, mx, my] + ([dest.name] if tag else [])
+                    for eid, mx, my in moved]
+
         def _move_step(eid_t: Any, direction: Any) -> bool:
             """move_step(eid, direction): one-cell move toward a named
             direction. Returns True if the step happened, False if it
@@ -6909,6 +6964,7 @@ class FormulaEngine:
             return swapped
 
         ns["move_entity"] = _move_entity
+        ns["group_tp"] = _group_tp
         ns["move_step"]   = _move_step
         ns["push_entity"] = _push_entity
         ns["pull_entity"] = _pull_entity
@@ -14366,6 +14422,19 @@ class FormulaEngine:
         return value
 
     def eval_program(self, src: str, ctx: EvalCtx,
+                     *, action_mode: bool = False, **kw: Any) -> Any:
+        """eval_program_impl with ACTION_PROGRAM set to whether the program
+        is an action's (a body, a half, a damage step): a use_action it
+        makes is judged as the action's (#308), one from a passive or a
+        hook the action set off as theirs."""
+        token = ACTION_PROGRAM.set(action_mode)
+        try:
+            return self._eval_program_impl(src, ctx, action_mode=action_mode,
+                                           **kw)
+        finally:
+            ACTION_PROGRAM.reset(token)
+
+    def _eval_program_impl(self, src: str, ctx: EvalCtx,
                      *, action_mode: bool = False,
                      action_bindings: Optional[Dict[str, Any]] = None,
                      locals_out: Optional[Dict[str, Any]] = None,
@@ -14535,6 +14604,13 @@ def resolve_arg_token(token: str, match, self_id: Optional[str] = None) -> str:
     rules = getattr(match, "rules", None) or {}
     return _stringify(val, int(rules.get("formula_size_limit",
                                          _DEFAULT_SIZE_LIMIT)))
+
+
+# Whether the program running now is an action's (eval_program): an action
+# a use_action() starts from it is judged by actions_need_own_turn (#308)
+# when the outer action was typed.
+ACTION_PROGRAM: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_action_program", default=False)
 
 
 # True while a `$()` command argument evaluates (resolve_arg_token): secret

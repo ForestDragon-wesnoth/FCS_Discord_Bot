@@ -131,6 +131,8 @@ STATUS_SOURCE_PREFIX = "status:"
 ACTION_OWN_TAGS_KEY = "tags"
 # Action fields filtering an entity / corpse target by the target's tags.
 TARGET_TAG_FIELDS = ("target_requires_tags", "target_refuses_tags")
+# Action fields filtering the acting unit by its own tags (#356).
+ACTOR_TAG_FIELDS = ("actor_requires_tags", "actor_refuses_tags")
 ACTION_TAGS_KEY = "action_tags"
 ACTION_TAG_EXCLUDE_KEY = "exclude_inherited_action_tags"
 # Keys of an `actions` dict read as the dict's own tag fields, never as
@@ -209,6 +211,12 @@ REACT_ORIGIN: "contextvars.ContextVar[Optional[Tuple[int, bool]]]" = \
 # reaction's half runs as its own action, so it names the reacting unit.
 ACTION_ORIGIN: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = \
     contextvars.ContextVar("vtt_action_origin", default=None)
+# Set while a typed `!action` (or `!ent action`) runs (#308): the action
+# and the actions its programs start with use_action are judged by
+# actions_need_own_turn / own_turn; passives, hooks, watchers, `!eval` and
+# reactions start theirs freely.
+TYPED_ACTION: "contextvars.ContextVar[bool]" = \
+    contextvars.ContextVar("vtt_typed_action", default=False)
 # Whether the use of the action whose programs run now is logged (#307):
 # {"count": None (the default: logged unless refunded) | True | False},
 # set by count_use(). run_action sets it around its programs.
@@ -597,6 +605,10 @@ class Action:
     # parse is kept as written and refuses every target, naming the error.
     target_requires_tags: Any = None
     target_refuses_tags: Any = None
+    actor_requires_tags: Any = None
+    actor_refuses_tags: Any = None
+    # #308: True / False overrides actions_need_own_turn; None = the rule.
+    own_turn: Optional[bool] = None
     # The unit whose vars hold the action (set by discover_actions; a
     # vehicle for a rider's seat action). run_action records a successful
     # use on it, per team that saw it (Entity.actions_seen).
@@ -724,7 +736,7 @@ class Action:
                 tags.append(t)
                 sources[t] = src
         filters: Dict[str, Any] = {}
-        for key in TARGET_TAG_FIELDS:
+        for key in TARGET_TAG_FIELDS + ACTOR_TAG_FIELDS:
             raw_f = raw.get(key)
             if raw_f is None or tag_filter_empty(raw_f):
                 continue
@@ -790,8 +802,19 @@ class Action:
             problems.append(f"`{full_path}.faces_target` is true or false, "
                             f"not {ft!r}; the action_faces_target rule "
                             f"applies.")
+        own_turn: Optional[bool] = None
+        ot = raw.get("own_turn")
+        if isinstance(ot, bool):
+            own_turn = ot
+        elif isinstance(ot, str) and ot.strip().lower() in ("true", "false"):
+            own_turn = ot.strip().lower() == "true"
+        elif ot is not None:
+            problems.append(f"`{full_path}.own_turn` is true or false, "
+                            f"not {ot!r}; the actions_need_own_turn rule "
+                            f"applies.")
         return Action(
             name=name, body=body, description=description,
+            own_turn=own_turn,
             target_type=target_type,
             direction_target=direction_target,
             default_arg=default_arg,
@@ -800,6 +823,8 @@ class Action:
             tags=tags, tag_sources=sources, tag_problems=problems,
             target_requires_tags=filters.get("target_requires_tags"),
             target_refuses_tags=filters.get("target_refuses_tags"),
+            actor_requires_tags=filters.get("actor_requires_tags"),
+            actor_refuses_tags=filters.get("actor_refuses_tags"),
             say_format=normalize_body_source(say_format),
             prepare=prepare, cost=cost, affects=affects,
             target_condition=target_condition,
@@ -2151,6 +2176,7 @@ def parse_target(
     missing_corpse: Optional[Any] = None,
     map_of: Optional[Any] = None,
     directions: bool = False,
+    select: Optional[Any] = None,
 ) -> Tuple[Any, List[str]]:
     """Consume the leading tokens that constitute the target and
     return `(target_value, remaining_tokens)`. The remaining tokens
@@ -2182,6 +2208,14 @@ def parse_target(
     the cell that many steps from the actor's anchor that way; diagonals
     where allow_diagonal_movement is on. A word typed for an action
     without it is refused with the way to opt in.
+
+    `select` (#433): the caller's selector reader. An entity_list or
+    corpse_list target then also takes `!find` selector words
+    (`group:party`, `near:hero:5`, `find:"team=blue hp<5"`, see
+    selector_word), and a location_list target `cells:` words:
+    `select(kind, words, typed=, map_name=)` gives the ids ("entity" /
+    "corpse") or (map name, cells) ("cells") they match, the typed ids
+    first, the matches after them.
     """
     # `missing(eid, token)`: the caller's test for a unit to treat as
     # missing (one the channel's view hides), raising its own refusal.
@@ -2247,19 +2281,44 @@ def parse_target(
             )
         return (_check_on_map(match, x, y, actor, map_name),
                 list(tokens[2:]))
-    if target_type == "entity_list":
-        eids: List[str] = []
+    if target_type in ("entity_list", "corpse_list"):
+        ids: List[str] = []
+        words: List[str] = []
         i = 0
-        while i < len(tokens) and "=" not in tokens[i]:
-            eid = _resolve_eid_for_action(tokens[i], match)
-            check(eid, tokens[i])
-            eids.append(eid)
+        while i < len(tokens):
+            t = tokens[i]
+            if select is not None and selector_word(t):
+                words.append(t)
+            elif "=" in t:
+                break
+            elif target_type == "entity_list":
+                eid = _resolve_eid_for_action(t, match)
+                check(eid, t)
+                ids.append(eid)
+            else:
+                check_corpse(t)
+                ids.append(t)
             i += 1
-        if not eids:
-            raise VTTError("entity_list target needs at least one entity.")
-        return eids, list(tokens[i:])
+        if words:
+            got = select("entity" if target_type == "entity_list"
+                         else "corpse", words, typed=bool(ids))
+            ids += [x for x in got if x not in ids]
+        if not ids:
+            hint = ""
+            if select is not None and i < len(tokens):
+                # A comparison is an action arg here (#433).
+                hint = (f" `{tokens[i]}` is an action arg here: a "
+                        f"comparison selects in `find:\"{tokens[i]}\"`.")
+            raise VTTError(("entity_list target needs at least one entity."
+                            if target_type == "entity_list" else
+                            "corpse_list target needs at least one corpse "
+                            "id.") + hint)
+        return ids, list(tokens[i:])
     if target_type == "location_list":
         coords: List[Coord] = []
+        cwords = ([t for t in tokens if _is_cells_token(t)]
+                  if select is not None else [])
+        tokens = [t for t in tokens if t not in cwords]
         i = 0
         while i + 1 < len(tokens) and "=" not in tokens[i] and "=" not in tokens[i + 1]:
             try:
@@ -2268,6 +2327,15 @@ def parse_target(
                 break
             coords.append(_check_on_map(match, x, y, actor, map_name))
             i += 2
+        if cwords:
+            # The `cells:` words' cells after the typed ones (#433, #455),
+            # on the typed cells' map when there are any.
+            cmap, cells = select("cells", cwords, typed=bool(coords),
+                                 map_name=(coords[0].map if coords
+                                           else map_name))
+            have = {(c.x, c.y) for c in coords}
+            coords += [_check_on_map(match, x, y, actor, cmap)
+                       for x, y in cells if (x, y) not in have]
         if not coords:
             raise VTTError(
                 "location_list target needs at least one paired `<x> <y>`."
@@ -2279,18 +2347,29 @@ def parse_target(
         cid = tokens[0]
         check_corpse(cid)
         return cid, list(tokens[1:])
-    if target_type == "corpse_list":
-        cids: List[str] = []
-        i = 0
-        while i < len(tokens) and "=" not in tokens[i]:
-            check_corpse(tokens[i])
-            cids.append(tokens[i])
-            i += 1
-        if not cids:
-            raise VTTError("corpse_list target needs at least one corpse id.")
-        return cids, list(tokens[i:])
     # Should be unreachable given ALLOWED_TARGET_TYPES.
     raise VTTError(f"unknown target type `{target_type}`.")
+
+
+# The `!find` selector kinds a list target takes as words (#433), plus
+# `find:"<selector words>"` for anything, comparisons included (a bare
+# `team=blue` is an action arg).
+SELECTOR_KINDS = frozenset({
+    "status", "group", "action", "tag", "map", "size", "near", "chain",
+    "within", "zone", "part_of", "riding", "sees", "where", "find"})
+
+
+def selector_word(token: str) -> bool:
+    """Whether `token` is a selector word of a list target: a `!find` kind
+    word (`group:party`, `!status:stunned`), never a unit id (ids hold no
+    `:`)."""
+    body = token[1:] if token.startswith("!") else token
+    kind, sep, _rest = body.partition(":")
+    return bool(sep) and kind in SELECTOR_KINDS
+
+
+def _is_cells_token(token: str) -> bool:
+    return token.startswith("cells:") or token.startswith("!cells:")
 
 
 def _resolve_eid_for_action(token: str, match: "Match") -> str:
@@ -2426,7 +2505,19 @@ def parse_cmd_allowlist(rules: Dict[str, Any]) -> "frozenset[str]":
 # Runner
 # ----------------------------------------------------------------------
 
-async def run_action(
+async def run_action(action: "Action", **kw: Any) -> Tuple[bool, Optional[str]]:
+    """_run_action_impl, with a reaction's half and what it starts outside
+    actions_need_own_turn (#308: reactions happen off-turn by design)."""
+    if kw.get("reaction_half"):
+        token = TYPED_ACTION.set(False)
+        try:
+            return await _run_action_impl(action, **kw)
+        finally:
+            TYPED_ACTION.reset(token)
+    return await _run_action_impl(action, **kw)
+
+
+async def _run_action_impl(
     action: Action, *,
     actor_id: str,
     target: Any,
@@ -2802,6 +2893,15 @@ async def run_action(
         cd_msg = cooldown_refusal(match, action, actor_id)
         if cd_msg is not None:
             return _finish_action_fail(ActionFail(cd_msg, reason="cooldown"))
+        # Own-turn actions (#308): a typed action, or one its programs
+        # start (a passive or hook it sets off starts its own freely).
+        from formula import ACTION_PROGRAM
+        if TYPED_ACTION.get() and (match._action_depth == 0
+                                   or ACTION_PROGRAM.get()):
+            ot_msg = own_turn_refusal(match, action, actor_id)
+            if ot_msg is not None:
+                return _finish_action_fail(ActionFail(ot_msg,
+                                                      reason="own_turn"))
 
     # Statuses that forbid the action, or make its targets immune (#234),
     # before the body runs; an immune unit in a list target is dropped.
@@ -2920,6 +3020,11 @@ async def run_action(
                 reader_token = VAR_READER.set(None)
                 origin_token = ACTION_ORIGIN.set((actor_id,
                                                   action.full_path))
+                # #422: the packets this attempt's own programs deal, one
+                # grouped line per kind under damage_line_grouping.
+                import damage as _damage_mod
+                group = _damage_mod.group_begin(match, actor_id, action.name)
+                group_token = _damage_mod.GROUP_FRAME.set(group)
                 # The dice this attempt rolls (#520); a replayed or failed
                 # attempt's go with it.
                 dice_rolls = []
@@ -2951,6 +3056,8 @@ async def run_action(
                                 body_out.clear()
                                 body_out.update(out_locals)
                 finally:
+                    _damage_mod.GROUP_FRAME.reset(group_token)
+                    _damage_mod.group_end(match, group)
                     ACTION_USE_STATE.reset(use_token)
                     DICE_LOG.reset(dice_token)
                     ACTION_ORIGIN.reset(origin_token)
@@ -3272,6 +3379,10 @@ def _restriction_refusal(action: Action, actor_id: str, target: Any,
             match.action_restriction_line(
                 "action_forbidden_message_format", h, action.name,
                 action.tags, actor_id) for h in hits), target, [])
+    # The acting unit's own tags (#356), after the statuses forbidding it.
+    lines = actor_tag_lines(action, actor_id, match)
+    if lines:
+        return "actor_tags", "\n".join(lines), target, []
 
     def immune_lines(tid: str) -> List[str]:
         return [match.action_restriction_line(
@@ -3577,6 +3688,73 @@ def _target_tag_lines(action: Action, actor_id: str, tid: str,
         fixed = {"target": tid, "actor": actor_id, "action": action.name,
                  "field": key, "filter": shown,
                  "target_tags": ", ".join(seen) or "none",
+                 "fails": (f"don't match {shown}" if want
+                           else f"match {shown}")}
+        text = match._MSG_FMT_RE.sub(
+            lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+        if err:
+            text += f" (its `{key}` doesn't parse: {err})"
+        out.append(text)
+    return out
+
+
+def needs_own_turn(match: "Match", action: Action) -> bool:
+    """Whether the action may be typed only on its actor's turn (#308):
+    its `own_turn` field, else the actions_need_own_turn rule."""
+    if action.own_turn is not None:
+        return action.own_turn
+    return bool(match.rules.get("actions_need_own_turn", False))
+
+
+def own_turn_refusal(match: "Match", action: Action,
+                     actor_id: str) -> Optional[str]:
+    """The refusal of an own-turn action used off its actor's turn (#308,
+    action_own_turn_message_format), or None."""
+    if not needs_own_turn(match, action) or match.acts_on_turn(actor_id):
+        return None
+    fmt = str(match.rules.get("action_own_turn_message_format") or "") \
+        or RULES_REGISTRY["action_own_turn_message_format"]["default"]
+    fixed = {"actor": actor_id, "action": action.name}
+    return match._MSG_FMT_RE.sub(
+        lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+
+
+def actor_tag_lines(action: Action, actor_id: str,
+                    match: "Match") -> List[str]:
+    """Why the acting unit fails the action's actor_requires_tags /
+    actor_refuses_tags filters (#356), worded by
+    action_actor_tags_message_format; [] when it fits. The unit's own tags
+    (unit_tags: its tags var, granted tags, its body root's, engine tags),
+    never the action's."""
+    if action.actor_requires_tags is None and \
+            action.actor_refuses_tags is None:
+        return []
+    e = match.entities.get(actor_id)
+    if e is None:
+        return []
+    tags = match.unit_tags(e)
+    seen = match.unit_tags(e, match.command_pov())
+    out: List[str] = []
+    for key, want in (("actor_requires_tags", True),
+                      ("actor_refuses_tags", False)):
+        filt = getattr(action, key)
+        if filt is None:
+            continue
+        try:
+            ok = tag_filter_matches(tags, filt) == want
+            err = None
+        except VTTError as ex:
+            ok, err = False, str(ex)
+        if ok:
+            continue
+        shown = (", ".join(f"`{t}`" for t in filt) if isinstance(filt, list)
+                 else f"`{filt}`")
+        if len(shown) > 80:
+            shown = shown[:77] + "..."
+        fmt = str(match.rules.get("action_actor_tags_message_format") or "") \
+            or RULES_REGISTRY["action_actor_tags_message_format"]["default"]
+        fixed = {"actor": actor_id, "action": action.name, "field": key,
+                 "filter": shown, "actor_tags": ", ".join(seen) or "none",
                  "fails": (f"don't match {shown}" if want
                            else f"match {shown}")}
         text = match._MSG_FMT_RE.sub(

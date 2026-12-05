@@ -1027,6 +1027,47 @@ DICE_ROLL_SEP = " · "
 # reply filter drops the line for them.
 STATUS_HIDE_RE = re.compile("\u2063\\$([^|\u2063]*)\\|([^\u2063]*)\u2063")
 STATUS_HIDE_SEP = "\u001f"
+# A piece of a line only some views read (#359 `{breakdown}`):
+#   UNIT_LINE_TAG "&<match>|<teams>|<text>" UNIT_LINE_TAG
+# shown whole to a channel without a team view and to the views of
+# <teams> (joined with STATUS_HIDE_SEP), dropped (text and all) elsewhere.
+VIEW_PIECE_RE = re.compile("\u2063&([^|\u2063]*)\|([^|\u2063]*)\|([^\u2063]*)\u2063")
+
+
+# One target's piece of a grouped damage line (#422):
+#   UNIT_LINE_TAG "~<match>|<unit>|<text>" UNIT_LINE_TAG
+# The reply filter keeps the pieces of the units the channel's view sees,
+# joined with GROUP_PIECE_SEP, and drops a line left with none. Its text
+# may hold say() name markers, which the filter resolves first.
+GROUP_PIECE_RE = re.compile("\u2063~([^|\u2063]*)\|([^|\u2063]*)\|([^\u2063]*)\u2063")
+GROUP_PIECE_SEP = ", "
+
+
+def group_piece(match_id: str, eid: str, text: str) -> str:
+    return f"\u2063~{match_id}|{eid}|{text}\u2063"
+
+
+def join_group_pieces(line: str, shown: Any) -> Optional[str]:
+    """`line` with its group pieces (GROUP_PIECE_RE) replaced by the texts
+    of those `shown(match_id, unit)` keeps, joined with GROUP_PIECE_SEP;
+    None when it had pieces and keeps none."""
+    found = list(GROUP_PIECE_RE.finditer(line))
+    if not found:
+        return line
+    kept = [mo.group(3) for mo in found if shown(mo.group(1), mo.group(2))]
+    if not kept:
+        return None
+    return (line[:found[0].start()] + GROUP_PIECE_SEP.join(kept)
+            + line[found[-1].end():])
+
+
+def view_piece(match_id: str, teams: Any, text: str) -> str:
+    """`text` marked as read only by channels without a team view and the
+    views of `teams` (VIEW_PIECE_RE)."""
+    clean = str(text).replace("\u2063", "").replace("|", "/")
+    return (f"\u2063&{match_id}|"
+            f"{STATUS_HIDE_SEP.join(str(t) for t in teams if t)}|"
+            f"{clean}\u2063")
 # How many say(private=True) lines a match keeps waiting for a host (the
 # oldest go first).
 HELD_SAY_MAX = 200
@@ -1053,6 +1094,8 @@ def say_plain_text(text: str) -> str:
     text = SAY_TEAM_RE.sub("", text).replace(SAY_OPEN_MARK, "")
     text = join_dice_rolls(text, lambda _m, _u: True)
     text = STATUS_HIDE_RE.sub("", text)
+    text = VIEW_PIECE_RE.sub("", text)
+    text = join_group_pieces(text, lambda _m, _u: True) or ""
     return UNIT_LINE_RE.sub("", text)
 
 
@@ -1754,13 +1797,21 @@ def parse_move_words(text: str) -> List[Tuple[str, int]]:
     `!ent move` and the parse_moves() formula function. Raises VTTError
     naming the word it can't read; diagonals aren't judged here (the walk
     checks allow_diagonal_movement)."""
-    tokens = str(text).replace(",", " ").split()
+    tokens = str(text).replace(",", " , ").split()
     moves: List[Tuple[str, int]] = []
+    # Whether the last move is a bare direction a count after it may still
+    # take (#584: `right 2` as well as `2 right`).
+    open_last = False
     i = 0
     while i < len(tokens):
         t = tokens[i]
+        if t == ",":
+            open_last = False
+            i += 1
+            continue
         if normalize_direction(t) is not None:
             moves.append((t, 1))
+            open_last = True
             i += 1
             continue
         try:
@@ -1770,13 +1821,24 @@ def parse_move_words(text: str) -> List[Tuple[str, int]]:
         if n < 1:
             # The walk ran max(1, n) steps: `0 right` moved one.
             raise VTTError(f"A step count must be at least 1, got {n}.")
-        if i + 1 >= len(tokens):
-            raise VTTError("Count must be followed by a direction.")
-        d = tokens[i + 1]
-        if normalize_direction(d) is None:
-            raise VTTError(f"'{d}' is not a direction.")
-        moves.append((d, n))
-        i += 2
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else ","
+        if nxt != ",":
+            # A count before a direction (`2 right`) wins.
+            if normalize_direction(nxt) is None:
+                raise VTTError(f"'{nxt}' is not a direction.")
+            moves.append((nxt, n))
+            open_last = False
+            i += 2
+            continue
+        # A count ending the move or a comma group counts the direction
+        # just before it (`right 2`).
+        if not open_last:
+            raise VTTError(f"The count {n} has no direction: put it "
+                           f"before one (`{n} right`) or right after one "
+                           f"(`right {n}`).")
+        moves[-1] = (moves[-1][0], n)
+        open_last = False
+        i += 1
     return moves
 
 
@@ -1837,8 +1899,8 @@ EVENT_LOG_DEFAULT_FORMATS: Dict[str, str] = {
     "revive":         "✨ {name} (`{entity}`) was revived.",
     "spawn":          "➕ {name} (`{entity}`) spawned at ({x},{y}).",
     "move":           "👣 {name} (`{entity}`) moved ({from_x},{from_y})→({to_x},{to_y}).",
-    "damage":         "🩸 {name} (`{entity}`) took {amounts}{?attacker?} from {attacker_name}{/?}.",
-    "healing":        "💚 {name} (`{entity}`) received {amounts}{?giver?} from {giver_name}{/?}.",
+    "damage":         "🩸 {name} (`{entity}`) took {effective}{?surplus?} ({surplus} overkill){/?}{?attacker?} from {attacker_name}{/?}.",
+    "healing":        "💚 {name} (`{entity}`) recovered {effective}{?surplus?} ({surplus} over){/?}{?giver?} from {giver_name}{/?}.",
     "hp_change":      "❤️ {name} (`{entity}`) {var} {old}→{new}.",
     "status_added":   "🔆 {name} (`{entity}`) gained status `{status}`.",
     "status_removed": "🔅 {name} (`{entity}`) lost status `{status}`.",
@@ -1927,11 +1989,12 @@ VAR_READER: "contextvars.ContextVar[Optional[VarReader]]" = (
     contextvars.ContextVar("vtt_var_reader", default=None))
 # The damage pipeline (#25, damage.py): (match id, unit id) while a packet
 # writes that unit's pools, so its hp write logs no hp_change entry (the
-# packet logs its own); and (match id, target id, dealer id) around the
-# packet's death check, so on_death binds `killer`.
+# packet logs its own); and (match id, target id, dealer id, source)
+# around the packet's death check, so on_death binds `killer` and
+# `death_cause` and the death line names them (#515).
 PACKET_WRITE: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = (
     contextvars.ContextVar("vtt_packet_write", default=None))
-PACKET_KILLER: "contextvars.ContextVar[Optional[Tuple[str, str, Optional[str]]]]" = (
+PACKET_KILLER: "contextvars.ContextVar[Optional[Tuple[Any, ...]]]" = (
     contextvars.ContextVar("vtt_packet_killer", default=None))
 # One top-level command's memo of which units hold anything private
 # (privacy_applies), per match: a `!foreach` of `$()` reads scans each unit
@@ -3820,7 +3883,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "default": "refuse",
         "schema": {"type": "enum", "choices": ["refuse", "kill"]},
         "desc": (
-            "What `!map delete` does with units still on the map. "
+            "What `!map remove` does with units still on the map. "
             "'refuse' (default) lists them and deletes nothing; 'kill' runs "
             "the kill function (default_kill_function_effects + the death "
             "pipeline) on each, then deletes the map. Either way the map's "
@@ -4428,8 +4491,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Whether a template or prefab folder is deleted once nothing is "
             "left in it: when its last entry is deleted, moved or renamed "
             "away (parent folders too, while they are left empty). Off: "
-            "folders stay until `!template folder delete` / `!prefab folder "
-            "delete`, so a GM can lay out folders before filling them. Read "
+            "folders stay until `!template folder remove` / `!prefab folder "
+            "remove`, so a GM can lay out folders before filling them. Read "
             "from the channel's match, else the channel's default system."
         ),
     },
@@ -6314,6 +6377,43 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "`undead``). Empty = the default text."
         ),
     },
+    "actions_need_own_turn": {
+        "default": False,
+        "schema": {"type": "bool"},
+        "desc": (
+            "#308: on, a typed `!action` (and an action its programs start "
+            "with use_action) is refused off its actor's turn, worded by "
+            "action_own_turn_message_format. An action's `own_turn` field "
+            "(true / false) overrides the rule either way. The actor's turn: "
+            "it holds the turn or an extra turn; a body part on its body's "
+            "turn; a rider on its vehicle's turn and a vehicle on any of its "
+            "riders'. Before the first `!turn next` every unit may act. "
+            "Reactions, passives, hooks, watchers, schedules and `!eval` "
+            "start actions freely, and hosts get no bypass (set `own_turn` "
+            "false on an action, or `!turn set`)."
+        ),
+    },
+    "action_own_turn_message_format": {
+        "default": "`{actor}` can use `{action}` only on its own turn.",
+        "schema": {"type": "str"},
+        "desc": (
+            "The refusal of an own-turn action used off its actor's turn "
+            "(#308, actions_need_own_turn). Placeholders: {actor}, "
+            "{action}. Empty = the default text."
+        ),
+    },
+    "action_actor_tags_message_format": {
+        "default": ("`{actor}` can't use `{action}`: its tags "
+                    "({actor_tags}) {fails}."),
+        "schema": {"type": "str"},
+        "desc": (
+            "The refusal of an action whose acting unit fails the action's "
+            "actor_requires_tags or actor_refuses_tags filter (#356; a "
+            "reaction failing it isn't offered). Placeholders: {actor}, "
+            "{action}, {field}, {filter}, {actor_tags}, {fails} (`don't "
+            "match `flyer`` / `match `undead``). Empty = the default text."
+        ),
+    },
     "action_cooldown_start_formula": {
         "default": "cooldown",
         "schema": {"type": "str", "formula": "expression"},
@@ -6684,7 +6784,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": "The least a pool's healing can come to; as damage_component_floor.",
     },
     "damage_message_format": {
-        "default": "🩸 **{name}** (`{id}`) takes {amounts}{?attacker?} from {attacker}{/?}.",
+        "default": "🩸 **{name}** (`{id}`) takes {effective}{?surplus?} ({surplus} overkill){/?}{?attacker?} from {attacker}{/?}.",
         "schema": {"type": "str"},
         "desc": (
             "The line a damage packet prints (deal_damage, `!ent damage`) "
@@ -6694,7 +6794,16 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "{amounts} (`18 damage and 5 stamina damage`), "
             "{damage_taken.<pool>} (what the steps decided), "
             "{damage_lost.<pool>} (what the var moved: 20 taken on 5 hp is "
-            "lost 5), {components} (`12 slash, 5 fire`), {attacker} (its "
+            "lost 5), {effective} (#586: what the pools really changed by, "
+            "damage past damage_overkill_floor or stopped by a clamp left "
+            "out: `10 damage`), {surplus} (the rest, over every pool; "
+            "empty at 0, so `{?surplus?} ({surplus} overkill){/?}` shows "
+            "only a real one), {effective.<pool>} / {surplus.<pool>}, "
+            "{components} (`12 slash, 5 fire`), {breakdown} (#359: what "
+            "each step changed, `12 slash + 5 fire, −4 armor = 13`, read by "
+            "the views damage_breakdown_visibility names; not in the "
+            "default line: add `{?breakdown?} [{breakdown}]{/?}`), "
+            "{attacker} (its "
             "name as the channel's view sees it; empty without one) and "
             "{source}; `{?key?}...{/?}` shows its text only when key isn't "
             "empty. Hidden from a channel whose view can't see the unit. "
@@ -6702,12 +6811,99 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "healing_message_format": {
-        "default": "💚 **{name}** (`{id}`) receives {amounts}{?healing_giver?} from {healing_giver}{/?}.",
+        "default": "💚 **{name}** (`{id}`) recovers {effective}{?surplus?} ({surplus} over){/?}{?healing_giver?} from {healing_giver}{/?}.",
         "schema": {"type": "str"},
         "desc": (
             "The line a healing packet prints (heal, `!ent heal`) unless it "
             "is quiet or the call gives its own `message=`; as damage_message_format, with {healing_received.<pool>}, "
-            "{healing_gained.<pool>} and {healing_giver}."
+            "{healing_gained.<pool>} and {healing_giver}; {effective} names "
+            "each pool by its var (`9 hp and 3 stamina`) and {surplus} is "
+            "the overheal a clamp stopped."
+        ),
+    },
+    "damage_breakdown_visibility": {
+        "default": "hosts",
+        "schema": {"type": "str", "choices": ["none", "hosts", "own",
+                                              "all"]},
+        "desc": (
+            "#359: who reads {breakdown} in damage_message_format (each "
+            "step that changed the total: `12 slash + 5 fire, −4 armor = "
+            "13`): none (always empty), hosts (channels without a team "
+            "view), own (those and the views of the target's and the "
+            "attacker's teams), all. A view that may not read it gets an "
+            "empty {breakdown}, and a `{?breakdown?}...{/?}` section goes "
+            "whole. The steps keep their trace only when some view may "
+            "read it and the line names it."
+        ),
+    },
+    "healing_breakdown_visibility": {
+        "default": "hosts",
+        "schema": {"type": "str", "choices": ["none", "hosts", "own",
+                                              "all"]},
+        "desc": ("#359: who reads {breakdown} in healing_message_format; as "
+                 "damage_breakdown_visibility (own: the receiver's and the "
+                 "giver's teams)."),
+    },
+    "damage_line_grouping": {
+        "default": "per_packet",
+        "schema": {"type": "str", "choices": ["per_packet", "per_action"]},
+        "desc": (
+            "#422: per_packet prints a line per damage / healing packet; "
+            "per_action gathers the packets an action's own programs deal "
+            "(its body and cost, the functions they call; not what "
+            "passives, hooks or damage steps deal during it, and a nested "
+            "action has its own) into one line per kind, "
+            "damage_group_message_format / healing_group_message_format, "
+            "printed where the first packet's line would have been, so the "
+            "deaths it caused read after it. Hits on one unit merge. Each "
+            "target's piece shows only to views that see that unit; a "
+            "packet given message= or quiet keeps its own way."
+        ),
+    },
+    "damage_group_message_format": {
+        "default": "🩸 {actor}'s {action}: {targets}.",
+        "schema": {"type": "str"},
+        "desc": (
+            "#422: the grouped damage line of an action under "
+            "damage_line_grouping per_action. Placeholders: the acting "
+            "unit's, {actor} (its name as the view sees it), {action}, "
+            "{targets} (the damage_group_target_format pieces the view may "
+            "see, joined with commas) and {count}. Empty = no line."
+        ),
+    },
+    "damage_group_target_format": {
+        "default": "{name} \u2212{total}{?surplus?} ({surplus} overkill){/?}{?hits?} ({hits} hits){/?}",
+        "schema": {"type": "str"},
+        "desc": (
+            "#422: one target's piece of a grouped damage line: the "
+            "target's placeholders ({name} as the view sees it), "
+            "{effective} (`8 damage`), {total} (its number over every "
+            "pool), {surplus} (empty at 0), {effective.<pool>} / "
+            "{surplus.<pool>}, {hits} (how many packets hit it; empty for "
+            "one)."
+        ),
+    },
+    "healing_group_message_format": {
+        "default": "💚 {actor}'s {action}: {targets}.",
+        "schema": {"type": "str"},
+        "desc": "#422: the grouped healing line; as damage_group_message_format.",
+    },
+    "healing_group_target_format": {
+        "default": "{name} +{total}{?surplus?} ({surplus} over){/?}{?hits?} ({hits} hits){/?}",
+        "schema": {"type": "str"},
+        "desc": "#422: one target's piece of a grouped healing line; as damage_group_target_format.",
+    },
+    "damage_overkill_floor": {
+        "default": "0",
+        "schema": {"type": "str"},
+        "desc": (
+            "#586: damage that takes a pool below this number counts as "
+            "overkill, not as the pool's real change: a 10-hp unit hit for "
+            "100 reads `takes 10 damage (90 overkill)` with or without a "
+            "clamp, and one already at -5 hit for 10 `takes 0 damage (10 "
+            "overkill)`. A number, or `none` (only what a clamp stopped is "
+            "overkill). Read by {effective} / {surplus} in "
+            "damage_message_format, the event log and last_damage."
         ),
     },
     "damage_hook_recursion_limit": {
@@ -7454,7 +7650,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "death_message_format": {
-        "default": "💀 **{name}** (`{id}`) died.",
+        "default": "💀 **{name}** (`{id}`) died{?killed_by?} ({killed_by}){/?}.",
         "schema": {"type": "str"},
         "desc": (
             "The line printed for EVERY death, whatever caused it (a command, "
@@ -7462,9 +7658,17 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "for a destroyed body part. Placeholders: {name}, {id}, {x}, {y} "
             "(where it died), {team}, {part_of} (the parent of a part, else "
             "empty), {round}, {match}, and any of the unit's vars by name or "
-            "dotted path ({max_hp}, {stats.str}; missing = empty). Hidden "
-            "from a channel whose view can't see the unit, its corpse or "
-            "the cell. Empty = no line."
+            "dotted path ({max_hp}, {stats.str}; missing = empty), and "
+            "what killed it (#515): {killer} (the unit credited, a damage "
+            "packet's dealer or the unit whose action's programs killed, "
+            "named as the channel's view sees it), {cause} (the packet's "
+            "source as a name: a status, an action, a zone, a tile's "
+            "template, a GM's own text) and {killed_by} (`Hero's "
+            "fireball`, `burn`, `Hero`); all three are empty when nothing "
+            "is known (a host's `!ent kill`, a raw hp write). "
+            "`{?key?}...{/?}` keeps its text only when key isn't empty, "
+            "and nests. Hidden from a channel whose view can't see the "
+            "unit, its corpse or the cell. Empty = no line."
         ),
     },
     "status_change_lines": {
@@ -8131,6 +8335,7 @@ _FORMAT_RULE_CHECKS = {
     "damage_default_pool": _check_pool_rule,
     "healing_default_pool": _check_pool_rule,
     "damage_component_floor": _check_component_floor,
+    "damage_overkill_floor": _check_component_floor,
     "healing_component_floor": _check_component_floor,
     "part_heal_to_main_percent_default": _check_heal_share_rule,
     "damage_step_default_filter": _check_filter_rule,
@@ -8386,6 +8591,7 @@ MAP_RESERVED_NAMES = frozenset({
     "colors", "cell", "preview", "ent_sight", "background", "border", "mode",
     "scene", "image", "color", "teamcolor", "resize", "layer", "autoupdate",
     "legend", "coords", "pan", "center", "new", "list", "delete", "rename",
+    "remove", "del", "drop", "rm",
     "copy", "use", "var", "fog", "unseen", "attach", "detach", "void",
     "shape", "raycast", "random", "ground"})
 
@@ -10687,6 +10893,7 @@ TAG_FIELD_KEYS = frozenset({
     "tags", "inner_tags", "exclude_inherited_tags", "action_tags",
     "exclude_inherited_action_tags", GRANTS_UNIT_TAGS, "not_tags",
     "target_requires_tags", "target_refuses_tags",
+    "actor_requires_tags", "actor_refuses_tags",
     "forbids_actions_with_tag", "immune_to_actions_with_tag",
     STATUS_UNIT_TAG_BLOCK})
 _TAG_TOKEN_KEYS = frozenset({"removes", "blocked_by", "status_immune",
@@ -11851,6 +12058,14 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
                 "per-unit (`each`) watcher's units and every watcher units "
                 "hold counted together (~1 ms each); past it the rest keep "
                 "their state until the next command, with a warning.",
+    },
+    "selector_formula_checks": {
+        "default": 2000, "min": 1, "max": 1000000,
+        "desc": "How many units (or corpses) one selector's `where:` "
+                "formula (#552) may read through the formula engine (~1 ms "
+                "each; read only after every other word of the selector "
+                "matched). Past it the query is refused, naming this limit: "
+                "narrow it with other words first.",
     },
     "look_condition_reads": {
         "default": 2000, "min": 0, "max": 1000000,
@@ -13749,7 +13964,7 @@ class Entity:
         removing one raises VTTError, since the engine assumes they always
         exist (a missing hp breaks combat math). This is the chokepoint behind
         the `var_del` / `var_clear` / `item_consume` formula primitives (whose
-        delete paths all route here) and the `!ent delete_var` command, so the
+        delete paths all route here) and the `!ent unset_var` command, so the
         protection is uniform. The vital-var property setters (max_hp /
         initiative = None) pass allow_protected=True for an intentional unset.
 
@@ -25025,6 +25240,43 @@ class Match:
         exchange it opened), None when no window is open."""
         return self.reaction_stack[-1] if self.reaction_stack else None
 
+    def acts_on_turn(self, eid: str) -> bool:
+        """Whether unit `eid` may act as on its own turn now (#308): no
+        turn has begun yet, or it holds the turn (an extra turn too), or
+        the turn's unit is its body (a body part acts on its body's turn)
+        or its vehicle, or rides it (a vehicle acts on its riders'
+        turns)."""
+        if self.turns_elapsed == 0:
+            return True
+        cur = self.current_entity_id()
+        if cur is None:
+            return False
+
+        def up(uid: str) -> Set[str]:
+            # The unit, the bodies it belongs to and the vehicles it rides.
+            seen: Set[str] = set()
+            todo = [uid]
+            while todo:
+                u = todo.pop()
+                if u in seen or u not in self.entities:
+                    continue
+                seen.add(u)
+                e = self.entities[u]
+                todo += [x for x in (e.part_of, e.mounted_on) if x]
+            return seen
+
+        if cur in up(eid):
+            return True
+        # A vehicle on a rider's turn.
+        c = self.entities.get(cur)
+        seen: Set[str] = set()
+        while c is not None and c.mounted_on and c.id not in seen:
+            seen.add(c.id)
+            if c.mounted_on == eid:
+                return True
+            c = self.entities.get(c.mounted_on)
+        return False
+
     def current_entity_id(self) -> Optional[str]:
         """The unit whose turn it is: during an extra turn (#224) the unit
         taking it (None once it left), else the unit at active_index."""
@@ -30837,9 +31089,9 @@ class Match:
             # packet's kill credit is kept for that later check.
             if entity_id not in self._dying_ids \
                     and entity_id in self.entities:
-                credit = PACKET_KILLER.get()
-                if credit is not None and credit[0] != self.id:
-                    credit = None
+                killer, source = self.kill_credit(entity_id)
+                credit = ((self.id, entity_id, killer, source)
+                          if killer or source else None)
                 if credit is not None or entity_id not in self._death_recheck:
                     self._death_recheck[entity_id] = credit
             return []
@@ -30932,21 +31184,83 @@ class Match:
         src = inst.get(STATUS_SOURCE_KEY) if isinstance(inst, dict) else None
         return src if isinstance(src, str) and src in self.entities else None
 
-    def packet_killer(self, eid: str) -> Optional[str]:
-        """The dealer of the damage packet whose death check is running,
-        when `eid` is its target or of its target's body (a vital part
-        taking the body with it): on_death's `killer` (#25). None
+    def kill_credit(self, eid: str) -> Tuple[Optional[str], Optional[str]]:
+        """(killer, cause) of a death of `eid` now: the dealer and source
+        of the damage packet whose death check is running, when `eid` is
+        its target or of its target's body (a vital part taking the body
+        with it; #25, #515); else, inside an action's programs, the acting
+        unit and the action (#515: a body's own hp write kills as kill()
+        does), never crediting a unit with its own death. (None, None)
         otherwise."""
         cur = PACKET_KILLER.get()
-        if cur is None or cur[0] != self.id or cur[2] is None:
-            return None
-        if eid == cur[1]:
-            return cur[2]
-        e, t = self.entities.get(eid), self.entities.get(cur[1])
-        if e is not None and t is not None and \
-                self.body_root(e).id == self.body_root(t).id:
-            return cur[2]
-        return None
+        if cur is not None and cur[0] == self.id:
+            hit = eid == cur[1]
+            if not hit:
+                e, t = self.entities.get(eid), self.entities.get(cur[1])
+                hit = (e is not None and t is not None and
+                       self.body_root(e).id == self.body_root(t).id)
+            if hit:
+                # The dealer may have died since (a chain of deaths
+                # drained later): it is still the killer, named by its
+                # corpse.
+                killer = cur[2]
+                source = cur[3] if len(cur) > 3 else None
+                return killer, (source if isinstance(source, str)
+                                and source else None)
+        from action import ACTION_ORIGIN as _ORIGIN
+        origin = _ORIGIN.get()
+        if origin and origin[0] != eid and origin[0] in self.entities:
+            return origin[0], f"action:{origin[1]}"
+        return None, None
+
+    def packet_killer(self, eid: str) -> Optional[str]:
+        """on_death's `killer`: kill_credit's unit."""
+        return self.kill_credit(eid)[0]
+
+    def cause_label(self, source: Optional[str]) -> str:
+        """A packet source as a death line names it (#515): a status's or
+        an action's name, a zone's name, a tile's template (else `the tile
+        at (x,y)`), any other text as given; "" for none and for a host's
+        command (`command`)."""
+        if not isinstance(source, str) or source in ("", "command",
+                                                     "explain"):
+            # A host's `!ent damage` names no cause.
+            return ""
+        kind, _, rest = source.partition(":")
+        if kind == "status" and rest:
+            return rest
+        if kind == "action" and rest:
+            return rest.rsplit(".", 1)[-1]
+        if kind == "zone" and rest:
+            return rest
+        if kind == "tile" and rest:
+            bits = rest.split(",")
+            try:
+                x, y = int(bits[0]), int(bits[1])
+            except (ValueError, IndexError):
+                return source
+            mp = self.maps.get(bits[2]) if len(bits) > 2 else None
+            if mp is None and len(self.maps) == 1:
+                mp = next(iter(self.maps.values()))
+            tpl = (self.tile_template_for(x, y, mp) if mp is not None
+                   else None)
+            name = getattr(tpl, "name", None)
+            return name if name else f"the tile at ({x},{y})"
+        return source
+
+    def death_line_extra(self, eid: str) -> Dict[str, Any]:
+        """The #515 placeholders of a death line for unit `eid`: {killer}
+        (a name marker, each view reads the name it may see), {cause}
+        (cause_label) and {killed_by} (`Hero's fireball`, `burn`,
+        `Hero`); empty when nothing is known."""
+        killer, source = self.kill_credit(eid)
+        if killer == eid:
+            killer = None
+        cause = self.cause_label(source)
+        name = self.say_name(killer) if killer else ""
+        killed_by = (f"{name}'s {cause}" if name and cause
+                     else name or cause)
+        return {"killer": name, "cause": cause, "killed_by": killed_by}
 
     def _process_death(self, entity_id: str) -> List[str]:
         """Run the death pipeline for `entity_id` (_process_death_one), then,
@@ -31040,12 +31354,14 @@ class Match:
         # between the two (a stack overflow in the copy above) left the
         # guard up, and no unit of the match could die until a restart.
         lost_pairs: List[Tuple[str, str]] = []
-        killer = self.packet_killer(entity_id)
+        killer, cause_src = self.kill_credit(entity_id)
+        line_extra = self.death_line_extra(entity_id)
         self._death_processing += 1
         self._dying_ids.add(entity_id)
         try:
             log = self.fire_hook("on_death", target_ids=[entity_id],
-                                 extras={"killer": killer})
+                                 extras={"killer": killer,
+                                         "death_cause": cause_src})
             # Re-check entity still exists — a paranoid on_death passive
             # could have already removed the entity, in which case the
             # corpse/delete step has nothing to do.
@@ -31053,7 +31369,8 @@ class Match:
                 self.log_event("death", entity=entity_id, name=dead_name,
                                x=dead_x, y=dead_y)
                 self._announce("death_message_format", entity_id, dead_name,
-                               dead_x, dead_y, dead_vars, map_name=dead_map)
+                               dead_x, dead_y, dead_vars, map_name=dead_map,
+                               extra=line_extra)
                 return log
             result = self._effective_death_result(e)
             # What a zone held on the body goes with its life (#136): the
@@ -31094,7 +31411,8 @@ class Match:
             self.log_event("death", entity=entity_id, name=dead_name,
                            x=dead_x, y=dead_y)
             self._announce("death_message_format", entity_id, dead_name,
-                           dead_x, dead_y, dead_vars, map_name=dead_map)
+                           dead_x, dead_y, dead_vars, map_name=dead_map,
+                           extra=line_extra)
         finally:
             self._death_processing = max(0, self._death_processing - 1)
             self._dying_ids.discard(entity_id)
@@ -31117,23 +31435,29 @@ class Match:
                 and self.entities.get(entity_id) is not e:
             log.extend(self.fire_hook(
                 "on_kill", target_ids=[killer],
-                extras={"victim": entity_id, "killer": killer}))
+                extras={"victim": entity_id, "killer": killer,
+                        "death_cause": cause_src}))
         return log
 
     _MSG_FMT_RE = re.compile(r"\{([\w.]+)\}")
-    _MSG_COND_RE = re.compile(r"\{\?([\w.]+)\?\}(.*?)\{/\?\}", re.DOTALL)
+    # The innermost `{?key?}...{/?}` first (its text holds no other
+    # opening), so conditionals nest: `{?cause?} ({?killer?}...{/?}){/?}`.
+    _MSG_COND_RE = re.compile(
+        r"\{\?([\w.]+)\?\}((?:(?!\{\?[\w.]+\?\}).)*?)\{/\?\}", re.DOTALL)
 
     def _announce(self, rule: str, eid: str, name: str, x: Any, y: Any,
                   unit_vars: Dict[str, Any], part_of: str = "",
-                  map_name: Optional[str] = None) -> None:
+                  map_name: Optional[str] = None,
+                  extra: Optional[Dict[str, Any]] = None) -> None:
         """Show the `rule` line (death_message_format /
         revive_message_format) for unit `eid`, tagged for the channel-view
-        filter, through surface_log (the running command shows it last)."""
+        filter, through surface_log (the running command shows it last).
+        `extra`: placeholders beyond the unit's (a death's #515 ones)."""
         fmt = str(self.rules.get(rule, "") or "")
         if not fmt:
             return
         text = self.render_unit_message(fmt, eid, name, x, y, unit_vars,
-                                        part_of=part_of)
+                                        part_of=part_of, extra=extra)
         self.surface_log([f"{UNIT_LINE_TAG}{self.id}|{eid}|{x}|{y}|"
                           f"{map_name or ''}{UNIT_LINE_TAG}{text}"])
 
@@ -31168,6 +31492,10 @@ class Match:
                 None if team in (None, "") else str(team))
 
         def look(key: str) -> Tuple[bool, Any]:
+            if key in extra:
+                # A flat dotted key (`effective.hp`, #586) beside a text
+                # under its head.
+                return True, extra[key]
             if key in fixed:
                 if key == "team" and hidden(team_var):
                     return True, private_text
@@ -31269,7 +31597,8 @@ class Match:
         origin = _ORIGIN.get()
         if (held is None or held[0] != self.id) and origin \
                 and origin[0] != eid and origin[0] in self.entities:
-            credit_tok = PACKET_KILLER.set((self.id, eid, origin[0]))
+            credit_tok = PACKET_KILLER.set((self.id, eid, origin[0],
+                                            f"action:{origin[1]}"))
         try:
             return self._kill_entity(eid, before)
         finally:
@@ -31486,9 +31815,12 @@ class Match:
         self.log_event("part_destroyed", entity=p.id, name=p.name,
                        part_of=p.part_of or "")
         self._announce("death_message_format", p.id, p.name, p.x, p.y,
-                       p.vars, part_of=p.part_of or "", map_name=p.map)
+                       p.vars, part_of=p.part_of or "", map_name=p.map,
+                       extra=self.death_line_extra(p.id))
+        killer, cause_src = self.kill_credit(p.id)
         log = self.fire_hook("on_death", target_ids=[p.id],
-                             extras={"killer": self.packet_killer(p.id)})
+                             extras={"killer": killer,
+                                     "death_cause": cause_src})
         # A destroyed limb that carries riders: the mount-death rules, as
         # for any vehicle's death (keep leaves them aboard the dead limb).
         if p.id in self.entities and self.vehicle_riders(p.id):
@@ -31510,7 +31842,8 @@ class Match:
                     "on_part_destroyed", target_ids=[root.id],
                     extras={"destroyed_part": p.id,
                             "part_parent": p.part_of,
-                            "killer": self.packet_killer(p.id)}))
+                            "killer": killer,
+                            "death_cause": cause_src}))
         # A destroyed limb LINGERS attached (it doesn't route through
         # Entity.remove), so resolve its anchored auras here too — same
         # delete/freeze/suspend rule as any anchor loss. Idempotent if a
@@ -37453,6 +37786,43 @@ class Match:
     # the validation walks each entity step-by-step so per-step hooks
     # could be added here later without restructuring.
     @_move_kind("walk")
+    def _group_movers(self, group_name: str, members: List[str],
+                      verb: str) -> List[str]:
+        """The members of a group move or teleport that move themselves:
+        riders left out per mount_group_move_mode ('skip': their vehicle
+        carries them; 'abort': the whole move is refused), and a glued or
+        region body part left out when its body is a member too (the body
+        carries it), refused when it isn't."""
+        # Mounts: a member riding a vehicle has its position controlled by
+        # the vehicle, not the group, so it must not be force-moved here.
+        mounted = [eid for eid in members if self.entities[eid].is_mounted]
+        if mounted:
+            mode = str(self.rules.get("mount_group_move_mode", "skip"))
+            if mode == "abort":
+                raise VTTError(
+                    f"Group '{group_name}' {verb} aborted: member(s) "
+                    f"{', '.join(repr(e) for e in mounted)} are riding a "
+                    f"vehicle (dismount first, or set "
+                    f"mount_group_move_mode=skip)."
+                )
+            skip = set(mounted)
+            members = [eid for eid in members if eid not in skip]
+        sitting = [eid for eid in members
+                   if self.entities[eid].is_part
+                   and not self.entities[eid].is_located_part]
+        if sitting:
+            roots = {eid: self.body_root(self.entities[eid]).id
+                     for eid in sitting}
+            alone = [eid for eid in sitting if roots[eid] not in members]
+            if alone:
+                raise VTTError(
+                    f"Group '{group_name}' {verb} refused: "
+                    + ", ".join(f"`{eid}` is a body part sitting on "
+                                f"`{roots[eid]}`'s body" for eid in alone)
+                    + " (move the body, or `!part locate` the part first).")
+            members = [eid for eid in members if eid not in roots]
+        return members
+
     def move_group_dirs(
         self, group_name: str, moves: List[Tuple[str, int]],
         *, fire_hooks: bool = True,
@@ -37476,47 +37846,10 @@ class Match:
         members = self.group_members(group_name)
         if not members:
             raise NotFound(f"Group '{group_name}' has no members to move.")
-        # Mounts: a member riding a vehicle has its position controlled by the
-        # vehicle, not the group, so it must not be force-moved here (the
-        # group path hand-rolls move_to and would otherwise desync the rider
-        # off its mount). Per mount_group_move_mode: 'abort' refuses the whole
-        # move; 'skip' (default) drops the riders (they stay aboard — and if
-        # their vehicle is itself a group member it carries them normally).
-        mounted = [eid for eid in members if self.entities[eid].is_mounted]
-        if mounted:
-            mode = str(self.rules.get("mount_group_move_mode", "skip"))
-            if mode == "abort":
-                raise VTTError(
-                    f"Group '{group_name}' move aborted: member(s) "
-                    f"{', '.join(repr(e) for e in mounted)} are riding a "
-                    f"vehicle (dismount first, or set "
-                    f"mount_group_move_mode=skip)."
-                )
-            skip = set(mounted)
-            members = [eid for eid in members if eid not in skip]
-            if not members:
-                total = sum(max(1, int(n)) for _, n in moves)
-                return 0, total, []
-        # A glued or region body part moves only with its body: left out
-        # when its body is in the group too (the body carries it), else
-        # refused as a single move of it is.
-        sitting = [eid for eid in members
-                   if self.entities[eid].is_part
-                   and not self.entities[eid].is_located_part]
-        if sitting:
-            roots = {eid: self.body_root(self.entities[eid]).id
-                     for eid in sitting}
-            alone = [eid for eid in sitting if roots[eid] not in members]
-            if alone:
-                raise VTTError(
-                    f"Group '{group_name}' move refused: "
-                    + ", ".join(f"`{eid}` is a body part sitting on "
-                                f"`{roots[eid]}`'s body" for eid in alone)
-                    + " (move the body, or `!part locate` the part first).")
-            members = [eid for eid in members if eid not in roots]
-            if not members:
-                total = sum(max(1, int(n)) for _, n in moves)
-                return 0, total, []
+        members = self._group_movers(group_name, members, "move")
+        if not members:
+            total = sum(max(1, int(n)) for _, n in moves)
+            return 0, total, []
         allow_diag_move = bool(self.rules.get("allow_diagonal_movement", False))
         allow_diag_face = bool(self.rules.get("allow_diagonal_facing", False))
         member_set = set(members)
@@ -37646,6 +37979,234 @@ class Match:
                 ))
         total_steps = sum(max(1, int(n)) for _, n in moves)
         return len(members), total_steps, log
+
+    # ---- group teleport in formation (#604) -------------------------------
+    @_move_kind("tp")
+    def teleport_group(self, group_name: str, x: int, y: int,
+                       map_name: Optional[str] = None,
+                       near: Optional[int] = None, *,
+                       fire_hooks: bool = True,
+                       cell_limit: Optional[int] = None
+                       ) -> Tuple[List[Tuple[str, int, int]], Tuple[int, int],
+                                  List[str]]:
+        """Teleport group `group_name` keeping its shape (#604): the top-left
+        corner of the box around the members' bodies lands on (x, y) of map
+        `map_name` (None: the members' own map) and every member keeps its
+        offset from it. Riders and sitting body parts as for a group walk
+        (_group_movers); a snake segment or a part another member carries
+        goes with it. All or nothing: every member must land on the map,
+        clear of units that stay (members ignore each other's cells) and
+        not tp-blocked; refused naming each member that doesn't fit and why.
+        With `near`, the nearest corner within that many cells where the
+        whole formation fits (ties by row, then column). Hooks fire per
+        member in group order as for single teleports (another map:
+        move_to_map); a hook that leaves no room for a later member rolls
+        the whole teleport back. Returns ([(id, x, y)] of the moved
+        members, the corner used, log)."""
+        members = self.group_members(group_name)
+        if not members:
+            raise NotFound(f"Group '{group_name}' has no members to move.")
+        members = self._group_movers(group_name, members, "teleport")
+        if not members:
+            return [], (x, y), []
+        maps = {self.entities[eid].map for eid in members}
+        if len(maps) > 1:
+            by_map: Dict[str, List[str]] = {}
+            for eid in members:
+                by_map.setdefault(self.entities[eid].map, []).append(eid)
+            raise VTTError(
+                f"Group '{group_name}' teleport refused: its members stand on "
+                f"{len(by_map)} maps ("
+                + "; ".join(f"`{mn}`: " + ", ".join(f"`{i}`" for i in ids)
+                            for mn, ids in sorted(by_map.items()))
+                + "), so the formation has no one shape.")
+        src = self.get_map(next(iter(maps)))
+        dest = src if map_name is None else self.get_map(map_name)
+        cross = dest is not src
+        member_set = set(members)
+        # Members another member carries move with it: a snake's segments
+        # (re-laid behind the head); on another map, the whole carried body.
+        carried_by: Dict[str, str] = {}
+        for eid in members:
+            e = self.entities[eid]
+            for u in self.carried_body(e)[1:]:
+                if u.id in member_set and u.id not in carried_by and (
+                        cross or u.vars.get("__segment")):
+                    carried_by[u.id] = eid
+        movers = [eid for eid in members if eid not in carried_by]
+        if cross:
+            alone = [eid for eid in movers if self.entities[eid].part_of]
+            if alone:
+                raise VTTError(
+                    f"Group '{group_name}' teleport refused: "
+                    + ", ".join(
+                        f"`{eid}` is a body part of "
+                        f"`{self.body_root(self.entities[eid]).id}`"
+                        for eid in alone)
+                    + "; a body goes to another map whole (add the body to "
+                      "the group).")
+        cells_now = {eid: self.entity_cells(self.entities[eid])
+                     for eid in movers}
+        bx = min(c[0] for cs in cells_now.values() for c in cs)
+        by = min(c[1] for cs in cells_now.values() for c in cs)
+        offsets = {eid: (self.entities[eid].x - bx, self.entities[eid].y - by)
+                   for eid in movers}
+        # What moves: the movers' bodies, but on the same map a located part
+        # stays where it stands (a teleport leaves it), so it still counts
+        # as in the way unless it is a member itself.
+        moving: Set[str] = set(member_set)
+        for eid in movers:
+            for u in self.carried_body(self.entities[eid]):
+                if cross or not (u.vars.get("__part_located")
+                                 and not u.vars.get("__segment")):
+                    moving.add(u.id)
+        ignore = tuple(sorted(moving))
+        checked = [0]
+
+        def problems(cx0: int, cy0: int, first_only: bool) -> List[str]:
+            out: List[str] = []
+            for eid in movers:
+                e = self.entities[eid]
+                ox, oy = offsets[eid]
+                ax, ay = cx0 + ox, cy0 + oy
+                body = [(e, ax, ay)]
+                if cross:
+                    body += [(p, ax + p.x - e.x, ay + p.y - e.y)
+                             for p in self.carried_body(e)[1:]
+                             if p.vars.get("__part_located")
+                             and not p.vars.get("__segment")
+                             and not p.is_mounted]
+                why = None
+                for u, ux, uy in body:
+                    cells = self.entity_cells(u, ux, uy)
+                    checked[0] += len(cells)
+                    if cell_limit is not None and checked[0] > cell_limit:
+                        raise VTTError(
+                            f"teleporting group '{group_name}' would test "
+                            f"more than {cell_limit} cells "
+                            f"(formula_cell_limit); give a smaller near=.")
+                    who = "" if u is e else f"its part `{u.id}` "
+                    for cx, cy in cells:
+                        if not dest.in_bounds(cx, cy):
+                            why = (f"{who}({cx},{cy}) "
+                                   f"{dest.off_text(cx, cy)}")
+                            break
+                        if not u.is_cell_stackable:
+                            occ = self.cell_occupant(cx, cy, ignore, dest)
+                            if occ is not None:
+                                why = (f"{who}({cx},{cy}) is "
+                                       f"{self.occupied_text(occ)}")
+                                break
+                        if self._check_block(u.id, cx, cy, "tp", dest):
+                            why = f"{who}({cx},{cy}) blocks it"
+                            break
+                    if why:
+                        break
+                if why is None and cross:
+                    for head in [u for u in self.carried_body(e)
+                                 if self.snake_segments(u.id)]:
+                        hx, hy = ax + head.x - e.x, ay + head.y - e.y
+                        lost = [sg.id for sg, spot in self._snake_layout(
+                            head, dest, hx, hy, ignore) if spot is None]
+                        if lost:
+                            why = ("no room for segment(s) "
+                                   + ", ".join(f"`{i}`" for i in lost))
+                            break
+                if why:
+                    out.append(f"`{eid}` at ({ax},{ay}): {why}")
+                    if first_only:
+                        return out
+            return out
+
+        corner = (x, y)
+        bad = problems(x, y, False)
+        if bad and near:
+            found = None
+            best: Optional[Tuple[float, int, int]] = None
+            for r in self._ring_radii(x, y, max(0, int(near)), dest):
+                if r == 0:
+                    continue
+                for gx, gy in self._ring_cells(x, y, r, dest):
+                    key = ((gx - x) ** 2 + (gy - y) ** 2, gy, gx)
+                    if best is not None and key >= best:
+                        continue
+                    if not problems(gx, gy, True):
+                        best = key
+                if best is not None and (r + 0.5) ** 2 > best[0]:
+                    break
+            if best is not None:
+                found = (best[2], best[1])
+            if found is None:
+                raise Occupied(
+                    f"Group '{group_name}' teleport refused: the formation "
+                    f"fits nowhere within {near} cell(s) of ({x},{y}) on map "
+                    f"`{dest.name}`; at ({x},{y}): " + "; ".join(bad) + ".")
+            corner, bad = found, []
+        if bad:
+            raise Occupied(
+                f"Group '{group_name}' teleport refused, nobody moved: "
+                + "; ".join(bad) + ".")
+        pre = self.to_dict(include_history=False)
+        hist = self.history.mark()
+        log: List[str] = []
+        moved: List[Tuple[str, int, int]] = []
+        try:
+            for eid in movers:
+                e = self.entities.get(eid)
+                if e is None:
+                    continue          # an earlier member's hook removed it
+                ax, ay = corner[0] + offsets[eid][0], \
+                    corner[1] + offsets[eid][1]
+                if cross:
+                    log.extend(self.move_to_map(e, ax, ay, dest.name,
+                                                fire_hooks=fire_hooks))
+                else:
+                    log.extend(self._group_tp_one(e, ax, ay, dest, ignore,
+                                                  fire_hooks))
+                if eid in self.entities:
+                    moved.append((eid, ax, ay))
+        except VTTError as ex:
+            from action import _rollback_match
+            _rollback_match(self, None, pre)
+            self.history.rewind(hist)
+            raise VTTError(
+                f"Group '{group_name}' teleport undone: a hook on the way "
+                f"left no room ({ex}).")
+        return moved, corner, log
+
+    def _group_tp_one(self, e: "Entity", x: int, y: int, mp: "Map",
+                      ignore: Tuple[str, ...], fire_hooks: bool) -> List[str]:
+        """One member of a group teleport on its own map (Entity.tp's hook
+        order), its landing checked again against the units that stay: an
+        earlier member's hook may have put one there."""
+        for cx, cy in self.entity_cells(e, x, y):
+            if not mp.in_bounds(cx, cy):
+                raise OutOfBounds(f"({cx},{cy}) {mp.off_text(cx, cy)}")
+            if not e.is_cell_stackable:
+                occ = self.cell_occupant(cx, cy, ignore, mp)
+                if occ is not None:
+                    raise Occupied(f"`{e.id}` would land on ({cx},{cy}), "
+                                   f"{self.occupied_text(occ)}")
+        log: List[str] = []
+        old_x, old_y = e.x, e.y
+        old_cells = self.entity_cells(e, old_x, old_y)
+        new_cells = self.entity_cells(e, x, y)
+        if (old_x, old_y) == (x, y):
+            return log
+        if fire_hooks:
+            log.extend(self.fire_footprint_tile_exit(e.id, old_cells, new_cells))
+            log.extend(self.fire_footprint_zone_exit(e.id, old_cells, new_cells))
+            if e.id not in self.entities:
+                return log
+        e.move_to(x, y)
+        if fire_hooks:
+            log.extend(self.fire_footprint_tile_enter(e.id, old_cells, new_cells))
+            log.extend(self.fire_footprint_tile_stop(e.id, new_cells))
+            log.extend(self.fire_footprint_zone_enter(e.id, old_cells,
+                                                      new_cells, True))
+            if e.id in self.entities:
+                log.extend(self.fire_entity_moved(e.id, old_x, old_y, x, y))
+        return log
 
     def _surface_mark(self) -> Tuple[Optional[List[str]], int]:
         """Where surface_log puts lines now (the action buffer, else the

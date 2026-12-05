@@ -23,6 +23,7 @@ from logic import (TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_K
 from logic import STATUS_DURATION_MODES, STATUS_TICK_WHENS, STATUS_LAYERS_KEY, status_layers_of, TRANSFORM_STATUS_FLAGS, STATUS_SOURCE_LOST_MODES, SOURCE_TICK_WHENS, TRANSFORM_MODE_KEY, glyph_problem
 from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY_FOLDER_DEPTH,
                    folder_within)
+from logic import VIEW_PIECE_RE, GROUP_PIECE_RE, join_group_pieces
 from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
@@ -226,7 +227,7 @@ def require_target_host(ctx: "ReplyContext", m: "Match", action: str,
     `m` — the match a command NAMES, which may differ from the channel's
     active match the access gate checked. Without this, any player could
     `!match use <id>` a fogged match of their server for an omniscient view,
-    and `!match delete <id>` / `!ent copy <id> <dest>` reached any match of
+    and `!match remove <id>` / `!ent copy <id> <dest>` reached any match of
     the server.
 
     Same no-op conditions as the gate: a single-operator surface
@@ -347,7 +348,7 @@ ELEVATED_ARGS: Dict[str, frozenset] = {
     # camera state — harmless, so they stay player-available.)
     "map": frozenset({"full", "resize", "color", "teamcolor", "layer",
                       "legend", "autoupdate", "background", "border", "mode",
-                      "coords", "new", "delete", "rename", "copy", "use",
+                      "coords", "new", "remove", "rename", "copy", "use",
                       "var", "unseen", "attach", "detach", "void", "shape",
                       "raycast", "random", "ground"}),
     "list": frozenset({"full", "autoupdate"}),
@@ -504,10 +505,10 @@ _LIBRARY_EDITS = {
     "match": ("host", frozenset({"new"})),
     "template": ("templates", frozenset({
         "save", "import", "set", "unset", "part", "rename", "copy",
-        "delete", "restore", "private", "tags", "notes", "move",
+        "remove", "restore", "private", "tags", "notes", "move",
         "folder", "path", "arg", "on_give", "on_spawn"})),
     "prefab": ("prefabs", frozenset({
-        "save", "import", "rename", "copy", "delete", "restore", "tags",
+        "save", "import", "rename", "copy", "remove", "restore", "tags",
         "move", "folder"})),
 }
 
@@ -841,6 +842,7 @@ class CommandRegistry:
         if isinstance(name, str) and len(name) > 1 and name.startswith("!"):
             name = name.lstrip("!") or name
         name, args = self._resolve_alias(name, args, mgr, ctx)
+        args = _canonical_sub(name, args)
         h = self._handlers.get(name)
         if not h:
             await ctx.send(self._unknown_command_message(name, mgr, ctx))
@@ -870,6 +872,10 @@ class CommandRegistry:
             if refusal:
                 await ctx.send(refusal)
                 return
+        args, slot_err = _slot_keywords(self, name, args)
+        if slot_err:
+            await ctx.send(slot_err)
+            return
         stray = _stray_words_error(self, name, _usage_args(name, args, mgr, ctx))
         if stray:
             await ctx.send(stray)
@@ -1354,6 +1360,7 @@ class CommandRegistry:
         typed = name
         typed_args = list(args)
         name, args = self._resolve_alias(name, args, mgr, ctx)
+        args = _canonical_sub(name, args)
         if name == "server" and typed.lower() != "server":
             await ctx.send(_SERVER_TYPED_ONLY)
             return
@@ -1369,8 +1376,23 @@ class CommandRegistry:
             await ctx.send(self._unknown_command_message(name, mgr, ctx))
             return
 
-        stray = _stray_words_error(self, name, _usage_args(name, args, mgr, ctx))
+        args, slot_err = _slot_keywords(self, name, args)
+        if slot_err:
+            await ctx.send(slot_err)
+            return
+        uargs = _usage_args(name, args, mgr, ctx)
+        stray, reorder = _stray_check(self, name, uargs)
         if stray:
+            asker = getattr(ctx, "offer_suggestions", None)
+            if (reorder and uargs is args and asker is not None
+                    and _RUN_DEPTH.get() <= 1 and APPROVED_BY.get() is None):
+                # #562: the typed words in the order a form takes them,
+                # offered as a pick that runs it.
+                await ctx.send(stray.split(" Did you mean ")[0])
+                shown = f"!{name} {' '.join(reorder)}"
+                await asker(f"💡 Did you mean `{shown}`?", name,
+                            [(shown, reorder)])
+                return
             await ctx.send(stray)
             return
 
@@ -1889,7 +1911,7 @@ _JOURNAL_STATE_ROOTS = frozenset({"undo", "history", "run"})
 # deleting another match drops it from this one's links), a resume runs
 # the commands held while paused.
 _JOURNAL_STATE_SUBS = frozenset({("ent", "transfer"), ("match", "resume"),
-                                 ("match", "link"), ("match", "delete")})
+                                 ("match", "link"), ("match", "remove")})
 # Set by a line of the running command (a batch / macro / foreach line, an
 # action's cmd()) that is one of those: the command is journaled as its
 # state too, since replaying it would redo that line without its context.
@@ -3241,10 +3263,222 @@ def _usage_args(name: str, args: List[str], mgr: Any, ctx: Any) -> List[str]:
     return args
 
 
+# #597: a word typed under one command that another command does, named
+# in the refusal of the unknown subcommand ((root, word) -> the pointer).
+_CROSS_REFS: Dict[Tuple[str, str], str] = {
+    ("status", "remove"): ("to take a status off a unit: `!ent status <id> "
+                           "remove <name>`, or `!status dispel <eid> "
+                           "<token>`"),
+    ("status", "add"): ("to give a unit a status: `!status apply <eid> "
+                        "<name> [level] [duration]`"),
+    ("status", "set"): ("to write a field of a status a unit holds: `!ent "
+                        "status <id> set <name> <path> <value>`"),
+    ("status", "clear"): ("to take every status off a unit: `!ent status "
+                          "<id> clear`"),
+    ("status", "get"): "to read a unit's status: `!ent status <id> info <name>`",
+    ("ent", "teleport"): "to move a unit to a cell: `!ent tp <id> <x> <y>`",
+    ("ent", "attack"): "to use an action: `!action <id> <name> [target]`",
+    ("ent", "use"): "to use an action: `!action <id> <name> [target]`",
+    ("ent", "new"): "to add a unit: `!ent add <id> <name> <hp> <x> <y>`",
+    ("ent", "create"): "to add a unit: `!ent add <id> <name> <hp> <x> <y>`",
+    ("ent", "spawn"): ("to spawn a template: `!template spawn <name> <x> "
+                       "<y>`"),
+    ("turn", "end"): "to end the turn: `!turn next`",
+    ("turn", "skip"): "to end the turn: `!turn next`",
+    ("map", "add"): "to add a map: `!map new <name> <w> <h>`",
+    ("match", "create"): ("to make a match: `!match new <id> <name> <w> "
+                          "<h>`"),
+}
+
+
+def _form_literals(tail: str) -> List[str]:
+    """The top-level literal words of a usage form (`def glyph <name> ...`
+    gives def, glyph)."""
+    return [t.lower() for t in _usage_tokens(tail)
+            if t[0] not in "[<" and not _is_option_group(t)
+            and not _is_variadic(t)]
+
+
+def _rank_forms(tails: List[str], words: List[str]) -> List[str]:
+    """#562: the one or two usage forms closest to the typed words: the
+    most literal words of the form typed, then a form the words fit."""
+    typed = {w.lower() for w in words}
+    scored = []
+    for i, t in enumerate(tails):
+        hits = sum(1 for lit in _form_literals(t) if lit in typed)
+        fits = _usage_reach([t], words, 0) >= len(words)
+        scored.append(((hits, fits), i, t))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: (-x[0][0], -int(x[0][1]), x[1]))
+    best = scored[0][0]
+    return [t for sc, _i, t in scored if sc == best][:2]
+
+
+def _reordered(tail: str, words: List[str]) -> Optional[List[str]]:
+    """#562: the typed words put in the order a usage form takes them,
+    when every literal word of the form was typed and the rest fill its
+    slots in order (`def crate glyph C` -> `def glyph crate C`); None when
+    no such reading exists or it is the order typed."""
+    toks = [t for t in _usage_tokens(tail) if not _is_option_group(t)]
+    pool = list(words)
+    for lit in _form_literals(tail):
+        idx = next((i for i, w in enumerate(pool) if w.lower() == lit), None)
+        if idx is None:
+            return None
+        pool.pop(idx)
+    out: List[str] = []
+    for t in toks:
+        if _is_variadic(t):
+            out += pool
+            pool = []
+        elif t[0] not in "[<":
+            out.append(t)
+        elif t.startswith("["):
+            inner = t[1:-1].strip()
+            if " " in inner or "|" in inner:
+                if pool:
+                    return None
+                continue
+            if pool:
+                out.append(pool.pop(0))
+        else:
+            if not pool:
+                return None
+            out.append(pool.pop(0))
+    if pool or [w.lower() for w in out] == [w.lower() for w in words]:
+        return None
+    if _usage_reach([tail], out, 0) < len(out):
+        return None
+    return out
+
+
+def _forms_text(name: str, tails: List[str], words: List[str],
+                total: int, path: str) -> str:
+    """The closest forms as the refusals show them, and a pointer to the
+    full help when more exist."""
+    best = _rank_forms(tails, words)
+    shown = " | ".join(f"!{name} {t}".strip() for t in best)
+    more = (f" (the closest of {total} forms; `!help {path}` lists all)"
+            if total > len(best) else "")
+    return f"`{shown}`{more}"
+
+
+_UNSET_ALIAS_MAP = {w: "unset" for w in ("del", "delete", "rm", "remove")}
+_REMOVE_ALIAS_MAP = {w: "remove" for w in ("del", "delete", "drop", "rm")}
+_DEF_DATA_ALIAS_MAP = {"del-data": "unset_data", "del_data": "unset_data",
+                       "del-hook": "remove_hook", "del_hook": "remove_hook"}
+# #561: alias words deeper in a command: (root, the words before it, its
+# index in the args) -> alias -> canonical word.
+_NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
+    ("match", ("var",), 1, _UNSET_ALIAS_MAP),
+    ("map", ("var",), 1, _UNSET_ALIAS_MAP),
+    ("ent", ("status",), 2, {"del": "unset", "del-status": "remove",
+                             "delete": "remove", "rm": "remove"}),
+    ("tile", ("def",), 1, _DEF_DATA_ALIAS_MAP),
+    ("zone", ("def",), 1, _DEF_DATA_ALIAS_MAP),
+    ("system", ("tile",), 1, _DEF_DATA_ALIAS_MAP),
+    ("system", ("zone",), 1, _DEF_DATA_ALIAS_MAP),
+    ("status", ("level",), 3, {**_REMOVE_ALIAS_MAP, "del": "unset"}),
+    ("system", ("status", "level"), 5, {**_REMOVE_ALIAS_MAP, "del": "unset"}),
+    ("template", ("folder",), 1, _REMOVE_ALIAS_MAP),
+    ("prefab", ("folder",), 1, _REMOVE_ALIAS_MAP),
+    ("zone", ("cell",), 1, _REMOVE_ALIAS_MAP),
+    ("zone", ("hook",), 1, _REMOVE_ALIAS_MAP),
+    ("tile", ("hook",), 1, _REMOVE_ALIAS_MAP),
+    ("tile", ("def",), 1, _REMOVE_ALIAS_MAP),
+    ("zone", ("def",), 1, _REMOVE_ALIAS_MAP),
+] + [("system", (_lib,), 1, {**_REMOVE_ALIAS_MAP, **_DEF_DATA_ALIAS_MAP})
+     for _lib in ("alias", "tile", "func", "zone", "status", "watch",
+                  "table", "macro", "damage", "healing", "defpassive",
+                  "defvar", "clamp", "labels", "tags")]
+
+
+def _canonical_sub(name: str, args: List[str]) -> List[str]:
+    """`args` with an alias subcommand word replaced by its canonical one
+    (_SUB_ALIASES; #561: `!match delete` runs `!match remove`), and the
+    alias words deeper in (_NESTED_ALIASES: `!map var del` runs `!map var
+    unset`), so the handlers, the access tables and the usage strings
+    read one word."""
+    if not args:
+        return args
+    canon = _SUB_ALIASES.get((name, str(args[0]).lower()))
+    if canon is not None:
+        args = [canon] + list(args[1:])
+    for root, before, idx, table in _NESTED_ALIASES:
+        if (root == name and len(args) > idx
+                and [str(a).lower() for a in args[:len(before)]]
+                == list(before)):
+            word = table.get(str(args[idx]).lower())
+            if word is not None:
+                args = list(args)
+                args[idx] = word
+    return args
+
+
+def _unknown_sub_text(reg: "CommandRegistry", path: List[str],
+                      token: str) -> str:
+    """#597: the short refusal of a word that is no subcommand of `path`:
+    the closest subcommands by spelling with their usage, a pointer from
+    _CROSS_REFS when another command does it, and where the full help is
+    (the whole help page ran to fifty lines over several messages)."""
+    import difflib
+    root = path[0]
+    meta = reg._help.get(root) or {}
+    subs = meta.get("subs") or {}
+    t = str(token)
+    known: Dict[str, str] = {}
+    if len(path) == 1:
+        for sub_name, sm in subs.items():
+            forms = re.split(r"\s\|\s(?=!)", sm.get("usage") or "")
+            known[sub_name] = forms[0].strip() or f"!{root} {sub_name}"
+        for (r, alias), canon in _SUB_ALIASES.items():
+            if r == root and canon in known:
+                known.setdefault(alias, known[canon])
+    else:
+        sm = subs.get(path[1]) or {}
+        for tl in _usage_tails(sm.get("usage") or "", root):
+            toks = _usage_tokens(tl)
+            if len(toks) < 2:
+                continue
+            w = toks[1]
+            if w[0] not in "[<":
+                known.setdefault(w.lower(), f"!{root} {tl}")
+            elif re.fullmatch(r"<\w+(\|\w+)+>", w):
+                for c in w[1:-1].split("|"):
+                    known.setdefault(c.lower(), f"!{root} {tl}")
+    close = difflib.get_close_matches(t.lower(), list(known), n=3,
+                                      cutoff=0.6)
+    where = " ".join(path)
+    lines = [f"❌ `!{where} {t}` isn't a valid command: `{t}` is no "
+             f"`!{where}` subcommand."]
+    if close:
+        shown = []
+        for c in close:
+            form = known[c]
+            if len(form) > 120:
+                form = form[:117] + "..."
+            if form not in shown:
+                shown.append(form)
+        lines.append("Closest: " + ", ".join(f"`{f}`" for f in shown) + ".")
+    xref = _CROSS_REFS.get((root, t.lower())) if len(path) == 1 else None
+    if xref:
+        lines.append(f"💡 {xref[0].upper()}{xref[1:]}.")
+    lines.append(f"`!help {where}` lists all.")
+    return "\n".join(lines)
+
+
 def _stray_words_error(registry: "CommandRegistry", name: str,
                        args: List[str]) -> Optional[str]:
     """The refusal for positional words past the end of the command's
     usage, or None. `key=value` words are options (left to the handler)."""
+    return _stray_check(registry, name, args)[0]
+
+
+def _stray_check(registry: "CommandRegistry", name: str,
+                 args: List[str]) -> Tuple[Optional[str], Optional[List[str]]]:
+    """_stray_words_error with the reordered args it suggests (#562), or
+    None beside it."""
     meta = registry._help.get(name) or {}
     subs = meta.get("subs") or {}
     sub = args[0].lower() if args else None
@@ -3261,21 +3495,33 @@ def _stray_words_error(registry: "CommandRegistry", name: str,
         usage = meta.get("usage") or ""
     tails = _usage_tails(usage, name)
     if not tails:
-        return None
+        return None, None
     words = [w for w in args if not _OPTION_WORD.match(w)]
     if from_root and words:
         led = [t for t in tails if _leading_word(t) == words[0].lower()]
         if not led and not any(_leading_word(t) is None for t in tails):
-            return None          # an unknown subcommand: the handler says so
+            return None, None    # an unknown subcommand: the handler says so
     reach = _usage_reach(tails, words, 0)
     if reach >= len(words):
-        return None
+        return None, None
     extra = words[reach:]
     if words and any(_leading_word(t) == words[0].lower() for t in tails):
         tails = [t for t in tails if _leading_word(t) == words[0].lower()]
     elif from_root:
         tails = [t for t in tails if _leading_word(t) is None] or tails
-    shown = " | ".join(f"!{name} {t}".strip() for t in tails)
+    return _stray_refusal_parts(name, tails, words, args, extra, subs,
+                                from_root)
+
+
+def _stray_refusal_parts(name: str, tails: List[str], words: List[str],
+                         args: List[str], extra: List[str], subs: Any,
+                         from_root: bool
+                         ) -> Tuple[str, Optional[List[str]]]:
+    """The stray-word refusal (#562: only the closest forms, and the typed
+    words reordered when that fits a form) and the reordered args, or
+    None."""
+    path = name if from_root or not args else f"{name} {args[0].lower()}"
+    forms = _forms_text(name, tails, words, len(tails), path)
     hint = ""
     bare_takes_word = any(
         "<" in tok or tok[1:-1].lower() == args[0].lower()
@@ -3286,8 +3532,103 @@ def _stray_words_error(registry: "CommandRegistry", name: str,
         # `!map pna up`: more likely a mistyped subcommand than stray words.
         hint = (f" (`{args[0]}` isn't a `!{name}` subcommand either — see "
                 f"`!help {name}`)")
-    return (f"❌ Unexpected `{' '.join(extra)}` — usage: `{shown}`{hint}. "
-            f"Quote a value that contains spaces.")
+    reorder = None
+    for t in _rank_forms(tails, words):
+        reorder = _reordered(t, words)
+        if reorder:
+            break
+    opts = [a for a in args if _OPTION_WORD.match(a)]
+    did = ""
+    if reorder:
+        reorder = reorder + opts
+        did = f" Did you mean `!{name} {' '.join(reorder)}`?"
+    # #597: a word that names a subcommand but was probably meant for
+    # another command (`!status remove hero burn`) points there too.
+    xref = (_CROSS_REFS.get((name, args[0].lower()))
+            if args and not from_root else None)
+    tip = f"\n💡 {xref[0].upper()}{xref[1:]}." if xref and not reorder else ""
+    return (f"❌ Unexpected `{' '.join(extra)}` — usage: {forms}{hint}."
+            f"{did} Quote a value that contains spaces.{tip}", reorder)
+
+
+
+_SLOT_TOKEN = re.compile(r"\[([A-Za-z_]\w*)\]$")
+# Bracketed bare words of the usage strings that are literal flags, not
+# slots a `name=value` fills (#598).
+_FLAG_WORDS = frozenset({
+    "always", "compact", "confirm", "diff", "drop", "each", "expanded",
+    "face", "force", "free", "full", "list", "los", "move", "once",
+    "overwrite", "quiet", "reapply", "reset", "short", "strict", "trust",
+    "verbose", "dealt", "given", "side"})
+
+
+def _slot_keywords(registry: "CommandRegistry", name: str,
+                   args: List[str]) -> Tuple[List[str], Optional[str]]:
+    """#598: an optional positional slot of the usage (`[level]`) given as
+    `level=2` is moved into its place, so `!status apply gob burn level=2
+    duration=3` reads as `... burn 2 3`. Only a single-word optional slot of
+    the one form the typed words pick, never a key the form takes as an
+    option itself; a keyword whose earlier optional slots stay empty is
+    refused (its place would be unclear). (args, refusal)."""
+    kw = [a for a in args if _OPTION_WORD.match(a)]
+    if not kw:
+        return args, None
+    meta = registry._help.get(name) or {}
+    subs = meta.get("subs") or {}
+    sub = args[0].lower() if args else None
+    usage = None
+    if sub is not None:
+        canon = sub if sub in subs else _SUB_ALIASES.get((name, sub))
+        if canon in subs:
+            usage = (subs[canon].get("usage") or "").replace(
+                f"!{name} {canon}", f"!{name} {sub}", 1)
+    if usage is None:
+        usage = meta.get("usage") or ""
+    tails = _usage_tails(usage, name)
+    words = [w for w in args if not _OPTION_WORD.match(w)]
+    if words:
+        led = [t for t in tails if _leading_word(t) == words[0].lower()]
+        tails = led or [t for t in tails if _leading_word(t) is None]
+    if len(tails) != 1 or "|" in tails[0].split("[", 1)[0]:
+        return args, None
+    toks = _usage_tokens(tails[0])
+    positional = [t for t in toks if not _is_option_group(t)]
+    slots = {}
+    for i, t in enumerate(positional):
+        mo = _SLOT_TOKEN.match(t)
+        if mo and mo.group(1).lower() not in _FLAG_WORDS:
+            slots[mo.group(1).lower()] = i
+    if not slots:
+        return args, None
+    options = {mo.group(1).lower() for mo in
+               re.finditer(r"([A-Za-z_]\w*)=", tails[0])}
+    given: Dict[int, str] = {}
+    rest: List[str] = []
+    for a in args:
+        key, _, val = a.partition("=")
+        k = key.lower()
+        if _OPTION_WORD.match(a) and k in slots and k not in options:
+            if slots[k] in given:
+                return args, f"❌ `{key}=` is given twice."
+            given[slots[k]] = (key, val)
+        else:
+            rest.append(a)
+    if not given:
+        return args, None
+    out_words = [w for w in rest if not _OPTION_WORD.match(w)]
+    opts = [w for w in rest if _OPTION_WORD.match(w)]
+    for idx in sorted(given):
+        key, val = given[idx]
+        if len(out_words) > idx:
+            return args, (f"❌ `{key}` is given twice: as `{key}=` and as "
+                          f"the word `{out_words[idx]}`.")
+        if len(out_words) < idx:
+            missing = positional[len(out_words)].strip("[]<>")
+            return args, (f"❌ `{key}=` needs `{missing}` before it: give "
+                          f"that too (as a word, or as `{missing}=` when "
+                          f"it is an optional slot).")
+        out_words.append(val)
+    return out_words + opts, None
 
 
 def _unknown_subcommand(registry: "CommandRegistry", name: str,
@@ -3316,9 +3657,7 @@ def _unknown_subcommand(registry: "CommandRegistry", name: str,
             continue
         if _leading_word(t) in (None, sub):
             return None
-    title, body = registry.help_for([name])
-    return (f"❌ `!{name} {words[0]}` isn't a valid command (unknown "
-            f"subcommand, or arguments missing).\n**{title}**\n{body}")
+    return _unknown_sub_text(registry, [name], words[0])
 
 
 def _remember_command(mgr: MatchManager, ctx: ReplyContext, name: str,
@@ -3424,10 +3763,14 @@ def _paused_msg(m) -> str:
 #   {?key?}...{/?}     conditional section; renders inner only if value is truthy
 #                      (None/""/{}/[]  are falsy; 0 and False are too — standard Python bool())
 #   \n                 literal backslash-n in rule string becomes a real newline
-# No nesting of conditionals in v1; sequential conditionals work fine.
+# Conditionals nest (the innermost is read first).
 
 import re as _re
-_TMPL_COND_RE = _re.compile(r"\{\?([a-zA-Z_][\w.]*)\?\}(.*?)\{/\?\}", _re.DOTALL)
+# The innermost conditional first (its text holds no other opening), so
+# conditionals nest.
+_TMPL_COND_RE = _re.compile(
+    r"\{\?([a-zA-Z_][\w.]*)\?\}((?:(?!\{\?[a-zA-Z_][\w.]*\?\}).)*?)\{/\?\}",
+    _re.DOTALL)
 _TMPL_PLACE_RE = _re.compile(r"\{([a-zA-Z_][\w.]*)\}")
 
 
@@ -4489,12 +4832,10 @@ async def _help_fallback(ctx: ReplyContext, path: List[str],
     (the word the handler didn't recognise) it leads with an error naming
     it — a typo'd or removed subcommand used to print only the help, which
     read like success and let scripts and scenarios fail silently."""
-    title, body = registry.help_for(path)
     if token is None:
+        title, body = registry.help_for(path)
         return await ctx.send(f"**{title}**\n{body}")
-    return await ctx.send(
-        f"❌ `!{' '.join(path)} {token}` isn't a valid command (unknown "
-        f"subcommand, or arguments missing).\n**{title}**\n{body}")
+    return await ctx.send(_unknown_sub_text(registry, path, token))
 
 async def return_help_if_not_enough_args(
     ctx: ReplyContext,
@@ -4513,10 +4854,21 @@ async def return_help_if_not_enough_args(
         # short: lead with the error so it can't read as success. A bare
         # `!cmd` / `!cmd sub` stays a plain help request.
         if len(args) > (1 if subcommand else 0):
+            # #562: the closest forms, not the whole help page.
+            meta = registry._help.get(command) or {}
+            usage = ((meta.get("subs") or {}).get(subcommand or "", {})
+                     .get("usage") if subcommand else None) \
+                or meta.get("usage") or ""
+            tails = _usage_tails(usage, command)
+            words = [w for w in args if not _OPTION_WORD.match(w)]
+            forms = (_forms_text(command, tails, words, len(tails),
+                                 " ".join(keys)) if tails else "")
             await ctx.send(f"❌ `!{' '.join(keys)}` is missing arguments "
                            f"(got {len(args) - (1 if subcommand else 0)}, "
-                           f"needs {required - (1 if subcommand else 0)}).\n"
-                           f"**{title}**\n{body}")
+                           f"needs {required - (1 if subcommand else 0)})"
+                           + (f" — usage: {forms}" if forms else "")
+                           + ("." if "!help" in forms else
+                              f". `!help {' '.join(keys)}` explains it."))
         else:
             await ctx.send(f"**{title}**\n{body}")
         return True
@@ -4815,7 +5167,7 @@ def _parse_scalar(token: str):
 # They've been removed because Entity.write_var and Entity.remove_var now
 # do the equivalent work in logic.py — going through the chokepoint so that
 # var hooks fire correctly. The command-layer subcommands (!ent set_var,
-# !ent delete_var) now call those methods directly. If you need a raw deep
+# !ent unset_var) now call those methods directly. If you need a raw deep
 # set/delete that bypasses hooks for some new purpose, use the existing
 # remove_var_silent escape hatch or add a write_var_silent if the need is
 # strong enough to justify another escape API.
@@ -4838,29 +5190,39 @@ def _passive_opts(tokens: List[str]):
     priority, extra_turns, words). An option-shaped word that is the last
     one is the formula (`x=1`), and a mistyped option is refused, since it
     would otherwise start the formula and fail as a bare "Syntax error"."""
-    target, scope, prio, xturns = "", "deep", 0, None
-    cond = ""
+    opts: Dict[str, Any] = {"target": "", "scope": "deep", "priority": 0,
+                            "extra_turns": None, "condition": ""}
     rest = list(tokens)
-    while len(rest) > 1 and (re.fullmatch(r"[A-Za-z_]\w*=\S*", rest[0])
-                             or rest[0].startswith("condition=")):
-        key, _, val = rest.pop(0).partition("=")
+
+    def take(word: str) -> None:
+        key, _, val = word.partition("=")
         if key == "condition":
             # #461: an expression read before the formula (quoted when it
             # holds spaces).
-            cond = normalize_body_source(val).strip()
+            opts["condition"] = normalize_body_source(val).strip()
         elif key == "target":
-            target = val
+            opts["target"] = val
         elif key == "scope":
-            scope = val.lower()
+            opts["scope"] = val.lower()
         elif key == "priority":
-            prio = checked_priority(val, "priority=")
+            opts["priority"] = checked_priority(val, "priority=")
         elif key == "extra_turns":
-            xturns = _extra_turns_word(val, "extra_turns=")
+            opts["extra_turns"] = _extra_turns_word(val, "extra_turns=")
         else:
             raise VTTError(f"Unknown option `{key}=` (it takes: `target=`, "
                            f"`scope=`, `priority=`, `extra_turns=`, "
                            f"`condition=`).")
-    return target, scope, prio, xturns, cond, rest
+
+    while len(rest) > 1 and (re.fullmatch(r"[A-Za-z_]\w*=\S*", rest[0])
+                             or rest[0].startswith("condition=")):
+        take(rest.pop(0))
+    # #584: the options may also follow the formula (only the option
+    # words: a formula's last word `x=1` stays the formula's).
+    while len(rest) > 1 and re.match(
+            r"(target|scope|priority|extra_turns|condition)=", rest[-1]):
+        take(rest.pop())
+    return (opts["target"], opts["scope"], opts["priority"],
+            opts["extra_turns"], opts["condition"], rest)
 
 
 def _check_passive_formulas(formula: str, condition: str,
@@ -5580,12 +5942,12 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         m.set_map_setting(mp, "fog", want)
         return await ctx.send(
             f"Fog of war **{'on' if want else 'off'}** for {where}.")
-    if sub == "delete":# and len(args) >= 2:
-        if await return_help_if_not_enough_args(ctx, args, 2, "match", "delete"):
+    if sub == "remove":# and len(args) >= 2:
+        if await return_help_if_not_enough_args(ctx, args, 2, "match", "remove"):
             return
-        _check_tail(args, 2, (), "!match delete <id> [confirm]") \
+        _check_tail(args, 2, (), "!match remove <id> [confirm]") \
             if len(args) < 3 or args[2].lower() != "confirm" \
-            else _check_tail(args, 3, (), "!match delete <id> [confirm]")
+            else _check_tail(args, 3, (), "!match remove <id> [confirm]")
         target = mgr.matches.get(args[1])
         if target is None:
             raise NotFound(f"Match '{args[1]}' not found.")
@@ -5946,7 +6308,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             except FormulaError:
                 raise NotFound(f"Match var '{path}' is not set.")
             return await ctx.send(f"match var `{path}` = {value!r}")
-        if vsub in ("del", "delete", "rm", "remove"):
+        if vsub in _UNSET_WORDS:
             if await return_help_if_not_enough_args(ctx, args, 3, "match", "var"):
                 return
             path = args[2]
@@ -6137,8 +6499,8 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
-    "match", "delete",
-    usage="!match delete <id> [confirm]",
+    "match", "remove",
+    usage="!match remove <id> [confirm]",
     desc=("Delete a match by id (its owner). The first run lists what goes "
           "(units, maps, undo snapshots, journal entries, bound channels); "
           "`confirm` deletes it. A deleted match stays in the server's "
@@ -6202,7 +6564,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "match", "var",
-    usage="!match var <set <path> <value> | get <path> | del <path> | list>",
+    usage="!match var <set <path> <value> | get <path> | unset <path> | list>",
     desc=(
         "Match-level scratchpad vars on the active match — global GM state "
         "(alarm_level, objective_progress, weather, ...) that belongs to "
@@ -7230,12 +7592,12 @@ def _wipe_blockers(mgr: MatchManager, scope: str) -> List[str]:
     out = []
     if mgr.matches:
         out.append("matches " + ", ".join(f"`{m}`" for m in sorted(mgr.matches))
-                   + " (`!match delete <id>`)")
+                   + " (`!match remove <id>`)")
     if scope == "all":
         extra = [n for n in sorted(mgr.systems) if n != "default"]
         if extra:
             out.append("game systems " + ", ".join(f"`{n}`" for n in extra)
-                       + " (`!system delete <name>`)")
+                       + " (`!system remove <name>`)")
         d = mgr.systems.get("default")
         if d is not None and (d.settings or d.tile_templates
                               or d.formula_functions or d.aliases
@@ -7248,7 +7610,7 @@ def _wipe_blockers(mgr: MatchManager, scope: str) -> List[str]:
         if mgr.templates:
             out.append("templates " + ", ".join(
                 f"`{n}`" for n in sorted(mgr.templates))
-                + " (`!template delete <name>`)")
+                + " (`!template remove <name>`)")
     return out
 
 
@@ -8302,7 +8664,7 @@ _LIB_FOLDER_USAGE = {
 
 async def _library_folder_sub(ctx: ReplyContext, args: List[str],
                               mgr: MatchManager, lib: str):
-    """`move`, `folders` and `folder new|delete|rename` of `!template` /
+    """`move`, `folders` and `folder new|remove|rename` of `!template` /
     `!prefab`."""
     word, cmd, cap = _LIB_WORDS[lib]
     sub = args[0].lower()
@@ -8368,10 +8730,12 @@ async def _library_folder_sub(ctx: ReplyContext, args: List[str],
         return await ctx.send("\n".join(
             [f"**{word.capitalize()} folders ({len(rows)}):**"] + rows))
 
-    # folder new|delete|rename
+    # folder new|remove|rename
     usage = f"{cmd} folder {_LIB_FOLDER_USAGE['folder']}"
     act = args[1].lower() if len(args) > 1 else ""
-    if act not in ("new", "delete", "rename") or len(args) < 3:
+    if act in _REMOVE_ALIASES:
+        act = "remove"
+    if act not in ("new", "remove", "rename") or len(args) < 3:
         raise VTTError(f"Usage: `{usage}`.")
     _check_tail(args, 4 if act == "rename" else 3, (), usage)
     _template_may_save(ctx, mgr, cap)
@@ -8394,17 +8758,17 @@ async def _library_folder_sub(ctx: ReplyContext, args: List[str],
                        f"folders`).")
     inside = [n for n in entries
               if folder_within(mgr.lib_folder(lib, n), folder)]
-    if act == "delete":
+    if act == "remove":
         if inside:
             raise VTTError(f"Folder `{folder_label(folder)}` isn't empty; "
-                           f"move or delete what is in it first.")
+                           f"move or remove what is in it first.")
         if st is not None:
             st.remove_folder(key, lib, folder)
         for d in [d for d in mgr.lib_dirs(lib) if folder_within(d, folder)]:
             mgr.lib_dirs(lib).discard(d)
         _lib_prune(ctx, mgr, lib, "/".join(folder.split("/")[:-1]))
         audit_note(f"{word} folder {folder_label(folder)} deleted")
-        return await ctx.send(f"🗑️ Deleted {word} folder "
+        return await ctx.send(f"🗑️ Removed {word} folder "
                               f"`{folder_label(folder)}`.")
     new = check_library_folder(args[3])
     if not new:
@@ -8564,7 +8928,7 @@ def _store_template(ctx: ReplyContext, mgr: MatchManager, name: str,
                 f"`{name}` is a partial template that "
                 f"{', '.join(f'`{d}`' for d in deps)} reference; an entity "
                 f"template in its place would break them. Save under another "
-                f"name, or `!template delete {name} force` first (it writes "
+                f"name, or `!template remove {name} force` first (it writes "
                 f"`{name}` into them).")
     _check_expansion(ctx, mgr, name, data)
     note_stored_tags(None, old, data, extra_keys=[
@@ -9791,9 +10155,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 f" New spawns are `{new_name}`, `{new_name}2`, ...")] + notes))
 
     if sub in ("delete", "del", "rm", "remove"):
-        if await return_help_if_not_enough_args(ctx, args, 2, "template", "delete"):
+        if await return_help_if_not_enough_args(ctx, args, 2, "template", "remove"):
             return
-        usage = "!template delete <name> [force]"
+        usage = "!template remove <name> [force]"
         force = len(args) > 2 and args[2].lower() == "force"
         _check_tail(args, 3 if force else 2, (), usage)
         name, tpl = _get_template(mgr, args[1])
@@ -9802,7 +10166,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if deps and not force:
             raise VTTError(
                 f"`{name}` is referenced by {', '.join(f'`{d}`' for d in deps)}."
-                f" `!template delete {name} force` (a server administrator "
+                f" `!template remove {name} force` (a server administrator "
                 f"or a role with the `templates` capability) "
                 f"deletes it and writes its current contents into those "
                 f"templates in place of the reference.")
@@ -10498,7 +10862,7 @@ for _subs, _usage, _desc in (
          "those references."),
         (("copy",), "!template copy <name> <new_name> [folder=<folder>]",
          "Save a copy under another name; you are the copy's saver."),
-        (("delete",), "!template delete <name> [force]",
+        (("remove",), "!template remove <name> [force]",
          "Delete a template (its saver or a server administrator); it is "
          "kept 24 hours. A partial other templates reference needs `force` "
          "(an administrator), which writes its contents into them in place "
@@ -10527,7 +10891,7 @@ for _subs, _usage, _desc in (
          "The library's folders (or one and its subfolders) with how many "
          "templates each holds. `!template list folder=<folder>` lists "
          "them."),
-        (("folder",), "!template folder <new|delete|rename> <folder> [<new_folder>]",
+        (("folder",), "!template folder <new|remove|rename> <folder> [<new_folder>]",
          "Make a folder, delete an empty one, or rename one (its templates "
          "and subfolders go along; you need to be able to move each). A "
          "folder is up to 4 levels of lower-case words joined by `/`. "
@@ -10642,7 +11006,7 @@ def _prefab_scratch(mgr: MatchManager, ctx: ReplyContext, name: str,
 
 
 _PREFAB_USAGE = {
-    "save": ("!prefab save <name> <x1> <y1> <x2> <y2> [map=<map>] "
+    "save": ("!prefab save <name> [<x1> <y1> <x2> <y2>] [map=<map>] "
              "[only=<kinds>] [definitions=all] [folder=<folder>]"),
     "stamp": ("!prefab stamp <name> <x> <y> [map=<map>] [mode=<mode>] "
               "[rotate=<deg>] [flip=<h|v>] [team=<team>] [confirm]"),
@@ -10652,12 +11016,12 @@ _PREFAB_USAGE = {
     "import": "!prefab import <name> [folder=<folder>] <json ...>",
     "rename": "!prefab rename <name> <new_name>",
     "copy": "!prefab copy <name> <new_name> [folder=<folder>]",
-    "delete": "!prefab delete <name>",
+    "remove": "!prefab remove <name>",
     "trash": "!prefab trash [name]",
     "restore": "!prefab restore <name> [n]",
     "move": "!prefab move <name> <folder>",
     "folders": "!prefab folders [<folder>]",
-    "folder": "!prefab folder <new|delete|rename> <folder> [<new_folder>]",
+    "folder": "!prefab folder <new|remove|rename> <folder> [<new_folder>]",
 }
 
 
@@ -10688,7 +11052,7 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await _help_fallback(ctx, ["prefab"], args[0])
     usage = _PREFAB_USAGE[sub]
     if _REPLAYING.get() is not None and (
-            sub in ("save", "import", "rename", "copy", "delete", "restore")
+            sub in ("save", "import", "rename", "copy", "remove", "restore")
             or (sub == "tags" and len(args) > 2)):
         # A journal carries no prefab library: a replayed write would act
         # on this server's current prefabs (J15). The stamps after it read
@@ -10788,7 +11152,7 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send("\n".join(lines))
 
     if await return_help_if_not_enough_args(
-            ctx, args, {"save": 6, "stamp": 4, "import": 3, "rename": 3,
+            ctx, args, {"save": 2, "stamp": 4, "import": 3, "rename": 3,
                         "copy": 3}.get(sub, 2), "prefab", sub):
         return
 
@@ -10834,19 +11198,31 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send("\n".join(lines) + f"\n```\n{body}\n```")
 
     if sub == "save":
+        if len(args) < 2:
+            raise VTTError(f"Usage: `{usage}`.")
+        # #598: no rectangle = the whole map.
+        whole = len(args) == 2 or "=" in args[2]
+        first_opt = 2 if whole else 6
         opts = {a.split("=", 1)[0].lower(): a.split("=", 1)[1]
-                for a in args[6:] if "=" in a}
-        _check_tail(args, 6, ("map", "only", "definitions", "folder"), usage)
+                for a in args[first_opt:] if "=" in a}
+        _check_tail(args, first_opt, ("map", "only", "definitions",
+                                      "folder"), usage)
         _template_may_save(ctx, mgr, "prefabs")
         folder = _folder_opt(opts)
         m = active_match(mgr, ctx)
         smp = _one_map(ctx, m, opts.get("map"))
         name = check_prefab_name(args[1])
-        try:
-            x1, y1, x2, y2 = (int(a) for a in args[2:6])
-        except ValueError:
-            raise VTTError("The corners must be whole numbers: "
-                           "`<x1> <y1> <x2> <y2>`.")
+        if whole:
+            x1, y1, x2, y2 = 1, 1, smp.grid_width, smp.grid_height
+        else:
+            if len(args) < 6:
+                raise VTTError("Give the four corners `<x1> <y1> <x2> "
+                               "<y2>`, or none for the whole map.")
+            try:
+                x1, y1, x2, y2 = (int(a) for a in args[2:6])
+            except ValueError:
+                raise VTTError("The corners must be whole numbers: "
+                               "`<x1> <y1> <x2> <y2>`.")
         only = None
         if "only" in opts:
             only = {w.strip().lower() for w in opts["only"].split(",")
@@ -10951,7 +11327,7 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _prefab_changed(mgr, name, f"renamed to `{new}`")
         return await ctx.send(f"Renamed prefab `{name}` to `{new}`.")
 
-    if sub == "delete":
+    if sub == "remove":
         _check_tail(args, 2, (), usage)
         name, pf = _get_prefab(mgr, args[1])
         _require_prefab_saver(ctx, name, pf, "delete")
@@ -11046,8 +11422,8 @@ for _sub, _usage in _PREFAB_USAGE.items():
                    "```json fence is fine). It is checked like a save."),
         "rename": "Rename a prefab (its saver or an administrator).",
         "copy": "Save a copy under another name; you are the copy's saver.",
-        "delete": ("Delete a prefab (its saver or an administrator); it is "
-                   "kept 24 hours."),
+        "remove": ("Remove a prefab (its saver or an administrator); it is "
+                   "kept 24 hours (`del` / `delete` / `drop` / `rm` too)."),
         "trash": ("Replaced and deleted prefab versions from the last 24 "
                   "hours (cut first when the server nears its storage "
                   "limit)."),
@@ -11687,7 +12063,7 @@ _RERUN_FRESH: "contextvars.ContextVar[Optional[int]]" = \
 # Commands that need another match: a rerun reports and skips them.
 _RERUN_OTHER_MATCH = {("ent", "transfer"), ("ent", "copy"),
                       ("match", "link"), ("match", "unlink"),
-                      ("match", "delete"), ("match", "clone"),
+                      ("match", "remove"), ("match", "clone"),
                       ("match", "rename")}
 
 
@@ -11724,7 +12100,7 @@ def _snapshot_count(m: Match) -> int:
 
 
 def _match_delete_preview(m: Match) -> str:
-    """What `!match delete <id>` would remove: the refusal asking for
+    """What `!match remove <id>` would remove: the refusal asking for
     `confirm` (a ❌, so a strict batch stops there)."""
     units = len(m.entities)
     corpses = sum(1 for _ in m.every_corpse())
@@ -11740,7 +12116,7 @@ def _match_delete_preview(m: Match) -> str:
     return (f"Deleting **{m.name}** (`{m.id}`) removes {', '.join(bits)}"
             + (f", and unbinds {len(chans)} channel"
                f"{'s' if len(chans) != 1 else ''}" if chans else "")
-            + f". `!match delete {m.id} confirm` goes ahead; the match "
+            + f". `!match remove {m.id} confirm` goes ahead; the match "
               f"stays in the trash for 24 hours (`!match restore {m.id}`).")
 
 
@@ -13153,7 +13529,7 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             + ([moved_line] if moved_line else [])
             + [f"⚠️ {n}" for n in notes]))
     if sub in ("delete", "del", "remove", "rm"):
-        if await return_help_if_not_enough_args(ctx, args, 2, "system", "delete"):
+        if await return_help_if_not_enough_args(ctx, args, 2, "system", "remove"):
             return
         name = args[1]
         mgr.delete_system(name)  # raises VTTError/NotFound on guard failure
@@ -13462,7 +13838,7 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if action in ("del", "delete", "remove", "rm"):
             if len(args) < 4:
                 return await ctx.send(
-                    "❌ Usage: `!system alias del <system> <name>`."
+                    "❌ Usage: `!system alias remove <system> <name>`."
                 )
             aname = args[3]
             if aname not in lib:
@@ -14198,9 +14574,10 @@ async def _system_tile(ctx: ReplyContext, args: List[str],
     if await return_help_if_not_enough_args(ctx, args, 3, "system", "tile"):
         return
     action, sys_name = args[1].lower(), args[2]
+    action = _DEF_SUB_ALIASES.get(action, action)
     s = mgr.get_system(sys_name)
     lib = mgr.system_library(s, "tile_templates")
-    need = {"new": 4, "data": 6, "del-data": 5, "hook": 6, "del-hook": 5,
+    need = {"new": 4, "data": 6, "unset_data": 5, "hook": 6, "remove_hook": 5,
             "del": 4, "delete": 4, "remove": 4, "rm": 4, "info": 4,
             "promote": 4, "list": 3, "rename": 5, "copy": 5, "tags": 5,
             "face": 5, **{k: v + 2 for k, v in _GRANT_SUBS.items()}}
@@ -14311,7 +14688,7 @@ async def _system_tile(ctx: ReplyContext, args: List[str],
                 what = "never blocks" if path == "block" else "never hides"
                 warn = (f"⚠️ `{path}` isn't a working formula ({ex});"
                         f" until it is fixed it {what}.")
-    elif action == "del-data":
+    elif action == "unset_data":
         _template_data_del(name, tpl.data, args[4])
         reply = f"Removed `{sys_name}` tile template `{name}`.{args[4]}."
     elif action == "face":
@@ -14348,7 +14725,7 @@ async def _system_tile(ctx: ReplyContext, args: List[str],
             mgr, s, src, "exec", "Invalid hook formula", "the hook fails") or ""
         tpl.hooks[when] = src
         reply = f"Set `{sys_name}` tile template `{name}` `{when}` hook."
-    else:                                           # del-hook
+    else:                                           # remove_hook
         when = args[4]
         if when not in tpl.hooks:
             raise NotFound(f"tile template `{name}` on `{sys_name}` has no "
@@ -15008,7 +15385,8 @@ async def _system_text_lib(ctx: ReplyContext, args: List[str],
         return await ctx.send(f"Renamed {what} `{name}` to `{new}` on "
                               f"`{sys_name}`." + (f"\n{note}" if note else ""))
     body = (" ".join(args[4:]).strip() if sub == "table"
-            else normalize_body_source(" ".join(args[4:]).strip()))
+            else _macro_body_lines(normalize_body_source(
+                " ".join(args[4:]).strip())))
     if sub == "table":
         try:
             notes = check_table_text(name, body, lib)
@@ -15092,8 +15470,8 @@ registry.annotate_sub(
           "`status_definitions:burn`, `tables:loot`, `macros:setup`) "
           "it overrides or hides."))
 registry.annotate_sub(
-    "system", "delete",
-    usage="!system delete <name>",
+    "system", "remove",
+    usage="!system remove <name>",
     desc=(
         "Delete a GameSystem (aliases: del/remove/rm). Guarded: the "
         "system must exist, at least one system must remain, it can't be "
@@ -15124,8 +15502,8 @@ registry.annotate_sub(
     "system", "alias",
     usage=(
         "!system alias <list <system> | info <system> <name> | "
-        "def <system> <name> <expansion ...> | del <system> <name> | "
-        "delete <system> <name> | remove <system> <name> | rm <system> <name> | "
+        "def <system> <name> <expansion ...> | "
+        "remove <system> <name> | "
         "promote <system> <name>>"
     ),
     desc=(
@@ -15144,17 +15522,16 @@ registry.annotate_sub(
     usage=(
         "!system tile <list <system> | info <system> <name> | "
         "new <system> <name> | data <system> <name> <path> <value> | "
-        "del-data <system> <name> <path> | "
+        "unset_data <system> <name> <path> | "
         "hook <system> <name> <when> <formula ...> | "
-        "del-hook <system> <name> <when> | tags <system> <name> <tag ...> | "
+        "remove_hook <system> <name> <when> | tags <system> <name> <tag ...> | "
         "face <system> <name> <dir|-> | "
         "grant <system> <name> <status> [level=<n>] [linger=<n>] "
         "[<key>=<value> ...] | ungrant <system> <name> <status> | "
         "grant_condition <system> <name> [<formula ...> | -] | "
         "grant_bodies <system> <name> <root|all|-> | "
         "rename <system> <name> <new_name> | copy <system> <name> <new_name> | "
-        "del <system> <name> | "
-        "delete <system> <name> | remove <system> <name> | rm <system> <name> | "
+        "remove <system> <name> | "
         "promote <system> <name>>"
     ),
     desc=(
@@ -15173,8 +15550,8 @@ registry.annotate_sub(
     "system", "func",
     usage=(
         "!system func <list <system> | info <system> <name> | "
-        "def <system> <name> <params> <body ...> | del <system> <name> | "
-        "delete <system> <name> | remove <system> <name> | rm <system> <name> | "
+        "def <system> <name> <params> <body ...> | "
+        "remove <system> <name> | "
         "promote <system> <name>>"
     ),
     desc=(
@@ -15193,9 +15570,9 @@ registry.annotate_sub(
     usage=(
         "!system zone <list <system> | info <system> <name> | "
         "new <system> <name> | data <system> <name> <path> <value> | "
-        "del-data <system> <name> <path> | "
+        "unset_data <system> <name> <path> | "
         "hook <system> <name> <when> <formula ...> | "
-        "del-hook <system> <name> <when> | "
+        "remove_hook <system> <name> <when> | "
         "glyph <system> <name> <char|-> [<facing>] | "
         "color <system> <name> <color|-> [ascii=<name>] | "
         "sprite <system> <name> <key|-> [<facing>] | "
@@ -15212,8 +15589,7 @@ registry.annotate_sub(
         "grant_condition <system> <name> [<formula ...>] | "
         "grant_bodies <system> <name> <root|all|-> | "
         "rename <system> <name> <new_name> | copy <system> <name> <new_name> | "
-        "del <system> <name> | drop <system> <name> | "
-        "delete <system> <name> | remove <system> <name> | rm <system> <name> | "
+        "remove <system> <name> | "
         "promote <system> <name>>"
     ),
     desc=(
@@ -15251,8 +15627,8 @@ registry.annotate_sub(
         "removed_on_damage <system> <name> <on|off> | "
         "break_at_damage <system> <name> <n|-> | "
         "damage_filter <system> <name> [<filter ...>] | "
-        "level <system> <name> list | level <system> <name> <level> drop | "
-        "level <system> <name> <level> del <field> | "
+        "level <system> <name> list | level <system> <name> <level> remove | "
+        "level <system> <name> <level> unset <field> | "
         "level <system> <name> <level> <field> <value ...> | "
         "tags <system> <name> <csv ...> | removes <system> <name> <tokens ...> | "
         "blockedby <system> <name> <tokens ...> | "
@@ -15281,9 +15657,7 @@ registry.annotate_sub(
             ("passive", tuple(HELD_PASSIVE_USAGE.split(" | "))))
             for f in forms) + " | "
         "action_tags <system> <name> [<tag ...> | -] | "
-        "del <system> <name> | "
-        "drop <system> <name> | delete <system> <name> | "
-        "remove <system> <name> | rm <system> <name> | "
+        "remove <system> <name> | "
         "promote <system> <name>>"
     ),
     desc=(
@@ -15303,9 +15677,8 @@ registry.annotate_sub(
     "system", "watch",
     usage=("!system watch <list <system> | show <system> <name> | "
            "info <system> <name> | add <system> <name> <condition> <effect> "
-           "[once | once_each] [each] [tag=<filter>] | del <system> <name> | "
-           "drop <system> <name> | delete <system> <name> | "
-           "remove <system> <name> | rm <system> <name> | "
+           "[once | once_each] [each] [tag=<filter>] | "
+           "remove <system> <name> | "
            "promote <system> <name>>"),
     desc=("A GameSystem's watchers, with the options of `!watch add` (the "
           "system name after the action): every NEW match on the system "
@@ -15326,9 +15699,8 @@ for _sub, _write, _what, _gram in (
             f"!system {_sub} <list <system> | info <system> <name> | "
             f"show <system> <name> | {_write} | "
             f"rename <system> <name> <new_name> | "
-            f"copy <system> <name> <new_name> | del <system> <name> | "
-            f"drop <system> <name> | delete <system> <name> | "
-            f"remove <system> <name> | rm <system> <name> | "
+            f"copy <system> <name> <new_name> | "
+            f"remove <system> <name> | "
             f"promote <system> <name>" + (" [trust]" if _sub == "macro"
                                           else " | rank <system> <name> "
                                                "[<entries> | -]") + ">"),
@@ -15470,9 +15842,9 @@ registry.annotate_sub("system", "default", usage="!system default <server|channe
 # (a new id, a single destination cell, a single new name).
 _ENT_GROUP_ITERABLE_SUBS = {
     "info", "dump", "remove", "del", "rm", "face",
-    "hp", "init", "set_var", "set_vars", "delete_var", "delete_var_silent",
+    "hp", "init", "set_var", "set_vars", "unset_var", "unset_var_silent",
 }
-_ENT_GROUP_REJECTING_SUBS = {"add", "tp", "rename", "clone", "diff"}
+_ENT_GROUP_REJECTING_SUBS = {"add", "rename", "clone", "diff"}
 
 
 _ENT_HP_USAGE = "!ent hp <id> <n | =n | +n | -n | max> [bypass_clamp=yes]"
@@ -15548,6 +15920,8 @@ async def _ent_group_dispatch(ctx, args, mgr, m, sub: str):
         )
     if sub == "move":
         return await _ent_move_group(ctx, args, mgr, m)
+    if sub == "tp":
+        return await _ent_tp_group(ctx, args, mgr, m)
     if sub in _ENT_GROUP_ITERABLE_SUBS:
         group_name = args[1][len("group:"):]
         try:
@@ -15583,6 +15957,70 @@ async def _ent_group_dispatch(ctx, args, mgr, m, sub: str):
         f"❌ !ent {sub} either doesn't support group targets, or isn't a "
         f"recognized subcommand."
     )
+
+
+_ENT_TP_USAGE = "!ent tp <id|group:NAME> <x> <y> [<map>] [near=<r>]"
+
+
+def _pop_near_opt(args: List[str]) -> Tuple[List[str], Optional[int]]:
+    """`args` without a `near=<r>` word, and r (a whole number >= 0)."""
+    near = None
+    rest = []
+    for a in args:
+        if a.lower().startswith("near=") and not a.startswith("$("):
+            try:
+                near = int(a[5:])
+            except ValueError:
+                raise VTTError(f"near= takes a whole number of cells, not "
+                               f"`{a[5:]}`.")
+            if near < 0:
+                raise VTTError("near= can't be negative.")
+        else:
+            rest.append(a)
+    return rest, near
+
+
+async def _ent_tp_group(ctx, args, mgr, m):
+    """`!ent tp group:NAME <x> <y> [<map>] [near=<r>]` (#604): the group
+    keeps its shape, the top-left corner of the box around its members'
+    bodies landing on the cell; all or nothing."""
+    if await return_help_if_not_enough_args(ctx, args, 4, "ent", "tp"):
+        return
+    args, near = _pop_near_opt(args)
+    args, mapspec = _pop_map_opt(args)
+    if len(args) >= 5:
+        if mapspec is not None:
+            raise VTTError("Name the map once: `!ent tp group:NAME <x> <y> "
+                           "<map>` or `map=<map>`.")
+        mapspec, args = args[4], args[:4]
+    _check_tail(args, 4, (), _ENT_TP_USAGE)
+    group_name = args[1][len("group:"):]
+    try:
+        x = int(args[2]); y = int(args[3])
+    except ValueError:
+        return await ctx.send("❌ x and y must be integers.")
+    members = m.group_members(group_name)
+    if not members:
+        return await ctx.send(f"Group `{group_name}` is empty; no-op.")
+    tmp = _one_map(ctx, m, mapspec) if mapspec is not None else None
+    try:
+        limit = int(m.rules.get("formula_cell_limit", 100000))
+    except (TypeError, ValueError):
+        limit = 100000
+    moved, corner, hook_log = m.teleport_group(
+        group_name, x, y, tmp.name if tmp is not None else None, near,
+        cell_limit=limit)
+    where = f" on map `{tmp.name}`" if tmp is not None and len(m.maps) > 1 \
+        else ""
+    msg = (f"Teleported group `{group_name}` ({len(moved)} "
+           f"{'members' if len(moved) != 1 else 'member'}) with its corner "
+           f"at ({corner[0]},{corner[1]}){where}"
+           + (f", the nearest fit to ({x},{y})" if corner != (x, y) else "")
+           + ": " + ", ".join(f"`{eid}` ({ex},{ey})" for eid, ex, ey in moved)
+           + ".")
+    if hook_log:
+        msg = msg + "\n" + "\n".join(hook_log)
+    return await ctx.send(msg)
 
 
 async def _ent_move_group(ctx, args, mgr, m):
@@ -15748,8 +16186,9 @@ async def _ent_status_body(ctx: ReplyContext, args: List[str],
         tail = "\n" + "\n".join(event_log) if event_log else ""
         return await ctx.send(f"Cleared {n} status(es) from `{eid}`.{tail}")
 
-    if action in ("add", "remove", "rm", "del-status",
-                  "info", "set", "del"):
+    if action in ("del-status", "delete"):
+        action = "remove"
+    if action in ("add", "remove", "rm", "info", "set", "unset", "del"):
         if len(args) < 4:
             return await ctx.send(
                 f"❌ `!ent status {eid} {action}` needs a status name."
@@ -15776,7 +16215,7 @@ async def _ent_status_body(ctx: ReplyContext, args: List[str],
                 f"Status `{name}` already on `{eid}` (no change; use "
                 f"`set` to edit its data)."
             )
-        if action in ("remove", "rm", "del-status"):
+        if action in ("remove", "rm"):
             if name in e.status:
                 before = copy.deepcopy(e.status[name])
                 del e.status[name]
@@ -15849,10 +16288,10 @@ async def _ent_status_body(ctx: ReplyContext, args: List[str],
             if event_log:
                 msg += "\n" + "\n".join(event_log)
             return await ctx.send(msg)
-        if action == "del":
+        if action in ("unset", "del"):
             if len(args) < 5:
                 return await ctx.send(
-                    f"❌ `!ent status {eid} del {name}` needs a "
+                    f"❌ `!ent status {eid} unset {name}` needs a "
                     f"<path>. (For removing the status itself use "
                     f"`!ent status {eid} remove {name}`.)"
                 )
@@ -15977,7 +16416,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # If the target slot is `group:NAME`, dispatch through the group path:
     #   - "move" gets atomic-all-or-nothing semantics via Match.move_group_dirs
     #   - subcommands that iterate cleanly (info/dump/remove/face/hp/init/
-    #     set_var/delete_var/delete_var_silent) fan out one call per member
+    #     set_var/unset_var/unset_var_silent) fan out one call per member
     #   - subcommands that need a unique per-call target (add/tp/rename/clone)
     #     reject the group token with a clear error
     # Formula substitution is deferred to the per-member recursive call so
@@ -16038,7 +16477,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # An action's body runs its cmd() lines with no gate, so only a host
     # writes one: a player who may write vars (a note-keeping override)
     # can't author an action under any `actions` container.
-    if sub in ("set_var", "set_vars", "delete_var", "delete_var_silent") \
+    if sub in ("set_var", "set_vars", "unset_var", "unset_var_silent") \
             and not _acts_as_host(ctx, m):
         paths = ([a.split("=", 1)[0] for a in args[2:] if "=" in a]
                  if sub == "set_vars" else args[2:3])
@@ -16323,7 +16762,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             raise NotFound(f"`{eid}` has no var at `{path}`.")
         if not isinstance(cur, dict):
             raise VTTError(f"`{eid}` vars.{path} holds {cur!r}, not a "
-                           f"container: `!ent delete_var {eid} {path}` "
+                           f"container: `!ent unset_var {eid} {path}` "
                            f"deletes it.")
         log: List[str] = []
         removed = []
@@ -16509,6 +16948,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     #                                 like !ent set_var)
     #   del <name> <path>          — remove a data field
     if sub == "status":
+        if len(args) == 2:
+            # #584: a bare `!ent status <id>` lists, as its `list` does.
+            args = list(args) + ["list"]
         if await return_help_if_not_enough_args(ctx, args, 3, "ent", "status"):
             return
         eid = _resolve_eid(m, args[1])
@@ -16521,6 +16963,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "tp":#and len(args) >= 4:
         if await return_help_if_not_enough_args(ctx, args, 4, "ent", "tp"):
             return
+        if any(a.lower().startswith("near=") for a in args[4:]):
+            raise VTTError("`near=` is for a group teleport (`!ent tp "
+                           "group:NAME <x> <y> near=<r>`).")
         args, mapspec = _pop_map_opt(args)
         if len(args) >= 5:
             # `!ent tp <id> <x> <y> <map>`: the map as a fifth word.
@@ -16528,7 +16973,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 raise VTTError("Name the map once: `!ent tp <id> <x> <y> "
                                "<map>` or `map=<map>`.")
             mapspec, args = args[4], args[:4]
-        _check_tail(args, 4, (), "!ent tp <id> <x> <y> [<map>]")
+        _check_tail(args, 4, (), _ENT_TP_USAGE)
         try:
             x = int(args[2]); y = int(args[3])
         except ValueError:
@@ -16578,7 +17023,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # to recognize tokens here. A token is a direction if it
         # normalizes; otherwise it's a count to be followed by one.
         try:
-            moves = parse_move_words(" ".join(tokens))
+            # Commas kept: they end a group (`down 2, left`).
+            moves = parse_move_words(" ".join(args[2:]))
         except VTTError as ex:
             return await ctx.send(f"❌ {ex}")
 
@@ -16614,6 +17060,10 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if eid not in m.entities:
             raise NotFound(f"Entity '{eid}' not found.")
         n = 1
+        if len(args) >= 4 and re.fullmatch(r"-?\d+", args[2]) \
+                and normalize_direction(args[3]) is not None:
+            # #584: the count before the direction, as `!ent move` takes it.
+            args = [args[0], args[1], args[3], args[2]] + list(args[4:])
         if len(args) >= 4:
             try:
                 n = int(args[3])
@@ -17194,10 +17644,10 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if hook_log:
             ack += "\n" + "\n".join(hook_log)
         return await ctx.send(ack)
-    # delete_var: removes a var and FIRES on_var_removed hooks (plus
+    # unset_var: removes a var and FIRES on_var_removed hooks (plus
     # on_var_written) for every level of the removed subtree (bottom-up).
-    if sub == "delete_var":
-        if await return_help_if_not_enough_args(ctx, args, 3, "ent", "delete_var"):
+    if sub == "unset_var":
+        if await return_help_if_not_enough_args(ctx, args, 3, "ent", "unset_var"):
             return
         cid = _typed_corpse(ctx, m, args[1])
         if cid is not None:
@@ -17223,12 +17673,12 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if hook_log:
             ack += "\n" + "\n".join(hook_log)
         return await ctx.send(ack)
-    # delete_var_silent: escape hatch — removes a var WITHOUT firing any
+    # unset_var_silent: escape hatch — removes a var WITHOUT firing any
     # hooks. Use sparingly; passives watching the path won't observe the
     # removal. Useful for cleanup operations where cascading effects would
     # be unwanted.
-    if sub == "delete_var_silent":
-        if await return_help_if_not_enough_args(ctx, args, 3, "ent", "delete_var_silent"):
+    if sub == "unset_var_silent":
+        if await return_help_if_not_enough_args(ctx, args, 3, "ent", "unset_var_silent"):
             return
         eid = _resolve_eid(m, args[1])
         if eid not in m.entities:
@@ -17526,7 +17976,7 @@ registry.annotate_sub(
     desc=(
         "Empty a container var and keep it as `{}` (an emptied inventory "
         "still exists), the command twin of var_clear; each removed key "
-        "fires on_var_removed as a delete does. `!ent delete_var` removes "
+        "fires on_var_removed as a delete does. `!ent unset_var` removes "
         "the container itself."
     ),
 )
@@ -17588,11 +18038,20 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "ent", "tp",
-    usage="!ent tp <id> <x> <y> [<map>]",
+    usage=_ENT_TP_USAGE,
     desc=("Teleport entity to an absolute cell (requires free cell). A map "
           "name (or `map=<name>`) moves it to that map with its whole body "
           "(parts, riders, segments, auras); the hooks see from_map / to_map "
-          "and on_entity_changed_map fires.")
+          "and on_entity_changed_map fires. A `group:NAME` target (#604) "
+          "keeps the group's shape: the top-left corner of the box around "
+          "its members' bodies lands on the cell and each member keeps its "
+          "offset. All or nothing: a member that would land off the map, on "
+          "a unit that stays or on a tp-blocked cell refuses the whole "
+          "teleport, naming each such member; `near=<r>` instead takes the "
+          "nearest corner within r cells where everyone fits. Members ignore "
+          "each other's cells; riders and body parts follow the group-walk "
+          "rules (mount_group_move_mode); the members must stand on one map. "
+          "Formula: group_tp(group, x, y).")
 )
 registry.annotate_sub(
     "ent", "move",
@@ -17852,9 +18311,9 @@ registry.annotate_sub(
 registry.annotate_sub(
     "ent", "status",
     usage=(
-        "!ent status <id> <add <name> | remove <name> | rm <name> | "
-        "del-status <name> | info <name> | set <name> <path> <value> | "
-        "del <name> <path> | clear | list>"
+        "!ent status <id> <add <name> | remove <name> | "
+        "info <name> | set <name> <path> <value> | "
+        "unset <name> <path> | clear | list>"
     ),
     desc=(
         "Manage an entity's statuses. Each status name maps to its own "
@@ -17897,19 +18356,19 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
-    "ent", "delete_var",
-    usage="!ent delete_var <id> <key>",
+    "ent", "unset_var",
+    usage="!ent unset_var <id> <key>",
     desc=(
         "Delete a variable from e.vars and fire `on_var_removed` for every "
         "level of the removed subtree (bottom-up: leaves first). Supports "
         "dotted keys for nested dicts. **Vital variables** (HP/MaxHP/initiative "
         "equivalents defined by the game system) are protected and cannot be "
-        "deleted. To remove without firing events, use !ent delete_var_silent."
+        "deleted. To remove without firing events, use !ent unset_var_silent."
     ),
 )
 registry.annotate_sub(
-    "ent", "delete_var_silent",
-    usage="!ent delete_var_silent <id> <key>",
+    "ent", "unset_var_silent",
+    usage="!ent unset_var_silent <id> <key>",
     desc=(
         "Escape hatch: remove a variable WITHOUT firing any var hooks. Use "
         "sparingly — passives watching the path won't observe the removal. "
@@ -18019,8 +18478,9 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if len(args) > 1:
             predicates = _bind_find_maps(
                 ctx, m, [_parse_find_selector(t) for t in args[1:]])
-            ids = [e.id for e in m.entities_in_turn_order()
-                   if _find_match_entity(m, e, predicates, None)]
+            with _selector_view(m, predicates):
+                ids = [e.id for e in m.entities_in_turn_order()
+                       if _find_match_entity(m, e, predicates, None)]
         else:
             ids = list(m.turn_order)
         if not ids:
@@ -18473,9 +18933,29 @@ def _filter_unit_lines(text: str, ctx: ReplyContext, mgr: MatchManager) -> str:
                     and str(pov) in hmo.group(2).split(STATUS_HIDE_SEP):
                 continue
             line = STATUS_HIDE_RE.sub("", line)
+        if VIEW_PIECE_RE.search(line):
+            # A piece only some views read (#359 `{breakdown}`): a channel
+            # without a team view and the named teams' views.
+            # (The channel's own view, whatever pov_filters_queries says.)
+            m, _pov = seen()
+            vpov = _view_pov(ctx, m, []) if m is not None else None
+
+            def _piece(mo: Any) -> str:
+                if vpov is None:
+                    return mo.group(3)
+                teams = [t for t in mo.group(2).split(STATUS_HIDE_SEP) if t]
+                return mo.group(3) if str(vpov) in teams else ""
+            line = VIEW_PIECE_RE.sub(_piece, line)
         if DICE_ROLL_RE.search(line):
             m, pov = seen()
             line = join_dice_rolls(
+                line, lambda mid, eid: _dice_roll_shown(m, pov, mid, eid))
+            if line is None:
+                continue
+        if GROUP_PIECE_RE.search(line):
+            # A grouped damage line (#422): the targets this view sees.
+            m, pov = seen()
+            line = join_group_pieces(
                 line, lambda mid, eid: _dice_roll_shown(m, pov, mid, eid))
             if line is None:
                 continue
@@ -18705,7 +19185,7 @@ def _query_unit_or_corpse(ctx: ReplyContext, m: "Match", token: str
 
 
 # The `!ent` subcommands whose first id may name a corpse.
-_ENT_CORPSE_SUBS = frozenset({"info", "get", "set_var", "delete_var", "tp",
+_ENT_CORPSE_SUBS = frozenset({"info", "get", "set_var", "unset_var", "tp",
                               "var_move", "var_copy"})
 
 
@@ -19732,11 +20212,11 @@ for _sub, _usage in (
                 "from=<prefab> [rotate=<deg>] [flip=<h|v>] [team=<team>] | "
                 "!map new <new_map> shape=<mask ...>"),
         ("list", "!map list"),
-        ("delete", "!map delete <map>"),
+        ("remove", "!map remove <map>"),
         ("rename", "!map rename <map> <new_map>"),
         ("copy", "!map copy <map> <new_map>"),
         ("use", "!map use [<map> | clear]"),
-        ("var", "!map var <set <path> <value> | get <path> | del <path> | list> [map=<map>]"),
+        ("var", "!map var <set <path> <value> | get <path> | unset <path> | list> [map=<map>]"),
         ("attach", "!map attach <map> <eid>"),
         ("detach", "!map detach <map>"),
         ("void", _VOID_USAGE),
@@ -19787,7 +20267,7 @@ _unreserved = set(registry._help["map"]["subs"]) - MAP_RESERVED_NAMES
 assert not _unreserved, f"add {_unreserved} to logic.MAP_RESERVED_NAMES"
 
 
-_MAP_MANAGE_SUBS = ("new", "list", "delete", "rename", "copy", "use", "var",
+_MAP_MANAGE_SUBS = ("new", "list", "remove", "rename", "copy", "use", "var",
                     "attach", "detach")
 
 
@@ -19890,10 +20370,10 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
                     bits.append(f"unseen: {m.map_unseen_mode(mp)}")
             lines.append(f"- `{mp.name}`: {', '.join(bits)}{mark}")
         return await ctx.send("\n".join(lines))
-    if sub == "delete":
-        _check_tail(args, 2, (), "!map delete <name>")
+    if sub == "remove":
+        _check_tail(args, 2, (), "!map remove <name>")
         if len(args) < 2:
-            raise VTTError("Usage: `!map delete <name>`.")
+            raise VTTError("Usage: `!map remove <name>`.")
         log = m.delete_map(args[1])
         return await ctx.send(f"Deleted map `{args[1]}`."
                               + ("\n" + "\n".join(log) if log else ""))
@@ -19960,9 +20440,9 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
     # ---- var set|get|del|list ----
     if len(args) < 2:
         raise VTTError("Usage: `!map var <set <path> <value> | get <path> | "
-                       "del <path> | list> [map=<name>]`.")
+                       "unset <path> | list> [map=<name>]`.")
     vsub = args[1].lower()
-    writes = vsub in ("set", "del")
+    writes = vsub == "set" or vsub in _UNSET_WORDS
     maps = _resolve_maps(ctx, m, mapspec, strict=writes, many=writes)
     if len(maps) > 1:
         return await _fan_out(ctx, map_cmd, mgr, args, maps)
@@ -19998,10 +20478,10 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         except FormulaError:
             raise NotFound(f"Map var '{args[2]}' is not set on `{mp.name}`.")
         return await ctx.send(f"{where} var `{args[2]}` = {value!r}")
-    if vsub in ("del", "delete"):
-        _check_tail(args, 3, (), "!map var del <path>")
+    if vsub in _UNSET_WORDS:
+        _check_tail(args, 3, (), "!map var unset <path>")
         if len(args) < 3:
-            raise VTTError("Usage: `!map var del <path>`.")
+            raise VTTError("Usage: `!map var unset <path>`.")
         keys = args[2].split(".")
         cur: Any = mp.vars
         for k in keys[:-1]:
@@ -20741,7 +21221,7 @@ async def say_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 # a GM who wants looting makes it an action.) Every form names a corpse:
 # an id that names a living unit is refused, so `!corpse remove hero`
 # can't remove a living hero.
-_CORPSE_ENT_SUBS = ("info", "get", "set_var", "delete_var", "tp",
+_CORPSE_ENT_SUBS = ("info", "get", "set_var", "unset_var", "tp",
                     "var_move", "revive")
 
 
@@ -20765,13 +21245,13 @@ def _corpse_maps(ctx: ReplyContext, m: "Match", spec: Optional[str]
 
 @registry.command(
     "corpse",
-    usage="!corpse list [map=<map>|all] | info <id> [short] | get <id> <path> | set_var <id> <path> <value> | delete_var <id> <path> | tp <id> <x> <y> [<map>] | var_move <id> <path> <dest_id> [<dest_path>] | revive <id> | remove <id> [<id> ...] | clear [map=<map>|all]",
+    usage="!corpse list [map=<map>|all] | info <id> [short] | get <id> <path> | set_var <id> <path> <value> | unset_var <id> <path> | tp <id> <x> <y> [<map>] | var_move <id> <path> <dest_id> [<dest_path>] | revive <id> | remove <id> [<id> ...] | clear [map=<map>|all]",
     desc=(
         "Shorthands for the commands that act on corpses (W18): each form "
         "runs the `!ent` or `!find` form it is named after, so its checks, "
         "replies and undo are that command's. `list` = `!find dead` (the "
         "channel's map, `map=<map>` or `map=all`); `info` / `get` / "
-        "`set_var` / `delete_var` / `tp` / `var_move` / `revive` = the "
+        "`set_var` / `unset_var` / `tp` / `var_move` / `revive` = the "
         "`!ent` subcommand of that name on a corpse (`var_move` without a "
         "destination path keeps the source's path); `remove` takes "
         "several corpses at once; `clear` removes every corpse on the "
@@ -20848,8 +21328,8 @@ for _sub, _usage, _desc in (
         ("set_var", "!corpse set_var <id> <path> <value>",
          "Write a corpse's var, as `!ent set_var` (store checks only: no "
          "clamps, hooks or death check)."),
-        ("delete_var", "!corpse delete_var <id> <path>",
-         "Delete a corpse's var, as `!ent delete_var`."),
+        ("unset_var", "!corpse unset_var <id> <path>",
+         "Delete a corpse's var, as `!ent unset_var`."),
         ("tp", "!corpse tp <id> <x> <y> [<map>]",
          "Drag a corpse to a cell, as `!ent tp` (its stored parts keep "
          "their offsets; no tile or zone hooks)."),
@@ -21105,6 +21585,41 @@ def _parse_find_predicate(token: str) -> Tuple[str, str, Optional[str]]:
         "action"  — action:NAME            (value is None, key is NAME)
         "<op>"    — one of =, !=, <, <=, >, >=  (key is var path, value is RHS)
     Raises VTTError on malformed input."""
+    if token.startswith("where:"):
+        # where:<expression> (#552): a read-only formula, self = the
+        # candidate; checked here so a bad one is refused before anything
+        # is read.
+        src = token[len("where:"):]
+        if not src.strip():
+            raise VTTError("`where:` needs a formula: "
+                           "`where:\"entity[self].hp < entity[self].max_hp\"`.")
+        _check_where_formula(src)
+        return "where", src, None
+    if token.startswith("zone:"):
+        # zone:<name> (#452): units with a cell in the zone.
+        name = token[len("zone:"):]
+        if not name:
+            raise VTTError("`zone:` predicate needs a zone name.")
+        return "zone", name, None
+    if token.startswith("part_of:"):
+        # part_of:<eid> (#452): the unit's body parts, parts of parts too.
+        name = token[len("part_of:"):]
+        if not name:
+            raise VTTError("`part_of:` predicate needs a unit id.")
+        return "part_of", name, None
+    if token.startswith("riding:"):
+        # riding:<eid>[:<slot>] (#452): the units mounted on it.
+        parts = token[len("riding:"):].split(":")
+        if len(parts) not in (1, 2) or not all(parts):
+            raise VTTError("`riding:` predicate needs `riding:<eid>` or "
+                           "`riding:<eid>:<slot>`.")
+        return "riding", parts[0], (parts[1] if len(parts) > 1 else None)
+    if token.startswith("sees:"):
+        # sees:<eid> (#452): the units it sees (visible_entities).
+        name = token[len("sees:"):]
+        if not name:
+            raise VTTError("`sees:` predicate needs a unit id.")
+        return "sees", name, None
     if token.startswith("status:"):
         name = token[len("status:"):]
         if not name:
@@ -21182,7 +21697,9 @@ def _parse_find_predicate(token: str) -> Tuple[str, str, Optional[str]]:
         f"Unrecognized find predicate `{token}`. Expected `key=value`, "
         f"`key<value`, `status:NAME`, `group:NAME`, `action:NAME`, "
         f"`map:NAME`, `size:<category>[+|-]`, `near:<eid>:<radius>`, "
-        f"`within:<x>:<y>:<radius>` or `chain:<eid>:<count>[:<max_jump>]`."
+        f"`within:<x>:<y>:<radius>`, `chain:<eid>:<count>[:<max_jump>]`, "
+        f"`zone:NAME`, `part_of:<eid>`, `riding:<eid>[:<slot>]`, "
+        f"`sees:<eid>` or `where:\"<formula>\"`."
     )
 
 
@@ -21299,6 +21816,9 @@ def _parse_find_selector(token: str) -> Tuple[bool, List[Tuple[str, str, Optiona
     body = token[1:] if neg else token
     if not body:
         raise VTTError("`!` needs a predicate after it (`!status:stunned`).")
+    if body.startswith("where:"):
+        # A formula is one predicate: a `|` inside it is formula text.
+        return neg, [_parse_find_predicate(body)]
     alts: List[Tuple[str, str, Optional[str]]] = []
     for raw in body.split("|"):
         if not raw:
@@ -21314,8 +21834,11 @@ def _parse_find_selector(token: str) -> Tuple[bool, List[Tuple[str, str, Optiona
             if not alts:
                 raise
         kind, key, _val = alts[-1]
-        if kind in ("status", "group", "action", "map", "tag"):
+        if kind in ("status", "group", "action", "map", "tag", "zone",
+                    "part_of", "sees"):
             alts.append((kind, raw, None))
+        elif kind == "riding":
+            alts.append(_parse_find_predicate("riding:" + raw))
         elif kind == "size":
             alts.append(_parse_find_predicate("size:" + raw))
         elif kind == "near":
@@ -21377,11 +21900,400 @@ def _chain_order(selectors) -> Optional[List[str]]:
     return None
 
 
+def _is_cells_word(tok: str) -> bool:
+    """Whether `tok` is a `cells:` word (#455), negated or not."""
+    return tok.startswith("cells:") or tok.startswith("!cells:")
+
+
+def _select_cells(ctx: ReplyContext, m: Match, words: List[str],
+                  map_name: Optional[str], pov: Optional[str],
+                  default_map: Optional["Map"] = None) -> Tuple["Map",
+                                                                List[Tuple[int, int]]]:
+    """The cells a run of `cells:` words names (#455), on one map, by row:
+    `cells:<x1>:<y1>:<x2>:<y2>`, `cells:zone:<name>`, `cells:tag:<filter>`
+    (the tile's tags, its template's and the ground's included),
+    `cells:all`, `cells:free` (no unit stands there); the words AND
+    together, `!` negates one, at least one is plain. The map: `map_name`,
+    else a zone word's map, else `default_map`, else the channel's. Under
+    a view (`pov`) only the cells it sees, and a zone it can't see reads as
+    missing. Refused past formula_cell_limit cells."""
+    parsed: List[Tuple[bool, str, str]] = []
+    for w in words:
+        neg = w.startswith("!")
+        spec = w[len("!cells:") if neg else len("cells:"):]
+        if not spec:
+            raise VTTError(f"`{w}` needs what to sweep: `cells:<x1>:<y1>:"
+                           f"<x2>:<y2>`, `cells:zone:<name>`, "
+                           f"`cells:tag:<filter>`, `cells:all` or "
+                           f"`cells:free`.")
+        low = spec.lower()
+        if low in ("all", "free"):
+            parsed.append((neg, low, ""))
+        elif spec.startswith("zone:") and spec[5:]:
+            parsed.append((neg, "zone", spec[5:]))
+        elif spec.startswith("tag:") and spec[4:]:
+            check_tag_filter(spec[4:])
+            parsed.append((neg, "tag", spec[4:]))
+        else:
+            parts = spec.split(":")
+            try:
+                nums = [int(p) for p in parts]
+            except ValueError:
+                nums = []
+            if len(nums) != 4:
+                raise VTTError(
+                    f"`{w}`: a cell word is `cells:<x1>:<y1>:<x2>:<y2>`, "
+                    f"`cells:zone:<name>`, `cells:tag:<filter>`, "
+                    f"`cells:all` or `cells:free`.")
+            parsed.append((neg, "rect", ":".join(map(str, nums))))
+    if not any(not neg for neg, _k, _v in parsed):
+        raise VTTError("A cell sweep needs a plain `cells:` word to start "
+                       "from (`!cells:...` only takes cells away).")
+    zones: Dict[str, Any] = {}
+    for _neg, kind, val in parsed:
+        if kind != "zone":
+            continue
+        zm = m.zone_map(val)
+        if zm is None or (pov is not None
+                          and not m.zone_visible_to(val, pov, zm)):
+            raise VTTError(f"`cells:zone:{val}`: no zone named `{val}`" + (
+                " (or this channel's view can't see it)."
+                if pov is not None else "."))
+        zones[val] = zm
+    if map_name is not None:
+        mp = _one_map(ctx, m, map_name)
+    elif zones:
+        mp = next(iter(zones.values()))
+    elif default_map is not None:
+        mp = default_map
+    else:
+        mp = _one_map(ctx, m, None)
+    for zn, zm in zones.items():
+        if zm is not mp:
+            raise VTTError(f"`cells:zone:{zn}` lies on map `{zm.name}`, "
+                           f"not on `{mp.name}`: a sweep covers one map.")
+    W, H = mp.grid_width, mp.grid_height
+    zcells = {zn: {tuple(c) for c in mp.zones[zn]["cells"]} for zn in zones}
+
+    def enum(kind: str, val: str):
+        if kind == "rect":
+            x1, y1, x2, y2 = map(int, val.split(":"))
+            xa, xb = sorted((x1, x2))
+            ya, yb = sorted((y1, y2))
+            xa, ya, xb, yb = max(xa, 1), max(ya, 1), min(xb, W), min(yb, H)
+            return [(x, y) for y in range(ya, yb + 1)
+                    for x in range(xa, xb + 1)]
+        if kind == "zone":
+            return sorted((tuple(c) for c in mp.zones[val]["cells"]),
+                          key=lambda c: (c[1], c[0]))
+        if kind == "tag" and m.ground_template(mp) is None:
+            return sorted(mp.tiles, key=lambda c: (c[1], c[0]))
+        return [(x, y) for y in range(1, H + 1) for x in range(1, W + 1)]
+
+    def size(kind: str, val: str) -> int:
+        if kind == "rect":
+            x1, y1, x2, y2 = map(int, val.split(":"))
+            return (abs(x2 - x1) + 1) * (abs(y2 - y1) + 1)
+        if kind == "zone":
+            return len(mp.zones[val]["cells"])
+        if kind == "tag" and m.ground_template(mp) is None:
+            return len(mp.tiles)
+        return W * H
+
+    def test(kind: str, val: str, x: int, y: int) -> bool:
+        if kind == "rect":
+            x1, y1, x2, y2 = map(int, val.split(":"))
+            return min(x1, x2) <= x <= max(x1, x2) \
+                and min(y1, y2) <= y <= max(y1, y2)
+        if kind == "zone":
+            return (x, y) in zcells[val]
+        if kind == "tag":
+            if pov is not None and not m.tile_visible_to(x, y, pov, mp):
+                return False
+            return tag_filter_matches(m.tile_tags(x, y, mp), val)
+        if kind == "free":
+            occ = m.cell_occupant(x, y, mp=mp)
+            return occ is None or _pov_hides(m, pov, occ)
+        return True
+
+    start = min((p for p in parsed if not p[0]),
+                key=lambda p: size(p[1], p[2]))
+    out = []
+    for x, y in enum(start[1], start[2]):
+        if not mp.in_bounds(x, y):
+            continue
+        if pov is not None and not m._fog_terrain_visible(pov, x, y, mp):
+            continue
+        if all(test(k, v, x, y) != neg for neg, k, v in parsed):
+            out.append((x, y))
+    limit = int(m.rules.get("formula_cell_limit", 100000))
+    if len(out) > limit:
+        raise VTTError(f"The `cells:` words name {len(out)} cells, more "
+                       f"than formula_cell_limit ({limit}) allows.")
+    return mp, out
+
+
+def _target_selector(ctx: ReplyContext, m: Match, notes: List[str]):
+    """The `select` reader a list target's selector words go through
+    (#433, action.parse_target): `!find`'s grammar over the channel's view
+    for everyone (a host too, unless pov_host_names_hidden lets the host
+    name hidden units), `find:"<words>"` holding any selector words. A
+    selector matching nothing is refused when no id was typed, else named
+    in a ⚠️ (into `notes`, with the query's own ⚠️ lines)."""
+    def view() -> Optional[str]:
+        return None if _host_names_hidden(ctx, m) else _query_pov(ctx, m)
+
+    def expand(words: List[str]) -> List[str]:
+        out: List[str] = []
+        for w in words:
+            if w.startswith("!find:"):
+                raise VTTError(f"`{w}`: `!` goes on a word inside "
+                               f"`find:\"...\"`, not on `find:`.")
+            if w.startswith("find:"):
+                inner = split_command_line(w[len("find:"):])
+                if not inner:
+                    raise VTTError("`find:` needs selector words: "
+                                   "`find:\"team=blue hp<5\"`.")
+                if any(_is_cells_word(t) for t in inner):
+                    raise VTTError("`cells:` words name cells: they go "
+                                   "in a location_list target.")
+                out += inner
+            else:
+                out.append(w)
+        return out
+
+    def select(kind: str, words: List[str], typed: bool = False,
+               map_name: Optional[str] = None):
+        pov = view()
+        text = " ".join(words)
+        if kind == "cells":
+            mp, cells = _select_cells(ctx, m, words, map_name, pov)
+            if not cells:
+                if not typed:
+                    raise VTTError(f"`{text}` names no cell.")
+                notes.append(f"⚠️ `{text}` names no cell.")
+            return mp.name, cells
+        preds = _bind_find_maps(ctx, m, [_parse_find_selector(t)
+                                         for t in expand(words)])
+        with m.vision_pass(), _selector_view(m, preds):
+            if kind == "entity":
+                got = [e.id for e in m.entities_in_turn_order()
+                       if not _pov_hides(m, pov, e.id)
+                       and _find_match_entity(m, e, preds, pov)]
+                chain = _chain_order(preds)
+                if chain is not None:
+                    got.sort(key=lambda i: chain.index(i)
+                             if i in chain else len(chain))
+            else:
+                got = [cid for mp_, cx, cy, cid, corpse in m.every_corpse()
+                       if (pov is None or m.corpse_visible_to(
+                           cid, corpse, cx, cy, pov, mp_))
+                       and _find_match_corpse(m, cid, (cx, cy, corpse, mp_),
+                                              preds, pov)]
+        notes.extend(_selector_notes(m, preds, pov))
+        noun = "unit" if kind == "entity" else "corpse"
+        if not got:
+            if not typed:
+                raise VTTError(f"`{text}` matches no {noun}"
+                               + (" this channel's view sees."
+                                  if pov is not None else "."))
+            notes.append(f"⚠️ `{text}` matches no {noun}"
+                         + (" this channel's view sees."
+                            if pov is not None else "."))
+        return got
+
+    return select
+
+
+def _check_where_formula(src: str) -> None:
+    """A `where:` formula (#552) parses as a read-only expression: the
+    `$()` test (ARG_SAFE functions only, no `!func`s), worded for it."""
+    from formula import validate_arg_safe
+    try:
+        validate_arg_safe(src)
+    except FormulaError as ex:
+        raise VTTError("`where:` " + str(ex).replace(
+            "a $() inline argument", "a `where:` selector").replace(
+            "inline $() argument", "formula"))
+
+
+class _WhereState:
+    """One `where:` word's reading over a query: the formula, how many
+    candidates it may still read (the owner limit selector_formula_checks)
+    and the errors it met (no match each; named once at the end)."""
+
+    def __init__(self, src: str) -> None:
+        self.src = src
+        self.left = owner_limit("selector_formula_checks")
+        self.errors = 0
+        self.first: Optional[str] = None
+
+
+def _where_matches(m: Match, cid: str, st: "_WhereState") -> bool:
+    """Whether `where:`'s formula holds with self = `cid` (a unit or a
+    corpse id). Runs inside _selector_view (the caller's private view, secret
+    rules hidden); a runtime error is no match, counted."""
+    if st.left <= 0:
+        raise VTTError(
+            f"`where:` would read more units or corpses than the owner "
+            f"limit selector_formula_checks "
+            f"({owner_limit('selector_formula_checks')}) allows: narrow the "
+            f"query with other words first (they are read before "
+            f"`where:`).")
+    st.left -= 1
+    try:
+        return bool(FormulaEngine(m).eval_expression(
+            st.src, EvalCtx(this=m.current_entity_id(), target=cid)))
+    except (FormulaError, VTTError) as ex:
+        st.errors += 1
+        if st.first is None:
+            st.first = f"`{cid}`: {ex}"
+        return False
+
+
+@contextlib.contextmanager
+def _selector_view(m: Match, selectors):
+    """While a query with a `where:` word matches: the vars read as the
+    command's reader may read them (private ones missing, as in `$()`), and
+    secret rules hidden. Nothing else changes."""
+    if not any(k == "where" for _n, alts in selectors for k, _k, _v in alts):
+        yield
+        return
+    from formula import _IN_ARG_TOKEN
+    token = _IN_ARG_TOKEN.set(True)
+    try:
+        with m.private_view(VAR_READER.get()):
+            yield
+    finally:
+        _IN_ARG_TOKEN.reset(token)
+
+
+def _ref_unit(m: Match, kind: str, key: str, pov: Optional[str]) -> Entity:
+    """The unit a `part_of:` / `riding:` / `sees:` word names, read through
+    the query's view (a hidden one reads as missing, as `near:`)."""
+    eid = _resolve_eid(m, key, view=False)
+    if eid not in m.entities or _pov_hides(m, pov, eid):
+        raise VTTError(f"`{kind}:` reference entity `{key}` not found.")
+    return m.entities[eid]
+
+
+def _bind_find_refs(ctx: ReplyContext, m: Match, selectors) -> list:
+    """The words naming another thing worked out once per query (#452,
+    #552): `zone:` -> (unit ids, map, cells), `part_of:` / `riding:` /
+    `sees:` -> the ids they match, `where:` -> its _WhereState (refused to a
+    non-host while inline_args_access is host: formulas read through fog).
+    Words holding `where:` move to the end, so it reads only candidates
+    every other word let through."""
+    kinds = ("zone", "part_of", "riding", "sees", "where")
+    if not any(k in kinds for _n, alts in selectors for k, _k, _v in alts):
+        return selectors
+    pov = _query_pov(ctx, m)
+    host = _acts_as_host(ctx, m)
+    memo: Dict[Tuple[str, str, Any], Any] = {}
+
+    def resolve(kind: str, key: str, val: Any) -> Any:
+        if kind == "where":
+            if not host and str(m.rules.get("inline_args_access", "all")) \
+                    == "host":
+                raise VTTError("`where:` formulas are host-only on this "
+                               "match (inline_args_access): a formula reads "
+                               "past the channel's view.")
+            return _WhereState(key)
+        if kind == "zone":
+            mp = m.zone_map(key)
+            if mp is None or (pov is not None
+                              and not m.zone_visible_to(key, pov, mp)):
+                raise VTTError(
+                    f"`zone:` no zone named `{key}`" + (
+                        " (or this channel's view can't see it)."
+                        if pov is not None else "."))
+            return (frozenset(m.entities_in_zone(key, mp)), mp.name,
+                    frozenset(tuple(c) for c in mp.zones[key]["cells"]))
+        ref = _ref_unit(m, kind, key, pov)
+        if kind == "part_of":
+            return frozenset(p.id for p in m.entity_part_subtree(ref.id))
+        if kind == "riding":
+            if val is not None:
+                slots = ref.vars.get("slots")
+                if not isinstance(slots, dict) or val not in slots:
+                    raise VTTError(f"`riding:` `{ref.id}` has no seat "
+                                   f"`{val}`.")
+            return frozenset(r.id for r in m.vehicle_riders(ref.id)
+                             if val is None or r.mount_slot == val)
+        # sees: a non-host asks only about the view's own team's units, as
+        # `!map ent_sight`: an enemy's sight answers its vision radius.
+        if pov is not None and not host:
+            root = m.body_root(ref)
+            if root.team is None or str(root.team) != str(pov):
+                raise VTTError(
+                    f"`sees:` reads the sight of your own team's units only "
+                    f"(this channel's team is `{pov}`).")
+        if not ref.is_alive:
+            return frozenset()
+        budget = [int(m.rules.get("formula_cell_limit", 100000))]
+        out = set()
+        for o in m.entities_in_turn_order():
+            if o.id == ref.id or not o.is_alive or o.map != ref.map \
+                    or o.is_glued_part or o.is_hidden_rider:
+                continue
+            if m.unit_sees_unit(ref, o, budget):
+                out.add(o.id)
+        return frozenset(out)
+
+    out = []
+    for neg, alts in selectors:
+        new_alts = []
+        for kind, key, val in alts:
+            if kind in kinds:
+                mk = (kind, key, val)
+                if kind == "where" or mk not in memo:
+                    memo[mk] = resolve(kind, key, val)
+                val = memo[mk]
+            new_alts.append((kind, key, val))
+        out.append((neg, new_alts))
+    plain = [w for w in out if not any(k == "where" for k, _k, _v in w[1])]
+    return plain + [w for w in out if w not in plain]
+
+
+def _with_notes(notes: List[str], text: str) -> str:
+    """A reply with the query's ⚠️ lines after it."""
+    return "\n".join([text] + list(notes)) if notes else text
+
+
+def _selector_notes(m: Match, selectors, pov: Optional[str] = None
+                    ) -> List[str]:
+    """The ⚠️ lines a query ends with: a `where:` formula that failed on
+    some candidates (no match each), and a comparison whose value is the
+    name of a var units hold (`hp<max_hp` compares with the text, #552)."""
+    notes: List[str] = []
+    for _neg, alts in selectors:
+        for kind, key, val in alts:
+            if kind == "where" and isinstance(val, _WhereState) \
+                    and val.errors:
+                notes.append(
+                    f"⚠️ `where:` failed on {val.errors} "
+                    f"{'candidate' if val.errors == 1 else 'candidates'} "
+                    f"(read as no match), first {val.first}")
+            elif kind in _FIND_OPS and isinstance(val, str) and val \
+                    and isinstance(_coerce_for_compare(val), str) \
+                    and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", val) \
+                    and any(
+                        _entity_path_value(m, e, val, pov)[0]
+                        for e in m.entities.values()
+                        if not _pov_hides(m, pov, e.id)):
+                notes.append(
+                    f"⚠️ `{key}{kind}{val}` compares `{key}` with the text "
+                    f"`{val}`, though units hold a var `{val}`. To compare "
+                    f"two vars use `where:`: `where:\"entity[self].{key} "
+                    f"{'==' if kind == '=' else kind} entity[self].{val}\"`.")
+    return notes
+
+
 def _bind_find_maps(ctx: ReplyContext, m: Match, selectors) -> list:
     """`selectors` with each `within:<x>:<y>` cell put on one map: the map
     a plain `map:<name>` word names (every one must exist), else the
     channel's map by the hierarchy."""
-    selectors = _bind_find_chains(ctx, m, selectors)
+    selectors = _bind_find_refs(ctx, m, _bind_find_chains(ctx, m, selectors))
     named = [alts[0][1] for neg, alts in selectors
              if not neg and len(alts) == 1 and alts[0][0] == "map"]
     view = _view_pov(ctx, m, [])
@@ -21502,6 +22414,18 @@ def _find_all_preds(m: Match, e: Entity, predicates: List[Tuple[str, str, Option
             continue
         if kind == "chain":
             if e.id not in (val or ()):
+                return False
+            continue
+        if kind == "zone":
+            if e.id not in val[0]:
+                return False
+            continue
+        if kind in ("part_of", "riding", "sees"):
+            if e.id not in val:
+                return False
+            continue
+        if kind == "where":
+            if not _where_matches(m, e.id, val):
                 return False
             continue
         if kind == "near":
@@ -21632,8 +22556,17 @@ def _find_match_corpse(m: Match, cid: str, loc: Tuple[Any, ...],
         if kind == "action":
             raise VTTError("`action:` doesn't apply to corpses: a corpse "
                            "uses no actions.")
-        if kind == "chain":
-            return False          # a chain bounces among living units
+        if kind in ("chain", "part_of", "riding", "sees"):
+            # A chain bounces among living units; a corpse is no part,
+            # rider or viewer's sight of anyone's (its parts lie in it).
+            return False
+        if kind == "zone":
+            bx, by, bw, bh = _corpse_body_box(m, loc)
+            return mp.name == val[1] and any(
+                (cx, cy) in val[2] for cy in range(by, by + bh)
+                for cx in range(bx, bx + bw))
+        if kind == "where":
+            return _where_matches(m, cid, val)
         if kind in ("near", "within"):
             radius = _coerce_for_compare(val)
             if isinstance(radius, bool) or not isinstance(radius,
@@ -21757,7 +22690,19 @@ def _find_compare(kind: str, lhs: Any, rhs: Any) -> bool:
         "from `<eid>` reaches, each the nearest to the link before within "
         "max_jump cells, listed (and swept by `!foreach`) in chain order: "
         "`!foreach chain:mage:4:3 ; ent damage $id 5`. A chain bounces only "
-        "through units the channel's view sees."
+        "through units the channel's view sees. `zone:NAME` matches the "
+        "units with a cell in the zone (a corpse: a cell of its body), "
+        "`part_of:<eid>` the unit's body parts (parts of parts too, "
+        "destroyed ones included), `riding:<eid>` the units mounted on it "
+        "(`riding:<eid>:<slot>` one seat), `sees:<eid>` the units it sees "
+        "(range, line of sight, stealth; under a team view only your own "
+        "team's units may be asked about). `where:\"<formula>\"` matches "
+        "where a read-only expression holds with self = the unit (a corpse: "
+        "its id, read with corpse_var): `!find where:\"entity[self].hp * 2 "
+        "<= entity[self].max_hp\"`. It reads private vars as missing, is "
+        "host-only under `inline_args_access host`, is read after the "
+        "other words and at most selector_formula_checks times (an owner "
+        "limit); a unit it fails on is no match, named in a ⚠️."
     ),
     snapshot=False,
 )
@@ -21812,7 +22757,7 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
         predicates = _bind_find_maps(
             ctx, m, [_parse_find_selector(t) for t in pred_tokens])
         pov = _query_pov(ctx, m)
-        with m.vision_pass():
+        with m.vision_pass(), _selector_view(m, predicates):
             if scope in ("units", "all"):
                 hits += [("unit", e) for e in m.entities_in_turn_order()
                          if not _pov_hides(m, pov, e.id)
@@ -21827,6 +22772,7 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
                         hits.append(("corpse", (cid, loc)))
     except VTTError as ex:
         return await ctx.send(f"❌ {ex}")
+    notes = _selector_notes(m, predicates, pov)
 
     def hit_id(h) -> str:
         return h[1].id if h[0] == "unit" else h[1][0]
@@ -21853,7 +22799,7 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
     if output == "count" or aggregates:
         head = f"**{len(hits)}** {'match' if len(hits) == 1 else 'matches'}."
         if not aggregates:
-            return await ctx.send(head)
+            return await ctx.send(_with_notes(notes, head))
         lines = [head]
         for kind, path in aggregates:
             # The numbers the caller may read (private vars read as
@@ -21879,10 +22825,10 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
             note = (f" ({len(nums)} of {len(hits)} hold a number)"
                     if len(nums) < len(hits) else "")
             lines.append(f"{kind} `{path}`: **{val}**{note}")
-        return await ctx.send("\n".join(lines))
+        return await ctx.send(_with_notes(notes, "\n".join(lines)))
     if not hits:
-        return await ctx.send("No corpses match." if scope == "dead"
-                              else "No entities match.")
+        return await ctx.send(_with_notes(notes, "No corpses match." if scope == "dead"
+                              else "No entities match."))
     chain = _chain_order(predicates)
     if chain is not None and not sort_var:
         # A chain lists its links in bounce order (W18).
@@ -21907,7 +22853,7 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
         hits.sort(key=_sort_key, reverse=sort_desc)
     if output == "ids":
         # Plain space-separated ids, ready to paste into another command.
-        return await ctx.send(" ".join(hit_id(h) for h in hits))
+        return await ctx.send(_with_notes(notes, " ".join(hit_id(h) for h in hits)))
     word = "match" if len(hits) == 1 else "matches"
     lines = [f"**{len(hits)} {word}:**"]
     for h in hits:
@@ -21937,7 +22883,7 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
                 cells.append(f"{col}={v if found else '—'}")
             row += "  [" + ", ".join(cells) + "]"
         lines.append(row)
-    return await ctx.send("\n".join(lines))
+    return await ctx.send(_with_notes(notes, "\n".join(lines)))
 
 
 # ---- !roll --------------------------------------------------------------
@@ -22624,7 +23570,15 @@ def _split_foreach_commands(cmd_tokens: List[str]) -> List[List[str]]:
         "a player's invocation queues for approval as usual. The check is "
         "default-deny — an alias, a `$`-token in the command/subcommand "
         "position, or a nested `batch`/`run`/`macro`/`eval`/`foreach` all count "
-        "as mutating, so spell read-only commands out."
+        "as mutating, so spell read-only commands out. CELL SWEEPS: "
+        "`cells:` words sweep cells instead of units, `$x $y $map $i $n` "
+        "substituted: `cells:<x1>:<y1>:<x2>:<y2>`, `cells:zone:<name>`, "
+        "`cells:tag:<filter>` (the tile's tags), `cells:all`, `cells:free` "
+        "(no unit stands there); they AND together, `!` takes one away, and "
+        "`map:<name>` picks the map (else a zone word's, else this "
+        "channel's): `!foreach cells:zone:gas cells:free ; zone place fire "
+        "$x $y`. A cell sweep takes no unit words and no `$id`; at most "
+        "formula_cell_limit cells and macro_step_limit commands."
     ),
 )
 async def foreach_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
@@ -22699,42 +23653,52 @@ async def _foreach_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     scope = "units"
     if sel_tokens[0].lower() in ("dead", "all"):
         scope, sel_tokens = sel_tokens[0].lower(), sel_tokens[1:]
+    # A non-host's sweep (only reachable when every inner command is
+    # read-only) sees what `!find` would: $id/$x/$y would otherwise hand
+    # out hidden units' positions. A host's sweep acts on the real board.
+    pov = None if _acts_as_host(ctx, m) else _query_pov(ctx, m)
+    if any(_is_cells_word(t) for t in sel_tokens):
+        return await _foreach_cells(ctx, mgr, m, scope, sel_tokens,
+                                    commands, pov)
     targets: List[Tuple[str, str, int, int, str, str]] = []
+    notes: List[str] = []
     try:
         predicates = _bind_find_maps(
             ctx, m, [_parse_find_selector(t) for t in sel_tokens])
-        # A non-host's sweep (only reachable when every inner command is
-        # read-only) sees what `!find` would: $id/$x/$y would otherwise hand
-        # out hidden units' positions. A host's sweep acts on the real board.
-        pov = None if _acts_as_host(ctx, m) else _query_pov(ctx, m)
-        # Snapshot the substitution values up front so the target set is
-        # fixed even if the per-entity commands move / kill / spawn
-        # entities.
-        if scope in ("units", "all"):
-            targets += [(e.id, e.name, e.x, e.y, (e.team or ""), e.map or "")
-                        for e in m.entities_in_turn_order()
-                        if not _pov_hides(m, pov, e.id)
-                        and _find_match_entity(m, e, predicates, pov)]
-            chain = _chain_order(predicates)
-            if chain is not None:
-                # A chain sweeps its links in bounce order (W18).
-                targets.sort(key=lambda t: chain.index(t[0])
-                             if t[0] in chain else len(chain))
-        if scope in ("dead", "all"):
-            team_var = str(m.rules.get("team_var", "team"))
-            for mp_, cx, cy, cid, corpse in m.every_corpse():
-                if pov is not None and not m.corpse_visible_to(
-                        cid, corpse, cx, cy, pov, mp_):
-                    continue
-                loc = (cx, cy, corpse, mp_)
-                if not _find_match_corpse(m, cid, loc, predicates, pov):
-                    continue
-                ent = corpse.get("entity") or {}
-                _f, team = _corpse_path_value(m, loc, team_var)
-                targets.append((cid, str(ent.get("name") or cid), cx, cy,
-                                "" if team is None else str(team), mp_.name))
+        with _selector_view(m, predicates):
+            # Snapshot the substitution values up front so the target set
+            # is fixed even if the per-entity commands move / kill / spawn
+            # entities.
+            if scope in ("units", "all"):
+                targets += [(e.id, e.name, e.x, e.y, (e.team or ""),
+                             e.map or "")
+                            for e in m.entities_in_turn_order()
+                            if not _pov_hides(m, pov, e.id)
+                            and _find_match_entity(m, e, predicates, pov)]
+                chain = _chain_order(predicates)
+                if chain is not None:
+                    # A chain sweeps its links in bounce order (W18).
+                    targets.sort(key=lambda t: chain.index(t[0])
+                                 if t[0] in chain else len(chain))
+            if scope in ("dead", "all"):
+                team_var = str(m.rules.get("team_var", "team"))
+                for mp_, cx, cy, cid, corpse in m.every_corpse():
+                    if pov is not None and not m.corpse_visible_to(
+                            cid, corpse, cx, cy, pov, mp_):
+                        continue
+                    loc = (cx, cy, corpse, mp_)
+                    if not _find_match_corpse(m, cid, loc, predicates, pov):
+                        continue
+                    ent = corpse.get("entity") or {}
+                    _f, team = _corpse_path_value(m, loc, team_var)
+                    targets.append((cid, str(ent.get("name") or cid), cx,
+                                    cy, "" if team is None else str(team),
+                                    mp_.name))
+        notes = _selector_notes(m, predicates, pov)
     except VTTError as ex:
         return await ctx.send(f"❌ {ex}")
+    if notes:
+        await ctx.send("\n".join(notes))
     if not targets:
         return await ctx.send(("No corpses match" if scope == "dead"
                                else "No entities match") + "; nothing to do.")
@@ -22752,6 +23716,66 @@ async def _foreach_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     == ASSERT_STOP:
                 return await _stop_after_assert(
                     ctx, f"foreach (at `{eid}`)", total - i)
+
+
+_UNIT_TOKEN_RE = re.compile(r"\$(id|name|team)")
+
+
+async def _foreach_cells(ctx: ReplyContext, mgr: MatchManager, m: Match,
+                         scope: str, sel_tokens: List[str],
+                         commands: List[List[str]],
+                         pov: Optional[str]) -> Any:
+    """`!foreach cells:... ; <command>` (#455): the commands run once per
+    cell the `cells:` words name, with `$x $y $map $i $n`. A `map:<name>`
+    word picks the map; a unit word, `dead` / `all` and the unit tokens
+    `$id` / `$name` / `$team` are refused (a cell has none)."""
+    if scope != "units":
+        return await ctx.send(f"❌ A cell sweep takes no `{scope}`: it walks "
+                              f"cells, not units or corpses.")
+    map_name = None
+    words = []
+    for t in sel_tokens:
+        if _is_cells_word(t):
+            words.append(t)
+        elif t.startswith("map:") and t[4:] and map_name is None:
+            map_name = t[4:]
+        else:
+            return await ctx.send(
+                f"❌ `{t}`: a cell sweep takes `cells:` words and one "
+                f"`map:<name>`; unit words go in a sweep of their own.")
+    for cmd in commands:
+        for t in cmd:
+            hit = _UNIT_TOKEN_RE.search(t)
+            if hit:
+                return await ctx.send(
+                    f"❌ `{hit.group(0)}` names a unit, and a cell sweep has "
+                    f"none: it takes `$x $y $map $i $n`.")
+    try:
+        mp, cells = _select_cells(ctx, m, words, map_name, pov)
+    except VTTError as ex:
+        return await ctx.send(f"❌ {ex}")
+    if not cells:
+        return await ctx.send("No cells match; nothing to do.")
+    steps = int(m.rules.get("macro_step_limit", 10000))
+    if len(cells) * len(commands) > steps:
+        return await ctx.send(
+            f"❌ The sweep would run {len(cells) * len(commands)} commands "
+            f"({len(cells)} cells), more than macro_step_limit ({steps}) "
+            f"allows.")
+    total = len(cells)
+    noun = "cell" if total == 1 else "cells"
+    ncmd = (f"{len(commands)} command(s) each" if len(commands) > 1
+            else "1 command")
+    await ctx.send(f"foreach: applying {ncmd} to {total} {noun}"
+                   f"{_on_map(m, mp)}...")
+    for i, (x, y) in enumerate(cells, 1):
+        for cmd in commands:
+            sub = [_foreach_subst(t, "", "", x, y, "", i, total, mp.name)
+                   for t in cmd]
+            if await registry.dispatch_no_snapshot(sub[0], sub[1:], ctx,
+                                                   mgr) == ASSERT_STOP:
+                return await _stop_after_assert(
+                    ctx, f"foreach (at ({x},{y}))", total - i)
 
 
 @registry.command("state", access="all", usage="!state [full]", desc="Show match summary, entities, and map from this channel's POV. `!state full` (host-gated) forces the omniscient view.")
@@ -23188,8 +24212,8 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"📝 Noted seq {snap.sequence} "
                               f"({snap.plain_summary()}): {text}")
 
-    if sub == "delete":
-        if await return_help_if_not_enough_args(ctx, args, 2, "history", "delete"):
+    if sub == "remove":
+        if await return_help_if_not_enough_args(ctx, args, 2, "history", "remove"):
             return
         name = args[1]
         m.history.delete_manual(name)
@@ -24045,7 +25069,7 @@ registry.annotate_sub(
     desc=(
         "Create or overwrite a named manual save bookmarked at the "
         "current state. Manual saves never auto-prune; delete them "
-        "explicitly with `!history delete <name>`."
+        "explicitly with `!history remove <name>`."
     ),
 )
 registry.annotate_sub(
@@ -24060,8 +25084,8 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
-    "history", "delete",
-    usage="!history delete <name>",
+    "history", "remove",
+    usage="!history remove <name>",
     desc="Drop a manual save by name."
 )
 registry.annotate_sub(
@@ -24125,6 +25149,26 @@ registry.annotate_sub(
 )
 
 
+def undo_offer_stale(m: Optional["Match"], stamp: Any) -> Optional[str]:
+    """Why a yes / no undo offer no longer means what it asked (the
+    Discord Yes button checks it), or None. `stamp` is the turns_elapsed
+    the offer was made on, or ("command", <sequence>) for a bare `!undo`'s
+    offer: the newest command autosave then (#584)."""
+    if m is None:
+        return "The match is gone."
+    if isinstance(stamp, (tuple, list)) and stamp and stamp[0] == "command":
+        saves = m.history.command_saves
+        if not saves or saves[-1].sequence != stamp[1]:
+            return ("Another command ran since this question, so it would "
+                    "undo that one instead. Ask again with `!undo`.")
+        return None
+    if m.turns_elapsed != stamp:
+        return None if stamp is None else (
+            "The turn has moved on since this question, so it would undo "
+            "to another point. Ask again with `!undo`.")
+    return None
+
+
 @registry.command(
     "undo",
     usage=(
@@ -24139,11 +25183,42 @@ registry.annotate_sub(
         "round), same confirmation thresholds, same outputs; `preview` "
         "shows what the undo would change without doing it. Exists "
         "because `!history undo` is the most common destructive "
-        "operation and typing it out four times in a row gets old."
+        "operation and typing it out four times in a row gets old. A "
+        "bare `!undo` (#584) asks whether to undo the last command, "
+        "naming it (Discord: Yes / No buttons; the CLI and GUI ask "
+        "inline; elsewhere it names `!undo command 1`): there is no redo."
     ),
     snapshot=False,
 )
 async def undo_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    if not args:
+        # #584: a bare `!undo` means the last command, asked first (there
+        # is no redo).
+        m = active_match(mgr, ctx)
+        saves = m.history.command_saves
+        if not saves:
+            return await ctx.send(
+                "Nothing to undo: no command autosave is kept "
+                "(`!history list` shows what is; `!help undo` the forms).")
+        snap = m.history.get_command_nth_back(1)
+        label = (f"a command of round {snap.round_at_snapshot}"
+                 if _whole_board_read_blocked(ctx, m)
+                 or _host_private_read_refusal(ctx, m, "x")
+                 else f"`{snap.label}`")
+        question = f"Undo the last command, {label}?"
+        offer = getattr(ctx, "offer_confirm", None)
+        if offer is not None:
+            await offer(m, question, "undo", ["command", "1", "confirm"],
+                        stamp=("command", saves[-1].sequence))
+            return None
+        prompt = getattr(ctx, "prompt_choice", None)
+        if prompt is not None:
+            ans = await prompt(question, ["yes", "no"], None, None)
+            if str(ans or "").strip().lower() in ("yes", "y"):
+                return await history_cmd(
+                    ctx, ["undo", "command", "1", "confirm"], mgr)
+            return await ctx.send("Left as it is.")
+        return await ctx.send(f"{question} `!undo command 1` does it.")
     # Prepend "undo" and dispatch to history_cmd. We don't recurse
     # through registry.run because that would also re-trigger
     # autosave bookkeeping and command-name resolution; a direct call
@@ -24511,7 +25586,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 src = held[0]
                 where = (f"`!status passive {src[7:]} remove {pid}`"
                          if src.startswith("status:") else
-                         f"`!ent delete_var {eid} {src}.passives.{pid}`")
+                         f"`!ent unset_var {eid} {src}.passives.{pid}`")
                 raise VTTError(
                     f"Passive `{pid}` of `{eid}` is held by `{src}`: it "
                     f"goes when the unit loses that "
@@ -26182,7 +27257,7 @@ _TILES_OR_ZONES_POINTER = " Ground or object? See `!help tile`."
 
 @registry.command(
     "tile",
-    usage=("!tile <set|line|fill|fill_pattern|copy|del|info|list|clear|face|face_area|def|place|place_area|place_random|find|hook|test|tags> ..."),
+    usage=("!tile <set|line|fill|fill_pattern|copy|unset|info|list|clear|face|face_area|def|place|place_area|place_random|find|hook|test|tags> ..."),
     desc=(
         "The ground of each cell. A tile is that cell's own free-form "
         "data dict: set nested keys with `set`, read them with `info`, "
@@ -26374,8 +27449,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(ack)
 
     # ---- del <x> <y> [<path>] ----
-    if sub == "del":
-        if await return_help_if_not_enough_args(ctx, args, 3, "tile", "del"):
+    if sub == "unset":
+        if await return_help_if_not_enough_args(ctx, args, 3, "tile", "unset"):
             return
         x, y = _parse_xy(args)
         path = args[3] if len(args) >= 4 else None
@@ -26461,17 +27536,60 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # Wipes ALL tile data. Destructive enough to require explicit
     # confirm, mirroring the !history undo confirmation pattern.
     if sub == "clear":
-        confirmed = "confirm" in (a.lower() for a in args[1:])
-        n = len(mp.tiles)
-        if n == 0:
-            return await ctx.send("No tile data to clear.")
-        if not confirmed:
-            return await ctx.send(
-                f"⚠️ This would clear all {n} special tile(s) in this match. "
-                f"To proceed: `!tile clear confirm`."
-            )
-        mp.tiles.clear()
-        return await ctx.send(f"Cleared {n} tile(s).")
+        # #595: one cell, a rectangle, `cells:` words (#455), or the whole
+        # map behind `all confirm`.
+        rest = args[1:]
+        usage = ("`!tile clear <x> <y>`, `!tile clear rect <x1> <y1> <x2> "
+                 "<y2>`, `!tile clear cells:...` or `!tile clear all "
+                 "confirm`")
+        if not rest:
+            raise VTTError(f"Clear what? {usage}.")
+        if rest[0].lower() == "all":
+            if len(rest) > 2 or (len(rest) == 2
+                                 and rest[1].lower() != "confirm"):
+                raise VTTError(f"Unexpected `{' '.join(rest[1:])}` — "
+                               f"usage: `!tile clear all [confirm]`.")
+            n = len(mp.tiles)
+            if n == 0:
+                return await ctx.send("No tile data to clear"
+                                      f"{_on_map(m, mp)}.")
+            if len(rest) < 2:
+                return await ctx.send(
+                    f"⚠️ This would clear all {n} special tile(s)"
+                    f"{_on_map(m, mp)}. To proceed: `!tile clear all "
+                    f"confirm`.")
+            mp.tiles.clear()
+            return await ctx.send(f"Cleared {n} tile(s){_on_map(m, mp)}.")
+        if all(_is_cells_word(t) for t in rest):
+            _mp, cells = _select_cells(ctx, m, rest, mp.name, None)
+        elif rest[0].lower() == "rect":
+            if len(rest) != 5:
+                raise VTTError("Usage: `!tile clear rect <x1> <y1> <x2> "
+                               "<y2>`.")
+            try:
+                x1, y1, x2, y2 = (int(a) for a in rest[1:5])
+            except ValueError:
+                raise VTTError("x1 y1 x2 y2 must be whole numbers.")
+            cells = sorted(_grid_box(mp, x1, y1, x2, y2),
+                           key=lambda c: (c[1], c[0]))
+        elif len(rest) == 2:
+            x, y = _parse_xy(args)
+            if not mp.in_rect(x, y):
+                raise OutOfBounds(f"({x},{y}) {mp.off_text(x, y)}")
+            cells = [(x, y)]
+        else:
+            raise VTTError(f"Unexpected `{' '.join(rest)}` — usage: "
+                           f"{usage}.")
+        gone = [c for c in cells if c in mp.tiles]
+        for c in gone:
+            mp.tiles.pop(c, None)
+        if not gone:
+            return await ctx.send("No tile data there to clear"
+                                  f"{_on_map(m, mp)}.")
+        where = (f"({gone[0][0]},{gone[0][1]})" if len(gone) == 1
+                 else f"{len(gone)} cells")
+        return await ctx.send(f"Cleared the tile data of {where}"
+                              f"{_on_map(m, mp)}.")
 
     # ---- hook add|del|list ----
     # Tile hooks are formulas stored under tiles[(x,y)]["hooks"][when]
@@ -26486,6 +27604,15 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             title, body = registry.help_for(["tile", "hook"])
             return await ctx.send(f"**{title}**\n{body}")
         hsub = args[1].lower()
+        if hsub not in ("add", "del", "list", "remove", "rm", "delete",
+                        "drop") and re.fullmatch(r"-?\d+", hsub):
+            # #598: the cell first, as the other tile edits take it.
+            if len(args) >= 5 and args[3] in TILE_HOOK_NAMES:
+                args = ["hook", "add"] + list(args[1:])
+                hsub = "add"
+            elif len(args) == 3:
+                args = ["hook", "list"] + list(args[1:])
+                hsub = "list"
 
         if hsub == "add":
             # !tile hook add <x> <y> <when> <formula>
@@ -26508,8 +27635,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 f"Set tile ({x},{y}) `{when}` hook."
             )
 
-        if hsub == "del":
-            # !tile hook del <x> <y> <when>
+        if hsub in _REMOVE_WORDS:
+            # !tile hook remove <x> <y> <when>
             if await return_help_if_not_enough_args(ctx, args, 5, "tile", "hook"):
                 return
             x, y = _parse_xy(args, offset=2)
@@ -26583,7 +27710,7 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             except DuplicateId:
                 return await ctx.send(
                     f"❌ template `{name}` already exists. "
-                    f"Use `!tile def del {name}` first or pick a new name."
+                    f"Use `!tile def remove {name}` first or pick a new name."
                 )
             return await ctx.send(f"Defined empty tile template `{name}`.")
 
@@ -26664,8 +27791,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 + (" (reset)" if reset else "") + f": {n} of {placed} placed "
                 f"tile(s) changed.")
 
-        if dsub == "del-data":
-            # !tile def del-data <name> <path>
+        if dsub in ("unset_data", "del-data"):
+            # !tile def unset_data <name> <path>
             if await return_help_if_not_enough_args(ctx, args, 4, "tile", "def"):
                 return
             name = args[2]
@@ -26696,8 +27823,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             m.tile_templates[name].hooks[when] = formula_src
             return await ctx.send(f"Set template `{name}` `{when}` hook.")
 
-        if dsub == "del-hook":
-            # !tile def del-hook <name> <when>
+        if dsub in ("remove_hook", "del-hook"):
+            # !tile def remove_hook <name> <when>
             if await return_help_if_not_enough_args(ctx, args, 4, "tile", "def"):
                 return
             name = args[2]
@@ -26711,8 +27838,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             del m.tile_templates[name].hooks[when]
             return await ctx.send(f"Removed template `{name}` `{when}` hook.")
 
-        if dsub == "del":
-            # !tile def del <name> [confirm]
+        if dsub in _REMOVE_WORDS:
+            # !tile def remove <name> [confirm]
             if await return_help_if_not_enough_args(ctx, args, 3, "tile", "def"):
                 return
             name = args[2]
@@ -26732,7 +27859,7 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     f"later template of that name won't take them over). "
                     f"`!undo command` after the delete brings the template "
                     f"and the links back. To proceed: "
-                    f"`!tile def del {name} confirm`."
+                    f"`!tile def remove {name} confirm`."
                 )
             detached = m.undefine_tile_template(name)
             extra = (
@@ -27266,8 +28393,8 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
-    "tile", "del",
-    usage="!tile del <x> <y> [<path>] [map=<map>]",
+    "tile", "unset",
+    usage="!tile unset <x> <y> [<path>] [map=<map>]",
     desc=(
         "Delete one path from a tile (e.g. `lava.spreads`) or drop "
         "the entire tile entry if no path is given. Parent dicts that "
@@ -27300,22 +28427,29 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "tile", "clear",
-    usage="!tile clear [confirm] [map=<map>]",
+    usage=("!tile clear <x> <y> | !tile clear rect <x1> <y1> <x2> <y2> | "
+           "!tile clear <cells:word ...> | !tile clear all [confirm] "
+           "[map=<map>]"),
     desc=(
-        "Wipe ALL special-tile data from the active match. Requires "
-        "the trailing `confirm` token; without it the command reports "
-        "how many tiles would be cleared and bails."
+        "#595: clear the tile data (template, hooks, every field) of one "
+        "cell, a rectangle (`rect`) or the cells `cells:` words name "
+        "(`cells:zone:gas`, `cells:tag:lava`, as `!foreach` reads them). "
+        "`all` clears every tile of the map, and needs the trailing "
+        "`confirm`: without it the command reports how many tiles would "
+        "be cleared."
     ),
 )
 registry.annotate_sub(
     "tile", "hook",
     usage=(
         "!tile hook add <x> <y> <when> <formula> | "
-        "!tile hook del <x> <y> <when> | "
-        "!tile hook list <x> <y>"
+        "!tile hook remove <x> <y> <when> | "
+        "!tile hook list <x> <y> | "
+        "!tile hook <x> <y> [<when> <formula>]"
     ),
     desc=(
-        "Per-tile ad-hoc hook formulas. The same `when` values as tile "
+        "Per-tile ad-hoc hook formulas (#598: `!tile hook <x> <y> <when> "
+        "<formula>` sets one without `add`, `!tile hook <x> <y>` lists). The same `when` values as tile "
         "templates (on_enter / on_exit / on_stop, the time hooks, and "
         "on_expire when the tile's `expires_in` runs out, #117) — see "
         "`!tile def` for the firing-time semantics. Ad-hoc hooks override the template's "
@@ -27331,10 +28465,10 @@ registry.annotate_sub(
     usage=(
         "!tile def new <name> | "
         "!tile def data <name> <path> <value> | "
-        "!tile def del-data <name> <path> | "
+        "!tile def unset_data <name> <path> | "
         "!tile def hook <name> <when> <formula> | "
-        "!tile def del-hook <name> <when> | "
-        "!tile def del <name> [confirm] | "
+        "!tile def remove_hook <name> <when> | "
+        "!tile def remove <name> [confirm] | "
         "!tile def list | "
         "!tile def info <name> | "
         "!tile def copy <name> <new_name> | "
@@ -27488,7 +28622,7 @@ registry.annotate_sub(
 
 @registry.command(
     "zone",
-    usage=("!zone <new|place|drop|rename|add|remove|fill|shift|move|anchor|unanchor|set|del|clear|glyph|sprite|color|legend|layer|tags|face|setdef|grant|ungrant|grant_condition|grant_bodies|def|info|list|cells|hook> ..."),
+    usage=("!zone <new|place|remove|rename|add|cell|fill|shift|move|anchor|unanchor|set|unset|clear|glyph|sprite|color|legend|layer|tags|face|setdef|grant|ungrant|grant_condition|grant_bodies|def|info|list|cells|hook> ..."),
     desc=(
         "Named things on the map. A zone is a SET of cells plus a "
         "free-form data dict, optional hooks, and an optional map glyph "
@@ -27496,7 +28630,7 @@ registry.annotate_sub(
         "a one-cell zone `!zone place` puts down), a region ('the "
         "throne room', 'the gas cloud') or an aura around a unit "
         "(`anchor`). Any number share a cell; a zone can be reshaped "
-        "(`add`/`remove`/`fill`), moved as one piece with its hooks "
+        "(`add`/`cell remove`/`fill`), moved as one piece with its hooks "
         "firing (`move`) or translated silently (`shift`), and drawn "
         "above or below the ground (`layer`). Data is set/read with dotted paths "
         "(`set`/`del`/`clear`/`info`) exactly like tile data, and is "
@@ -27722,17 +28856,28 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                " It lies on the same cells: move it with `!zone move "
                f"{new_name} <dx> <dy>`."))
 
-    # ---- drop <name> ----  (delete the whole zone)
-    if sub == "drop":
-        if await return_help_if_not_enough_args(ctx, args, 2, "zone", "drop"):
+    # ---- remove <name> ----  (delete the whole zone; #561)
+    if sub == "remove":
+        if await return_help_if_not_enough_args(ctx, args, 2, "zone",
+                                                "remove"):
             return
+        _check_tail(args, 2, (), "!zone remove <name> (a cell: `!zone cell "
+                                 "remove <name> <x> <y>`)")
         name = args[1]
         z = m.find_zone(name)
         if z is None:
             return await ctx.send(f"❌ Zone '{name}' not found.")
         n = len(z.get("cells") or ())
         m.delete_zone(name)
-        return await ctx.send(f"Dropped zone `{name}` ({n} cell(s)).")
+        return await ctx.send(f"Removed zone `{name}` ({n} cell(s)).")
+
+    # ---- cell add|remove <name> <x> <y> ----  (#561: one cell)
+    if sub == "cell":
+        if len(args) < 2 or args[1].lower() not in ("add",) + _REMOVE_WORDS:
+            raise VTTError("Usage: `!zone cell add <name> <x> <y>` or "
+                           "`!zone cell remove <name> <x> <y>`.")
+        sub = "add" if args[1].lower() == "add" else "cell_remove"
+        args = [sub] + list(args[2:])
 
     # ---- add <name> <x> <y> ----  (add one cell; creates the zone)
     if sub == "add":
@@ -27754,9 +28899,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             f"{verb} ({x},{y}) {prep} `{name}` ({m.zone_size(name)} cell(s))."
         )
 
-    # ---- remove <name> <x> <y> ----  (drop one cell)
-    if sub == "remove":
-        if await return_help_if_not_enough_args(ctx, args, 4, "zone", "remove"):
+    # ---- cell remove <name> <x> <y> ----  (drop one cell)
+    if sub == "cell_remove":
+        if await return_help_if_not_enough_args(ctx, args, 4, "zone", "cell"):
             return
         name = args[1]
         x, y = _parse_xy(args, offset=2)
@@ -27864,9 +29009,10 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"zone `{name}`.{path} = {value!r}"
                               + _cell_formula_warning(m, path, value))
 
-    # ---- del <name> <path> ----  (data delete, dotted path)
-    if sub == "del":
-        if await return_help_if_not_enough_args(ctx, args, 3, "zone", "del"):
+    # ---- unset <name> <path> ----  (data delete, dotted path; #561)
+    if sub == "unset":
+        if await return_help_if_not_enough_args(ctx, args, 3, "zone",
+                                                "unset"):
             return
         name = args[1]
         path = args[2]
@@ -28272,6 +29418,17 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             title, body = registry.help_for(["zone", "hook"])
             return await ctx.send(f"**{title}**\n{body}")
         hsub = args[1].lower()
+        if hsub not in ("add", "del", "list", "remove", "rm", "delete",
+                        "drop"):
+            # #598: the zone first, as every other zone edit takes it:
+            # `!zone hook lava on_enter "..."` sets, `!zone hook lava`
+            # lists.
+            if len(args) >= 4 and args[2] in ZONE_HOOK_NAMES:
+                args = ["hook", "add"] + list(args[1:])
+                hsub = "add"
+            elif len(args) == 2:
+                args = ["hook", "list", args[1]]
+                hsub = "list"
 
         if hsub == "add":
             # !zone hook add <name> <when> <formula>
@@ -28300,8 +29457,8 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             z["hooks"][when] = formula_src
             return await ctx.send(f"Set zone `{name}` `{when}` hook.")
 
-        if hsub == "del":
-            # !zone hook del <name> <when>
+        if hsub in _REMOVE_WORDS:
+            # !zone hook remove <name> <when>
             if await return_help_if_not_enough_args(ctx, args, 4, "zone", "hook"):
                 return
             name = args[2]
@@ -28315,7 +29472,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     return await ctx.send(
                         f"❌ zone `{name}` has no `{when}` hook of its own; it "
                         f"runs definition `{z['def']}`'s (`!zone def "
-                        f"del-hook {z['def']} {when}` removes that one for "
+                        f"remove_hook {z['def']} {when}` removes that one for "
                         f"every zone of it).")
                 return await ctx.send(f"❌ zone `{name}` has no `{when}` hook.")
             del z["hooks"][when]
@@ -28607,14 +29764,17 @@ def _draw_layer_arg(raw: str) -> int:
 # `!zone def <action> <name> ...` (and `!system zone <action> <system>
 # <name> ...`, which runs the same code on a scratch match): action -> the
 # words `!zone def` needs (action included).
-_ZONE_DEF_SUBS = {"new": 2, "data": 4, "del-data": 3, "hook": 4,
-                  "del-hook": 3, "glyph": 3, "color": 3, "sprite": 3,
+_ZONE_DEF_SUBS = {"new": 2, "data": 4, "unset_data": 3, "hook": 4,
+                  "remove_hook": 3, "glyph": 3, "color": 3, "sprite": 3,
                   "effect": 3,
                   "face": 3, "reapply": 2, "layer": 3,
                   "looks": 2, "variants": 2, "draw": 2,
                   "legend": 3, "tags": 2, "rename": 3, "copy": 3,
                   **_GRANT_SUBS}
 _ZONE_DEF_DELETES = ("del", "delete", "remove", "rm", "drop")
+# The older spellings of the definition and template data / hook removers.
+_DEF_SUB_ALIASES = {"del-data": "unset_data", "del_data": "unset_data",
+                    "del-hook": "remove_hook", "del_hook": "remove_hook"}
 
 
 def _zone_def_dict_view(d: Dict[str, Any]) -> Dict[str, Any]:
@@ -28649,7 +29809,7 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
     sent), or None when it isn't one. `prefix` is the command the hints name
     (a format string over `sub`); `check(body, what)` validates a hook
     program (raises, or returns a ⚠️ line)."""
-    sub = args[0].lower()
+    sub = _DEF_SUB_ALIASES.get(args[0].lower(), args[0].lower())
     if sub not in _ZONE_DEF_SUBS:
         return None
     if await return_help_if_not_enough_args(ctx, args, _ZONE_DEF_SUBS[sub],
@@ -28760,8 +29920,8 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
         return (f"zone definition `{name}`.{path} = {value!r} (zones made "
                 f"from it from now on get it)"
                 + _cell_formula_warning(m, path, value))
-    if sub == "del-data":
-        _check_tail(args, 3, (), prefix.format(sub="del-data")
+    if sub == "unset_data":
+        _check_tail(args, 3, (), prefix.format(sub="unset_data")
                     + " <name> <path>")
         _template_data_del(name, d.setdefault("data", {}), args[2],
                            what="zone definition")
@@ -28774,15 +29934,15 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
         body = normalize_body_source(" ".join(args[3:]).strip())
         if not body:
             raise VTTError("hook formula cannot be empty (`"
-                           + prefix.format(sub="del-hook")
+                           + prefix.format(sub="remove_hook")
                            + f" {name} {when}` removes one).")
         warn = check(body, f"{when} hook")
         d.setdefault("hooks", {})[when] = body
         return (f"Set zone definition `{name}` `{when}` hook (zones of it "
                 f"without their own `{when}` hook run it)."
                 + (f"\n{warn}" if warn else ""))
-    if sub == "del-hook":
-        _check_tail(args, 3, (), prefix.format(sub="del-hook")
+    if sub == "remove_hook":
+        _check_tail(args, 3, (), prefix.format(sub="remove_hook")
                     + " <name> <when>")
         when = args[2]
         if when not in (d.get("hooks") or {}):
@@ -28908,7 +30068,7 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
 
 for _sub, _usage in (
         ("def", "!status def <name>"),
-        ("drop", "!status drop <name>"),
+        ("remove", "!status remove <name>"),
         ("tick", "!status tick <name> <formula ...>"),
         ("hook", "!status hook <name> <on_added|on_removed|on_changed|on_blocked> [<formula ...>]"),
         ("display", "!status display <name> [<format ...>]"),
@@ -29195,7 +30355,7 @@ _STACK_MODES = ("layered", "refresh", "add_level", "extend", "replace",
                 "none")
 # The `!status` subcommands that edit definitions, which `!system status`
 # runs on a system's library too: sub -> the words it needs.
-_STATUS_DEF_SUBS = {"def": 2, "rename": 3, "copy": 3, "drop": 2, "tick": 3,
+_STATUS_DEF_SUBS = {"def": 2, "rename": 3, "copy": 3, "remove": 2, "tick": 3,
                     "hook": 3, "display": 2, "visibility": 2,
                     "message": 3,
                     "when": 3, "sprite": 3,
@@ -29245,8 +30405,8 @@ _LEVEL_FIELD_SUBS = {"tick": "tick", "tick_when": "when", "when": "when",
                      **{f + UNLESS_SUFFIX: f + UNLESS_SUFFIX
                         for f in ACTION_RESTRICTION_FIELDS}}
 _STATUS_LEVEL_USAGE = ("!status level <name> list | "
-                       "!status level <name> <level> drop | "
-                       "!status level <name> <level> del <field> | "
+                       "!status level <name> <level> remove | "
+                       "!status level <name> <level> unset <field> | "
                        "!status level <name> <level> <field> <value ...>")
 
 
@@ -29308,18 +30468,18 @@ async def _status_level_sub(ctx: ReplyContext, args: List[str], m: Any,
     if len(args) < 4:
         raise VTTError(f"Usage: `{_STATUS_LEVEL_USAGE}`.")
     word = args[3]
-    if word.lower() == "drop":
-        _check_tail(args, 4, (), f"{usage} <name> <level> drop")
+    if word.lower() in _REMOVE_WORDS:
+        _check_tail(args, 4, (), f"{usage} <name> <level> remove")
         if spec not in levels:
             raise NotFound(f"`{name}` has no `{spec}` level entry.")
         del levels[spec]
         if not levels:
             sdef.pop(STATUS_LEVELS_FIELD, None)
-        return f"Dropped `{name}`'s `{spec}` level entry."
-    if word.lower() == "del":
+        return f"Removed `{name}`'s `{spec}` level entry."
+    if word.lower() in ("unset", "del"):
         if len(args) < 5:
-            raise VTTError(f"Usage: `{usage} <name> <level> del <field>`.")
-        _check_tail(args, 5, (), f"{usage} <name> <level> del <field>")
+            raise VTTError(f"Usage: `{usage} <name> <level> unset <field>`.")
+        _check_tail(args, 5, (), f"{usage} <name> <level> unset <field>")
         entry = levels.get(spec)
         if entry is None:
             raise NotFound(f"`{name}` has no `{spec}` level entry.")
@@ -29496,8 +30656,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         return (f"Copied status definition `{args[1]}` to "
                               f"`{args[2]}`.")
 
-    if sub == "drop":
-        if await return_help_if_not_enough_args(ctx, args, 2, "status", "drop"):
+    if sub == "remove":
+        if await return_help_if_not_enough_args(ctx, args, 2, "status", "remove"):
             return ""
         try:
             m.remove_status_def(args[1])
@@ -30165,7 +31325,7 @@ def _status_view_text(m: Match, e: Entity, sname: str) -> str:
 
 @registry.command(
     "status",
-    usage=("!status <def|drop|rename|copy|tick|hook|display|message|visibility|when|stack|maxlevel|maxduration|tick_priority|data|tags|"
+    usage=("!status <def|remove|rename|copy|tick|hook|display|message|visibility|when|stack|maxlevel|maxduration|tick_priority|data|tags|"
            "removes|blockedby|forbids_actions_with_tag|forbids_actions_with_name|"
            "immune_to_actions_with_tag|immune_to_actions_with_name|"
            "forbids_actions_with_tag_unless|forbids_actions_with_name_unless|"
@@ -30228,7 +31388,7 @@ def _status_view_text(m: Match, e: Entity, sname: str) -> str:
         "`immune_to_actions_with_tag|immune_to_actions_with_name` keep "
         "such actions off it; each takes a `<field>_unless <name> "
         "<formula>` lifting it while true. "
-        "Subcommands: def, drop, rename, copy, tick, hook, display, when, stack, maxlevel, maxduration, tick_priority, "
+        "Subcommands: def, remove, rename, copy, tick, hook, display, when, stack, maxlevel, maxduration, tick_priority, "
         "data, tags, removes, blockedby, the action restrictions, list, info, "
         "apply, force, dispel, transfer, sprite."
     ),
@@ -30933,7 +32093,7 @@ async def mod_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 @registry.command(
     "func",
-    usage=("!func <def|del|list|info> ..."),
+    usage=("!func <def|remove|list|info> ..."),
     desc=(
         "Define reusable formula functions callable by name from any "
         "formula on the active match. A function has a name, an ordered "
@@ -31014,8 +32174,8 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Defined formula function `{fn.signature()}`.")
 
     # ---- del <name> ----
-    if sub == "del":
-        if await return_help_if_not_enough_args(ctx, args, 2, "func", "del"):
+    if sub == "remove":
+        if await return_help_if_not_enough_args(ctx, args, 2, "func", "remove"):
             return
         name = args[1]
         _check_owner(m, "func", name, ctx)
@@ -31146,9 +32306,9 @@ registry.annotate_sub(
 )
 _ZONE_DEF_USAGE = (
     "!zone def new <name> | !zone def data <name> <path> <value> | "
-    "!zone def del-data <name> <path> | "
+    "!zone def unset_data <name> <path> | "
     "!zone def hook <name> <when> <formula ...> | "
-    "!zone def del-hook <name> <when> | "
+    "!zone def remove_hook <name> <when> | "
     "!zone def glyph <name> <char|-> [<facing>] | "
     "!zone def color <name> <color|-> [ascii=<name>] | "
     "!zone def sprite <name> <key|-> [<facing>] | "
@@ -31164,7 +32324,7 @@ _ZONE_DEF_USAGE = (
     "!zone def grant_condition <name> [<formula ...>] | "
     "!zone def grant_bodies <name> <root|all|-> | "
     "!zone def rename <name> <new_name> | !zone def copy <name> <new_name> | "
-    "!zone def del <name> [confirm] | !zone def drop <name> [confirm] | "
+    "!zone def remove <name> [confirm] | !zone def remove <name> [confirm] | "
     "!zone def delete <name> [confirm] | !zone def remove <name> [confirm] | "
     "!zone def rm <name> [confirm] | !zone def list | !zone def info <name>"
     " | " + effect_usage("!zone def effect <name>"))
@@ -31213,8 +32373,8 @@ registry.annotate_sub(
           "with zone_name bound (self = an aura's anchor)."),
 )
 registry.annotate_sub(
-    "zone", "drop",
-    usage="!zone drop <name>",
+    "zone", "remove",
+    usage="!zone remove <name>",
     desc="Delete a zone entirely (cells, data, hooks, glyph).",
 )
 registry.annotate_sub(
@@ -31227,12 +32387,14 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
-    "zone", "remove",
-    usage="!zone remove <name> <x> <y>",
+    "zone", "cell",
+    usage="!zone cell <add <name> <x> <y> [map=<map>] | remove <name> <x> <y>>",
     desc=(
-        "Remove a single cell from a zone. The zone keeps existing even "
-        "if this empties it (its data/hooks survive, so a later `shift` "
-        "or `add` can repopulate it)."
+        "Add one cell to a zone (`!zone add` is the short form; it makes "
+        "the zone when it doesn't exist) or remove one. Removing the last "
+        "cell keeps the zone (its data and hooks survive, so a later "
+        "`shift` or `add` can fill it again); `!zone remove <name>` "
+        "deletes it."
     ),
 )
 registry.annotate_sub(
@@ -31371,8 +32533,8 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
-    "zone", "del",
-    usage="!zone del <name> <path>",
+    "zone", "unset",
+    usage="!zone unset <name> <path>",
     desc=(
         "Delete a dotted-path key from the zone's data, pruning any "
         "parent dicts left empty. Errors if the path is absent."
@@ -31451,9 +32613,12 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "hook",
-    usage="!zone hook <add|del|list> <name> [<when>] [<formula>]",
+    usage=("!zone hook <add|remove|list> <name> [<when>] [<formula>] | "
+           "!zone hook <name> [<when> <formula>]"),
     desc=(
-        "Manage a zone's hook formulas. `add <name> <when> <formula>` "
+        "Manage a zone's hook formulas (#598: `!zone hook <name> <when> "
+        "<formula>` sets one without `add`, as other zone edits put the "
+        "name first; `!zone hook <name>` lists). `add <name> <when> <formula>` "
         "stores (or overwrites) a hook, creating the zone if needed; "
         "`del <name> <when>` removes one; `list <name>` shows them. "
         "Movement hooks come in two families: BOUNDARY "
@@ -31553,8 +32718,8 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
-    "func", "del",
-    usage="!func del <name>",
+    "func", "remove",
+    usage="!func remove <name>",
     desc=(
         "Delete a formula function. Formulas or other functions that "
         "still reference it will error at their next evaluation (the "
@@ -31579,7 +32744,7 @@ registry.annotate_sub(
 
 @registry.command(
     "alias",
-    usage="!alias <def|del|list|info> ...",
+    usage="!alias <def|remove|list|info> ...",
     desc=(
         "Per-match command aliases. `!alias def dmg \"ent hp this\"` makes "
         "`!dmg -5` expand to `!ent hp this -5` on this match. Aliases are "
@@ -31651,8 +32816,8 @@ async def alias_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Defined alias `!{name}` → `!{expansion}`.")
 
     # ---- del <name> ----
-    if sub == "del":
-        if await return_help_if_not_enough_args(ctx, args, 2, "alias", "del"):
+    if sub == "remove":
+        if await return_help_if_not_enough_args(ctx, args, 2, "alias", "remove"):
             return
         name = args[1]
         if name not in m.aliases:
@@ -31702,8 +32867,8 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
-    "alias", "del",
-    usage="!alias del <name>",
+    "alias", "remove",
+    usage="!alias remove <name>",
     desc="Delete an alias from the active match.",
 )
 registry.annotate_sub(
@@ -31863,7 +33028,7 @@ def _dry_refusal(name: str, args: List[str],
         why = "the template library is written straight to disk"
     elif name == "prefab" and sub not in ("stamp", "list", "show", "trash"):
         why = "the prefab library is written straight to disk"
-    elif name == "match" and sub in ("delete", "pause", "resume", "rng"):
+    elif name == "match" and sub in ("remove", "pause", "resume", "rng"):
         why = "a rollback can't put that back as it was"
     if why is None:
         return None
@@ -31882,7 +33047,7 @@ def _dry_refusal(name: str, args: List[str],
         "with any match command, `!action`, `!macro run`, `!batch` and "
         "`!foreach` included. Refused, also inside a batch or macro it runs: "
         "server-wide edits, files, the template library (spawn and reads "
-        "are fine), undo / history, approvals, `!match delete/pause/resume`. "
+        "are fine), undo / history, approvals, `!match remove/pause/resume`. "
         "Hosts only."),
 )
 async def dry_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
@@ -32897,6 +34062,36 @@ def _parse_macro_block(lines: List[str], i: int, stoppers: frozenset):
     return nodes, i
 
 
+# Macro lines whose `;` is their own separator (#584): kept whole.
+_SEMICOLON_COMMANDS = ("batch", "foreach")
+
+
+def _macro_body_lines(body: str) -> str:
+    """A macro body with each line cut at a `;` standing alone outside
+    quotes, as `!batch` cuts (#584: `!macro set m "a ; b ; c"` used to
+    save one line that failed when it ran). A `!batch` / `!foreach` line
+    keeps its `;`, which it reads itself."""
+    out: List[str] = []
+    for line in body.split("\n"):
+        word = line.strip().lstrip("!").split(" ", 1)[0].lower()
+        if word in _SEMICOLON_COMMANDS:
+            out.append(line)
+            continue
+        pieces = [p.strip() for p in _split_semicolons(line)]
+        if len(pieces) < 2:
+            out.append(line)
+            continue
+        for i, piece in enumerate(pieces):
+            head = piece.lstrip("!").split(" ", 1)[0].lower()
+            if head in _SEMICOLON_COMMANDS:
+                # A batch / sweep takes the rest of the line as its own.
+                out.append(" ; ".join(pieces[i:]))
+                break
+            if piece:
+                out.append(piece)
+    return "\n".join(out)
+
+
 def _parse_macro(body: str):
     """Parse a whole macro body into a node tree. Raises _MacroError on a
     structural problem (unbalanced if/repeat)."""
@@ -33131,7 +34326,8 @@ async def macro_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 3, "macro", "set"):
             return
         name = args[1]
-        body = normalize_body_source(" ".join(args[2:]).strip())
+        body = _macro_body_lines(
+            normalize_body_source(" ".join(args[2:]).strip()))
         if not body:
             return await ctx.send("❌ macro body is empty.")
         # Validate the control-flow structure up front (unbalanced if/repeat)
@@ -34304,12 +35500,13 @@ def _assert_detail(m: Match, src: str, self_id: Optional[str]) -> str:
 @registry.command(
     "mount",
     usage=(
-        "!mount <rider> <vehicle> <slot> | !mount dismount <rider> [x y] | "
+        "!mount <rider> <vehicle> [<slot>] | !mount dismount <rider> [x y] | "
         "!mount switch <rider> <slot> | !mount list [<vehicle>] | "
         "!mount info <vehicle> [slot]"
     ),
     desc=(
-        "Mounts / vehicles. A VEHICLE is any entity with a `slots` var; a "
+        "Mounts / vehicles. `!mount <rider> <vehicle>` alone takes a "
+        "vehicle's only slot (#598). A VEHICLE is any entity with a `slots` var; a "
         "slot is a dict at `slots.<name>` with optional `capacity` (numeric "
         "budget, default 1), `cost` (per-rider formula consuming it, default "
         "1; self = rider, `vehicle` bound), `condition` (valid-rider formula "
@@ -34454,7 +35651,21 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             msg += "\n" + "\n".join(l for l in log if l)
         return await ctx.send(msg)
 
-    # Bare form: !mount <rider> <vehicle> <slot>
+    # Bare form: !mount <rider> <vehicle> [<slot>]
+    if len(args) == 2:
+        # #598: a vehicle with one slot needs no slot name.
+        vid = _resolve_eid(m, args[1])
+        if vid not in m.entities:
+            raise NotFound(f"Entity '{vid}' not found.")
+        names = list(m.vehicle_slots(vid) or ())
+        if not names:
+            return await ctx.send(f"❌ `{vid}` defines no slots (not a "
+                                  f"vehicle).")
+        if len(names) > 1:
+            return await ctx.send(
+                f"❌ `{vid}` has {len(names)} slots: name one ("
+                + ", ".join(f"`{n}`" for n in names) + ").")
+        args = list(args) + [names[0]]
     if await return_help_if_not_enough_args(ctx, args, 3, "mount"):
         return
     rid = _resolve_eid(m, args[0])
@@ -34615,9 +35826,16 @@ async def react_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
     def map_of(spec: str) -> str:
         return _resolve_maps(ctx, m, spec)[0].name
-    await reactions.react_pick(ctx, mgr, m, uid, args[1], list(args[2:]),
-                               missing=missing, missing_corpse=missing_corpse,
-                               map_of=map_of)
+    sel_notes: List[str] = []
+    try:
+        await reactions.react_pick(ctx, mgr, m, uid, args[1],
+                                   list(args[2:]), missing=missing,
+                                   missing_corpse=missing_corpse,
+                                   map_of=map_of,
+                                   select=_target_selector(ctx, m, sel_notes))
+    finally:
+        if sel_notes:
+            await ctx.send("\n".join(sel_notes))
 
 
 # `!react set` options: option -> (the unit's var, the rule, its words).
@@ -35490,10 +36708,17 @@ def _action_forbid_note(m: Match, actor_id: str, act: Any,
         m.action_forbid_units(actor_id, vehicle,
                               actor_id if vehicle else None),
         act.name, act.tags, actor_id)
-    return ", ".join(dict.fromkeys(
+    out = list(dict.fromkeys(
         f"{h['status']} on `{h['unit']}`"
         + (" (its _unless formula failed)" if h["error"] else "")
         for h in hits))
+    # The actor tag filters (#356) and own-turn actions (#308).
+    from action import actor_tag_lines, own_turn_refusal
+    if actor_tag_lines(act, actor_id, m):
+        out.append(f"`{actor_id}`'s tags don't fit")
+    if own_turn_refusal(m, act, actor_id) is not None:
+        out.append("not its turn")
+    return ", ".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -36237,12 +37462,21 @@ async def _action_info(
         f"Description: {desc}",
     ]
     for key, label in (("target_requires_tags", "Target must match:"),
-                       ("target_refuses_tags", "Target can't match:")):
+                       ("target_refuses_tags", "Target can't match:"),
+                       ("actor_requires_tags", "Actor must match:"),
+                       ("actor_refuses_tags", "Actor can't match:")):
         filt = getattr(act, key)
         if filt is not None:
             shown = (", ".join(f"`{t}`" for t in filt)
                      if isinstance(filt, list) else f"`{filt}`")
             lines.append(f"{label} {shown}")
+    if act.own_turn is not None or m.rules.get("actions_need_own_turn"):
+        from action import needs_own_turn
+        src = ("its `own_turn` field" if act.own_turn is not None
+               else "the actions_need_own_turn rule")
+        lines.append("Own turn:    " + (
+            f"typed only on its unit's turn ({src})"
+            if needs_own_turn(m, act) else f"any time ({src})"))
     if act.say_format.strip():
         lines.append(f"Says:        {act.say_format}")
     lines += _reaction_info_lines(m, act, private)
@@ -36353,6 +37587,22 @@ async def _run_action_dispatch(
     ctx: ReplyContext, mgr: MatchManager, m: Match, *,
     actor_id: str, requested_name: str, tail_tokens: List[str],
 ) -> None:
+    """_run_action_dispatch_impl as a typed action (#308: judged by
+    actions_need_own_turn, with what its programs start)."""
+    from action import TYPED_ACTION
+    token = TYPED_ACTION.set(True)
+    try:
+        return await _run_action_dispatch_impl(
+            ctx, mgr, m, actor_id=actor_id, requested_name=requested_name,
+            tail_tokens=tail_tokens)
+    finally:
+        TYPED_ACTION.reset(token)
+
+
+async def _run_action_dispatch_impl(
+    ctx: ReplyContext, mgr: MatchManager, m: Match, *,
+    actor_id: str, requested_name: str, tail_tokens: List[str],
+) -> None:
     """Shared resolution path for both !action and !ent <id> action.
     Owns: discovery, disambiguation menu, target parsing, args
     parsing, runner invocation, and the reply for the !command
@@ -36431,6 +37681,7 @@ async def _run_action_dispatch(
         else:
             pruned.append(tok)
     # Parse the target tokens off the front, then args off the rest.
+    sel_notes: List[str] = []
     try:
         def missing(eid: str, token: str) -> None:
             # A unit the view hides reads like a missing one.
@@ -36446,6 +37697,7 @@ async def _run_action_dispatch(
             action.target_type, pruned, m, actor_id, missing=missing,
             missing_corpse=missing_corpse, map_of=map_of,
             directions=action.direction_target,
+            select=_target_selector(ctx, m, sel_notes),
         )
         try:
             args_dict = parse_args_tokens(remaining, action.default_arg)
@@ -36457,6 +37709,8 @@ async def _run_action_dispatch(
     from action import dedupe_targets
     target_value, dup_note = dedupe_targets(action.target_type, target_value,
                                             action.name)
+    if sel_notes:
+        await ctx.send("\n".join(sel_notes))
     if dup_note:
         await ctx.send(dup_note)
     # The use_action formula primitive needs ctx/mgr to find a
@@ -37067,21 +38321,34 @@ for _root, _sub, _usage in (
 # Alias spellings each handler accepts for a subcommand; the stray-word
 # check reads the canonical subcommand's usage for them.
 _SUB_ALIASES: Dict[Tuple[str, str], str] = {}
+# #561: `remove` deletes a thing everywhere, `unset` a data key; the other
+# delete words are aliases of them.
+_REMOVE_ALIASES = ("del", "delete", "drop", "rm")
+_REMOVE_WORDS = ("remove",) + _REMOVE_ALIASES
+_UNSET_WORDS = ("unset", "del", "delete", "rm", "remove")
+for _root in ("alias", "func", "history", "macro", "map", "match", "prefab",
+              "template", "status", "system", "table", "watch", "ent", "part",
+              "passive", "gpassive", "defpassive", "clamp", "gclamp",
+              "defvar", "corpse", "zone", "host"):
+    for _alias in _REMOVE_ALIASES:
+        _SUB_ALIASES[(_root, _alias)] = "remove"
 for _root, _canon, _aliases in (
+        ("tile", "unset", ("del", "delete", "rm", "remove")),
+        ("ent", "unset_var", ("delete_var", "del_var")),
+        ("ent", "unset_var_silent", ("delete_var_silent",)),
+        ("corpse", "unset_var", ("delete_var", "del_var")),
         ("clamp", "remove", ("del", "rm")),
         ("gclamp", "remove", ("del", "rm")),
         ("defpassive", "remove", ("del", "rm")),
         ("defvar", "remove", ("del", "rm")),
         ("gpassive", "remove", ("del", "rm")),
         ("passive", "remove", ("del", "rm")),
-        ("schedule", "cancel", ("del", "rm", "remove")),
-        ("system", "delete", ("del", "remove", "rm")),
+        ("schedule", "cancel", ("del", "rm", "remove", "delete", "drop")),
         ("ent", "remove", ("del", "rm")),
         ("ent", "store_entity_into_var", ("store_entity",)),
         ("mount", "dismount", ("off",)),
         ("part", "remove", ("del", "rm")),
         ("table", "remove", ("del", "rm")),
-        ("template", "delete", ("del", "rm", "remove")),
         ("watch", "remove", ("del", "rm")),
         ("macro", "remove", ("del", "rm")),
         ("team", "clear", ("del",))):

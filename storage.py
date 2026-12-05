@@ -2042,7 +2042,7 @@ DATA_DIR_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dat
 
 NO_PERSIST_WIPE = ("Match persistence is off (local_settings.json), so this session "
                    "keeps its matches in memory only: restart for a clean "
-                   "state, or `!match delete <id>`. A wipe would act on the "
+                   "state, or `!match remove <id>`. A wipe would act on the "
                    "data left on disk, which this session ignores.")
 
 # cli.py / gui.py settings (the Discord bot always persists). A JSON file
