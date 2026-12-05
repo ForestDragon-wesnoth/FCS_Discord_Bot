@@ -1277,10 +1277,16 @@ async def _apply_board(message, m, channel_key: str, mgr: MatchManager,
     import logic as _logic
     pov = m.channel_pov(channel_key)
     token = _logic.VAR_READER.set(_logic.VarReader(team=pov, host=False))
+    # A refresh is a read: the formulas it reads (look conditions,
+    # visibility rules, colour formulas) may not write (L70: a look
+    # condition's write landed after the command's commit and journal).
+    from formula import READ_ONLY_EVAL
+    rtoken = READ_ONLY_EVAL.set("map")
     try:
         return await _apply_board_as_reader(message, m, channel_key, mgr, io,
                                             kind)
     finally:
+        READ_ONLY_EVAL.reset(rtoken)
         _logic.VAR_READER.reset(token)
 
 

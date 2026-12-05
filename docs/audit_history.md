@@ -2727,3 +2727,64 @@ positive.
     1090-1171 (85 replays, 0 problems), the chaos harness on the
     reactions board (four seeds) and the main board (one): 0 findings.
 
+
+## Pass 55 (document 2, passes 79-84 of the external read-only audit)
+
+The external audit's passes 79-84 (PRs #195-#215), each finding
+reproduced on `b2fb4b7` before the fix. Scenarios 1381-1398.
+
+- **Sandbox** (F25, 1381): the proxies a formula is handed exposed their
+  own slots (`source._entity`, `this_action._match`, `this_passive._m`,
+  `this_hook_unit._m`, `incoming._m`, a component's `_m`, a status
+  action's `source._entity`), and a plain attribute write went past every
+  store check: rules past the owner's ceilings, the match's owner, a
+  value that stopped every save of the server. A one-underscore attribute
+  is refused wherever attributes pass through.
+- **Cost** (X29, X32, X33): a lifetime countdown read a formula per tile
+  (75 s a round end at 40,000 tiles; now a native fast path and the owner
+  limit lifetime_formula_checks); a player's `where:` query charged each
+  builder call its own cell budget (143 s for one query over 2000 units;
+  now one budget per query, `sees:` words included); the reply filter
+  worked a team's sight out again per tagged line (20 s at 4000 units; now
+  one vision pass per reply).
+- **Storage** (X30): kept deleted and rerun matches were indented JSON
+  outside every limit and the purge skipped their folders. They are
+  compact now and (user call) count toward the server's own limit: a
+  commit or a template save that needs room cuts the oldest kept copies
+  first, and a copy that can't fit isn't kept (1403).
+- **Access** (X31): `!approve ... always` on `!map full` stored an
+  override of all of `!map`.
+- **Views**: a zone's hidden owner (V30), a mistyped action's list (V31),
+  a private template's code lines (V32), `!corpse` on a hidden unit
+  (V33), group commands with `!ent` opened (V34), a grouped line's hidden
+  actor and count (V36), a dead dealer's name (V37), hook traces on a
+  hidden zone or cell (V38).
+- **Turns, actions, data**: held passives' cache and error tally (L64),
+  hook marks across resize / renames (L63), cooldowns under turn_start
+  (L65) and across matches (L73), the action log and focus of an id's
+  next holder (L66, L72), a round-limited override under ATB (L68), a
+  vacated turn (L74), seat actions' actor tags (L75), a rolled-back
+  group teleport's lines (L76), a macro line wrapping a batch (L77), a
+  give arg named `path` (L78), a target deleted by a grouped hit (L79), a
+  passive's packet source during an action (L80), a breakdown section with
+  a conditional inside (L81), silent kill / revive rule errors (L82),
+  on_kill re-entry (L71's bound), `!func` line notes (L69), board
+  refreshes as reads (L70), Python 3.13's parameter wording (L62).
+- Answered by the user (every recommendation taken), then built:
+  V35, a death line's cause the view can't see (a hidden status, zone,
+  tile, or an action of a hidden actor) reads `…` (`someone's …`), and a
+  packet line's `{source}` is left out there (1399, 1378); V39, a team's
+  own units' corpses show to it past fog (1399); L67, every expression
+  formula only reads: `eval_expression` runs under READ_ONLY_EVAL unless
+  the engine passes `writes=True` (a condition calling kill() or a
+  writing `!func` is refused; 1400); L71, a kill a death's hooks make
+  outside any action, or a dealer-less packet there, is credited to that
+  death's killer (DEATH_KILLER, also through its riders' and carried
+  maps' handling; 1401); W28, the reaction window names what a prepare's
+  forecast comes to (reaction_window_incoming_format, 1403); turn
+  schedules travel with `!ent transfer` / transfer_entity, renamed on a
+  clash (1402); `!match rerun` names var-name rules changed since the
+  journal began (1402); a status applied with a destroyed part as its
+  source ends at once under if_source_lost remove (1401); a host's
+  `!foreach` in a team-view channel skips hidden units unless
+  pov_host_names_hidden (1402).

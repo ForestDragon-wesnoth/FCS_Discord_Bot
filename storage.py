@@ -65,7 +65,7 @@ from logic import (GameSystem, is_file_id, Match, MatchManager,
                    LEGACY_IDS_OK, owner_limit, unreachable_id,
                    check_role_perms, state_text, LOCAL_WORKSPACE,
                    check_library_folder, folder_ancestors,
-                   LIBRARY_FOLDER_DEPTH)
+                   LIBRARY_FOLDER_DEPTH, write_text_file)
 from match_history import MatchHistory, HistoryError, _now_iso
 from journal import start_header
 
@@ -496,6 +496,10 @@ class Storage:
     def _room_for_template(self, key: str, delta: int) -> List[str]:
         if self._over_limit(key, delta) is None:
             return []
+        kcut = self._room_by_kept(key, lambda: delta)
+        msgs = ([f"🗄️ Storage limit: cut the {kcut} oldest kept match "
+                 f"cop{'y' if kcut == 1 else 'ies'} (`!match trash`) to "
+                 f"make room."] if kcut else [])
         n = 0
         while self._over_limit(key, delta) is not None:
             cut, _freed = self._cut_template_trash(key, 1)
@@ -505,8 +509,9 @@ class Storage:
         msg = self._over_limit(key, delta)
         if msg:
             raise VTTError(msg.removeprefix("❌ "))
-        return [f"🗄️ Storage limit: cut the {n} oldest old template / "
-                f"prefab version(s) to make room."] if n else []
+        return msgs + ([f"🗄️ Storage limit: cut the {n} oldest old "
+                        f"template / prefab version(s) to make room."]
+                       if n else [])
 
     def _scan_library(self, mgr: MatchManager, lib: str, notes: List[str]
                       ) -> List[Tuple[str, str, str]]:
@@ -852,6 +857,7 @@ class Storage:
                            ("corrupt", "corrupt files"),
                            (BACKUP_DIR, "server file backups")):
             out[label] = _dir_size(os.path.join(sdir, sub))
+        out["kept matches (trash)"] = self.kept_usage(key)
         out["workspace and systems"] = sum(
             _file_size(os.path.join(sdir, f))
             for f in ("workspace.json", "systems.json"))
@@ -892,7 +898,9 @@ class Storage:
         breaks a limit, else None."""
         if delta <= 0:
             return None
-        used = self.server_usage(key)
+        # The server's kept matches (deleted, replaced by a rerun) live in
+        # the trash but count as the server's own (X30).
+        used = self.server_usage(key) + self.kept_usage(key)
         lim = self.server_limit(key)
         if used + delta > lim:
             return (f"❌ This server's storage limit is reached: "
@@ -1570,6 +1578,12 @@ class Storage:
             # segment from the state now, the old one dropped), then the
             # oldest autosaves (storage_trim_autosaves), if that makes room;
             # otherwise undo the command.
+            # The kept match copies (deleted, rerun) go first (X30).
+            kcut = self._room_by_kept(key, need)
+            if kcut:
+                msgs.append(f"🗄️ Storage limit: cut the {kcut} oldest kept "
+                            f"match cop{'y' if kcut == 1 else 'ies'} "
+                            f"(`!match trash`) to make room.")
             tcut = 0
             while self._over_limit(key, need()) is not None:
                 n, _freed = self._cut_template_trash(key, 1)
@@ -1907,6 +1921,17 @@ class Storage:
                 if not os.path.isdir(sdir):
                     continue
                 for entry in os.listdir(sdir):
+                    if entry in self.KEPT_MATCH_DIRS:
+                        kdir = os.path.join(sdir, entry)
+                        for f in (os.listdir(kdir) if os.path.isdir(kdir)
+                                  else []):
+                            try:
+                                stamp = float(f.split("-", 1)[0])
+                            except ValueError:
+                                continue
+                            if now - stamp > TRASH_SECONDS:
+                                _remove_path(os.path.join(kdir, f))
+                        continue
                     try:
                         stamp = float(entry.split("-", 1)[0])
                     except ValueError:
@@ -1925,6 +1950,98 @@ class Storage:
                 if valid_id(server) and os.path.isdir(
                         os.path.join(self.root, server, lib, TRASH_DIR)):
                     self.template_trash(server, lib=lib)
+
+    # The folders of a server's trash holding single kept matches (#440
+    # deleted matches, `!match rerun`'s replaced ones), each file named
+    # `<time stamp>-<match id>.json`.
+    KEPT_MATCH_DIRS = ("deleted_matches", "reruns")
+
+    def _kept_files(self, key: str) -> List[Tuple[float, str]]:
+        """(time stamp, path) of server `key`'s kept match copies, oldest
+        first."""
+        out: List[Tuple[float, str]] = []
+        for kind in self.KEPT_MATCH_DIRS:
+            d = os.path.join(self._trash_root(), key, kind)
+            if not os.path.isdir(d):
+                continue
+            for f in os.listdir(d):
+                try:
+                    out.append((float(f.partition("-")[0]),
+                                os.path.join(d, f)))
+                except ValueError:
+                    continue
+        out.sort()
+        return out
+
+    def kept_usage(self, key: str) -> int:
+        """Bytes of server `key`'s kept match copies (X30: counted against
+        the server's own limit, though they sit in the trash)."""
+        return sum(_file_size(p) for _t, p in self._kept_files(key))
+
+    def _cut_kept_copies(self, key: str, need: int) -> Tuple[int, int]:
+        """Delete server `key`'s oldest kept match copies until `need`
+        bytes are freed (or none are left). Returns (count, bytes freed)."""
+        n = freed = 0
+        for _t, path in self._kept_files(key):
+            if freed >= need:
+                break
+            size = _file_size(path)
+            _remove_path(path)
+            if TRASH_DIR in self._usage:
+                self._usage[TRASH_DIR] = max(
+                    0, self._usage[TRASH_DIR] - size)
+            n += 1
+            freed += size
+        return n, freed
+
+    def _room_by_kept(self, key: str, need: Any) -> int:
+        """Cut kept copies, oldest first, while growing server `key` by
+        `need()` bytes breaks a limit. Returns how many were cut."""
+        n = 0
+        while self._over_limit(key, need()) is not None:
+            cut, _freed = self._cut_kept_copies(key, 1)
+            if not cut:
+                break
+            n += cut
+        return n
+
+    def keep_trash_copy(self, key: str, kind: str, mid: str,
+                        rec: Dict[str, Any]) -> Optional[str]:
+        """Write a kept match `rec` into server `key`'s trash folder `kind`
+        (KEPT_MATCH_DIRS) as compact JSON, after dropping that folder's
+        copies past 24 hours, and count it in the trash's usage at once
+        (X30: indented copies 7x a match file, counted only after the next
+        purge, which skipped these folders). Returns a note instead of
+        writing when the copy would pass the bot's total limit."""
+        d = os.path.join(self._trash_root(), key, kind)
+        os.makedirs(d, exist_ok=True)
+        before = _dir_size(d)
+        now = time.time()
+        for f in os.listdir(d):
+            try:
+                if now - float(f.partition("-")[0]) > TRASH_SECONDS:
+                    os.remove(os.path.join(d, f))
+            except (ValueError, OSError):
+                continue
+        text = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+        size = len(text.encode("utf-8"))
+        pruned = _dir_size(d)
+        self._usage[TRASH_DIR] = max(
+            0, self._usage.get(TRASH_DIR, 0) + pruned - before)
+        # Older kept copies of the server make room for this one (X30);
+        # past that no copy is kept.
+        cut = self._room_by_kept(key, lambda: size)
+        refusal = self._over_limit(key, size)
+        if refusal:
+            return (f"⚠️ No copy was kept: it would pass the "
+                    + ("bot's total" if refusal.startswith(
+                        "❌ The bot's") else "server's")
+                    + f" storage limit"
+                    + (f" (the {cut} older kept match copies were cut)"
+                       if cut else "") + ".")
+        write_text_file(os.path.join(d, f"{rec['at']:.3f}-{mid}.json"), text)
+        self._usage[TRASH_DIR] = self._usage.get(TRASH_DIR, 0) + size
+        return None
 
     def trash_entries(self, key: str) -> List[Tuple[float, str, str]]:
         """(time, scope, path) of server `key`'s trash entries, newest first."""

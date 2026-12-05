@@ -556,8 +556,14 @@ class GuiApp:
             self._browse = None
             mp = m.channel_map(getattr(self.ctx, "channel_key", None), pov)
         self._update_map_pick(m, pov, listed, mp)
-        scene = m.render_scene(pov_team=pov, hidden_layers=hidden, legend=legend,
-                               mp=mp)
+        # A redraw is a read: its formulas may not write (L70).
+        from formula import READ_ONLY_EVAL
+        rtoken = READ_ONLY_EVAL.set("map")
+        try:
+            scene = m.render_scene(pov_team=pov, hidden_layers=hidden,
+                                   legend=legend, mp=mp)
+        finally:
+            READ_ONLY_EVAL.reset(rtoken)
         if coords is not None:
             scene["coords"] = coords
         if getattr(self, "_preview", None):

@@ -1330,6 +1330,17 @@ class SourceProxy:
             cur = cur[seg]
         return cur
 
+    def proxy_get(self, key: Any, default: Any = None) -> Any:
+        """get(source, 'a.b', default): a dotted path under the container,
+        any key name (one starting with `_` too, which attribute syntax
+        refuses, F25)."""
+        cur: Any = self._entity.vars
+        for seg in self._full(str(key)).split("."):
+            if not isinstance(cur, dict) or seg not in cur:
+                return default
+            cur = cur[seg]
+        return copy.deepcopy(cur)
+
     def __setattr__(self, attr: str, value: Any) -> None:
         if attr.startswith("_"):
             object.__setattr__(self, attr, value)
@@ -1378,6 +1389,25 @@ class StatusSourceProxy:
                 f"status `{self._entity.id}.{self._status}` has no value "
                 f"at '{attr}' (via source).")
         return copy.deepcopy(view[attr])
+
+    def proxy_get(self, key: Any, default: Any = None) -> Any:
+        """get(source, key, default): a field of the status instance, else
+        of its definition at its level."""
+        try:
+            inst = self._inst()
+        except AttributeError:
+            return default
+        segs = str(key).split(".")
+        m = self._entity._match
+        top = inst if segs[0] in inst else (
+            m.status_def_view(self._status, m.status_level(inst))
+            if m is not None else {})
+        cur: Any = top
+        for seg in segs:
+            if not isinstance(cur, dict) or seg not in cur:
+                return default
+            cur = cur[seg]
+        return copy.deepcopy(cur)
 
     def __setattr__(self, attr: str, value: Any) -> None:
         if attr.startswith("_"):
@@ -1589,7 +1619,15 @@ def _cooldown_eval(match: "Match", src: str, self_id: str,
     if num is None:
         raise VTTError(f"{what} of `{action.name}` gave {val!r}, not a "
                        f"number.")
+    if abs(num) > COOLDOWN_MAX:
+        # A 1e308 cooldown became a 309-digit number the refusal printed
+        # whole: no count of turns is that long.
+        raise VTTError(f"{what} of `{action.name}` gave {num:.3g}, past the "
+                       f"longest cooldown ({COOLDOWN_MAX} turns).")
     return int(num) if float(num).is_integer() else num
+
+
+COOLDOWN_MAX = 10 ** 9
 
 
 def start_cooldown(match: "Match", action: "Action", actor_id: str,
@@ -1633,6 +1671,8 @@ def cooldown_refusal(match: "Match", action: "Action",
     left = cooldown_left(match, action)
     if not left:
         return None
+    if abs(left) > COOLDOWN_MAX:
+        left = f"{left:.3g}"     # a value a GM wrote by hand
     fmt = str(match.rules.get("action_cooldown_message_format") or "") \
         or RULES_REGISTRY["action_cooldown_message_format"]["default"]
     actor = match.entities.get(actor_id)
@@ -1645,7 +1685,8 @@ def cooldown_refusal(match: "Match", action: "Action",
                                      actor.part_of or "", extra=extra)
 
 
-def tick_cooldowns(match: "Match", unit_ids: List[str]) -> List[str]:
+def tick_cooldowns(match: "Match", unit_ids: List[str],
+                   when: str = "turn_end") -> List[str]:
     """The cooldowns of the actions `unit_ids` hold count down (#22), at
     the action_cooldown_when phase of their own turn: each action whose
     `cooldown_left` is above 0 takes the action_cooldown_tick_formula's
@@ -1678,7 +1719,16 @@ def tick_cooldowns(match: "Match", unit_ids: List[str]) -> List[str]:
                     continue
                 started = action_value(match, act, COOLDOWN_STARTED_KEY,
                                        None)
-                if started == match.turns_elapsed:
+                if when == "turn_start":
+                    # The first own turn start after the use is the first of
+                    # its n turns: it doesn't count (L65: counting it made
+                    # `cooldown: n` block n - 1 turns, 1 none). The stamp
+                    # goes once spent.
+                    if started is not None:
+                        log += action_write(match, act, COOLDOWN_STARTED_KEY,
+                                            None)
+                        continue
+                elif started == match.turns_elapsed:
                     continue
                 try:
                     new = _cooldown_eval(match, src, hid, act,
@@ -1903,6 +1953,7 @@ async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
                  full_path=f"template:{name}.on_give")
     token = GIVING_TEMPLATES.set(GIVING_TEMPLATES.get() | {name})
     gtoken = GIVE_GIVER.set(giver)
+    htoken = _code_text_hidden(t)
     try:
         ok, why = await run_action(
             act, actor_id=e.id, target=None, args=filled, match=match,
@@ -1911,9 +1962,27 @@ async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
             extra_bindings={"template_path": path, "template_name": name,
                             "giver": giver})
     finally:
+        _code_text_restore(htoken)
         GIVE_GIVER.reset(gtoken)
         GIVING_TEMPLATES.reset(token)
     return ok, why, [], path
+
+
+def _code_text_hidden(tpl: Any) -> Any:
+    """While a template's own code runs for a caller who may not read the
+    template (creator_template_use `use`), its error notes give the line's
+    number only (V32: the quoted line let that host read the code a line
+    at a time). Returns the token _code_text_restore takes."""
+    from logic import FORMULA_TEXT_HIDDEN, TEMPLATE_VIEWER, template_hidden
+    if template_hidden(tpl, TEMPLATE_VIEWER.get()):
+        return FORMULA_TEXT_HIDDEN.set(True)
+    return None
+
+
+def _code_text_restore(token: Any) -> None:
+    if token is not None:
+        from logic import FORMULA_TEXT_HIDDEN
+        FORMULA_TEXT_HIDDEN.reset(token)
 
 
 async def template_spawn(match: Any, mgr: Any, ctx: Any, name: str,
@@ -1953,6 +2022,7 @@ async def template_spawn(match: Any, mgr: Any, ctx: Any, name: str,
     for eid in ids:
         if eid not in match.entities:
             continue
+        htoken = _code_text_hidden(tpl)
         try:
             ok, why = await run_action(
                 act, actor_id=eid, target=None, args=dict(filled),
@@ -1960,12 +2030,16 @@ async def template_spawn(match: Any, mgr: Any, ctx: Any, name: str,
                 skip_checks=True, quiet_fail=True,
                 extra_bindings={"template_name": name})
         except BaseException:
+            _code_text_restore(htoken)
+            htoken = None
             # A formula error in the code (run_action rolled its own body
             # back): the units the spawn made go too.
             _rollback_match(match, mgr, pre)
             match.history.rewind(hist)
             match._take_surfaced(mark)
             raise
+        finally:
+            _code_text_restore(htoken)
         if not ok:
             _rollback_match(match, mgr, pre)
             match.history.rewind(hist)
@@ -3910,6 +3984,7 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
         "_dying_ids", "_death_recheck", "_death_depth", "_death_draining",
         "_death_check_deferred_ids", "_deleting_maps",
         "_alive_eval_depth", "_vision_memo", "_looks_memo", "_spatial", "_uflags", "_size_touch",
+        "_gone_units", "_kill_hook_depth", "_kill_hook_warned",
         "_request_seq", "pending_requests", "held_commands",
         # Wall clock of the open reaction window (expiry; runtime).
         "_reaction_opened",

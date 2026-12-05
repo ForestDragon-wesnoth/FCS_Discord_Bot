@@ -448,8 +448,15 @@ def _noted(err: "FormulaError", note: str) -> "FormulaError":
     """`err` with the line note added once: an inner body's note stays
     (the error names the deepest line it can)."""
     if note and not getattr(err, "_line_noted", False):
-        err.args = (f"{err.args[0] if err.args else ''}{note}",) \
-            + tuple(err.args[1:])
+        msg = err.args[0] if err.args else ''
+        # The note goes before a closing period ("not found (in `g`, line
+        # 2: ...)." read "not found. (in" before, L69).
+        if isinstance(msg, str) and msg.endswith(".") \
+                and not msg.endswith(".."):
+            msg = f"{msg[:-1]}{note}."
+        else:
+            msg = f"{msg}{note}"
+        err.args = (msg,) + tuple(err.args[1:])
     if note:
         err._line_noted = True
     return err
@@ -1832,13 +1839,35 @@ def _max_int_digits() -> int:
     return lim if lim > 0 else 4300
 
 
+# One cell budget shared by every builder call of one selector query
+# (X32: each `where:` reading's builder call charged only itself, so a
+# player's `!find "where:..."` ran 2000 x formula_cell_limit cells). A
+# one-item list of the cells left; None outside such a query.
+QUERY_CELL_BUDGET: "contextvars.ContextVar[Optional[List[int]]]" = \
+    contextvars.ContextVar("fcs_query_cell_budget", default=None)
+
+
 def _cell_budget(n: int, fname: str, limit: int) -> None:
-    """Refuse a geometry query that would generate or walk `n` cells."""
+    """Refuse a geometry query that would generate or walk `n` cells; inside
+    a selector query, also charge the query's shared budget."""
     if n > limit:
         raise FormulaError(
             f"{fname}(...): would cover {n} cells, over the "
             f"formula_cell_limit of {limit}."
         )
+    shared = QUERY_CELL_BUDGET.get()
+    if shared is not None:
+        shared[0] -= n
+        if shared[0] < 0:
+            raise QueryBudgetSpent(
+                f"{fname}(...): this query's formulas together cover more "
+                f"cells than the formula_cell_limit of {limit} allows one "
+                f"query.")
+
+
+class QueryBudgetSpent(FormulaError):
+    """A selector query spent its shared cell budget: refuses the whole
+    query (a `where:` reading's other errors are only a non-match)."""
 
 
 def _int_too_big(msg: str) -> FormulaError:
@@ -1909,6 +1938,12 @@ def _text_of(v: Any, limit: int = _DEFAULT_SIZE_LIMIT,
     text (gigabytes from one `$()`)."""
     if isinstance(v, str):
         return v
+    if callable(v):
+        # A function used as a value (`f'{roll}'`) printed its internal
+        # object and memory address (pass 80).
+        raise FormulaError(
+            f"{what}(...): that is a function, not a value; call it "
+            f"(`{getattr(v, '__name__', 'f')}(...)`) to use what it gives.")
     if isinstance(v, (list, tuple, dict)) and _size_of(v, limit) > limit:
         raise FormulaError(
             f"{what}(...): the text would be over the formula_size_limit of "
@@ -2142,6 +2177,11 @@ class _lists_out:
     @property
     def __doc__(self) -> Optional[str]:   # type: ignore[override]
         return getattr(self.__wrapped__, "__doc__", None)
+
+
+# Refusals naming a value's type (`got {type(v).__name__}`) read
+# "function" for a built-in used as a value (pass 80: "got _lists_out").
+_lists_out.__name__ = "function"
 
 
 def _guard_arith(tree: ast.AST) -> ast.AST:
@@ -3205,6 +3245,8 @@ def _kind_word(v: Any) -> str:
         return "a list"
     if isinstance(v, dict):
         return "a dict"
+    if callable(v):
+        return "a function"
     return f"a {type(v).__name__}"
 
 
@@ -4271,6 +4313,9 @@ ARG_SAFE_FUNC_NAMES: "frozenset[str]" = frozenset(_ALLOWED_FUNCS) | ARG_SAFE_MAT
 # Set by the command runner to the command's name; "" = no guard.
 READ_ONLY_EVAL: "contextvars.ContextVar[str]" = contextvars.ContextVar(
     "READ_ONLY_EVAL", default="")
+# READ_ONLY_EVAL's value while an expression formula runs (L67: a
+# condition, a rule's formula, a look reads; its writes are refused).
+EXPRESSION_READ = "\x00expression"
 # Mutating only through what they call (a `!func`, a lambda), and those
 # calls are guarded themselves.
 _READ_GUARD_FREE = frozenset({"map_with", "filter_with", "sort_by"})
@@ -4302,6 +4347,12 @@ def _read_only_namespace(ns: Dict[str, Any], why: str) -> None:
     entity / match var writers, with one refusing the call (READ_ONLY_EVAL)."""
     def refusing(name: str, fn: Any = None) -> Any:
         def _refused(*_a: Any, **_k: Any) -> Any:
+            if why == EXPRESSION_READ:
+                raise FormulaError(
+                    f"{name} changes the match, and this formula is an "
+                    f"expression (a condition, a rule's formula, a look), "
+                    f"which only reads; a change belongs in a program (an "
+                    f"action, a passive, a watcher's effect, a hook).")
             raise FormulaError(
                 f"{name} changes the match, and this formula runs inside a "
                 f"read (`!{why}`), which changes nothing.")
@@ -5406,6 +5457,16 @@ class _EntityAccessTransformer(ast.NodeTransformer):
                 raise FormulaError(
                     f"Attribute '{cur.attr}' is not allowed — Python "
                     f"dunder attributes are blocked in action bodies.")
+            # One leading underscore names an engine object's own slot
+            # (`source._entity`, `this_action._match`, `incoming._m`),
+            # which leads to the live Match past every store check (F25).
+            # Engine vars are `__x` and pass; a GM key starting with one
+            # underscore is read with get(x, '_key').
+            if cur.attr.startswith("_") and not cur.attr.startswith("__"):
+                raise FormulaError(
+                    f"Attribute '{cur.attr}' is not allowed: a name with "
+                    f"one leading underscore is the engine's own; read a "
+                    f"key of that name with get(x, '{cur.attr}').")
             cur = cur.value
         # `incoming_of(eid).damage` (#36): a reaction's copy, read and
         # written by attribute like `incoming`.
@@ -12093,7 +12154,11 @@ class FormulaEngine:
                 d_source = (f"tile:{ex.get('tile_x')},{ex.get('tile_y')}"
                             + (f",{ex['tile_map']}" if ex.get("tile_map")
                                else ""))
-            else:
+            elif ACTION_PROGRAM.get():
+                # The action's own programs (body, cost, the `!func`s they
+                # call); a passive or hook firing while an action runs
+                # names no source of its own (L80: thorns that killed the
+                # attacker read "died (Gob's stab)").
                 origin = _action.ACTION_ORIGIN.get()
                 if origin is not None:
                     d_dealer, d_source = origin[0], f"action:{origin[1]}"
@@ -14076,6 +14141,22 @@ class FormulaEngine:
                         raise _noted(ex, _line_note(
                             ex, fdef.body, "<formula-fn>",
                             f"in `{fdef.name}`, "))
+                    except Exception as ex:
+                        # A raw Python error or an engine refusal inside
+                        # the body names the body's own line too (L69: it
+                        # took the caller's line, or none).
+                        from action import (ActionFail, ActionEngineFault,
+                                            ChoiceNeeded)
+                        if isinstance(ex, (ActionFail, ActionEngineFault,
+                                           ChoiceNeeded)):
+                            raise
+                        err = (FormulaError(str(ex))
+                               if isinstance(ex, VTTError) else
+                               FormulaError(
+                                   f"Runtime error: {_runtime_msg(ex)}"))
+                        raise _noted(err, _line_note(
+                            ex, fdef.body, "<formula-fn>",
+                            f"in `{fdef.name}`, ")) from ex
                     finally:
                         self._fn_depth -= 1
                 return _call
@@ -14371,10 +14452,25 @@ class FormulaEngine:
 
     def eval_expression(self, src: str, ctx: EvalCtx, *,
                         attr_bindings: Optional[Dict[str, Any]] = None,
+                        writes: bool = False,
                         ) -> Any:
         """Evaluate an expression. `attr_bindings` binds names read by
         attribute (`source.cooldown`): a reaction's condition reads its
-        container as its halves do (Y7)."""
+        container as its halves do (Y7). An expression only reads (L67):
+        a function that changes the match, a var write, and everything a
+        `!func` it calls would change are refused (READ_ONLY_EVAL), unless
+        `writes` (the engine's own calls of a writer, a host's command
+        built on one)."""
+        if writes or READ_ONLY_EVAL.get():
+            return self._eval_expression(src, ctx, attr_bindings)
+        token = READ_ONLY_EVAL.set(EXPRESSION_READ)
+        try:
+            return self._eval_expression(src, ctx, attr_bindings)
+        finally:
+            READ_ONLY_EVAL.reset(token)
+
+    def _eval_expression(self, src: str, ctx: EvalCtx,
+                         attr_bindings: Optional[Dict[str, Any]]) -> Any:
         # Fresh per-evaluation accounting so the !eval / passive-runner
         # caller sees only what THIS formula touched. eval_expression /
         # eval_program are the two entry points, so resetting here (vs.

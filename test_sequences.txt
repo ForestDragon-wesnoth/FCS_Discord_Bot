@@ -24714,10 +24714,10 @@ SCENARIO 810 — Bounds on round, nested lists, text conversion, integers and st
 ?? ❌ join(...): the text would be over the formula_size_limit
 !ent set_var u actions.deep.body "x = []\nfor i in range(150):\n    x = [x]\nentity[self].deep = x"
 !action u deep
-?? ❌ Can't store a value nested more than 100 levels deep.
+?? ❌ Can't store a value nested more than 100 levels deep
 !ent set_var u actions.wide.body "r = range(1000)\nx = [r, r, r, r, r, r, r, r, r, r]\ny = x\nfor i in range(10):\n    y = y + y\nentity[self].wide = y"
 !action u wide
-?? ❌ Can't store a value holding more than 1000000 values in all.
+?? ❌ Can't store a value holding more than 1000000 values in all
 !ent dump u
 ?! "deep": [
 ?! "wide": [
@@ -39768,7 +39768,7 @@ SCENARIO 1115 — Units gone before the window closes (#36)
 !react ally cheer
 !ent remove ally
 !react hero pass
-?? `ally`'s `cheer` doesn't run: the reaction or its unit is gone
+?? Ally's `cheer` doesn't run: the reaction or its unit is gone
 !assert "entity[hero].hp == 26"
 !action orc slash hero
 !ent remove orc
@@ -46485,7 +46485,7 @@ SCENARIO 1257 — Runtime errors name the line of a multi-line body (#354)
 !match use ln
 !ent add hero Hero 30 2 2 5
 !eval "a = 1\nb = 2\nc = entity[nobody].hp + a"
-?? Entity 'nobody' not found. (line 3: `c = entity[nobody].hp + a`)
+?? Entity 'nobody' not found (line 3: `c = entity[nobody].hp + a`).
 !eval "a = 1\nb = a + 'x'"
 ?? (line 2: `b = a + 'x'`)
 !eval "entity[nobody].hp"
@@ -48990,7 +48990,7 @@ SCENARIO 1305 — An action's default_arg: a sprint typed as `!action ogre sprin
 !action ogre sprint up path=down
 ?? `path` is given twice: as `path=` and as the words `up`
 !action ogre sprint 2 jump
-?? parse_moves(text): 'jump' is not a direction.
+?? parse_moves(text): 'jump' is not a direction
 !assert "entity[ogre].x == 3 and entity[ogre].y == 3"
 !ent set_var ogre actions.rest.default_arg amount
 !ent set_var ogre actions.rest.body "entity[self].rested = args.amount"
@@ -49353,7 +49353,7 @@ HARNESS-ALLOWS-ERRORS
 !ent info wiz
 !as owner
 !action list wiz
-?? (note failed: var_set() changes the match, and this formula runs inside a read (`!action`), which changes nothing.
+?? (note failed: var_set() changes the match, and this formula runs inside a read (`!action`), which changes nothing
 !assert "var_get('wiz', 'count', 0) == 0 and entity[wiz].mana == 4"
 !history list command
 ?! before '!action list wiz'
@@ -52885,7 +52885,7 @@ SCENARIO 1378 — Death lines name what killed: actions, a body's own write, sta
 !match bind pov=red
 !system set default pov_host_names_hidden true
 !action hero sneak boss
-?? 💀 **Boss** (`boss`) died (someone's sneak).
+?? 💀 **Boss** (`boss`) died (someone's …).
 ?! Hero
 
 Expected: on_death binds `killer` and the new `death_cause` (the raw
@@ -52898,7 +52898,7 @@ applied kills g3 at its turn start "(Hero's burn)". A destroyed body part
 (the 2x2 boss's arm) names its killer too. on_kill counts Hero's four
 kills (the zone's owner, not the tile; a destroyed limb is no kill). The killer is a name marker: in
 a red-view channel whose view hides Hero, the boss "died
-(someone's sneak)".
+(someone's …)": the action's name would tell the hidden actor (V35).
 
 
 SCENARIO 1379 — {breakdown}: the steps that changed a hit, shown to the views the visibility rule names (#359)
@@ -53022,3 +53022,889 @@ packets; a packet given message= keeps its own line. Under a blue view
 that can't see the ogre, its piece is left out, and a line with only
 hidden targets (`snipe`) isn't shown. The piece format reads
 {effective} too.
+
+SCENARIO 1381 — Formulas can't reach an engine object's own slots: `source._entity`, `this_action._match`, `this_passive._m`, `this_hook_unit._m` (F25)
+--------------------------------------------------------------------------------
+!match new f25 F25 8 6
+!match use f25
+!ent add hero Hero 20 2 2 5
+!ent set_var hero actions.w.target none
+!ent set_var hero actions.w.body "this_action._match.paused = True"
+!action hero w
+?? Attribute '_match' is not allowed
+!ent set_var hero actions.v.target none
+!ent set_var hero actions.v.body "source._entity.vars = {'hp': 'abc'}"
+!action hero v
+?? Attribute '_entity' is not allowed
+!passive add hero pp on_turn_start "entity[self].via = this_passive._m.id"
+?? Attribute '_m' is not allowed
+!tile hook add 3 2 on_enter "entity[self].via = this_hook_unit._m.id"
+?? Attribute '_m' is not allowed
+!status def zap
+!status action zap peek body "source._entity._match.paused = True"
+!status apply hero zap
+!action hero peek
+?? Attribute '_match' is not allowed
+!ent set_var hero _secret 7
+!ent set_var hero actions.u.target none
+!ent set_var hero actions.u.body "entity[self].seen = get(source, '_secret')"
+!action hero u
+!assert "entity[hero].seen == 7 and entity[hero].hp == 20"
+!match info
+?! paused
+
+Expected: A formula naming an attribute with one leading underscore is
+refused when it is checked, in an action body, a status action, a
+passive and a tile hook, so the proxies' own slots (`_entity`,
+`_match`, `_m`) lead nowhere and the match is unchanged. A GM key that
+starts with one underscore is read with get().
+
+SCENARIO 1382 — `!approve <id> always` on an elevated word opens that word only (X31)
+--------------------------------------------------------------------------------
+!match new aw AW 8 6
+!match use aw
+!ent add hero Hero 20 2 2 5
+!map new loft 4 4
+!as player bob
+!map full
+?? needs host approval
+!as host
+!approve r1 always
+?? bob may now run `!map full`
+!as player bob
+!map full
+?! needs host approval
+!map resize 30 30 map=main
+?? needs host approval
+!map remove loft
+?? needs host approval
+!as host
+!host access list
+?? `map full`
+!assert "grid_width(map='main') == 8"
+
+Expected: Approving `!map full` with `always` stores an override for
+`map full` alone: bob reads the omniscient map from then on, and the
+other elevated words of `!map` (`resize`, `remove`) still wait for
+approval, so the map keeps its size and the loft stays.
+
+SCENARIO 1383 — Held passives switched off one unit at a time; the error tally fires no var hooks (L64)
+--------------------------------------------------------------------------------
+!match new hp HP 8 6
+!match use hp
+!ent add ann Ann 20 1 1 9
+!ent add bob Bob 20 3 1 5
+!ent set_var ann equipped.ring.passives.glow.when on_turn_start
+!ent set_var ann equipped.ring.passives.glow.formula "say('glow on ' + self)"
+!ent set_var bob equipped.ring.passives.glow.when on_turn_start
+!ent set_var bob equipped.ring.passives.glow.formula "say('glow on ' + self)"
+!ent set_var ann equipped.ring.passives.glow.enabled false
+!as restart
+!turn next
+?! glow on ann
+!turn next
+?? glow on bob
+!ent set_var bob equipped.ring.passives.glow.enabled false
+!turn next
+!turn next
+?! glow on bob
+!system set default passive_error_limit 2
+!ent set_var ann equipped.amulet.passives.bad.when on_var_written
+!ent set_var ann equipped.amulet.passives.bad.formula "x = 1 / 0"
+?? FAILED
+?! switched off
+!ent set_var ann note 1
+?? failed 2 times in a row and is switched off
+!ent set_var ann note 2
+?! FAILED
+!assert "entity[ann].equipped.amulet.passives.bad.enabled == False"
+
+Expected: Two units hold the same ring passive; Ann's copy is switched
+off, Bob's isn't. After a restart Ann's turn prints nothing and Bob's
+turn prints his line, and Bob's switched off later stays silent too:
+each held record's own `enabled` decides. An item passive on
+on_var_written that fails counts its failures without firing itself
+again on the count's own write (one FAILED line per command: the
+write of its own formula is the first), and at passive_error_limit (2)
+it is switched off: the next write prints no failure.
+
+SCENARIO 1384 — A zone's owner and anchor the view hides read as none; `!zone owner <name>` is a read (V30)
+--------------------------------------------------------------------------------
+!match new zo ZO 14 14
+!match use zo
+!ent add hero Hero 20 2 2 5
+!ent set_vars hero team=red fog_vision_radius=3
+!ent add zqxspy Spy 20 12 12 4
+!ent set_var zqxspy team blue
+!zone new trap
+!zone add trap 2 3
+!zone owner trap zqxspy
+!match fog on
+!match bind pov=red
+!as player bob
+!zone info trap
+?! zqxspy
+!zone owner trap
+?! needs host approval
+?? Zone `trap` has no owner.
+!zone owner trap hero
+?? needs host approval
+!as host
+!zone owner trap
+?? has no owner
+!match bind pov=omniscient
+!zone owner trap
+?? Zone `trap` is owned by `zqxspy`.
+
+Expected: The trap at (2,3) is in red's sight; its owner, the blue spy,
+isn't. A player's `!zone info trap` leaves the owner out, and `!zone
+owner trap` runs without approval (a read) and answers "has no owner",
+as for a zone without one. Setting the owner still waits for approval.
+The host in the red channel reads the same; an omniscient channel names
+the spy.
+
+SCENARIO 1385 — Per-unit hook marks follow a resize, a map rename and a zone rename (L63)
+--------------------------------------------------------------------------------
+!match new hk HK 8 6
+!match use hk
+!ent add hero Hero 20 2 2 5
+!tile hook 3 2 on_enter "if get(this_hook_unit, 'pressed', False):\n    return\nthis_hook_unit.pressed = True\nsay('plate pressed')"
+!ent move hero 1 right
+?? plate pressed
+!ent move hero 1 left
+!map resize 12 12 bottom-right
+!ent move hero 1 right
+?! plate pressed
+!map rename main world
+!ent move hero 1 left
+!ent move hero 1 right
+?! plate pressed
+!zone new snare
+!zone add snare 8 6
+!zone hook snare on_enter "if get(this_hook_unit, 'caught', False):\n    return\nthis_hook_unit.caught = True\nsay('snared')"
+!ent tp hero 8 6
+?? snared
+!ent tp hero 4 4
+!zone rename snare web
+!ent tp hero 8 6
+?! snared
+!ent tp hero 4 4
+!zone remove web
+!zone new web
+!zone add web 8 6
+!zone hook web on_enter "if get(this_hook_unit, 'caught', False):\n    return\nthis_hook_unit.caught = True\nsay('snared again')"
+!ent tp hero 8 6
+?? snared again
+
+Expected: A pressure plate marks the hero once (`this_hook_unit`). After
+`!map resize` moves the plate, and after `!map rename`, stepping back
+on it prints nothing: the mark moved with the cell and the map name. A
+zone snare's mark follows `!zone rename`; deleting the zone drops it, so
+a new zone of the name catches the hero once more.
+
+SCENARIO 1386 — `cooldown: n` blocks n own turns under turn_start too; a cooldown carried into another match keeps its count (L65, L73)
+--------------------------------------------------------------------------------
+!match new cd CD 8 6
+!match use cd
+!ent add hero Hero 20 1 1 9
+!ent add gob Gob 20 5 5 3
+!ent set_var hero actions.blast.target none
+!ent set_var hero actions.blast.cooldown 1
+!ent set_var hero actions.blast.body "say('blast')"
+!system set default action_cooldown_when turn_start
+!turn next
+!action hero blast
+?? blast
+!turn next
+!turn next
+?? Round 2
+!action hero blast
+?? on cooldown
+!turn next
+!turn next
+?? Round 3
+!action hero blast
+?? blast
+!system set default action_cooldown_when turn_end
+!match new cd2 CD2 8 6
+!match use cd2
+!ent add mage Mage 20 1 1 9
+!ent add gob Gob 20 5 5 3
+!ent set_var mage actions.bolt.target none
+!ent set_var mage actions.bolt.cooldown 2
+!ent set_var mage actions.bolt.body "say('bolt')"
+!turn next
+!action mage bolt
+!assert "action_get('mage', 'bolt', 'cooldown_started') == turns_elapsed()"
+!match new cd3 CD3 8 6
+!ent copy mage cd3 2 2
+!match use cd3
+!ent add gob Gob 20 5 5 3
+!assert "action_get('mage', 'bolt', 'cooldown_started', -1) == -1 and action_get('mage', 'bolt', 'cooldown_left') == 2"
+!turn next
+!turn next
+!turn next
+?? Round 2
+!action mage bolt
+?? on cooldown: 1 more turn
+!turn next
+!action mage bolt
+?? bolt
+
+Expected: Under action_cooldown_when turn_start, `cooldown: 1` blocks
+the hero's next own turn (round 2) and the action is back in round 3:
+the first turn start after the use doesn't count down. A mage's bolt
+(cooldown 2, turn_end) copied into another match carries
+`cooldown_left` 2 without the stamp of the turn it started, so that
+match counts the mage's own turns there from its first: one left in
+round 2, none once that turn ends.
+
+SCENARIO 1387 — A new unit under a removed unit's id starts with no action uses and is nobody's `me` (L66, L72)
+--------------------------------------------------------------------------------
+!match new nu NU 8 6
+!match use nu
+!ent add gob Gob 10 2 2 5
+!ent set_var gob actions.stab.target none
+!ent set_var gob actions.stab.tags ["attack"]
+!ent set_var gob actions.stab.condition "actions_used(self, 'ever', tag='attack') < 1"
+!ent set_var gob actions.stab.body "say('stab')"
+!action gob stab
+?? stab
+!template save gob gobt
+!as player bob
+!ent focus gob
+?? Focused on
+!as host
+!ent kill gob
+!as player bob
+!ent focus
+?? now a corpse
+!as host
+!ent remove gob
+!template spawn gobt 6 6 id=gob
+!eval "actions_used('gob', 'ever')"
+?? `0`
+!action gob stab
+?? stab
+!as player bob
+!ent focus
+?? You have no focused unit here
+!ent info me
+?? you have none
+
+Expected: Gob's stab is limited to one use ever. After Gob dies, Bob's
+focus names its corpse. Once the corpse is removed and a new unit takes
+the id `gob`, the new Gob has used nothing (its first stab works) and
+Bob's `me` names no unit: neither the use log nor the focus followed
+the id to the new holder.
+
+SCENARIO 1388 — `!passive info` shows a passive's condition and data; a cooldown past the longest is refused (pass 79 items)
+--------------------------------------------------------------------------------
+!match new pi PI 8 6
+!match use pi
+!ent add hero Hero 20 2 2 5
+!passive add hero pp on_turn_start condition="entity[self].hp > 5" "this_passive.n = get(this_passive, 'n', 0) + 1"
+!turn next
+!passive info hero pp
+?? Condition: `entity[self].hp > 5`
+?? Data: `{"n": 1}`
+!passive disable hero pp
+!passive info hero pp
+?? Switched off
+!ent set_var hero actions.strike.target none
+!ent set_var hero actions.strike.cooldown 1e308
+!ent set_var hero actions.strike.body "say('strike')"
+!action hero strike
+?? past the longest cooldown (1000000000 turns)
+?! 0000000000000
+
+Expected: `!passive info` names the passive's condition, its data (the
+count its formula keeps) and, once it is switched off, that it is off.
+A cooldown of 1e308 starts no cooldown: the ⚠️ names the longest
+cooldown, and no 309-digit number is printed.
+
+SCENARIO 1389 — A mistyped `!action` lists and suggests only the actions the channel's view may see (V31)
+--------------------------------------------------------------------------------
+!match new va VA 14 14
+!match use va
+!ent add hero Hero 20 2 2 5
+!ent set_vars hero team=red fog_vision_radius=4
+!ent add orc Orc 20 3 3 4
+!ent set_var orc team blue
+!ent set_var orc actions.zqxsecret_strike.target entity
+!ent set_var orc actions.zqxsecret_strike.body "say(1)"
+!status def zqxcurse
+!status visibility zqxcurse "pov_team == 'blue'"
+!status action zqxcurse zqxcurse_bolt body "say(1)"
+!status apply orc zqxcurse 1 5
+!system set default entity_description_action_visibility allies
+!match fog on
+!match bind pov=red
+!host access set action all
+!as player bob
+!action list orc
+?? No actions of `orc`
+!action orc zqxsecret_strik
+?! zqxsecret_strike
+?! zqxcurse_bolt
+?! Did you mean
+!action orc nothing
+?? no action `nothing` on `orc`.
+?! Available
+
+Expected: The orc stands in red's sight; its own action is hidden by
+entity_description_action_visibility and its status action by the
+status's visibility. A mistyped `!action` names neither, lists nothing
+as available and suggests nothing, the same reply as for a name the orc
+doesn't have.
+
+SCENARIO 1390 — A private template's spawn and give code fails without quoting its lines to a host who may use it and may not read it (V32)
+--------------------------------------------------------------------------------
+!match new tc TC 8 8
+!match use tc
+!host add alice
+!host add bob
+!system set default creator_template_use use
+!ent add golem Golem 10 2 2
+!ent add hero Hero 10 4 4
+!as player alice
+!template save golem zqxgolem
+!template on_spawn zqxgolem "zqx_key = 41\nzqx_secret = zqx_key / 0"
+!template private zqxgolem creator
+!template spawn zqxgolem 6 6
+?? line 2: `zqx_secret = zqx_key / 0`
+!as player bob
+!template show zqxgolem
+?? No template `zqxgolem`
+!template spawn zqxgolem 6 6
+?? division by zero (line 2)
+?! zqx_secret
+!assert "cell_entity(6, 6) == ''"
+
+Expected: Alice's golem template is private at the creator level and
+creator_template_use is `use`, so Bob (a host) may spawn it without
+reading it. Its failing on_spawn code quotes the failing line to Alice
+and gives Bob only the line's number; the spawn is taken back either
+way. HARNESS-ALLOWS-ERRORS (the code's runtime errors are the point)
+
+SCENARIO 1391 — `!corpse` reads a hidden living unit as a missing corpse (V33)
+--------------------------------------------------------------------------------
+!match new co CO 14 14
+!match use co
+!ent add hero Hero 20 2 2 5
+!ent set_vars hero team=red fog_vision_radius=3
+!ent add zqxspy Spy 20 12 12 4
+!ent set_var zqxspy team blue
+!ent add ally Ally 20 3 2 4
+!ent set_var ally team red
+!match fog on
+!match bind pov=red
+!as player bob
+!corpse info zqxspy
+?? Could not find a corpse named `zqxspy`
+?! living unit
+!corpse info nosuchunit
+?? Could not find a corpse named `nosuchunit`
+!corpse info ally
+?? `ally` is a living unit, not a corpse
+
+Expected: Under the red view the blue spy is out of sight: `!corpse info
+zqxspy` answers as for an id nobody holds. A living unit the view sees
+(the red ally) is still named as a living unit.
+
+SCENARIO 1392 — An `until=round_end` access override made before ATB ends when ATB is switched on (L68)
+--------------------------------------------------------------------------------
+!match new at AT 8 6
+!match use at
+!ent add hero Hero 20 2 2 5
+!ent add gob Gob 20 4 4 3
+!turn next
+!host access set ent all until=round_end
+?? until the end of round 1
+!system set default atb_enabled true
+!turn next
+!host access list
+?! `ent` → all
+
+Expected: A round-limited override set in round 1 lasts until the end of
+that round. Switching ATB on ends the round model, and with it the
+override: after the next turn it is gone from the list.
+
+SCENARIO 1393 — A runtime error inside a `!func` body names the body's own line (L69)
+--------------------------------------------------------------------------------
+!match new fl FL 8 6
+!match use fl
+!ent add hero Hero 20 2 2 5
+!func def g2 x "y = x\nz = y + 'a'\nz"
+!func def g3 x "y = x\nz = entity[nosuch].hp\nz"
+!eval "g2(1)"
+?? (in `g2`, line 2: `z = y + 'a'`)
+!eval "a = 1\nb = g2(a)\nb"
+?? (in `g2`, line 2: `z = y + 'a'`)
+!eval "g3(1)"
+?? not found (in `g3`, line 2: `z = entity[nosuch].hp`).
+
+Expected: A Python error inside a function's body (adding text to a
+number) is noted with the function's own line, whether the caller is
+one line or several; an engine refusal (a missing unit) the same, the
+note before the message's closing period.
+HARNESS-ALLOWS-ERRORS (the errors are the point)
+
+SCENARIO 1394 — With `!ent` open to players, a group is the members their view sees (V34)
+--------------------------------------------------------------------------------
+!match new gv GV 14 14
+!match use gv
+!ent add hero Hero 20 2 2 5
+!ent set_vars hero team=red fog_vision_radius=3
+!ent add spy Spy 20 12 12 4
+!ent set_var spy team blue
+!ent group add mixed hero spy
+!ent group add g spy
+!match fog on
+!match bind pov=red
+!host access set ent all
+!as player alice
+!ent group info mixed
+?? (1 member(s))
+?! spy
+!ent group list
+?? `mixed`: 1 member(s)
+?? `g`: 0 member(s)
+!ent tp group:mixed 1 1
+?! spy
+!ent move group:g 1 left
+?? has no members to move
+!ent hp group:mixed -1
+?! spy
+!as host
+!match bind pov=omniscient
+!assert "entity[spy].x == 12 and entity[spy].y == 12 and entity[spy].hp == 20 and entity[hero].hp == 19"
+
+Expected: The blue spy is out of red's sight. For a player of the red
+channel (with `!ent` opened to players) group `mixed` is the hero
+alone: `info` and `list` count and name only him, a teleport moves only
+him and names only him, a move of group `g` (only the spy) finds no
+member to move, and a group hp change reaches only the hero. The spy
+stays where it was with its hp.
+HARNESS-ALLOWS-ERRORS (the empty group's refusal is the point)
+
+SCENARIO 1395 — A vacated turn holds no turn; a group teleport's undone hooks print nothing; macro lines keep a wrapped batch whole; a give arg named `path` (L74, L76, L77, L78)
+--------------------------------------------------------------------------------
+!match new vt VT 20 8
+!match use vt
+!ent add aa A 10 1 1 9
+!ent add bb B 10 3 1 5
+!ent add cc C 10 5 1 3
+!ent set_var bb actions.hit.target none
+!ent set_var bb actions.hit.body "say('hit')"
+!system set default actions_need_own_turn true
+!turn next
+!ent kill aa
+!action bb hit
+?? only on its own turn
+!turn next
+?? It is now **B**'s turn
+!action bb hit
+?? hit
+!ent add big Big 30 2 4
+!ent add imp Imp 10 4 4
+!ent add rock Rock 5 18 8
+!ent group add g big imp
+!tile hook 12 4 on_enter "kill('rock')\nsummon({'name': 'Blocker', 'vars': {'hp': 5}}, 14, 4)"
+!ent tp group:g 12 4
+?? teleport undone
+?! Rock
+!assert "entity[rock].hp == 5"
+!macro set m1 "dry batch ent hp cc -5 ; ent hp cc -5"
+?? 1 line
+!macro run m1
+!assert "entity[cc].hp == 10"
+!ent set_var cc gear 1
+!ent unset_var cc gear
+!template save cc pp path=.
+!template arg pp add path default=none type=text
+!template arg pp add lvl default=1 type=number
+!template give pp bb tome lvl=2 path=fire
+?? at `tome`
+HARNESS-ALLOWS-ERRORS (refusals are part of it)
+
+Expected: Under actions_need_own_turn, A dies on its own turn; B, next
+in the order, can't act until `!turn next` starts its turn (L74). A
+group teleport whose landing hook kills the rock and summons a blocker
+is undone, and the rock's death line goes with it: the rock lives
+(L76). A macro line `dry batch a ; b` is saved as one line and the dry
+run keeps C's hp (L77). A partial declaring a give arg named `path`
+takes `path=fire` as that arg: the give lands at the typed path `tome`
+(L78).
+
+SCENARIO 1396 — Seat actions the vehicle acts: the list and the reaction offer read the vehicle's tags (L75)
+--------------------------------------------------------------------------------
+!match new st ST 10 8
+!match use st
+!ent add cart Cart 30 2 2 5
+!ent set_var cart tags wooden
+!ent set_var cart slots.seat.capacity 1
+!ent set_var cart slots.seat.actions.ram.target none
+!ent set_var cart slots.seat.actions.ram.actor_requires_tags wooden
+!ent set_var cart slots.seat.actions.ram.body "say('ram')"
+!ent add pilot Pilot 10 4 4 3
+!ent set_var pilot tags pilot
+!mount pilot cart seat
+!system set default mount_action_actor vehicle
+!action list pilot
+?! tags don't fit
+!action pilot ram
+?? ram
+!ent set_var cart slots.seat.actions.ram.actor_requires_tags pilot
+!action list pilot
+?? `cart`'s tags don't fit
+!action pilot ram
+?? can't use
+
+Expected: Under mount_action_actor `vehicle` the cart acts the seat's
+ram, so its actor tag filter reads the cart's tags: `!action list`
+marks the ram usable while it requires `wooden` (the cart's tag) and
+names the cart as the unit whose tags don't fit once it requires
+`pilot`, matching what `!action` does each time.
+HARNESS-ALLOWS-ERRORS (the refused ram is the point)
+
+SCENARIO 1397 — Grouped lines and kill credit per view: a hidden actor, a target the hit deleted, a dealer that died in the same command (V36, L79, V37)
+--------------------------------------------------------------------------------
+!match new pv PV 14 14
+!match use pv
+!ent add hero Hero 30 2 2 9
+!ent set_vars hero team=red fog_vision_radius=4
+!ent add ally Ally 20 3 2 4
+!ent set_var ally team red
+!ent add spy Spy 20 12 12 3
+!ent set_var spy team blue
+!ent set_var spy actions.zqxrain.target entity_list
+!ent set_var spy actions.zqxrain.body "for t in target:\n    deal_damage(t, 3)"
+!ent add gob Gob 10 4 4 2
+!ent set_vars gob team=blue __death_result=delete
+!ent set_var hero actions.volley.target entity_list
+!ent set_var hero actions.volley.body "for t in target:\n    deal_damage(t, 12)"
+!system set default damage_line_grouping per_action
+!system set default damage_group_message_format "🩸 {actor} [{id}|{hp}] {action} hits {count}: {targets}."
+!match fog on
+!as view red
+!eval "use_action('spy', 'zqxrain', ['hero', 'ally'])"
+?? 🩸 someone [|]  hits 2: Hero −3, Ally −3.
+?! zqxrain
+?! spy
+!eval "use_action('hero', 'volley', ['gob', 'spy'])"
+?? 🩸 Hero [hero|27] volley hits 1: Gob −10 (2 overkill).
+?! Spy
+!as view clear
+!ent add ba Barrel 5 7 7 1
+!ent set_var ba __death_result delete
+!ent add bb Barrel2 5 8 7 1
+!passive add ba boom on_death "deal_damage('bb', 50, attacker=self)"
+!ent damage ba 10
+?? died (Barrel)
+?! (ba)
+!ent add zqxmine Mine 5 12 10 1
+!ent set_vars zqxmine team=blue __death_result=delete
+!passive add zqxmine boom on_death "deal_damage('ally', 50, attacker=self)"
+!as view red
+!eval "kill('zqxmine')"
+?? died (someone)
+?! zqxmine
+?! Mine
+
+Expected: Under per_action grouping and a red view, the hidden spy's
+grouped line reads its actor as "someone" with its own placeholders and
+its action's name empty; the count is the targets red sees. The hero's
+volley deletes the goblin it kills: red still reads the hit on the
+goblin it watched die (judged by the cell it left) and counts one
+target, the spy's hit dropped. A barrel deleted by its death kills
+another: the death line names it "Barrel", not its id. A hidden blue
+mine deleted on death kills the red ally: red reads "died (someone)".
+
+SCENARIO 1398 — Hook traces per view, a passive's packet during an action, breakdown sections with conditionals, failing kill / revive rules, deep conditionals, `pov=none`, on_kill loops (V38, L80, L81, L82, L71, pass 83 items)
+--------------------------------------------------------------------------------
+!match new hv HV 14 14
+!match use hv
+!ent add hero Hero 80 2 2 9
+!ent set_vars hero team=red fog_vision_radius=5
+!ent add ally Ally 20 3 2 4
+!ent set_var ally team red
+!zone new zqxpit
+!zone add zqxpit 4 2
+!zone hook zqxpit on_enter "entity[self].stung = 1"
+!system set default zone_visibility_condition "zone_name != 'zqxpit' or pov_team != 'red'"
+!match fog on
+!match bind pov=red
+!ent move ally 1 right
+?! zqxpit
+!match bind pov=none
+!ent move ally 1 left
+!ent move ally 1 right
+?? zqxpit
+!ent add gob Gob 60 6 6 2
+!passive add gob thorns on_damage_taken "deal_damage(attacker, 40, attacker=self)"
+!ent set_var hero actions.stab.target entity
+!ent set_var hero actions.stab.body "deal_damage(target, 5)"
+!system set default damage_message_format "🩸 {name} takes {amounts} [{attacker}|{source}]."
+!action hero stab gob
+?? 🩸 Gob takes 5 damage [Hero|action:actions.stab].
+?? 🩸 Hero takes 40 damage [Gob|].
+!system unset default damage_message_format
+!passive remove gob thorns
+!damage step add sharp side=attacker "for c in components:\n    c.amount = c.amount * 2"
+!system set default damage_message_format "🩸 {name} takes {effective}{?breakdown?} [{breakdown}{?attacker?} by {attacker}{/?}]{/?}."
+!ent damage gob 6 from=hero
+?? [6, +6 sharp = 12 by Hero]
+!match bind pov=red
+!ent damage gob 6 from=hero
+?? 🩸 Gob takes 12 damage.
+?! by Hero
+!match bind pov=omniscient
+!system unset default damage_message_format
+!system set default death_message_format "💀 {?name?}a{?name?}b{?name?}c{?name?}d{?name?}e{/?}{/?}{/?}{/?}{/?} {name} died."
+!ent add n5 N5 5 9 9 1
+!ent kill n5
+?? 💀 abcde N5 died.
+!system unset default death_message_format
+!system set default default_revive_function_effects "entity[self].hp = 1 / 0"
+!ent revive n5
+?? default_revive_function_effects for `n5` failed
+!system unset default default_revive_function_effects
+!ent add n6 N6 5 10 9 1
+!system set default default_kill_function_effects "entity[self].gone = 1 / 0"
+!ent kill n6
+?? default_kill_function_effects for `n6` failed
+!system unset default default_kill_function_effects
+!ent add r4 R4 5 11 11 1
+!ent set_var hero actions.slay.target entity
+!ent set_var hero actions.slay.body "kill(target)"
+!passive add hero loop on_kill "revive(victim)\nkill(victim)"
+!action hero slay r4
+?? kill_hook_recursion_limit (16)
+!eval "has_corpse('r4')"
+?? True
+!system set default death_message_format "💀 {name} died ⁣x."
+!ent revive r4
+!passive remove hero loop
+!ent kill r4
+?? 💀 R4 died x.
+
+Expected: The zqxpit zone is hidden from red: its hook trace doesn't
+reach the red channel, and reaches an omniscient one (`pov=none` clears
+the view as `pov=omniscient` does). The goblin's thorns passive hits
+back during the hero's stab: its packet has the goblin as attacker and
+no source (the action's source is for the action's own programs). A
+`{?breakdown?}` section holding an inner conditional goes whole for a
+view the breakdown is hidden from. Five nested conditionals all
+resolve. Failing revive and kill effects rules are named in a ⚠️ and
+the revive / kill go on. An on_kill passive that revives and kills
+again stops at kill_hook_recursion_limit with one warning, and the
+victim ends as a corpse. A format holding the invisible marker
+character (U+2063) prints without it.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1399 — A death's cause and a packet's source per view; a team's own corpses past fog (V35, V39)
+--------------------------------------------------------------------------------
+!match new cv CV 14 8
+!match use cv
+!ent add hero Hero 30 2 2 9
+!ent set_vars hero team=red fog_vision_radius=3
+!ent add ally Ally 20 3 2 5
+!ent set_var ally team red
+!ent add scout Scout 20 12 6 4
+!ent set_vars scout team=red fog_vision_radius=1
+!ent add spy Spy 20 12 2 3
+!ent set_var spy team blue
+!status def curse
+!status visibility curse "pov_team != 'red'"
+!status apply ally curse
+!match fog on
+!system set default damage_message_format "🩸 {name} takes {amounts} [{source}]."
+!match bind pov=red
+!eval "deal_damage('ally', 99, source='status:curse')"
+?? 🩸 Ally takes 99 damage [].
+?? 💀 **Ally** (`ally`) died (…).
+?! curse
+!match bind pov=omniscient
+!ent revive ally
+!status apply ally curse
+!eval "deal_damage('ally', 99, source='status:curse')"
+?? 🩸 Ally takes 99 damage [status:curse].
+?? 💀 **Ally** (`ally`) died (curse).
+!match bind pov=red
+!ent kill scout
+!find dead
+?? scout
+!corpse list
+?? Scout
+!system set default pov_own_team_visible false
+!find dead
+?! scout
+!system unset default pov_own_team_visible
+!system unset default damage_message_format
+
+Expected: The curse is hidden from red. Its packet's `{source}` is left
+out of the damage line in the red channel, and the death line reads
+"died (…)" where an omniscient channel reads "died (curse)". The
+scout dies far outside the hero's sight: red still finds its corpse
+under fog (a team's own corpses show while pov_own_team_visible is on),
+and no longer once the rule is off.
+
+SCENARIO 1400 — Expression formulas only read: conditions, a passive's condition, a `!func` they call (L67)
+--------------------------------------------------------------------------------
+!match new ex EX 8 6
+!match use ex
+!ent add hero Hero 30 2 2 9
+!ent add gob Gob 10 4 2 3
+!func def bump - "entity[gob].hp = 1\n1"
+!ent set_var hero actions.poke.target none
+!ent set_var hero actions.poke.condition "bump() == 1"
+!ent set_var hero actions.poke.body "say('poked')"
+!action hero poke
+?? changes the match, and this formula is an expression
+!assert "entity[gob].hp == 10"
+!ent set_var hero actions.poke.condition "kill('gob') or True"
+!action hero poke
+?? kill() changes the match
+!assert "is_alive('gob')"
+!passive add hero chat on_turn_start condition="say('xyzzy') == None" "say('ran')"
+!turn next
+?! ran
+?! xyzzy
+!watch add w "deal_damage('gob', 3) > 0" "say('fired')"
+!ent hp gob 9
+!assert "entity[gob].hp == 9"
+!eval "bump()"
+!assert "entity[gob].hp == 1"
+
+Expected: An action's condition calling a `!func` that writes is refused
+(the gob keeps 10 hp), as is one calling kill(). A passive's condition
+that calls say() fails, so neither the condition's line nor the
+passive's prints. A watcher's condition that deals damage changes
+nothing. `!eval` runs a program and may still write through the same
+`!func`.
+HARNESS-ALLOWS-ERRORS (the refused conditions are the point)
+
+SCENARIO 1401 — Deaths a death sets off outside any action credit its killer; a destroyed part as a status's source (L71, #267)
+--------------------------------------------------------------------------------
+!match new kc KC 10 8
+!match use kc
+!ent add hero Hero 30 1 1 9
+!ent set_var hero kills 0
+!passive add hero count on_kill "entity[self].kills += 1"
+!ent add barrel Barrel 5 3 1 1
+!ent add gob Gob 10 5 1 1
+!ent add barrel2 Barrel 5 3 3 1
+!ent add gob2 Gob 10 5 3 1
+!passive add barrel boom on_death "kill('gob')"
+!passive add barrel2 boom on_death "deal_damage('gob2', 99)"
+!passive add gob note on_death "entity[hero].saw = killer"
+!ent damage barrel 99 from=hero
+?? 💀 **Gob** (`gob`) died (Hero).
+!assert "entity[hero].saw == 'hero'"
+!ent damage barrel2 99 from=hero
+?? 💀 **Gob** (`gob2`) died (Hero).
+!assert "entity[hero].kills == 4"
+!ent add boss Boss 40 7 5 2
+!ent add arm Arm 5 8 5 1
+!part attach boss arm
+!ent kill arm
+!status def hex
+!status if_source_lost hex remove
+!status def mark
+!status apply hero hex source=arm
+!status apply hero mark source=arm
+!assert "not status_has('hero', 'hex') and status_has('hero', 'mark')"
+
+Expected: The hero's blow (a host's `!ent damage ... from=hero`) kills a
+barrel whose on_death kills a goblin with kill() (a passive, outside any
+action): the goblin's death
+names the hero, its on_death reads `killer` = hero, and the hero's
+on_kill counts it. A second barrel's on_death deals a packet with no
+dealer: the goblin it kills is the hero's too. Four kills. A hex
+applied with an already destroyed arm as its source, ending with its
+source, ends at once; a mark that keeps stays.
+
+SCENARIO 1402 — A host's sweep in a team-view channel; turn schedules travel with a transfer; a rerun names changed var-name rules (pass 84 items)
+--------------------------------------------------------------------------------
+!match new hs HS 14 8
+!match use hs
+!ent add hero Hero 30 2 2 9
+!ent set_vars hero team=red fog_vision_radius=2
+!ent add spy Spy 20 12 6 3
+!ent set_var spy team blue
+!match fog on
+!match bind pov=red
+!foreach team=blue ; ent set_var $id seen 1
+?? No entities match
+!system set default pov_host_names_hidden true
+!foreach team=blue ; ent set_var $id seen 1
+?? applying 1 command to 1 entity
+!system unset default pov_host_names_hidden
+!match bind pov=omniscient
+!match new hs2 HS2 8 6
+!match use hs
+!schedule turn spy 1 "entity[self].pinged = 1"
+!ent transfer spy hs2 3 3
+!match use hs2
+!schedule list
+?? spy
+!turn next
+!assert "entity[spy].pinged == 1"
+!system new rs2
+!match new rr2 RR 6 6 rs2
+!match use rr2
+!ent add a A 20 1 1 5
+!ent set_var a tags quick
+!system set rs2 tags_var labels
+!match rerun
+?? ⚠️ Var-name rules changed since the journal began
+?? `tags_var` `tags` → `labels`
+
+Expected: In a channel with red's team view, a host's `!foreach` skips
+the blue spy red can't see, unless pov_host_names_hidden lets a host
+act with hidden units there. A turn schedule on the spy goes with it to
+another match and fires on its turn there. A rerun after tags_var
+changed names the change: the journal's `tags` commands now write a var
+of that name.
+
+SCENARIO 1403 — A reaction window says what the forecast comes to; kept match copies count toward the server's limit (W28, X30)
+--------------------------------------------------------------------------------
+!match new rw RW 8 8
+!match use rw
+!ent add orc Orc 30 1 1 5
+!ent add hero Hero 30 2 1 3
+!ent set_var orc actions.cleave.target entity
+!ent set_var orc actions.cleave.tags melee
+!ent set_var orc actions.cleave.prepare "f = damage_forecast(target, 9)"
+!ent set_var orc actions.cleave.body "deal_damage(target, 9)"
+!ent set_var hero actions.block.reacts_to melee
+!ent set_var hero actions.block.before "incoming.damage_taken.hp = 2"
+!action orc cleave hero
+?? Hero: 9 damage if nobody reacts.
+!react hero pass
+!system set default reaction_window_incoming_format "{?damage?}{name} braces for {damage}.{/?}"
+!action orc cleave hero
+?? Hero braces for 9 damage.
+!react hero block
+!assert "entity[hero].hp == 12"
+!system unset default reaction_window_incoming_format
+!match new big BG 30 30
+!match remove big confirm
+!server storage
+?? kept matches (trash)
+!owner limit local 0.05
+!ent add z Z 5 5 5 1
+?? cut the 1 oldest kept match copy (`!match trash`) to make room.
+!match trash
+?! big
+!owner limit local reset
+
+Expected: The orc's prepare forecasts 9 damage on the hero, and the
+window names it under its heading: "Hero: 9 damage if nobody reacts."
+A format of the GM's own reads the same placeholders (the block's
+before half changes its incoming copy, not the hit the body deals: the
+hero ends at 12). A deleted match kept in
+the trash is part of the server's storage use, and once the server's
+limit is lowered under that use, the next command that grows the
+server cuts the kept copy first (`!match trash` no longer lists it).

@@ -1001,6 +1001,10 @@ def _bounded_move_hooks(fn):
 # layer, which knows the channel's view, can drop it where that view can't
 # see the unit (vtt_commands._filter_unit_lines) and strips it everywhere.
 UNIT_LINE_TAG = "\u2063"
+# The characters the reply markers are built from (UNIT_LINE_TAG and the
+# unit-choice / group marks), taken out of GM-written formats.
+_MARKER_CHARS = {0x2063: None, 0x2064: None, 0x2065: None, 0x2066: None,
+                 0x2067: None}
 UNIT_LINE_RE = re.compile("\u2063([^|\u2063]*)\\|([^|\u2063]*)\\|(-?\\d+)\\|(-?\\d+)\\|([^|\u2063]*)\u2063")
 
 # say() lines (#215) carry more markers, each read and stripped by the same
@@ -1031,7 +1035,7 @@ STATUS_HIDE_SEP = "\u001f"
 #   UNIT_LINE_TAG "&<match>|<teams>|<text>" UNIT_LINE_TAG
 # shown whole to a channel without a team view and to the views of
 # <teams> (joined with STATUS_HIDE_SEP), dropped (text and all) elsewhere.
-VIEW_PIECE_RE = re.compile("\u2063&([^|\u2063]*)\|([^|\u2063]*)\|([^\u2063]*)\u2063")
+VIEW_PIECE_RE = re.compile("\u2063&([^|\u2063]*)\\|([^|\u2063]*)\\|([^\u2063]*)\u2063")
 
 
 # One target's piece of a grouped damage line (#422):
@@ -1039,7 +1043,7 @@ VIEW_PIECE_RE = re.compile("\u2063&([^|\u2063]*)\|([^|\u2063]*)\|([^\u2063]*)\u2
 # The reply filter keeps the pieces of the units the channel's view sees,
 # joined with GROUP_PIECE_SEP, and drops a line left with none. Its text
 # may hold say() name markers, which the filter resolves first.
-GROUP_PIECE_RE = re.compile("\u2063~([^|\u2063]*)\|([^|\u2063]*)\|([^\u2063]*)\u2063")
+GROUP_PIECE_RE = re.compile("\u2063~([^|\u2063]*)\\|([^|\u2063]*)\\|([^\u2063]*)\u2063")
 GROUP_PIECE_SEP = ", "
 
 
@@ -1050,21 +1054,79 @@ def group_piece(match_id: str, eid: str, text: str) -> str:
 def join_group_pieces(line: str, shown: Any) -> Optional[str]:
     """`line` with its group pieces (GROUP_PIECE_RE) replaced by the texts
     of those `shown(match_id, unit)` keeps, joined with GROUP_PIECE_SEP;
-    None when it had pieces and keeps none."""
+    None when it had pieces and keeps none. GROUP_COUNT_MARK becomes the
+    number kept (V36: `{count}` counted the pieces a view drops too)."""
     found = list(GROUP_PIECE_RE.finditer(line))
     if not found:
-        return line
+        return line.replace(GROUP_COUNT_MARK, "0")
     kept = [mo.group(3) for mo in found if shown(mo.group(1), mo.group(2))]
     if not kept:
         return None
     return (line[:found[0].start()] + GROUP_PIECE_SEP.join(kept)
-            + line[found[-1].end():])
+            + line[found[-1].end():]).replace(GROUP_COUNT_MARK,
+                                              str(len(kept)))
 
 
-def view_piece(match_id: str, teams: Any, text: str) -> str:
+# A grouped line's text in two forms (V36): the first for a view that sees
+# unit <eid>, the second for one that doesn't (its {actor} the hidden-unit
+# text, its other placeholders empty), \u2064 between them. The target
+# pieces follow it once, between GROUP_TARGETS_OPEN marks, and take the
+# GROUP_TARGETS_MARK's place in the form chosen.
+UNIT_CHOICE_RE = re.compile(
+    "\u2063\\^([^|\u2063]*)\\|([^|\u2063]*)\\|([^\u2063\u2064]*)\u2064"
+    "([^\u2063]*)\u2063")
+GROUP_TARGETS_MARK = "\u2065"
+GROUP_TARGETS_OPEN = "\u2066"
+GROUP_COUNT_MARK = "\u2067"
+_BLOCK_RE = re.compile(GROUP_TARGETS_OPEN + "(.*?)" + GROUP_TARGETS_OPEN,
+                       re.S)
+
+
+def unit_choice(match_id: str, eid: str, seen: str, hidden: str) -> str:
+    """The UNIT_CHOICE_RE marker of `seen` / `hidden`."""
+    def clean(t: str) -> str:
+        # say() name markers inside stay: the filter resolves them first.
+        return str(t).replace("\u2064", "")
+    return f"\u2063^{match_id}|{eid}|{clean(seen)}\u2064{clean(hidden)}\u2063"
+
+
+def resolve_unit_choice(line: str, shown: Any) -> str:
+    """`line` with its unit choice resolved by `shown(match_id, unit)` and
+    the target pieces put in the chosen form."""
+    mo = UNIT_CHOICE_RE.search(line)
+    if mo is None:
+        return line
+    text = mo.group(3) if shown(mo.group(1), mo.group(2)) else mo.group(4)
+    rest = line[:mo.start()] + text + line[mo.end():]
+    bo = _BLOCK_RE.search(rest)
+    if bo is not None:
+        rest = (rest[:bo.start()] + rest[bo.end():]).replace(
+            GROUP_TARGETS_MARK, bo.group(1))
+    return rest
+
+
+# A VIEW_PIECE_RE teams entry: the piece is for the named teams' views
+# only, not for a channel without a team view (V35's text for the views a
+# death's cause is hidden from).
+VIEW_PIECE_ONLY = "\u0001only"
+
+
+def view_piece(match_id: str, teams: Any, text: str,
+               only: bool = False) -> str:
     """`text` marked as read only by channels without a team view and the
-    views of `teams` (VIEW_PIECE_RE)."""
-    clean = str(text).replace("\u2063", "").replace("|", "/")
+    views of `teams` (VIEW_PIECE_RE); with `only`, by those views alone."""
+    if only:
+        teams = [VIEW_PIECE_ONLY] + [t for t in teams if t]
+    # say() name markers inside stay whole (the filter resolves them
+    # before it reads the piece); the rest loses the marker characters.
+    parts, last = [], 0
+    for mo in SAY_NAME_RE.finditer(str(text)):
+        parts.append(str(text)[last:mo.start()].replace("\u2063", "")
+                     .replace("|", "/"))
+        parts.append(mo.group(0))
+        last = mo.end()
+    parts.append(str(text)[last:].replace("\u2063", "").replace("|", "/"))
+    clean = "".join(parts)
     return (f"\u2063&{match_id}|"
             f"{STATUS_HIDE_SEP.join(str(t) for t in teams if t)}|"
             f"{clean}\u2063")
@@ -1095,6 +1157,7 @@ def say_plain_text(text: str) -> str:
     text = join_dice_rolls(text, lambda _m, _u: True)
     text = STATUS_HIDE_RE.sub("", text)
     text = VIEW_PIECE_RE.sub("", text)
+    text = resolve_unit_choice(text, lambda _m, _u: True)
     text = join_group_pieces(text, lambda _m, _u: True) or ""
     return UNIT_LINE_RE.sub("", text)
 
@@ -1923,6 +1986,31 @@ SIZE_LIMIT = 10 ** 15
 # NEW unit made from it must not inherit: stripped with the identity keys
 # by templates, statblocks, summon snapshots, prefabs, clones and copies.
 UNIT_HISTORY_KEYS: Tuple[str, ...] = ("actions_seen", "passive_data")
+
+# The stamp an action's cooldown keeps of the turn it started (#22), the
+# match's own turn count: a unit entering another match (a copy, a
+# transfer, a template) leaves it behind (L73: it matched the new match's
+# clock by chance and skipped a countdown).
+COOLDOWN_STAMP_KEY = "cooldown_started"
+
+
+def strip_cooldown_stamps(node: Any) -> None:
+    """Drop every action's cooldown stamp under `node` (a unit's vars),
+    in place."""
+    if isinstance(node, dict):
+        for key in ("actions", "action_data"):   # a status's actions too
+            acts = node.get(key)
+            if isinstance(acts, dict):
+                for a in acts.values():
+                    if isinstance(a, dict):
+                        a.pop(COOLDOWN_STAMP_KEY, None)
+        for k, v in node.items():
+            if isinstance(v, (dict, list)) and k not in ("actions",
+                                                         "action_data"):
+                strip_cooldown_stamps(v)
+    elif isinstance(node, list):
+        for v in node:
+            strip_cooldown_stamps(v)
 # At most this many recorded action paths per unit and team (each distinct
 # path once).
 ACTIONS_USED_MAX = 1000
@@ -1996,6 +2084,12 @@ PACKET_WRITE: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = (
     contextvars.ContextVar("vtt_packet_write", default=None))
 PACKET_KILLER: "contextvars.ContextVar[Optional[Tuple[Any, ...]]]" = (
     contextvars.ContextVar("vtt_packet_killer", default=None))
+# (match id, killer id) while a death's pipeline runs (its on_death and
+# the rest): a kill its hooks make outside any action and outside a damage
+# packet of their own is credited to that death's killer (L71), so a chain
+# set off by the hero's blow is the hero's.
+DEATH_KILLER: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = (
+    contextvars.ContextVar("vtt_death_killer", default=None))
 # One top-level command's memo of which units hold anything private
 # (privacy_applies), per match: a `!foreach` of `$()` reads scans each unit
 # once, not once per line (X21). write_var / remove_var drop the written
@@ -5014,7 +5108,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "roster (!list / !state / !turn) and in queries — even where fog "
             "or entity_visibility_condition would hide them (a body part "
             "counts as its root body's team). A passenger inside a vehicle "
-            "(a hidden rider) is listed but not drawn: it's inside. Off: a "
+            "(a hidden rider) is listed but not drawn: it's inside. Its "
+            "own units' corpses show too (the team the unit held when it "
+            "died), past fog and corpse_visibility_condition. Off: a "
             "team's own units follow fog and the condition like anyone "
             "else's (write the condition with `entity[self].team == "
             "pov_team or ...` to exempt them selectively)."
@@ -6645,6 +6741,24 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "reaction's condition with reactions_used()."
         ),
     },
+    "reaction_window_incoming_format": {
+        "default": "{name}: {incoming} if nobody reacts.",
+        "schema": {"type": "str"},
+        "desc": (
+            "The line under a reaction window's heading for each unit the "
+            "action's `prepare` forecast damage or healing on (a "
+            "damage_forecast / healing_forecast it made): what the unit "
+            "takes if nobody reacts, from its `incoming` copy (a before "
+            "half that changes incoming.damage_taken changes it). "
+            "Placeholders: the unit message ones ({name} as each view "
+            "sees the unit), {damage} (`18 damage`, `18 damage and 5 "
+            "stamina damage`; empty without a damage forecast), {healing} "
+            "(`5 healing`; empty without one) and {incoming} (both, joined "
+            "with `and`); `{?damage?}...{/?}` keeps text only with a "
+            "damage forecast. A line about a unit the channel's view can't "
+            "see is left out. Empty = no line."
+        ),
+    },
     "reaction_tiebreak": {
         "default": "picked",
         "schema": {"type": "enum", "choices": ["picked", "turn_order"]},
@@ -6904,6 +7018,17 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "overkill)`. A number, or `none` (only what a clamp stopped is "
             "overkill). Read by {effective} / {surplus} in "
             "damage_message_format, the event log and last_damage."
+        ),
+    },
+    "kill_hook_recursion_limit": {
+        "default": 16,
+        "schema": {"type": "int", "min": 1, "max": 64, "ceiling": True},
+        "desc": (
+            "How deep on_kill passives may nest (a kill made by an on_kill "
+            "passive whose own kill fires on_kill again, a revive-and-kill "
+            "loop): past it the deaths still happen but fire no on_kill, "
+            "with one warning (L71: the loop ran until Python's own limit "
+            "and left the victim dead in the unit list)."
         ),
     },
     "damage_hook_recursion_limit": {
@@ -10346,11 +10471,16 @@ def _run_passive_safely(engine, p: "Passive", ctx, *, target_id: str,
     """
     m = getattr(engine, "_match", None)
     tag = _hook_line_tag(m, target_id)
-    lines = hook_output(m, *_run_passive_line(engine, p, ctx,
-                                              target_id=target_id,
-                                              is_global=is_global,
-                                              label=label))
-    return Match.tag_lines(tag or _hook_line_tag(m, target_id), lines)
+    mark = m._surface_mark() if m is not None else None
+    kind, line = _run_passive_line(engine, p, ctx, target_id=target_id,
+                                   is_global=is_global, label=label)
+    lines = Match.tag_lines(tag or _hook_line_tag(m, target_id),
+                            hook_output(m, kind, line))
+    if kind == "error" and m is not None:
+        # What the passive printed before it failed reads before the
+        # failure (pass 80: the FAILED line came first).
+        lines = m._take_surfaced(mark) + lines
+    return lines
 
 
 def _hook_line_tag(m: Any, eid: str) -> str:
@@ -10442,11 +10572,12 @@ def passive_error_tally(m: Optional["Match"], p: "Passive", target_id: str,
         if not failed:
             if n:
                 m.surface_log(passive_data_write(m, place, p.id,
-                                                 PASSIVE_ERRORS_KEY, 0))
+                                                 PASSIVE_ERRORS_KEY, 0,
+                                                 quiet=True))
             return ""
         n += 1
         m.surface_log(passive_data_write(m, place, p.id, PASSIVE_ERRORS_KEY,
-                                         0 if n >= limit else n))
+                                         0 if n >= limit else n, quiet=True))
         if n < limit:
             return ""
         how = _passive_switch_off(m, place, p)
@@ -10628,11 +10759,15 @@ def passive_data_read(m: "Match", place: Tuple[str, ...], pid: str
 
 
 def passive_data_write(m: "Match", place: Tuple[str, ...], pid: str,
-                       key: str, value: Any) -> List[str]:
+                       key: str, value: Any, quiet: bool = False
+                       ) -> List[str]:
     """Write `key` (a dotted path) in the data of the passive at `place`:
     the Passive's own `data` (a unit's, the match's, a team's), an item
     record's `data` through write_var, a status's instance
-    `passive_data.<id>` as a status change. Returns the log lines."""
+    `passive_data.<id>` as a status change. Returns the log lines.
+    `quiet` (the engine's error tally, L64) writes in place with no var
+    hook or status event: a failing on_var_written item passive saw its
+    own tally as a new write and failed again, 131 times in one command."""
     check_store_path(key, "passive data path")
     kind = place[0]
     what = f"passive `{pid}`'s data"
@@ -10654,8 +10789,11 @@ def passive_data_write(m: "Match", place: Tuple[str, ...], pid: str,
     if e is None:
         raise VTTError(f"the unit holding passive `{pid}` is gone.")
     if kind == "item":
-        return e.write_var(f"{place[2]}.{PASSIVES_KEY}.{pid}.data.{key}",
-                           value)
+        path = f"{place[2]}.{PASSIVES_KEY}.{pid}.data.{key}"
+        if quiet:
+            e._set_path(path, _own_value(value))
+            return []
+        return e.write_var(path, value)
     sname = place[2]
     inst = e.status.get(sname)
     if not isinstance(inst, dict):
@@ -10671,6 +10809,9 @@ def passive_data_write(m: "Match", place: Tuple[str, ...], pid: str,
         raise VTTError(f"`{e.id}.{sname}.{STATUS_PASSIVE_DATA_KEY}.{pid}` "
                        f"isn't a dict.")
     _set_in(mine, key, value, what)
+    if quiet:
+        e.mark_changed()
+        return []
     return m._emit_status_diff(e.id, sname, before, copy.deepcopy(inst))
 
 
@@ -11221,7 +11362,7 @@ WATCHERS_KEY = "watchers"
 # passive_sources roots fires as the unit's own passives while it is there.
 PASSIVES_KEY = "passives"
 HELD_PASSIVE_FIELDS = ("when", "formula", "target", "scope", "priority",
-                       "extra_turns", "condition")
+                       "extra_turns", "condition", "enabled")
 
 
 # The fields that define a match watcher (the rest is its edge state).
@@ -11856,6 +11997,30 @@ def _default_literal(node: Any, where: str) -> Any:
                    f"formula.")
 
 
+def _top_level_pieces(text: str) -> List[str]:
+    """`text` cut at the commas outside quotes and brackets."""
+    out, cur, depth, quote = [], [], 0, None
+    for ch in text:
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in "'\"":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
 def parse_func_params(token: str) -> Tuple[List[str], Dict[str, Any]]:
     """The parameter list of `!func def` / `!system func def`: one word of
     comma-separated names, each with an optional default (`a,b=0,c='x'`),
@@ -11866,13 +12031,18 @@ def parse_func_params(token: str) -> Tuple[List[str], Dict[str, Any]]:
         return [], {}
     if "=" not in text:
         return [p.strip() for p in text.split(",") if p.strip()], {}
-    try:
-        tree = _ast.parse(f"lambda {text}: 0", mode="eval")
-    except SyntaxError as ex:
-        if "follows parameter with default" in str(ex.msg) \
-                or "non-default argument" in str(ex.msg):
+    # The order is judged on the pieces themselves (L62: Python 3.13 words
+    # its own refusal differently, and the check read the words).
+    seen_default = False
+    for piece in _top_level_pieces(text):
+        has = "=" in piece
+        if seen_default and not has and piece.strip():
             raise VTTError(f"parameters `{text}`: a parameter without a "
                            f"default can't follow one with a default.")
+        seen_default = seen_default or has
+    try:
+        tree = _ast.parse(f"lambda {text}: 0", mode="eval")
+    except SyntaxError:
         raise VTTError(f"parameters `{text}` don't parse: names separated "
                        f"by commas, each with an optional default "
                        f"(`a,b=0,c='x'`).")
@@ -12066,6 +12236,15 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
                 "each; read only after every other word of the selector "
                 "matched). Past it the query is refused, naming this limit: "
                 "narrow it with other words first.",
+    },
+    "lifetime_formula_checks": {
+        "default": 2000, "min": 0, "max": 1000000,
+        "desc": "How many zones and tiles one lifetime countdown (#117) "
+                "may read through lifetime_tick_formula (about 1 ms each). "
+                "A formula of the shape `expires_in - <number>` (the "
+                "default) is worked out without the formula engine and "
+                "isn't counted. Past it the rest keep their count until "
+                "the next countdown, with a warning (X29).",
     },
     "look_condition_reads": {
         "default": 2000, "min": 0, "max": 1000000,
@@ -13019,6 +13198,9 @@ class Entity:
             # Zones still naming the id's earlier holder as owner forget it
             # (#358): no unit or corpse holds the id, so the link is stale.
             match._forget_stale_owner(self.id)
+            # ... and has used nothing yet (L66: the action and reaction
+            # logs are keyed by id), and isn't anyone's `me` (L72).
+            match.forget_unit_history(self.id)
 
         # Fill missing vars from the system's default_entity_vars BEFORE
         # validating placement and vital vars — a default may legitimately
@@ -13161,6 +13343,11 @@ class Entity:
             # A handler may already have removed (or killed) the unit.
             if self._match is not m or self.id not in m.entities:
                 return log
+        # Where and as what it was last, for the reply filter (V37, L79).
+        if len(m._gone_units) > 4096:
+            m._gone_units.clear()
+        m._gone_units[self.id] = (str(self.name), int(self.x), int(self.y),
+                                  str(self.map or ""))
         # The riders it carries leave it while `self` is still in the match,
         # so the eject search can use its footprint. A death defers them
         # (`defer_riders`): Match._mount_vehicle_died runs their effects
@@ -13201,6 +13388,8 @@ class Entity:
             m.round_acted = [x for x in m.round_acted if x != self.id]
         if (despawn or not (corpse_kept or self.part_of)):
             m.own_turn_counts.pop(self.id, None)
+            # A player's `me` stops naming a unit that left for good (L72).
+            m.forget_unit_focus(self.id)
             # An open or queued exchange whose actor leaves for good doesn't
             # resolve (H2: it named its actor by id, so a unit added later
             # under the id answered the window with its own action).
@@ -13218,8 +13407,11 @@ class Entity:
         # both route through here): delete or freeze per the
         # anchored_zone_on_anchor_loss rule.
         m._release_anchored_zones(self.id)
-        # The zones it owns (#358).
-        m._release_owned_zones(self.id, corpse_kept)
+        # The zones it owns (#358). A body part its body's corpse holds is
+        # kept as the body is (pass 81: under `keep` it lost its zones,
+        # though a revive brings the part back).
+        m._release_owned_zones(self.id, corpse_kept or any(
+            mp.corpse_holds_part(self.id) for mp in m.maps.values()))
         # The body's parts go with it — death and transform already remove
         # the whole subtree; a plain despawn (`!ent remove`, `!part remove`)
         # used to leave each part with part_of naming a gone id, which would
@@ -15698,6 +15890,11 @@ def _zone_hook_rec(z: Any) -> frozenset:
         if isinstance(hooks, dict) else frozenset()
 
 
+# lifetime_tick_formula of the shape `expires_in - <number>` (X29).
+_LIFETIME_FAST = re.compile(
+    r"^\s*" + LIFETIME_KEY + r"\s*-\s*((?:0|[1-9]\d*)(?:\.\d+)?)\s*$")
+
+
 def _lifetime_number(data: Any) -> Optional[Any]:
     """The number a zone's or tile's data holds at `expires_in` (#117),
     None when it holds none (a bool isn't one)."""
@@ -16732,6 +16929,19 @@ class Match:
     # each thing's chosen look fields, the condition budget, the window.
     _looks_memo: Optional[Dict[Any, Any]] = field(
         default=None, repr=False, compare=False)
+    # The name, cell and map of each unit when it left the match (death
+    # without a corpse, despawn), for the reply filter: a say() name marker
+    # or a group piece naming it is judged by that cell and prints that
+    # name (V37, L79: a dealer deleted by its own death read by its raw id
+    # to every view, a target deleted by the hit lost its piece). Runtime
+    # only: a reply is filtered in the command that made it.
+    _gone_units: Dict[str, Tuple[str, int, int, str]] = field(
+        default_factory=dict, repr=False, compare=False)
+    # on_kill nesting (L71, kill_hook_recursion_limit) and its warning
+    # latch. Runtime guards.
+    _kill_hook_depth: int = field(default=0, repr=False, compare=False)
+    _kill_hook_warned: bool = field(default=False, repr=False,
+                                    compare=False)
     # Where every unit stands (UnitIndex, #154): cell lookups read it.
     # Runtime-only, rebuilt from the units on first use.
     _spatial: "UnitIndex" = field(default_factory=lambda: UnitIndex(),
@@ -16874,6 +17084,11 @@ class Match:
 
     def delete_zone(self, name: str) -> None:
         self._zone_owner(name).delete_zone(name)
+        # Its per-unit hook marks go too: a later zone of the name starts
+        # fresh (L63).
+        key = f"zone:{name}"
+        if any(key in e.passive_data for e in self.entities.values()):
+            self.rekey_hook_unit_data(lambda k: None if k == key else k)
 
     def _zone_for_write(self, name: str, create: bool,
                         mp: Optional["Map"]) -> "Map":
@@ -17035,6 +17250,7 @@ class Match:
                     extra={"zone_moved": True, "zone_dx": dx, "zone_dy": dy,
                            "move_dir": move_dir, "zone_covered": covered}))
 
+    @_move_kind("zone")
     def _zone_stop_hooks(self, name: str, start: Dict[str, Set[Any]],
                          log: List[str]) -> None:
         """At the end of a zone's move: on_stop once and on_cell_stop per
@@ -18134,6 +18350,38 @@ class Match:
             del e.status[sname]
             e.mark_changed()
 
+    def rekey_hook_unit_data(self, fn: Callable[[str], Optional[str]]
+                             ) -> None:
+        """Move every unit's and corpse's per-unit hook data (#119,
+        `this_hook_unit`, keyed by hook_unit_key) through `fn` (a key ->
+        its new key, None = drop): a zone rename, a map rename and a resize
+        move the tiles and zones the keys name (L63: a resized plate fired
+        again for a unit it had marked)."""
+        def move(box: Any) -> bool:
+            if not isinstance(box, dict):
+                return False
+            changed = False
+            for k in [k for k in box if k.startswith(("tile:", "zone:"))]:
+                nk = fn(k)
+                if nk == k:
+                    continue
+                v = box.pop(k)
+                if nk is not None:
+                    box[nk] = v
+                changed = True
+            return changed
+        for e in self.entities.values():
+            if move(e.passive_data):
+                e.mark_changed()
+        for mp, _x, _y, cid, corpse in self.every_corpse():
+            touched = False
+            for body in [corpse.get("entity")] + list(
+                    corpse.get("parts") or []):
+                if isinstance(body, dict):
+                    touched = move(body.get("passive_data")) or touched
+            if touched:
+                mp.corpse_changed(cid)
+
     def rename_zone_in_grants(self, old: str, new: str) -> None:
         """A renamed zone's name in the grant markers of every unit."""
         for e in self.entities.values():
@@ -18566,6 +18814,10 @@ class Match:
                 corpse["maps"] = [new if k == old else k for k in kept]
         for st in stores:
             n += _rename_map_coords(st, old, new)
+        pre = f"tile:{old}:"
+        self.rekey_hook_unit_data(
+            lambda k: f"tile:{new}:{k[len(pre):]}" if k.startswith(pre)
+            else k)
         for e in self.entities.values():
             e.mark_changed()
         for m2 in self.maps.values():
@@ -19591,6 +19843,20 @@ class Match:
         mp.tiles = {(x + ox, y + oy): cell
                     for (x, y), cell in mp.tiles.items()
                     if in_new(x + ox, y + oy)}
+        # Per-unit hook marks of this map's tiles follow them (L63).
+        tpre = f"tile:{mp.name}:"
+
+        def _tile_key(k: str) -> Optional[str]:
+            if not k.startswith(tpre):
+                return k
+            try:
+                x, y = (int(v) for v in k[len(tpre):].split(","))
+            except ValueError:
+                return k
+            if not in_new(x + ox, y + oy):
+                return None
+            return f"{tpre}{x + ox},{y + oy}"
+        self.rekey_hook_unit_data(_tile_key)
         dropped_tiles = old_tiles - len(mp.tiles)
         dropped_corpses: List[str] = []
         kept_corpses: Dict[str, Dict[str, Any]] = {}
@@ -22255,6 +22521,23 @@ class Match:
             mp.zones[name].pop(ZONE_OWNER_KEY, None)
             mp.zone_touch(name)
 
+    def forget_unit_focus(self, eid: str) -> None:
+        """Drop every user's `!ent focus` naming unit `eid` (L72)."""
+        for user in [u for u, f in self.unit_focus.items() if f == eid]:
+            del self.unit_focus[user]
+
+    def forget_unit_history(self, eid: str) -> None:
+        """A new unit takes id `eid` (not a revive): the action and
+        reaction use logs and the users' focus naming an earlier holder of
+        the id go."""
+        if any(r.get("unit") == eid for r in self.action_log):
+            self.action_log = [r for r in self.action_log
+                               if r.get("unit") != eid]
+        if any(r.get("unit") == eid for r in self.reaction_log):
+            self.reaction_log = [r for r in self.reaction_log
+                                 if r.get("unit") != eid]
+        self.forget_unit_focus(eid)
+
     def _forget_stale_owner(self, eid: str) -> None:
         """A new unit took id `eid` (a spawn that isn't a revive): zones
         still naming the id's earlier holder forget it."""
@@ -23337,9 +23620,6 @@ class Match:
         if pov_team is None:
             return True
         mp = mp or self.get_map()
-        if not any(self._fog_terrain_visible(pov_team, cx, cy, mp)
-                   for cx, cy in self.corpse_cells(x, y, corpse, mp)):
-            return False
         team_var = str(self.rules.get("team_var", "team"))
         corpse_team = ""
         ent = corpse.get("entity") if isinstance(corpse, dict) else None
@@ -23347,6 +23627,14 @@ class Match:
             cv = ent.get("vars", {})
             if isinstance(cv, dict):
                 corpse_team = str(cv.get(team_var, "") or "")
+        # A team's own fallen keep showing to it, as its living units do
+        # under pov_own_team_visible (V39).
+        if corpse_team and corpse_team == str(pov_team) and bool(
+                self.rules.get("pov_own_team_visible", True)):
+            return True
+        if not any(self._fog_terrain_visible(pov_team, cx, cy, mp)
+                   for cx, cy in self.corpse_cells(x, y, corpse, mp)):
+            return False
         return self._visibility_visible(
             "corpse_visibility_condition", pov_team,
             extras={"corpse_team": corpse_team, "tile_x": x, "tile_y": y,
@@ -23431,7 +23719,10 @@ class Match:
         if isinstance(t, int) and self.turns_elapsed >= t:
             return False
         r = lim.get("round")
-        if isinstance(r, int) and self.round_number > r:
+        if isinstance(r, int) and (self.round_number > r or bool(
+                self.rules.get("atb_enabled", False))):
+            # Under ATB rounds stop: a round limit set before the switch
+            # ends with the round model (L68: it never expired).
             return False
         return True
 
@@ -25248,6 +25539,11 @@ class Match:
         turns)."""
         if self.turns_elapsed == 0:
             return True
+        # The acting unit left mid-turn: the pointer names its successor,
+        # whose turn hasn't begun (no turn-start hooks, ticks or skip
+        # check yet), so nobody holds a turn until `!turn next` (L74).
+        if self.extra_turn is None and self.turn_vacated:
+            return False
         cur = self.current_entity_id()
         if cur is None:
             return False
@@ -26793,32 +27089,52 @@ class Match:
         # otherwise "(no acting entity)" for time hooks during a wrap.
         tag = f"for `{entity_id}`" if entity_id else "(no acting entity)"
         # Read before the hook runs: it may remove the unit.
+        # Who may read the trace (V38).
+        _seen = lambda t: self.tile_visible_to(x, y, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
             result = engine.eval_program(formula_src, ctx)
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ tile ({x},{y}) hook `{when}` {tag} FAILED: {ex}"))
         except Exception as ex:
             # Defensive: any non-FormulaError exception is a bug, but
             # don't bring down the move on it.
             ref = crash_ref(f"tile ({x},{y}) hook `{when}` {tag}", ex)
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ tile ({x},{y}) hook `{when}` {tag} "
                 f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, self._hook_fired(
+        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
             f"⚙️ tile ({x},{y}) hook `{when}` fired {tag}", result))
 
     def _hook_lines_about(self, entity_id: Optional[str], about: str,
-                          lines: List[str]) -> List[str]:
+                          lines: List[str],
+                          seen: Optional[Callable[[str], bool]] = None
+                          ) -> List[str]:
         """A tile or zone hook's lines (fired, result, error) tagged as
         lines about the unit it fired for, like a passive's
         (_run_passive_safely): a channel whose view can't see that unit
         drops them. They used to name a hidden unit, and print what the
         hook returned about it, in a team's channel. `about` is the tag
-        read before the hook ran (it may have removed the unit)."""
+        read before the hook ran (it may have removed the unit). `seen`
+        (a team -> whether its view sees the zone or tile) marks the lines
+        for the views that don't (V38: the trace named a hidden zone and a
+        hook on a hidden cell)."""
+        if lines and seen is not None:
+            hidden = []
+            for t in self._line_teams():
+                try:
+                    ok = seen(t)
+                except Exception:      # noqa: BLE001 - gone: shown
+                    ok = True
+                if not ok:
+                    hidden.append(t)
+            if hidden:
+                mark = (f"{UNIT_LINE_TAG}${self.id}|"
+                        f"{STATUS_HIDE_SEP.join(hidden)}{UNIT_LINE_TAG}")
+                lines = [mark + ln for ln in lines]
         return Match.tag_lines(
             about or _hook_line_tag(self, entity_id or ""), lines)
 
@@ -26896,20 +27212,22 @@ class Match:
         )
         tag = f"for `{entity_id}`" if entity_id else "(no acting entity)"
         # Read before the hook runs: it may remove the unit.
+        # Who may read the trace (V38).
+        _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
             result = engine.eval_program(formula_src, ctx)
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ zone `{name}` hook `{when}` {tag} FAILED: {ex}"))
         except Exception as ex:
             ref = crash_ref(f"zone `{name}` hook `{when}` {tag}", ex)
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ zone `{name}` hook `{when}` {tag} "
                 f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, self._hook_fired(
+        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
             f"⚙️ zone `{name}` hook `{when}` fired {tag}", result))
 
     def fire_zone_exit_hooks(self, entity_id: Optional[str],
@@ -27150,6 +27468,28 @@ class Match:
                   or "expires_in - 1")
         log: List[str] = []
         due: List[Tuple[str, str, Any]] = []
+        # `expires_in - n` (the default) needs no formula engine; anything
+        # else reads through it, at most lifetime_formula_checks times
+        # (X29: 1.6 ms a tile made a round end of 40,000 tiles 75 s).
+        fast = _LIFETIME_FAST.match(src)
+        step = None
+        if fast:
+            step = float(fast.group(1))
+            step = int(step) if step.is_integer() else step
+        budget = {"left": owner_limit("lifetime_formula_checks"),
+                  "skipped": 0}
+
+        def _next(left: Any, extras: Dict[str, Any], what: str) -> Any:
+            if step is not None:
+                v = left - step
+                return int(v) if isinstance(v, float) and v.is_integer() \
+                    else v
+            if budget["left"] <= 0:
+                budget["skipped"] += 1
+                return None
+            budget["left"] -= 1
+            return self._lifetime_step(src, left, extras, what, log)
+
         for mname in list(self.maps):
             mp = self.maps.get(mname)
             if mp is None:
@@ -27160,9 +27500,8 @@ class Match:
                 left = _lifetime_number(data)
                 if left is None:
                     continue
-                new = self._lifetime_step(
-                    src, left, {"zone_name": name, "zone_map": mp.name},
-                    f"zone `{name}`", log)
+                new = _next(left, {"zone_name": name, "zone_map": mp.name},
+                            f"zone `{name}`")
                 if new is None:
                     continue
                 data[LIFETIME_KEY] = new
@@ -27175,16 +27514,21 @@ class Match:
                 left = _lifetime_number(d)
                 if left is None:
                     continue
-                new = self._lifetime_step(
-                    src, left, {"tile_x": x, "tile_y": y,
-                                "tile_map": mp.name},
-                    f"tile ({x},{y})", log)
+                new = _next(left, {"tile_x": x, "tile_y": y,
+                                   "tile_map": mp.name}, f"tile ({x},{y})")
                 if new is None:
                     continue
                 d[LIFETIME_KEY] = new
                 mp.tile_touch(x, y)
                 if new <= 0:
                     due.append(("tile", mname, (x, y)))
+        if budget["skipped"]:
+            log.append(f"⚠️ lifetime_tick_formula read "
+                       f"{owner_limit('lifetime_formula_checks')} zones and "
+                       f"tiles (the owner limit lifetime_formula_checks); "
+                       f"{budget['skipped']} more keep their count until "
+                       f"the next countdown. The default `expires_in - 1` "
+                       f"has no such limit.")
         for kind, mname, key in due:
             mp = self.maps.get(mname)
             if mp is None:
@@ -27295,20 +27639,22 @@ class Match:
         )
         tag = f"for `{entity_id}`" if entity_id else "(no acting entity)"
         # Read before the hook runs: it may remove the unit.
+        # Who may read the trace (V38).
+        _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
             result = engine.eval_program(formula_src, ctx)
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ zone `{name}` hook `{when}` {tag} FAILED: {ex}"))
         except Exception as ex:
             ref = crash_ref(f"zone `{name}` hook `{when}` {tag}", ex)
-            return self._hook_lines_about(entity_id, about, hook_output(
+            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
                 f"⚠️ zone `{name}` hook `{when}` {tag} "
                 f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, self._hook_fired(
+        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
             f"⚙️ zone `{name}` hook `{when}` fired {tag}", result))
 
     # ---- status definitions (self-describing statuses) --------------
@@ -28730,6 +29076,13 @@ class Match:
             del e.status[other]
             log = log + self._emit_status_diff(eid, other, ob, None,
                                                removed_by="removes")
+        # A source already lost (a destroyed body part named as source=)
+        # can't be lost again later: a status that ends with its source
+        # ends now (removed_by `source`).
+        if eid in self.entities and name in e.status and \
+                source is not None and self.status_source_lost(
+                    e.status[name]):
+            log = log + self.end_sourced_statuses([(eid, name)])
         return warns + log
 
     def dispel_statuses(self, eid: str, token: Any,
@@ -28932,9 +29285,14 @@ class Match:
                     # status never counted down).
                     src = global_src
                 if src is not None:
-                    log.extend(self._run_status_tick(
+                    mark = self._surface_mark()
+                    tick_log = self._run_status_tick(
                         engine, EvalCtx, FormulaError, src, eid, sname,
-                        when, this_id))
+                        when, this_id)
+                    # The tick's own say() lines read before what follows
+                    # it (pass 80: the countdown's "loses burn" came
+                    # first).
+                    log.extend(tick_log + self._take_surfaced(mark))
                 # Automatic durations (#233): after the tick, at the
                 # status's duration_when.
                 e = self.entities.get(eid)
@@ -28957,7 +29315,7 @@ class Match:
                 and self.rules.get("action_cooldown_when",
                                    "turn_end") == when:
             from action import tick_cooldowns
-            log.extend(tick_cooldowns(self, targets))
+            log.extend(tick_cooldowns(self, targets, when))
         return log
 
     def _run_status_tick(self, engine: Any, EvalCtx: Any, FormulaError: Any,
@@ -29811,6 +30169,7 @@ class Match:
                           saved_by_name: Optional[str],
                           notes: Optional[List[str]]) -> Dict[str, Any]:
         d = self.capture_statblock(e, template_ids=True)
+        strip_cooldown_stamps(d)          # this match's clock (L73)
         ax, ay = e.x, e.y
         Match._shift_snake_path_vars(d.get("vars") or {}, -ax, -ay)
         # Containers built from partial templates are saved as the partial's
@@ -31205,12 +31564,24 @@ class Match:
                 # corpse.
                 killer = cur[2]
                 source = cur[3] if len(cur) > 3 else None
-                return killer, (source if isinstance(source, str)
-                                and source else None)
+                source = (source if isinstance(source, str)
+                          and source else None)
+                if killer is not None:
+                    return killer, source
+                # A packet with no dealer (a passive's own deal_damage)
+                # inside another death's hooks: that death's killer (L71).
+                chain = DEATH_KILLER.get()
+                if chain is not None and chain[0] == self.id \
+                        and chain[1] != eid:
+                    return chain[1], source
+                return None, source
         from action import ACTION_ORIGIN as _ORIGIN
         origin = _ORIGIN.get()
         if origin and origin[0] != eid and origin[0] in self.entities:
             return origin[0], f"action:{origin[1]}"
+        chain = DEATH_KILLER.get()
+        if chain is not None and chain[0] == self.id and chain[1] != eid:
+            return chain[1], None
         return None, None
 
     def packet_killer(self, eid: str) -> Optional[str]:
@@ -31260,7 +31631,63 @@ class Match:
         name = self.say_name(killer) if killer else ""
         killed_by = (f"{name}'s {cause}" if name and cause
                      else name or cause)
+        hidden = self.cause_hidden_teams(source, eid, killer) if cause \
+            else []
+        if hidden:
+            # V35: a view the cause is hidden from reads `…` in its place
+            # (`someone's …` for a killer it can't see either).
+            seeing = [t for t in self._line_teams() if t not in hidden]
+            cause_p = view_piece(self.id, seeing, cause)
+            if name:
+                killed_by = (name + view_piece(self.id, seeing,
+                                               f"'s {cause}")
+                             + view_piece(self.id, hidden, "'s …",
+                                          only=True))
+            else:
+                killed_by = cause_p + view_piece(self.id, hidden, "…",
+                                                 only=True)
+            cause = cause_p
         return {"killer": name, "cause": cause, "killed_by": killed_by}
+
+    def cause_hidden_teams(self, source: Any, about: Optional[str],
+                           killer: Optional[str] = None) -> List[str]:
+        """The team views (of _line_teams) a packet or death source can't be
+        shown to (V35): a status the views can't see on unit `about`, a
+        zone or a tile they can't see, an action of an actor (`killer`,
+        else the action's holder) they can't see. Other sources show."""
+        if not isinstance(source, str) or ":" not in source:
+            return []
+        kind, _, rest = source.partition(":")
+        teams = self._line_teams()
+        if kind == "status" and rest:
+            e = self.entities.get(about) if about else None
+            inst = e.status.get(rest) if e is not None else None
+            if inst is None:
+                return []
+            return [t for t in teams if not self.status_visible_to(
+                rest, inst, t, eid=about)]
+        if kind == "zone" and rest:
+            if self.zone_map(rest) is None:
+                return []
+            return [t for t in teams if not self.zone_visible_to(rest, t)]
+        if kind == "tile" and rest:
+            mname, _, cell = rest.rpartition(":")
+            try:
+                tx, ty = (int(v) for v in cell.split(","))
+            except ValueError:
+                return []
+            mp = self.maps.get(mname) if mname else None
+            if mname and mp is None:
+                return []
+            return [t for t in teams
+                    if not self.tile_visible_to(tx, ty, t, mp)]
+        if kind == "action":
+            actor = killer or rest.partition(".")[0]
+            if actor not in self.entities:
+                return []
+            return [t for t in teams
+                    if not self.entity_visible_to(actor, t)]
+        return []
 
     def _process_death(self, entity_id: str) -> List[str]:
         """Run the death pipeline for `entity_id` (_process_death_one), then,
@@ -31358,6 +31785,8 @@ class Match:
         line_extra = self.death_line_extra(entity_id)
         self._death_processing += 1
         self._dying_ids.add(entity_id)
+        chain_tok = (DEATH_KILLER.set((self.id, killer))
+                     if killer is not None else None)
         try:
             log = self.fire_hook("on_death", target_ids=[entity_id],
                                  extras={"killer": killer,
@@ -31416,27 +31845,51 @@ class Match:
         finally:
             self._death_processing = max(0, self._death_processing - 1)
             self._dying_ids.discard(entity_id)
-        log.extend(self.end_sourced_statuses(lost_pairs))
-        # Its riders, then the occupants of the maps it carried. Outside
-        # the death guard, so a death effect that kills a rider or an
-        # occupant (or a unit near it) runs that death.
-        log.extend(self._mount_vehicle_died(entity_id, dead_vars, dead_box,
-                                            dead_map))
-        for pid, pvars, pbox, pmap in dead_vehicles:
-            log.extend(self._mount_vehicle_died(pid, pvars, pbox, pmap))
-        log.extend(self._map_vehicle_died(entity_id, dead_vars, dead_box,
-                                          dead_map))
-        # An aura it anchored went with it or froze (#136).
-        log.extend(self.sync_zone_grants())
+            if chain_tok is not None:
+                DEATH_KILLER.reset(chain_tok)
+        chain_tok = (DEATH_KILLER.set((self.id, killer))
+                     if killer is not None else None)
+        try:
+            log.extend(self.end_sourced_statuses(lost_pairs))
+            # Its riders, then the occupants of the maps it carried.
+            # Outside the death guard, so a death effect that kills a rider
+            # or an occupant (or a unit near it) runs that death, credited
+            # to this death's killer (L71).
+            log.extend(self._mount_vehicle_died(entity_id, dead_vars,
+                                                dead_box, dead_map))
+            for pid, pvars, pbox, pmap in dead_vehicles:
+                log.extend(self._mount_vehicle_died(pid, pvars, pbox, pmap))
+            log.extend(self._map_vehicle_died(entity_id, dead_vars,
+                                              dead_box, dead_map))
+            # An aura it anchored went with it or froze (#136).
+            log.extend(self.sync_zone_grants())
+        finally:
+            if chain_tok is not None:
+                DEATH_KILLER.reset(chain_tok)
         # The killer's on_kill (#387), once the death has run its course:
         # not for a killer gone by now or one that killed itself.
         if killer is not None and killer != entity_id \
                 and killer in self.entities \
                 and self.entities.get(entity_id) is not e:
-            log.extend(self.fire_hook(
-                "on_kill", target_ids=[killer],
-                extras={"victim": entity_id, "killer": killer,
-                        "death_cause": cause_src}))
+            limit = self.rules.get("kill_hook_recursion_limit", 16)
+            limit = limit if isinstance(limit, int) else 16
+            if self._kill_hook_depth >= limit:
+                if not self._kill_hook_warned:
+                    self._kill_hook_warned = True
+                    log.append(f"⚠️ on_kill passives nest past "
+                               f"kill_hook_recursion_limit ({limit}): the "
+                               f"deaths go on without them in this chain.")
+                return log
+            self._kill_hook_depth += 1
+            try:
+                log.extend(self.fire_hook(
+                    "on_kill", target_ids=[killer],
+                    extras={"victim": entity_id, "killer": killer,
+                            "death_cause": cause_src}))
+            finally:
+                self._kill_hook_depth -= 1
+                if self._kill_hook_depth == 0:
+                    self._kill_hook_warned = False
         return log
 
     _MSG_FMT_RE = re.compile(r"\{([\w.]+)\}")
@@ -31521,8 +31974,12 @@ class Match:
         def sub(mo):
             found, v = look(mo.group(1))
             return "" if not found or v is None else str(v)
-        text = fmt.replace("\\n", "\n")
-        for _ in range(4):
+        # The engine's own marker characters can't come from a format (a GM
+        # text holding U+2063 printed it or broke a line's markers).
+        text = str(fmt).translate(_MARKER_CHARS).replace("\\n", "\n")
+        # Each pass settles the innermost conditionals; as many passes as
+        # the format nests (pass 83: a fifth level printed its markup).
+        for _ in range(text.count("{/?}") + 1):
             new = self._MSG_COND_RE.sub(cond, text)
             if new == text:
                 break
@@ -31615,12 +32072,14 @@ class Match:
             k_ctx = EvalCtx(this=self.current_entity_id(), target=eid)
             try:
                 engine.eval_program(effects, k_ctx)
-            except FormulaError:
+            except FormulaError as ex:
                 # A malformed effects formula is the GM's bug; the
                 # unconditional death below still fires, so kill stays
-                # useful. Swallow rather than turn every kill into a
-                # hard failure across the whole match.
-                pass
+                # useful. Named in a ⚠️, as a failing passive is (L82: it
+                # was swallowed without a word).
+                self.surface_log([self.unit_tag(eid)
+                                  + f"⚠️ default_kill_function_effects for "
+                                    f"`{eid}` failed: {ex}"])
         # The effects formula (or a side-effect passive) may have already
         # tripped natural death and removed the entity; only run the
         # pipeline if it's still present.
@@ -32602,9 +33061,11 @@ class Match:
                 r_ctx = EvalCtx(this=self.current_entity_id(), target=e.id)
                 try:
                     engine.eval_program(effects, r_ctx)
-                except FormulaError:
-                    # GM bug; don't make every revive into a hard error.
-                    pass
+                except FormulaError as ex:
+                    # GM bug; the revive goes on, named in a ⚠️ (L82).
+                    self.surface_log([self.unit_tag(e.id)
+                                      + f"⚠️ default_revive_function_effects "
+                                        f"for `{e.id}` failed: {ex}"])
         finally:
             self._death_check_suppressed_ids.discard(e.id)
         # on_revive fires with death checks active again — by now the
@@ -37826,6 +38287,7 @@ class Match:
     def move_group_dirs(
         self, group_name: str, moves: List[Tuple[str, int]],
         *, fire_hooks: bool = True,
+        only: Optional[Callable[[str], bool]] = None,
     ) -> Tuple[int, int, List[str]]:
         """Move every member of `group_name` through `moves` atomically.
 
@@ -37844,6 +38306,9 @@ class Match:
         member's path has been proven legal.
         """
         members = self.group_members(group_name)
+        if only is not None:
+            # The members a caller's view sees (V34).
+            members = [x for x in members if only(x)]
         if not members:
             raise NotFound(f"Group '{group_name}' has no members to move.")
         members = self._group_movers(group_name, members, "move")
@@ -37986,7 +38451,8 @@ class Match:
                        map_name: Optional[str] = None,
                        near: Optional[int] = None, *,
                        fire_hooks: bool = True,
-                       cell_limit: Optional[int] = None
+                       cell_limit: Optional[int] = None,
+                       only: Optional[Callable[[str], bool]] = None
                        ) -> Tuple[List[Tuple[str, int, int]], Tuple[int, int],
                                   List[str]]:
         """Teleport group `group_name` keeping its shape (#604): the top-left
@@ -38004,6 +38470,9 @@ class Match:
         the whole teleport back. Returns ([(id, x, y)] of the moved
         members, the corner used, log)."""
         members = self.group_members(group_name)
+        if only is not None:
+            # The members a caller's view sees (V34).
+            members = [x for x in members if only(x)]
         if not members:
             raise NotFound(f"Group '{group_name}' has no members to move.")
         members = self._group_movers(group_name, members, "teleport")
@@ -38148,6 +38617,7 @@ class Match:
                 + "; ".join(bad) + ".")
         pre = self.to_dict(include_history=False)
         hist = self.history.mark()
+        mark = self._surface_mark()
         log: List[str] = []
         moved: List[Tuple[str, int, int]] = []
         try:
@@ -38169,6 +38639,9 @@ class Match:
             from action import _rollback_match
             _rollback_match(self, None, pre)
             self.history.rewind(hist)
+            # The undone hooks' lines go with them (L76: a death line for
+            # a unit the rollback brought back).
+            self._take_surfaced(mark)
             raise VTTError(
                 f"Group '{group_name}' teleport undone: a hook on the way "
                 f"left no room ({ex}).")
@@ -38274,7 +38747,14 @@ class Match:
         else:
             loc = self.find_corpse(eid)
             if loc is None:
-                return eid
+                gone = self._gone_units.get(eid)
+                if gone is None:
+                    return eid
+                # A unit that left without a corpse: the name it had (V37:
+                # it read as its raw id); the filter judges its last cell.
+                name = gone[0]
+                name = str(name).replace(UNIT_LINE_TAG, "")
+                return f"{UNIT_LINE_TAG}#{self.id}|{eid}|{name}{UNIT_LINE_TAG}"
             # A corpse record keeps the unit under `entity` (Y9: its
             # top-level `name` doesn't exist, so a dead unit read by id).
             rec = loc[2] if isinstance(loc[2], dict) else {}
@@ -39271,6 +39751,10 @@ def check_template(data: Any, name: str,
         d.pop(k)
     for k in UNIT_HISTORY_KEYS:
         d.pop(k, None)
+    strip_cooldown_stamps(d.get("vars"))
+    for part in d.get("parts") or []:
+        if isinstance(part, dict):
+            strip_cooldown_stamps(part.get("vars"))
     if dropped:
         notes.append(f"Dropped {', '.join(f'`{k}`' for k in dropped)}: a "
                      f"template carries no identity or position (its name is "
@@ -40741,6 +41225,11 @@ class MatchManager:
             _rollback_match(dest, self, pre_dest)
             raise
         if move:
+            # Its turn schedules (schedule_on) travel with it: they count
+            # its own turns, which go on in the destination.
+            carried = [jcopy(sc) for sc in src.scheduled
+                       if sc.get("kind") == "turn" and sc.get("eid") in idmap
+                       and sc.get("eid") in order]
             before = src.find_corpse(eid)
             for oid in reversed(order):  # children first
                 if oid in src.entities:
@@ -40751,6 +41240,13 @@ class MatchManager:
                 log.append(f"💀 `{eid}` died as it left **{src.name}**; "
                            f"it was not transferred.")
                 return None, log
+            taken_names = {sc.get("name") for sc in dest.scheduled}
+            for sc in carried:
+                sc["eid"] = idmap[sc["eid"]]
+                if sc.get("name") in taken_names:
+                    sc["name"] = dest._mint_schedule_name()
+                taken_names.add(sc["name"])
+                dest.scheduled.append(sc)
         new_ids = {idmap[o] for o in order if idmap.get(o) in dest.entities}
         if new_ids:
             log.extend(dest.sync_zone_grants(new_ids))
@@ -40767,6 +41263,10 @@ class MatchManager:
             # A unit arriving in another match has used nothing there.
             ne = Entity.from_dict(dict(oe.to_dict(), id=idmap[oid],
                                        actions_seen={}))
+            # Its cooldowns' "used this turn" stamps were the old match's
+            # clock (L73).
+            strip_cooldown_stamps(ne.vars)
+            strip_cooldown_stamps(ne.status)
             # Mount linkage does NOT survive a cross-match copy/transfer: the
             # vehicle lives in the SOURCE match (transferring a vehicle ejects
             # its riders, so the pair can't travel together). Carrying a stale
