@@ -37,7 +37,7 @@ import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import logic
-from logic import (VTTError, Entity, Match, Map, check_id,
+from logic import (ZONE_STATUS_AURA_KEY, STATUS_AURA_FIELD, STATUS_LEVELS_FIELD, status_aura_spec, VTTError, Entity, Match, Map, check_id,
                    normalize_zone_def, rotate_direction)
 
 PREFAB_KINDS: Tuple[str, ...] = ("units", "tiles", "zones", "corpses")
@@ -230,6 +230,8 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
             anchor = z.get("anchor")
             if anchor and anchor not in saved_ids:
                 continue          # an aura goes only with its anchor
+            if isinstance(z.get(ZONE_STATUS_AURA_KEY), dict):
+                continue          # a status's aura: its status makes it anew
             if not cells and not anchor:
                 continue
             zd = Map._zone_to_dict(z)
@@ -338,6 +340,21 @@ def _collect_definitions(mgr: Any, m: Match, data: Dict[str, Any],
                    and any(_names_status(t, sn) for t in texts)}
         for sn in list(seen_s):
             sd = m.status_definitions.get(sn) or {}
+            # The zone definition its aura names (#439), and what that
+            # definition grants.
+            for zn in _aura_definitions(sd):
+                zd = m.zone_definitions.get(zn)
+                if zd is None or zn in out["zone_definitions"]:
+                    continue
+                mine = normalize_zone_def(zd)
+                if every or normalize_zone_def(
+                        sys_lib("zone_definitions").get(zn) or {}) != mine \
+                        or zn not in sys_lib("zone_definitions"):
+                    out["zone_definitions"][zn] = mine
+                if isinstance(zd.get("grants"), dict):
+                    pending |= {g for g in zd["grants"]
+                                if g in m.status_definitions
+                                and g not in seen_s}
             for k in ("removes", "blocked_by"):
                 v = sd.get(k)
                 toks = v if isinstance(v, list) \
@@ -347,6 +364,19 @@ def _collect_definitions(mgr: Any, m: Match, data: Dict[str, Any],
                             and str(t).strip() not in seen_s}
         if not pending:
             return out
+
+
+def _aura_definitions(sd: Dict[str, Any]) -> List[str]:
+    """The zone definitions a status definition's aura field names, its
+    own and its level entries' (#439)."""
+    out: List[str] = []
+    for d in [sd] + [v for v in (sd.get(STATUS_LEVELS_FIELD) or {}).values()
+                     if isinstance(v, dict)] \
+            if isinstance(sd.get(STATUS_LEVELS_FIELD) or {}, dict) else [sd]:
+        spec = status_aura_spec(d.get(STATUS_AURA_FIELD))
+        if spec is not None and spec["definition"] not in out:
+            out.append(spec["definition"])
+    return out
 
 
 def _names_status(text: str, sname: str) -> bool:

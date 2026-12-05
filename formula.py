@@ -396,7 +396,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import random
 
-from logic import CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
+from logic import store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
 
 
 class FormulaError(VTTError):
@@ -6073,8 +6073,10 @@ class FormulaEngine:
                 prior = None
             record_trace("write", "match", path, prior, value,
                          depth=self._match._var_event_depth)
-        _set_path(self._match.vars, path, _own_value(value))
-        return value
+        try:
+            return self._match.match_var_write(path, value)
+        except VTTError as ex:
+            raise FormulaError(str(ex))
 
     def _namespace(self, ctx: EvalCtx) -> Dict[str, Any]:
         """Build the safe namespace for evaluating a formula.
@@ -6605,6 +6607,9 @@ class FormulaEngine:
             try:
                 mp = _cur_map()
                 g = _ground_data(mp, x, y)
+                if _tile_hidden(mp, x, y, path, g):
+                    raise FormulaError(
+                        f"tile ({x},{y}) has no value at '{path}'.")
                 if g is not None:
                     # Ground (#472): a cell without tile data reads the
                     # ground template's data.
@@ -6644,6 +6649,8 @@ class FormulaEngine:
                 )
             mp = _cur_map()
             g = _ground_data(mp, x, y)
+            if _tile_hidden(mp, x, y, path, g):
+                return False
             if g is not None:
                 cur: Any = g
                 for key in path.split(".") if path else [""]:
@@ -6652,6 +6659,33 @@ class FormulaEngine:
                     cur = cur[key]
                 return True
             return mp.tile_has_path(x, y, path)
+
+        def _view_reader() -> Any:
+            """The reader a read-only formula answers for (#437: the view
+            of `$()`, `!assert`, a read-only `!eval`); None = all."""
+            return getattr(match, "_view_reader", None) if match else None
+
+        def _tile_hidden(mp: Any, x: int, y: int, path: str,
+                         ground: Any = None) -> bool:
+            """#437: whether the view's reader may not read `path` of the
+            cell's tile data (private_tile_data)."""
+            reader = _view_reader()
+            if reader is None or not mp.in_bounds(x, y):
+                return False
+            data = ground if ground is not None else mp.tiles.get((x, y))
+            return match.data_path_hidden("tile", data, path, reader)
+
+        def _zone_hidden(zn: str, path: str) -> bool:
+            """#437: whether the view's reader may not read `path` of the
+            zone's data (private_zone_data, team_private_zone_data)."""
+            reader = _view_reader()
+            if reader is None:
+                return False
+            z = match.find_zone(zn)
+            if z is None:
+                return False
+            return match.data_path_hidden("zone", z.get("data"), path, reader,
+                                          match.zone_data_team(zn))
 
         def _ground_data(mp: Any, x: int, y: int) -> Optional[Dict[str, Any]]:
             """A cell reading the map's ground (#472): no tile data, or data
@@ -8427,16 +8461,18 @@ class FormulaEngine:
             errors (you can't list keys of a scalar). Returns insertion
             order — formulas iterating this get a stable order. Engine
             keys (`__template`, `__follows`, any `__name`) are left out, so
-            a loop over an inventory sees only its items."""
-            _, e = _resolve_entity(eid_t, "var_keys")
+            a loop over an inventory sees only its items. `eid` may be a
+            corpse or a store (#436: `team:<t>`, `zone:<name>`,
+            `map:<name>`, `match`)."""
             if not isinstance(path, str):
                 raise FormulaError("var_keys(eid, path): path must be a string.")
-            if not path:
-                return [k for k in e.vars if not str(k).startswith("__")]
-            v = _walk_vars(e, path, must_exist=True)
+            eid, e = _var_end(eid_t, "var_keys")
+            found, v = _end_read(eid, e, path)
+            if not found:
+                raise FormulaError(f"`{eid}` has no var at '{path}'.")
             if not isinstance(v, dict):
                 raise FormulaError(
-                    f"var_keys(`{e.id}`, '{path}'): not a dict "
+                    f"var_keys(`{eid}`, '{path}'): not a dict "
                     f"({type(v).__name__})."
                 )
             return [k for k in v if not str(k).startswith("__")]
@@ -8516,29 +8552,40 @@ class FormulaEngine:
             a dotted path — sets it to `delta` if absent, else adds `delta` to
             the current value. Routes through write_var (var hooks fire).
             Returns the new value. The entity twin of team_add; the clean
-            'stack +N' / counter primitive (no var_has boilerplate)."""
+            'stack +N' / counter primitive (no var_has boilerplate). `eid`
+            may be a corpse or a store (#436, as var_move)."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_add(eid, path, delta): path must be a non-empty string.")
             if isinstance(delta, bool) or not isinstance(delta, (int, float)):
                 raise FormulaError("var_add(eid, path, delta): delta must be a number.")
-            eid, e = _resolve_entity(eid_t, "var_add")
+            eid, e = _var_end(eid_t, "var_add")
             msg = reserved_var_path_error(path, f"var_add({eid!r}, '{path}', ...)")
-            if msg:
+            if msg and not _is_store(e):
                 raise FormulaError(msg)
-            cur: Any = 0
-            if _var_has(eid_t, path):
-                cur = _walk_vars(e, path, must_exist=True)
-                if isinstance(cur, bool) or not isinstance(cur, (int, float)):
-                    raise FormulaError(
-                        f"var_add: existing value at '{path}' is not a number.")
+            found, cur = _end_read(eid, e, path)
+            if not found:
+                cur = 0
+            elif isinstance(cur, bool) or not isinstance(cur, (int, float)):
+                raise FormulaError(
+                    f"var_add: existing value at '{path}' is not a number.")
             new = cur + delta
-            match.surface_log(e.write_var(path, new))
-            engine._note_affected(eid)
-            return new
+            _end_write(eid, e, path, new, "var_add")
+            _end_note(eid, e)
+            # The value stored, after a clamp.
+            return _end_read(eid, e, path)[1]
 
         def _var_end(token: Any, fname: str) -> Tuple[str, Any]:
-            """One end of var_move / var_copy: (id, the living unit), or
-            (id, None) for a corpse (#268)."""
+            """One end of a container helper (#436): (id, the living unit),
+            (id, None) for a corpse (#268), or (store ref, (kind, name))
+            for team data, a zone's data, a map's vars or the match vars
+            (`team:<t>`, `zone:<name>`, `map:<name>`, `match`)."""
+            ref = parse_store_ref(token)
+            if ref is not None:
+                try:
+                    match.store_root(*ref)
+                except VTTError as ex:
+                    raise FormulaError(f"{fname}: {ex}")
+                return str(token), ref
             eid = str(_eid(token))
             e = match.entities.get(eid)
             if e is not None:
@@ -8547,9 +8594,19 @@ class FormulaEngine:
                 return eid, None
             raise FormulaError(f"{fname}: unknown entity id '{eid}'.")
 
+        def _is_store(e: Any) -> bool:
+            return isinstance(e, tuple)
+
+        def _end_root(eid: str, e: Any) -> Any:
+            if _is_store(e):
+                return match.store_root(*e)
+            return e.vars if e is not None else match.corpse_vars_of(eid)
+
         def _end_read(eid: str, e: Any, path: str) -> Tuple[bool, Any]:
-            cur: Any = e.vars if e is not None else match.corpse_vars_of(eid)
-            for k in path.split("."):
+            if _is_store(e):
+                return match.store_read(e[0], e[1], path)
+            cur: Any = _end_root(eid, e)
+            for k in path.split(".") if path else []:
                 if not isinstance(cur, dict) or k not in cur:
                     return False, None
                 cur = cur[k]
@@ -8558,12 +8615,29 @@ class FormulaEngine:
         def _end_write(eid: str, e: Any, path: str, val: Any,
                        fname: str) -> None:
             try:
-                if e is not None:
+                if _is_store(e):
+                    match.store_write(e[0], e[1], path, val)
+                elif e is not None:
                     match.surface_log(e.write_var(path, val))
                 else:
                     match.corpse_var_set(eid, path, val)
             except VTTError as ex:
                 raise FormulaError(f"{fname}: {ex}")
+
+        def _end_delete(eid: str, e: Any, path: str, fname: str) -> None:
+            try:
+                if _is_store(e):
+                    match.store_delete(e[0], e[1], path)
+                elif e is not None:
+                    match.surface_log(e.remove_var(path))
+                else:
+                    match.corpse_var_del(eid, path)
+            except VTTError as ex:
+                raise FormulaError(f"{fname}: {ex}")
+
+        def _end_note(eid: str, e: Any) -> None:
+            if not _is_store(e):
+                engine._note_affected(eid)
 
         def _var_move(src_t: Any, src_path: Any,
                       dest_t: Any, dest_path: Any) -> bool:
@@ -8573,17 +8647,22 @@ class FormulaEngine:
             deletes src_path. Returns True iff the source existed (and was
             moved); False if absent (no-op). The loot / give / drop primitive.
             Either end may be a corpse (#268): looting a body, or planting
-            something on one (a corpse write runs no hooks)."""
+            something on one (a corpse write runs no hooks), or a store
+            (#436): `team:<t>` (team data), `zone:<name>` (a chest's
+            loot), `map:<name>` or `match`; a store end fires no var
+            hooks, the unit end its own."""
             if not (isinstance(src_path, str) and src_path):
                 raise FormulaError("var_move: src_path must be a non-empty string.")
             if not (isinstance(dest_path, str) and dest_path):
                 raise FormulaError("var_move: dest_path must be a non-empty string.")
-            msg = (reserved_var_path_error(src_path, "var_move (source)")
-                   or reserved_var_path_error(dest_path, "var_move (destination)"))
-            if msg:
-                raise FormulaError(msg)
             seid, se = _var_end(src_t, "var_move")
             deid, de = _var_end(dest_t, "var_move")
+            msg = ((not _is_store(se) and reserved_var_path_error(
+                        src_path, "var_move (source)"))
+                   or (not _is_store(de) and reserved_var_path_error(
+                       dest_path, "var_move (destination)")))
+            if msg:
+                raise FormulaError(msg)
             found, cur = _end_read(seid, se, src_path)
             if not found:
                 return False
@@ -8600,15 +8679,9 @@ class FormulaEngine:
             val = copy.deepcopy(cur)
             with template_route("move"):
                 _end_write(deid, de, dest_path, val, "var_move")
-                try:
-                    if se is not None:
-                        match.surface_log(se.remove_var(src_path))
-                    else:
-                        match.corpse_var_del(seid, src_path)
-                except VTTError as ex:
-                    raise FormulaError(str(ex))
-            engine._note_affected(seid)
-            engine._note_affected(deid)
+                _end_delete(seid, se, src_path, "var_move")
+            _end_note(seid, se)
+            _end_note(deid, de)
             return True
 
         def _var_copy(src_t: Any, src_path: Any,
@@ -8618,28 +8691,29 @@ class FormulaEngine:
             keep the source — var_move without the delete (grant a copy of
             an item, seed a stat block from a template). Returns True iff the
             source existed; False (no-op) when it's absent. Either end may
-            be a corpse (#268)."""
+            be a corpse (#268) or a store (#436, as var_move)."""
             if not (isinstance(src_path, str) and src_path):
                 raise FormulaError("var_copy: src_path must be a non-empty string.")
             if not (isinstance(dest_path, str) and dest_path):
                 raise FormulaError("var_copy: dest_path must be a non-empty string.")
-            msg = reserved_var_path_error(dest_path, "var_copy (destination)")
-            if msg:
-                raise FormulaError(msg)
             seid, se = _var_end(src_t, "var_copy")
             deid, de = _var_end(dest_t, "var_copy")
-            if se is not None:
+            msg = (not _is_store(de)) and reserved_var_path_error(
+                dest_path, "var_copy (destination)")
+            if msg:
+                raise FormulaError(msg)
+            if se is not None and not _is_store(se):
                 if not _var_has(src_t, src_path):
                     return False
                 val = copy.deepcopy(_read_entity_path(se, src_path))
             else:
-                found, cur = _end_read(seid, None, src_path)
+                found, cur = _end_read(seid, se, src_path)
                 if not found:
                     return False
                 val = copy.deepcopy(cur)
             with template_route("copy"):
                 _end_write(deid, de, dest_path, val, "var_copy")
-            engine._note_affected(deid)
+            _end_note(deid, de)
             return True
 
         def _var_sum_field(eid_t: Any, path: Any, field: Any) -> Any:
@@ -8653,14 +8727,9 @@ class FormulaEngine:
                 raise FormulaError("var_sum_field(eid, path, field): path must be a string.")
             if not (isinstance(field, str) and field):
                 raise FormulaError("var_sum_field(eid, path, field): field must be a non-empty string.")
-            _, e = _resolve_entity(eid_t, "var_sum_field")
-            cur: Any = e.vars
-            if path:
-                for seg in path.split("."):
-                    if not isinstance(cur, dict) or seg not in cur:
-                        return 0
-                    cur = cur[seg]
-            if not isinstance(cur, dict):
+            eid, e = _var_end(eid_t, "var_sum_field")
+            found, cur = _end_read(eid, e, path)
+            if not found or not isinstance(cur, dict):
                 return 0
             total: Any = 0
             for child in cur.values():
@@ -8700,24 +8769,21 @@ class FormulaEngine:
             if isinstance(amount, bool) or not isinstance(amount, (int, float)):
                 raise FormulaError("item_consume: amount must be a number.")
             fld = field if (isinstance(field, str) and field) else _amount_field()
-            eid, e = _resolve_entity(eid_t, "item_consume")
+            eid, e = _var_end(eid_t, "item_consume")
             full = path + "." + fld
-            cur: Any = 0
-            if _var_has(eid_t, full):
-                cur = _walk_vars(e, full, must_exist=True)
-                if isinstance(cur, bool) or not isinstance(cur, (int, float)):
-                    raise FormulaError(f"item_consume: '{full}' is not a number.")
+            found, cur = _end_read(eid, e, full)
+            if not found:
+                cur = 0
+            elif isinstance(cur, bool) or not isinstance(cur, (int, float)):
+                raise FormulaError(f"item_consume: '{full}' is not a number.")
             remaining = cur - amount
             if remaining <= 0:
-                if _var_has(eid_t, path):
-                    try:
-                        match.surface_log(e.remove_var(path))
-                    except VTTError as ex:
-                        raise FormulaError(str(ex))
-                engine._note_affected(eid)
+                if _end_read(eid, e, path)[0]:
+                    _end_delete(eid, e, path, "item_consume")
+                _end_note(eid, e)
                 return 0
-            match.surface_log(e.write_var(full, remaining))
-            engine._note_affected(eid)
+            _end_write(eid, e, full, remaining, "item_consume")
+            _end_note(eid, e)
             return remaining
 
         ns["var_keys"] = _var_keys
@@ -8887,7 +8953,10 @@ class FormulaEngine:
             if setting == "tags":
                 note_stored_tags(match.system_name, mp.vars.get(path),
                                  stored, "tags")
-            _set_path(mp.vars, path, stored)
+            try:
+                stored = match.map_var_write(mp, path, stored)
+            except VTTError as ex:
+                raise FormulaError(f"map_var_set: {ex}")
             return copy.deepcopy(stored)
 
         def _map_var_del(path: Any, map: Any = None) -> bool:
@@ -8895,6 +8964,9 @@ class FormulaEngine:
             existed."""
             _map_var_path("map_var_del", path)
             mp = _var_map("map_var_del", map)
+            msg = store_clamp_key_error(path, f"map_var_del (map `{mp.name}`)")
+            if msg:
+                raise FormulaError(msg)
             keys = path.split(".")
             cur: Any = mp.vars
             for k in keys[:-1]:
@@ -8940,20 +9012,27 @@ class FormulaEngine:
         ns["match_var_del"]  = _match_var_del
 
         # ---- custom event bus -------------------------------------------
-        def _emit(name: Any, payload: Any = None, target: Any = None) -> int:
-            """emit(name, payload=None, target=None): fire the custom event
-            `name`, running every passive subscribed via when='event:<name>'.
-            Global handlers fire once; passing a `target` entity ALSO fires
-            that target's team + own handlers (self = target). `payload` is a
-            dict readable in handlers via event_get / event_has. Returns the
-            number of handlers fired. Decouples cause from effect — the GM's
-            extensible hook surface."""
+        def _emit(name: Any, payload: Any = None, target: Any = None,
+                  zone: Any = None) -> int:
+            """emit(name, payload=None, target=None, zone=None): fire the
+            custom event `name`, running every passive subscribed via
+            when='event:<name>'. Global handlers fire once; passing a
+            `target` entity ALSO fires that target's team + own handlers
+            (self = target). Then every zone holding an `event:<name>` hook
+            (its own or its definition's, #438) fires once; `zone=` fires
+            that zone alone. `payload` is a dict readable in handlers via
+            event_get / event_has. Returns the number of handlers fired.
+            Decouples cause from effect — the GM's extensible hook
+            surface."""
             if not isinstance(name, str) or not name:
                 raise FormulaError("emit(name, ...): name must be a non-empty string.")
             if payload is not None and not isinstance(payload, dict):
                 raise FormulaError("emit(...): payload must be a dict.")
+            if zone is not None and (not isinstance(zone, str)
+                                     or match.zone_map(zone) is None):
+                raise FormulaError(f"emit(...): no zone `{zone}`.")
             tid = None if target is None else _eid(target)
-            lines = match.emit_event(name, payload, tid)
+            lines = match.emit_event(name, payload, tid, zone=zone)
             match.surface_log(lines)
             return len(lines)
 
@@ -9029,14 +9108,9 @@ class FormulaEngine:
             sum() promotion)."""
             if not isinstance(path, str):
                 raise FormulaError("var_sum(eid, path): path must be a string.")
-            _, e = _resolve_entity(eid_t, "var_sum")
-            cur: Any = e.vars
-            if path:
-                for seg in path.split("."):
-                    if not isinstance(cur, dict) or seg not in cur:
-                        return 0
-                    cur = cur[seg]
-            if not isinstance(cur, dict):
+            eid, e = _var_end(eid_t, "var_sum")
+            found, cur = _end_read(eid, e, path)
+            if not found or not isinstance(cur, dict):
                 return 0
             total: Any = 0
             for v in cur.values():
@@ -9126,24 +9200,20 @@ class FormulaEngine:
             no-op (return 0). Empty path = clear ALL top-level vars,
             which the engine refuses on vital paths (initiative /
             team_var / hp_var) at the remove_var layer; those will
-            simply be skipped and not counted as removed."""
+            simply be skipped and not counted as removed. `eid` may be a
+            corpse or a store (#436, as var_move); a team's or map's
+            clamps stay."""
             if not isinstance(path, str):
                 raise FormulaError("var_clear(eid, path): path must be a string.")
-            eid, e = _resolve_entity(eid_t, "var_clear")
-            cur: Any = e.vars
-            if path:
-                for seg in path.split("."):
-                    if not isinstance(cur, dict) or seg not in cur:
-                        return 0
-                    cur = cur[seg]
+            eid, e = _var_end(eid_t, "var_clear")
+            found, cur = _end_read(eid, e, path)
+            if not found:
+                return 0
             if not isinstance(cur, dict):
                 # Leaf scalar at `path` — drop the var itself.
                 # Path is non-empty here (root is always a dict).
-                try:
-                    match.surface_log(e.remove_var(path))
-                except VTTError as ex:
-                    raise FormulaError(str(ex))
-                engine._note_affected(eid)
+                _end_delete(eid, e, path, "var_clear")
+                _end_note(eid, e)
                 return 1
             # Dict at `path`. Remove each immediate child individually
             # so on_var_removed fires per child (matching the natural
@@ -9155,16 +9225,16 @@ class FormulaEngine:
             for k in children:
                 child_path = f"{path}.{k}" if path else k
                 try:
-                    match.surface_log(e.remove_var(child_path))
+                    _end_delete(eid, e, child_path, "var_clear")
                     removed += 1
-                except (VTTError, NotFound):
+                except (VTTError, NotFound, FormulaError):
                     # Vital-var protection (initiative / team / hp) or
                     # races with concurrent passive mutation: skip and
                     # keep going. The count reflects what we ACTUALLY
                     # removed, not what we tried to remove.
                     continue
             if removed:
-                engine._note_affected(eid)
+                _end_note(eid, e)
             return removed
 
         ns["var_has_key"]    = _var_has_key
@@ -9195,6 +9265,7 @@ class FormulaEngine:
             data = _cur_map().tiles.get((x, y))
             if not isinstance(data, dict):
                 return []
+            data = match.reader_data("tile", data, _view_reader())
             return list(data.keys())
         ns["tile_keys"] = _tile_keys
 
@@ -10971,8 +11042,11 @@ class FormulaEngine:
             path. Raises on a missing zone or path."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("zone_get(name, path): path must be a non-empty string.")
+            zn = _zone_name(name, "zone_get")
+            if _zone_hidden(zn, path):
+                raise FormulaError(f"zone '{zn}' has no value at '{path}'.")
             try:
-                return match.zone_get_path(_zone_name(name, "zone_get"), path)
+                return match.zone_get_path(zn, path)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -10984,7 +11058,7 @@ class FormulaEngine:
                 raise FormulaError("zone_has(name, path): path must be a non-empty string.")
             zn = _zone_name(name, "zone_has")
             return _known_zone(zn, "zone_has") and \
-                match.zone_has_path(zn, path)
+                match.zone_has_path(zn, path) and not _zone_hidden(zn, path)
 
         def _zone_keys(name: Any, path: Any = "") -> list:
             """zone_keys(name, path=""): keys at a dotted data path (""
@@ -10995,12 +11069,16 @@ class FormulaEngine:
             z = match.find_zone(zn)
             if z is None:
                 raise FormulaError(f"zone_keys: zone '{zn}' not found.")
-            cur: Any = z["data"]
+            if path and _zone_hidden(zn, path):
+                raise FormulaError(f"zone '{zn}' has no value at '{path}'.")
+            cur: Any = match.reader_data("zone", z["data"], _view_reader(),
+                                         match.zone_data_team(zn))
             if path:
-                try:
-                    cur = match.zone_get_path(zn, path)
-                except VTTError as ex:
-                    raise FormulaError(str(ex))
+                for key in path.split("."):
+                    if not isinstance(cur, dict) or key not in cur:
+                        raise FormulaError(
+                            f"zone '{zn}' has no value at '{path}'.")
+                    cur = cur[key]
             if not isinstance(cur, dict):
                 raise FormulaError(
                     f"zone_keys('{zn}', '{path}'): not a dict "
@@ -11014,11 +11092,13 @@ class FormulaEngine:
             written value."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("zone_set(name, path, value): path must be a non-empty string.")
+            zn = _zone_name(name, "zone_set")
             try:
-                match.zone_set_path(_zone_name(name, "zone_set"), path, value)
+                match.zone_set_path(zn, path, value)
             except VTTError as ex:
                 raise FormulaError(str(ex))
-            return value
+            # The value stored, after a clamp (#364).
+            return match.zone_get_path(zn, path)
 
         def _zone_del(name: Any, path: Any) -> bool:
             """zone_del(name, path): remove a dotted data key. Returns
@@ -12713,7 +12793,8 @@ class FormulaEngine:
             if not isinstance(team, str) or not isinstance(path, str):
                 raise FormulaError("team_set(team, path, value): team and path must be strings.")
             match.team_set(team, path, value)
-            return value
+            # The value stored, after a clamp (#364).
+            return match.team_get(team, path)
         ns["team_set"] = _team_set
 
         def _team_add(team: Any, path: Any, delta: Any) -> Any:
