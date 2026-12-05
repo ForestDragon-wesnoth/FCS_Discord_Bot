@@ -9654,7 +9654,7 @@ SCENARIO 374 — !map resize: anchors, content shift, block vs kill on shrink
 !match fog on
 !reveal_fog red at 2 2 0
 !map resize 6 6 bottom-right
-!map cell 4 4 as=red
+!map cell 4 4 as=red full
 ?? Tile: `{"glyph": "T"}`
 ?! unseen
 !map cell 2 2 as=red
@@ -23473,9 +23473,9 @@ SCENARIO 784 — !map copy: terrain, zones and map vars; zone names stay unique 
 !zone list
 ?? - `pool` on `crypt`: 1 cell(s)
 ?? - `pool_crypt2` on `crypt2`: 1 cell(s)
-!zone info pool_crypt2
+!zone info pool_crypt2 full
 ?? "depth": 3
-!tile info 2 2 map=crypt2
+!tile info 2 2 map=crypt2 full
 ?? "rubble": true
 !map var get damp map=crypt2
 ?? map `crypt2` var `damp` = True
@@ -23754,7 +23754,7 @@ SCENARIO 789 — Which map a command means: strict edits and placements, map= li
 ?? Damaged `bat` by 1.
 !zone new mud
 ?? add `map=<name>`
-!tile info 1 1
+!tile info 1 1 full
 ?? "wet": true
 !map cell 1 1
 ?? on `main`
@@ -24355,18 +24355,18 @@ SCENARIO 800 — Zone sprite, legend and colour are saved: they survive a failed
 ?? ❌
 !map legend=on as=red
 ?! zone: trap
-!zone info trap
+!zone info trap full
 ?? "legend": false
 ?? "sprite": "spikes"
 ?? "color": "red"
 !ent hp hero 9
 !undo command
-!zone info trap
+!zone info trap full
 ?? "sprite": "spikes"
 !zone legend trap Floor
 !as restart
 !match use zs
-!zone info trap
+!zone info trap full
 ?? "legend": "Floor"
 ?? "sprite": "spikes"
 !map legend=on
@@ -29081,7 +29081,7 @@ SCENARIO 904 — Zone definitions: live hooks, look and tags; copied data; minte
 !zone set poison_cloud2 dmg 5
 !map
 ?? ~ ~
-!zone info poison_cloud
+!zone info poison_cloud full
 ?? "from_def"
 !zone list tag=gas
 ?? `poison_cloud2`: 2 cell(s) — def `poison_cloud`; tags: poison, gas
@@ -29178,7 +29178,7 @@ SCENARIO 905 — Zone and tile tags in formulas, zone_spawn, a composed cloud li
 !tile place lava 5 1
 !tile tags 6 1 hot wet
 ?? tile (6,1) own tags: hot, wet.
-!tile info 5 1
+!tile info 5 1 full
 ?? Tags (its template's and its own): hot
 !assert "tiles_with_tag('hot') == [[5, 1], [6, 1]]"
 !assert "tile_has_tag(6, 1, 'wet') and not tile_has_tag(5, 1, 'wet')"
@@ -30764,7 +30764,7 @@ SCENARIO 930 — Zone facing: !zone face, definitions, per-facing looks, one-way
 ?? Zone `gust` faces right.
 !map
 ?? >
-!zone info gust
+!zone info gust full
 ?? "facing": "right"
 !zone face gust -
 ?? Zone `gust` has no facing of its own: it faces up.
@@ -30809,7 +30809,7 @@ SCENARIO 930 — Zone facing: !zone face, definitions, per-facing looks, one-way
 !as restart
 !match use zf
 !assert "zone_facing('gust') == 'right' and zone_def_of('gust') == 'wind'"
-!zone info gust
+!zone info gust full
 ?? "glyphs"
 
 Expected: HARNESS-ALLOWS-ERRORS. A zone's facing is its own `facing`, else
@@ -31613,7 +31613,8 @@ SCENARIO 949 — formula_text_visibility host: players see names, hosts see form
 ?? (hidden)
 ?! + 1
 !tile info 4 4
-?? "on_enter": "(hidden)"
+?! on_enter
+?! hp - 40
 !help rule death_condition
 ?? (hidden)
 !func info "$(rule_get('death_condition'))"
@@ -31670,7 +31671,7 @@ SCENARIO 950 — formula_text_visibility: templates, systems, schedules and a ch
 ?? `formula_text_visibility` = 'host'
 ?! hp - 2
 !zone info gas
-?? "block": "(hidden)"
+?! block
 !schedule list
 ?? @ round 4: `(hidden)`
 !as owner
@@ -32183,7 +32184,7 @@ SCENARIO 962 — Status-granting zones: whole bodies, root or every unit, defini
 !zone fill flag 8 8 10 10
 !assert "status_get('pawn', 'bless', 'level') == 3 and status_has('pawn', 'ward')"
 !zone grant flag bless level=5
-!zone info flag
+!zone info flag full
 ?? "grants"
 ?? "from_def"
 !eval "zone_grants('flag')"
@@ -41482,7 +41483,7 @@ SCENARIO 1152 — Objects on the ground: `!zone place` / zone_place, the draw la
 ?? Zone `chest2` draws at layer 10
 !map
 ?? 2 . $ , $ . .
-!zone info chest2
+!zone info chest2 full
 ?? "sprite_layer": 10
 !zone layer chest2 -
 !map
@@ -54187,3 +54188,174 @@ one aura per stamped holder anew. A field naming a definition the match lacks
 says so when it is set and when the status arrives, and its zones go.
 A radius that isn't a whole number, an unknown metric and an unknown
 option are refused (HARNESS-ALLOWS-ERRORS).
+
+SCENARIO 1410 — Zone targets: `target.name` / `.cells`, tag filters, target_condition, facing, the view (#311)
+--------------------------------------------------------------------------------
+!match new zt ZT 10 8
+!match use zt
+!ent add hero Hero 30 2 2 5 team=red
+!ent set_vars hero footprint_w=2 footprint_h=2
+!zone def new chest
+!zone def tags chest container
+!zone place chest 6 6 name=box
+!zone set box loot.gold 5
+!zone new pit
+!zone cell add pit 8 2
+!zone cell add pit 9 2
+!ent set_var hero actions.open.target zone
+!ent set_var hero actions.open.target_requires_tags container
+!ent set_var hero actions.open.body "say(f'{target.name}: {len(target.cells)} cell(s) on {target.map}')\nvar_move(f'zone:{target}', 'loot', self, 'bag')"
+!ent face hero up
+!action hero open box
+?? box: 1 cell(s) on main
+?? `Hero` used action `open` on `box`.
+!assert "entity[hero].bag.gold == 5 and not zone_has('box', 'loot') and facing_of('hero') == 'down'"
+!action hero open pit
+?? [target_tags] `pit` doesn't fit `open`
+!action hero open nowhere
+?? ❌ action `open`: Zone 'nowhere' not found.
+!ent set_var hero actions.look.target zone_list
+!ent set_var hero actions.look.target_condition "len(target.cells) > 1"
+!ent set_var hero actions.look.body "entity[self].seen = target"
+!action hero look box pit
+?? ⚠️ `look` dropped a target: `box` doesn't meet `look`'s target condition.
+!assert "entity[hero].seen == ['pit']"
+!eval "use_action('hero', 'look', ['pit'])"
+?? = `True`
+!system set default zone_visibility_condition "zone_name != 'pit'"
+!match bind pov=red
+!action hero look pit
+?? Could not find a zone named `pit`. Either it does not exist, or this channel currently does not have permission to view it.
+
+Expected: An action with a `zone` target takes a zone's name, bound in
+the body as a ZoneTarget: the name itself (so zone functions and store
+names take it), with `.name`, `.cells`, `.map`, `.def` and `.owner`. The
+2x2 hero opens the chest, moving its loot into its bag, and turns toward
+the chest's cell (from up to down). `target_requires_tags` reads the zone's
+tags, its definition's included, so the plain pit is refused; a missing
+zone is refused. A `zone_list` target with a target_condition on
+`len(target.cells)` drops the one-cell box and keeps the pit; stored in
+a var, the target is its name. use_action takes a zone name list. Under
+a team view a zone it can't see reads as missing, in a hidden unit's
+two-sided wording.
+
+SCENARIO 1411 — Zone-granted actions: reach, the zone's data as `source`, per-zone cooldowns, `zone=` (#338)
+--------------------------------------------------------------------------------
+!match new za ZA 10 8
+!match use za
+!ent add hero Hero 30 2 2 5 team=red
+!ent set_vars hero footprint_w=2 footprint_h=2
+!ent add elf Elf 20 8 6 3 team=red
+!zone def new chest
+!zone def data chest gold 5
+!zone def action chest open target zone
+!zone def action chest open body "var_add(self, 'gold', source.gold)\nsource.gold = 0\nsay(f'{self} empties {source_zone}')"
+!zone def action chest open cooldown 2
+!zone place chest 4 4 name=box
+!action list hero
+?? - `open` (target: `zone`, at `zone:box`, tags: cooldown)
+!action elf open
+?? ❌ no action `open` on `elf`.
+!action hero open
+?? hero empties box
+!assert "entity[hero].gold == 5 and zone_get('box', 'gold') == 0"
+!action hero open
+?? [cooldown] `open` is on cooldown: 2 more turn(s).
+!assert "zone_get('box', 'action_data.open.cooldown_user') == 'hero'"
+!turn next
+!turn next
+!turn next
+!turn next
+!assert "zone_get('box', 'action_data.open.cooldown_left') == 0"
+!zone action box reach 0
+?? reach units up to 0 cell(s) from it (inside it).
+!action hero open
+?? ❌ no action `open` on `hero`.
+!zone action box reach -
+!zone place chest 4 2 name=box2
+!action hero open
+?? can use `open` from 2 zones (`box`, `box2`): name one with `zone=<name>`.
+!action hero open zone=box2
+?? hero empties box2
+!assert "entity[hero].gold == 10 and zone_get('box2', 'gold') == 0"
+!clamp add zone:box2 gold min=0 mode=hard
+!zone action box2 drain target none
+!zone action box2 drain body "source.gold = -9"
+!action hero drain
+!assert "zone_get('box2', 'gold') == 0"
+!zone action box2 list
+?? - `drain` (target none)
+?? From its definition: `open`.
+
+Expected: A zone definition's actions reach every zone of it, live.
+The 2x2 hero stands next to the box (reach 1, the default: inside it
+or next to it) and is offered `open`; the elf, far off, isn't. The body
+reads and writes the zone's data through `source` and names the zone
+with `source_zone`; the zone target defaults to the offering zone. The
+cooldown is the box's (its `action_data.open`), counting down on the
+turns of the unit that used it. Reach 0 offers it only inside the zone.
+With a second chest in reach `open` is ambiguous until `zone=box2`
+picks it. A zone's own action (`drain`) writes through the zone store,
+so the clamp on box2's gold holds it at 0. `!zone action list` shows
+the zone's own actions and the definition's it reads.
+
+SCENARIO 1412 — Describing objects and ground to players (#526)
+--------------------------------------------------------------------------------
+!match new zd ZD 10 8
+!match use zd
+!ent add hero Hero 30 2 2 5 team=red
+!zone def new chest
+!zone def data chest description "An iron-bound chest."
+!zone def data chest gold 5
+!zone def tags chest container
+!zone def action chest open target zone
+!zone def action chest open body "say('opened')"
+!zone place chest 3 3 name=box
+!zone set box name "Old chest"
+!zone set box trap.dc 15
+!tile def new lava
+!tile def data lava description "Molten rock."
+!tile place lava 3 3
+!tile set 3 3 hot 3
+!zone info box
+?? **Old chest**: An iron-bound chest. (container)
+?? Actions: `open`
+?? - trap: dc 15
+?! cells
+!zone info box full
+?? "cells": [
+!tile info 3 3
+?? **lava** (3,3): Molten rock.
+?? - hot: 3
+?! _template
+!tile info 3 3 full
+?? "_template": "lava"
+!map cell 3 3
+?? **lava** (3,3): Molten rock.
+?? **Old chest**: An iron-bound chest.
+?! Blocks movement
+!map cell 3 3 full
+?? Blocks movement: nothing set
+!system set default zone_description_hidden_data "gold, name, description"
+!zone info box
+?! gold
+!system set default private_zone_data trap
+!match bind pov=red
+!zone info box
+?! dc 15
+!as player ana
+!zone info box full
+?? ❌ `full` (the zone's raw state) is for hosts
+!tile info 5 5
+?? tile (5,5): no data.
+
+Expected: `!zone info` describes a zone as players read it: the
+zone_description_format over its `name` data, its description (the
+definition's, live), its tags, the actions it grants and its data as an
+indented list (the bookkeeping and look keys of
+zone_description_hidden_data left out). `!tile info` reads the tile's
+template name and description under its own data; `!map cell` lists
+the tile's and each zone's description. A host's `full` gives the raw
+state, as before (`!map cell ... full` the block report). A path in
+zone_description_hidden_data drops out of the description; under red's
+view the private trap is left out too. A player's `full` is refused.

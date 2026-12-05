@@ -4947,7 +4947,9 @@ _ACTION_BINDING_NAMES = frozenset({"source", "args", "target",
                                    # incoming action's there (#36).
                                    "reaction_target", "reaction_args",
                                    # The action's own data (#22).
-                                   "this_action"})
+                                   "this_action",
+                                   # The zone granting it (#338).
+                                   "source_zone"})
 
 
 def _is_python_dunder(name: str) -> bool:

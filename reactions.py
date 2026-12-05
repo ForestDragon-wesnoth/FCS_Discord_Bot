@@ -194,6 +194,8 @@ def target_to_json(target_type: str, value: Any) -> Any:
     def one(v: Any) -> Any:
         if isinstance(v, Coord):
             return [v.x, v.y, v.map, bool(v.named)]
+        if isinstance(v, str):
+            return str(v)      # a zone target (#311) as its name
         return v
     if isinstance(value, list):
         return [one(v) for v in value]
@@ -435,7 +437,8 @@ def _condition_bindings(m: Any, uid: str, act: Any,
             "this_action": ActionDataProxy(m, act)}
 
 
-_CONDITIONED_TARGETS = ("entity", "entity_list", "location", "location_list")
+_CONDITIONED_TARGETS = ("entity", "entity_list", "location", "location_list",
+                        "zone", "zone_list")
 
 
 def reaction_target_check(m: Any, ex: Dict[str, Any], uid: str, act: Any,
@@ -452,7 +455,7 @@ def reaction_target_check(m: Any, ex: Dict[str, Any], uid: str, act: Any,
     `affected`, `incoming` (the reacting unit's copy, read-only) and
     `source`. Returns (the target kept, [(refused target, error)]): a
     single target is kept or refused; a list keeps those that pass."""
-    from action import ArgsProxy
+    from action import ArgsProxy, zone_targets
     from formula import FormulaEngine
     if not act.target_condition or act.target_type not in \
             _CONDITIONED_TARGETS:
@@ -464,7 +467,9 @@ def reaction_target_check(m: Any, ex: Dict[str, Any], uid: str, act: Any,
 
     def ok(tid: Any) -> Tuple[bool, str]:
         binds = dict(base)
-        binds["reaction_target"] = tid
+        binds["reaction_target"] = zone_targets(
+            "zone", tid, m) if act.target_type in ("zone", "zone_list") \
+            else tid
         ctx = _eval_ctx(m, ex, uid, False, extra=mextra or None)
         ctx.target = eff
         try:
@@ -767,7 +772,8 @@ def _option_line(m: Any, ex: Dict[str, Any], uid: str,
         tail = {"none": "", "entity": " <unit>", "entity_list":
                 " <unit ...>", "location": " <x> <y>", "location_list":
                 " <x> <y> ...", "corpse": " <corpse>", "corpse_list":
-                " <corpse ...>"}.get(act.target_type, "")
+                " <corpse ...>", "zone": " <zone>", "zone_list":
+                " <zone ...>"}.get(act.target_type, "")
         if act.direction_target:
             tail = " <x> <y>|<direction> [n]"
         return f"`!react {uid} {act.name}{tail}`"
@@ -1243,7 +1249,7 @@ async def _run_step(env: _Env, seq: int, key: str, run,
 async def _half(env: _Env, seq: int, n: int, half: str, pays: bool) -> str:
     """Run one half of pick `n`: "ok", "fail", "gone" or "suspended"."""
     from action import (run_action, ArgsProxy, ActionEngineFault,
-                        REACT_ORIGIN)
+                        REACT_ORIGIN, zone_targets)
     m = env.m
     ex = _ex(m, seq)
     pick = next(p for p in ex["picks"] if p["n"] == n)
@@ -1291,10 +1297,10 @@ async def _half(env: _Env, seq: int, n: int, half: str, pays: bool) -> str:
         extra_ctx.update(mextra)
     extra_bindings = _bindings(m, seq, writable, half == "before")
     extra_bindings.update({
-        "target": target_from_json(ex["target_type"],
-                                   jcopy(ex.get("target"))),
+        "target": zone_targets(ex["target_type"], target_from_json(
+            ex["target_type"], jcopy(ex.get("target"))), m),
         "args": ArgsProxy(dict(ex.get("args") or {})),
-        "reaction_target": own_target,
+        "reaction_target": zone_targets(act.target_type, own_target, m),
         "reaction_args": ArgsProxy(dict(pick.get("args") or {})),
     })
     sus = ex.get("suspended")
@@ -1649,9 +1655,12 @@ async def _body_phase(env: _Env, seq: int) -> str:
                 c[name] = jcopy(v)
     # The exchange keeps a cell as [x, y, map, named]: the line reads the
     # target as the action did (a Coord), or it would list those four.
+    from action import zone_targets
     line = m.action_used_line(
-        ex["actor"], act.name,
-        target_from_json(ex["target_type"], jcopy(ex.get("target"))))
+        ex["actor"], act.name, zone_targets(
+            ex["target_type"],
+            target_from_json(ex["target_type"], jcopy(ex.get("target"))),
+            m))
     if line:
         env.out.append(line)
     return "ok"
@@ -2219,7 +2228,7 @@ def _queue_use(m: Any, mgr: Any, ctx: Any, action: Any, eid: str,
 
 async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
                      tail: List[str], *, missing=None, missing_corpse=None,
-                     map_of=None, select=None) -> None:
+                     map_of=None, select=None, missing_zone=None) -> None:
     from action import (lookup_action, parse_target, parse_args_tokens,
                         dedupe_targets)
     ex = m.reaction_exchange
@@ -2261,6 +2270,7 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
     target, remaining = parse_target(act.target_type, rest, m, uid,
                                      missing=missing,
                                      missing_corpse=missing_corpse,
+                                     missing_zone=missing_zone,
                                      map_of=map_of,
                                      directions=act.direction_target,
                                      select=select)

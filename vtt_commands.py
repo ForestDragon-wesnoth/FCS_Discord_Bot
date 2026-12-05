@@ -3113,6 +3113,111 @@ _ACTION_FORMULA_FIELDS = frozenset({
     "condition_message", "target_condition_message", "list_note"})
 
 
+ZONE_ACTION_USAGE = ("list | remove <action> | reach <n|-> | tags "
+                     "<tag ...|-> | <action> <field> <value ...>")
+
+
+def _zone_action_edit(holder: Dict[str, Any], words: List[str], what: str,
+                      usage: str, zname: str = "z") -> str:
+    """`!zone action` / `!zone def action` (#338) on zone or definition
+    dict `holder`: list its actions, remove one, set its `action_reach` or
+    `action_tags`, or set an action's field (formula fields taken whole)."""
+    from action import Action, ActionValidationError
+    acts = dict(holder.get("actions") or {}) \
+        if isinstance(holder.get("actions"), dict) else {}
+    act = words[0].lower() if words else ""
+
+    def note(an: str, rec: Any) -> str:
+        try:
+            Action.from_dict(an, rec, container_path=f"zone:{zname}",
+                             full_path=f"zone:{zname}.actions.{an}")
+        except (ActionValidationError, VTTError) as ex:
+            return f" ⚠️ not usable yet: {ex}"
+        return ""
+    if act == "list":
+        _check_tail(words, 1, (), usage)
+        lines = [f"**Actions {what} grants:**"] if acts else [
+            f"{what} grants no actions of its own."]
+        for an, rec in acts.items():
+            tgt = rec.get("target", "none") if isinstance(rec, dict) else "?"
+            reach = rec.get("reach") if isinstance(rec, dict) else None
+            lines.append(f"- `{an}` (target {tgt}"
+                         + (f", reach {reach}" if reach is not None else "")
+                         + ")" + note(an, rec))
+        if "action_reach" in holder:
+            lines.append(f"Reach: {holder['action_reach']}.")
+        if holder.get("action_tags"):
+            lines.append("Tags: " + ", ".join(
+                f"`{t}`" for t in holder["action_tags"]) + ".")
+        return "\n".join(lines)
+    if act == "remove":
+        if len(words) != 2:
+            raise VTTError(f"Usage: `{usage}`.")
+        if words[1] not in acts:
+            return f"❌ {what} grants no action `{words[1]}` of its own."
+        acts.pop(words[1])
+        if acts:
+            holder["actions"] = acts
+        else:
+            holder.pop("actions", None)
+        return f"{what} no longer grants `{words[1]}`."
+    if act == "reach":
+        _check_tail(words, 2, (), usage)
+        if len(words) < 2:
+            raise VTTError(f"Usage: `{usage}`.")
+        if words[1] in ("-", "default", "clear"):
+            holder.pop("action_reach", None)
+            return (f"{what}'s action reach cleared (its definition's, else "
+                    f"1: inside it or next to it).")
+        try:
+            n = int(words[1])
+        except ValueError:
+            n = -1
+        if n < 0:
+            raise VTTError("action reach is a whole number of 0 or more "
+                           "(0 = inside it).")
+        holder["action_reach"] = n
+        return (f"{what}'s actions reach units up to {n} cell(s) from it"
+                + (" (inside it)." if n == 0 else "."))
+    if act == "tags":
+        raw = " ".join(words[1:]).strip()
+        if raw in ("", "-"):
+            holder.pop("action_tags", None)
+            return f"Cleared {what}'s action tags."
+        tags = normalize_tags(raw)
+        for t in tags:
+            check_tag(t)
+        holder["action_tags"] = tags
+        return (f"Every action {what} grants carries "
+                + ", ".join(f"`{t}`" for t in tags) + ".")
+    if len(words) < 3:
+        raise VTTError(f"Usage: `{usage}`.")
+    aname, field = words[0], words[1]
+    if aname.lower() in ("list", "remove", "reach", "tags"):
+        raise VTTError(f"`{aname}` is a word of `{usage}`, not an action "
+                       f"name.")
+    check_store_path(field, "action field")
+    raw = " ".join(words[2:])
+    if field in _ACTION_FORMULA_FIELDS:
+        value: Any = normalize_body_source(raw)
+    elif raw[:1] in ("[", "{"):
+        try:
+            value = json.loads(raw)
+        except ValueError as ex:
+            raise VTTError(f"`{field}`: not valid JSON ({ex}).")
+    else:
+        value = _parse_scalar(raw) if len(words) == 3 else raw
+    rec = dict(acts.get(aname) or {}) \
+        if isinstance(acts.get(aname), dict) else {}
+    try:
+        _set_path(rec, field, _own_value(value))
+    except (KeyError, TypeError) as ex:
+        raise VTTError(str(ex))
+    acts[aname] = rec
+    holder["actions"] = acts
+    return f"{what} action `{aname}`.{field} set." + note(aname, rec)
+
+
 def _status_action_note(aname: str, rec: Any, sname: str = "x") -> str:
     """` ⚠️ not usable yet: ...` when a status's action record (#412)
     can't be read as an action, else ""."""
@@ -4227,6 +4332,113 @@ def _description_vars(m: Match, e: Any, vars_: Dict[str, Any],
                 out[key] = v
         return out
     return walk(vars_, "", False)
+
+
+def _description_data(m: Match, kind: str, data: Dict[str, Any]) -> str:
+    """A zone's or tile's data as the description's indented list (#526):
+    without `__` keys, `actions` dicts and what
+    `<kind>_description_hidden_data` hides, only what
+    `<kind>_description_shown_data` names when it names anything."""
+    shown = _description_paths(m.rules.get(f"{kind}_description_shown_data"))
+    hidden_words = _description_paths(
+        m.rules.get(f"{kind}_description_hidden_data"))
+    hidden_paths = {w for w in hidden_words if not w.startswith("*.")}
+    hidden_keys = {w[2:] for w in hidden_words if w.startswith("*.")}
+
+    def wanted(path: str) -> Tuple[bool, bool]:
+        if not shown:
+            return True, True
+        for w in shown:
+            if path == w or path.startswith(w + "."):
+                return True, True
+        return any(w.startswith(path + ".") for w in shown), False
+
+    def walk(node: Dict[str, Any], at: str, inside: bool) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in node.items():
+            key = str(k)
+            path = f"{at}.{key}" if at else key
+            if key.startswith("__") or key == "actions" \
+                    or key in hidden_keys or path in hidden_paths:
+                continue
+            under = inside
+            if not inside:
+                ok, under = wanted(path)
+                if not ok:
+                    continue
+            if isinstance(v, dict):
+                sub = walk(v, path, under)
+                if sub:
+                    out[key] = sub
+            elif under:
+                out[key] = v
+        return out
+    lines: List[str] = []
+    _description_tree(walk(_hide_formula_fields(data), "", False), 0, lines)
+    return "\n".join(lines)
+
+
+def _zone_description(m: Match, name: str) -> str:
+    """Zone `name` as players read it (#526): zone_description_format over
+    its name, description, tags, the actions it grants, owner and data
+    (read as the command's reader may, #437)."""
+    mp = m.zone_map(name)
+    z = mp.zones[name] if mp is not None else {}
+    reader = VAR_READER.get()
+    team = m.zone_data_team(name)
+    data = m.reader_data("zone", z.get("data") or {}, reader, team)
+    d = m.zone_def_dict(z) or {}
+    ddata = m.reader_data("zone", d.get("data") or {}, reader, team)
+
+    def text(key: str) -> str:
+        for src in (data, ddata):
+            v = src.get(key)
+            if isinstance(v, str) and v:
+                return v
+        return ""
+    owner = m.zone_owner(name)
+    if owner and _pov_hides(m, m.command_pov(), owner):
+        owner = None
+    fmt = str(m.rules.get("zone_description_format") or "") \
+        or RULES_REGISTRY["zone_description_format"]["default"]
+    return _render_template(fmt, {
+        "name": text("name") or name, "id": name,
+        "description": text("description"),
+        "tags": ", ".join(m.zone_tags(name)),
+        "actions": ", ".join(f"`{a}`" for a in m.zone_actions(name)),
+        "owner": m.say_name(owner) if owner else "",
+        "def": z.get("def") if isinstance(z.get("def"), str) else "",
+        "cells": len(z.get("cells") or ()),
+        "data": _description_data(m, "zone", data)})
+
+
+def _tile_description(m: Match, x: int, y: int, mp: "Map",
+                      pov: Optional[str]) -> Optional[str]:
+    """The tile at (x, y) as players read it (#526), its template's (or the
+    map's ground's) name and description under its own; None when it has
+    no data or template, or the view can't see it."""
+    cell = mp.tiles.get((x, y))
+    tpl = m.cell_template(mp, cell)
+    if (cell is None and tpl is None) or not m.tile_visible_to(x, y, pov, mp):
+        return None
+    reader = VAR_READER.get()
+    data = m.reader_data("tile", cell or {}, reader)
+    tdata = m.reader_data("tile", tpl.data, reader) if tpl is not None else {}
+
+    def text(key: str) -> str:
+        for src in (data, tdata):
+            v = src.get(key)
+            if isinstance(v, str) and v:
+                return v
+        return ""
+    fmt = str(m.rules.get("tile_description_format") or "") \
+        or RULES_REGISTRY["tile_description_format"]["default"]
+    return _render_template(fmt, {
+        "name": text("name") or (tpl.name if tpl is not None else "ground"),
+        "x": x, "y": y, "template": tpl.name if tpl is not None else "",
+        "description": text("description"),
+        "tags": ", ".join(m.tile_tags(x, y, mp)),
+        "data": _description_data(m, "tile", data)})
 
 
 def _description_value(v: Any) -> str:
@@ -15663,6 +15875,11 @@ registry.annotate_sub(
         "clamp <system> <name> <path> [max=N|varpath] [min=N|varpath] "
         "[mode=soft|hard] | clamp <system> <name> remove <path> | "
         "clamp <system> <name> list | "
+        "action <system> <name> list | "
+        "action <system> <name> remove <action> | "
+        "action <system> <name> reach <n|-> | "
+        "action <system> <name> tags <tag ...|-> | "
+        "action <system> <name> <action> <field> <value ...> | "
         "grant <system> <name> <status> [level=<n>] [linger=<n>] "
         "[<key>=<value> ...] | ungrant <system> <name> <status> | "
         "grant_condition <system> <name> [<formula ...>] | "
@@ -19429,6 +19646,22 @@ def _ent_store_end(ctx: ReplyContext, m: "Match", token: Any
     return ref
 
 
+def _query_zone(ctx: ReplyContext, m: "Match", name: str) -> None:
+    """Refuse zone `name` when it doesn't exist or the channel's query view
+    can't see it (#311), the hidden one in the same words as a missing one
+    (a hidden unit's two-sided wording)."""
+    pov = _query_pov(ctx, m)
+    zmp = m.zone_map(name)
+    if zmp is not None and (pov is None or m.zone_visible_to(name, pov,
+                                                             zmp)):
+        return
+    if pov is None:
+        raise NotFound(f"Zone '{name}' not found.")
+    raise NotFound(f"Could not find a zone named `{name}`. Either it does "
+                   f"not exist, or this channel currently does not have "
+                   f"permission to view it.")
+
+
 def _typed_corpse(ctx: ReplyContext, m: "Match", token: str
                   ) -> Optional[str]:
     """The corpse a typed write names (#268, #329), or None when `token`
@@ -19603,12 +19836,54 @@ def _fmt_spec(spec: Any) -> str:
     return f"`{formula_text(spec)}`"
 
 
+def _map_cell_described(m: Match, x: int, y: int, mp: "Map",
+                        pov: Optional[str], head: str) -> str:
+    """`!map cell` as players read it (#526): the units there, the tile's
+    description, each zone's, the corpses."""
+    lines = [head]
+    units = []
+    for e in m.entities_in_turn_order() + sorted(
+            (e for e in m.entities.values() if e.id not in m.turn_order),
+            key=lambda e: e.id):
+        if (not e.is_alive or e.is_glued_part or e.is_hidden_rider
+                or _pov_hides(m, pov, e.id)
+                or not m.entity_visible_to(e.id, pov)):
+            continue
+        if e.map == mp.name and (x, y) in m.entity_cells(e) \
+                and e not in units:
+            units.append(e)
+    if units:
+        lines.append("Units: " + "; ".join(_entity_line(e, pov)
+                                           for e in units))
+    tile = _tile_description(m, x, y, mp, pov)
+    if tile:
+        lines.append(tile)
+    for n in sorted(n for n, z in mp.zones.items()
+                    if (x, y) in z.get("cells", ())
+                    and m.zone_visible_to(n, pov, mp)):
+        lines.append(_zone_description(m, n))
+    corpses = [(cid, c) for cx, cy, cid, c in m.all_corpses(mp)
+               if (x, y) in m.corpse_cells(cx, cy, c, mp)
+               and m.corpse_visible_to(cid, c, cx, cy, pov, mp)]
+    if corpses:
+        lines.append("Corpses: " + ", ".join(
+            f"`{cid}` ({(c.get('entity') or {}).get('name', cid)})"
+            for cid, c in corpses))
+    if len(lines) == 1:
+        lines.append("Nothing here.")
+    return "\n".join(lines)
+
+
 def _map_cell(ctx: ReplyContext, m, args: List[str], mp: "Map") -> str:
     """`!map cell <x> <y> [for=<eid>] [as=<team>]`: everything at one cell
     the channel's POV can see — units, tile data, zones, corpses, and the
     movement / sight block settings — plus, with for=<eid>, whether the cell
     blocks that unit. Hidden layers are left out of the evaluation too, so
-    the for= answer can't reveal an unseen zone."""
+    the for= answer can't reveal an unseen zone. Without `full`, for= or
+    dir= it describes the cell as players read it (#526): its units, the
+    tile's and each zone's description, its corpses."""
+    full = any(a.lower() == "full" for a in args[3:])
+    args = [a for i, a in enumerate(args) if i < 3 or a.lower() != "full"]
     _check_options(args[3:], {"for", "as", "dir"}, "!map cell")
     try:
         x, y = int(args[1]), int(args[2])
@@ -19648,6 +19923,8 @@ def _map_cell(ctx: ReplyContext, m, args: List[str], mp: "Map") -> str:
     head = _as_note(args[3:]) + f"📍 **Cell ({x}, {y})**{_on_map(m, mp)}"
     if not m._fog_terrain_visible(pov, x, y, mp):
         return head + " — unseen (fog)."
+    if not full and mover is None and move["move_dir"] is None:
+        return _map_cell_described(m, x, y, mp, pov, head)
     lines = [head]
     units = []
     for e in m.entities_in_turn_order() + sorted(
@@ -20429,7 +20706,7 @@ for _sub, _usage in (
         ("raycast", "!map raycast <x1> <y1> <x2> <y2> [for=<eid>] [map=<map>]"),
         ("random", "!map random [free] [<x1> <y1> <x2> <y2>] [zone=<name>] [for=<eid>] [fit=<mode>] [map=<map>]"),
         ("colors", "!map colors"),
-        ("cell", "!map cell <x> <y> [for=<eid>] [dir=<dir>] [as=<team>] [map=<map>]"),
+        ("cell", "!map cell <x> <y> [full] [for=<eid>] [dir=<dir>] [as=<team>] [map=<map>]"),
         ("preview", "!map preview <burst|cone|line|rect> <shape args ...> [from=<eid>] [map=<map>]"),
         ("ent_sight", "!map ent_sight <eid> [color=<r,g,b>] [opacity=<0-100>]"),
         ("background", "!map background <key|clear> [stretch|tile|center] [map=<map>]"),
@@ -20745,7 +21022,7 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
                    f"del / list.")
 
 
-@registry.command("map", access="all", usage="!map [full] [as=<team>] [hide=<layers>] [legend=on|off] [coords=on|off] [map=<map>] | !map cell <x> <y> [for=<eid>] | !map preview <burst|cone|line|rect> ... | !map ent_sight <eid> | !map pan <dir> [n] | !map center <eid|x y> | !map view <x y|reset> | !map legend on|off | !map resize <w> <h> [anchor] | !map color on|off | !map teamcolor <team> <color> [ascii=<name>]|clear|list | !map colors", desc="Render the ASCII map for the active match, from this channel's POV. On large maps a per-channel VIEWPORT shows a window you pan: `!map pan <up|down|left|right> [n]` (exact n tiles), `!map center <eid>` or `!map center <x> <y>` (camera to an entity/coord), `!map view <x> <y>` / `!map view reset` (set/clear the top-left). The viewport engages when either grid dimension exceeds viewport_width/height (default 28), on Discord by default (viewport_mode rule). `!map legend on|off` toggles a glyph→meaning key under the map. `!map preview burst|cone|line|rect ...` (a point is `x y` or a unit's id, read at its aoe_origin cell; `burst from=<eid> <r>` measures from the unit's whole body, as unit distances do) shows the cells an area shape would cover (marked with the preview_glyph rule's character on cells without a unit; graphics surfaces draw translucent squares above units, colour/opacity from the preview_color / preview_opacity rules or `color=` / `opacity=`) and lists the visible units inside — nothing happens to them. `!map ent_sight <eid>` marks the cells that unit sees right now (range + line of sight from its whole body, like can_see) and lists the units it sees; under a team POV players may ask about their own team's units only. `!map full` (host-gated) forces the omniscient view; `as=<team>` (host-only) previews what that team sees (`as=omniscient` = everything), without binding a channel. `!map cell <x> <y> [for=<eid>]` reports everything at one cell the channel can see — units, tile data, zones, corpses, and where its movement / sight block settings come from; `for=<eid>` adds whether the cell blocks that unit (hidden layers are left out), and `dir=<dir>` judges it for a step entering the cell that way (the block conditions' move_dir / from_x / from_y: a one-way door). `!map resize <w> <h> [anchor]` (host-gated) changes the grid size. `!map color on|off` / `!map teamcolor <team> <color> [ascii=<name>]` (clear/list) / `!map colors` control colors (a colour is a text or CSS colour name, #rrggbb / #rgb or [r, g, b]; images draw it as it is, the text map as its `ascii=` / `ascii_color` name or the nearest text colour). GRAPHICS: `!map background <key> [stretch|tile|center]` / `clear` (host-gated) sets the map's background sprite (a map var); `!map scene` prints a textual summary of the graphics render model; `!map image [full]` posts a rendered PNG of the scene (Discord-only surface hook; `full` host-gated). `!map border on|off` / `color <name>` / `opacity <0-100>` / `clear` (host-gated) overrides the grid-line border rules for one map, in its map vars (borders draw above the ground, below tiles/entities). MAPS: `!map new|list|delete|rename|copy|use`; `!map attach <map> <eid>` makes a unit carry a map (a map vehicle: a ship's deck, a building's interior), `!map detach <map>` frees it; `!map var set|get|del|list` keeps free-form data per map, host-gated like `!match var` (the setting vars — fog, fog memory, background, borders, hidden layers — take the same values as their commands). `!map mode text|image` (host-gated) sets the per-match default render mode — `image` makes a plain `!map` and the auto-update board render graphically on Discord (text surfaces fall back to ASCII). Sprites are a parallel layer for gui.py / Discord image attachments — ASCII is unaffected.")
+@registry.command("map", access="all", usage="!map [full] [as=<team>] [hide=<layers>] [legend=on|off] [coords=on|off] [map=<map>] | !map cell <x> <y> [for=<eid>] | !map preview <burst|cone|line|rect> ... | !map ent_sight <eid> | !map pan <dir> [n] | !map center <eid|x y> | !map view <x y|reset> | !map legend on|off | !map resize <w> <h> [anchor] | !map color on|off | !map teamcolor <team> <color> [ascii=<name>]|clear|list | !map colors", desc="Render the ASCII map for the active match, from this channel's POV. On large maps a per-channel VIEWPORT shows a window you pan: `!map pan <up|down|left|right> [n]` (exact n tiles), `!map center <eid>` or `!map center <x> <y>` (camera to an entity/coord), `!map view <x> <y>` / `!map view reset` (set/clear the top-left). The viewport engages when either grid dimension exceeds viewport_width/height (default 28), on Discord by default (viewport_mode rule). `!map legend on|off` toggles a glyph→meaning key under the map. `!map preview burst|cone|line|rect ...` (a point is `x y` or a unit's id, read at its aoe_origin cell; `burst from=<eid> <r>` measures from the unit's whole body, as unit distances do) shows the cells an area shape would cover (marked with the preview_glyph rule's character on cells without a unit; graphics surfaces draw translucent squares above units, colour/opacity from the preview_color / preview_opacity rules or `color=` / `opacity=`) and lists the visible units inside — nothing happens to them. `!map ent_sight <eid>` marks the cells that unit sees right now (range + line of sight from its whole body, like can_see) and lists the units it sees; under a team POV players may ask about their own team's units only. `!map full` (host-gated) forces the omniscient view; `as=<team>` (host-only) previews what that team sees (`as=omniscient` = everything), without binding a channel. `!map cell <x> <y>` describes one cell as players read it (#526: its units, the tile's and each zone's description, its corpses); `!map cell <x> <y> full` (host-gated) reports everything at one cell the channel can see — units, tile data, zones, corpses, and where its movement / sight block settings come from; `for=<eid>` adds whether the cell blocks that unit (hidden layers are left out), and `dir=<dir>` judges it for a step entering the cell that way (the block conditions' move_dir / from_x / from_y: a one-way door). `!map resize <w> <h> [anchor]` (host-gated) changes the grid size. `!map color on|off` / `!map teamcolor <team> <color> [ascii=<name>]` (clear/list) / `!map colors` control colors (a colour is a text or CSS colour name, #rrggbb / #rgb or [r, g, b]; images draw it as it is, the text map as its `ascii=` / `ascii_color` name or the nearest text colour). GRAPHICS: `!map background <key> [stretch|tile|center]` / `clear` (host-gated) sets the map's background sprite (a map var); `!map scene` prints a textual summary of the graphics render model; `!map image [full]` posts a rendered PNG of the scene (Discord-only surface hook; `full` host-gated). `!map border on|off` / `color <name>` / `opacity <0-100>` / `clear` (host-gated) overrides the grid-line border rules for one map, in its map vars (borders draw above the ground, below tiles/entities). MAPS: `!map new|list|delete|rename|copy|use`; `!map attach <map> <eid>` makes a unit carry a map (a map vehicle: a ship's deck, a building's interior), `!map detach <map>` frees it; `!map var set|get|del|list` keeps free-form data per map, host-gated like `!match var` (the setting vars — fog, fog memory, background, borders, hidden layers — take the same values as their commands). `!map mode text|image` (host-gated) sets the per-match default render mode — `image` makes a plain `!map` and the auto-update board render graphically on Discord (text surfaces fall back to ASCII). Sprites are a parallel layer for gui.py / Discord image attachments — ASCII is unaffected.")
 async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     m = active_match(mgr, ctx)
     args, mapspec = _pop_map_opt(args)
@@ -27874,9 +28151,17 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         x, y = _parse_xy(args)
         # A tile hidden from this channel's POV reads as "no data" — we
         # don't even confirm it exists, so a player can't probe for a
-        # hidden trap. `!tile info` carries no `full` flag; a host views
-        # from an omniscient channel (or `!as view omniscient`).
+        # hidden trap.
         pov = _view_pov(ctx, m, args)
+        full = any(a.lower() == "full" for a in args[3:])
+        if not full:
+            # #526: what players read about the ground there.
+            desc = _tile_description(m, x, y, mp, pov)
+            return await ctx.send(desc if desc is not None
+                                  else f"tile ({x},{y}): no data.")
+        if not (ctx_is_admin(ctx) or _acts_as_host(ctx, m)):
+            raise VTTError("`full` (the tile's raw data) is for hosts; "
+                           "`!tile info <x> <y>` describes it.")
         data = _visible_tile_data(m, x, y, pov, mp)
         if data is None:
             return await ctx.send(f"tile ({x},{y}): no data.")
@@ -28783,8 +29068,13 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "tile", "info",
-    usage="!tile info <x> <y> [map=<map>]",
-    desc="Show one tile's data dict as pretty-printed JSON.",
+    usage="!tile info <x> <y> [full] [map=<map>]",
+    desc=("#526: describe one tile as players read it: "
+          "tile_description_format over its name, description, tags and "
+          "data (its template's, or the map's ground's, name and "
+          "description under its own; the private paths and "
+          "tile_description_hidden_data left out). `full` (hosts) shows its "
+          "raw data as JSON."),
 )
 registry.annotate_sub(
     "tile", "list",
@@ -29465,6 +29755,28 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                               + ".")
 
     # ---- owner <name> [<unit> | -] ----  (#358)
+    if sub == "action":
+        # #338: actions the zone grants units in reach (its own; its
+        # definition's are read live, the zone's own winning by name).
+        if await return_help_if_not_enough_args(ctx, args, 3, "zone",
+                                                "action"):
+            return
+        name = args[1]
+        zmp = m.zone_map(name)
+        if zmp is None:
+            return await ctx.send(f"❌ Zone '{name}' not found.")
+        reply = _zone_action_edit(
+            zmp.zones[name], args[2:], f"zone `{name}`",
+            "!zone action <name> " + ZONE_ACTION_USAGE, name)
+        zmp.zone_changed(name)
+        if args[2].lower() == "list":
+            own = set((zmp.zones[name].get("actions") or {}))
+            inherited = [a for a in m.zone_actions(name) if a not in own]
+            if inherited:
+                reply += ("\nFrom its definition: "
+                          + ", ".join(f"`{a}`" for a in inherited) + ".")
+        return await ctx.send(reply)
+
     if sub == "owner":
         if await return_help_if_not_enough_args(ctx, args, 2, "zone", "owner"):
             return
@@ -29693,6 +30005,16 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         z = m.find_zone(name)
         if z is None or not m.zone_visible_to(name, _view_pov(ctx, m, args)):
             return await ctx.send(f"❌ zone `{name}`: not found.")
+        full = any(a.lower() == "full" for a in args[2:])
+        _check_tail([a for a in args if a.lower() != "full"], 2,
+                    ("as", "map"),
+                    "!zone info <name> [full]")
+        if not full:
+            # #526: what players read about the object.
+            return await ctx.send(_zone_description(m, name))
+        if not (ctx_is_admin(ctx) or _acts_as_host(ctx, m)):
+            raise VTTError("`full` (the zone's raw state) is for hosts; "
+                           "`!zone info <name>` describes it.")
         cells = m.zone_cell_list(name)
         view = {
             "cells": cells,
@@ -30159,7 +30481,7 @@ def _draw_layer_arg(raw: str) -> int:
 # `!zone def <action> <name> ...` (and `!system zone <action> <system>
 # <name> ...`, which runs the same code on a scratch match): action -> the
 # words `!zone def` needs (action included).
-_ZONE_DEF_SUBS = {"new": 2, "data": 4, "unset_data": 3, "hook": 4,
+_ZONE_DEF_SUBS = {"action": 3, "new": 2, "data": 4, "unset_data": 3, "hook": 4,
                   "remove_hook": 3, "glyph": 3, "color": 3, "sprite": 3,
                   "effect": 3,
                   "face": 3, "reapply": 2, "layer": 3,
@@ -30282,6 +30604,12 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
     if sub in ("looks", "variants", "draw"):
         return _look_field_edit(d, sub, args[2:],
                                 f"zone definition `{name}`", m)
+    if sub == "action":
+        # #338: actions the definition's zones grant, read live.
+        return _zone_action_edit(
+            d, args[2:], f"zone definition `{name}`",
+            prefix.format(sub="action") + " <name> " + ZONE_ACTION_USAGE,
+            name)
     if sub == "clamp":
         # #364: clamps every zone of the definition applies to its data,
         # read live (a zone's own clamp on a path wins).
@@ -32827,6 +33155,11 @@ _ZONE_DEF_USAGE = (
     "!zone def clamp <name> <path> [max=N|varpath] [min=N|varpath] "
     "[mode=soft|hard] | !zone def clamp <name> remove <path> | "
     "!zone def clamp <name> list | "
+    "!zone def action <name> list | "
+    "!zone def action <name> remove <action> | "
+    "!zone def action <name> reach <n|-> | "
+    "!zone def action <name> tags <tag ...|-> | "
+    "!zone def action <name> <action> <field> <value ...> | "
     "!zone def grant <name> <status> [level=<n>] [linger=<n>] "
     "[<key>=<value> ...] | !zone def ungrant <name> <status> | "
     "!zone def grant_condition <name> [<formula ...>] | "
@@ -32969,6 +33302,30 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
+    "zone", "action",
+    usage=("!zone action <name> list | !zone action <name> remove <action> "
+           "| !zone action <name> reach <n|-> | !zone action <name> tags "
+           "<tag ...|-> | !zone action <name> <action> <field> "
+           "<value ...>"),
+    desc=(
+        "#338: actions a zone grants the units in reach, as a seat grants "
+        "its rider's (`!action <unit> <action>`): the zone's own here, its "
+        "definition's (`!zone def action`) read live, the zone's own "
+        "winning by name. `reach` is how many cells from the zone a unit "
+        "may stand (Chebyshev from any body cell, 0 = inside it; default "
+        "1), an action's own `reach` field winning; `tags` reach every "
+        "action it grants. In the body `source` is the zone's data "
+        "(written through the zone store, its clamps applying), "
+        "`source_zone` its name, and a `zone` target defaults to the zone. "
+        "Each zone keeps the data its actions write (cooldowns, "
+        "this_action) in its own data under `action_data.<action>`; a "
+        "cooldown counts on the turns of the unit that used it. Two zones "
+        "in reach offering one name: pick with `zone=<name>`. A unit is "
+        "offered a zone's actions only while its team's view sees the "
+        "zone. Formula fields (body, condition, ...) are taken whole."
+    ),
+)
+registry.annotate_sub(
     "zone", "owner",
     usage="!zone owner <name> [<unit> | -]",
     desc=(
@@ -33100,9 +33457,12 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "info",
-    usage="!zone info <name>",
+    usage="!zone info <name> [full]",
     desc=(
-        "Show a zone's full state: its cells, data dict, registered hook "
+        "#526: describe a zone as players read it: zone_description_format "
+        "over its name, description, tags, the actions it grants and its "
+        "data (private paths and zone_description_hidden_data left out). "
+        "`full` (hosts) shows its full state: its cells, data dict, registered hook "
         "names, its glyph, colour, sprite, legend label and tags (when set), "
         "its zone definition with what the zone takes from it (`from_def`: "
         "the hooks, look and tags it doesn't set itself), its aura binding "
@@ -36239,7 +36599,10 @@ registry.annotate_sub("mount", "info",
         "or introspect with `list` / `info`. Actions are dicts at any "
         "path ending in `actions.<name>` with a `body` (a formula "
         "program), optional `description`, and optional `target` "
-        "(entity/location/entity_list/location_list/none). The leading "
+        "(entity/location/entity_list/location_list/corpse/corpse_list/"
+        "zone/zone_list/none; a zone target, #311, binds `target.name`, "
+        "`.cells`, `.map`, `.def`, `.owner` and the zone functions take "
+        "it whole). The leading "
         "tokens after the action name are the target (shape depends "
         "on the action's declared type); any `key=value` tokens after "
         "that go into the `args` dict the body can read; a location / "
@@ -36364,6 +36727,7 @@ async def react_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                    list(args[2:]), missing=missing,
                                    missing_corpse=missing_corpse,
                                    map_of=map_of,
+                                   missing_zone=lambda z: _query_zone(ctx, m, z),
                                    select=_target_selector(ctx, m, sel_notes))
     finally:
         if sel_notes:
@@ -38175,6 +38539,24 @@ async def _run_action_dispatch_impl(
         # lookup_action so a `slice` named action matches the user's
         # request consistently with discover_actions's casing.
         matches = lookup_action(actions, requested_name, m.rules)
+        # #338: `zone=<name>` picks among the zones offering the action.
+        from action import zone_of_action
+        zone_pick = next((t[5:] for t in tail_tokens
+                          if t.startswith("zone=")), None)
+        if zone_pick is not None and any(zone_of_action(a)
+                                         for a in matches):
+            tail_tokens = [t for t in tail_tokens
+                           if not t.startswith("zone=")]
+            matches = [a for a in matches if zone_of_action(a) == zone_pick]
+            if not matches:
+                raise VTTError(f"no zone `{zone_pick}` in reach of "
+                               f"`{actor_id}` offers `{requested_name}`.")
+        if len(matches) > 1 and all(zone_of_action(a) for a in matches):
+            raise VTTError(
+                f"`{actor_id}` can use `{requested_name}` from "
+                f"{len(matches)} zones ("
+                + ", ".join(f"`{zone_of_action(a)}`" for a in matches)
+                + f"): name one with `zone=<name>`.")
         if not matches:
             # Only the actions the channel's view may see (V31: the list
             # and the suggestion named actions `!action list` hides).
@@ -38221,6 +38603,12 @@ async def _run_action_dispatch_impl(
             answers.append(tok.split("=", 1)[1])
         else:
             pruned.append(tok)
+    # A zone's action with a zone target (#338) targets its zone when
+    # none is typed.
+    from action import zone_of_action as _zone_of
+    if action.target_type == "zone" and _zone_of(action) \
+            and (not pruned or "=" in pruned[0]):
+        pruned = [_zone_of(action)] + pruned
     # Parse the target tokens off the front, then args off the rest.
     sel_notes: List[str] = []
     try:
@@ -38237,6 +38625,7 @@ async def _run_action_dispatch_impl(
         target_value, remaining = parse_target(
             action.target_type, pruned, m, actor_id, missing=missing,
             missing_corpse=missing_corpse, map_of=map_of,
+            missing_zone=lambda z: _query_zone(ctx, m, z),
             directions=action.direction_target,
             select=_target_selector(ctx, m, sel_notes),
         )
@@ -38343,8 +38732,9 @@ async def _run_action_dispatch_impl(
             f"❌ action `{action.name}`: {tag}{message}"
         )
     m = mgr.matches.get(m.id, m)
-    line = m.action_used_line(actor_id, action.name,
-                              tout.get("target", target_value))
+    from action import zone_targets
+    line = m.action_used_line(actor_id, action.name, zone_targets(
+        action.target_type, tout.get("target", target_value), m))
     if line:
         return await ctx.send(line)
 

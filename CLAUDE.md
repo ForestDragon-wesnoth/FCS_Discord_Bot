@@ -2796,6 +2796,38 @@ hardcodes**.
   filter keeps the rolls of units (or corpses) the channel's view sees
   (`join_dice_rolls`, `_dice_roll_shown`), dropping a line left with none.
   The actor's own rolls stay, one per target its body hit.
+- **Zone targets** (#311, user design, 1410): target types `zone` /
+  `zone_list` take zone names (`parse_target(missing_zone=)`, the view
+  through `vtt_commands._query_zone`, a hidden zone in the two-sided
+  wording; `coerce_target` for use_action). The runner binds each as an
+  `action.ZoneTarget` (`zone_targets`): a `str` subclass (so zone
+  functions and store names take it, a var stores it as text through
+  `store_value`, deep copies keep the match reference) with `.name`,
+  `.cells`, `.map`, `.def`, `.owner` read live. target_requires /
+  refuses_tags read the zone's tags (`_target_tag_lines` kind `zone`),
+  target_condition binds it by attribute, the actor turns toward the
+  zone's cell nearest its body, the action-used line and say_format print
+  the name; immunity doesn't apply.
+- **Zone-granted actions** (#338, user design, 1411): a zone's or
+  definition's `actions` (`ZONE_ACTION_FIELDS`, `zone_action_fields`,
+  persisted with the zone and in `normalize_zone_def`; `Match.zone_actions`
+  merges the definition's, live, under the zone's own by name),
+  `action_reach` (Chebyshev from any body cell to any zone cell, default
+  `ZONE_ACTION_REACH_DEFAULT` 1; an action's own `reach` wins) and
+  `action_tags`. `discover_actions` adds `zone_actions_offered`: each zone
+  on the unit's map holding actions (`zones_with_actions`) whose view the
+  unit's body team sees, for a living unit that isn't a glued part or a
+  hidden rider; container `zone:<name>` (`ZONE_SOURCE_PREFIX`,
+  `zone_of_action`). `source` is `ZoneSourceProxy` (the zone's data,
+  written through `store_write`, so store clamps apply), `source_zone`
+  names it (an `_ACTION_BINDING_NAMES` entry), a `zone` target defaults to
+  it. `action_value` / `action_write` keep the action's data in the
+  zone's data under `action_data.<action>`; `start_cooldown` records
+  `cooldown_user`, and `tick_cooldowns` counts a zone action down on that
+  unit's turns. `!action <u> <a> zone=<name>` picks among zones in reach
+  (two refused, naming them). `!zone action <name> list | remove | reach |
+  tags | <action> <field> <value>` (`_zone_action_edit`), `!zone def
+  action`, `!system zone action`. Reactions held by zones aren't offered.
 - **Rider actions:** a rider gets its slot's actions plus the vehicle's
   actions whose `allowed_slots` list its slot; `mount_action_actor` decides
   who is `source`; `vehicle` / `rider` / `slot` are always bound.
@@ -5725,6 +5757,18 @@ dump` is the raw data for the GM.
   `private_var_host_reminder` (default on), at most once per
   `private_var_reminder_cooldown` minutes (10) per host and channel
   (runtime, wall clock: a reply, never match state).
+  **Zone and tile descriptions** (#526, user design, 1412): `!zone info
+  <name>`, `!tile info <x> <y>` and `!map cell <x> <y>` describe for
+  everyone (`_zone_description`, `_tile_description`,
+  `_map_cell_described`); a host adds `full` for the raw form (on `!map
+  cell` an elevated word; `for=` / `dir=` keep the block report). Rules
+  `zone_description_format` / `tile_description_format` (placeholders
+  name, description, tags, actions, owner, def, cells, data; a tile's
+  name / description read its own data, then its template's or the
+  ground's) and `zone|tile_description_shown_data` /
+  `_hidden_data` (`_description_data`: paths, `*.<key>`; `__` keys and
+  `actions` never show; the default hides hooks, look and bookkeeping
+  keys). The data goes through `reader_data` first.
   **Private zone and tile data** (#437, 1406): rules `private_zone_data`
   and `private_tile_data` (hosts only) and `team_private_zone_data`
   (hosts and the view of the zone owner's team, `Match.zone_data_team`),

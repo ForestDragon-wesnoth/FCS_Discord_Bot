@@ -4393,6 +4393,74 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "show."
         ),
     },
+    # #526: what players read about an object (a zone) and the ground (a
+    # tile), as the entity description does for units.
+    "zone_description_format": {
+        "default": ("**{name}**{?description?}: {description}{/?}"
+                    "{?tags?} ({tags}){/?}{?actions?}\\nActions: "
+                    "{actions}{/?}{?data?}\\n{data}{/?}"),
+        "schema": {"type": "str"},
+        "desc": (
+            "#526: how `!zone info <name>` (and each zone of `!map cell`) "
+            "reads, for everyone; a host adds `full` for the raw form. "
+            "Placeholders: {name} (the zone's `name` data, else its name), "
+            "{id} (its name), {description} (its `description` data, "
+            "else its definition's), {tags}, {actions} (the actions it "
+            "grants, #338), {owner}, {def}, {cells} (how many), {data} "
+            "(its data as an indented list, the private paths, #437, and "
+            "zone_description_hidden_data left out). `{?key?}...{/?}` "
+            "prints its inside only when the key holds something."
+        ),
+    },
+    "tile_description_format": {
+        "default": ("**{name}** ({x},{y}){?description?}: {description}"
+                    "{/?}{?tags?} ({tags}){/?}{?data?}\\n{data}{/?}"),
+        "schema": {"type": "str"},
+        "desc": (
+            "#526: how `!tile info <x> <y>` (and the tile of `!map cell`) "
+            "reads, for everyone; a host adds `full` for the raw form. "
+            "Placeholders: {name} (the tile's `name` data, else its "
+            "template's, else the template's name, else `ground`), {x}, "
+            "{y}, {template}, {description} (its `description` data, "
+            "else its template's), {tags}, {data} (its data as an indented "
+            "list, without private paths and tile_description_hidden_data)."
+        ),
+    },
+    "zone_description_shown_data": {
+        "default": "",
+        "schema": {"type": "str"},
+        "desc": (
+            "#526: a whitelist for a zone description's {data}: comma-"
+            "separated data paths; empty = every path. "
+            "zone_description_hidden_data still applies inside them."
+        ),
+    },
+    "zone_description_hidden_data": {
+        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
+        "schema": {"type": "str"},
+        "desc": (
+            "#526: a blacklist for a zone description's {data}: a path "
+            "hides it and what lies under it, `*.<key>` that key at any "
+            "depth. `__` keys never show; the default hides the look, "
+            "mechanics and bookkeeping keys."
+        ),
+    },
+    "tile_description_shown_data": {
+        "default": "",
+        "schema": {"type": "str"},
+        "desc": (
+            "#526: a whitelist for a tile description's {data}, as "
+            "zone_description_shown_data."
+        ),
+    },
+    "tile_description_hidden_data": {
+        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
+        "schema": {"type": "str"},
+        "desc": (
+            "#526: a blacklist for a tile description's {data}, as "
+            "zone_description_hidden_data."
+        ),
+    },
     "entity_description_line_limit": {
         "default": -1,
         "schema": {"type": "int", "min": 1, "max": 1000, "unlimited": True},
@@ -11859,6 +11927,7 @@ def normalize_zone_def(raw: Any) -> Dict[str, Any]:
     if isinstance(raw.get(SPRITE_EFFECTS_KEY), (list, dict)):
         out[SPRITE_EFFECTS_KEY] = copy.deepcopy(raw[SPRITE_EFFECTS_KEY])
     out.update(zone_grant_fields(raw))
+    out.update(zone_action_fields(raw))
     clamps = _store_clamps_from(raw.get("clamps"))
     if clamps:
         out["clamps"] = clamps
@@ -11975,6 +12044,44 @@ def _dict_path_set(d: Dict[str, Any], path: str, value: Any) -> None:
             node[key] = {}
         node = node[key]
     node[keys[-1]] = value
+
+
+# ---- zone-granted actions (#338) ----------------------------------------
+# A zone (or zone definition) may carry `actions` (action name -> action
+# dict, read live from the definition with the zone's own entry winning by
+# name, as hooks), `action_reach` (how many cells from the zone a unit may
+# be to use them, Chebyshev, default 1 = inside or next to it; an action's
+# own `reach` wins) and `action_tags` (tags reaching every action it
+# grants). Each zone keeps the data its actions write (cooldowns,
+# this_action) in its data under ZONE_ACTION_DATA_KEY.<action>.
+ZONE_ACTION_FIELDS: Tuple[str, ...] = ("actions", "action_reach",
+                                       "action_tags")
+ZONE_ACTION_DATA_KEY = "action_data"
+ZONE_ACTION_REACH_DEFAULT = 1
+
+
+def zone_action_fields(raw: Any) -> Dict[str, Any]:
+    """The usable #338 action fields of zone / definition dict `raw`, in
+    their stored shape; malformed ones are dropped."""
+    out: Dict[str, Any] = {}
+    if not isinstance(raw, dict):
+        return out
+    acts = raw.get("actions")
+    if isinstance(acts, dict):
+        kept = {str(k): copy.deepcopy(v) for k, v in acts.items()
+                if isinstance(v, dict)}
+        if kept:
+            out["actions"] = kept
+    reach = raw.get("action_reach")
+    if isinstance(reach, int) and not isinstance(reach, bool) and reach >= 0:
+        out["action_reach"] = reach
+    try:
+        tags = normalize_tags(raw.get("action_tags"))
+    except VTTError:
+        tags = []
+    if tags:
+        out["action_tags"] = tags
+    return out
 
 
 def zone_grant_fields(raw: Any) -> Dict[str, Any]:
@@ -15617,6 +15724,7 @@ class Map:
         if z.get("tags"):
             out["tags"] = list(z["tags"])
         out.update(copy.deepcopy(zone_grant_fields(z)))
+        out.update(zone_action_fields(z))
         # Its owner (#358).
         if isinstance(z.get(ZONE_OWNER_KEY), str) and z[ZONE_OWNER_KEY]:
             out[ZONE_OWNER_KEY] = z[ZONE_OWNER_KEY]
@@ -15669,6 +15777,7 @@ class Map:
         if tags:
             z["tags"] = tags
         z.update(zone_grant_fields(zdef))
+        z.update(zone_action_fields(zdef))
         owner = zdef.get(ZONE_OWNER_KEY)
         if isinstance(owner, str) and owner:
             z[ZONE_OWNER_KEY] = owner
@@ -18017,6 +18126,46 @@ class Match:
                         lst = per.setdefault(sname, [])
                         if src not in lst:
                             lst.append(src)
+
+    def zone_actions(self, name: str) -> Dict[str, Dict[str, Any]]:
+        """The actions zone `name` grants (#338): its definition's, read
+        live, with the zone's own entries winning by name; {} for a zone
+        that grants none (or doesn't exist)."""
+        mp = self.zone_map(name)
+        z = mp.zones.get(name) if mp is not None else None
+        if not isinstance(z, dict):
+            return {}
+        out: Dict[str, Dict[str, Any]] = {}
+        zdef = self.zone_def_dict(z) or {}
+        for src in (zdef, z):
+            acts = src.get("actions")
+            if isinstance(acts, dict):
+                for k, v in acts.items():
+                    if isinstance(v, dict):
+                        out[str(k)] = v
+        return out
+
+    def zone_action_setting(self, name: str, key: str) -> Any:
+        """Zone `name`'s `action_reach` (else ZONE_ACTION_REACH_DEFAULT) or
+        `action_tags` (else []): its own, else its definition's."""
+        mp = self.zone_map(name)
+        z = mp.zones.get(name) if mp is not None else None
+        srcs = (z, self.zone_def_dict(z) or {}) if isinstance(z, dict) else ()
+        for src in srcs:
+            v = src.get(key)
+            if key == "action_reach" and isinstance(v, int) \
+                    and not isinstance(v, bool) and v >= 0:
+                return v
+            if key == "action_tags" and v:
+                return list(v)
+        return ZONE_ACTION_REACH_DEFAULT if key == "action_reach" else []
+
+    def zones_with_actions(self, mp: "Map") -> List[str]:
+        """The zones on `mp` that grant actions (#338), in creation order."""
+        defs = {d for d, dd in self.zone_definitions.items()
+                if isinstance(dd, dict) and dd.get("actions")}
+        return [n for n, z in mp.zones.items() if isinstance(z, dict) and (
+            z.get("actions") or z.get("def") in defs)]
 
     def zone_grant_setting(self, z: Any, key: str) -> Any:
         """Zone dict `z`'s `grant_condition` (None when unset) or
@@ -39362,6 +39511,9 @@ class Match:
             return ""
 
         def one(t: Any) -> Tuple[str, str]:
+            if isinstance(t, str) and hasattr(t, "cells"):
+                # A zone target (#311, action.ZoneTarget): its name.
+                return str(t), str(t)
             if isinstance(t, str):
                 return t, self.say_name(t)
             if hasattr(t, "x") and hasattr(t, "y"):
