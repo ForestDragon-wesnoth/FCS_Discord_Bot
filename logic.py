@@ -4436,7 +4436,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "zone_description_hidden_data": {
-        "default": "name, description, action_data, block, opaque, move_block, expires_in, expires_into, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
+        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
         "schema": {"type": "str"},
         "desc": (
             "#526: a blacklist for a zone description's {data}: a path "
@@ -4454,7 +4454,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "tile_description_hidden_data": {
-        "default": "name, description, action_data, block, opaque, move_block, expires_in, expires_into, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
+        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
         "schema": {"type": "str"},
         "desc": (
             "#526: a blacklist for a tile description's {data}, as "
