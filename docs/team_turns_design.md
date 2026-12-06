@@ -1,7 +1,7 @@
 # Team turns (#143, with #262): design in progress
 
-Status: being settled with the user; nothing is built. §1-§9 were decided
-in chat, §10 lists what is still open (9), §11 what waits for later. Read this
+Status: design settled with the user; nothing is built. §1-§9 were decided
+in chat, §10 lists what is still open, §11 what waits for later. Read this
 whole file before building, and ask before deviating from it.
 
 The mode: a whole side takes its turn at once. Any of its units act in any
@@ -33,6 +33,31 @@ it is" are adjusted or refused (§6).
   schedules work as in unit mode.
 - Proposed when building (confirm then): a side is named by its team in
   lists and replies, a teamless side by its unit's id.
+
+- **Units changing team mid-round** (user call: option C of three). The
+  match records which sides have had their turn this round (side order,
+  §2) and which units have. A rule (working name `team_switch_turns`):
+  - `once` (default): a unit acts once a round whatever its team. A unit
+    counts as having had its turn once it was on a side when that side's
+    turn began, or joined the side during its turn. Switched to a side
+    still to act after acting, it stays marked as acted there: its typed
+    actions are refused like a done mark and its per-turn effects are
+    skipped. A GM who wants a converted unit to act at once grants it an
+    extra turn (§7, which interrupts).
+  - `side` (Wesnoth): a unit acts whenever its current team's side acts,
+    so one switched to a later side acts again, its per-turn effects run
+    again too.
+  One rule governs acting and per-turn effects together (user call).
+  Either way: a unit switched to a side that already acted waits for the
+  next round; a revive keeps the unit's round memory, a new unit under a
+  freed id starts fresh; a joiner (spawn, summon, revive) on the acting
+  side acts now, on a side still to come acts with it, on a side done
+  this round waits; a new side appearing mid-round is placed by the
+  change policy (`live`: sorted among the sides still to act;
+  `deferred`: as joiners are placed today); a side whose score rises past
+  the acting side under `live` still gets its turn this round; a side
+  emptied during its own turn (all its units dead or switched away) ends
+  that turn by itself.
 
 ## 3. Acting during a side turn
 
@@ -150,12 +175,7 @@ it is" are adjusted or refused (§6).
 
 ## 10. Open questions
 
-- **9. One turn a round per unit** (user: discuss in detail during the
-  build). The problem: a unit that switches to a team that hasn't acted
-  this round would act twice. Proposed: `round_acted` keeps recording
-  units, and a unit that acted with one side doesn't act with another the
-  same round; a unit joining (spawn, revive) during its own side's turn
-  acts at once.
+Nothing open; questions raised while building go here.
 
 ## 11. Later
 
