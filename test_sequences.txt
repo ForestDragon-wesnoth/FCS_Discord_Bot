@@ -55267,3 +55267,89 @@ extra_turn false. A mage's extra turn interrupting red's ends with
 starts blue's. Back under turn_mode unit, every unit having had its turn
 this round, `!turn next` opens round 2 at the hero.
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1428 — Team turns: done marks, usable_actions, unit_done_condition and side_auto_end (a 2x2 ogre whose only action is free)
+-----------------------------------------------------------------------------------------------------------------------------------
+
+!match new td TD 10 8
+!match use td
+!system set default turn_mode team
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!ent set_var hero kit.actions.jab.target none
+!ent set_var hero kit.actions.jab.body "say('jab')"
+!ent set_var hero kit.actions.jab.cooldown 1
+!ent set_var hero kit.actions.wave.target none
+!ent set_var hero kit.actions.wave.body "say('wave')"
+!ent set_var hero kit.actions.wave.tags free
+!ent set_var mage kit.actions.bolt.target none
+!ent set_var mage kit.actions.bolt.body "end_turn(self)"
+!ent set_var ogre kit.actions.wave.target none
+!ent set_var ogre kit.actions.wave.body "say('ogre waves')"
+!ent set_var ogre kit.actions.wave.tags free
+!system set default unit_done_condition "len(usable_actions(self, tag='not free')) == 0"
+!turn next
+?? It is now **blue**'s turn
+!assert "sorted(usable_actions('hero')) == ['jab', 'wave'] and usable_actions('hero', tag='not free') == ['jab']"
+!assert "not unit_done('hero') and unit_done('ogre')"
+!turn done $(get(side_units(), 0))
+?? `hero` is done for this turn
+!turn done hero off
+!turn done $(end_turn('mage'))
+?? end_turn
+!assert "not unit_done('mage') and not unit_done('hero')"
+!action hero jab
+?? jab
+!assert "usable_actions('hero') == ['wave'] and unit_done('hero')"
+!action hero wave
+?? wave
+!turn done hero
+?? done for this turn
+!action hero wave
+?? is done for this turn
+!turn
+?? `hero` **Hero** (initiative 15) — done
+!turn done hero off
+!action hero wave
+?? wave
+!action mage bolt
+!assert "unit_done('mage')"
+!action mage bolt
+?? is done for this turn
+!system set default side_auto_end true
+?? side_auto_end: every unit of `blue` is done.
+?? side_auto_end: every unit of `red` is done.
+?? — Round 2 —
+?? It is now **blue**'s turn
+!system set default unit_done_condition ""
+!turn done hero
+?! side_auto_end
+!action mage bolt
+?? side_auto_end: every unit of `blue` is done.
+?? It is now **red**'s turn
+!action ogre wave
+?! side_auto_end
+!turn done ogre
+?? side_auto_end: every unit of `red` is done.
+?? — Round 3 —
+?? It is now **blue**'s turn
+
+Expected: side_units() reads in `$()` (the hero, first of blue); a
+`$()` calling end_turn() is refused and marks nobody. usable_actions
+lists what a unit could start now, without a target: the hero's jab and wave, only the jab under `tag='not free'`.
+With unit_done_condition "nothing left but free actions" the hero isn't
+done and the 2x2 ogre (only a free wave) is. Once the jab is used its
+cooldown takes it off the list and the hero reads done; the condition
+only describes, so the hero still waves. `!turn done hero` marks it: its
+typed actions are refused (the `!turn` listing says done) until `!turn
+done hero off`. The mage's bolt calls end_turn(self), marking the mage
+done. Turning side_auto_end on passes blue's turn at once (every unit
+done), and red's (the ogre is done by the condition), into round 2. With
+the condition emptied, blue passes when the hero is marked and the mage's
+bolt marks the mage; red waits until `!turn done ogre`, then round 3
+begins.
+HARNESS-ALLOWS-ERRORS

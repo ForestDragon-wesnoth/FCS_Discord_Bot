@@ -3297,6 +3297,10 @@ async def _run_action_impl(
             if ot_msg is not None:
                 return _finish_action_fail(ActionFail(ot_msg,
                                                       reason="own_turn"))
+            # Team turns: a unit marked done for the side's turn.
+            dn_msg = done_refusal(match, action, actor_id)
+            if dn_msg is not None:
+                return _finish_action_fail(ActionFail(dn_msg, reason="done"))
 
     # Statuses that forbid the action, or make its targets immune (#234),
     # before the body runs; an immune unit in a list target is dropped.
@@ -4109,6 +4113,60 @@ def _target_tag_lines(action: Action, actor_id: str, tid: str,
         if err:
             text += f" (its `{key}` doesn't parse: {err})"
         out.append(text)
+    return out
+
+
+def done_refusal(match: "Match", action: Action,
+                 actor_id: str) -> Optional[str]:
+    """Team turns: the refusal of an action typed for a unit marked done
+    for the side's turn (action_done_message_format), or None."""
+    if not match.done_marked(actor_id):
+        return None
+    fmt = str(match.rules.get("action_done_message_format") or "") \
+        or RULES_REGISTRY["action_done_message_format"]["default"]
+    fixed = {"actor": actor_id, "action": action.name}
+    return match._MSG_FMT_RE.sub(
+        lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+
+
+def usable_actions(match: "Match", eid: str,
+                   tag: Any = None) -> List[str]:
+    """The names of the actions unit `eid` could start now, judged without
+    a target (team turns, docs/team_turns_design.md §3): not a body-less
+    reaction, matching `tag` (a tag filter) when given, and passing what a
+    use checks before its target: a done mark, the cooldown, the own-turn
+    check, its condition (no target, no args), the statuses forbidding it
+    and the actor tag filters. A suppressed status's actions aren't
+    discovered. Targets and range aren't judged (they live in the GM's
+    target_condition)."""
+    from logic import tag_filter_matches, ACTION_FORBID_FIELDS
+    e = match.entities.get(eid)
+    if e is None or match.done_marked(eid):
+        return []
+    out: List[str] = []
+    for name, acts in discover_actions(e, match.rules).items():
+        for act in acts:
+            if not act.body:
+                continue
+            if tag is not None and not tag_filter_matches(act.tags, tag):
+                continue
+            if cooldown_refusal(match, act, eid) is not None:
+                continue
+            if own_turn_refusal(match, act, eid) is not None:
+                continue
+            if act.condition:
+                ok, _err = action_condition_ok(act, eid, match)
+                if not ok:
+                    continue
+            if match.action_restrictions(
+                    ACTION_FORBID_FIELDS, match.action_forbid_units(eid),
+                    act.name, act.tags, eid):
+                continue
+            if actor_tag_lines(act, eid, match):
+                continue
+            if name not in out:
+                out.append(name)
+            break
     return out
 
 

@@ -3995,8 +3995,9 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # in the round's turn order. For cadence checks ('every N rounds',
     # 'first turn of the round') and round-measured cooldowns.
     "round_number", "turn_index", "turns_elapsed", "next_turns",
-    # Team turns (turn_mode team): the team whose side acts, its units.
-    "current_team", "side_units",
+    # Team turns (turn_mode team): the team whose side acts, its units,
+    # done units, the actions a unit could start now.
+    "current_team", "side_units", "unit_done", "usable_actions",
     # Extra turns (#224): grant_turn / clear_extra_turns change the queue,
     # extra_turn_queue reads it.
     "grant_turn", "clear_extra_turns", "extra_turn_queue",
@@ -4215,7 +4216,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
 # never silently expose a function in $() args. When unsure, classify a
 # function as MUTATING (leave it out of this set).
 ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
-    "current_team", "side_units",
+    "current_team", "side_units", "unit_done", "usable_actions",
     "sprite_effects_of",
     "actions_used", "actions_used_list", "action_get", "action_var_path",
     "passive_get",
@@ -4571,7 +4572,7 @@ _HOF_FUNCS: "frozenset[str]" = frozenset({"map_with", "filter_with", "sort_by"})
 # (cells_in_*). The for-loop target shape must match: a single Name for
 # the id case, a 2-tuple of Names for the coord case.
 _LOOPABLE_FUNCS: "frozenset[str]" = frozenset({
-    "side_units",
+    "side_units", "usable_actions",
     "maps", "map_var_keys", "inner_maps",
     "template_names", "schedules_of", "map_with", "filter_with", "sort_by",
     "prefab_names", "size_categories", "next_turns", "extra_turn_queue",
@@ -11953,6 +11954,27 @@ class FormulaEngine:
                 else []
         ns["side_units"] = _side_units
 
+        def _unit_done(eid_t: Any) -> bool:
+            """unit_done(eid): under turn_mode team, whether the unit is
+            done for the side's turn: marked done (`!turn done`,
+            end_turn(eid)) or meeting unit_done_condition (its
+            `__done_condition`)."""
+            eid, _e = _resolve_entity(eid_t, "unit_done")
+            return bool(match.unit_done(eid))
+        ns["unit_done"] = _unit_done
+
+        def _usable_actions(eid_t: Any, tag: Any = None) -> List[str]:
+            """usable_actions(eid, tag=None): the names of the actions the
+            unit could start now, judged without a target (its condition,
+            cooldown, the own-turn check, forbidding statuses, actor tag
+            filters, a done mark); `tag` a tag filter. A done condition
+            "nothing left but free actions":
+            `len(usable_actions(self, tag='not free')) == 0`. Loopable."""
+            from action import usable_actions as _ua
+            eid, _e = _resolve_entity(eid_t, "usable_actions")
+            return _ua(match, eid, tag)
+        ns["usable_actions"] = _usable_actions
+
         def _own_turns(eid_t: Any, acted: Any = False) -> int:
             """own_turns(eid, acted=False): how many turns the unit has
             begun in this match, extra turns included, under rounds and ATB
@@ -12261,8 +12283,8 @@ class FormulaEngine:
             return act.full_path
         ns["action_var_path"] = _action_var_path
 
-        def _end_turn() -> bool:
-            """end_turn(): the turn under way passes (as `!turn next`) once
+        def _end_turn(eid_t: Any = None) -> bool:
+            """end_turn(eid=None): the turn under way passes (as `!turn next`) once
             the outermost action running now and its reaction exchange have
             resolved; outside an action (a passive, a watcher, `!eval`), at
             the end of the command. A reaction window still waiting keeps
@@ -12270,7 +12292,17 @@ class FormulaEngine:
             when the action fails (its rollback drops the request). An
             extra turn under way is the turn that passes. Ending only the
             acting unit's turn: `if current_id() == self: end_turn()`.
-            Returns True."""
+            Under turn_mode team, end_turn(<unit>) marks that unit done for
+            the side's turn (as `!turn done`; its typed actions are refused
+            until the turn ends) and the side's turn goes on. Returns
+            True."""
+            if eid_t is not None:
+                eid, _e = _resolve_entity(eid_t, "end_turn")
+                try:
+                    match.mark_done(eid)
+                except VTTError as ex:
+                    raise FormulaError(str(ex))
+                return True
             match.end_turn_pending = True
             return True
         ns["end_turn"] = _end_turn

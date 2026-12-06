@@ -3476,6 +3476,39 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "another side this round)."
         ),
     },
+    "unit_done_condition": {
+        "default": "",
+        "schema": {"type": "str", "formula": "expression"},
+        "desc": (
+            "Under turn_mode team: an expression (self = a unit taking the "
+            "side's turn) saying the unit is done for the turn, e.g. "
+            "`len(usable_actions(self, tag='not free')) == 0`. It only "
+            "describes: `!turn` and unit_done() show the unit done, and "
+            "side_auto_end counts it, but it refuses nothing. A unit's "
+            "`__done_condition` var replaces it for that unit. Empty = no "
+            "unit is done by itself (`!turn done <unit>` marks one)."
+        ),
+    },
+    "side_auto_end": {
+        "default": False,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Under turn_mode team: the side's turn passes by itself (as "
+            "`!turn next`) once every unit taking it is done (marked with "
+            "`!turn done` / end_turn(<unit>), held by a skips_turn status, "
+            "or meeting unit_done_condition), read after each command. The "
+            "conditions read share the owner limit done_condition_checks."
+        ),
+    },
+    "action_done_message_format": {
+        "default": "❌ `{actor}` is done for this turn (`!turn done "
+                   "{actor} off` takes it back).",
+        "schema": {"type": "str"},
+        "desc": (
+            "Under turn_mode team: the refusal of an action typed for a "
+            "unit marked done for the side's turn ({actor}, {action})."
+        ),
+    },
     "side_start_message_format": {
         "default": "It is now **{team}**'s turn",
         "schema": {"type": "str"},
@@ -12800,6 +12833,12 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
                 "all its runs together (100 runs of 20 steps = 2000); runs "
                 "past it are left out with a warning.",
     },
+    "done_condition_checks": {
+        "default": 2000, "min": 1, "max": 1000000,
+        "desc": "How many unit_done_condition readings side_auto_end may "
+                "make after one command (~1 ms each); past it the side's "
+                "turn doesn't pass that command.",
+    },
     "watcher_unit_checks": {
         "default": 2000, "min": 1, "max": 1000000,
         "desc": "How many per-unit watcher readings one poll may make, a "
@@ -17145,6 +17184,9 @@ class Match:
     # under way (`grant_turn('team:<t>')`). Serialized and undo state.
     suspended_side: Dict[str, Any] = field(default_factory=dict)
     extra_side: str = ""
+    # The units marked done for the side's turn (`!turn done`,
+    # end_turn(<unit>)): their typed actions are refused until it ends.
+    side_done: List[str] = field(default_factory=list)
     # Reactions (#36, docs/damage_reactions_design.md): the exchange stack
     # (actions resolving their reactions; the top one's window is open, one
     # below paused at a react point; reactions.py), the queue of actions a
@@ -27315,6 +27357,7 @@ class Match:
         elif key not in self.round_sides:
             self.round_sides.append(key)
         self.side_units = list(units)
+        self.side_done = []
         self.side_skipped = [
             u for u in units if u in self.entities
             and self._skipping_statuses(self.entities[u])
@@ -27386,7 +27429,81 @@ class Match:
         self.side_key = ""
         self.side_units = []
         self.side_skipped = []
+        self.side_done = []
         self.extra_side = ""
+
+    def mark_done(self, eid: str, on: bool = True) -> None:
+        """`!turn done <unit> [off]` / end_turn(<unit>): unit `eid`, taking
+        the side's turn, is done for it (its typed actions are refused
+        until the turn ends), or no longer."""
+        if not self._team_turns():
+            raise VTTError("A done mark needs turn_mode team (end_turn() "
+                           "without a unit passes the turn).")
+        if eid not in self.turn_units():
+            raise VTTError(f"`{eid}` isn't taking the turn under way: only "
+                           f"a unit taking the side's turn is marked done.")
+        if on and eid not in self.side_done:
+            self.side_done.append(eid)
+        elif not on:
+            self.side_done = [u for u in self.side_done if u != eid]
+
+    def done_marked(self, eid: str) -> bool:
+        """Whether unit `eid` (or the body it belongs to) is marked done
+        for the side's turn under way."""
+        if not self.side_done or not self._team_turns():
+            return False
+        e = self.entities.get(eid)
+        if e is None:
+            return eid in self.side_done
+        return eid in self.side_done or self.body_root(e).id in self.side_done
+
+    def _done_condition(self, e: "Entity") -> str:
+        own = e.vars.get("__done_condition")
+        if isinstance(own, str):
+            return own.strip()
+        return str(self.rules.get("unit_done_condition", "") or "").strip()
+
+    def unit_done(self, eid: str) -> bool:
+        """Whether unit `eid` is done for the side's turn: marked done, or
+        meeting unit_done_condition (its `__done_condition`); a failing
+        condition reads not done."""
+        if self.done_marked(eid):
+            return True
+        e = self.entities.get(eid)
+        if e is None:
+            return False
+        src = self._done_condition(e)
+        if not src:
+            return False
+        fast = _simple_var_test(src, e)
+        if fast is not None:
+            return bool(fast)
+        from formula import FormulaEngine, EvalCtx, FormulaError
+        try:
+            return bool(FormulaEngine(self).eval_expression(
+                src, EvalCtx(this=self.current_entity_id(), target=eid)))
+        except (FormulaError, VTTError):
+            return False
+
+    def side_all_done(self) -> bool:
+        """side_auto_end: whether every unit taking the side's turn is done
+        (marked, skipped or meeting its done condition), the condition
+        readings counted against the owner limit done_condition_checks
+        (past it: not done)."""
+        units = [u for u in self.side_units if u in self.entities]
+        if not units:
+            return False
+        budget = owner_limit("done_condition_checks")
+        skipped = set(self.side_skipped)
+        for u in units:
+            if u in skipped or self.done_marked(u):
+                continue
+            if not self._done_condition(self.entities[u]):
+                return False
+            budget -= 1
+            if budget < 0 or not self.unit_done(u):
+                return False
+        return True
 
     def interrupt_for_extra_turn(self) -> List[str]:
         """Team turns (user call): queued extra turns interrupt the side
@@ -27401,10 +27518,12 @@ class Match:
             return log
         self.suspended_side = {"key": self.side_key,
                                "units": list(self.side_units),
-                               "skipped": list(self.side_skipped)}
+                               "skipped": list(self.side_skipped),
+                               "done": list(self.side_done)}
         self.side_key = ""
         self.side_units = []
         self.side_skipped = []
+        self.side_done = []
         if self._start_extra_turn(log) is None:
             self._resume_side(log)
             return log
@@ -27423,6 +27542,8 @@ class Match:
                            if u in self.entities]
         self.side_skipped = [u for u in ss.get("skipped") or []
                              if u in self.side_units]
+        self.side_done = [u for u in ss.get("done") or []
+                          if u in self.side_units]
         members = self.side_members(self.side_key)
         if members:
             self.active_index = self.turn_order.index(members[0])
@@ -37513,6 +37634,7 @@ class Match:
             "round_side_order": list(self.round_side_order),
             "suspended_side": jcopy(self.suspended_side),
             "extra_side": self.extra_side,
+            "side_done": list(self.side_done),
             "reaction_stack": jcopy(self.reaction_stack),
             "reaction_queue": jcopy(self.reaction_queue),
             "reaction_seq": self.reaction_seq,
@@ -37751,7 +37873,7 @@ class Match:
         xs = d.get("extra_side")
         m.extra_side = xs if isinstance(xs, str) else ""
         for key in ("side_units", "side_skipped", "round_sides",
-                    "round_side_order"):
+                    "round_side_order", "side_done"):
             v = d.get(key)
             setattr(m, key, [str(x) for x in v if isinstance(x, str)]
                     if isinstance(v, list) else [])

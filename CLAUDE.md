@@ -537,7 +537,8 @@ back, load the schema with `ToolSearch` before calling
   which meet at `incoming`. Read it whole before touching
   either.
 - **`docs/team_turns_design.md`**: the agreed design for team turns
-  (#143, with #262); not built yet. Read it whole before building.
+  (#143, with #262; built, §7.3 "Team turns"); its §11 variants are idea
+  #631.
 - **`docs/tags_design.md`**: the agreed design for widening tags (#260):
   one filter rule, unit / corpse / container / team / map / library tags,
   the vocabulary (built, §7.20).
@@ -2220,8 +2221,8 @@ hardcodes**.
   dormant round logic. A transform keeps the bar (`transform_keep_vars`
   defaults to `@atb_charge`, §7.11).
   Prims `atb_threshold()` / `atb_rate(eid)` (524-527).
-- **Team turns** (`turn_mode team`, `docs/team_turns_design.md`, steps
-  1-4 built, 1422-1427): a side is a team (units by their body root's
+- **Team turns** (`turn_mode team`, `docs/team_turns_design.md`, built,
+  1422-1428; variants: idea #631): a side is a team (units by their body root's
   team, `Match.side_of`: `t:<team>`, `u:<id>` for a teamless unit, a side
   of its own). The turn order stays a unit list sorted with team grouping
   (`none` reads as highest_per_team; `team_turn_order` names sides that go
@@ -2264,7 +2265,21 @@ hardcodes**.
   count in turns_elapsed). `in_extra_turn()` feeds the `extra_turn`
   binding and the tick filter. `!turn set` ends a waiting side too. A
   turn_mode change into or out of team clears the side state
-  (`apply_system_rules`).
+  (`apply_system_rules`). Step 5: `side_done` (saved, undo; cleared at a
+  side's start and end, kept across an interruption) holds the units
+  marked done (`!turn done <unit> [off]`, `end_turn(<unit>)`,
+  `Match.mark_done`): `action.done_refusal` refuses their typed actions
+  (reason `done`, `action_done_message_format`; a part of a done body
+  too). `unit_done_condition` (rule; a unit's `__done_condition`) only
+  describes: `Match.unit_done` / unit_done(), `!turn` marks it.
+  `usable_actions(eid, tag=)` (`action.usable_actions`): the actions a
+  unit could start now judged without a target (done mark, cooldown,
+  own-turn check, condition, forbids, actor tags). `side_auto_end`
+  (default off): `_settle_end_turn` passes the side (`⏭ side_auto_end:`)
+  once `Match.side_all_done` (skipped and marked units count; condition
+  readings capped by the owner limit `done_condition_checks`), chained up
+  to the order's length per command; never during an extra turn or an
+  interruption.
 - **`Match.turns_elapsed`**: serialized count of turn boundaries in both
   models (`_begin_turn`); `turns_elapsed()`; the clock for ATB-safe expiry
   (reveals record which clock they used) (566-567).

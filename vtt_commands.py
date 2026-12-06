@@ -2347,14 +2347,28 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager) -> None:
     turn order (and once more) per command, then a ⚠️ drops the rest."""
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
-    if m is None or not m.end_turn_pending \
+    auto = _side_auto_end_due(m)
+    if m is None or not (m.end_turn_pending or auto) \
             or getattr(m, "_action_depth", 0) > 0 \
             or m.reaction_stack or m.reaction_queue:
         await _settle_extra_turns(ctx, m)
         return
     bound = len(m.turn_order) + 1
     passes = 0
-    while m.end_turn_pending:
+    while m.end_turn_pending or auto:
+        if auto and not m.end_turn_pending:
+            # side_auto_end: every unit taking the side's turn is done.
+            if passes >= bound:
+                return
+            passes += 1
+            await ctx.send(f"⏭ side_auto_end: every unit of "
+                           f"`{m.side_label(m.side_key)}` is done.\n"
+                           + _turn_next_text(ctx, m))
+            m = mgr.matches.get(mid)
+            if m is None or m.reaction_stack or m.reaction_queue:
+                return
+            auto = _side_auto_end_due(m)
+            continue
         if passes >= bound:
             m.end_turn_pending = False
             await ctx.send(f"⚠️ end_turn() asked again while the turn "
@@ -2367,7 +2381,17 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager) -> None:
         m = mgr.matches.get(mid)
         if m is None or m.reaction_stack or m.reaction_queue:
             return
+        auto = _side_auto_end_due(m)
     await _settle_extra_turns(ctx, m)
+
+
+def _side_auto_end_due(m: Optional[Match]) -> bool:
+    """side_auto_end (team turns): every unit taking the side's regular
+    turn is done; never during an extra turn or an interruption."""
+    return bool(m is not None and m._team_turns()
+                and m.rules.get("side_auto_end") and m.side_key
+                and m.extra_turn is None and not m.extra_side
+                and not m.suspended_side and m.side_all_done())
 
 
 async def _settle_extra_turns(ctx: ReplyContext, m: Optional[Match]) -> None:
@@ -18876,6 +18900,9 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 tag = ""
                 if key == m.side_key and u in m.side_skipped:
                     tag = " — skipped"
+                elif key == m.side_key and u in m.side_units \
+                        and m.unit_done(u):
+                    tag = " — done"
                 elif key == m.side_key and u not in m.side_units:
                     tag = " — sits this turn out"
                 lines.append(f"     `{u}` **{m.entity_display_name(e, pov)}**"
@@ -18988,6 +19015,18 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send("\n".join(lines))
     if sub == "grant":
         return await ctx.send(_turn_grant(ctx, m, args[1:]))
+    if sub == "done":
+        # Team turns: a unit is done for the side's turn (or no longer).
+        if len(args) < 2:
+            raise VTTError("Usage: `!turn done <unit> [off]`.")
+        _check_tail(args, 3, ("off",), "!turn done <unit> [off]")
+        eid = _resolve_eid(m, args[1])
+        off = len(args) > 2 and str(args[2]).lower() == "off"
+        m.mark_done(eid, on=not off)
+        return await ctx.send(
+            f"`{eid}` is no longer done for this turn." if off else
+            f"✅ `{eid}` is done for this turn: its typed actions are "
+            f"refused until the side's turn ends.")
     if sub == "roll":
         # #59: new initiatives from the initiative_roll_formula rule, for
         # the units a `!find` selector picks (default: the turn order).
@@ -19161,6 +19200,16 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
 
 
 #annonate subcommands next to the command itself:
+registry.annotate_sub(
+    "turn", "done",
+    usage="!turn done <id> [off]",
+    desc=("Under turn_mode team: unit <id>, taking the side's turn, is done "
+          "for it: its typed actions are refused until the turn ends "
+          "(`off` takes the mark back). end_turn(<id>) marks it from a "
+          "formula. Done units show in `!turn`; side_auto_end passes the "
+          "turn once every unit is done (a unit_done_condition counts "
+          "too)."),
+)
 registry.annotate_sub(
     "turn", "next",
     usage="!turn next",
@@ -25595,6 +25644,7 @@ _DIFF_SKIP_KEYS = frozenset({
     "rng_seed", "rng_pos", "round_acted", "turn_order_dirty",
     "extra_turns", "extra_turn", "side_key", "side_units", "side_skipped",
     "round_sides", "round_side_order", "suspended_side", "extra_side",
+    "side_done",
 })
 
 
