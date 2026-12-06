@@ -2481,7 +2481,7 @@ def reactions_used(m: Any, eid: str, since: str = "own_turn",
     if since not in SINCE_WORDS:
         raise VTTError(f"reactions_used(since=): one of "
                        f"{', '.join(SINCE_WORDS)}, not {since!r}.")
-    if since == "round" and bool(m.rules.get("atb_enabled", False)):
+    if since == "round" and (m.rules.get("turn_mode") == "atb"):
         raise VTTError("reactions_used(since='round'): ATB has no rounds; "
                        "use 'turn', 'own_turn' or 'ever'.")
     if since == "action" and m.reaction_exchange is None \

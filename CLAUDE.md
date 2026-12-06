@@ -537,7 +537,8 @@ back, load the schema with `ToolSearch` before calling
   which meet at `incoming`. Read it whole before touching
   either.
 - **`docs/team_turns_design.md`**: the agreed design for team turns
-  (#143, with #262); not built yet. Read it whole before building.
+  (#143, with #262; built, §7.3 "Team turns"); its §11 variants are idea
+  #631.
 - **`docs/tags_design.md`**: the agreed design for widening tags (#260):
   one filter rule, unit / corpse / container / team / map / library tags,
   the vocabulary (built, §7.20).
@@ -983,7 +984,11 @@ conditions and what a `!func` they call would write are refused there.
 `_MATCH_FUNC_NAMES` (match-bound), `HOOK_CONTEXT_NAMES` (bindings a fire site
 supplies in EvalCtx.extras: actor, target, args, changed_key, pov_team,
 tile_x, corpse_id, vehicle, slot, skip_status, event_name, ...),
-`_ENTITY_TOKEN_NAMES` (self / this / current, and `parent` for a body part),
+`_ENTITY_TOKEN_NAMES` (self / this / current, and `parent` for a body part;
+`this` / `current` are the unit whose turn it is, `self` the unit the
+formula is about, never falling back to the turn unit: unbound in a
+tile's or zone's time hook, a targetless event's handlers and a plain
+`!eval`, and `parent` is `self`'s body only, 1422),
 `known_funcs` (the match's `!func`s), `known_params` (loop variables, and
 the locals of every program).
 
@@ -1861,12 +1866,13 @@ hardcodes**.
   tiles and a transform stay quiet.
 - **Event bus:** `emit(name, payload, target, zone=None)` / `!emit ...
   [zone=<zone>]`. Global handlers
-  fire ONCE (self = target, else the current unit); a directed event also
+  fire ONCE (self = target, else unbound: `self` never falls back to the
+  turn unit, `this` is that unit, 1422); a directed event also
   fires the target's team + own handlers. Zones answer too (#438, 1407):
   a zone's or its definition's `event:<name>` hook (`is_zone_hook`,
   `!zone hook` / `!zone def hook`) fires once per emit after the
   passives, maps in order and zones in creation order (a zone deleted
-  meanwhile skipped), self = the target else the current unit,
+  meanwhile skipped), self = the target else unbound,
   `zone_name` / `event_name` bound (`_fire_zone_hook(extra=)`); `zone=`
   fires that zone alone. Payload via `event_get` /
   `event_has`; `event_name` binding; `event_recursion_limit`.
@@ -2206,7 +2212,7 @@ hardcodes**.
   whole number keeps the old value with a ⚠️ tagged as about the unit.
   `initiative_reroll_each_round` rolls every unit in the order before
   round 1 and after each wrap, then re-sorts (`_round_initiative_reroll`).
-- **ATB** (`atb_enabled`, system-wide): no rounds; each turn goes to the unit
+- **ATB** (`turn_mode atb`, system-wide; `turn_mode` unit / atb replaced the `atb_enabled` switch): no rounds; each turn goes to the unit
   whose charge bar (`atb_charge_var`, rate `atb_charge_formula`) fills
   soonest (ties: higher rate, then id; rate ≤ 0 can't act); reset via
   `atb_reset_formula` (default subtract `atb_threshold`). A skipped unit's
@@ -2215,6 +2221,65 @@ hardcodes**.
   dormant round logic. A transform keeps the bar (`transform_keep_vars`
   defaults to `@atb_charge`, §7.11).
   Prims `atb_threshold()` / `atb_rate(eid)` (524-527).
+- **Team turns** (`turn_mode team`, `docs/team_turns_design.md`, built,
+  1422-1428; variants: idea #631): a side is a team (units by their body root's
+  team, `Match.side_of`: `t:<team>`, `u:<id>` for a teamless unit, a side
+  of its own). The turn order stays a unit list sorted with team grouping
+  (`none` reads as highest_per_team; `team_turn_order` names sides that go
+  first); `_side_order` reads the sides off it. State (saved, undo):
+  `side_key`, `side_units` (the units taking the side's turn),
+  `side_skipped` (held by skips_turn), `round_sides`, `round_side_order`
+  (`deferred` freezes the side order at the round's start; units always
+  re-sort at once). `_team_next_turn`: `_end_side` (turn_end ticks and
+  cooldowns over the side, tile / zone on_turn_end once, on_turn_end for
+  units not skipped, on_side_end), extra turns, `_start_next_side`
+  (`_next_side_key`, `_wrap_round` shared with `_advance_index`,
+  `_start_side`: on_side_start, scratch reset, on_turn_skipped,
+  on_turn_start, turn_start ticks, tile / zone hooks once, schedules, all
+  step by step across the side in the team's order; a side none of whose
+  units can act passes at once, bounded by skip_all_round_limit). A side
+  turn is one turn (`turns_elapsed`, the autosave; `_note_actor` counts
+  each unit's own turn). `team_switch_turns` once (a unit takes one side
+  turn a round, `round_acted`) / side; `_side_joiners` (from the rebuild)
+  lets a unit joining the acting side act at once; a side emptied in its
+  turn sets `end_turn_pending` (`_leave_turns`). `turn_units()` (fire_status_tick
+  targets, side_units()) is the turn's units in every mode.
+  `current_entity_id()` is None while a side acts; `this` / `current` /
+  current_id() refuse there (`formula._TEAM_THIS_TEXT`). Hooks
+  `on_side_start` / `on_side_end` (global and the side's team passives,
+  `_fire_side_hook`, self unbound); binding `side_team`, functions
+  `current_team()`, `side_units()`. `!turn` lists sides, `!turn set
+  <team|unit>` (`set_side`), `!turn forecast` / next_turns list sides
+  (`_side_forecast`, a side the view sees none of left out), `!turn why`
+  adds `side_why`, `side_start_message_format`. Step 4: `acts_on_turn`
+  (own-turn actions) accepts any unit taking the side's turn but a skipped
+  one (`_acts_with`); turn_index() refuses. Extra turns INTERRUPT the side
+  (user call): `vtt_commands._settle_extra_turns` (from the end_turn()
+  settle point, after each command, no action or exchange running) calls
+  `Match.interrupt_for_extra_turn`: the side waits in `suspended_side`,
+  the queue runs (a unit's extra turn: `this` is the unit again; a
+  `team:<t>` entry, `grant_turn('team:<t>')` / `!turn grant team:<t>`, an
+  extra side turn: `extra_side`, under the extra-turn rules, not the
+  side's turn of the round), and `!turn next` after the last one resumes
+  the side (`_resume_side`: no hooks, no turn boundary; the extra turns
+  count in turns_elapsed). `in_extra_turn()` feeds the `extra_turn`
+  binding and the tick filter. `!turn set` ends a waiting side too. A
+  turn_mode change into or out of team clears the side state
+  (`apply_system_rules`). Step 5: `side_done` (saved, undo; cleared at a
+  side's start and end, kept across an interruption) holds the units
+  marked done (`!turn done <unit> [off]`, `end_turn(<unit>)`,
+  `Match.mark_done`): `action.done_refusal` refuses their typed actions
+  (reason `done`, `action_done_message_format`; a part of a done body
+  too). `unit_done_condition` (rule; a unit's `__done_condition`) only
+  describes: `Match.unit_done` / unit_done(), `!turn` marks it.
+  `usable_actions(eid, tag=)` (`action.usable_actions`): the actions a
+  unit could start now judged without a target (done mark, cooldown,
+  own-turn check, condition, forbids, actor tags). `side_auto_end`
+  (default off): `_settle_end_turn` passes the side (`⏭ side_auto_end:`)
+  once `Match.side_all_done` (skipped and marked units count; condition
+  readings capped by the owner limit `done_condition_checks`), chained up
+  to the order's length per command; never during an extra turn or an
+  interruption.
 - **`Match.turns_elapsed`**: serialized count of turn boundaries in both
   models (`_begin_turn`); `turns_elapsed()`; the clock for ATB-safe expiry
   (reveals record which clock they used) (566-567).

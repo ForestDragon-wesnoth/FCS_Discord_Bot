@@ -1,6 +1,6 @@
 # Team turns (#143, with #262): design in progress
 
-Status: design settled with the user; nothing is built. §1-§9 were decided
+Status: built in full (§12 steps 1-5; CLAUDE.md §7.3 "Team turns"); §11's variants are idea #631. Choices made while building, beyond §1-§9: an extra side turn follows the extra-turn rules (extra_turn_passives, extra_turn_status_ticks, extra_turn_schedules, extra_turn_skippable) and doesn't count as the side's turn of the round; `!turn set` during an interruption ends the waiting side's turn too; a turn_mode change mid-round clears the side state (switch between rounds). §1-§9 were decided
 in chat, §10 lists what is still open, §11 what waits for later. Read this
 whole file before building, and ask before deviating from it.
 

@@ -13520,7 +13520,7 @@ the hook / event / var-hook firing sites) for the status-TICK site.
 SCENARIO 524 — ATB: faster entity acts more often; rounds are disabled
 ---------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].speed"
 !match new atb1 ATB1 8 8
 !match use atb1
@@ -13553,7 +13553,7 @@ the acting entity each turn (self = the actor), so fast.acts ≈ 6, slow.acts �
 SCENARIO 525 — ATB: a stunned fast unit burns wasted turns; stun decays; no starvation
 -------------------------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].speed"
 !match new atb2 ATB2 8 8
 !match use atb2
@@ -13600,7 +13600,7 @@ ox's bar still fills and it takes its turns. End state: zip has no stun, zip.act
 SCENARIO 526 — ATB: custom charge (haste) + custom reset; turn scheduling vs round
 ---------------------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].speed + var_get(self, 'haste') * 10"
 !system set default atb_reset_formula "entity[self].atb_charge = 0"
 !match new atb3 ATB3 8 8
@@ -13628,7 +13628,7 @@ based `schedule_on(...)` works under ATB (returns a schedule name). Round-based
 SCENARIO 527 — ATB composes with the entity lifecycle (death, summon)
 --------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].speed"
 !system set default death_result delete
 !match new atb4 ATB4 8 8
@@ -14533,7 +14533,7 @@ while the sibling list branch already str()'d its items. `!list` renders
 SCENARIO 560 — ATB: turn autosaves prune by TURN count, not rounds
 --------------------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].initiative"
 !system set default autosave_turn_retention_turns 3
 !match new atbh ATBHist 8 8
@@ -14731,7 +14731,7 @@ content downgrade entirely.
 SCENARIO 566 — ATB turn counter: turns_elapsed advances where rounds can't
 --------------------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].initiative"
 !match new atbc ATBClock 12 12
 !match use atbc
@@ -14758,7 +14758,7 @@ ARG_SAFE and usable inside an inline `$()` argument. `!match_toplevel` reports
 SCENARIO 567 — ATB: a `turns=N` fog reveal now expires (was permanent)
 --------------------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].initiative"
 !match new atbr ATBReveal 12 12
 !match use atbr
@@ -17406,7 +17406,7 @@ SCENARIO 643 — on_turn_skipped: react when a stun costs a unit its turn
 !turn next
 !turn next
 !assert "entity[orc].lost == 2" no skip, no hook
-!system set default atb_enabled true
+!system set default turn_mode atb
 !ent status orc add stunned
 !ent status orc set stunned skips_turn true
 !turn next
@@ -24438,7 +24438,7 @@ SCENARIO 802 — Skipped-turn and status-tick failure lines follow the channel's
 !turn next
 ?? ⏭️ `assassin`'s turn skipped (stun).
 ?? ⚠️ status_tick on `assassin.stun` (turn_end) FAILED
-!system set default atb_enabled true
+!system set default turn_mode atb
 !match bind pov=red
 !turn next
 ?! assassin
@@ -25002,14 +25002,14 @@ SCENARIO 817 — A text ATB charge, unlisted modifier ops, a macro if that can't
 
 !match new at ATB 6 6
 !match use at
-!system set default atb_enabled true
+!system set default turn_mode atb
 !ent add u U 10 1 1 5
 !ent add q Q 10 2 2 3
 !ent set_var q atb_charge full
 !turn next
 ?? atb_charge
 ?? It is now
-!system set default atb_enabled false
+!system set default turn_mode unit
 !system set default modifier_op_priority "add:0,inc%:0,more%:0,set:0,min:0,max:0"
 !system set default modifier_op_order "add"
 !ent set_var u modifiers.m1.stat atk
@@ -25493,7 +25493,7 @@ SCENARIO 827 — !turn set is a turn change; quiet moves only the marker
 !assert "entity[a].ends == 1 and entity[a].starts == 1 and entity[b].starts == 1"
 !turn set b loud
 ?? ❌ `loud` isn't an option of `!turn set` (only `quiet`).
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "10"
 !match new ta TA 6 6
 !match use ta
@@ -31967,7 +31967,7 @@ SCENARIO 957 — ATB: a skipped turn after a restart, a reveal from before ATB
 !list
 ?? B (b)
 !as owner
-!system set default atb_enabled true
+!system set default turn_mode atb
 !ent status a set stun skips_turn true
 !turn next
 ?? `a`'s turn skipped
@@ -36513,7 +36513,7 @@ reads the forecast without a host's approval.
 
 SCENARIO 1045 — The ATB forecast: a number needed, the estimate warning every time, the predicted turns run as forecast
 --------------------------------------------------------------------------------------------------------------------
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].spd"
 !match new fa FAtb 8 8
 !match use fa
@@ -36850,7 +36850,7 @@ SCENARIO 1049 — Extra turns in real use: an action granting one (grant_turn(ta
 ?? ⏭ The extra turn ends before it began.
 ?? — Round 3 —
 ?? It is now **Alpha**'s turn
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].spd"
 !match new fa FAtb 8 8
 !match use fa
@@ -37687,7 +37687,7 @@ carries fury's definition, its on_transform level entry included.
 SCENARIO 1066 — transform_keep_vars defaults to @atb_charge: the ATB bar survives transform, replace and revert, follows a renamed atb_charge_var, and resets once the rule no longer names it
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 !system new atbx
-!system set atbx atb_enabled true
+!system set atbx turn_mode atb
 !system set atbx atb_charge_formula "10"
 !match new ab Bars 8 8 system=atbx
 !match use ab
@@ -41163,12 +41163,12 @@ SCENARIO 1147 — Round memory: switching ATB off starts it fresh with the actor
 !ent add c C 10 3 1 10
 !turn next
 !turn next
-!system set default atb_enabled true
+!system set default turn_mode atb
 !turn next
 !turn next
 !turn next
 ?? It is now **A**'s turn (id `a`)
-!system set default atb_enabled false
+!system set default turn_mode unit
 !turn next
 ?? It is now **B**'s turn (id `b`)
 !turn next
@@ -41280,7 +41280,7 @@ SCENARIO 1149 — A buzzsaw: a one-cell zone that walks a row, bounces off a wal
 !zone def data buzzsaw move_block "tile_has_tag(tile_x, tile_y, 'wall')"
 !zone def hook buzzsaw on_round_start "d = zone_get(zone_name, 'dir')\nif zone_step(zone_name, d, 1, face=True) == 0:\n    d = 'left' if d == 'right' else 'right'\n    zone_set(zone_name, 'dir', d)\n    zone_step(zone_name, d, 1, face=True)"
 !zone def hook buzzsaw on_enter "if zone_moved:\n    deal_damage(self, zone_get(zone_name, 'dmg'))"
-!zone def hook buzzsaw on_turn_start "if in_zone(self, zone_name):\n    deal_damage(self, zone_get(zone_name, 'dmg'))"
+!zone def hook buzzsaw on_turn_start "if in_zone(this, zone_name):\n    deal_damage(this, zone_get(zone_name, 'dmg'))"
 !system set default hook_output_lines none
 !zone place buzzsaw 1 2
 ?? Placed zone `buzzsaw` of definition `buzzsaw` at (1,2).
@@ -41316,7 +41316,8 @@ hook steps it one cell with zone_step(..., face=True) and, when the step
 is refused (0 steps), turns around and steps the other way. Its on_enter
 hook cuts a unit the saw moves onto (`zone_moved` is true there; a unit
 walking in would read false), and its on_turn_start hook cuts the unit
-whose turn starts on it. The 2x2 ogre covers (3,1)-(4,2): the saw
+whose turn starts on it (`this`, the turn's unit: a zone's time hook
+binds no `self`). The 2x2 ogre covers (3,1)-(4,2): the saw
 arrives on (3,2) in round 2 (50 → 45) and cuts it again at its turn
 start (40). In round 3 it steps to (4,2), still over the ogre, so the
 ogre gets no second on_enter (it was covered before and after the step,
@@ -41783,7 +41784,7 @@ SCENARIO 1159 — Tile and zone hook lines about a unit a team view can't see ar
 !match fog on
 !zone fill saw 9 5 9 5
 !zone hook add saw on_enter "deal_damage(self, 3)"
-!zone hook add saw on_turn_start "entity[self].hp"
+!zone hook add saw on_turn_start "entity[this].hp"
 !tile set 10 4 hooks.on_enter "entity[self].hp"
 !tile set 2 1 hooks.on_enter "entity[self].hp"
 !zone move saw right 1
@@ -41809,7 +41810,7 @@ SCENARIO 1159 — Tile and zone hook lines about a unit a team view can't see ar
 !ent move lurker 1 down
 !turn next
 !turn next
-?? ⚙️ zone `saw` hook `on_turn_start` fired for `lurker` → 11
+?? ⚙️ zone `saw` hook `on_turn_start` fired → 11
 
 Expected: under fog the blue scout can't see the red lurker (2 cells
 wide). In the omniscient channel a zone moving onto the lurker prints its
@@ -41819,9 +41820,12 @@ zone's own reply: a tile's or zone's hook line is a line about the unit
 it fired for, tagged like a passive's or a status hook's, so a channel
 whose view can't see that unit drops it. It used to name the hidden
 unit and print what the hook returned about it (here its hp) in the
-team's channel, on a zone move, on the unit's walk over a tile hook and
-at its turn start. Hook lines about a unit the view sees (the scout's
-tile hook) still show, and the omniscient channel sees all of them.
+team's channel, on a zone move and on the unit's walk over a tile hook.
+A zone's time hook is about no unit (`self` unbound, `this` the turn's
+unit): its line at the lurker's turn start is dropped under the blue view
+because that view can't see the zone. Hook lines about a unit the view
+sees (the scout's tile hook) still show, and the omniscient channel sees
+all of them.
 
 
 SCENARIO 1160 — A barrel chain: lethal damage dealt from on_death kills, one death after another; kill credit; death_chain_limit (a 2x2 keg)
@@ -48024,7 +48028,7 @@ SCENARIO 1287 — A status applied by another unit ticks on its bearer's clock b
 !status def regen
 !status when regen round_start
 !status tick regen "entity[self].hp += 1"
-!system set default atb_enabled true
+!system set default turn_mode atb
 !turn next
 ?? round status ticks
 
@@ -50293,7 +50297,7 @@ SCENARIO 1332 — Schedules that repeat, schedules on the turn clock, and args c
 ?? ❌
 !schedule turns 1 times=2 "say(1)"
 ?? ❌
-!system set default atb_enabled true
+!system set default turn_mode atb
 !eval "schedule(1, 'say(\"atb\")')"
 ?? ❌ schedule() is unavailable under ATB
 !eval "schedule(1, 'say(\"atb clock\")', clock='turns')"
@@ -50673,7 +50677,7 @@ SCENARIO 1339 — Access overrides that run out: turns=, until=round_end, once (
 ?? `ent hp` → all (for `bob` only) [one use]
 ?? `ent face` → all [until the end of round 1]
 !assert "entity[hero].hp == 30 and entity[hero].x == 1 and facing_of('hero') != 'left'"
-!system set default atb_enabled true
+!system set default turn_mode atb
 !host access set "ent face" all until=round_end
 ?? until=round_end needs rounds
 !host access clear "ent hp" turns=2
@@ -51615,7 +51619,7 @@ SCENARIO 1355 — Per-turn scratch vars: this_turn, last_turn, this_round (#243)
 !turn set hero
 !assert "entity[hero].this_turn.kept == 1"
 !system set default turn_scratch_var this_turn
-!system set default atb_enabled true
+!system set default turn_mode atb
 !ent set_var gob this_turn.x 1
 !turn next
 !turn next
@@ -53427,7 +53431,7 @@ SCENARIO 1392 — An `until=round_end` access override made before ATB ends when
 !turn next
 !host access set ent all until=round_end
 ?? until the end of round 1
-!system set default atb_enabled true
+!system set default turn_mode atb
 !turn next
 !host access list
 ?! `ent` → all
@@ -54086,17 +54090,18 @@ SCENARIO 1407 — Zones answer events: a definition's hook, `zone=`, order after
 !zone remove door1
 !emit lever_pulled
 ?! door1
-?? door2 toggles
+?? door2 toggles, pulled by None
 !zone hook door2 event:lever_pulled "zone_get(zone_name, 'missing')"
 !emit lever_pulled
-?? hook `event:lever_pulled` for `hero` FAILED
+?? hook `event:lever_pulled` FAILED
 !emit lever_pulled zone=ghost
 ?? ❌
 
 Expected: A zone hook `event:<name>` (on the zone, or on its
 definition, read live) fires once per emit. The lever's on_enter emits
 lever_pulled at the hero, and both doors of the `door` definition
-toggle, `self` the event's target. `!emit ... zone=door2` fires that
+toggle, `self` the event's target; an emit without a target binds no
+`self` (the door prints None), whoever's turn it is. `!emit ... zone=door2` fires that
 zone alone. A global passive on the event fires first, then the zones
 in creation order; a removed zone fires nothing. A hook that fails
 prints its FAILED line and the emit goes on; naming a missing zone is
@@ -54919,3 +54924,432 @@ ogre fires its enter (26131). A prefab of the corner (ogre, the flood's
 three cells, the snare, the ice) stamped elsewhere: the stamped ogre
 fires each hook once as it arrives (flood 131 over three cells, snare 20000, ice on_stop
 5000, ice on_enter 0 as tile_created is False): 25131.
+
+SCENARIO 1422 — `self` never falls back to the turn unit: a targetless event, a tile's and a zone's time hooks, `parent` (a 2x2 ogre and its arm)
+----------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ts TS 8 6
+!match use ts
+!ent add hero Hero 20 1 1 15
+!ent add ogre Ogre 40 4 3 5
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!part add ogre oarm arm 10 10
+!ent init oarm 10
+!gpassive add ping event:ping "say(f'event self={self} this={this}')"
+!tile set 1 6 hooks.on_turn_start "say(f'tile self={self} this={this}')"
+!zone fill pad 8 6 8 6
+!zone hook add pad on_turn_start "say(f'zone self={self} this={this}')"
+!turn next
+?? tile self=None this=hero
+?? zone self=None this=hero
+!emit ping
+?? event self=None this=hero
+?? global passive `ping` fired (event:ping)
+!emit ping to=ogre
+?? event self=ogre this=hero
+!turn next
+?? tile self=None this=oarm
+!eval --as oarm "entity[parent].hp"
+?? 40
+!eval "entity[parent].hp"
+?? 'parent' is unbound
+!eval "entity[this].hp"
+?? 10
+!assert "current_id() == 'oarm'"
+
+Expected: `this` (and `current`) is the unit whose turn it is, `self`
+the unit a formula is about, and `self` no longer falls back to the turn
+unit anywhere. A tile's and a zone's on_turn_start hooks are about no
+unit: `self` reads None and `this` the turn's unit (hero, then the
+ogre's arm, which has an initiative of its own). A global event handler
+of an emit without a target binds no `self` (its line names no unit);
+with `to=ogre` it is the ogre. On the arm's turn `entity[parent]` names the 2x2 ogre for a
+formula about the arm (`--as oarm`: 40); a plain `!eval` has no `self`,
+so `parent` is unbound there (it used to resolve through the turn unit),
+while `entity[this]` reads the arm (10).
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1423 — Team turns: sides take their turns, their units' turn effects together at the side's start and end (a 2x2 ogre on red)
+-------------------------------------------------------------------------------------------------------------------------------------
+
+!match new tt TT 10 8
+!match use tt
+!system set default turn_mode team
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent add gob Goblin 8 8 1 20
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!ent set_vars gob team=red
+!ent add wisp Wisp 5 9 8 3
+!status def burn
+!status tick burn "deal_damage(self, 2)"
+!status when burn turn_start
+!ent status hero set burn duration 3
+!ent status mage set burn duration 3
+!gpassive add start on_turn_start "say(f'start {self}')"
+!gpassive add sides on_side_start,on_side_end "say(f'{hook_name} {side_team}')"
+!turn
+!turn next
+?? on_side_start red
+?? It is now **red**'s turn
+!turn next
+?? on_side_end red
+?? on_side_start blue
+?? start hero
+?? start mage
+!assert "entity[hero].hp == 18 and entity[mage].hp == 10"
+!assert "current_team() == 'blue' and sorted(side_units()) == ['hero', 'mage']"
+!eval "current_id()"
+?? names no unit under turn_mode team
+!turn forecast
+!turn next
+?? It is now **wisp**'s turn
+!turn next
+?? — Round 2 —
+?? It is now **red**'s turn
+!turn set blue
+?? It is now **blue**'s turn
+!assert "entity[hero].hp == 16"
+
+Expected: under turn_mode team a whole side takes its turn. The sides
+are red (gob 20, ogre 12: the team's best initiative, 20), blue (hero 15,
+mage 9) and the teamless wisp, a side of its own; `!turn` lists them with
+their units. Red's turn starts with on_side_start (`side_team` red) and
+its units' on_turn_start together; blue's turn starts after red's
+on_side_end, and the burn ticking at turn_start hits hero and mage
+together (20 -> 18, 12 -> 10). While blue acts, current_team() is blue
+and side_units() its two units; current_id() names no unit and says what
+to read instead. The forecast lists sides. The wisp's side, then round 2
+from red; `!turn set blue` ends red's turn and starts blue's, its burn
+ticking again (16).
+
+SCENARIO 1424 — Team turns: units changing team mid-round under team_switch_turns once and side; a unit joining the acting side; team_turn_order
+------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ts2 TS2 10 8
+!match use ts2
+!system set default turn_mode team
+!system set default team_turn_order blue,red
+!ent add hero Hero 20 1 1 5
+!ent add mage Mage 12 2 1 4
+!ent add orc Orc 30 5 5 20
+!ent add gob Goblin 8 8 1 19
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars orc team=red footprint_w=2 footprint_h=2
+!ent set_vars gob team=red
+!turn next
+?? It is now **blue**'s turn
+!ent set_var mage team red
+!assert "sorted(side_units()) == ['hero', 'mage']"
+!turn next
+?? It is now **red**'s turn
+!assert "sorted(side_units()) == ['gob', 'orc']"
+!turn why mage
+?? it had a turn this round with another side
+!turn
+?? sits this turn out
+!system set default team_switch_turns side
+!turn next
+?? — Round 2 —
+?? It is now **blue**'s turn
+!assert "side_units() == ['hero']"
+!ent set_var orc team blue
+!assert "sorted(side_units()) == ['hero', 'orc']"
+!ent set_var hero team red
+!assert "side_units() == ['orc']"
+!turn next
+?? It is now **red**'s turn
+!assert "sorted(side_units()) == ['gob', 'hero', 'mage']"
+
+Expected: team_turn_order blue,red puts blue first though red's orc
+has the best initiative. Under team_switch_turns once the mage, switched
+to red during blue's turn, finishes it with blue and sits red's turn out
+(`!turn why` and `!turn` say so); red's turn is the orc's (a 2x2) and
+the goblin's. Under team_switch_turns side, in round 2 the orc switched
+to blue during blue's turn joins it at once, and the hero switched to red
+leaves it and takes red's turn with the goblin and the mage.
+
+SCENARIO 1425 — Team turns: stunned units in a side, a side none of whose units can act passes, scratch vars, cooldowns and schedules per member, a body part on its creature's side
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ts3 TS3 10 8
+!match use ts3
+!system set default turn_mode team
+!ent add ogre Ogre 40 2 2 12
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!part add ogre oarm arm 10 10
+!ent init oarm 11
+!ent add gob Goblin 8 8 1 20
+!ent set_vars gob team=red
+!ent add hero Hero 20 6 6 15
+!ent set_vars hero team=blue this_turn={} last_turn={}
+!ent add wisp Wisp 5 9 8 3
+!ent status gob set stun skips_turn true
+!ent status wisp set stun skips_turn true
+!ent set_var hero this_turn.moved 3
+!ent set_var hero kit.actions.zap.target none
+!ent set_var hero kit.actions.zap.body "say('zap')"
+!ent set_var hero kit.actions.zap.cooldown 1
+!gpassive add sides on_side_start "say(f'side {side_team}')"
+!turn next
+?? It is now **red**'s turn
+?? `gob`'s turn skipped (stun)
+!assert "sorted(side_units()) == ['gob', 'oarm', 'ogre']"
+!turn
+?? — skipped
+!action hero zap
+!turn next
+?? It is now **blue**'s turn
+!assert "entity[hero].last_turn == {'moved': 3} and entity[hero].this_turn == {}"
+!eval "schedule_on('hero', 1, \"say('hero schedule')\")"
+!turn next
+?? `wisp`'s turn skipped (stun)
+?? `wisp`'s turn passes: none of its units can act.
+?? — Round 2 —
+?? It is now **red**'s turn
+!assert "action_get('hero', 'zap', 'cooldown_left') == 0"
+!turn next
+?? hero schedule
+?? It is now **blue**'s turn
+
+Expected: the red side is the 2x2 ogre, its arm (a body part with
+its own initiative, on its creature's side whatever its own team) and the
+goblin. The goblin holds a stun (skips_turn): its turn is skipped within
+the side's (`!turn` marks it), the others act. The hero's this_turn
+moves to last_turn and empties at blue's turn start; the zap's cooldown
+of 1, used during red's turn, counts down at the end of blue's turn; a
+schedule_on(hero, 1) fires at blue's next turn. The wisp's side holds only
+a stunned unit: its turn passes at once and the round wraps to red.
+
+SCENARIO 1426 — Team turns: deferred side order, a side emptied in its own turn ends it, the forecast, a restart and an undo keep the side, a hidden side's line
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ts4 TS4 12 8
+!match use ts4
+!system set default turn_mode team
+!system set default turnorder_change_policy deferred
+!ent add hero Hero 20 1 1 15
+!ent add orc Orc 30 5 5 10
+!ent add gob Goblin 8 8 1 9
+!ent add spy Spy 10 12 8 5
+!ent set_vars hero team=blue fog_vision_radius=2
+!ent set_vars orc team=red footprint_w=2 footprint_h=2
+!ent set_vars gob team=red
+!ent set_vars spy team=green fog_vision_radius=1
+!turn next
+?? It is now **blue**'s turn
+!ent init gob 30
+!turn forecast
+?? 1. **red**
+?? 2. **green**
+!assert "next_turns(2) == ['red', 'green']"
+!turn next
+?? It is now **red**'s turn
+!as restart
+!match use ts4
+!assert "current_team() == 'red' and sorted(side_units()) == ['gob', 'orc']"
+!ent kill orc
+!ent kill gob
+?? ⏭ end_turn():
+?? It is now **green**'s turn
+!undo command 2 confirm
+!assert "current_team() == 'red' and sorted(side_units()) == ['gob', 'orc']"
+!match fog on
+!match bind pov=blue
+!turn next
+?? It is now an unseen unit's turn.
+?! green
+!turn forecast
+?! green
+?! **red**
+?? 1. **blue**
+!match unbind
+!match use ts4
+!turn next
+?? — Round 2 —
+?? It is now **red**'s turn
+!turn forecast
+?? 1. **blue**
+
+Expected: under turnorder_change_policy deferred the side order is
+frozen for the round: the goblin's initiative raised to 30 during blue's
+turn makes red the best side, and red still follows blue this round
+(the forecast and next_turns say red, then green), then leads round 2.
+A restart keeps red's side turn. Killing red's two units ends red's turn
+by itself (`⏭ end_turn():`, green's turn); `!undo command 2` puts red's
+turn back. Under the blue view, fogged, green's spy is unseen: the turn
+line is the hidden one and the forecast leaves green (and red, also out
+of sight) out.
+
+SCENARIO 1427 — Team turns: own-turn actions on the side's turn, turn_index refused, an extra turn interrupts the side's turn, a team's extra side turn (a 2x2 ogre)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new te TE 10 8
+!match use te
+!system set default turn_mode team
+!system set default actions_need_own_turn true
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!ent set_var hero kit.actions.jab.target none
+!ent set_var hero kit.actions.jab.body "say('jab')"
+!ent set_var ogre kit.actions.smash.target none
+!ent set_var ogre kit.actions.smash.body "say('smash')"
+!gpassive add start on_turn_start "say(f'start {self} extra={extra_turn}')"
+!turn next
+?? It is now **blue**'s turn
+!action hero jab
+?? jab
+!action ogre smash
+?? only on its own turn
+!eval "turn_index()"
+?? unavailable under turn_mode team
+!turn grant ogre
+?? interrupting the side's turn
+?? An extra turn interrupts the side's turn
+?? start ogre extra=True
+!assert "current_id() == 'ogre' and side_units() == ['ogre']"
+!action ogre smash
+?? smash
+!action hero jab
+?? only on its own turn
+!turn
+?? waiting for an extra turn
+!turn next
+?? It is now **blue**'s turn
+?! start hero
+!assert "current_team() == 'blue' and sorted(side_units()) == ['hero', 'mage']"
+!action hero jab
+?? jab
+!eval "grant_turn('team:red')"
+?? An extra turn interrupts the side's turn
+?? It is now **red**'s turn (an extra turn)
+?? start ogre extra=True
+!eval "current_team()"
+?? red
+!turn next
+?? It is now **blue**'s turn
+!turn next
+?? It is now **red**'s turn
+?? start ogre extra=False
+!gpassive add ends on_side_end "say(f'end of {side_team}')"
+!turn grant mage
+?? It is now **Mage**'s extra turn
+!turn set blue
+?? end of red
+?? It is now **blue**'s turn
+!turn
+?! waiting for an extra turn
+!system set default turn_mode unit
+!turn next
+?? — Round 2 —
+?? It is now **Hero**'s turn
+
+Expected: under actions_need_own_turn an action is usable while its
+unit's side holds the turn: the hero jabs on blue's turn, the 2x2 ogre
+can't smash. turn_index() names no position under team turns. `!turn
+grant ogre` during blue's turn interrupts it at once: the ogre's extra
+turn starts (its on_turn_start with extra_turn true), `this` is the ogre
+again, it smashes, the hero can't jab, and `!turn` shows blue waiting.
+`!turn next` ends the extra turn and blue's turn goes on where it
+stopped: no second turn start, the hero jabs. grant_turn('team:red')
+gives red an extra side turn, interrupting blue's again (its line says
+so); then blue resumes, and red's turn of round 1 follows with
+extra_turn false. A mage's extra turn interrupting red's ends with
+`!turn set blue`, which also ends red's waiting turn (on_side_end) and
+starts blue's. Back under turn_mode unit, every unit having had its turn
+this round, `!turn next` opens round 2 at the hero.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1428 — Team turns: done marks, usable_actions, unit_done_condition and side_auto_end (a 2x2 ogre whose only action is free)
+-----------------------------------------------------------------------------------------------------------------------------------
+
+!match new td TD 10 8
+!match use td
+!system set default turn_mode team
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!ent set_var hero kit.actions.jab.target none
+!ent set_var hero kit.actions.jab.body "say('jab')"
+!ent set_var hero kit.actions.jab.cooldown 1
+!ent set_var hero kit.actions.wave.target none
+!ent set_var hero kit.actions.wave.body "say('wave')"
+!ent set_var hero kit.actions.wave.tags free
+!ent set_var mage kit.actions.bolt.target none
+!ent set_var mage kit.actions.bolt.body "end_turn(self)"
+!ent set_var ogre kit.actions.wave.target none
+!ent set_var ogre kit.actions.wave.body "say('ogre waves')"
+!ent set_var ogre kit.actions.wave.tags free
+!system set default unit_done_condition "len(usable_actions(self, tag='not free')) == 0"
+!turn next
+?? It is now **blue**'s turn
+!assert "sorted(usable_actions('hero')) == ['jab', 'wave'] and usable_actions('hero', tag='not free') == ['jab']"
+!assert "not unit_done('hero') and unit_done('ogre')"
+!turn done $(get(side_units(), 0))
+?? `hero` is done for this turn
+!turn done hero off
+!turn done $(end_turn('mage'))
+?? end_turn
+!assert "not unit_done('mage') and not unit_done('hero')"
+!action hero jab
+?? jab
+!assert "usable_actions('hero') == ['wave'] and unit_done('hero')"
+!action hero wave
+?? wave
+!turn done hero
+?? done for this turn
+!action hero wave
+?? is done for this turn
+!turn
+?? `hero` **Hero** (initiative 15) — done
+!turn done hero off
+!action hero wave
+?? wave
+!action mage bolt
+!assert "unit_done('mage')"
+!action mage bolt
+?? is done for this turn
+!system set default side_auto_end true
+?? side_auto_end: every unit of `blue` is done.
+?? side_auto_end: every unit of `red` is done.
+?? — Round 2 —
+?? It is now **blue**'s turn
+!system set default unit_done_condition ""
+!turn done hero
+?! side_auto_end
+!action mage bolt
+?? side_auto_end: every unit of `blue` is done.
+?? It is now **red**'s turn
+!action ogre wave
+?! side_auto_end
+!turn done ogre
+?? side_auto_end: every unit of `red` is done.
+?? — Round 3 —
+?? It is now **blue**'s turn
+
+Expected: side_units() reads in `$()` (the hero, first of blue); a
+`$()` calling end_turn() is refused and marks nobody. usable_actions
+lists what a unit could start now, without a target: the hero's jab and wave, only the jab under `tag='not free'`.
+With unit_done_condition "nothing left but free actions" the hero isn't
+done and the 2x2 ogre (only a free wave) is. Once the jab is used its
+cooldown takes it off the list and the hero reads done; the condition
+only describes, so the hero still waves. `!turn done hero` marks it: its
+typed actions are refused (the `!turn` listing says done) until `!turn
+done hero off`. The mage's bolt calls end_turn(self), marking the mage
+done. Turning side_auto_end on passes blue's turn at once (every unit
+done), and red's (the ogre is done by the condition), into round 2. With
+the condition emptied, blue passes when the hero is marked and the mage's
+bolt marks the mage; red waits until `!turn done ogre`, then round 3
+begins.
+HARNESS-ALLOWS-ERRORS
