@@ -3750,7 +3750,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     #   status_del(eid, name, "path")       -> bool (True iff existed)
     #   status_add(eid, name)               -> bool (True iff newly added)
     #   status_remove(eid, name)            -> bool (True iff removed)
-    "status_has", "status_has_path", "status_get", "status_level_data",
+    "status_has", "status_active", "status_has_path", "status_get", "status_level_data",
     "status_source", "status_held_by",
     "status_resisted",
     # status_level(eid, name) / status_duration(eid, name) -> 0 when the
@@ -4222,6 +4222,7 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "exists", "is_alive", "cell_behind",
     "last_damage", "last_healing", "status_source", "status_held_by",
     "is_void", "void_cells", "zone_can_move",
+    "status_active",
     "status_layers",
     'watch_exists', 'watchers_of',
     'map_of', 'maps', 'map_var_get', 'map_var_keys', 'map_var_has',
@@ -7593,6 +7594,19 @@ class FormulaEngine:
                 raise FormulaError(f"unknown entity id '{eid}'.")
             return name in e.status
 
+        def _status_active(eid_t: Any, name: Any) -> bool:
+            """status_active(eid, name): whether the unit holds status
+            `name` and it isn't suppressed (#340: its suspended_while /
+            suspended_by holds, so it gives nothing while status_has stays
+            true)."""
+            eid = _eid(eid_t)
+            if not isinstance(name, str):
+                raise FormulaError("status_active(eid, name): name must be "
+                                   "a string.")
+            if eid not in match.entities:
+                raise FormulaError(f"unknown entity id '{eid}'.")
+            return match.status_active(eid, name)
+
         def _status_level_fn(eid_t: Any, name: Any) -> Any:
             """status_level(eid, name): the level of the unit's status
             `name` (1 when it holds no level), 0 when the unit lacks it, so
@@ -8202,6 +8216,7 @@ class FormulaEngine:
         ns["size_categories"] = _size_categories
 
         ns["status_has"]      = _status_has
+        ns["status_active"]   = _status_active
         ns["status_level"]    = _status_level_fn
         ns["status_duration"] = _status_duration
         ns["status_has_path"] = _status_has_path

@@ -2271,19 +2271,85 @@ hardcodes**.
   (`status_counter_add`, `!status counter add`: `Match.tick_status_layers`)
   ticks every layer, drops those reaching 0 (the level falls, one status
   change), and removes the status (`expired`) with the last.
-  `_cap_live_status` caps every layer at max_level and collapses the
-  layers (`settle_status_layers`) when any other write changed the level
-  or duration: `status_set`, `!ent status set`, a counter set, a zone
-  grant's level. The other modes collapse them to what the instance
-  shows first; `refresh` and `add_level` only lengthen the duration
-  (`replace` is the one mode that shortens). Reads `status_layers(eid, name)`
-  (loopable; one pair without layers, [] without the status), the
-  `{layers}` placeholder (`×3 for 2, then ×1 for 3 more`, in the default
-  status_line_format), the `!status apply` / `counter` replies. A
-  transfer onto a unit without the status carries the layers. A layered
+  `refresh` and `add_level` only lengthen the duration (`replace` is the
+  one mode that shortens). A transfer applies each layer as its own
+  application (#625). A layered
   application with a level passes resistance like add_level
   (`_resistance_applies`), so each layer arrives resisted; refresh sets
   no level, so resistance doesn't touch it.
+- **Summed layers** (#625, user design, 1413-1415): `layered_sum` keeps
+  every application as its own layer, oldest first, never merged, in
+  `STATUS_SUM_LAYERS_KEY` (`__sum_layers`, kept while two or more, or one
+  whose level max_level caps; `write_sum_layers`); the instance shows the
+  sum of the levels held to max_level (the layers stay whole) and the
+  longest duration. An application without a level adds one at the
+  definition's `level` data, else 1 (`_layer_default_level`), without a
+  duration as long as the status lasts now; resistance per application
+  (`_resistance_applies` answers yes), max_duration per layer at its own
+  level. `logic.stored_status_layers(inst)` -> (kind, layers) reads either
+  kind; `Match.status_layers` / `status_layer_kind`.
+- **Writes onto layers** (`Match._settle_layers`, from `_cap_status_dict`
+  on every status change; 1414): a level write (status_set, `!ent status
+  set`, a counter on the level) moves the top layer (`layered`) or the
+  newest (`layered_sum`) by the difference from what the layers showed
+  (`_shift_layer_level`: a layer at 0 drops, the rest of a reduction
+  carries on; under layered_sum the difference is from the uncapped
+  total); a duration write sets the longest layer and trims the others
+  (`_set_longest_duration`); a layered front is rebuilt and every layer
+  capped. The layers follow the status's mode (`status_stack_mode`):
+  `layered` -> `layered_sum` keeps every layer, back merges through the
+  front, any other mode collapses them to what they show; `!status
+  stack` and `!match sync statuses` convert live instances at once
+  (`recap_status`), a rule change at the next status change. A zone
+  grant's level change acts on its own layer (`_grant_layer_level`: the
+  layer at the level it last gave, a permanent one first). One
+  application's own mode, `stack=` on status_apply / status_force /
+  `!status apply|force` (`STACK_OVERRIDE_MODES`, the one-layer modes;
+  `_stack_on_layers`): extend lengthens every layer, add_level raises the
+  top / newest, refresh and replace act on the layer at the applied
+  level, else that one.
+- **Layer tools** (#625, 1414): `!status layers <eid> <name>` (a player
+  read through the view: the unit through `_query_eid`, the status
+  through `visible_statuses(presented_statuses)`), `!status layer set
+  <eid> <name> <n> [level=] [duration=<n|permanent>] | remove ...`
+  (1-based, as listed) and `status_layer_set(eid, name, i, level=None,
+  duration=None)` / `status_layer_remove(eid, name, i)` (0-based,
+  negative from the end; mutating), all through `Match.edit_status_layer`
+  (one status change; the last layer removed removes the status).
+  Reads: `status_layers(eid, name)` (loopable; one pair without layers,
+  [] without the status), the `{layers}` placeholder (layered: `level 3
+  for 2, then level 1 for 3 more`; layered_sum: `2 for 1 turn, 1 for 3
+  turns`, `status_layers_text`), the `!status apply` / `counter` replies.
+- **Suppressed statuses** (#340, user design, 1416-1417): a status whose
+  definition or level entry holds `suspended_while` (an expression, self
+  = the bearer, status_name bound; a failure reads false with one ⚠️) or
+  `suspended_by` (status tokens matched against the bearer's other
+  statuses) is suppressed while either holds (`!status suspended_while |
+  suspended_by <name> [... | -]`; none may name itself). The judgement
+  is stored on the instance (`STATUS_SUPPRESSED_KEY`, `__suppressed`;
+  saved, undone, stripped by `without_zone_grants`) by
+  `Match.judge_suppression`: at each status change on the unit (end of
+  `_emit_status_diff`, before the aura sync), after each command that
+  changed the match (`_settle_after`, while a definition holds a
+  trigger) and fully after any `!status` definition edit
+  (`_status_def_sub`); nested requests from the hooks it fires ask for
+  another pass (`_supp_judging` / `_supp_dirty`, ZONE_GRANT_PASSES);
+  formula reads are bounded by the owner limit `suppression_checks`. A
+  flip (`_flip_suppression`) prints `status_suppressed|resumed_message_format`
+  (or the status's `suppressed_message` / `resumed_message`; not quieted
+  by a command acting on the unit's other statuses) and fires
+  on_status_suppressed / on_status_resumed (definition hooks on_suppressed
+  / on_resumed). While suppressed the status stays (status_has true,
+  `status_active(eid, name)` false, `{suppressed}` in status lines) and
+  gives nothing: every reader skips it (`logic.status_suppressed`,
+  `active_statuses`): modifiers, action restrictions, granted tags,
+  resistance / immunity records, held passives (listed with the reason as
+  their problem) and watchers, its actions (`discover_actions`), its aura
+  zone, skips_turn, its tick and its look (glyph, colour, overlays,
+  sprite effects). Its duration: `suppressed_countdown` counts / pauses
+  (`status_field`, else `status_default_suppressed_countdown`, counts):
+  under counts an automatic duration goes on and a manual one loses 1
+  where its tick would have run; under pauses neither moves.
 - **Rename / copy:** `!status rename` (`Match.rename_status`: the
   definition, live instances on units, parts and corpses (their parts
   too), other definitions' `removes` / `blocked_by`, and `status_immune` /
@@ -6194,14 +6260,6 @@ rejected already. Update this section in the PR that resolves an item.
   targets skip the immune_to_actions_* check (a corpse's statuses are a
   snapshot; a dead flyer can be looted in melee). Kept for now, a known
   topic of debate (user: write it down).
-
-- **Status layers collapse on other writes** (user: acceptable for now,
-  a known gap): `refresh`, `add_level`, `extend`, `replace`, a direct write of the
-  level or duration and a counter set collapse a layered status to the
-  level and longest duration it shows (burn 3 for 2 then 1 for 5 becomes
-  3 for 5), and a transfer onto a unit already holding the status stacks
-  only that pair. A layer-aware version of each is open (idea #625,
-  which took over #563, with the summed `layered_sum` mode).
 
 - **W21 part 1 and part 4** (user): fully derived stats are planned
   (idea #252, when is open); loadout limits come back slightly later

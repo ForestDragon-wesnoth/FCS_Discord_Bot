@@ -578,7 +578,9 @@ TRANSFORM_KEEP_VAR = "__transform_keep_vars"
 STATUS_DEF_HOOKS = {"on_status_added": "on_added",
                     "on_status_removed": "on_removed",
                     "on_status_changed": "on_changed",
-                    "on_status_blocked": "on_blocked"}
+                    "on_status_blocked": "on_blocked",
+                    "on_status_suppressed": "on_suppressed",
+                    "on_status_resumed": "on_resumed"}
 # Why an application didn't land (#389): the on_status_blocked hook's
 # `block_reason` and the status_blocked_message_format line's.
 STATUS_BLOCK_REASONS = ("immune", "resisted", "blocked_by", "tag",
@@ -590,7 +592,41 @@ STATUS_LINE_KINDS = {
     "lost": ("status_lost_message_format", "lost_message"),
     "changed": ("status_changed_message_format", "changed_message"),
     "blocked": ("status_blocked_message_format", "blocked_message"),
+    "suppressed": ("status_suppressed_message_format", "suppressed_message"),
+    "resumed": ("status_resumed_message_format", "resumed_message"),
 }
+
+# Suppressed statuses (#340): a status whose definition (or a level entry)
+# holds `suspended_while` (an expression, self = the bearer, status_name
+# bound) or `suspended_by` (status tokens, a name or `tag:<x>`, matched
+# against the bearer's other statuses) is SUPPRESSED while either holds:
+# it stays on the unit (status_has is true) while everything it gives the
+# unit pauses: modifiers, action restrictions, granted tags, resistance
+# and immunity records, held passives and watchers, its actions, its aura
+# zone, skips_turn, its tick and its look. The judgement is stored on the
+# instance under STATUS_SUPPRESSED_KEY, made again at each status change
+# on the unit and after each command (Match.judge_suppression), so every
+# reader tests a flag. `suppressed_countdown` (counts / pauses, else the
+# status_default_suppressed_countdown rule) decides whether its duration
+# keeps counting down while suppressed.
+STATUS_SUPPRESSED_KEY = "__suppressed"
+STATUS_SUPPRESS_FIELDS = ("suspended_while", "suspended_by")
+SUPPRESSED_COUNTDOWNS = ("counts", "pauses")
+
+
+def status_suppressed(inst: Any) -> bool:
+    """Whether a status instance is suppressed (#340)."""
+    return isinstance(inst, dict) and inst.get(STATUS_SUPPRESSED_KEY) is True
+
+
+def active_statuses(status: Any) -> Dict[str, Any]:
+    """`status` (name -> instance) without its suppressed statuses (#340);
+    the same dict when none is."""
+    if not isinstance(status, dict):
+        return {}
+    if not any(status_suppressed(i) for i in status.values()):
+        return status
+    return {k: v for k, v in status.items() if not status_suppressed(v)}
 
 # Status fields restricting actions (#234), by what they do: a list of
 # action tags or action names each, and beside each a `<field>_unless`
@@ -3551,6 +3587,42 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "(#371). Off: none of them."
         ),
     },
+    "status_default_suppressed_countdown": {
+        "default": "counts",
+        "schema": {"type": "enum", "choices": ["counts", "pauses"]},
+        "desc": (
+            "Whether a suppressed status's duration keeps counting down "
+            "(#340), for statuses without their own `suppressed_countdown` "
+            "(`!status suppressed_countdown <name> <counts|pauses|->`). "
+            "'counts' (default): time passes under the suppression; a "
+            "status whose tick formula counts it down (duration_mode "
+            "manual) has the engine take 1 off its duration when its tick "
+            "would run, since the tick itself is paused; under "
+            "duration_mode auto its countdown goes on. 'pauses': the "
+            "duration stays where it was until the status resumes."
+        ),
+    },
+    "status_suppressed_message_format": {
+        "default": "{name}'s {status} is suppressed.",
+        "schema": {"type": "str"},
+        "desc": (
+            "The line when a status on a unit becomes suppressed (#340: "
+            "its suspended_while / suspended_by holds; status_change_lines): "
+            "status_gained_message_format's placeholders. A status's own "
+            "`suppressed_message` (`!status message <name> suppressed`) "
+            "replaces it. Empty = no line."
+        ),
+    },
+    "status_resumed_message_format": {
+        "default": "{name}'s {status} resumes.",
+        "schema": {"type": "str"},
+        "desc": (
+            "The line when a suppressed status on a unit is no longer "
+            "suppressed (#340; status_change_lines): "
+            "status_gained_message_format's placeholders. A status's own "
+            "`resumed_message` replaces it. Empty = no line."
+        ),
+    },
     "status_default_duration_mode": {
         "default": "manual",
         "schema": {"type": "enum", "choices": ["manual", "auto"]},
@@ -4318,7 +4390,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "status_line_format": {
         "default": ("{name}{?stacked?} level {stacked}{/?}{?duration?} ({duration} "
-                    "{turns_word}){/?}{?layers?}: {layers}{/?}"),
+                    "{turns_word}){/?}{?layers?}: {layers}{/?}"
+                    "{?suppressed?} [suppressed]{/?}"),
         "schema": {"type": "str"},
         "desc": (
             "How one status shows in the `{statuses}` placeholder of "
@@ -4330,7 +4403,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "{turns_word} (`turn` for "
             "a duration of 1, else `turns`); {layers} for a status "
             "holding layers of several levels (layered stacking: `level 3 for "
-            "2, then level 1 for 3 more`); {?key?}...{/?} shows a part "
+            "2, then level 1 for 3 more`; layered_sum: `2 for 1 turn, 1 for "
+            "3 turns`); {suppressed} (`suppressed` while the status is, "
+            "#340); {?key?}...{/?} shows a part "
             "only when the field is set. A status definition's own `display` "
             "format (`!status display <name> <format>`) replaces this one "
             "for that status, e.g. a burn that lists each level's timer."
@@ -9853,6 +9928,10 @@ HOOK_NAMES: Set[str] = {
     # status_level_tried / status_duration_tried. Not fired for a zone's
     # grant (it is tried again at every settle).
     "on_status_blocked",
+    # A status suppressed (#340: its suspended_while / suspended_by holds)
+    # or no longer suppressed, fired on its bearer: status_name bound.
+    "on_status_suppressed",
+    "on_status_resumed",
     "on_var_created",
     "on_var_changed",
     "on_var_removed",
@@ -12117,9 +12196,11 @@ def without_zone_grants(status: Any) -> Any:
                 continue
             # Who applied it, and the aura zone a status made (#439): a
             # unit made from the dict makes its own.
-            if STATUS_SOURCE_KEY in v or STATUS_AURA_KEY in v:
-                v = {a: b for a, b in v.items()
-                     if a not in (STATUS_SOURCE_KEY, STATUS_AURA_KEY)}
+            # A suppression (#340) is judged again on the unit made.
+            drop = (STATUS_SOURCE_KEY, STATUS_AURA_KEY,
+                    STATUS_SUPPRESSED_KEY)
+            if any(a in v for a in drop):
+                v = {a: b for a, b in v.items() if a not in drop}
         out[k] = v
     return out
 
@@ -12568,6 +12649,15 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
                 "each; read only after every other word of the selector "
                 "matched). Past it the query is refused, naming this limit: "
                 "narrow it with other words first.",
+    },
+    "suppression_checks": {
+        "default": 2000, "min": 0, "max": 1000000,
+        "desc": "How many statuses one suppression judgement (#340, after "
+                "each command and at status changes) may read through a "
+                "`suspended_while` formula (about 1 ms each; a formula of "
+                "the shape `entity[self].<var> <op> <number>` isn't "
+                "counted). Past it the rest stay as they were until the "
+                "next judgement, with a warning.",
     },
     "lifetime_formula_checks": {
         "default": 2000, "min": 0, "max": 1000000,
@@ -17215,6 +17305,10 @@ class Match:
     # asked for while it ran.
     _grant_syncing: bool = field(default=False, repr=False)
     _grant_dirty: bool = field(default=False, repr=False)
+    # Suppression judgement (#340) running, and what a nested request
+    # asked to judge again (None, a set of unit ids, or "all").
+    _supp_judging: bool = field(default=False, repr=False)
+    _supp_dirty: Any = field(default=None, repr=False)
     # Held passives (#411, #208) parsed once: (source, id, record fields)
     # -> Passive. Runtime only; a record's text is its key.
     _held_passive_cache: Dict[Any, Any] = field(default_factory=dict,
@@ -17540,7 +17634,8 @@ class Match:
             if not e.is_alive or e.id not in self.entities:
                 continue
             for sname, inst in list(e.status.items()):
-                if not isinstance(inst, dict):
+                # A suppressed status (#340) holds no aura zone.
+                if not isinstance(inst, dict) or status_suppressed(inst):
                     continue
                 spec = status_aura_spec(
                     self.status_field(inst, sname, STATUS_AURA_FIELD))
@@ -18909,6 +19004,170 @@ class Match:
             write_status_layers(
                 inst, status_layer_front([[cap(a), b] for a, b in layers]))
         return True
+
+    # ---- suppressed statuses (#340) ----------------------------------
+    def suppress_trigger_names(self) -> Set[str]:
+        """The statuses whose definition (or a level entry) holds a
+        suspended_while / suspended_by."""
+        out: Set[str] = set()
+        for n, d in self.status_definitions.items():
+            if not isinstance(d, dict):
+                continue
+            if any(k in d for k in STATUS_SUPPRESS_FIELDS) or any(
+                    isinstance(v, dict) and any(
+                        k in v for k in STATUS_SUPPRESS_FIELDS)
+                    for v in (d.get(STATUS_LEVELS_FIELD) or {}).values()):
+                out.add(n)
+        return out
+
+    def status_active(self, eid: str, name: str) -> bool:
+        """Whether unit `eid` holds status `name` and it isn't suppressed."""
+        e = self.entities.get(eid)
+        inst = e.status.get(name) if e is not None else None
+        return inst is not None and not status_suppressed(inst)
+
+    def suppressed_now(self, e: "Entity", sname: str, inst: Any,
+                       budget: Dict[str, int], errors: Dict[str, str],
+                       engine: Any = None) -> Optional[bool]:
+        """Whether status `sname` on `e` is suppressed now: its
+        suspended_by names another status `e` holds, or its
+        suspended_while is true (self = the bearer, status_name bound; a
+        formula that fails reads as false, its error kept in `errors`).
+        None when the formula budget ran out."""
+        toks = self._token_list(self.status_field(inst, sname,
+                                                  "suspended_by"))
+        if toks and any(other != sname and any(
+                self._status_token_matches(t, other) for t in toks)
+                for other in e.status):
+            return True
+        cond = self.status_field(inst, sname, "suspended_while")
+        if cond is True:
+            return True
+        if not isinstance(cond, str) or not cond.strip():
+            return False
+        fast = _simple_var_test(cond, e)
+        if fast is not None:
+            return fast
+        if budget["left"] <= 0:
+            budget["over"] += 1
+            return None
+        budget["left"] -= 1
+        from formula import FormulaEngine, EvalCtx, FormulaError
+        try:
+            return bool((engine or FormulaEngine(self)).eval_expression(
+                cond, EvalCtx(this=self.current_entity_id(), target=e.id,
+                              extras={"status_name": sname})))
+        except FormulaError as ex:
+            errors.setdefault(sname, str(ex))
+            return False
+
+    def judge_suppression(self, scope: Optional[List[str]] = None,
+                          full: bool = False) -> List[str]:
+        """Judge again which statuses are suppressed (#340) on the units
+        in `scope` (None = every unit): the ones whose definition holds a
+        trigger, and (with `full`, after a definition edit; and for any
+        instance already marked) every status. A change flips the
+        instance's STATUS_SUPPRESSED_KEY, prints the suppressed / resumed
+        line and fires on_status_suppressed / on_status_resumed (and the
+        definition's on_suppressed / on_resumed). A change those hooks make
+        asks for another pass (at most ZONE_GRANT_PASSES). Returns the
+        log."""
+        if self._supp_judging:
+            if scope is None or self._supp_dirty == "all":
+                self._supp_dirty = "all"
+            else:
+                self._supp_dirty = set(self._supp_dirty or ()) | set(scope)
+            return []
+        names = self.suppress_trigger_names()
+        if not names and not full:
+            return []
+        log: List[str] = []
+        budget = {"left": owner_limit("suppression_checks"), "over": 0}
+        errors: Dict[str, str] = {}
+        from formula import FormulaEngine
+        engine = FormulaEngine(self)
+        self._supp_judging = True
+        try:
+            for _i in range(ZONE_GRANT_PASSES):
+                self._supp_dirty = None
+                log += self._judge_suppression_pass(
+                    names, scope, full, budget, errors, engine)
+                d = self._supp_dirty
+                if d is None:
+                    break
+                scope = None if d == "all" else sorted(d)
+                full = False
+                names = self.suppress_trigger_names()
+            else:
+                log.append(f"⚠️ Suppressed statuses didn't settle after "
+                           f"{ZONE_GRANT_PASSES} passes (their hooks keep "
+                           f"changing them); the next command tries again.")
+        finally:
+            self._supp_judging = False
+            self._supp_dirty = None
+        if budget["over"] and warn_once(("suppression_budget", self.id)):
+            log.append(f"⚠️ {budget['over']} status(es) kept their "
+                       f"suppression as it was: one judgement reads at most "
+                       f"{owner_limit('suppression_checks')} suspended_while "
+                       f"formulas (the owner limit suppression_checks).")
+        if errors and self.command_pov() is None:
+            for sname, err in errors.items():
+                if warn_once(("suppression_error", self.id, sname)):
+                    log.append(f"⚠️ `{sname}`'s suspended_while failed "
+                               f"(read as false): {err}")
+        return log
+
+    def _judge_suppression_pass(self, names: Set[str],
+                                scope: Optional[List[str]], full: bool,
+                                budget: Dict[str, int],
+                                errors: Dict[str, str],
+                                engine: Any) -> List[str]:
+        log: List[str] = []
+        ids = list(self.entities) if scope is None else list(scope)
+        for eid in ids:
+            e = self.entities.get(eid)
+            if e is None or not e.status:
+                continue
+            for sname in list(e.status):
+                inst = e.status.get(sname)
+                if not isinstance(inst, dict):
+                    continue
+                was = status_suppressed(inst)
+                if sname not in names:
+                    if not was and not full:
+                        continue
+                    want: Optional[bool] = False
+                else:
+                    want = self.suppressed_now(e, sname, inst, budget,
+                                               errors, engine)
+                if want is None or want == was:
+                    continue
+                log += self._flip_suppression(e, sname, inst, want)
+                if eid not in self.entities:
+                    break
+        return log
+
+    def _flip_suppression(self, e: "Entity", sname: str, inst: Dict[str, Any],
+                          on: bool) -> List[str]:
+        """Mark status `sname` on `e` suppressed (`on`) or not: the line,
+        the hooks, the status's aura zone."""
+        if on:
+            inst[STATUS_SUPPRESSED_KEY] = True
+        else:
+            inst.pop(STATUS_SUPPRESSED_KEY, None)
+        e.mark_changed()
+        self._spatial.notify(e.id)
+        kind = "suppressed" if on else "resumed"
+        lines = self.status_line(kind, e.id, sname, inst)
+        mark = self._surface_mark() if lines else None
+        hook = self.fire_status_event("on_status_" + kind, e.id, sname,
+                                      old_value=None,
+                                      new_value=copy.deepcopy(inst))
+        out = lines + self._take_surfaced(mark) + hook
+        if status_aura_spec(self.status_field(
+                inst, sname, STATUS_AURA_FIELD)) is not None:
+            out += self.sync_status_auras()
+        return out
 
     def strip_zone_grants(self, e: "Entity") -> None:
         """Drop the statuses a zone holds on `e` without hooks (a dying
@@ -21990,7 +22249,8 @@ class Match:
         and its level entries')."""
         out: List[Tuple[dict, str]] = []
         for sname, sdata in e.status.items():
-            if not isinstance(sdata, dict):
+            # A suppressed status (#340) gives nothing.
+            if not isinstance(sdata, dict) or status_suppressed(sdata):
                 continue
             # A level entry's bundle (#259) adds records under the
             # instance's own; a record of the same key is the instance's.
@@ -22828,7 +23088,7 @@ class Match:
                 node = node.get(seg) if isinstance(node, dict) else None
             if node is not None:
                 _walk(node, root)
-        for sname, inst in e.status.items():
+        for sname, inst in active_statuses(e.status).items():
             b = self.status_field(inst, sname, WATCHERS_KEY)
             if b is not None:
                 _bundle(b, f"status:{sname}")
@@ -22912,7 +23172,14 @@ class Match:
         for sname, inst in statuses.items():
             if self._status_holds_passives(inst, sname):
                 b = self.status_field(inst, sname, PASSIVES_KEY)
-                if b is not None:
+                if b is not None and status_suppressed(inst):
+                    # Suppressed (#340): listed, never run.
+                    n0 = len(out)
+                    _bundle(b, f"status:{sname}", sname)
+                    out[n0:] = [(a, pid, spec, prob or f"`{sname}` is "
+                                 f"suppressed", st)
+                                for a, pid, spec, prob, st in out[n0:]]
+                elif b is not None:
                     _bundle(b, f"status:{sname}", sname)
         if listing or self._uflags_has(e, UnitFlags.HELD_PASSIVES):
             seen: Set[str] = set()
@@ -27589,7 +27856,7 @@ class Match:
         Each status defines its own behavior — there is no global
         skip-list rule. The boolean key is `skips_turn`."""
         out = []
-        for name, data in e.status.items():
+        for name, data in active_statuses(e.status).items():
             # Read through the level entries (user call, S14): `!status
             # level stun 2+ skips_turn true` skips from level 2.
             if isinstance(data, dict) and bool(
@@ -28753,13 +29020,15 @@ class Match:
             t = team_text(vars_.get(str(self.rules.get("team_var", "team"))))
             team = t if t not in (None, "") else None
             status = self.presented_statuses(e, pov_team)
-        pairs = self._own_and_granted_tags(vars_, status, team)
+        pairs = self._own_and_granted_tags(vars_, active_statuses(status),
+                                           team)
         if e.part_of:
             root = self.body_root(e)
             if root is not e:
                 pairs += [(t, f"root {root.id}") for t, _s in
-                          self._own_and_granted_tags(root.vars, root.status,
-                                                     root.team)]
+                          self._own_and_granted_tags(
+                              root.vars, active_statuses(root.status),
+                              root.team)]
         engine = [("part", bool(e.part_of)),
                   ("segment", bool(e.vars.get("__segment"))),
                   ("rider", bool(e.mounted_on)),
@@ -28959,7 +29228,7 @@ class Match:
             e = self.entities.get(uid)
             if e is None:
                 continue
-            for sname, inst in list(e.status.items()):
+            for sname, inst in list(active_statuses(e.status).items()):
                 for fld in fields:
                     raw = self.status_field(inst, sname, fld)
                     if fld.endswith("_tag"):
@@ -29108,6 +29377,8 @@ class Match:
                 _walk(node, root)
         for sname in sorted(e.status):
             inst = e.status.get(sname)
+            if status_suppressed(inst):
+                continue        # #340: a suppressed status gives nothing
             si = self.status_field(inst, sname, "status_immune")
             if si is not None:
                 immune.append((si, f"status:{sname}", sname))
@@ -30386,6 +30657,19 @@ class Match:
                     # the instance has a duration (user call, Y2: such a
                     # status never counted down).
                     src = global_src
+                if src is not None and status_suppressed(inst):
+                    # A suppressed status's tick is paused (#340); under
+                    # suppressed_countdown counts, time still passes: the
+                    # engine takes 1 off its duration where the tick would
+                    # have (an automatic duration counts below instead).
+                    src = None
+                    if self.suppressed_countdown(inst, sname) == "counts" \
+                            and not self.status_auto_duration(inst, sname):
+                        ticking = STATUS_TICKING.set((eid, sname))
+                        try:
+                            log.extend(self.count_down_status(eid, sname))
+                        finally:
+                            STATUS_TICKING.reset(ticking)
                 if src is not None:
                     mark = self._surface_mark()
                     tick_log = self._run_status_tick(
@@ -30402,7 +30686,10 @@ class Match:
                     break
                 inst = e.status.get(sname)
                 if inst is not None and self.status_auto_duration(
-                        inst, sname) and self._clock_matches(
+                        inst, sname) and not (
+                        status_suppressed(inst)
+                        and self.suppressed_countdown(inst, sname)
+                        == "pauses") and self._clock_matches(
                         inst, self.status_duration_when(inst, sname),
                         when, source_when, only, target_set):
                     ticking = STATUS_TICKING.set((eid, sname))
@@ -30462,6 +30749,16 @@ class Match:
             return not (only is None and tsrc is not None
                         and tsrc not in target_set)
         return only is None and w == when
+
+    def suppressed_countdown(self, inst: Any, name: str) -> str:
+        """Whether a suppressed status's duration counts down (#340): its
+        `suppressed_countdown` (instance, definition, level entries), else
+        the status_default_suppressed_countdown rule."""
+        v = self.status_field(inst, name, "suppressed_countdown")
+        if v not in SUPPRESSED_COUNTDOWNS:
+            v = self.rules.get("status_default_suppressed_countdown",
+                               "counts")
+        return v if v in SUPPRESSED_COUNTDOWNS else "counts"
 
     def status_auto_duration(self, inst: Any, name: str) -> bool:
         """Whether the engine counts status `name`'s duration down (#233):
@@ -30772,6 +31069,11 @@ class Match:
                 old_value=before, new_value=after,
             )
             log += self._take_surfaced(mark) + hook_log
+        # Suppression (#340) follows the unit's statuses: a status arriving
+        # where its trigger holds arrives suppressed, a suppressor leaving
+        # lets the others resume.
+        if entity_id in self.entities:
+            log.extend(self.judge_suppression([entity_id]))
         # A status carrying an aura (#439) makes, re-stamps or drops its
         # zone with the change.
         if any(isinstance(v, dict) and status_aura_spec(self.status_field(
@@ -30800,10 +31102,13 @@ class Match:
         the team views the status's visibility condition or the unit's
         disguise keeps it from, a STATUS_HIDE_RE marker naming them."""
         skip = STATUS_LINES_SKIP.get()
+        # A command quieting all of a unit's lines reports its own change;
+        # a suppression it sets off (#340) is another status's news.
+        whole = kind not in ("suppressed", "resumed")
         if STATUS_LINES_QUIET.get() or not self.rules.get(
                 "status_change_lines", True) or (
                 skip and ((self.id, eid, name) in skip
-                          or (self.id, eid, None) in skip)):
+                          or (whole and (self.id, eid, None) in skip))):
             return []
         e = self.entities.get(eid)
         if e is None:
@@ -36654,7 +36959,7 @@ class Match:
             return {}
         best: Dict[str, Tuple[float, str, str]] = {}
         for sname, inst in self.visible_statuses(
-                e.status, pov_team, e.id).items():
+                active_statuses(e.status), pov_team, e.id).items():
             pr = self.status_field(inst, sname, "display_priority")
             pr = pr if isinstance(pr, (int, float)) and \
                 not isinstance(pr, bool) else 0
@@ -37684,7 +37989,8 @@ class Match:
         else:
             vars_ = (self.reader_vars(e, pov_team)
                      if VAR_READER.get() is not None else e.vars)
-            statuses = self.visible_statuses(e.status, pov_team, e.id)
+            statuses = self.visible_statuses(active_statuses(e.status),
+                                             pov_team, e.id)
             for sname in statuses:
                 items += self._bundle_effect_items(
                     self.status_field(statuses[sname], sname,
@@ -37851,7 +38157,8 @@ class Match:
             return []
         out: List[Dict[str, Any]] = []
         default_layer = self._layer_rule("sprite_layer_overlay", 150)
-        statuses = self.visible_statuses(e.status, pov_team, e.id)
+        statuses = self.visible_statuses(active_statuses(e.status),
+                                         pov_team, e.id)
         for sname in sorted(statuses):
             inst = statuses.get(sname)
             inst = inst if isinstance(inst, dict) else {}

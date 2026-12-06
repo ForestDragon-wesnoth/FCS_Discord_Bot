@@ -1131,6 +1131,10 @@ def discover_actions(
     m = getattr(entity, "_match", None)
     if m is not None and entity.status:
         for sname, inst in list(entity.status.items()):
+            # A suppressed status (#340) gives no actions.
+            if inst is None or (isinstance(inst, dict)
+                                and inst.get("__suppressed") is True):
+                continue
             if not m.status_holds_key(inst, sname, ACTIONS_KEY):
                 continue
             acts = m.status_field(inst, sname, ACTIONS_KEY)
@@ -4288,6 +4292,7 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
         "_status_event_depth", "_status_event_warned",
         "_damage_hook_depth", "_damage_hook_warned",
         "_grant_syncing", "_grant_dirty", "_grant_changes",
+        "_supp_judging", "_supp_dirty",
         "_held_passive_cache",
         "_grant_warned",
         "_action_depth", "_runtime_buffer",

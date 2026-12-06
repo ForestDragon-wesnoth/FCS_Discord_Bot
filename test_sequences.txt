@@ -28121,7 +28121,7 @@ SCENARIO 884 — Status definition hooks: on_added / on_removed / on_changed, an
 !status hook curse on_changed
 ?? ❌ `curse` has no on_changed hook.
 !status hook curse on_gone "1"
-?? ❌ hook must be one of: on_added, on_blocked, on_changed, on_removed.
+?? ❌ hook must be one of: on_added, on_blocked, on_changed, on_removed, on_resumed, on_suppressed.
 
 Expected: HARNESS-ALLOWS-ERRORS. What a status does when it arrives,
 leaves or changes lives in its definition (`!status hook`), run with
@@ -54364,3 +54364,365 @@ the tile's and each zone's description. A host's `full` gives the raw
 state, as before (`!map cell ... full` the block report). A path in
 zone_description_hidden_data drops out of the description; under red's
 view the private trap is left out too. A player's `full` is refused.
+
+
+SCENARIO 1413 — layered_sum: every application its own layer, the levels summed (#625)
+---------------------------------------------------------------------------------------
+
+!match new ls Ls 8 8
+!match use ls
+!ent add hero Hero 50 1 1 10
+!ent set_var hero footprint_w 2
+!ent set_var hero footprint_h 2
+!status def bleed
+!status stack bleed layered_sum
+?? `bleed` stack mode = layered_sum.
+!status duration_mode bleed auto
+!turn next
+!status apply hero bleed 1 3
+!assert "status_level('hero', 'bleed') == 1"
+!turn next
+!status apply hero bleed 1 3
+!assert "status_level('hero', 'bleed') == 2"
+!turn next
+!status apply hero bleed 1 3
+?? Applied `bleed` to `hero` (level=3, duration=3: 1 for 1 turn, 1 for 2 turns, 1 for 3 turns)
+!assert "status_layers('hero', 'bleed') == [[1, 1], [1, 2], [1, 3]]"
+!ent info hero short
+?? bleed level 3 (3 turns): 1 for 1 turn, 1 for 2 turns, 1 for 3 turns
+!turn next
+!assert "status_level('hero', 'bleed') == 2 and status_layers('hero', 'bleed') == [[1, 1], [1, 2]]"
+!turn next
+!assert "status_level('hero', 'bleed') == 1"
+!turn next
+!assert "not status_has('hero', 'bleed')"
+!status def venom
+!status stack venom layered_sum
+!status data venom level 2
+!status apply hero venom
+!status apply hero venom 1 4
+!assert "status_layers('hero', 'venom') == [[2, None], [1, 4]] and status_level('hero', 'venom') == 3 and status_duration('hero', 'venom') == None"
+!status apply hero venom
+!assert "status_layers('hero', 'venom') == [[2, None], [1, 4], [2, None]]"
+!status def rot
+!status stack rot layered_sum
+!status maxlevel rot 3
+!status apply hero rot 2 2
+!status apply hero rot 2 5
+!assert "status_level('hero', 'rot') == 3 and status_layers('hero', 'rot') == [[2, 2], [2, 5]]"
+!status counter hero rot add -2
+?? `hero.rot`: level 2, duration 3.
+!assert "status_level('hero', 'rot') == 2 and status_layers('hero', 'rot') == [[2, 3]]"
+!status apply hero rot 5 1
+!assert "status_level('hero', 'rot') == 3 and status_layers('hero', 'rot') == [[2, 3], [5, 1]]"
+!status counter hero rot add -1
+!assert "status_level('hero', 'rot') == 2 and status_layers('hero', 'rot') == [[2, 2]]"
+
+Expected: under `layered_sum` each application is its own layer, oldest
+first, and the status shows the SUM of their levels with the longest
+duration. Three hits of bleed 1 for 3 turns, one per turn (an automatic
+duration counting down at each of its turn ends), read level 1, 2, 3,
+then 2, 1, gone; the roster line lists the layers (`1 for 1 turn, 1 for 2
+turns, 1 for 3 turns`). An application without a level adds a layer at
+the definition's `level` data (2); one without a duration lasts as long
+as the status does, so a first application without one is permanent and
+the status stays permanent with a timed layer on top. max_level caps
+the total shown while the layers stay whole: 2 + 2 under max 3 shows 3,
+and when one layer runs out the other shows 2; a layer of 5 over a
+max_level of 3 stays 5 inside and the total reads 3 until it ends.
+
+
+SCENARIO 1414 — Layer tools, layer-aware writes, stack= per application, mode changes and transfers (#625)
+--------------------------------------------------------------------------------------------------------------
+
+!match new lt Lt 10 10
+!match use lt
+!ent add hero Hero 50 1 1 10
+!ent set_var hero team blue
+!ent add ogre Ogre 50 5 5 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre team red
+!status def burn
+!status apply ogre burn 3 2
+!status apply ogre burn 1 5
+!status layers ogre burn
+?? `ogre`'s `burn`: level 3, duration 5 (highest level first):
+?? 2. level 1, 5 turns
+!status layer set ogre burn 2 level=2
+?? `ogre.burn`: level 3, duration 5: level 3 for 2, then level 2 for 3 more.
+!eval "status_layer_set('ogre', 'burn', 0, duration=6)"
+?? = `[[3, 6]]`
+!status apply ogre burn 1 9
+!eval "status_set('ogre', 'burn', 'level', 1)"
+!assert "status_layers('ogre', 'burn') == [[1, 9]]"
+!status apply ogre burn 4 3
+!eval "status_set('ogre', 'burn', 'level', 2)"
+!assert "status_layers('ogre', 'burn') == [[2, 3], [1, 9]]"
+!ent status ogre set burn duration 2
+?? Set `ogre.burn.duration` to 2 on its layers: level 2, duration 2.
+!assert "status_layers('ogre', 'burn') == [[2, 2]]"
+!status apply ogre burn 1 6
+!status apply ogre burn 1 3 stack=extend
+!assert "status_layers('ogre', 'burn') == [[2, 5], [1, 9]]"
+!status apply ogre burn 2 stack=add_level
+!assert "status_layers('ogre', 'burn') == [[4, 5], [1, 9]]"
+!status apply ogre burn 1 12 stack=refresh
+!assert "status_layers('ogre', 'burn') == [[4, 5], [1, 12]]"
+!status apply ogre burn 1 7 stack=replace
+!assert "status_layers('ogre', 'burn') == [[4, 5], [1, 7]]"
+!status apply ogre burn 1 2 stack=layered_sum
+?? ❌ stack= takes refresh, add_level, extend, replace, none
+!status layer remove ogre burn 3
+?? ❌ `ogre`'s `burn` has 2 layers; there is no layer 3.
+!status stack burn layered_sum
+!assert "status_layers('ogre', 'burn') == [[4, 5], [1, 7]] and status_level('ogre', 'burn') == 5"
+!status apply ogre burn 2 1
+!status stack burn layered
+!assert "status_layers('ogre', 'burn') == [[4, 5], [1, 7]]"
+!status stack burn layered_sum
+!status apply ogre burn 1 7
+!status transfer ogre hero burn
+!assert "status_layers('hero', 'burn') == [[4, 5], [1, 7], [1, 7]] and status_level('hero', 'burn') == 6"
+!eval "status_layer_remove('hero', 'burn', -1)"
+?? = `[[4, 5], [1, 7]]`
+!status layer remove hero burn 1
+?? `hero.burn`: level 1, duration 7.
+!status layer remove hero burn 1
+?? `hero`'s `burn` lost its last layer and is removed.
+!assert "not status_has('hero', 'burn')"
+!status apply ogre burn 1 3
+!match bind pov=blue
+!match fog on
+!as player p
+!status layers ogre burn
+?? Could not find a unit named `ogre`
+!status layers hero burn
+?? ❌ `hero` has no status `burn`.
+!as host
+!match fog off
+!as player p
+!status layers ogre burn
+?? 1. level 1, 3 turns
+HARNESS-ALLOWS-ERRORS
+
+Expected: `!status layers` numbers a status's layers (layered: highest
+level first) and `!status layer set` edits one: burn 3 for 2 over 1 for
+5, its second layer raised to 2, reads level 3 for 2, then level 2 for 3
+more; status_layer_set (0-based) making the top layer 6 long drops the
+layer it now dominates. A write of the level changes the top layer: 3
+for 6 over 1 for 9 written 1 drops the top (3 - 2 = 1 is no longer above
+the next layer, which it merges into); 4 for 3 over 1 for 9 written 2
+leaves 2 for 3 over 1 for 9. A write of the duration sets the longest
+layer and trims the rest: written 2, only 2 for 2 is left. One
+application's `stack=` acts on the layers: extend lengthens every layer
+by 3, add_level raises the top layer by 2, refresh lengthens the layer
+at the applied level to 12 and replace sets that layer to 7; a layered
+mode isn't a per-application one, and a layer number past the list is
+refused. Switching burn to layered_sum keeps both layers (level 4 + 1
+= 5); after a 2 for 1 layer, switching back merges them through the
+front, which drops it. A transfer applies each layer to the new holder
+as its own application (4 + 1 + 1 under layered_sum); removing its
+layers one by one removes the status. Players read the
+layers through their channel's view: a unit fog hides reads as missing,
+a status a unit lacks is named as such.
+
+
+SCENARIO 1415 — Layers meet grants, resistance and max_duration: a grant's level acts on its own layer, each application is resisted, each layer capped (#625)
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new lg Lg 10 10
+!match use lg
+!ent add hero Hero 50 1 1 10
+!ent set_var hero footprint_w 2
+!ent set_var hero footprint_h 2
+!status def burn
+!zone new lava
+!zone fill lava 1 1 3 3
+!zone grant lava burn level=1
+!zone new deep
+!zone fill deep 3 1 4 4
+!zone grant deep burn level=2
+!assert "status_layers('hero', 'burn') == [[1, None]]"
+!status apply hero burn 3 2
+!assert "status_layers('hero', 'burn') == [[3, 2], [1, None]]"
+!ent tp hero 3 1
+!assert "status_layers('hero', 'burn') == [[3, 2], [2, None]]"
+!ent tp hero 1 1
+!assert "status_layers('hero', 'burn') == [[3, 2], [1, None]]"
+!ent add r Res 30 8 8 5
+!ent set_var r status_resist.bleed 1
+!status def bleed
+!status stack bleed layered_sum
+!status maxduration bleed 3
+!status apply r bleed 3 9
+!assert "status_layers('r', 'bleed') == [[2, 3]]"
+!status apply r bleed 1 2
+?? `r`: `bleed` fully resisted (level 1 -> 0) — no effect.
+!status apply r bleed 2 1
+!assert "status_layers('r', 'bleed') == [[2, 3], [1, 1]] and status_level('r', 'bleed') == 3"
+!status level bleed 2 max_duration 2
+!status apply r bleed 3 5
+!assert "status_layers('r', 'bleed') == [[2, 2], [1, 1], [2, 2]] and status_duration('r', 'bleed') == 2"
+HARNESS-ALLOWS-ERRORS
+
+Expected: standing on lava (a 2x2 body, every cell inside) the hero holds
+burn 1 from the zone, permanently; a fire bolt's burn 3 for 2 is a
+layer above it. Stepping into the deeper zone raises the grant's own
+layer to 2 while the bolt's layer stays, and stepping back lowers it to
+1 again. Under layered_sum each application meets resistance on its own:
+bleed 3 with 1 resisted lands as a layer of 2, a later bleed 1 is fully
+resisted (named in the reply) and adds nothing, bleed 2 adds a layer of
+1, so the total reads 3. max_duration holds each layer at its own level:
+3 at every level caps the 9 to 3; a level entry giving level 2 a cap of
+2 holds the new layer of 2 to 2 and lowers the first layer of 2 too, at
+the next change, while the layer of 1 keeps its 1.
+
+
+SCENARIO 1416 — Suppressed statuses: an antimagic field pauses everything a status gives while it stays on the unit (#340)
+----------------------------------------------------------------------------------------------------------------------------
+
+!match new sp Sp 10 10
+!match use sp
+!ent add hero Hero 50 1 1 10
+!ent set_var hero footprint_w 2
+!ent set_var hero footprint_h 2
+!ent add ogre Ogre 50 6 6 5
+!ent set_var hero actions.bolt.target none
+!ent set_var hero actions.bolt.body "say('zap')"
+!ent set_var hero actions.bolt.tags spell
+!status def haste
+!status data haste modifiers.m1.stat speed
+!status data haste modifiers.m1.op add
+!status data haste modifiers.m1.value 2
+!status grants_unit_tags haste fast
+!status glyph haste H
+!status passive haste add p1 on_turn_start "say('haste hums')"
+!status action haste dash target none
+!status action haste dash body "say('dash')"
+!status hook haste on_suppressed "say('haste fades')"
+!status hook haste on_resumed "say('haste returns')"
+!status def chains
+!status forbids_actions_with_tag chains spell
+!status def stun
+!status data stun skips_turn true
+!zone def new halo
+!status def holy
+!status aura holy halo radius=1
+!status def antimagic
+!status suspended_by haste antimagic
+?? `haste` is suppressed while its bearer holds `antimagic`.
+!status suspended_by chains antimagic
+!status suspended_by stun antimagic
+!status suspended_by holy antimagic
+!status suspended_by antimagic antimagic
+?? ❌ `antimagic` can't suppress itself.
+!status apply hero haste 1
+!status apply hero chains 1
+!status apply hero holy 1
+!assert "apply_mods('hero', 'speed', 3) == 5 and unit_has_tag('hero', 'fast') and len(zone_names()) == 1"
+!action hero bolt
+?? chains on `hero` forbids `spell` actions
+!action hero dash
+?? dash
+!status apply hero antimagic 1
+?? Hero's haste is suppressed.
+?? haste fades
+?? Hero's chains is suppressed.
+!assert "status_has('hero', 'haste') and not status_active('hero', 'haste') and status_active('hero', 'antimagic')"
+!assert "apply_mods('hero', 'speed', 3) == 3 and not unit_has_tag('hero', 'fast') and len(zone_names()) == 0"
+!action hero bolt
+?? zap
+!action hero dash
+?? ❌
+!ent info hero short
+?? haste [suppressed]
+!map
+?! H
+!status apply hero stun 1
+!turn next
+?! haste hums
+?? It is now **Hero**'s turn
+!ent status hero remove antimagic
+?? Hero's haste resumes.
+?? haste returns
+!assert "status_active('hero', 'haste') and apply_mods('hero', 'speed', 3) == 5 and len(zone_names()) == 1"
+!turn next
+!turn next
+?? `hero`'s turn skipped (stun)
+!passive list hero
+?? p1
+HARNESS-ALLOWS-ERRORS
+
+Expected: antimagic suppresses haste, chains, stun and holy (each
+definition's `suspended_by`; a status can't name itself). While
+suppressed each stays on the 2x2 hero (status_has true, status_active
+false, `[suppressed]` in its roster line) and gives nothing: haste's
+speed modifier, its granted tag `fast`, its map glyph, its held passive
+and its action `dash`; chains stops forbidding the spell, so `bolt`
+works; stun stops skipping the hero's turn; holy's aura zone goes. The
+suppressed and resumed lines print and the definition's on_suppressed /
+on_resumed hooks run. Removing antimagic lets them resume: the modifier
+and the aura are back, and stun skips the hero's next turn again.
+
+
+SCENARIO 1417 — suspended_while: a field that suppresses what stands in it, the countdown counting or pausing, undo and restart (#340)
+---------------------------------------------------------------------------------------------------------------------------------------
+
+!match new sw Sw 10 10
+!match use sw
+!ent add hero Hero 50 1 1 10
+!ent set_var hero footprint_w 2
+!ent set_var hero footprint_h 2
+!ent add ogre Ogre 50 8 8 5
+!zone new null
+!zone fill null 4 1 6 6
+!status def blessed
+!status duration_mode blessed auto
+!status suspended_while blessed "in_zone(self, 'null')"
+!status def ward
+!status tick ward "status_counter_add(self, status_name, -1)"
+!status suspended_while ward "in_zone(self, 'null')"
+!status suppressed_countdown ward pauses
+!status apply hero blessed 1 5
+!status apply hero ward 1 5
+!assert "status_active('hero', 'blessed') and status_active('hero', 'ward')"
+!ent tp hero 3 2
+?? Hero's blessed is suppressed.
+?? Hero's ward is suppressed.
+!assert "not status_active('hero', 'blessed') and not status_active('hero', 'ward')"
+!turn next
+!turn next
+!turn next
+!assert "status_duration('hero', 'blessed') == 4 and status_duration('hero', 'ward') == 5"
+!status suppressed_countdown ward counts
+!turn next
+!turn next
+!assert "status_duration('hero', 'blessed') == 3 and status_duration('hero', 'ward') == 4"
+!undo command 1
+!assert "status_duration('hero', 'ward') == 5 and not status_active('hero', 'ward')"
+!as restart
+!match use sw
+!assert "not status_active('hero', 'blessed') and status_has('hero', 'blessed')"
+!ent tp hero 1 1
+?? Hero's blessed resumes.
+?? Hero's ward resumes.
+!ent tp hero 4 4
+!status suspended_while blessed -
+?? Hero's blessed resumes.
+!assert "status_active('hero', 'blessed') and not status_active('hero', 'ward')"
+!status suspended_while ward "entity['nobody'].hp > 1"
+?? ⚠️ `ward`'s suspended_while failed (read as false)
+?? Hero's ward resumes.
+!assert "status_active('hero', 'ward')"
+
+Expected: blessed and ward are suppressed while their bearer stands in
+the `null` zone (`suspended_while`, judged after each command: the 2x2
+hero teleported with one column inside). Turns pass: blessed's automatic
+duration keeps counting (suppressed_countdown counts, the rule default)
+while ward's tick is paused and, under pauses, its duration stays at 5;
+switched to counts, the engine takes 1 off ward where its tick would
+have run. An undo puts the duration and the suppression back, a restart
+keeps the suppression. Leaving the zone resumes both; clearing blessed's
+trigger resumes it inside the zone. A suspended_while that fails reads
+as false, with a warning naming it. status_active reads in `$()`.
