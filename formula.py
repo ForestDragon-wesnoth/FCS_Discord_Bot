@@ -3750,7 +3750,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     #   status_del(eid, name, "path")       -> bool (True iff existed)
     #   status_add(eid, name)               -> bool (True iff newly added)
     #   status_remove(eid, name)            -> bool (True iff removed)
-    "status_has", "status_has_path", "status_get", "status_level_data",
+    "status_has", "status_active", "status_has_path", "status_get", "status_level_data",
     "status_source", "status_held_by",
     "status_resisted",
     # status_level(eid, name) / status_duration(eid, name) -> 0 when the
@@ -4019,7 +4019,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # Void cells: cells of a map's rectangle that don't exist.
     "is_void", "void_cells", "void_add", "void_remove",
     # A status's layers (layered stacking), [[level, duration], ...].
-    "status_layers",
+    "status_layers", "status_layer_set", "status_layer_remove",
     # ATB read prims (Active Time Battle): the charge target + an entity's
     # current charge rate. See the atb_* rules.
     "atb_threshold", "atb_rate",
@@ -4176,6 +4176,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "absorb_damage",
     "status_set", "status_del", "status_add", "status_remove",
     "status_apply", "status_force", "status_dispel", "status_transfer",
+    "status_layer_set", "status_layer_remove",
     "status_counter_add", "status_counter_set",
     "declare_winner",
     "var_set", "var_del", "var_clear",
@@ -4221,6 +4222,7 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "exists", "is_alive", "cell_behind",
     "last_damage", "last_healing", "status_source", "status_held_by",
     "is_void", "void_cells", "zone_can_move",
+    "status_active",
     "status_layers",
     'watch_exists', 'watchers_of',
     'map_of', 'maps', 'map_var_get', 'map_var_keys', 'map_var_has',
@@ -7592,6 +7594,19 @@ class FormulaEngine:
                 raise FormulaError(f"unknown entity id '{eid}'.")
             return name in e.status
 
+        def _status_active(eid_t: Any, name: Any) -> bool:
+            """status_active(eid, name): whether the unit holds status
+            `name` and it isn't suppressed (#340: its suspended_while /
+            suspended_by holds, so it gives nothing while status_has stays
+            true)."""
+            eid = _eid(eid_t)
+            if not isinstance(name, str):
+                raise FormulaError("status_active(eid, name): name must be "
+                                   "a string.")
+            if eid not in match.entities:
+                raise FormulaError(f"unknown entity id '{eid}'.")
+            return match.status_active(eid, name)
+
         def _status_level_fn(eid_t: Any, name: Any) -> Any:
             """status_level(eid, name): the level of the unit's status
             `name` (1 when it holds no level), 0 when the unit lacks it, so
@@ -7818,9 +7833,12 @@ class FormulaEngine:
         def _do_status_apply(fname: str, eid_t: Any, name: Any,
                              level: Any, duration: Any, force: bool,
                              rounding: Any = None,
-                             source: Any = _NO_SOURCE) -> bool:
+                             source: Any = _NO_SOURCE,
+                             stack: Any = None) -> bool:
             eid = _eid(eid_t)
             src = _status_source_arg(fname, source)
+            if stack is not None and not isinstance(stack, str):
+                raise FormulaError(f"{fname}(...): stack= is a mode name.")
             if not isinstance(name, str):
                 raise FormulaError(f"{fname}(eid, name, ...): name must be a string.")
             for label, v in (("level", level), ("duration", duration)):
@@ -7840,7 +7858,8 @@ class FormulaEngine:
                 match.surface_log(match.apply_status(eid, name, lv, du,
                                                      force=force,
                                                      rounding=rounding,
-                                                     source=src))
+                                                     source=src,
+                                                     stack=stack))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
             self._note_affected(eid)
@@ -7849,8 +7868,9 @@ class FormulaEngine:
         def _status_apply(eid_t: Any, name: Any,
                           level: Any = None, duration: Any = None,
                           rounding: Any = None,
-                          source: Any = _NO_SOURCE) -> bool:
-            """status_apply(eid, name, level=None, duration=None, rounding=None, source=...):
+                          source: Any = _NO_SOURCE,
+                          stack: Any = None) -> bool:
+            """status_apply(eid, name, level=None, duration=None, rounding=None, source=..., stack=None):
             apply a status, honoring its definition's stack mode (else the
             status_default_stack rule) when already present AND the target's
             resistance / weakness / immunity (an immune or fully-resisted
@@ -7861,9 +7881,14 @@ class FormulaEngine:
             definition's default data on a first application. `source` (a
             unit, default the unit whose action runs, None = none) records
             who applied it: status_source(eid, name), the default attacker
-            of the damage its tick deals. Returns True."""
+            of the damage its tick deals. `stack` names this application's
+            own stack mode (refresh, add_level, extend, replace, none; on a
+            status holding layers extend lengthens every layer, add_level
+            raises the top / newest one, refresh and replace act on the
+            layer at the applied level: `stack='extend'` adds turns to
+            every layer of a buff). Returns True."""
             return _do_status_apply("status_apply", eid_t, name, level,
-                                    duration, False, rounding, source)
+                                    duration, False, rounding, source, stack)
 
         def _status_resisted(eid_t: Any, name: Any, level: Any = 1,
                              duration: Any = None,
@@ -7955,15 +7980,16 @@ class FormulaEngine:
 
         def _status_force(eid_t: Any, name: Any,
                           level: Any = None, duration: Any = None,
-                          source: Any = _NO_SOURCE) -> bool:
-            """status_force(eid, name, level=None, duration=None, source=...): like
+                          source: Any = _NO_SOURCE,
+                          stack: Any = None) -> bool:
+            """status_force(eid, name, level=None, duration=None, source=..., stack=None): like
             status_apply but IGNORES the target's resistance/immunity — the
             level/increment lands at full strength regardless (cross-status
             blocked_by and the part immune/redirect rules are still honored).
             The 'forced affliction' counterpart to status_apply; `source` as
-            there. Returns True."""
+            there, `stack` as status_apply's. Returns True."""
             return _do_status_apply("status_force", eid_t, name, level,
-                                    duration, True, None, source)
+                                    duration, True, None, source, stack)
 
         def _status_source(eid_t: Any, name: Any) -> Any:
             """status_source(eid, name): the unit that applied status `name`
@@ -8190,6 +8216,7 @@ class FormulaEngine:
         ns["size_categories"] = _size_categories
 
         ns["status_has"]      = _status_has
+        ns["status_active"]   = _status_active
         ns["status_level"]    = _status_level_fn
         ns["status_duration"] = _status_duration
         ns["status_has_path"] = _status_has_path
@@ -8295,20 +8322,16 @@ class FormulaEngine:
                 raise FormulaError(f"unknown entity id '{eid}'.")
             if name not in e.status:
                 raise FormulaError(f"entity '{eid}' has no status '{name}'.")
-            from logic import status_layers_of, STATUS_LAYERS_KEY
-            if field == "duration" and status_layers_of(
-                    e.status[name]) is not None:
-                if absolute:
-                    # A set gives the status one duration: the layers
-                    # collapse to the level shown.
-                    e.status[name].pop(STATUS_LAYERS_KEY, None)
-                else:
-                    # Layers (layered stacking) count down together; the
-                    # level falls as the higher ones run out.
-                    left, log = match.tick_status_layers(eid, name, amount)
-                    match.surface_log(log)
-                    self._note_affected(eid)
-                    return left
+            from logic import stored_status_layers
+            if field == "duration" and not absolute and \
+                    stored_status_layers(e.status[name])[0] is not None:
+                # Layers count down together; the level falls as they run
+                # out. (A set of the duration sets the longest layer and
+                # trims the rest, #625: Match._settle_layers.)
+                left, log = match.tick_status_layers(eid, name, amount)
+                match.surface_log(log)
+                self._note_affected(eid)
+                return left
             # The current value reads through the level entries (user call,
             # S14): a level entry's `duration: 5` or `charges: 3` counts down
             # from 5 / 3, and the result is the instance's own key from then
@@ -8365,10 +8388,12 @@ class FormulaEngine:
         ns["is_status_immune"]    = _is_status_immune
         def _status_layers(eid_t: Any, name: Any) -> list:
             """status_layers(eid, name): the status's layers as [level,
-            duration] pairs, highest level first (layered stacking: burn 3
-            for 2 turns plus burn 1 for 5 is [[3, 2], [1, 5]]); one pair
-            for a status without layers, [] when the unit lacks it. A
-            duration of None is permanent. Loopable."""
+            duration] pairs: under layered stacking highest level first
+            (burn 3 for 2 turns plus burn 1 for 5 is [[3, 2], [1, 5]]),
+            under layered_sum oldest first (bleed 1 for 3 on turns 1 and
+            2, read on turn 2: [[1, 2], [1, 3]]); one pair for a status
+            without layers, [] when the unit lacks it. A duration of None
+            is permanent. Loopable."""
             eid = _eid(eid_t)
             e = match.entities.get(eid)
             if e is None:
@@ -8381,6 +8406,55 @@ class FormulaEngine:
             return [list(x) for x in match.status_layers(e.status[name],
                                                          name)]
 
+        def _layer_edit(fname: str, eid_t: Any, name: Any, i: Any,
+                        **kw: Any) -> Any:
+            eid = _eid(eid_t)
+            if eid not in match.entities:
+                raise FormulaError(f"unknown entity id '{eid}'.")
+            if not isinstance(name, str):
+                raise FormulaError(f"{fname}(eid, name, i, ...): name must "
+                                   f"be a string.")
+            if isinstance(i, bool) or not isinstance(i, int):
+                raise FormulaError(f"{fname}(...): i must be a whole "
+                                   f"number (0 = the first layer).")
+            try:
+                log = match.edit_status_layer(eid, name, i, **kw)
+            except (VTTError, NotFound) as ex:
+                raise FormulaError(f"{fname}(...): {ex}")
+            match.surface_log(log)
+            self._note_affected(eid)
+            e = match.entities.get(eid)
+            if e is None or name not in e.status:
+                return []
+            return [list(x) for x in match.status_layers(e.status[name],
+                                                         name)]
+
+        def _status_layer_set(eid_t: Any, name: Any, i: Any,
+                              level: Any = None,
+                              duration: Any = None) -> list:
+            """status_layer_set(eid, name, i, level=None, duration=None):
+            set layer `i` (0-based, negative from the end, in
+            status_layers order: highest level first under layered, oldest
+            first under layered_sum) of a status: its level and / or its
+            duration (`'permanent'` makes it permanent). A layered front is
+            rebuilt, so a layer another dominates drops. One status change;
+            returns the layers after it."""
+            perm = duration == "permanent"
+            return _layer_edit("status_layer_set", eid_t, name, i,
+                               level=level,
+                               duration=None if perm else duration,
+                               permanent=perm)
+
+        def _status_layer_remove(eid_t: Any, name: Any, i: Any) -> list:
+            """status_layer_remove(eid, name, i): remove layer `i`
+            (0-based, negative from the end, in status_layers order) of a
+            status; removing its last layer removes the status. Returns
+            the layers left ([] when the status went)."""
+            return _layer_edit("status_layer_remove", eid_t, name, i,
+                               remove=True)
+
+        ns["status_layer_set"]    = _status_layer_set
+        ns["status_layer_remove"] = _status_layer_remove
         ns["status_layers"]       = _status_layers
         ns["status_counter_add"]  = _status_counter_add
         ns["status_counter_set"]  = _status_counter_set

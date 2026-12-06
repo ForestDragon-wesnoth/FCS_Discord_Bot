@@ -21,7 +21,7 @@ from logic import (
 from logic import (TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_KEY, TEMPLATE_ON_SPAWN_KEY, SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, PASSIVES_KEY, held_passive_spec, SPRITE_EFFECT_FIELDS,
                    check_sprite_effect, check_sprite_effects, sprite_effect_items,
                    sprite_effect_text, EFFECT_PROBLEMS)
-from logic import STATUS_DURATION_MODES, STATUS_TICK_WHENS, STATUS_LAYERS_KEY, status_layers_of, TRANSFORM_STATUS_FLAGS, STATUS_SOURCE_LOST_MODES, SOURCE_TICK_WHENS, TRANSFORM_MODE_KEY, glyph_problem
+from logic import SUPPRESSED_COUNTDOWNS, STATUS_SUPPRESSED_KEY, STATUS_DURATION_MODES, STATUS_TICK_WHENS, STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY, STACK_MODES, STACK_OVERRIDE_MODES, stored_status_layers, TRANSFORM_STATUS_FLAGS, STATUS_SOURCE_LOST_MODES, SOURCE_TICK_WHENS, TRANSFORM_MODE_KEY, glyph_problem
 from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY_FOLDER_DEPTH,
                    folder_within)
 from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
@@ -292,7 +292,7 @@ READ_ONLY_SUBCOMMANDS: Dict[str, frozenset] = {
     "reveal_fog": frozenset({"list"}),
     "schedule":   frozenset({"list"}),
     "server":     frozenset({"storage", "perms"}),
-    "status":     frozenset({"list", "info"}),
+    "status":     frozenset({"list", "info", "layers"}),
     "system":     frozenset({"list", "info", "diff"}),
     # `!table roll <name>` only rolls a stored table (advances the RNG, no
     # board mutation), so players may roll a GM-defined table. def/remove stay
@@ -1860,6 +1860,16 @@ async def _settle_after(ctx: ReplyContext, mgr: MatchManager, name: str,
         return None
     pre_active_mid = mid
     m_post = mgr.matches[pre_active_mid]
+    if (getattr(m_post, "_action_depth", 0) == 0
+            and not _settles_nothing(name, args)
+            and m_post.suppress_trigger_names()):
+        # Suppressed statuses (#340): a suspended_while reads anything
+        # (where the unit stands, a var), so it is judged after the
+        # command as well as at each status change.
+        try:
+            m_post.surface_log(m_post.judge_suppression())
+        except VTTError as e:
+            await ctx.send(f"❌ judging suppressed statuses: {e}")
     aura_ran = False
     if (getattr(m_post, "_action_depth", 0) == 0
             and not _settles_nothing(name, args)
@@ -4062,16 +4072,28 @@ def _statuses_text(m: Optional[Match], status: Dict[str, Any]) -> str:
                 and lvl > 1):
             ctx.setdefault("stacked", lvl)
         ctx.pop(STATUS_LAYERS_KEY, None)
-        if status_layers_of(inst) is not None:
-            ctx["layers"] = status_layers_text(status_layers_of(inst))
+        ctx.pop(STATUS_SUM_LAYERS_KEY, None)
+        if ctx.pop(STATUS_SUPPRESSED_KEY, None):
+            ctx["suppressed"] = "suppressed"
+        kind, layers = stored_status_layers(inst)
+        if layers is not None:
+            ctx["layers"] = status_layers_text(layers, kind)
         out.append(_render_template(fmt if isinstance(fmt, str) and fmt
                                     else str(default), ctx))
     return ", ".join(out)
 
 
-def status_layers_text(layers: List[List[Any]]) -> str:
-    """Layers as read in a status line: `level 3 for 2, then level 1 for 3
-    more` (`... then level 1 permanently` for a permanent last layer)."""
+def status_layers_text(layers: List[List[Any]],
+                       kind: Optional[str] = "layered") -> str:
+    """Layers as read in a status line. `layered`: `level 3 for 2, then
+    level 1 for 3 more` (`... then level 1 permanently` for a permanent
+    last layer); `layered_sum` (#625): each layer oldest first, `2 for 1
+    turn, 1 for 3 turns` (`1 permanently`)."""
+    if kind == "layered_sum":
+        return ", ".join(
+            f"{lv} permanently" if du is None else
+            f"{lv} for {du} {'turn' if du == 1 else 'turns'}"
+            for lv, du in layers)
     parts = []
     prev = 0
     for i, (lv, du) in enumerate(layers):
@@ -15906,13 +15928,13 @@ registry.annotate_sub(
         "!system status <list <system> | info <system> <name> | "
         "def <system> <name> | rename <system> <name> <new_name> | "
         "copy <system> <name> <new_name> | tick <system> <name> <formula ...> | "
-        "hook <system> <name> <on_added|on_removed|on_changed|on_blocked> [<formula ...>] | "
-        "message <system> <name> <gained|lost|changed|blocked> [<format ...>|none|-] | "
+        "hook <system> <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...>] | "
+        "message <system> <name> <gained|lost|changed|blocked|suppressed|resumed> [<format ...>|none|-] | "
         "display <system> <name> [<format ...>] | "
         "visibility <system> <name> [<formula ...>] | "
         "when <system> <name> <turn_end|turn_start|round_start|round_end|source_turn_start|source_turn_end|never> | "
         "sprite <system> <name> <key|clear> [opacity=<n>] [tint=<color>] [layer=<n>] | "
-        "stack <system> <name> <layered|refresh|add_level|extend|replace|none> | "
+        "stack <system> <name> <layered|layered_sum|refresh|add_level|extend|replace|none> | "
         "maxlevel <system> <name> <n> | maxduration <system> <name> <n|-> | "
         "data <system> <name> <path> <value> | "
         "tick_priority <system> <name> <n|-> | "
@@ -16598,7 +16620,20 @@ async def _ent_status_body(ctx: ReplyContext, args: List[str],
             dcap = (m.status_max_duration(
                 name, m.status_level(m.entities[eid].status.get(name)))
                 if eid in m.entities else None)
-            if stored != value:
+            lkind, _lays = stored_status_layers(before)
+            now = (m.entities[eid].status.get(name)
+                   if eid in m.entities else None)
+            if lkind is not None and path in ("level", "duration") \
+                    and isinstance(now, dict):
+                # A write onto layers acts on them (#625).
+                k2, l2 = stored_status_layers(now)
+                du = m.status_field(now, name, "duration")
+                msg = (f"Set `{eid}.{name}.{path}` to {value!r} on its "
+                       f"layers: level {m.status_level(now)}, duration "
+                       f"{'∞' if du is None else du}"
+                       + (f": {status_layers_text(l2, k2)}" if l2 else "")
+                       + ".")
+            elif stored != value:
                 msg += (f" (capped by `{name}`'s max_level)"
                         if path == "level" and cap and stored == cap
                         else f" (capped by `{name}`'s max_duration)"
@@ -30843,12 +30878,15 @@ for _sub, _usage in (
         ("def", "!status def <name>"),
         ("remove", "!status remove <name>"),
         ("tick", "!status tick <name> <formula ...>"),
-        ("hook", "!status hook <name> <on_added|on_removed|on_changed|on_blocked> [<formula ...>]"),
+        ("hook", "!status hook <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...>]"),
         ("display", "!status display <name> [<format ...>]"),
-        ("message", "!status message <name> <gained|lost|changed|blocked> [<format ...>|none|-]"),
+        ("message", "!status message <name> <gained|lost|changed|blocked|suppressed|resumed> [<format ...>|none|-]"),
         ("visibility", "!status visibility <name> [<formula ...>]"),
+        ("suspended_while", "!status suspended_while <name> [<formula ...>|-]"),
+        ("suspended_by", "!status suspended_by <name> [<tokens ...>|-]"),
+        ("suppressed_countdown", "!status suppressed_countdown <name> <counts|pauses|->"),
         ("when", "!status when <name> <turn_end|turn_start|round_start|round_end|source_turn_start|source_turn_end|never>"),
-        ("stack", "!status stack <name> <layered|refresh|add_level|extend|replace|none>"),
+        ("stack", "!status stack <name> <layered|layered_sum|refresh|add_level|extend|replace|none>"),
         ("maxlevel", "!status maxlevel <name> <n>"),
         ("maxduration", "!status maxduration <name> <n|->"),
         ("data", "!status data <name> <path> <value>"),
@@ -30862,9 +30900,27 @@ for _sub, _usage in (
         ("sprite", "!status sprite <name> <key|clear> [opacity=<n>] [tint=<color>] [layer=<n>]"),
         ("list", "!status list"),
         ("info", "!status info <name>"),
-        ("apply", "!status apply <eid> <name> [level] [duration] [rounding=<floor|ceil|round>] [source=<unit>]"),
-        ("force", "!status force <eid> <name> [level] [duration] [source=<unit>]")):
+        ("apply", "!status apply <eid> <name> [level] [duration] [rounding=<floor|ceil|round>] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]"),
+        ("force", "!status force <eid> <name> [level] [duration] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]")):
     registry.annotate_sub("status", _sub, usage=_usage)
+registry.annotate_sub(
+    "status", "layers",
+    usage="!status layers <eid> <name>",
+    desc=("A status's layers, numbered (#625): under the layered stack mode "
+          "highest level first, under layered_sum oldest first (the levels "
+          "summed); a status without layers shows its one. Players read it "
+          "through the channel's view."),
+)
+registry.annotate_sub(
+    "status", "layer",
+    usage=("!status layer <set <eid> <name> <n> [level=<n>] "
+           "[duration=<n|permanent>] | remove <eid> <name> <n>>"),
+    desc=("Edit one layer of a status (#625), numbered as `!status layers` "
+          "lists them: `set` changes its level and / or duration, `remove` "
+          "takes it away (the last one removes the status). A layered front "
+          "is rebuilt, so a layer another dominates drops. Formulas: "
+          "status_layer_set / status_layer_remove (0-based)."),
+)
 registry.annotate_sub(
     "status", "resist_affects",
     usage="!status resist_affects <name> <level|duration|both|->",
@@ -31137,8 +31193,7 @@ for _sub in ACTION_RESTRICTION_FIELDS:
 
 _TICK_WHENS = ("turn_end", "turn_start", "round_start", "round_end",
                "source_turn_start", "source_turn_end", "never")
-_STACK_MODES = ("layered", "refresh", "add_level", "extend", "replace",
-                "none")
+_STACK_MODES = STACK_MODES
 # The `!status` subcommands that edit definitions, which `!system status`
 # runs on a system's library too: sub -> the words it needs.
 _STATUS_DEF_SUBS = {"def": 2, "rename": 3, "copy": 3, "remove": 2, "tick": 3,
@@ -31160,7 +31215,9 @@ _STATUS_DEF_SUBS = {"def": 2, "rename": 3, "copy": 3, "remove": 2, "tick": 3,
                     "action": 3, "action_tags": 2,
                     "removed_on_damage": 3,
                     "break_at_damage": 3, "damage_filter": 2,
-                    "tick_priority": 3, STATUS_AURA_FIELD: 3}
+                    "tick_priority": 3, STATUS_AURA_FIELD: 3,
+                    "suspended_while": 2, "suspended_by": 2,
+                    "suppressed_countdown": 3}
 
 # `!status level` (#259): a level entry's field -> the `!status`
 # subcommand that edits that field of a definition (run on a scratch
@@ -31188,6 +31245,9 @@ _LEVEL_FIELD_SUBS = {"tick": "tick", "tick_when": "when", "when": "when",
                      "tick_priority": "tick_priority",
                      "max_duration": "maxduration",
                      STATUS_AURA_FIELD: STATUS_AURA_FIELD,
+                     "suspended_while": "suspended_while",
+                     "suspended_by": "suspended_by",
+                     "suppressed_countdown": "suppressed_countdown",
                      **{f: f for f in ACTION_RESTRICTION_FIELDS},
                      **{f + UNLESS_SUFFIX: f + UNLESS_SUFFIX
                         for f in ACTION_RESTRICTION_FIELDS}}
@@ -31378,7 +31438,20 @@ def _split_status_tokens(raw: str) -> List[str]:
 
 async def _status_def_sub(ctx: ReplyContext, args: List[str], m: Match,
                           *rest, **kw):
-    """`_status_def_body`, recording the tags it stored (the vocabulary)."""
+    """`_status_def_body`, recording the tags it stored (the vocabulary),
+    then judging suppressed statuses again (#340: a trigger set, changed or
+    cleared)."""
+    reply = await _status_def_tagged(ctx, args, m, *rest, **kw)
+    judge = getattr(m, "judge_suppression", None)
+    if reply and judge is not None and m.entities:
+        lines = judge(full=True)
+        if lines:
+            reply = "\n".join([reply] + lines)
+    return reply
+
+
+async def _status_def_tagged(ctx: ReplyContext, args: List[str], m: Match,
+                             *rest, **kw):
     if STORED_TAGS.get() is None:
         return await _status_def_body(ctx, args, m, *rest, **kw)
     before = copy.deepcopy(m.status_definitions)
@@ -31829,7 +31902,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
                 f"({spec['metric']}) around each unit holding it." + note)
 
     if sub in ("resist_affects", "resist_rounding", "on_transform",
-               "if_source_lost", "duration_mode", "duration_when"):
+               "if_source_lost", "duration_mode", "duration_when",
+               "suppressed_countdown"):
         # #232: what resistance changes on this status, and how its result
         # rounds (over the status_resist_rounding rule); what a transform
         # does with it (keep / drop over the transform's flavor); `-`
@@ -31845,7 +31919,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
                    "on_transform": TRANSFORM_STATUS_FLAGS,
                    "if_source_lost": STATUS_SOURCE_LOST_MODES,
                    "duration_mode": STATUS_DURATION_MODES,
-                   "duration_when": STATUS_TICK_WHENS}[sub]
+                   "duration_when": STATUS_TICK_WHENS,
+                   "suppressed_countdown": SUPPRESSED_COUNTDOWNS}[sub]
         if val in ("-", "default", "clear"):
             m.status_definitions[name].pop(sub, None)
             return (f"`{name}` {sub} cleared ("
@@ -31859,7 +31934,10 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
                        "duration_mode": "the status_default_duration_mode "
                                         "rule decides).",
                        "duration_when": "an automatic duration counts "
-                                        "down when the status ticks)."
+                                        "down when the status ticks).",
+                       "suppressed_countdown":
+                           "the status_default_suppressed_countdown rule "
+                           "decides)."
                        }[sub])
         if val not in choices:
             return f"❌ {sub} must be one of: {', '.join(choices)} (or `-`)."
@@ -31934,7 +32012,12 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         if mode not in _STACK_MODES:
             return (f"❌ stack mode must be one of: {', '.join(_STACK_MODES)}.")
         m.status_definitions[name]["stack"] = mode
-        return (f"`{name}` stack mode = {mode}.")
+        # Live instances follow the new mode (#625): layered -> layered_sum
+        # keeps every layer, back merges them through the front, any other
+        # mode collapses them.
+        recap = getattr(m, "recap_status", None)
+        log = recap(name) if recap is not None else []
+        return "\n".join([f"`{name}` stack mode = {mode}."] + log)
 
     if sub == "maxlevel":
         if await return_help_if_not_enough_args(ctx, args, 3, "status", "maxlevel"):
@@ -32083,6 +32166,38 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
                 f"{sub[:-len(UNLESS_SUFFIX)]} while true)."
                 + (f"\n{warn}" if warn else ""))
 
+    if sub in ("suspended_while", "suspended_by"):
+        # #340: what suppresses the status (an expression, or status
+        # tokens matched against the bearer's other statuses); none clears.
+        if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
+            return ""
+        name = args[1]
+        if name not in m.status_definitions:
+            return (f"❌ No status definition `{name}`.")
+        raw = " ".join(args[2:]).strip()
+        sdef = m.status_definitions[name]
+        if raw in ("", "-"):
+            if sdef.pop(sub, None) is None:
+                return f"❌ `{name}` has no {sub}."
+            return f"Cleared `{name}`'s {sub}."
+        if sub == "suspended_while":
+            body = normalize_body_source(raw)
+            warn = check(body, sub, "eval")
+            sdef[sub] = body
+            return (f"`{name}` is suppressed while `{body}` is true (self "
+                    f"= the bearer, status_name bound; judged at each "
+                    f"status change on the unit and after each command)."
+                    + (f"\n{warn}" if warn else ""))
+        toks = _split_status_tokens(raw)
+        for t in toks:
+            if t.startswith("tag:"):
+                check_tag_filter(t[4:])
+            if t == name:
+                return (f"❌ `{name}` can't suppress itself.")
+        sdef[sub] = ",".join(toks)
+        return (f"`{name}` is suppressed while its bearer holds "
+                f"{' / '.join(f'`{t}`' for t in toks)}.")
+
     if sub == "visibility":
         # The expression deciding which team views see the status
         # (replacing status_visibility_condition for it); none clears it.
@@ -32130,6 +32245,8 @@ def _status_view_text(m: Match, e: Entity, sname: str) -> str:
                 "instance's") + "):"]
     rule_defaults = {"stack": "status_default_stack",
                      "duration_mode": "status_default_duration_mode",
+                     "suppressed_countdown":
+                         "status_default_suppressed_countdown",
                      "if_source_lost": "status_default_if_source_lost",
                      "visibility_condition": "status_visibility_condition"}
     empty = ("", None, [], {})
@@ -32189,7 +32306,7 @@ def _status_view_text(m: Match, e: Entity, sname: str) -> str:
         "resistible move). `sprite <name> <key|clear> [opacity=<n>] [tint=<name>] "
         "[layer=<n>]` sets a graphics OVERLAY drawn over afflicted entities "
         "(e.g. a burning overlay; default layer 150, above entities). "
-        "`hook <name> <on_added|on_removed|on_changed|on_blocked> <formula>` stores "
+        "`hook <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> <formula>` stores "
         "what the status does when it arrives, leaves or changes on a unit "
         "(self = the bearer; status_name, old_value, new_value and, on "
         "removal, removed_by: expired / dispel / transfer / removes / "
@@ -32198,7 +32315,7 @@ def _status_view_text(m: Match, e: Entity, sname: str) -> str:
         "status_applier, status_level_tried, status_duration_tried; not "
         "for a zone's grant), run after the on_status_* passives; no "
         "formula clears it. "
-        "`message <name> <gained|lost|changed|blocked> [<format ...> | "
+        "`message <name> <gained|lost|changed|blocked|suppressed|resumed> [<format ...> | "
         "none | -]` replaces the status_*_message_format line for this "
         "status (`none` = no line for it, `-` = the rule's again). "
         "`if_source_lost <name> <keep|remove|->` ends it when the unit "
@@ -32257,6 +32374,99 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if eid not in m.entities:
             raise NotFound(f"Entity '{eid}' not found.")
         return await ctx.send(_status_view_text(m, m.entities[eid], args[2]))
+
+    if sub == "layers":
+        # !status layers <eid> <name>: a player read through the view.
+        if await return_help_if_not_enough_args(ctx, args, 3, "status",
+                                                "layers"):
+            return
+        _check_tail(args, 3, (), "!status layers <eid> <name>")
+        eid = _query_eid(ctx, m, args[1])
+        e = m.entities[eid]
+        sname = args[2]
+        pov = _query_pov(ctx, m)
+        shown = m.visible_statuses(m.presented_statuses(e, pov), pov,
+                                   eid=eid)
+        inst = shown.get(sname) if isinstance(shown, dict) else None
+        if not isinstance(inst, dict):
+            return await ctx.send(f"❌ `{args[1]}` has no status `{sname}`.")
+        kind = (stored_status_layers(inst)[0]
+                or m.status_layer_kind(inst, sname))
+        layers = m.status_layers(inst, sname)
+        order = {"layered": "highest level first",
+                 "layered_sum": "oldest first, the levels summed"
+                 }.get(kind or "", "its one layer")
+        du = m.status_field(inst, sname, "duration")
+        lines = [f"`{args[1]}`'s `{sname}`: level {m.status_level(inst)}, "
+                 f"duration {'∞' if du is None else du} ({order}):"]
+        for i, (lv, d) in enumerate(layers, 1):
+            lines.append(f"  {i}. level {lv}, "
+                         + ("permanent" if d is None else
+                            f"{d} {'turn' if d == 1 else 'turns'}"))
+        return await ctx.send("\n".join(lines))
+
+    if sub == "layer":
+        # !status layer set <eid> <name> <n> [level=<n>] [duration=<n|permanent>]
+        # !status layer remove <eid> <name> <n>
+        usage = ("!status layer set <eid> <name> <n> [level=<n>] "
+                 "[duration=<n|permanent>] | remove <eid> <name> <n>")
+        op = args[1].lower() if len(args) > 1 else ""
+        if op not in ("set", "remove") or len(args) < 5:
+            raise VTTError(f"Usage: `{usage}`.")
+        eid = _resolve_eid(m, args[2])
+        if eid not in m.entities:
+            raise NotFound(f"Entity '{args[2]}' not found.")
+        sname = args[3]
+        try:
+            n = int(args[4])
+        except ValueError:
+            raise VTTError(f"`{args[4]}` isn't a layer number: they count "
+                           f"from 1 as `!status layers` lists them.")
+        if n < 1:
+            raise VTTError("Layers count from 1 as `!status layers` lists "
+                           "them.")
+        pinst = m.entities[eid].status.get(sname)
+        if isinstance(pinst, dict):
+            have = len(m.status_layers(pinst, sname))
+            if n > have:
+                raise VTTError(f"`{eid}`'s `{sname}` has {have} layer"
+                               f"{'' if have == 1 else 's'}; there is no "
+                               f"layer {n}.")
+        kw: Dict[str, Any] = {}
+        for a in args[5:]:
+            k, eq, v = a.partition("=")
+            k = k.lower()
+            if op != "set" or not eq or k not in ("level", "duration") \
+                    or k in kw:
+                raise VTTError(f"Unexpected `{a}` — usage: `{usage}`.")
+            if k == "duration" and v.lower() in ("permanent", "-"):
+                kw["permanent"] = True
+                kw[k] = None
+                continue
+            try:
+                kw[k] = int(v)
+            except ValueError:
+                raise VTTError(f"{k}= takes a whole number"
+                               + (" or `permanent`" if k == "duration"
+                                  else "") + f", not `{v}`.")
+        if op == "set" and not kw:
+            raise VTTError(f"`!status layer set` needs level= and / or "
+                           f"duration= — usage: `{usage}`.")
+        with _quiet_status_lines(m, (eid, sname)):
+            log = m.edit_status_layer(eid, sname, n - 1,
+                                      remove=(op == "remove"), **kw)
+        e = m.entities.get(eid)
+        inst = e.status.get(sname) if e is not None else None
+        if not isinstance(inst, dict):
+            head = f"`{eid}`'s `{sname}` lost its last layer and is removed."
+        else:
+            kind, lays = stored_status_layers(inst)
+            du = m.status_field(inst, sname, "duration")
+            head = (f"`{eid}.{sname}`: level {m.status_level(inst)}, "
+                    f"duration {'∞' if du is None else du}"
+                    + (f": {status_layers_text(lays, kind)}" if lays else "")
+                    + ".")
+        return await ctx.send("\n".join([head] + log))
 
     if sub == "resist":
         if await return_help_if_not_enough_args(ctx, args, 3, "status", "resist"):
@@ -32332,8 +32542,8 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await ctx.send("❌ op must be `add` or `set`.")
         prim = "status_counter_add" if op == "add" else "status_counter_set"
         pe = m.entities.get(eid)
-        had_layers = (field == "duration" and pe is not None
-                      and status_layers_of(pe.status.get(sname)) is not None)
+        had_layers = (pe is not None and stored_status_layers(
+            pe.status.get(sname))[0] is not None)
         try:
             with _quiet_status_lines(m, (eid, sname)):
                 new = FormulaEngine(m).eval_expression(
@@ -32345,11 +32555,16 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         e = m.entities.get(eid)
         gone = e is None or sname not in e.status
         tail = " (status removed at <=0)" if gone else ""
-        layers = (status_layers_of(e.status[sname])
-                  if not gone and field == "duration" else None)
+        kind, layers = (stored_status_layers(e.status[sname])
+                        if not gone and field in ("duration", "level")
+                        else (None, None))
         if layers is not None:
-            return await ctx.send(f"`{eid}.{sname}`: "
-                                  f"{status_layers_text(layers)}.")
+            inst = e.status[sname]
+            lead = (f"level {m.status_level(inst)}: "
+                    if kind == "layered_sum" else "")
+            return await ctx.send(
+                f"`{eid}.{sname}`: {lead}"
+                f"{status_layers_text(layers, kind)}.")
         if had_layers and not gone:
             # The higher layers ran out: one layer is left.
             inst = e.status[sname]
@@ -32456,6 +32671,7 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return
         rounding = None
         source = None
+        stack = None
         rest_args = []
         for a in args:
             k, eq, v = a.partition("=")
@@ -32464,6 +32680,13 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     return await ctx.send(
                         f"❌ rounding= takes {', '.join(RESIST_ROUNDINGS)}.")
                 rounding = v
+            elif eq and k.lower() == "stack":
+                # #625: this application's own stack mode.
+                if v.lower() not in STACK_OVERRIDE_MODES + STACK_MODES:
+                    return await ctx.send(
+                        f"❌ stack= takes "
+                        f"{', '.join(STACK_OVERRIDE_MODES)}.")
+                stack = v.lower()
             elif eq and k.lower() == "source":
                 # #227: who applied it (status_source; a tick's damage
                 # credits it).
@@ -32498,7 +32721,8 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         pre_reason = None
         if not force and eid in m.entities and name in m.entities[eid].status:
             pre_reason = m.status_apply_block_reason(eid, name, level,
-                                                     duration, rounding)
+                                                     duration, rounding,
+                                                     stack=stack)
             pre_inst = copy.deepcopy(m.entities[eid].status[name])
         ae = m.entities.get(eid)
         try:
@@ -32509,7 +32733,7 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                      name)):
                 event_log = m.apply_status(eid, name, level, duration,
                                            force=force, rounding=rounding,
-                                           source=source)
+                                           source=source, stack=stack)
         except (VTTError, NotFound) as ex:
             return await ctx.send(f"❌ {ex}")
         tail = ("\n" + "\n".join(event_log)) if event_log else ""
@@ -32554,12 +32778,12 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         inst = e.status.get(name, {})
         # The duration as the status reads it, level entries included (S14).
         dur = m.status_field(inst, name, "duration")
-        layers = status_layers_of(inst)
+        kind, layers = stored_status_layers(inst)
         return await ctx.send(
             f"{verb} `{name}` to `{eid}` "
             f"(level={inst.get('level', '?')}, "
             f"duration={'∞' if dur is None else dur}"
-            + (f": {status_layers_text(layers)}" if layers else "")
+            + (f": {status_layers_text(layers, kind)}" if layers else "")
             + f").{tail}"
         )
 
