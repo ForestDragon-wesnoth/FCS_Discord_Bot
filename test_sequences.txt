@@ -37329,7 +37329,7 @@ Alpha's first turn 17 hp and [[3, 1], [1, 4]]; after its second the level
 turns each deal 3 + 3 + 1 + 1 + 1 = 9: both end at 11 hp and the burn is
 gone.
 
-SCENARIO 1059 — Re-applying never shortens: layered keeps the longer duration and drops a dominated application, refresh and add_level only lengthen, replace still overwrites, and extend, a direct write or a counter set collapse the layers
+SCENARIO 1059 — Re-applying never shortens: layered keeps the longer duration and drops a dominated application, refresh and add_level only lengthen, replace still overwrites, extend collapses the layers, and a direct write or a counter set trims them
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 !match new lr Refresh 6 6
 !match use lr
@@ -37365,7 +37365,7 @@ SCENARIO 1059 — Re-applying never shortens: layered keeps the longer duration 
 !status apply a burn 1 10
 !assert "status_layers('a', 'burn') == [[3, 8], [1, 10]]"
 !ent status a set burn duration 4
-?? Set `a.burn.duration` = 4.
+?? Set `a.burn.duration` to 4 on its layers: level 3, duration 4.
 !assert "status_layers('a', 'burn') == [[3, 4]]"
 !status apply a burn 1 10
 !status counter a burn set 3
@@ -37392,8 +37392,9 @@ rises each time and the duration only grows (4, then 4, then 6). Under
 replace an application overwrites both, so chill drops to 1 for 2.
 Switching burn to extend collapses its layers to what it shows (3 for 6)
 and adds the 2: 3 for 8. Back on layered, a burn 1 for 10 layers again;
-a direct write of the duration collapses the layers to the level shown
-with the written duration, and so does a counter set. Resistance
+a direct write of the duration sets the longest layer and trims the
+others to at most it (#625), so 3 for 8 and 1 for 10 written 4 leave 3
+for 4 (the trimmed 1 for 4 is dominated), and so does a counter set. Resistance
 reduces each layered application's level: with 2 against burn, 3 for 2
 arrives as 1 for 2 and 4 for 5 as 2 for 5, which outlasts it. The
 primitive refresh mode (`mark`) keeps the level it has and only
@@ -46531,14 +46532,16 @@ SCENARIO 1258 — max_duration caps every duration of a status, each layer at it
 !status counter orc burn add 10
 !assert "status_layers('orc', 'burn') == [[2, 1], [1, 3]]"
 !ent status orc set burn duration 9
-?? (capped by `burn`'s max_duration)
-!assert "status_level('orc', 'burn') == 2 and status_duration('orc', 'burn') == 1"
+?? on its layers: level 2, duration 3: level 2 for 1, then level 1 for 2 more
+!assert "status_layers('orc', 'burn') == [[2, 1], [1, 3]]"
 !status def ward
 !status apply orc ward 1
 !status maxduration ward 2
 !assert "status_duration('orc', 'ward') == None"
 !status counter orc ward set 9
 !assert "status_duration('orc', 'ward') == 2"
+!ent status orc set ward duration 9
+?? (capped by `ward`'s max_duration)
 !status def slow
 !status apply orc slow 1 6
 !status maxduration slow 4
@@ -46557,8 +46560,10 @@ duration at every write, like max_level caps the level: an application
 of 10 lands as 3, and a level entry gives level 2 its own cap of 1. With
 layers each layer is held at its own level's cap, so burn 2 for 5 over
 burn 1 for 3 keeps both layers (level 2 for 1, then level 1 for 3), and a counter
-adding 10 leaves them there. A direct write is capped and the reply says
-so. A permanent status stays permanent when a cap arrives; a counter set
+adding 10 leaves them there. A direct write of the duration acts on the
+layers (#625): the longest takes it, held to its own cap (3), the other
+stays at 1. A direct write of a status without layers is capped and the
+reply says so. A permanent status stays permanent when a cap arrives; a counter set
 gives it a duration, held to the cap. Lowering the cap shortens live
 instances (slow 6 -> 4); `-` removes it. A cap that isn't a whole number
 is refused.

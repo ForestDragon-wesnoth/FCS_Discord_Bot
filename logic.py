@@ -687,16 +687,29 @@ def check_status_self_grant(sname: str, path: str, value: Any) -> None:
         raise VTTError(f"`{sname}` can't grant {what} to itself.")
 
 
-# Status layers (the layered stack mode): an instance holding applications of
-# several levels keeps them as [[level, duration], ...] under this key,
-# highest level first, only while there are two or more. Each layer is one
-# no other layer dominates (higher or equal level AND at least as long),
-# so levels fall and durations rise along the list; the instance's own
-# `level` is the first layer's, its `duration` the last (longest) one's
-# (None = permanent). A countdown on `duration` ticks every layer; any
-# other write of the level or duration collapses the layers to the values
-# written (Match._cap_live_status).
+# Status layers. Under the `layered` stack mode an instance holding
+# applications of several levels keeps them as [[level, duration], ...]
+# under STATUS_LAYERS_KEY, highest level first, only while there are two
+# or more. Each layer is one no other layer dominates (higher or equal
+# level AND at least as long), so levels fall and durations rise along the
+# list; the instance's own `level` is the first layer's, its `duration`
+# the last (longest) one's (None = permanent).
+# Under `layered_sum` (#625) every application is its own layer, oldest
+# first, never merged or pruned, under STATUS_SUM_LAYERS_KEY (kept while
+# there are two or more, or one whose level max_level caps); the instance
+# shows the SUM of the levels (held to max_level, the layers staying
+# whole) and the longest duration.
+# A countdown on `duration` ticks every layer; any other write of the level
+# or duration acts on the layers (Match._settle_layers).
 STATUS_LAYERS_KEY = "__layers"
+STATUS_SUM_LAYERS_KEY = "__sum_layers"
+STACK_MODES = ("layered", "layered_sum", "refresh", "add_level", "extend",
+               "replace", "none")
+LAYERED_MODES = ("layered", "layered_sum")
+# The modes a single application may name (`stack=` on status_apply /
+# `!status apply`): the one-layer modes; the layered ones are a
+# definition's.
+STACK_OVERRIDE_MODES = ("refresh", "add_level", "extend", "replace", "none")
 
 
 def _layer_len(d: Any) -> float:
@@ -719,11 +732,8 @@ def status_layer_front(layers: List[List[Any]]) -> List[List[Any]]:
     return out
 
 
-def status_layers_of(inst: Any) -> Optional[List[List[Any]]]:
-    """The stored layers of a status instance, or None when it holds one
-    (or a malformed value)."""
-    raw = inst.get(STATUS_LAYERS_KEY) if isinstance(inst, dict) else None
-    if not isinstance(raw, list) or len(raw) < 2:
+def _parse_layers(raw: Any, least: int) -> Optional[List[List[Any]]]:
+    if not isinstance(raw, list) or len(raw) < least:
         return None
     out = []
     for r in raw:
@@ -737,11 +747,46 @@ def status_layers_of(inst: Any) -> Optional[List[List[Any]]]:
     return out
 
 
+def status_layers_of(inst: Any) -> Optional[List[List[Any]]]:
+    """The stored `layered` layers of a status instance, or None when it
+    holds one (or a malformed value)."""
+    raw = inst.get(STATUS_LAYERS_KEY) if isinstance(inst, dict) else None
+    return _parse_layers(raw, 2)
+
+
+def status_sum_layers_of(inst: Any) -> Optional[List[List[Any]]]:
+    """The stored `layered_sum` layers of a status instance (oldest first),
+    or None when it holds none (or a malformed value)."""
+    raw = inst.get(STATUS_SUM_LAYERS_KEY) if isinstance(inst, dict) else None
+    return _parse_layers(raw, 1)
+
+
+def stored_status_layers(inst: Any
+                         ) -> Tuple[Optional[str], Optional[List[List[Any]]]]:
+    """(kind, layers) an instance stores: ("layered", its front),
+    ("layered_sum", its layers oldest first) or (None, None)."""
+    lay = status_layers_of(inst)
+    if lay is not None:
+        return "layered", lay
+    lay = status_sum_layers_of(inst)
+    if lay is not None:
+        return "layered_sum", lay
+    return None, None
+
+
+def sum_layer_duration(layers: List[List[Any]]) -> Any:
+    """The longest duration of `layers` (None when one is permanent)."""
+    if any(du is None for _lv, du in layers):
+        return None
+    return max(du for _lv, du in layers)
+
+
 def write_status_layers(inst: Dict[str, Any],
                         layers: List[List[Any]]) -> None:
     """Store `layers` (already a front, highest level first) on `inst`:
     its level and duration from them, the list itself only for two or
     more."""
+    inst.pop(STATUS_SUM_LAYERS_KEY, None)
     inst["level"] = layers[0][0]
     if layers[-1][1] is None:
         inst.pop("duration", None)
@@ -753,28 +798,63 @@ def write_status_layers(inst: Dict[str, Any],
         inst.pop(STATUS_LAYERS_KEY, None)
 
 
-def settle_status_layers(inst: Any, cap: Callable[[Any], Any],
-                         dur_cap: Optional[Callable[[Any, Any], Any]] = None
-                         ) -> bool:
-    """Keep `inst`'s layers true to it: each layer's level held by `cap`
-    (max_level) and its duration by `dur_cap(level, duration)`
-    (max_duration at that level, #116), the list rebuilt as a front, and
-    dropped (collapsed to the instance's own level and duration) when a
-    write changed either. True when the layers stay."""
-    layers = status_layers_of(inst)
-    if layers is None:
-        if isinstance(inst, dict):
-            inst.pop(STATUS_LAYERS_KEY, None)
-        return False
-    front = status_layer_front([[cap(lv), du] for lv, du in layers])
-    lv, du = inst.get("level"), inst.get("duration")
-    if not same_value(lv, front[0][0]) or not same_value(du, front[-1][1]):
-        inst.pop(STATUS_LAYERS_KEY, None)
-        return False
-    if dur_cap is not None:
-        front = status_layer_front([[a, dur_cap(a, b)] for a, b in front])
-    write_status_layers(inst, front)
-    return True
+def write_sum_layers(inst: Dict[str, Any], layers: List[List[Any]],
+                     cap: Callable[[Any], Any]) -> None:
+    """Store `layered_sum` `layers` (oldest first) on `inst`: its level the
+    sum held by `cap` (max_level), its duration the longest; the list kept
+    while it holds two or more, or one whose level `cap` lowers."""
+    inst.pop(STATUS_LAYERS_KEY, None)
+    total = sum(lv for lv, _du in layers)
+    if total == int(total):
+        total = int(total)
+    inst["level"] = cap(total)
+    du = sum_layer_duration(layers)
+    if du is None:
+        inst.pop("duration", None)
+    else:
+        inst["duration"] = du
+    if len(layers) > 1 or inst["level"] != total:
+        inst[STATUS_SUM_LAYERS_KEY] = [list(x) for x in layers]
+    else:
+        inst.pop(STATUS_SUM_LAYERS_KEY, None)
+
+
+def _shift_layer_level(layers: List[List[Any]], at: int,
+                       delta: Any) -> List[List[Any]]:
+    """`delta` added to the level of layer `at` (0 = first); a layer falling
+    to 0 or below drops and the rest of a reduction carries on to the next
+    layer toward the other end (`at` 0: the following ones; -1: the ones
+    before it)."""
+    out = [list(x) for x in layers]
+    step = 1 if at == 0 else -1
+    i = 0 if at == 0 else len(out) - 1
+    out[i][0] = out[i][0] + delta
+    while out and 0 <= i < len(out) and out[i][0] <= 0:
+        carry = out[i][0]
+        del out[i]
+        if step < 0:
+            i -= 1
+        if not (0 <= i < len(out)):
+            break
+        out[i][0] = out[i][0] + carry
+    for x in out:
+        if isinstance(x[0], float) and x[0] == int(x[0]):
+            x[0] = int(x[0])
+    return out
+
+
+def _set_longest_duration(layers: List[List[Any]], du: Any
+                          ) -> List[List[Any]]:
+    """The longest layer's duration set to `du`, the others trimmed to at
+    most it (None = permanent: the longest becomes permanent)."""
+    out = [list(x) for x in layers]
+    longest = max(range(len(out)), key=lambda i: (_layer_len(out[i][1]), i))
+    for i, x in enumerate(out):
+        if i == longest:
+            x[1] = du
+        elif du is not None and _layer_len(x[1]) > du:
+            x[1] = du
+    return out
 
 
 STATUS_LEVELS_FIELD = "levels"
@@ -3367,8 +3447,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "default": "layered",
         "schema": {
             "type": "enum",
-            "choices": ["layered", "refresh", "add_level", "extend",
-                        "replace", "none"],
+            "choices": ["layered", "layered_sum", "refresh", "add_level",
+                        "extend", "replace", "none"],
         },
         "desc": (
             "Default re-application behavior for apply_status / `!status "
@@ -3380,16 +3460,36 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "running, so burn 3 for 2 turns plus burn 1 for 5 is level 3 "
             "for 2 turns, then level 1 for 3 more; a re-application never "
             "shortens what is left; a countdown on `duration` ticks every "
-            "layer, and any other write of the level or duration collapses "
-            "them to what was written), 'refresh' (keep the level; the "
+            "layer), 'layered_sum' (every application is its own layer, "
+            "never merged: the status shows the SUM of their levels and the "
+            "longest duration, a countdown ticks every layer and a layer "
+            "running out takes its level off the total; three hits of "
+            "bleed 1 for 3 turns on turns 1, 2 and 3 read level 1, 2, 3, "
+            "then 2, 1, gone. An application without a level adds one at "
+            "the definition's `level` data, else 1; without a duration it "
+            "lasts as long as the status does now; max_level caps the "
+            "total shown while every layer stays whole, so 2 + 2 under "
+            "max_level 3 shows 3, then 2 when one ends), 'refresh' (keep the level; the "
             "duration only grows, to the longer of what is left and the "
             "new one), 'add_level' (level += applied, capped at the "
             "definition's max_level; the duration only grows), 'extend' "
             "(add to remaining duration, keep level), 'replace' (overwrite "
             "level + duration, the one mode that can shorten it), 'none' "
-            "(re-application is a no-op while the status is present). The "
-            "modes but layered act on the level and longest duration a "
-            "layered status shows, collapsing its layers. "
+            "(re-application is a no-op while the status is present). "
+            "Under both layered modes a write of the level (status_set, "
+            "`!ent status set`, a counter on the level) changes the top "
+            "layer (layered) or the newest (layered_sum), a layer falling "
+            "to 0 dropping and the rest of a reduction carrying on; a write "
+            "of the duration sets the longest layer and trims the rest to "
+            "at most it. One application may name its own mode "
+            "(`stack=` on status_apply / `!status apply`: refresh, "
+            "add_level, extend, replace, none); on a status holding layers "
+            "extend lengthens every layer, add_level raises the top / "
+            "newest one, refresh and replace act on the layer at the "
+            "applied level. Changing a definition's mode converts its live "
+            "instances: layered -> layered_sum keeps every layer, back "
+            "merges them through the front, any other mode collapses them "
+            "to the level and duration shown. "
             "A first application (status not yet present) always just sets "
             "the given level/duration regardless of mode."
         ),
@@ -18774,7 +18874,8 @@ class Match:
                 fold = self.resist_fold(e.id, sname, new_lv, level=new_lv)
                 new_lv = fold["value"] if fold["applies"] else \
                     self.status_level(inst)
-            inst["level"] = self._cap_status_level(sdef, new_lv)
+            if not self._grant_layer_level(inst, sname, sdef, old, new_lv):
+                inst["level"] = self._cap_status_level(sdef, new_lv)
         inst[ZONE_SPEC_KEY] = copy.deepcopy(spec)
         self._grant_changes += 1
         after = copy.deepcopy(inst)
@@ -18782,6 +18883,32 @@ class Match:
         if same_value(strip(before), strip(after)):
             return []
         return self._emit_status_diff(e.id, sname, before, after)
+
+    def _grant_layer_level(self, inst: Dict[str, Any], sname: str,
+                           sdef: Dict[str, Any], old: Any,
+                           new_lv: Any) -> bool:
+        """A grant's level change on an instance holding layers acts on the
+        grant's own layer (#625): the layer at the level it gave last (a
+        permanent one first; under layered_sum the oldest such). False when
+        the instance holds no layers or none matches."""
+        kind, layers = stored_status_layers(inst)
+        if kind is None or not isinstance(old, dict) \
+                or old.get("level") is None:
+            return False
+        at = [i for i, x in enumerate(layers) if x[0] == old.get("level")]
+        if not at:
+            return False
+        perm = [i for i in at if layers[i][1] is None]
+        i = (perm or at)[0]
+        layers = [list(x) for x in layers]
+        layers[i][0] = int(new_lv)
+        cap = lambda v: self._cap_status_level(sdef, v)
+        if kind == "layered_sum":
+            write_sum_layers(inst, layers, cap)
+        else:
+            write_status_layers(
+                inst, status_layer_front([[cap(a), b] for a, b in layers]))
+        return True
 
     def strip_zone_grants(self, e: "Entity") -> None:
         """Drop the statuses a zone holds on `e` without hooks (a dying
@@ -29190,19 +29317,99 @@ class Match:
             capped = self._cap_status_level(sdef, lvl)
             if capped != lvl:
                 d["level"] = capped
-        # Layers (layered stacking) follow the instance: capped, and
-        # collapsed when a write set the level or duration itself.
-        layered = False
-        if STATUS_LAYERS_KEY in d:
-            layered = settle_status_layers(
-                d, lambda v: self._cap_status_level(sdef, v),
-                lambda lv, du: self.cap_status_duration(name, lv, du))
+        # Layers (#625) follow the instance: a write of its level or
+        # duration acts on them, each held to max_duration at its level.
+        layered = self._settle_layers(name, d)
         if not layered and "duration" in d:
             du = d["duration"]
             capped = self.cap_status_duration(
                 name, self.status_level(d), du)
             if capped is not du:
                 d["duration"] = capped
+
+    def status_stack_mode(self, name: str) -> str:
+        """Status `name`'s stack mode: its definition's `stack`, else the
+        status_default_stack rule."""
+        sdef = self.status_definitions.get(name)
+        mode = sdef.get("stack") if isinstance(sdef, dict) else None
+        if mode not in STACK_MODES:
+            mode = str(self.rules.get("status_default_stack", "layered"))
+        return mode if mode in STACK_MODES else "layered"
+
+    def _settle_layers(self, name: str, d: Dict[str, Any]) -> bool:
+        """Keep status instance `d`'s stored layers true to it (#625):
+
+        - a write of its level (status_set, `!ent status set`, a counter
+          on the level) changes the top layer (`layered`) or the newest
+          (`layered_sum`) by the difference, a layer falling to 0 dropping
+          and the rest of a reduction carrying on;
+        - a write of its duration sets the longest layer and trims the
+          rest to at most it;
+        - the layers follow the status's stack mode: `layered` keeps the
+          front of them, `layered_sum` keeps every layer, any other mode
+          collapses them to the level and duration shown;
+        - each layer's duration is held to max_duration at its level, a
+          `layered` layer's level to max_level (a `layered_sum` total is
+          capped, its layers stay whole).
+
+        True when layers stay."""
+        kind, layers = stored_status_layers(d)
+        if kind is None:
+            d.pop(STATUS_LAYERS_KEY, None)
+            d.pop(STATUS_SUM_LAYERS_KEY, None)
+            return False
+        sdef = self.status_definitions.get(name) or {}
+        cap = lambda v: self._cap_status_level(sdef, v)
+        if kind == "layered":
+            shown_lv, shown_du = layers[0][0], layers[-1][1]
+        else:
+            total = sum(lv for lv, _du in layers)
+            shown_lv, shown_du = cap(total), sum_layer_duration(layers)
+        lv, du = d.get("level", 1), d.get("duration")
+
+        def num(v: Any) -> bool:
+            return isinstance(v, (int, float)) and not isinstance(v, bool)
+        if not num(lv) or not (du is None or num(du)):
+            d.pop(STATUS_LAYERS_KEY, None)
+            d.pop(STATUS_SUM_LAYERS_KEY, None)
+            return False
+        if not same_value(lv, shown_lv):
+            if kind == "layered":
+                layers = _shift_layer_level(layers, 0, lv - shown_lv)
+            else:
+                layers = _shift_layer_level(layers, -1, lv - total)
+            if not layers:
+                # Every layer ran out: the instance keeps what was written.
+                d.pop(STATUS_LAYERS_KEY, None)
+                d.pop(STATUS_SUM_LAYERS_KEY, None)
+                return False
+        if not same_value(du, shown_du):
+            layers = _set_longest_duration(layers, du)
+        mode = self.status_stack_mode(name)
+        if mode not in LAYERED_MODES:
+            # A one-layer mode: the layers collapse to what they show.
+            if kind == "layered":
+                front = status_layer_front(layers)
+                lv, du = front[0][0], front[-1][1]
+            else:
+                lv = cap(sum(x[0] for x in layers))
+                du = sum_layer_duration(layers)
+            d.pop(STATUS_LAYERS_KEY, None)
+            d.pop(STATUS_SUM_LAYERS_KEY, None)
+            d["level"] = lv
+            if du is None:
+                d.pop("duration", None)
+            else:
+                d["duration"] = du
+            return False
+        durcap = lambda a, b: self.cap_status_duration(name, a, b)
+        if mode == "layered":
+            front = status_layer_front([[cap(a), b] for a, b in layers])
+            front = status_layer_front([[a, durcap(a, b)] for a, b in front])
+            write_status_layers(d, front)
+            return len(front) > 1
+        write_sum_layers(d, [[a, durcap(a, b)] for a, b in layers], cap)
+        return STATUS_SUM_LAYERS_KEY in d
 
     def status_max_duration(self, name: str, level: Any) -> Optional[int]:
         """Status `name`'s max_duration at `level` (#116: the definition's,
@@ -29223,9 +29430,10 @@ class Match:
         return cap if cap is not None and du > cap else du
 
     def status_layers(self, inst: Any, name: str) -> List[List[Any]]:
-        """`inst`'s layers, highest level first: its stored ones, else the
-        one its level and duration (read through the level entries) make."""
-        layers = status_layers_of(inst)
+        """`inst`'s layers: its stored ones (`layered`: highest level first;
+        `layered_sum`: oldest first), else the one its level and duration
+        (read through the level entries) make."""
+        _kind, layers = stored_status_layers(inst)
         if layers is not None:
             return layers
         return [[self.status_level(inst),
@@ -29233,17 +29441,18 @@ class Match:
 
     def tick_status_layers(self, eid: str, name: str, delta: Any
                            ) -> Tuple[Any, List[str]]:
-        """Add `delta` to the duration of every layer of `eid`'s layered
-        status `name` (a permanent layer stays); a layer reaching 0 ends,
-        the level falls to the next one (one status change), and the status
-        goes (removed_by expired) when no layer is left. Returns (the
-        longest duration left, or 0 when it went; None = permanent; the
-        hook log)."""
+        """Add `delta` to the duration of every layer of `eid`'s status
+        `name` holding layers (a permanent layer stays); a layer reaching 0
+        ends, the level falls (`layered`: to the next layer; `layered_sum`:
+        by its level; one status change), and the status goes (removed_by
+        expired) when no layer is left. Returns (the longest duration left,
+        or 0 when it went; None = permanent; the hook log)."""
         e = self.entities[eid]
         inst = e.status[name]
         before = copy.deepcopy(inst)
+        kind, layers = stored_status_layers(inst)
         left = []
-        for lv, du in status_layers_of(inst) or []:
+        for lv, du in layers or []:
             if du is None:
                 left.append([lv, None])
                 continue
@@ -29256,10 +29465,92 @@ class Match:
             del e.status[name]
             return 0, self._emit_status_diff(eid, name, before, None,
                                              removed_by="expired")
-        write_status_layers(inst, status_layer_front(left))
+        if kind == "layered_sum":
+            sdef = self.status_definitions.get(name) or {}
+            write_sum_layers(inst, left,
+                             lambda v: self._cap_status_level(sdef, v))
+        else:
+            write_status_layers(inst, status_layer_front(left))
         return (inst.get("duration"),
                 self._emit_status_diff(eid, name, before,
                                        copy.deepcopy(inst)))
+
+    def status_layer_kind(self, inst: Any, name: str) -> Optional[str]:
+        """The layer kind `inst` follows: its stored layers' kind, else its
+        status's mode when that is a layered one, else None."""
+        kind, _lay = stored_status_layers(inst)
+        if kind is not None:
+            return kind
+        mode = self.status_stack_mode(name)
+        return mode if mode in LAYERED_MODES else None
+
+    def edit_status_layer(self, eid: str, name: str, index: int, *,
+                          level: Any = None, duration: Any = None,
+                          permanent: bool = False,
+                          remove: bool = False) -> List[str]:
+        """Set (`level`, `duration`; `permanent` makes it permanent) or
+        remove (`remove`) layer `index` (0-based, negative from the end;
+        `layered`: highest level first, `layered_sum`: oldest first, any
+        other mode: the status's one layer) of status `name` on `eid`
+        (#625). A `layered` front is rebuilt (a dominated layer drops);
+        removing the last layer removes the status. One status change.
+        Returns the hook log; raises VTTError."""
+        e = self.entities.get(eid)
+        if e is None:
+            raise NotFound(f"Entity '{eid}' not found.")
+        inst = e.status.get(name)
+        if not isinstance(inst, dict):
+            raise VTTError(f"`{eid}` has no status `{name}`.")
+        self._cap_status_dict(name, inst)
+        layers = [list(x) for x in self.status_layers(inst, name)]
+        n = len(layers)
+        if isinstance(index, bool) or not isinstance(index, int) \
+                or not -n <= index < n:
+            raise VTTError(f"`{eid}`'s `{name}` has {n} layer"
+                           f"{'' if n == 1 else 's'}; there is no layer "
+                           f"{index}.")
+        if index < 0:
+            index += n
+        for label, v in (("level", level), ("duration", duration)):
+            if v is not None and (isinstance(v, bool) or not isinstance(
+                    v, (int, float)) or v != int(v) or v < 1
+                    or v > 10 ** 9):
+                raise VTTError(f"a layer's {label} is a whole number from "
+                               f"1, not `{v}`.")
+        before = copy.deepcopy(inst)
+        if remove:
+            del layers[index]
+        else:
+            if level is not None:
+                layers[index][0] = int(level)
+            if permanent:
+                layers[index][1] = None
+            elif duration is not None:
+                layers[index][1] = int(duration)
+        if not layers:
+            del e.status[name]
+            return self._emit_status_diff(eid, name, before, None,
+                                          removed_by="removed")
+        sdef = self.status_definitions.get(name) or {}
+        cap = lambda v: self._cap_status_level(sdef, v)
+        layers = [[a, self.cap_status_duration(name, a, b)]
+                  for a, b in layers]
+        kind = self.status_layer_kind(inst, name)
+        if kind == "layered_sum":
+            write_sum_layers(inst, layers, cap)
+        elif kind == "layered":
+            write_status_layers(
+                inst, status_layer_front([[cap(a), b] for a, b in layers]))
+        else:
+            inst["level"] = cap(layers[0][0])
+            if layers[0][1] is None:
+                inst.pop("duration", None)
+            else:
+                inst["duration"] = layers[0][1]
+        if same_value(before, inst):
+            return []
+        return self._emit_status_diff(eid, name, before,
+                                      copy.deepcopy(inst))
 
     def _cap_unit_status_levels(self, e: "Entity") -> None:
         """Every status instance on `e` held to its max_level and
@@ -29282,19 +29573,20 @@ class Match:
         return log
 
     def _resistance_applies(self, e: "Entity", name: str,
-                            sdef: Dict[str, Any], level_given: bool) -> bool:
+                            sdef: Dict[str, Any], level_given: bool,
+                            mode: Optional[str] = None) -> bool:
         """Whether a flat level-reduction resistance applies to THIS status
         application — only when a level is actually added/set: a first
-        application, an add_level increment (implicit +1 OR explicit), or a
+        application, an add_level increment (implicit +1 OR explicit), a
+        layered_sum layer (each application adds its level, #625), or a
         replace or layered application with an explicit level. refresh /
         extend / none and a layered one without a level set no level, so
         resistance has nothing to reduce (and must not block a
-        duration-only refresh)."""
+        duration-only refresh). `mode` is an application's own `stack=`."""
         if name not in e.status:
             return True  # first application seeds a level
-        mode = sdef.get("stack") or str(
-            self.rules.get("status_default_stack", "layered"))
-        if mode == "add_level":
+        mode = mode or self.status_stack_mode(name)
+        if mode in ("add_level", "layered_sum"):
             return True
         if mode in ("replace", "layered"):
             return level_given
@@ -29495,7 +29787,8 @@ class Match:
     def status_apply_block_reason(self, eid: str, name: str,
                                   level: Optional[int] = None,
                                   duration: Optional[int] = None,
-                                  rounding: Optional[str] = None
+                                  rounding: Optional[str] = None,
+                                  stack: Optional[str] = None
                                   ) -> Optional[str]:
         """A human reason the status would NOT apply to `eid` (immunity,
         a blocking status, or full resistance), or None if it would. Used
@@ -29521,7 +29814,8 @@ class Match:
               (int(level) if level is not None else 1))
         affects = self.resist_affects(name, at)
         if affects in ("level", "both") and self._resistance_applies(
-                e, name, sdef, level is not None):
+                e, name, sdef, level is not None,
+                stack if stack in STACK_OVERRIDE_MODES else None):
             fold = self.resist_fold(
                 eid, name, int(level) if level is not None else 1,
                 rounding=rounding, level=at)
@@ -29544,7 +29838,8 @@ class Match:
                      seed_data: Optional[Dict[str, Any]] = None,
                      rounding: Optional[str] = None,
                      source: Optional[str] = None,
-                     report_block: bool = True) -> List[str]:
+                     report_block: bool = True,
+                     stack: Optional[str] = None) -> List[str]:
         """Apply status `name` to entity `eid`, honoring the definition's
         `stack` mode (else the status_default_stack rule) when the status
         is already present. A FIRST application seeds the definition's
@@ -29570,7 +29865,13 @@ class Match:
         An application that doesn't land (immunity, full resistance,
         blocked_by, a tag block, a part's immunity) prints the blocked line
         and fires on_status_blocked (#389) unless `report_block` is False
-        (a zone's grant, tried again at every settle)."""
+        (a zone's grant, tried again at every settle).
+
+        `stack` (#625) names this application's own stack mode (one of
+        STACK_OVERRIDE_MODES) in place of the definition's; on a status
+        holding layers extend lengthens every layer, add_level raises the
+        top (`layered`) or newest (`layered_sum`) layer, refresh and
+        replace act on the layer at the applied level (else that one)."""
 
         def blocked(reason: str, extra: Optional[List[str]] = None
                     ) -> List[str]:
@@ -29579,6 +29880,15 @@ class Match:
         e = self.entities.get(eid)
         if e is None:
             raise NotFound(f"Entity '{eid}' not found.")
+        if stack is not None:
+            stack = str(stack).lower()
+            if stack == self.status_stack_mode(name):
+                stack = None
+            elif stack not in STACK_OVERRIDE_MODES:
+                raise VTTError(
+                    f"stack= takes {', '.join(STACK_OVERRIDE_MODES)} (the "
+                    f"layered modes are a definition's own `stack`), not "
+                    f"`{stack}`.")
         # #534: an application of a status no definition describes (a
         # grant: report_block False).
         if name not in self.status_definitions and self.undefined_status(
@@ -29597,7 +29907,8 @@ class Match:
                     return self.apply_status(e.part_of, name, level, duration,
                                              force=force, seed_data=seed_data,
                                              source=source,
-                                             report_block=report_block)
+                                             report_block=report_block,
+                                             stack=stack)
                 return []
         sdef = self.status_definitions.get(name) or {}
         new_level = None if level is None else int(level)
@@ -29628,7 +29939,7 @@ class Match:
             affects = self.resist_affects(name, at)
             lv_fold = None
             if affects in ("level", "both") and self._resistance_applies(
-                    e, name, sdef, new_level is not None):
+                    e, name, sdef, new_level is not None, stack):
                 lv_fold = self.resist_fold(
                     eid, name, new_level if new_level is not None else 1,
                     rounding=rounding, level=at)
@@ -29664,23 +29975,36 @@ class Match:
             inst["level"] = self._cap_status_level(sdef, seed_lv)
             if new_duration is not None:
                 inst["duration"] = new_duration
+            inst.pop(STATUS_LAYERS_KEY, None)
+            inst.pop(STATUS_SUM_LAYERS_KEY, None)
+            if inst["level"] != seed_lv and \
+                    self.status_stack_mode(name) == "layered_sum":
+                # A layer max_level caps stays whole (#625).
+                write_sum_layers(
+                    inst, [[seed_lv, inst.get("duration")]],
+                    lambda v: self._cap_status_level(sdef, v))
             e.status[name] = inst
         else:
-            mode = sdef.get("stack") or str(self.rules.get("status_default_stack", "layered"))
             inst = e.status[name]
+            # Stored layers follow the definition's mode first (a mode
+            # changed since they were written, #625).
+            self._cap_status_dict(name, inst)
+            mode = stack or self.status_stack_mode(name)
+            kind, layers = stored_status_layers(inst)
             # A status with no duration is permanent (∞) and stays so under
             # every stack mode: an application's duration doesn't start it
             # counting down (user call, L38; `status_counter_set` gives it
             # one on purpose).
             # (The duration reads through the level entries, S14.)
             cur_duration = self.status_field(inst, name, "duration")
-            if cur_duration is None and mode != "layered":
+            if cur_duration is None and mode not in LAYERED_MODES:
                 new_duration = None
-            if mode not in ("none", "layered"):
-                # The other modes act on one layer: the layers collapse to
-                # the level and (longest) duration the instance shows.
-                inst.pop(STATUS_LAYERS_KEY, None)
-            if mode == "none":
+            if kind is not None and mode not in LAYERED_MODES:
+                # A one-layer mode named by this application acts on one
+                # of the layers (#625).
+                self._stack_on_layers(inst, name, sdef, kind, layers, mode,
+                                      new_level, new_duration)
+            elif mode == "none":
                 pass
             elif mode == "replace":
                 if new_level is not None:
@@ -29707,6 +30031,27 @@ class Match:
                     cd = _coerce_number(cur_duration)
                     if cd is None or new_duration > cd:
                         inst["duration"] = new_duration
+            elif mode == "layered_sum":
+                # Each application is its own layer, never merged: the
+                # status shows the sum of their levels (#625). Without a
+                # level, the definition's `level` data, else 1; without a
+                # duration, as long as the status lasts now.
+                if cur_duration is not None and _coerce_number(
+                        cur_duration) is None:
+                    if new_duration is not None:
+                        inst["duration"] = new_duration
+                else:
+                    if layers is None:
+                        layers = [[self.status_level(inst), cur_duration]]
+                    lv = new_level if new_level is not None else \
+                        self._layer_default_level(sdef)
+                    du = new_duration if new_duration is not None \
+                        else cur_duration
+                    layers = layers + [
+                        [lv, self.cap_status_duration(name, lv, du)]]
+                    write_sum_layers(
+                        inst, layers,
+                        lambda v: self._cap_status_level(sdef, v))
             else:  # layered (default)
                 # Each application is a layer (its level, its duration):
                 # per level the longest duration counts, a lower level
@@ -29737,9 +30082,8 @@ class Match:
                     if front != layers:
                         write_status_layers(inst, front)
         if source is not None and name in e.status and not (
-                before is not None and (sdef.get("stack") or str(
-                    self.rules.get("status_default_stack", "layered")))
-                == "none"):
+                before is not None
+                and (stack or self.status_stack_mode(name)) == "none"):
             e.status[name][STATUS_SOURCE_KEY] = source
         if name in e.status:
             # max_level / max_duration (#116) before the comparison, so a
@@ -29768,6 +30112,65 @@ class Match:
                     e.status[name]):
             log = log + self.end_sourced_statuses([(eid, name)])
         return warns + log
+
+    @staticmethod
+    def _layer_default_level(sdef: Dict[str, Any]) -> Any:
+        """The level a layer takes from an application without one: the
+        definition's `level` data, else 1 (#625)."""
+        data = sdef.get("data") if isinstance(sdef.get("data"), dict) else {}
+        lv = _coerce_number(data.get("level", 1))
+        return lv if lv is not None and lv > 0 else 1
+
+    def _stack_on_layers(self, inst: Dict[str, Any], name: str,
+                         sdef: Dict[str, Any], kind: str,
+                         layers: List[List[Any]], mode: str,
+                         new_level: Optional[int],
+                         new_duration: Optional[int]) -> None:
+        """An application whose own `stack=` names a one-layer mode, onto
+        an instance holding layers (#625): extend lengthens every layer,
+        add_level raises the top (`layered`) or newest (`layered_sum`)
+        layer (its duration only grows), refresh lengthens and replace
+        sets the layer at the applied level, else that top / newest one;
+        none changes nothing."""
+        if mode == "none":
+            return
+        out = [list(x) for x in layers]
+        main = 0 if kind == "layered" else len(out) - 1
+        if mode == "extend":
+            if new_duration is None:
+                return
+            for x in out:
+                if x[1] is not None:
+                    x[1] = x[1] + new_duration
+        elif mode == "add_level":
+            add = new_level if new_level is not None else 1
+            out[main][0] = out[main][0] + add
+            if new_duration is not None and out[main][1] is not None \
+                    and new_duration > out[main][1]:
+                out[main][1] = new_duration
+        else:
+            at = main
+            if new_level is not None:
+                hits = [i for i, x in enumerate(out) if x[0] == new_level]
+                if hits:
+                    at = hits[-1] if kind == "layered_sum" else hits[0]
+            x = out[at]
+            if mode == "refresh":
+                if new_duration is not None and x[1] is not None \
+                        and new_duration > x[1]:
+                    x[1] = new_duration
+            else:   # replace
+                if new_level is not None:
+                    x[0] = new_level
+                if new_duration is not None:
+                    x[1] = new_duration
+        cap = lambda v: self._cap_status_level(sdef, v)
+        out = [[a, self.cap_status_duration(name, a, b)] for a, b in out]
+        if kind == "layered":
+            write_status_layers(
+                inst, status_layer_front([[cap(a), b] for a, b in out]))
+        else:
+            write_sum_layers(inst, out, cap)
 
     def dispel_statuses(self, eid: str, token: Any,
                         max_count: int = 0) -> Tuple[int, List[str]]:
@@ -29820,10 +30223,20 @@ class Match:
         if from_eid == to_eid or name not in src.status:
             return False, []
         inst = copy.deepcopy(src.status[name])
-        lv = inst.get("level")
-        du = self.status_field(inst, name, "duration")      # S14
-        lv = int(lv) if isinstance(lv, (int, float)) and not isinstance(lv, bool) else None
-        du = int(du) if isinstance(du, (int, float)) and not isinstance(du, bool) else None
+        _kind, stored = stored_status_layers(inst)
+        if stored is not None:
+            # Each layer moves as its own application (#625), oldest first
+            # under layered_sum, highest level first under layered.
+            moves = [[x[0], x[1]] for x in stored]
+        else:
+            lv = inst.get("level")
+            du = self.status_field(inst, name, "duration")      # S14
+            moves = [[lv, du]]
+
+        def whole(v: Any) -> Optional[int]:
+            return int(v) if isinstance(v, (int, float)) \
+                and not isinstance(v, bool) else None
+        moves = [[whole(a), whole(b)] for a, b in moves]
         # Leave the source first (it's moving regardless of whether it sticks).
         del src.status[name]
         log = self._emit_status_diff(from_eid, name, inst, None,
@@ -29835,7 +30248,12 @@ class Match:
         # overrides); level and duration still go through the destination's
         # stacking, resistance and immunity. Onto an existing instance only
         # the stacking applies (that instance keeps its own data).
-        log += self.apply_status(to_eid, name, lv, du, seed_data=inst)
+        seed = {k: v for k, v in inst.items()
+                if k not in (STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY)}
+        for lv, du in moves:
+            if to_eid not in self.entities:
+                break
+            log += self.apply_status(to_eid, name, lv, du, seed_data=seed)
         landed = (to_eid in self.entities
                   and name in self.entities[to_eid].status)
         return landed, log
@@ -30094,7 +30512,7 @@ class Match:
         inst = e.status.get(name) if e is not None else None
         if not isinstance(inst, dict):
             return []
-        if status_layers_of(inst) is not None:
+        if stored_status_layers(inst)[0] is not None:
             return self.tick_status_layers(eid, name, delta)[1]
         dur = self.status_field(inst, name, "duration")
         if isinstance(dur, bool) or not isinstance(dur, (int, float)):
