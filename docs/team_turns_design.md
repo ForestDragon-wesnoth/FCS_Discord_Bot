@@ -1,6 +1,6 @@
 # Team turns (#143, with #262): design in progress
 
-Status: design settled with the user; nothing is built. §1-§9 were decided
+Status: design settled with the user; steps 1-3 of §12 are built (CLAUDE.md §7.3 "Team turns"), 4-5 to come. §1-§9 were decided
 in chat, §10 lists what is still open, §11 what waits for later. Read this
 whole file before building, and ask before deviating from it.
 

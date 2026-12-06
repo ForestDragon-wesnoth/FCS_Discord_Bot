@@ -2310,6 +2310,14 @@ def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
     # Output of the changes the turn's hooks made through formulas goes
     # with the hook lines, ahead of whose turn it now is.
     fire_log = list(fire_log) + _take_formula_log()
+    if m._team_turns() and m.extra_turn is None:
+        if not m.side_key:
+            if not fire_log:
+                return _no_turn_order_text(ctx, m)
+            return "No side is left to take a turn.\n" + "\n".join(fire_log)
+        now = _side_now_line(m, _query_pov(ctx, m))
+        lines = list(fire_log) + ([now] if now else [])
+        return "\n".join(lines) if lines else "✅"
     if not eid:
         if not fire_log:
             return _no_turn_order_text(ctx, m)
@@ -18819,6 +18827,36 @@ registry.annotate_sub(
 @registry.command("turn", usage="!turn | !turn next | ...", desc="See/advance/set/etc. turns", snapshot=False)
 async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     m = active_match(mgr, ctx)
+    if not args and m._team_turns():
+        # Team turns: the sides in order, each with its units.
+        init_label = m.rules.get("turnorder_var", "initiative")
+        pov = _query_pov(ctx, m)
+        lines = ["Turn order (sides):"]
+        for key in m._side_order():
+            members = [u for u in m.side_members(key)
+                       if u in m.entities and not _pov_hides(m, pov, u)]
+            if not members:
+                continue
+            if key == m.side_key and m.extra_turn is None:
+                mark, note = "➡️", " (its turn)"
+            elif key in m.round_sides:
+                mark, note = "  ", " (had its turn this round)"
+            else:
+                mark, note = "  ", ""
+            lines.append(f"{mark} **{m.side_label(key)}**{note}")
+            for u in members:
+                e = m.entities[u]
+                tag = ""
+                if key == m.side_key and u in m.side_skipped:
+                    tag = " — skipped"
+                elif key == m.side_key and u not in m.side_units:
+                    tag = " — sits this turn out"
+                lines.append(f"     `{u}` **{m.entity_display_name(e, pov)}**"
+                             f" ({init_label} {e.initiative}){tag}")
+        if len(lines) == 1:
+            lines.append("(empty)")
+        extra = _extra_turn_lines(m, pov)
+        return await ctx.send("\n".join(lines + extra))
     if not args:
         order_lines = []
         # Get the initiative var name for display
@@ -18851,8 +18889,10 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         else:
             eid = m.current_entity_id()
             if not eid:
-                return await ctx.send("No turn is under way: name a unit "
-                                      "(`!turn why <eid>`).")
+                return await ctx.send(
+                    "A side holds the turn: name a unit (`!turn why <eid>`)."
+                    if m._team_turns() and m.side_key else
+                    "No turn is under way: name a unit (`!turn why <eid>`).")
             if _pov_hides(m, _query_pov(ctx, m), eid):
                 return await ctx.send("The unit whose turn it is can't be "
                                       "seen from this channel.")
@@ -18875,7 +18915,18 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
         lines = m.turn_why(eid, shows=lambda u: not _pov_hides(m, pov, u),
                            read=_read)
+        if m._team_turns():
+            lines = m.side_why(eid) + lines
         return await ctx.send("\n".join(lines))
+    if sub == "set" and m._team_turns() and len(args) > 1:
+        key = _side_key_arg(m, args[1])
+        if len(args) > 2:
+            raise VTTError("Under turn_mode team `!turn set` takes a team "
+                           "or a unit (its side), and no option.")
+        log = list(m.set_side(key)) + _take_formula_log()
+        now = _side_now_line(m, _query_pov(ctx, m)) if m.side_key else ""
+        return await ctx.send("\n".join(log + ([now] if now else [])
+                                         ) or "✅")
     if sub == "set":
         if await return_help_if_not_enough_args(ctx, args, 2, "turn", "set"):
             return
@@ -19003,6 +19054,34 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         # counted toward n, so a short listing told where they fell).
         m.turn_forecast(n)                  # the same refusals
         n = owner_limit("turn_forecast_limit")
+    if m._team_turns():
+        entries, notes = m.turn_forecast(want)
+        lines: List[str] = []
+        last_round = None
+        k = 0
+        for ent in entries:
+            if ent.get("extra"):
+                eid = ent["eid"]
+                if eid not in m.entities or _pov_hides(m, pov, eid):
+                    continue
+                label = f"`{eid}` (extra)"
+            else:
+                members = [u for u in m.side_members(ent["side"])
+                           if u in m.entities]
+                if pov is not None and members and all(
+                        _pov_hides(m, pov, u) for u in members):
+                    # A side the view sees none of: left out whole.
+                    continue
+                label = f"**{ent['eid']}**"
+            if not ent["now"]:
+                k += 1
+            if ent["round"] is not None and ent["round"] != last_round:
+                last_round = ent["round"]
+                lines.append(f"— Round {last_round} —")
+            lines.append(f"{'➡️ now:' if ent['now'] else f'{k}.'} {label}")
+        head = f"Turn forecast (team turns, {m._turn_policy()} side order):"
+        return "\n".join([head, "\n".join(lines) or "(no turns to forecast)"]
+                         + notes)
     entries, notes = m.turn_forecast(n)
     if want is not None and n != want:
         notes = [x for x in notes if "turn_forecast_limit" not in x]
@@ -19055,7 +19134,10 @@ registry.annotate_sub(
     usage="!turn next",
     desc=("Advance to the next entity's turn. When the cycle wraps "
           "(every entity has acted), increments the match's round_number "
-          "and fires on_round_end / on_round_start hooks.")
+          "and fires on_round_end / on_round_start hooks. Under "
+          "turn_mode team it passes to the next side: the side turn under "
+          "way ends (its units' turn-end effects, on_side_end) and the next "
+          "side's starts (on_side_start, its units' turn-start effects).")
 )
 registry.annotate_sub(
     "turn", "why",
@@ -19129,7 +19211,9 @@ registry.annotate_sub(
           "jumped over still get their turns this round (under "
           "turnorder_change_policy live next, by initiative; under "
           "deferred after the units ahead). `quiet` only moves the pointer, a silent correction "
-          "with no hooks.")
+          "with no hooks. Under turn_mode team <id> is a team or a unit "
+          "(its side): the side's turn under way ends and that side's "
+          "starts, every unit of it taking it; `quiet` isn't taken.")
 )
 
 
@@ -21920,6 +22004,34 @@ for _sub, _usage, _desc in (
          "`!foreach dead ; ent remove $id` in one command."),
 ):
     registry.annotate_sub("corpse", _sub, usage=_usage, desc=_desc)
+
+
+def _side_now_line(m: "Match", pov: Optional[str]) -> str:
+    """Under turn_mode team, the line naming the side whose turn it is
+    (side_start_message_format: {team}, {units}, {round}), or the hidden
+    form for a channel whose view sees none of its units."""
+    units = [u for u in m.side_units if u in m.entities]
+    if pov is not None and units and all(_pov_hides(m, pov, u)
+                                         for u in units):
+        return str(m.rules.get("turn_start_hidden_message_format", "") or "")
+    fmt = str(m.rules.get("side_start_message_format", "") or "")
+    if not fmt:
+        return ""
+    return _render_template(fmt, {"team": m.side_label(m.side_key),
+                                  "units": len(units),
+                                  "round": m.round_number})
+
+
+def _side_key_arg(m: "Match", word: str) -> str:
+    """A side named in a command under turn_mode team: a team with units
+    in the turn order, else a unit (its side)."""
+    key = f"t:{word}"
+    if key in m._side_order():
+        return key
+    eid = _resolve_eid(m, word)
+    if eid not in m.turn_order:
+        raise NotFound(f"No team or unit `{word}` in the turn order.")
+    return m.side_of(eid)
 
 
 def _turn_now_line(m: "Match", pov: Optional[str], eid: str) -> str:
@@ -25448,7 +25560,8 @@ _DIFF_SKIP_KEYS = frozenset({
     "global_passives", "groups", "maps", "map_order", "vars", "team_data",
     "outcome", "event_log", "turns_elapsed", "turn_vacated", "round_started",
     "rng_seed", "rng_pos", "round_acted", "turn_order_dirty",
-    "extra_turns", "extra_turn",
+    "extra_turns", "extra_turn", "side_key", "side_units", "side_skipped",
+    "round_sides", "round_side_order",
 })
 
 

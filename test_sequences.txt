@@ -54968,3 +54968,219 @@ formula about the arm (`--as oarm`: 40); a plain `!eval` has no `self`,
 so `parent` is unbound there (it used to resolve through the turn unit),
 while `entity[this]` reads the arm (10).
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1423 — Team turns: sides take their turns, their units' turn effects together at the side's start and end (a 2x2 ogre on red)
+-------------------------------------------------------------------------------------------------------------------------------------
+
+!match new tt TT 10 8
+!match use tt
+!system set default turn_mode team
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent add gob Goblin 8 8 1 20
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!ent set_vars gob team=red
+!ent add wisp Wisp 5 9 8 3
+!status def burn
+!status tick burn "deal_damage(self, 2)"
+!status when burn turn_start
+!ent status hero set burn duration 3
+!ent status mage set burn duration 3
+!gpassive add start on_turn_start "say(f'start {self}')"
+!gpassive add sides on_side_start,on_side_end "say(f'{hook_name} {side_team}')"
+!turn
+!turn next
+?? on_side_start red
+?? It is now **red**'s turn
+!turn next
+?? on_side_end red
+?? on_side_start blue
+?? start hero
+?? start mage
+!assert "entity[hero].hp == 18 and entity[mage].hp == 10"
+!assert "current_team() == 'blue' and sorted(side_units()) == ['hero', 'mage']"
+!eval "current_id()"
+?? names no unit under turn_mode team
+!turn forecast
+!turn next
+?? It is now **wisp**'s turn
+!turn next
+?? — Round 2 —
+?? It is now **red**'s turn
+!turn set blue
+?? It is now **blue**'s turn
+!assert "entity[hero].hp == 16"
+
+Expected: under turn_mode team a whole side takes its turn. The sides
+are red (gob 20, ogre 12: the team's best initiative, 20), blue (hero 15,
+mage 9) and the teamless wisp, a side of its own; `!turn` lists them with
+their units. Red's turn starts with on_side_start (`side_team` red) and
+its units' on_turn_start together; blue's turn starts after red's
+on_side_end, and the burn ticking at turn_start hits hero and mage
+together (20 -> 18, 12 -> 10). While blue acts, current_team() is blue
+and side_units() its two units; current_id() names no unit and says what
+to read instead. The forecast lists sides. The wisp's side, then round 2
+from red; `!turn set blue` ends red's turn and starts blue's, its burn
+ticking again (16).
+
+SCENARIO 1424 — Team turns: units changing team mid-round under team_switch_turns once and side; a unit joining the acting side; team_turn_order
+------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ts2 TS2 10 8
+!match use ts2
+!system set default turn_mode team
+!system set default team_turn_order blue,red
+!ent add hero Hero 20 1 1 5
+!ent add mage Mage 12 2 1 4
+!ent add orc Orc 30 5 5 20
+!ent add gob Goblin 8 8 1 19
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars orc team=red footprint_w=2 footprint_h=2
+!ent set_vars gob team=red
+!turn next
+?? It is now **blue**'s turn
+!ent set_var mage team red
+!assert "sorted(side_units()) == ['hero', 'mage']"
+!turn next
+?? It is now **red**'s turn
+!assert "sorted(side_units()) == ['gob', 'orc']"
+!turn why mage
+?? it had a turn this round with another side
+!turn
+?? sits this turn out
+!system set default team_switch_turns side
+!turn next
+?? — Round 2 —
+?? It is now **blue**'s turn
+!assert "side_units() == ['hero']"
+!ent set_var orc team blue
+!assert "sorted(side_units()) == ['hero', 'orc']"
+!ent set_var hero team red
+!assert "side_units() == ['orc']"
+!turn next
+?? It is now **red**'s turn
+!assert "sorted(side_units()) == ['gob', 'hero', 'mage']"
+
+Expected: team_turn_order blue,red puts blue first though red's orc
+has the best initiative. Under team_switch_turns once the mage, switched
+to red during blue's turn, finishes it with blue and sits red's turn out
+(`!turn why` and `!turn` say so); red's turn is the orc's (a 2x2) and
+the goblin's. Under team_switch_turns side, in round 2 the orc switched
+to blue during blue's turn joins it at once, and the hero switched to red
+leaves it and takes red's turn with the goblin and the mage.
+
+SCENARIO 1425 — Team turns: stunned units in a side, a side none of whose units can act passes, scratch vars, cooldowns and schedules per member, a body part on its creature's side
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ts3 TS3 10 8
+!match use ts3
+!system set default turn_mode team
+!ent add ogre Ogre 40 2 2 12
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!part add ogre oarm arm 10 10
+!ent init oarm 11
+!ent add gob Goblin 8 8 1 20
+!ent set_vars gob team=red
+!ent add hero Hero 20 6 6 15
+!ent set_vars hero team=blue this_turn={} last_turn={}
+!ent add wisp Wisp 5 9 8 3
+!ent status gob set stun skips_turn true
+!ent status wisp set stun skips_turn true
+!ent set_var hero this_turn.moved 3
+!ent set_var hero kit.actions.zap.target none
+!ent set_var hero kit.actions.zap.body "say('zap')"
+!ent set_var hero kit.actions.zap.cooldown 1
+!gpassive add sides on_side_start "say(f'side {side_team}')"
+!turn next
+?? It is now **red**'s turn
+?? `gob`'s turn skipped (stun)
+!assert "sorted(side_units()) == ['gob', 'oarm', 'ogre']"
+!turn
+?? — skipped
+!action hero zap
+!turn next
+?? It is now **blue**'s turn
+!assert "entity[hero].last_turn == {'moved': 3} and entity[hero].this_turn == {}"
+!eval "schedule_on('hero', 1, \"say('hero schedule')\")"
+!turn next
+?? `wisp`'s turn skipped (stun)
+?? `wisp`'s turn passes: none of its units can act.
+?? — Round 2 —
+?? It is now **red**'s turn
+!assert "action_get('hero', 'zap', 'cooldown_left') == 0"
+!turn next
+?? hero schedule
+?? It is now **blue**'s turn
+
+Expected: the red side is the 2x2 ogre, its arm (a body part with
+its own initiative, on its creature's side whatever its own team) and the
+goblin. The goblin holds a stun (skips_turn): its turn is skipped within
+the side's (`!turn` marks it), the others act. The hero's this_turn
+moves to last_turn and empties at blue's turn start; the zap's cooldown
+of 1, used during red's turn, counts down at the end of blue's turn; a
+schedule_on(hero, 1) fires at blue's next turn. The wisp's side holds only
+a stunned unit: its turn passes at once and the round wraps to red.
+
+SCENARIO 1426 — Team turns: deferred side order, a side emptied in its own turn ends it, the forecast, a restart and an undo keep the side, a hidden side's line
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ts4 TS4 12 8
+!match use ts4
+!system set default turn_mode team
+!system set default turnorder_change_policy deferred
+!ent add hero Hero 20 1 1 15
+!ent add orc Orc 30 5 5 10
+!ent add gob Goblin 8 8 1 9
+!ent add spy Spy 10 12 8 5
+!ent set_vars hero team=blue fog_vision_radius=2
+!ent set_vars orc team=red footprint_w=2 footprint_h=2
+!ent set_vars gob team=red
+!ent set_vars spy team=green fog_vision_radius=1
+!turn next
+?? It is now **blue**'s turn
+!ent init gob 30
+!turn forecast
+?? 1. **red**
+?? 2. **green**
+!assert "next_turns(2) == ['red', 'green']"
+!turn next
+?? It is now **red**'s turn
+!as restart
+!match use ts4
+!assert "current_team() == 'red' and sorted(side_units()) == ['gob', 'orc']"
+!ent kill orc
+!ent kill gob
+?? ⏭ end_turn():
+?? It is now **green**'s turn
+!undo command 2 confirm
+!assert "current_team() == 'red' and sorted(side_units()) == ['gob', 'orc']"
+!match fog on
+!match bind pov=blue
+!turn next
+?? It is now an unseen unit's turn.
+?! green
+!turn forecast
+?! green
+?! **red**
+?? 1. **blue**
+!match unbind
+!match use ts4
+!turn next
+?? — Round 2 —
+?? It is now **red**'s turn
+!turn forecast
+?? 1. **blue**
+
+Expected: under turnorder_change_policy deferred the side order is
+frozen for the round: the goblin's initiative raised to 30 during blue's
+turn makes red the best side, and red still follows blue this round
+(the forecast and next_turns say red, then green), then leads round 2.
+A restart keeps red's side turn. Killing red's two units ends red's turn
+by itself (`⏭ end_turn():`, green's turn); `!undo command 2` puts red's
+turn back. Under the blue view, fogged, green's spy is unseen: the turn
+line is the hidden one and the forecast leaves green (and red, also out
+of sight) out.

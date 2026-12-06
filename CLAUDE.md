@@ -2220,6 +2220,37 @@ hardcodes**.
   dormant round logic. A transform keeps the bar (`transform_keep_vars`
   defaults to `@atb_charge`, §7.11).
   Prims `atb_threshold()` / `atb_rate(eid)` (524-527).
+- **Team turns** (`turn_mode team`, `docs/team_turns_design.md`, steps
+  1-3 built, 1422-1426): a side is a team (units by their body root's
+  team, `Match.side_of`: `t:<team>`, `u:<id>` for a teamless unit, a side
+  of its own). The turn order stays a unit list sorted with team grouping
+  (`none` reads as highest_per_team; `team_turn_order` names sides that go
+  first); `_side_order` reads the sides off it. State (saved, undo):
+  `side_key`, `side_units` (the units taking the side's turn),
+  `side_skipped` (held by skips_turn), `round_sides`, `round_side_order`
+  (`deferred` freezes the side order at the round's start; units always
+  re-sort at once). `_team_next_turn`: `_end_side` (turn_end ticks and
+  cooldowns over the side, tile / zone on_turn_end once, on_turn_end for
+  units not skipped, on_side_end), extra turns, `_start_next_side`
+  (`_next_side_key`, `_wrap_round` shared with `_advance_index`,
+  `_start_side`: on_side_start, scratch reset, on_turn_skipped,
+  on_turn_start, turn_start ticks, tile / zone hooks once, schedules, all
+  step by step across the side in the team's order; a side none of whose
+  units can act passes at once, bounded by skip_all_round_limit). A side
+  turn is one turn (`turns_elapsed`, the autosave; `_note_actor` counts
+  each unit's own turn). `team_switch_turns` once (a unit takes one side
+  turn a round, `round_acted`) / side; `_side_joiners` (from the rebuild)
+  lets a unit joining the acting side act at once; a side emptied in its
+  turn sets `end_turn_pending` (`_leave_turns`). `turn_units()` (fire_status_tick
+  targets, side_units()) is the turn's units in every mode.
+  `current_entity_id()` is None while a side acts; `this` / `current` /
+  current_id() refuse there (`formula._TEAM_THIS_TEXT`). Hooks
+  `on_side_start` / `on_side_end` (global and the side's team passives,
+  `_fire_side_hook`, self unbound); binding `side_team`, functions
+  `current_team()`, `side_units()`. `!turn` lists sides, `!turn set
+  <team|unit>` (`set_side`), `!turn forecast` / next_turns list sides
+  (`_side_forecast`, a side the view sees none of left out), `!turn why`
+  adds `side_why`, `side_start_message_format`.
 - **`Match.turns_elapsed`**: serialized count of turn boundaries in both
   models (`_begin_turn`); `turns_elapsed()`; the clock for ATB-safe expiry
   (reveals record which clock they used) (566-567).

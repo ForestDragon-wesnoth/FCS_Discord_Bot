@@ -3995,6 +3995,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # in the round's turn order. For cadence checks ('every N rounds',
     # 'first turn of the round') and round-measured cooldowns.
     "round_number", "turn_index", "turns_elapsed", "next_turns",
+    # Team turns (turn_mode team): the team whose side acts, its units.
+    "current_team", "side_units",
     # Extra turns (#224): grant_turn / clear_extra_turns change the queue,
     # extra_turn_queue reads it.
     "grant_turn", "clear_extra_turns", "extra_turn_queue",
@@ -4213,6 +4215,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
 # never silently expose a function in $() args. When unsure, classify a
 # function as MUTATING (leave it out of this set).
 ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
+    "current_team", "side_units",
     "sprite_effects_of",
     "actions_used", "actions_used_list", "action_get", "action_var_path",
     "passive_get",
@@ -4568,6 +4571,7 @@ _HOF_FUNCS: "frozenset[str]" = frozenset({"map_with", "filter_with", "sort_by"})
 # (cells_in_*). The for-loop target shape must match: a single Name for
 # the id case, a 2-tuple of Names for the coord case.
 _LOOPABLE_FUNCS: "frozenset[str]" = frozenset({
+    "side_units",
     "maps", "map_var_keys", "inner_maps",
     "template_names", "schedules_of", "map_with", "filter_with", "sort_by",
     "prefab_names", "size_categories", "next_turns", "extra_turn_queue",
@@ -4821,6 +4825,10 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
     # passives, status ticks, tile / zone turn hooks, action bodies); False
     # during a regular turn.
     "extra_turn",
+    # Team turns (turn_mode team): the team whose side's turn is under way
+    # (None for a teamless unit's side, between sides and outside team
+    # mode); on_side_start / on_side_end bind it, every formula reads it.
+    "side_team",
     # Moving zones (docs/terrain_design.md §4): `zone_moved` is True in the
     # hooks a zone moving onto or off a unit fires (False when the unit
     # moved); a zone's on_moved also binds zone_dx / zone_dy (the move)
@@ -4870,6 +4878,20 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
 # verbose `status_set(self_id(), ...)`.
 _ENTITY_TOKEN_NAMES: Tuple[str, ...] = ("self", "this", "current", "parent")
 
+# Under turn_mode team a whole side acts, so no unit is "the one whose turn
+# it is" (docs/team_turns_design.md §6), as rounds are no concept under ATB.
+_TEAM_THIS_TEXT = (
+    "`{token}` names no unit under turn_mode team: a whole side acts. "
+    "Read side_units() (the units taking the side's turn) or "
+    "current_team(); a unit taking an extra turn is `this` again.")
+
+
+def _team_side_acts(match: Any) -> bool:
+    """Whether a side holds the turn under turn_mode team (no extra turn)."""
+    return (match is not None
+            and getattr(match, "rules", {}).get("turn_mode") == "team"
+            and getattr(match, "extra_turn", None) is None)
+
 
 @dataclass
 class EvalCtx:
@@ -4900,6 +4922,8 @@ class EvalCtx:
     def resolve_who(self, token: Any) -> str:
         if token in ("this", "current"):
             if not self.this:
+                if _team_side_acts(self.match):
+                    raise FormulaError(_TEAM_THIS_TEXT.format(token=token))
                 raise FormulaError(
                     f"'{token}' is unbound (no current entity in turn order)."
                 )
@@ -6376,6 +6400,10 @@ class FormulaEngine:
             val = extras.get(name, _CONTEXT_DEFAULTS.get(name))
             if name == "extra_turn" and name not in extras:
                 val = getattr(self._match, "extra_turn", None) is not None
+            if name == "side_team" and name not in extras \
+                    and self._match is not None \
+                    and hasattr(self._match, "side_team"):
+                val = self._match.side_team()
             # `args` binding is wrapped in an ArgsProxy so passives can
             # use the same `args.<key>` attribute-access pattern that
             # action bodies use. Action mode overrides this binding
@@ -6576,7 +6604,10 @@ class FormulaEngine:
                 raise FormulaError("self_id(): self is unbound in this context.")
             return ctx.target
         def _current_id() -> str:
-            """current_id(): the id of the unit whose turn it is."""
+            """current_id(): the id of the unit whose turn it is (refused
+            under turn_mode team while a side acts: side_units())."""
+            if not ctx.this and _team_side_acts(match):
+                raise FormulaError(_TEAM_THIS_TEXT.format(token="current_id()"))
             if not ctx.this:
                 raise FormulaError("current_id(): no current entity (turn order empty).")
             return ctx.this
@@ -11902,6 +11933,23 @@ class FormulaEngine:
             >= 3`."""
             return int(match.turns_elapsed)
         ns["turns_elapsed"] = _turns_elapsed
+
+        def _current_team() -> Any:
+            """current_team(): under turn_mode team, the team whose side's
+            turn is under way (None for a teamless unit's side, between
+            sides and outside team mode). The `side_team` binding reads the
+            same."""
+            return match.side_team() if hasattr(match, "side_team") else None
+        ns["current_team"] = _current_team
+
+        def _side_units() -> List[str]:
+            """side_units(): under turn_mode team, the units taking the
+            side's turn under way (the unit taking an extra turn during
+            one; [] between sides); outside team mode the unit whose turn
+            it is. Loopable: `for u in side_units(): ...`."""
+            return list(match.turn_units()) if hasattr(match, "turn_units") \
+                else []
+        ns["side_units"] = _side_units
 
         def _own_turns(eid_t: Any, acted: Any = False) -> int:
             """own_turns(eid, acted=False): how many turns the unit has
