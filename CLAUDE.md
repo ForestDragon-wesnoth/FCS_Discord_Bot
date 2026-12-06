@@ -61,7 +61,10 @@ everything a unit can do, what it does," stop.
 Allowed (user, a softened stance): a narrow system of SCRIPTED
 behaviours, "if conditions X hold, do Y": a simple melee enemy that
 walks toward a target and attacks it, a turret that shoots what comes
-in range, a basic horde mover. Two hard rules:
+in range, a basic horde mover (idea #630). Why: a zombie horde is a
+hosting nightmare by hand, each move obvious but dozens of them a turn.
+A behaviour list is tried in priority order, each behaviour attempted
+when its conditions match (user). Two hard rules:
 - **Opt-in per entity.** No unit acts by itself unless it explicitly
   holds automation behaviours; a unit without them is only ever moved by
   a GM / player command or GM-authored data (passives, watchers,

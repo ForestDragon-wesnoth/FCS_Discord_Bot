@@ -2,7 +2,7 @@
 
 The open idea list, kept in the repo so it survives between sessions. Numbers
 stay fixed so the user can pick by number; new ideas take the next free number
-(the highest so far is #629). #264-#615 come from review passes by
+(the highest so far is #630). #264-#615 come from review passes by
 another model; #264-#348 share their numbers with the GitHub issues filed for them. Items marked (§8) come from CLAUDE.md's deferred
 list. #200-#255 come from the audit fork's review of three tabletop combat
 systems built inside the bot (Solis Hunting Lodge 2, FCS1 and the New Combat
@@ -645,6 +645,11 @@ capabilities `!server perms` and per-role `!host access ... role=`).
     4. Interplay with fog: fog hides cells, detection hides units inside seen cells. A detected unit in a fogged cell: shown as a contact (sight beyond the fog radius through optics) or not? Rec: detection may reach past the fog radius only through `detection_max_range`.
   - Tools that grow with it: #424 (`!ent seenby` per state and per observer), #277 (explain sight with the score's parts), #435 (a reveal makes a unit visible), #619 (last known positions), #618 (noise), #620 (hits from the unseen).
 
+- **#630 Scripted entity behaviours** (user; CLAUDE.md §1). Opt-in automation for units whose moves are obvious but numerous: a zombie horde is a hosting nightmare by hand, dozens of "walk toward the nearest living thing, bite it" moves a turn. A unit acts by itself only when it holds behaviours; a universal AI choosing among a unit's arbitrary actions stays banned.
+  - Shape (user): a priority-ordered list of behaviours; each is tried in priority order, and one whose conditions match is attempted. Each behaviour names its condition and the action / move it takes, as data on the unit ("if X, do Y"): a melee enemy's "adjacent enemy → attack it, else walk toward the nearest one", a turret's "enemy in range and sight → shoot it".
+  - Builds on actions and `use_action`, conditions, `find_path` (#16) and #17's walk.
+  - Open questions: when the list runs, what counts as a behaviour succeeding and whether more than one runs per turn, how a behaviour names its target, where behaviours live (a unit var, statuses, items, templates), switching one unit's automation off, and how an automated action meets reaction windows.
+
 ## Suggested groupings
 
 - **Formula ergonomics:** #89, #194
@@ -653,6 +658,7 @@ capabilities `!server perms` and per-role `!host access ... role=`).
 - **Zone bundle:** #117, #118, #119
 - **Discord table play:** #128, #148, #182, then #28 and #198
 - **Tactical combat:** #16 → #24 → #36
+- **Automated hordes:** #16 → #17 → #630
 - **Scaling before a public rollout:** #177, #178, #197
 
 From the combat-systems review (docs/combat_systems_fit.md):
