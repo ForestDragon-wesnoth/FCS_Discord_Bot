@@ -16913,6 +16913,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         initial_vars.update(extra_vars)
         e = Entity(id=eid, name=name, x=x, y=y, vars=initial_vars)
         _, spawn_log = e.spawn(m, x, y, map_name=amp.name)
+        # spawn_block_mode nearest (#556) may have moved it.
+        x, y = e.x, e.y
         msg = f"Added `{name}` with id `{eid}` at ({x},{y}){_on_map(m, amp)}."
         if extra_vars:
             msg += " Vars: " + ", ".join(
@@ -17089,6 +17091,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         new_id = _call_function(m, mgr, "summon_from", [path, x, y],
                                 {"map": mapspec, "id_prefix": prefix},
                                 self_id=holder)
+        if new_id in m.entities:
+            x, y = m.entities[new_id].x, m.entities[new_id].y
         lines = [f"Spawned `{new_id}` at ({x},{y})"
                  f"{_on_map(m, m.map_of(m.entities[new_id])) if new_id in m.entities else ''} "
                  f"from `{holder}` vars.{path}."]
@@ -17847,74 +17851,84 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         pre_clone = m.to_dict(include_history=False)
         placed_plan: List[Tuple[str, int, int]] = []
         try:
-            for cid, x, y in plan:
-                if auto_place:
-                    spot = _clone_spot(m, src, cmap, clone_near)
-                    if spot is None:
-                        raise VTTError(
-                            f"no free cell fits `{src_id}`'s body"
-                            + (f" within {clone_near} of it"
-                               if clone_near is not None else "")
-                            + f" for `{cid}`")
-                    x, y = spot
-                placed_plan.append((cid, x, y))
-                # Clone the WHOLE part subtree (parents before children) so a
-                # multi-part creature keeps its limbs, remapping part_of / __follows
-                # onto the new ids and STRIPPING the mount link (a clone is never
-                # auto-mounted — it would bypass slot capacity / on_mounted). Mirror
-                # of MatchManager.copy_entity, but same-match with clone's id-naming.
-                order = [src_id]
-                k = 0
-                while k < len(order):
-                    pid = order[k]; k += 1
-                    for child in m.entities.values():
-                        if child.part_of == pid and child.id not in order:
-                            order.append(child.id)
-                # `taken` = ids already live (+ corpses); NOT the planned cid, which
-                # the planning phase validated unique and the root must take. Each
-                # created clone joins m.entities, so a later plan entry sees it.
-                taken = set(m._taken_entity_ids())
-                idmap: Dict[str, str] = {}
-                for oid in order:
-                    nid = cid if oid == src_id else f"{cid}_{oid}"
-                    if nid in taken:
-                        j = 2
-                        while f"{nid}_{j}" in taken:
-                            j += 1
-                        nid = f"{nid}_{j}"
-                    idmap[oid] = nid
-                    taken.add(nid)
-                for oid in order:
-                    oe = m.entities[oid]
-                    payload = oe.to_dict()
-                    payload["id"] = idmap[oid]
-                    # Strip / remap relational fields.
-                    payload.pop("mounted_on", None)
-                    payload.pop("mount_slot", None)
-                    payload.pop("actions_seen", None)   # a new unit
-                    if oid == src_id:
-                        payload.pop("part_of", None)  # root clone is standalone
-                    elif payload.get("part_of") in idmap:
-                        payload["part_of"] = idmap[payload["part_of"]]
-                    fol = (payload.get("vars") or {}).get("__follows")
-                    if fol in idmap:
-                        payload["vars"]["__follows"] = idmap[fol]
-                    if oid == src_id or not oe.is_located_part:
-                        px, py = x, y
-                    else:  # a located part keeps its offset from the anchor
-                        px, py = x + (oe.x - src.x), y + (oe.y - src.y)
-                    clone = Entity.from_dict(payload)
-                    with template_route("clone"):
-                        _, spawn_log = clone.spawn(
-                            m, px, py, initiative=(src.initiative if oid == src_id else None),
-                            map_name=cmap.name)
-                    clone.facing = oe.facing
-                    logs.extend(spawn_log)
-                m._restamp_parts_for(idmap[src_id])
+            # Arrival hooks (#557) once every copy stands.
+            with m.held_arrivals(logs):
+                for cid, x, y in plan:
+                    if auto_place:
+                        spot = _clone_spot(m, src, cmap, clone_near)
+                        if spot is None:
+                            raise VTTError(
+                                f"no free cell fits `{src_id}`'s body"
+                                + (f" within {clone_near} of it"
+                                   if clone_near is not None else "")
+                                + f" for `{cid}`")
+                        x, y = spot
+                    placed_plan.append((cid, x, y))
+                    # Clone the WHOLE part subtree (parents before children) so a
+                    # multi-part creature keeps its limbs, remapping part_of / __follows
+                    # onto the new ids and STRIPPING the mount link (a clone is never
+                    # auto-mounted — it would bypass slot capacity / on_mounted). Mirror
+                    # of MatchManager.copy_entity, but same-match with clone's id-naming.
+                    order = [src_id]
+                    k = 0
+                    while k < len(order):
+                        pid = order[k]; k += 1
+                        for child in m.entities.values():
+                            if child.part_of == pid and child.id not in order:
+                                order.append(child.id)
+                    # `taken` = ids already live (+ corpses); NOT the planned cid, which
+                    # the planning phase validated unique and the root must take. Each
+                    # created clone joins m.entities, so a later plan entry sees it.
+                    taken = set(m._taken_entity_ids())
+                    idmap: Dict[str, str] = {}
+                    for oid in order:
+                        nid = cid if oid == src_id else f"{cid}_{oid}"
+                        if nid in taken:
+                            j = 2
+                            while f"{nid}_{j}" in taken:
+                                j += 1
+                            nid = f"{nid}_{j}"
+                        idmap[oid] = nid
+                        taken.add(nid)
+                    for oid in order:
+                        oe = m.entities[oid]
+                        payload = oe.to_dict()
+                        payload["id"] = idmap[oid]
+                        # Strip / remap relational fields.
+                        payload.pop("mounted_on", None)
+                        payload.pop("mount_slot", None)
+                        payload.pop("actions_seen", None)   # a new unit
+                        if oid == src_id:
+                            payload.pop("part_of", None)  # root clone is standalone
+                        elif payload.get("part_of") in idmap:
+                            payload["part_of"] = idmap[payload["part_of"]]
+                        fol = (payload.get("vars") or {}).get("__follows")
+                        if fol in idmap:
+                            payload["vars"]["__follows"] = idmap[fol]
+                        if oid == src_id or not oe.is_located_part:
+                            px, py = x, y
+                        else:  # a located part keeps its offset from the anchor
+                            px, py = x + (oe.x - src.x), y + (oe.y - src.y)
+                        clone = Entity.from_dict(payload)
+                        with template_route("clone"):
+                            _, spawn_log = clone.spawn(
+                                m, px, py, initiative=(src.initiative if oid == src_id else None),
+                                map_name=cmap.name)
+                        clone.facing = oe.facing
+                        logs.extend(spawn_log)
+                        if oid == src_id:
+                            # spawn_block_mode nearest may have moved it
+                            # (#556): its located parts follow it.
+                            x, y = clone.x, clone.y
+                    m._restamp_parts_for(idmap[src_id])
         except VTTError as ex:
             _rollback_match(m, mgr, pre_clone)
             return await ctx.send(f"❌ {ex} — nothing was cloned.")
-        plan = placed_plan
+        # Where each copy stands (spawn_block_mode nearest, #556, may
+        # have moved one).
+        plan = [(cid, m.entities[cid].x, m.entities[cid].y)
+                if cid in m.entities else (cid, px, py)
+                for cid, px, py in placed_plan]
         if single:
             cid, x, y = plan[0]
             msg = f"Cloned `{src_id}` → `{cid}` at ({x},{y}){_on_map(m, cmap)}."
@@ -28116,6 +28130,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             value = _colour_word(value)     # an [r, g, b] list (W27)
         value = m.tile_data_value(path, value)
         mp.tile_set_path(x, y, path, value)
+        if path == "_template":
+            m.tile_appeared(mp, x, y)      # #557
         ack = f"tile ({x},{y}).{path} = {value!r}" + _cell_formula_warning(m, path, value)
         if path in m.maps:
             # `!tile set 3 3 main water`: a map typed where `!ent tp` takes
@@ -28989,6 +29005,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if not mp.in_bounds(*c):
                 continue
             mp.tile_set_path(c[0], c[1], path, value)
+            if path == "_template":
+                m.tile_appeared(mp, c[0], c[1])      # #557
             n += 1
         skipped = (len(cells) if sub == "line" else area) - n
         tail = (f" ({skipped} off-grid or void cell(s) skipped)"
@@ -29550,6 +29568,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         new["cells"] = kept
         dest.zones[new_name] = new
         dest.zone_touch(new_name)
+        m.zone_made(new_name)
         lost = len(cells) - len(kept)
         return await ctx.send(
             f"Copied zone `{src_name}` to `{new_name}`"
@@ -29784,6 +29803,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         zmp.zone_add_cell(name, x, y, create=False)
         if owner is not None:
             m.set_zone_owner(name, owner)
+        m.zone_made(name)
         return await ctx.send(f"Placed zone `{name}` of definition "
                               f"`{args[1]}` at ({x},{y}){_on_map(m, zmp)}"
                               + (f", owned by `{owner}`" if owner else "")

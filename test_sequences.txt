@@ -54726,3 +54726,196 @@ have run. An undo puts the duration and the suppression back, a restart
 keeps the suppression. Leaving the zone resumes both; clearing blessed's
 trigger resumes it inside the zone. A suspended_while that fails reads
 as false, with a warning naming it. status_active reads in `$()`.
+
+SCENARIO 1418 — spawn_block_mode refuse: no unit arrives on a cell that blocks it (#556)
+--------------------------------------------------------------------------------------
+!match new sb "Spawn blocks" 8 6
+!match use sb
+!defvar add flying false
+!tile set 3 3 block true
+!tile set 4 4 block "not entity[self].flying"
+!ent add gob Goblin 5 3 3 3
+?? Added `Goblin` with id `gob` at (3,3).
+!ent remove gob
+!system set default spawn_block_mode refuse
+!ent add gob Goblin 5 3 3 3
+?? ❌ (3,3) blocks `gob` (spawn_block_mode refuse).
+!assert "not exists('gob')"
+!ent add bird Bird 5 4 4 3 flying=true
+?? Added `Bird` with id `bird` at (4,4).
+!ent add ogre Ogre 9 2 2 3 footprint_w=2 footprint_h=2
+?? ❌ (3,3) blocks `ogre` (spawn_block_mode refuse).
+!assert "not exists('ogre')"
+!eval "summon_near({'name': 'imp', 'vars': {'hp': 3}}, 3, 3, 2)"
+!assert "exists('imp') and not (entity['imp'].x == 3 and entity['imp'].y == 3)"
+!ent add grunt Grunt 5 1 1 3
+!template save grunt grunt_t
+!template spawn grunt_t 4 4 count=3 near=2
+!assert "len(entities_at(3, 3)) == 0 and entities_at(4, 4) == ['bird']"
+!ent add ghoul Ghoul 5 7 2 3
+!ent kill ghoul
+!tile set 7 2 block true
+!ent revive ghoul
+?? ❌
+!assert "has_corpse('ghoul') and not exists('ghoul')"
+!system set default revive_blocked_mode nearest
+!ent revive ghoul
+!assert "exists('ghoul') and not (entity['ghoul'].x == 7 and entity['ghoul'].y == 2)"
+!system set default spawn_block_mode ignore
+!ent add gob Goblin 5 3 3 3
+?? Added `Goblin` with id `gob` at (3,3).
+
+Expected: Under the default `ignore` a goblin arrives on the wall at
+(3,3). Under `refuse` it is refused, as is a 2x2 ogre one of whose cells
+is the wall; a flying bird lands on (4,4), whose block condition lets
+flyers through (`self` is the arriving unit). summon_near and a
+template's count= pass over the blocking cells; the copies of `grunt_t`
+leave (3,3) empty and (4,4) to the bird. A corpse whose cell became a
+wall stays a corpse under revive_blocked_mode refuse and revives beside
+the wall under nearest. Back to `ignore`, the goblin lands on the wall
+again.
+
+SCENARIO 1419 — spawn_block_mode nearest: the arrival moves aside, a stamp refuses, a copy into another match (#556)
+--------------------------------------------------------------------------------------------------------------
+!match new sn "Nearest" 8 6
+!match use sn
+!system set default spawn_block_mode nearest
+!tile set 3 3 block true
+!ent add gob Goblin 5 3 3 3
+?? ⚠️ (3,3) blocks `gob`; it arrived at
+?? Added `Goblin` with id `gob` at (
+!assert "exists('gob') and not (entity['gob'].x == 3 and entity['gob'].y == 3)"
+!tile line 5 1 5 6 block true
+!ent add ogre Ogre 9 4 2 3 footprint_w=2 footprint_h=2
+?? ⚠️ (5,2) blocks `ogre`; it arrived at
+!assert "entity['ogre'].x + 1 < 5 or entity['ogre'].x > 5"
+!assert "not cell_blocked('ogre', entity['ogre'].x + 1, entity['ogre'].y + 1)"
+!ent add scout Scout 5 7 1 3
+!prefab save camp 7 1 7 1
+!tile set 8 6 block true
+!prefab stamp camp 8 6
+?? ❌ Stamping refused: `scout2` would arrive on cells that block it (spawn_block_mode nearest); nothing was stamped.
+!assert "not exists('scout2')"
+!prefab stamp camp 8 5
+?? Stamped prefab `camp` at (8,5)
+!assert "entity['scout2'].x == 8 and entity['scout2'].y == 5"
+!match new other "Other" 6 6
+!match use other
+!tile set 2 2 block true
+!match use sn
+!ent copy scout other 2 2
+?? it arrived at
+!match use other
+!assert "exists('scout') and not (entity['scout'].x == 2 and entity['scout'].y == 2)"
+
+Expected: Under `nearest` a goblin aimed at the wall lands on the nearest
+cell instead, and the reply names both. A 2x2 ogre aimed across a wall
+column lands where its whole body stands clear of it. A prefab stamp keeps
+its layout: its scout would land on a wall at (8,6), so the stamp is
+refused and nothing stamped; one cell up it stamps. A copy into another
+match moves aside from that match's wall the same way.
+
+SCENARIO 1420 — arrival_fires_enter_hooks: a unit landing fires the hooks of what lies under it (#557)
+------------------------------------------------------------------------------------------------------
+!match new ah "Arrivals" 8 6
+!match use ah
+!defvar add steps 0
+!tile def new mud
+!tile def hook mud on_enter "entity[self].steps += 1"
+!tile def hook mud on_stop "entity[self].steps += 10"
+!tile place mud 3 3
+!tile place mud 4 3
+!tile place mud 7 2
+!zone new pond
+!zone hook pond on_enter "entity[self].steps += 100\nsay('{u} lands in the pond ({k}).', u=self, k=move_kind)"
+!zone hook pond on_cell_enter "entity[self].steps += 1000"
+!zone fill pond 3 4 4 4
+!gpassive add spawned on_entity_spawned "entity[self].steps = 5"
+!ent add gob Goblin 5 3 3 3
+!assert "entity['gob'].steps == 5"
+!ent remove gob
+!system set default arrival_fires_enter_hooks true
+!ent add ogre Ogre 9 3 3 3 footprint_w=2 footprint_h=2
+?? Ogre lands in the pond (arrive).
+!assert "entity['ogre'].steps == 2127"
+!ent set_var ogre steps 0
+!ent kill ogre
+!ent revive ogre
+!assert "entity['ogre'].steps == 2127"
+!ent add wyrm Wyrm 9 1 5 3
+!part add wyrm wyrm_tail Tail 3 3
+!part locate wyrm_tail 2 5
+!part add wyrm wyrm_heart Heart 3 3
+!template save wyrm wyrm_t
+!template spawn wyrm_t 6 2
+!assert "entity['wyrm_t'].steps == 5 and entity['wyrm_t_tail'].steps == 16 and entity['wyrm_t_heart'].steps == 5"
+!system set default arrival_fires_enter_hooks false
+!ent remove ogre
+!ent add gob Goblin 5 3 3 3
+!assert "entity['gob'].steps == 5"
+
+Expected: With the rule off a goblin added on mud fires nothing but its
+on_entity_spawned passive (steps 5). On, a 2x2 ogre added over two mud
+cells and two pond cells fires mud's on_enter and on_stop per cell (2 +
+20), the pond's on_enter once (100) and on_cell_enter per cell (2000),
+`move_kind` 'arrive', after on_entity_spawned set 5: 2127. A revive
+fires them again (2127). A wyrm template spawned with its located tail
+on mud: the hooks wait until the whole body stands (every
+on_entity_spawned first), the tail fires mud's hooks itself (16), the
+wyrm's own cell and its glued heart fire nothing. Off again, a goblin on
+mud fires nothing.
+
+SCENARIO 1421 — Zones and tiles appearing under units fire their enter and stop hooks; auras and shifts stay quiet; a stamp fires once (#557)
+------------------------------------------------------------------------------------------------------------------------------------------
+!match new za "Appearing" 8 6
+!match use za
+!system set default arrival_fires_enter_hooks true
+!defvar add wet 0
+!ent add ogre Ogre 9 2 2 3 footprint_w=2 footprint_h=2
+!ent add elf Elf 5 6 2 3
+!zone new flood
+!zone hook flood on_enter "entity[self].wet += 1\nif zone_created:\n    say('{u} is caught by the flood.', u=self)"
+!zone hook flood on_cell_enter "entity[self].wet += 10"
+!zone hook flood on_stop "entity[self].wet += 100"
+!zone fill flood 3 2 3 3
+?? Ogre is caught by the flood.
+!assert "entity['ogre'].wet == 121"
+!zone cell add flood 2 2
+!assert "entity['ogre'].wet == 131"
+!zone shift flood 3 0
+!assert "entity['elf'].wet == 0"
+!zone shift flood -3 0
+!tile def new ice
+!tile def hook ice on_enter "if tile_created:\n    entity[self].wet += 1000"
+!tile def hook ice on_stop "entity[self].wet += 5000"
+!tile place ice 2 2
+!assert "entity['ogre'].wet == 6131"
+!zone def new halo
+!zone def hook halo on_enter "entity[self].wet += 7"
+!status def glow
+!status aura glow halo radius=1
+!status apply elf glow
+!assert "entity['elf'].wet == 7"
+!ent tp elf 5 2
+!assert "entity['ogre'].wet == 6131"
+!zone def new snare
+!zone def hook snare on_enter "entity[self].wet += 20000"
+!zone place snare 3 3
+!assert "entity['ogre'].wet == 26131"
+!ent tp elf 8 6
+!ent set_var ogre wet 0
+!prefab save bog 2 2 3 3
+!prefab stamp bog 2 5
+!assert "entity['ogre2'].wet == 25131"
+
+Expected: A flood filled over two cells of the 2x2 ogre fires on_enter
+once (1), on_cell_enter per cell (20) and on_stop (100), `zone_created`
+bound: 121. A cell added under a cell the ogre stands on adds only
+on_cell_enter (131). zone_shift moves it over the elf with no hooks. A
+tile placed under the ogre fires its on_enter (with `tile_created`) and
+on_stop: 6131. The elf enters its own aura when it gains glow (7); its
+aura following it next to the ogre is quiet. A snare placed under the
+ogre fires its enter (26131). A prefab of the corner (ogre, the flood's
+three cells, the snare, the ice) stamped elsewhere: the stamped ogre
+fires each hook once as it arrives (flood 131 over three cells, snare 20000, ice on_stop
+5000, ice on_enter 0 as tile_created is False): 25131.
