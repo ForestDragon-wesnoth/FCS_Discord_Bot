@@ -2350,6 +2350,7 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager) -> None:
     if m is None or not m.end_turn_pending \
             or getattr(m, "_action_depth", 0) > 0 \
             or m.reaction_stack or m.reaction_queue:
+        await _settle_extra_turns(ctx, m)
         return
     bound = len(m.turn_order) + 1
     passes = 0
@@ -2366,6 +2367,28 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager) -> None:
         m = mgr.matches.get(mid)
         if m is None or m.reaction_stack or m.reaction_queue:
             return
+    await _settle_extra_turns(ctx, m)
+
+
+async def _settle_extra_turns(ctx: ReplyContext, m: Optional[Match]) -> None:
+    """Team turns (user call): extra turns granted while a side acts
+    interrupt its turn at the end of the command that granted them
+    (Match.interrupt_for_extra_turn), once no action or reaction exchange
+    is running."""
+    if m is None or not m._team_turns() or not m.extra_turns \
+            or not m.side_key or m.extra_turn is not None or m.extra_side \
+            or m.suspended_side or getattr(m, "_action_depth", 0) > 0 \
+            or m.reaction_stack or m.reaction_queue:
+        return
+    log = list(m.interrupt_for_extra_turn()) + _take_formula_log()
+    pov = _query_pov(ctx, m)
+    if m.extra_turn:
+        now = _turn_now_line(m, pov, m.extra_turn)
+    else:
+        now = _side_now_line(m, pov)
+    lines = (["⏩ An extra turn interrupts the side's turn:"] + log
+             + ([now] if now else []))
+    await ctx.send("\n".join(lines))
 
 
 async def _close_unanswered_window(ctx: ReplyContext, mgr: MatchManager,
@@ -18837,7 +18860,11 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                        if u in m.entities and not _pov_hides(m, pov, u)]
             if not members:
                 continue
-            if key == m.side_key and m.extra_turn is None:
+            if key == (m.suspended_side or {}).get("key"):
+                mark, note = "⏸️", " (its turn, waiting for an extra turn)"
+            elif key == m.side_key and m.extra_side:
+                mark, note = "➡️", " (an extra turn)"
+            elif key == m.side_key and m.extra_turn is None:
                 mark, note = "➡️", " (its turn)"
             elif key in m.round_sides:
                 mark, note = "  ", " (had its turn this round)"
@@ -19022,7 +19049,10 @@ def _turn_grant(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         whose = f" of `{eid}`" if eid else ""
         return (f"Dropped {n} queued extra turn(s){whose}." if n else
                 f"No extra turns{whose} were queued.")
-    eid = _resolve_eid(m, rest[0])
+    if rest[0].startswith("team:"):
+        eid = rest[0]
+    else:
+        eid = _resolve_eid(m, rest[0])
     n = 1
     if len(rest) > 1:
         try:
@@ -19030,7 +19060,9 @@ def _turn_grant(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         except ValueError:
             raise VTTError(f"`{rest[1]}` isn't a number of turns.")
     m.grant_extra_turns(eid, n)
-    if m.round_started:
+    if m._team_turns() and m.round_started:
+        when = "now, interrupting the side's turn"
+    elif m.round_started:
         when = "after the turn under way"
     else:
         when = "after the first turn"
@@ -22017,9 +22049,10 @@ def _side_now_line(m: "Match", pov: Optional[str]) -> str:
     fmt = str(m.rules.get("side_start_message_format", "") or "")
     if not fmt:
         return ""
-    return _render_template(fmt, {"team": m.side_label(m.side_key),
+    line = _render_template(fmt, {"team": m.side_label(m.side_key),
                                   "units": len(units),
                                   "round": m.round_number})
+    return line + (" (an extra turn)" if m.extra_side else "")
 
 
 def _side_key_arg(m: "Match", word: str) -> str:
@@ -25561,7 +25594,7 @@ _DIFF_SKIP_KEYS = frozenset({
     "outcome", "event_log", "turns_elapsed", "turn_vacated", "round_started",
     "rng_seed", "rng_pos", "round_acted", "turn_order_dirty",
     "extra_turns", "extra_turn", "side_key", "side_units", "side_skipped",
-    "round_sides", "round_side_order",
+    "round_sides", "round_side_order", "suspended_side", "extra_side",
 })
 
 

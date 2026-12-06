@@ -2221,7 +2221,7 @@ hardcodes**.
   defaults to `@atb_charge`, §7.11).
   Prims `atb_threshold()` / `atb_rate(eid)` (524-527).
 - **Team turns** (`turn_mode team`, `docs/team_turns_design.md`, steps
-  1-3 built, 1422-1426): a side is a team (units by their body root's
+  1-4 built, 1422-1427): a side is a team (units by their body root's
   team, `Match.side_of`: `t:<team>`, `u:<id>` for a teamless unit, a side
   of its own). The turn order stays a unit list sorted with team grouping
   (`none` reads as highest_per_team; `team_turn_order` names sides that go
@@ -2250,7 +2250,21 @@ hardcodes**.
   `current_team()`, `side_units()`. `!turn` lists sides, `!turn set
   <team|unit>` (`set_side`), `!turn forecast` / next_turns list sides
   (`_side_forecast`, a side the view sees none of left out), `!turn why`
-  adds `side_why`, `side_start_message_format`.
+  adds `side_why`, `side_start_message_format`. Step 4: `acts_on_turn`
+  (own-turn actions) accepts any unit taking the side's turn but a skipped
+  one (`_acts_with`); turn_index() refuses. Extra turns INTERRUPT the side
+  (user call): `vtt_commands._settle_extra_turns` (from the end_turn()
+  settle point, after each command, no action or exchange running) calls
+  `Match.interrupt_for_extra_turn`: the side waits in `suspended_side`,
+  the queue runs (a unit's extra turn: `this` is the unit again; a
+  `team:<t>` entry, `grant_turn('team:<t>')` / `!turn grant team:<t>`, an
+  extra side turn: `extra_side`, under the extra-turn rules, not the
+  side's turn of the round), and `!turn next` after the last one resumes
+  the side (`_resume_side`: no hooks, no turn boundary; the extra turns
+  count in turns_elapsed). `in_extra_turn()` feeds the `extra_turn`
+  binding and the tick filter. `!turn set` ends a waiting side too. A
+  turn_mode change into or out of team clears the side state
+  (`apply_system_rules`).
 - **`Match.turns_elapsed`**: serialized count of turn boundaries in both
   models (`_begin_turn`); `turns_elapsed()`; the clock for ATB-safe expiry
   (reveals record which clock they used) (566-567).

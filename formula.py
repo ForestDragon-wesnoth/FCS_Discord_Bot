@@ -6399,7 +6399,9 @@ class FormulaEngine:
         for name in HOOK_CONTEXT_NAMES:
             val = extras.get(name, _CONTEXT_DEFAULTS.get(name))
             if name == "extra_turn" and name not in extras:
-                val = getattr(self._match, "extra_turn", None) is not None
+                val = (self._match.in_extra_turn()
+                       if hasattr(self._match, "in_extra_turn") else
+                       getattr(self._match, "extra_turn", None) is not None)
             if name == "side_team" and name not in extras \
                     and self._match is not None \
                     and hasattr(self._match, "side_team"):
@@ -11995,8 +11997,13 @@ class FormulaEngine:
             kept. Any living unit (not a glued or region part outside the
             turn order). Returns how many extra turns wait in the queue.
             Example, an action granting its target another turn:
-            `grant_turn(target)`."""
-            eid, _e = _resolve_entity(eid_t, "grant_turn")
+            `grant_turn(target)`. Under turn_mode team the extra turn
+            interrupts the side turn under way (at the end of the command),
+            and `grant_turn('team:<t>')` gives team t an extra side turn."""
+            if isinstance(eid_t, str) and eid_t.startswith("team:"):
+                eid = eid_t
+            else:
+                eid, _e = _resolve_entity(eid_t, "grant_turn")
             if isinstance(n, bool) or not isinstance(n, int):
                 raise FormulaError("grant_turn(eid, n=1): n must be a whole "
                                    "number of turns.")
@@ -12545,6 +12552,10 @@ class FormulaEngine:
                 raise FormulaError(
                     "turn_index() is unavailable under ATB — there is no "
                     "round to be positioned within.")
+            if (match.rules.get("turn_mode") == "team"):
+                raise FormulaError(
+                    "turn_index() is unavailable under turn_mode team: a "
+                    "whole side acts. Read current_team() and side_units().")
             return int(match.active_index)
         ns["turn_index"] = _turn_index
 

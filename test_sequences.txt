@@ -55184,3 +55184,86 @@ by itself (`⏭ end_turn():`, green's turn); `!undo command 2` puts red's
 turn back. Under the blue view, fogged, green's spy is unseen: the turn
 line is the hidden one and the forecast leaves green (and red, also out
 of sight) out.
+
+SCENARIO 1427 — Team turns: own-turn actions on the side's turn, turn_index refused, an extra turn interrupts the side's turn, a team's extra side turn (a 2x2 ogre)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new te TE 10 8
+!match use te
+!system set default turn_mode team
+!system set default actions_need_own_turn true
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!ent set_var hero kit.actions.jab.target none
+!ent set_var hero kit.actions.jab.body "say('jab')"
+!ent set_var ogre kit.actions.smash.target none
+!ent set_var ogre kit.actions.smash.body "say('smash')"
+!gpassive add start on_turn_start "say(f'start {self} extra={extra_turn}')"
+!turn next
+?? It is now **blue**'s turn
+!action hero jab
+?? jab
+!action ogre smash
+?? only on its own turn
+!eval "turn_index()"
+?? unavailable under turn_mode team
+!turn grant ogre
+?? interrupting the side's turn
+?? An extra turn interrupts the side's turn
+?? start ogre extra=True
+!assert "current_id() == 'ogre' and side_units() == ['ogre']"
+!action ogre smash
+?? smash
+!action hero jab
+?? only on its own turn
+!turn
+?? waiting for an extra turn
+!turn next
+?? It is now **blue**'s turn
+?! start hero
+!assert "current_team() == 'blue' and sorted(side_units()) == ['hero', 'mage']"
+!action hero jab
+?? jab
+!eval "grant_turn('team:red')"
+?? An extra turn interrupts the side's turn
+?? It is now **red**'s turn (an extra turn)
+?? start ogre extra=True
+!eval "current_team()"
+?? red
+!turn next
+?? It is now **blue**'s turn
+!turn next
+?? It is now **red**'s turn
+?? start ogre extra=False
+!gpassive add ends on_side_end "say(f'end of {side_team}')"
+!turn grant mage
+?? It is now **Mage**'s extra turn
+!turn set blue
+?? end of red
+?? It is now **blue**'s turn
+!turn
+?! waiting for an extra turn
+!system set default turn_mode unit
+!turn next
+?? — Round 2 —
+?? It is now **Hero**'s turn
+
+Expected: under actions_need_own_turn an action is usable while its
+unit's side holds the turn: the hero jabs on blue's turn, the 2x2 ogre
+can't smash. turn_index() names no position under team turns. `!turn
+grant ogre` during blue's turn interrupts it at once: the ogre's extra
+turn starts (its on_turn_start with extra_turn true), `this` is the ogre
+again, it smashes, the hero can't jab, and `!turn` shows blue waiting.
+`!turn next` ends the extra turn and blue's turn goes on where it
+stopped: no second turn start, the hero jabs. grant_turn('team:red')
+gives red an extra side turn, interrupting blue's again (its line says
+so); then blue resumes, and red's turn of round 1 follows with
+extra_turn false. A mage's extra turn interrupting red's ends with
+`!turn set blue`, which also ends red's waiting turn (on_side_end) and
+starts blue's. Back under turn_mode unit, every unit having had its turn
+this round, `!turn next` opens round 2 at the hero.
+HARNESS-ALLOWS-ERRORS
