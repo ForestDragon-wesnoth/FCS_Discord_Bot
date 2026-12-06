@@ -536,6 +536,8 @@ back, load the schema with `ToolSearch` before calling
   agreed in §10, built, §7.24; §10.9 the choices made while building),
   which meet at `incoming`. Read it whole before touching
   either.
+- **`docs/team_turns_design.md`**: team turns (#143, with #262), being
+  designed with the user: the decisions so far and the open questions.
 - **`docs/tags_design.md`**: the agreed design for widening tags (#260):
   one filter rule, unit / corpse / container / team / map / library tags,
   the vocabulary (built, §7.20).
@@ -1788,7 +1790,8 @@ hardcodes**.
   (`HELD_PASSIVE_FIELDS`). A failing passive's own say() lines read before
   its FAILED line, a status tick's before its countdown (`_surface_mark`).
 - **Var hooks** (`on_var_*`, `on_var_written`, `on_var_write_attempt`): run
-  bottom-up for subtree writes; `self` is the CURRENT-TURN unit, and the
+  bottom-up for subtree writes; `self` is the unit whose var was written
+  (`this` / `current` the unit whose turn it is), and the
   extras carry changed_key / old_value / new_value / intended_value /
   was_clamped. Status hooks bind `self` = the affected unit. Recursion capped
   by `var_hook_recursion_limit` (default 64: past about 90 levels Python's

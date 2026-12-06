@@ -336,7 +336,7 @@ capabilities `!server perms` and per-role `!host access ... role=`).
   - A flyer passes over a ground unit or shares its cell, and block conditions can read the layer.
   - Elevation (#37) is separate: that one is terrain height.
 - **#141 User-defined commands.** `!cmd def <name> <usage> <body>` registers a command with named arguments, an access level and help text that runs an action or macro body. Players type `!attack goblin`, and the usage string feeds the stray-word check and Tab completion.
-- **#143 Team-based turns.** A `turn_mode` rule (`unit` | `team`). On a team's turn any of its units can act; `!turn next` passes to the next side, and hooks fire per side turn and per unit. Wesnoth / XCOM style.
+- **#143 Team turns (with #262).** A whole side takes its turn, its units acting in any order, and every member's per-turn effects run together at the side's start and end; features naming the current unit are adjusted or refused, as rounds are under ATB. Being designed with the user: `docs/team_turns_design.md` (decisions and open questions). Alternating activation and a chess-like limit of units per side turn are its later variants.
 - **#144 Phase-based rounds.** A `round_phases` list (e.g. move, then act). `!turn next` cycles every unit through phase 1 before phase 2, with phase hooks.
 - **#146 "What changed" view.** `!map changes` marks the units and cells that changed since the start of the current turn (or since you last looked), for players catching up on Discord.
 - **#147 Image-map labels.** Optional HP bars, name labels and a row of status icons on sprites, each toggled by a rule.
@@ -418,7 +418,6 @@ capabilities `!server perms` and per-role `!host access ... role=`).
   - `!match report`, and automatically after `declare_winner`: per unit damage dealt and taken, kills, statuses applied, turns taken, fled or dead.
   - A GM `report_formula` per unit adds the system's own lines: FCS1 XP (an enemy's XP value scaled by comparing the gear tier with the match tier), FCS1 loot rolls, Solis value points ("fleeing hunters won't get any value points").
   - Builds on #239 and #241.
-- **#262 Side phases (IGOUGO).** As in Wesnoth, Fire Emblem, Advance Wars, XCOM: a whole team takes its phase, its player activating its units in any order, then the next team. Team grouping already keeps a side together and orders sides; the missing part is a phase in which any of the side's units still to act can take the turn (`!turn next <eid>`, or a unit acting starting its turn), with turn hooks per unit and a `on_phase_start` / `on_phase_end` pair per side. Alternating activation (Kill Team, Descent, Lancer) is the variant where a side activates one unit and play passes to the other side; design both together.
 - **#249 Definitions as text.**
   - `!match export defs` prints a match's definitions (status definitions, global and team passives, functions, tables, tile templates, watchers, macros, aliases) as one JSON block. `!match import defs <json>` loads them into another match, on any server, through the same checks as each command.
   - This is how `!template import` already moves units between servers, and a step toward #162 system packs without the packaging.
