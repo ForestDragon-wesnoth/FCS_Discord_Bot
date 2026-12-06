@@ -281,11 +281,15 @@ capabilities `!server perms` and per-role `!host access ... role=`).
 
 ### Still open
 
-- **#16 Path cost and reachable cells.**
+- **#16 Path cost, reachable cells and pathfinding.**
   - `path_cost(eid, x, y)` and `reachable_cells(eid, budget)`;
   - a per-tile `move_cost` field;
   - a diagonal-cost rule.
   - All of these are footprint-aware.
+  - Built-in A* search under them (user): `find_path(eid, x, y, map=None, max_cost=None)` returns the anchor cells of the cheapest route (empty when none), the route a walk would take and the one #17 walks; `path_cost` is that route's cost and `reachable_cells` the same search run as a flood to a budget. A primitive a formula, action or command calls: the engine finds a route, the GM or player decides who moves where (§1 of CLAUDE.md, no AI).
+  - Each step judged as a walk judges it: the whole body fits, block_walk with `self` = the mover and `move_dir` bound (a one-way door holds), occupancy (passing through allies an open question), voids off the map, diagonals per allow_diagonal_movement. No hooks fire while it plans.
+  - Cost: each step charged against `formula_cell_limit` (cells expanded), so a search follows the map; the heuristic is the step metric times the cheapest step cost, so it stays admissible when `move_cost` is below 1.
+  - Open questions (recommendation after each): a move cost computed by a formula per cell, or data only (data first, a formula rule later: a formula per expanded cell is the slow path); zones adding to a cell's cost (yes, a zone's `move_cost` data summed with the tile's); cross-map routes (no).
 - **#17 `!ent move <id> to <x> <y>`.** Walks the route #16 computes step by step, firing every per-step hook. The GM or player invokes it; the engine only finds the path.
 - **#18 Team relations matrix.** Allied / neutral / hostile between pairs of teams, feeding `is_hostile`, the relation filters and disguise checks.
   - Raised and parked by the user: the topic may need a proper team object (a `Team` class holding a team's data, stances and vision settings); today a team is the bare `team` var text plus `team_data`. Settle that first. Today: `is_hostile` = different teams, `ally` filter = `same_team`, `is_attackable` = hostile unless `friendlyfire`; fog vision, fog memory, reveals, `pov_own_team_visible`, disguises and `team_data_visibility own` compare one team name.

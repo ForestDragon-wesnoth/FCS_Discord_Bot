@@ -56,7 +56,9 @@ this is **100% intentional and staying that way**. Every action is
 GM/player-invoked or driven by GM-authored data (passives, watchers,
 actions). Do NOT propose or build autonomous entity behavior —
 target-selection, pathfinding-to-enemy, "the monster takes its turn by
-itself." For a system this flexible, baking in AI would be
+itself." A route-finding FUNCTION is a primitive (idea #16, user): a
+formula, action or command a GM or player runs asks for the cheapest
+route to a cell it names, and the engine picks no destination. For a system this flexible, baking in AI would be
 unsustainable and exponentially hard (coding game AI is a different
 discipline, viable only for fully-hardcoded games). There are **no
 major plans to automate entities** beyond, *at most*, the absolute most
