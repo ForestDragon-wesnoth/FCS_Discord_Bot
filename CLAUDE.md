@@ -49,23 +49,34 @@ them. Adding `summon`? Make it route through `Entity.spawn` so
 on_entity_spawned still fires. Adding `revive`? Make it run a
 configurable effects formula, not a hardcoded heal.
 
-### NO automated entity behavior / AI (intentional, lasting)
+### Entity automation: scripted, opt-in behaviours only
 
-The engine has **no AI / behavior layer**, and the user has confirmed
-this is **100% intentional and staying that way**. Every action is
-GM/player-invoked or driven by GM-authored data (passives, watchers,
-actions). Do NOT propose or build autonomous entity behavior —
-target-selection, pathfinding-to-enemy, "the monster takes its turn by
-itself." A route-finding FUNCTION is a primitive (idea #16, user): a
-formula, action or command a GM or player runs asks for the cheapest
-route to a cell it names, and the engine picks no destination. For a system this flexible, baking in AI would be
-unsustainable and exponentially hard (coding game AI is a different
-discipline, viable only for fully-hardcoded games). There are **no
-major plans to automate entities** beyond, *at most*, the absolute most
-primitive cases — a stationary turret, a very basic horde mover — and
-even those should fall out of existing primitives (a passive/watcher
-the GM writes), not a new AI subsystem. When a feature idea reduces to
-"the engine decides what an entity does," stop and reconsider.
+Still banned (user, lasting): a UNIVERSAL automation system, one that
+makes an entity act by choosing among whatever actions it happens to
+have (general game AI). For a system this flexible it can't be coded:
+game AI is a different discipline, viable only for fully-hardcoded
+games. When a feature idea reduces to "the engine decides, from
+everything a unit can do, what it does," stop.
+
+Allowed (user, a softened stance): a narrow system of SCRIPTED
+behaviours, "if conditions X hold, do Y": a simple melee enemy that
+walks toward a target and attacks it, a turret that shoots what comes
+in range, a basic horde mover. Two hard rules:
+- **Opt-in per entity.** No unit acts by itself unless it explicitly
+  holds automation behaviours; a unit without them is only ever moved by
+  a GM / player command or GM-authored data (passives, watchers,
+  actions), as before. Nothing is automated by default, by team or by
+  rule alone.
+- **The behaviour names what it does.** Each behaviour is data the unit
+  holds ("what X does is stored in X"): its conditions and the specific
+  actions / moves it takes. The engine never picks from the unit's whole
+  action list on its own.
+
+Build it on the existing primitives (conditions, actions and
+`use_action`, passives, watchers, `find_path` from idea #16, which finds
+a route to a cell the caller names), and check first whether a passive
+or watcher already composes the case. Design it with the user before
+coding (§6 "Large features").
 
 ### Don't add features that existing primitives already compose
 
@@ -6416,7 +6427,8 @@ hasn't named the next.
 
 ### Rejected (don't propose again)
 
-- Autonomous entity behavior / AI of any kind (§1).
+- A universal entity AI that picks from any unit's available actions (§1;
+  scripted, opt-in per-entity behaviours are allowed).
 - Hex or other non-square grids (§1).
 - A built-in boarding range or "mount only from an adjacent cell" rule (slot
   conditions and the GM's actions decide).
