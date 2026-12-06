@@ -536,8 +536,8 @@ back, load the schema with `ToolSearch` before calling
   agreed in §10, built, §7.24; §10.9 the choices made while building),
   which meet at `incoming`. Read it whole before touching
   either.
-- **`docs/team_turns_design.md`**: team turns (#143, with #262), being
-  designed with the user: the decisions so far and the open questions.
+- **`docs/team_turns_design.md`**: the agreed design for team turns
+  (#143, with #262); not built yet. Read it whole before building.
 - **`docs/tags_design.md`**: the agreed design for widening tags (#260):
   one filter rule, unit / corpse / container / team / map / library tags,
   the vocabulary (built, §7.20).
