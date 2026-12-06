@@ -933,7 +933,7 @@ class MatchHistory:
         # round-keyed window would retain EVERY turn snapshot for the whole
         # session (each one a full match state). Prune by the turn counter
         # instead — the only clock that advances under ATB.
-        if match.rules.get("atb_enabled"):
+        if match.rules.get("turn_mode") == "atb":
             turns = int(match.rules.get("autosave_turn_retention_turns", 60))
             if turns < 0:
                 return

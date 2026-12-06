@@ -13520,7 +13520,7 @@ the hook / event / var-hook firing sites) for the status-TICK site.
 SCENARIO 524 — ATB: faster entity acts more often; rounds are disabled
 ---------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].speed"
 !match new atb1 ATB1 8 8
 !match use atb1
@@ -13553,7 +13553,7 @@ the acting entity each turn (self = the actor), so fast.acts ≈ 6, slow.acts �
 SCENARIO 525 — ATB: a stunned fast unit burns wasted turns; stun decays; no starvation
 -------------------------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].speed"
 !match new atb2 ATB2 8 8
 !match use atb2
@@ -13600,7 +13600,7 @@ ox's bar still fills and it takes its turns. End state: zip has no stun, zip.act
 SCENARIO 526 — ATB: custom charge (haste) + custom reset; turn scheduling vs round
 ---------------------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].speed + var_get(self, 'haste') * 10"
 !system set default atb_reset_formula "entity[self].atb_charge = 0"
 !match new atb3 ATB3 8 8
@@ -13628,7 +13628,7 @@ based `schedule_on(...)` works under ATB (returns a schedule name). Round-based
 SCENARIO 527 — ATB composes with the entity lifecycle (death, summon)
 --------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].speed"
 !system set default death_result delete
 !match new atb4 ATB4 8 8
@@ -14533,7 +14533,7 @@ while the sibling list branch already str()'d its items. `!list` renders
 SCENARIO 560 — ATB: turn autosaves prune by TURN count, not rounds
 --------------------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].initiative"
 !system set default autosave_turn_retention_turns 3
 !match new atbh ATBHist 8 8
@@ -14731,7 +14731,7 @@ content downgrade entirely.
 SCENARIO 566 — ATB turn counter: turns_elapsed advances where rounds can't
 --------------------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].initiative"
 !match new atbc ATBClock 12 12
 !match use atbc
@@ -14758,7 +14758,7 @@ ARG_SAFE and usable inside an inline `$()` argument. `!match_toplevel` reports
 SCENARIO 567 — ATB: a `turns=N` fog reveal now expires (was permanent)
 --------------------------------------------------------------------------------
 
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].initiative"
 !match new atbr ATBReveal 12 12
 !match use atbr
@@ -17406,7 +17406,7 @@ SCENARIO 643 — on_turn_skipped: react when a stun costs a unit its turn
 !turn next
 !turn next
 !assert "entity[orc].lost == 2" no skip, no hook
-!system set default atb_enabled true
+!system set default turn_mode atb
 !ent status orc add stunned
 !ent status orc set stunned skips_turn true
 !turn next
@@ -24438,7 +24438,7 @@ SCENARIO 802 — Skipped-turn and status-tick failure lines follow the channel's
 !turn next
 ?? ⏭️ `assassin`'s turn skipped (stun).
 ?? ⚠️ status_tick on `assassin.stun` (turn_end) FAILED
-!system set default atb_enabled true
+!system set default turn_mode atb
 !match bind pov=red
 !turn next
 ?! assassin
@@ -25002,14 +25002,14 @@ SCENARIO 817 — A text ATB charge, unlisted modifier ops, a macro if that can't
 
 !match new at ATB 6 6
 !match use at
-!system set default atb_enabled true
+!system set default turn_mode atb
 !ent add u U 10 1 1 5
 !ent add q Q 10 2 2 3
 !ent set_var q atb_charge full
 !turn next
 ?? atb_charge
 ?? It is now
-!system set default atb_enabled false
+!system set default turn_mode unit
 !system set default modifier_op_priority "add:0,inc%:0,more%:0,set:0,min:0,max:0"
 !system set default modifier_op_order "add"
 !ent set_var u modifiers.m1.stat atk
@@ -25493,7 +25493,7 @@ SCENARIO 827 — !turn set is a turn change; quiet moves only the marker
 !assert "entity[a].ends == 1 and entity[a].starts == 1 and entity[b].starts == 1"
 !turn set b loud
 ?? ❌ `loud` isn't an option of `!turn set` (only `quiet`).
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "10"
 !match new ta TA 6 6
 !match use ta
@@ -31967,7 +31967,7 @@ SCENARIO 957 — ATB: a skipped turn after a restart, a reveal from before ATB
 !list
 ?? B (b)
 !as owner
-!system set default atb_enabled true
+!system set default turn_mode atb
 !ent status a set stun skips_turn true
 !turn next
 ?? `a`'s turn skipped
@@ -36513,7 +36513,7 @@ reads the forecast without a host's approval.
 
 SCENARIO 1045 — The ATB forecast: a number needed, the estimate warning every time, the predicted turns run as forecast
 --------------------------------------------------------------------------------------------------------------------
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].spd"
 !match new fa FAtb 8 8
 !match use fa
@@ -36850,7 +36850,7 @@ SCENARIO 1049 — Extra turns in real use: an action granting one (grant_turn(ta
 ?? ⏭ The extra turn ends before it began.
 ?? — Round 3 —
 ?? It is now **Alpha**'s turn
-!system set default atb_enabled true
+!system set default turn_mode atb
 !system set default atb_charge_formula "entity[self].spd"
 !match new fa FAtb 8 8
 !match use fa
@@ -37687,7 +37687,7 @@ carries fury's definition, its on_transform level entry included.
 SCENARIO 1066 — transform_keep_vars defaults to @atb_charge: the ATB bar survives transform, replace and revert, follows a renamed atb_charge_var, and resets once the rule no longer names it
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 !system new atbx
-!system set atbx atb_enabled true
+!system set atbx turn_mode atb
 !system set atbx atb_charge_formula "10"
 !match new ab Bars 8 8 system=atbx
 !match use ab
@@ -41163,12 +41163,12 @@ SCENARIO 1147 — Round memory: switching ATB off starts it fresh with the actor
 !ent add c C 10 3 1 10
 !turn next
 !turn next
-!system set default atb_enabled true
+!system set default turn_mode atb
 !turn next
 !turn next
 !turn next
 ?? It is now **A**'s turn (id `a`)
-!system set default atb_enabled false
+!system set default turn_mode unit
 !turn next
 ?? It is now **B**'s turn (id `b`)
 !turn next
@@ -48028,7 +48028,7 @@ SCENARIO 1287 — A status applied by another unit ticks on its bearer's clock b
 !status def regen
 !status when regen round_start
 !status tick regen "entity[self].hp += 1"
-!system set default atb_enabled true
+!system set default turn_mode atb
 !turn next
 ?? round status ticks
 
@@ -50297,7 +50297,7 @@ SCENARIO 1332 — Schedules that repeat, schedules on the turn clock, and args c
 ?? ❌
 !schedule turns 1 times=2 "say(1)"
 ?? ❌
-!system set default atb_enabled true
+!system set default turn_mode atb
 !eval "schedule(1, 'say(\"atb\")')"
 ?? ❌ schedule() is unavailable under ATB
 !eval "schedule(1, 'say(\"atb clock\")', clock='turns')"
@@ -50677,7 +50677,7 @@ SCENARIO 1339 — Access overrides that run out: turns=, until=round_end, once (
 ?? `ent hp` → all (for `bob` only) [one use]
 ?? `ent face` → all [until the end of round 1]
 !assert "entity[hero].hp == 30 and entity[hero].x == 1 and facing_of('hero') != 'left'"
-!system set default atb_enabled true
+!system set default turn_mode atb
 !host access set "ent face" all until=round_end
 ?? until=round_end needs rounds
 !host access clear "ent hp" turns=2
@@ -51619,7 +51619,7 @@ SCENARIO 1355 — Per-turn scratch vars: this_turn, last_turn, this_round (#243)
 !turn set hero
 !assert "entity[hero].this_turn.kept == 1"
 !system set default turn_scratch_var this_turn
-!system set default atb_enabled true
+!system set default turn_mode atb
 !ent set_var gob this_turn.x 1
 !turn next
 !turn next
@@ -53431,7 +53431,7 @@ SCENARIO 1392 — An `until=round_end` access override made before ATB ends when
 !turn next
 !host access set ent all until=round_end
 ?? until the end of round 1
-!system set default atb_enabled true
+!system set default turn_mode atb
 !turn next
 !host access list
 ?! `ent` → all

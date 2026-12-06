@@ -5925,7 +5925,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             turn = "an unseen unit"
         else:
             turn = f"`{cur}`"
-        clock = (f"turns elapsed {m.turns_elapsed}" if m.rules.get("atb_enabled")
+        clock = (f"turns elapsed {m.turns_elapsed}" if (m.rules.get("turn_mode") == "atb")
                  else f"round {m.round_number}")
         return await ctx.send(
             f"**{m.name}** (`{m.id}`) — system `{m.system_name}`, "
@@ -6940,7 +6940,7 @@ async def host_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if limit and (len(args) < 2 or args[1].lower() != "set"):
             raise VTTError("turns=, until= and once go with `!host access "
                            "set`.")
-        if limit.get("round") and m.rules.get("atb_enabled"):
+        if limit.get("round") and (m.rules.get("turn_mode") == "atb"):
             raise VTTError("until=round_end needs rounds, and this match "
                            "runs ATB (no rounds): use turns=<n>.")
         asub = args[1].lower() if len(args) >= 2 else "list"
@@ -19009,7 +19009,7 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
     hidden_text = str(m.rules.get("turn_forecast_hidden_text", "") or "")
     fmt = str(m.rules.get("turn_forecast_line_format", "") or "") \
         or "`{id}` **{name}**"
-    atb = bool(m.rules.get("atb_enabled"))
+    atb = (m.rules.get("turn_mode") == "atb")
     lines: List[str] = []
     last_round = None
     k = 0
@@ -19148,7 +19148,7 @@ def _match_top_text(m: "Match") -> str:
     # Under ATB rounds are disabled and round_number is frozen at 1, so
     # reporting it would be actively misleading — show the turn clock, which
     # is the one that actually advances there.
-    if m.rules.get("atb_enabled"):
+    if (m.rules.get("turn_mode") == "atb"):
         parts.append(f"Turns Elapsed: **{m.turns_elapsed}** (ATB — no rounds)")
     else:
         parts.append(f"Current Round Number: **{m.round_number}**")
@@ -24086,7 +24086,7 @@ async def reveal_fog_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     except NotFound as ex:
         return await ctx.send(f"❌ {ex}")
     n = m.reveal_cells(team, cells, duration, mp)
-    unit = "turn" if m.rules.get("atb_enabled") else "round"
+    unit = "turn" if (m.rules.get("turn_mode") == "atb") else "round"
     span = "permanently" if duration is None else f"for {duration} {unit}(s)"
     return await ctx.send(
         f"Revealed {n} cell(s) to team `{team}` {span}."
@@ -24951,7 +24951,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             # (turns_elapsed), which formulas can read (L30).
             rm = mgr.matches.get(mid)
             when = (f"turn {rm.turns_elapsed}"
-                    if rm is not None and rm.rules.get("atb_enabled")
+                    if rm is not None and (rm.rules.get("turn_mode") == "atb")
                     else f"round {snap.round_at_snapshot}")
             return await ctx.send(
                 f"Undid {n} turn(s). Now at start of "
@@ -27615,7 +27615,7 @@ async def schedule_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         except ValueError:
             return await ctx.send(f"❌ Delay must be an integer, got '{args[1]}'.")
         every, times, body = _schedule_opts(args[2:])
-        if sub == "round" and m.rules.get("atb_enabled"):
+        if sub == "round" and (m.rules.get("turn_mode") == "atb"):
             return await ctx.send(
                 "❌ Rounds don't run under ATB: `!schedule turns <delay> "
                 "<body>` counts turns.")

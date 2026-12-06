@@ -1998,7 +1998,7 @@ def action_uses(match: "Match", eid: str, since: Any = "own_turn",
     if since not in ACTION_SINCE_WORDS:
         raise VTTError(f"{fn}(since=): one of "
                        f"{', '.join(ACTION_SINCE_WORDS)}, not {since!r}.")
-    if since == "round" and bool(match.rules.get("atb_enabled", False)):
+    if since == "round" and (match.rules.get("turn_mode") == "atb"):
         raise VTTError(f"{fn}(since='round'): ATB has no rounds; use "
                        f"'turn', 'own_turn' or 'ever'.")
     if tag is not None:

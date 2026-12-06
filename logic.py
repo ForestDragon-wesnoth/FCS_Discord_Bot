@@ -3420,7 +3420,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     # ---- Active Time Battle (ATB) ----
     # An optional, SYSTEM-WIDE turn model (a system is designed with it in
     # mind from the start, so it's a plain rule, not a per-match toggle).
-    # When atb_enabled is on, ROUNDS ARE DISABLED: next_turn no longer cycles
+    # When turn_mode is atb, ROUNDS ARE DISABLED: next_turn no longer cycles
     # turn_order or fires on_round_*; instead each entity accrues CHARGE into
     # a bar var (atb_charge_var) at a per-entity RATE (atb_charge_formula),
     # and the next turn goes to whoever's bar fills first. Round-coupled
@@ -3429,16 +3429,18 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     # ticks / round schedules exist while ATB is active. Turn hooks/ticks
     # (on_turn_start/end, turn status ticks, schedule_on) fire for the actor
     # exactly as before — only the ROUND layer is removed.
-    "atb_enabled": {
-        "default": False,
-        "schema": {"type": "bool"},
+    "turn_mode": {
+        "default": "unit",
+        "schema": {"type": "enum", "choices": ["unit", "atb"]},
         "desc": (
-            "Master switch for the Active Time Battle turn model. When True, "
-            "rounds are disabled (round_number()/turn_index()/schedule() raise; "
-            "on_round_* hooks, round status ticks, and round schedules never "
-            "fire) and next_turn picks the entity whose ATB bar fills soonest "
-            "instead of cycling turn order. Design a system around this from "
-            "the start — it changes the fundamental turn flow."
+            "The turn model. 'unit' (default): units take turns one at a "
+            "time in turn order, a round being every unit once. 'atb': the "
+            "Active Time Battle model; rounds are disabled "
+            "(round_number()/turn_index()/schedule() raise; on_round_* "
+            "hooks, round status ticks, and round schedules never fire) and "
+            "next_turn picks the entity whose ATB bar fills soonest instead "
+            "of cycling turn order. Design a system around its turn model "
+            "from the start: it changes the fundamental turn flow."
         ),
     },
     "atb_charge_formula": {
@@ -3453,7 +3455,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "richer rates with vars the entity actually has (a missing var "
             "RAISES — guard with var_has or give it a default via !defvar): "
             "e.g. `entity[self].speed + entity[self].haste * 2`. A rate <= 0 "
-            "means the entity can't charge (never acts). Only when atb_enabled."
+            "means the entity can't charge (never acts). Only under turn_mode atb."
         ),
     },
     "atb_threshold": {
@@ -3462,7 +3464,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "The ATB bar value an entity must reach to take a turn. Higher = "
             "slower cadence overall. Per-entity pace is expressed via the "
-            "charge rate, not here. Only consulted when atb_enabled."
+            "charge rate, not here. Only consulted under turn_mode atb."
         ),
     },
     "atb_reset_formula": {
@@ -3484,7 +3486,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Name of the entity var holding the ATB charge bar. It's an "
             "ordinary var, so a GM formula can read it (var_get) or nudge it "
             "(a 'haste' effect that adds charge, an 'ambush' that pre-fills "
-            "it). Absent = 0. Only used when atb_enabled."
+            "it). Absent = 0. Only used under turn_mode atb."
         ),
     },
     # Status auto-tick. Each status the engine knows about is just a
@@ -7653,8 +7655,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "schema": {"type": "int", "min": 0, "unlimited": True},
         "desc": (
             "The ATB counterpart of autosave_turn_retention_rounds: how many "
-            "of the most recent turn-start autosaves to keep when atb_enabled "
-            "is on. Under ATB there are no rounds, so a round-keyed window "
+            "of the most recent turn-start autosaves to keep "
+            "under turn_mode atb. Under ATB there are no rounds, so a round-keyed window "
             "would never advance and turn snapshots would accumulate for the "
             "whole session. -1 = unlimited, 0 = "
             "disable turn autosaves, N>0 = keep the last N. Default 60 is "
@@ -24738,7 +24740,7 @@ class Match:
         # mid-session still expires its existing reveals correctly.
         if duration is None:
             rec = {"cells": clipped, "until": None}
-        elif self.rules.get("atb_enabled"):
+        elif (self.rules.get("turn_mode") == "atb"):
             rec = {"cells": clipped, "clock": "turn",
                    "until": self.turns_elapsed + int(duration)}
         else:
@@ -25172,7 +25174,7 @@ class Match:
             return False
         r = lim.get("round")
         if isinstance(r, int) and (self.round_number > r or bool(
-                self.rules.get("atb_enabled", False))):
+                (self.rules.get("turn_mode") == "atb"))):
             # Under ATB rounds stop: a round limit set before the switch
             # ends with the round model (L68: it never expired).
             return False
@@ -26742,7 +26744,7 @@ class Match:
                 raise VTTError(
                     f"A forecast lists at most {limit} turns "
                     f"(owner limit turn_forecast_limit).")
-        if self.rules.get("atb_enabled"):
+        if (self.rules.get("turn_mode") == "atb"):
             if n is None:
                 raise VTTError(
                     "Under ATB a forecast needs a number of turns: the bars "
@@ -26924,7 +26926,7 @@ class Match:
     def _one_turn_a_round(self) -> bool:
         """Whether turns follow the round's memory (round_acted): every
         round-based match; ATB has no rounds."""
-        return not self.rules.get("atb_enabled")
+        return not (self.rules.get("turn_mode") == "atb")
 
     def _live_turns(self) -> bool:
         """Round turns under 'live': the next turn is the first unit of
@@ -27081,7 +27083,7 @@ class Match:
             return (None, [])
         # Active Time Battle: rounds are disabled — selection is by charge
         # bar, not turn-order cycling. Whole separate path.
-        if self.rules.get("atb_enabled"):
+        if (self.rules.get("turn_mode") == "atb"):
             return self._atb_next_turn()
         # Round-based play: clear the ATB warn latch so re-enabling ATB warns
         # about dormant round logic again.
@@ -27334,7 +27336,7 @@ class Match:
         so skip statuses don't move the turn past it. Returns log lines."""
         if eid not in self.turn_order:
             raise NotFound(f"Entity '{eid}' not in turn order.")
-        atb = bool(self.rules.get("atb_enabled"))
+        atb = (self.rules.get("turn_mode") == "atb")
         if not atb and not self.round_started:
             self.active_index = self.turn_order.index(eid)
             self.turn_vacated = None
@@ -27583,7 +27585,7 @@ class Match:
         # the turn autosave of the same moment does. Taken before the turn
         # autosave, so undoing to that turn keeps it.
         with_round = (self.round_started and self.round_saved < self.round_number
-                      and not self.rules.get("atb_enabled"))
+                      and not (self.rules.get("turn_mode") == "atb"))
         if with_round:
             self.round_saved = self.round_number
         self.history.record_turn(self, with_round=with_round)
@@ -27626,7 +27628,7 @@ class Match:
         # A turn ATB picked for a skipped unit elapses without an action.
         self._count_own_turn(e.id, not (
             self.extra_turn is None and self._atb_last_skipped
-            and bool(self.rules.get("atb_enabled"))))
+            and (self.rules.get("turn_mode") == "atb")))
         rec = [e.id, e.map]
         self.last_actors[""] = list(rec)
         team = self._root_team(e)
@@ -28136,7 +28138,7 @@ class Match:
             return cur
         ivar = str(self.rules.get("turnorder_var", "initiative"))
         out: List[str] = []
-        atb = bool(self.rules.get("atb_enabled"))
+        atb = (self.rules.get("turn_mode") == "atb")
         if eid not in self.turn_order:
             why = ("it is dead" if not e.is_alive else
                    f"it has no `{ivar}` (its initiative)"
@@ -43188,11 +43190,11 @@ class MatchManager:
         # the turn counted as having acted (L52, user call); the memory
         # from before ATB came on let the unit whose ATB turn just ended act
         # again at once.
-        if old and not stub and old.get("atb_enabled") \
-                and not m.rules.get("atb_enabled"):
+        if old and not stub and (old.get("turn_mode") == "atb") \
+                and not (m.rules.get("turn_mode") == "atb"):
             cur = m.current_entity_id() if m.round_started else None
             m.round_acted = [cur] if cur else []
-        if old and not old.get("atb_enabled") and m.rules.get("atb_enabled"):
+        if old and not (old.get("turn_mode") == "atb") and (m.rules.get("turn_mode") == "atb"):
             m.reveals_to_turn_clock()
         # Which units of a body hold zone grants changed (#136): they settle
         # now, in every match on the system (a replay of the edit's journal

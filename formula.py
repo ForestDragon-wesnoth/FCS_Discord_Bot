@@ -10677,7 +10677,7 @@ class FormulaEngine:
             `entity[args.unit].hp -= 1`). Returns the schedule name
             (generated if name is falsy); cancel via cancel_schedule(name)."""
             clk = str(clock).lower() if isinstance(clock, str) else clock
-            if clk == "rounds" and match.rules.get("atb_enabled"):
+            if clk == "rounds" and (match.rules.get("turn_mode") == "atb"):
                 raise FormulaError(
                     "schedule() is unavailable under ATB — rounds are "
                     "disabled. Use clock='turns', or schedule_on(eid, "
@@ -11883,7 +11883,7 @@ class FormulaEngine:
             rounds. During an on_round_start hook it already reflects
             the round just begun. Example: a tile pulse that fires on
             multiples of N -> `if round_number() % 3 == 0: ...`."""
-            if match.rules.get("atb_enabled"):
+            if (match.rules.get("turn_mode") == "atb"):
                 raise FormulaError(
                     "round_number() is unavailable under ATB — rounds are "
                     "disabled. Drive cadence off turns / charge instead.")
@@ -12493,7 +12493,7 @@ class FormulaEngine:
             Companion to round_number for finer-grained timing — e.g.
             'only on the first turn of the round' is `turn_index() ==
             0`. Returns 0 when turn order is empty."""
-            if match.rules.get("atb_enabled"):
+            if (match.rules.get("turn_mode") == "atb"):
                 raise FormulaError(
                     "turn_index() is unavailable under ATB — there is no "
                     "round to be positioned within.")

@@ -2211,7 +2211,7 @@ hardcodes**.
   whole number keeps the old value with a ⚠️ tagged as about the unit.
   `initiative_reroll_each_round` rolls every unit in the order before
   round 1 and after each wrap, then re-sorts (`_round_initiative_reroll`).
-- **ATB** (`atb_enabled`, system-wide): no rounds; each turn goes to the unit
+- **ATB** (`turn_mode atb`, system-wide; `turn_mode` unit / atb replaced the `atb_enabled` switch): no rounds; each turn goes to the unit
   whose charge bar (`atb_charge_var`, rate `atb_charge_formula`) fills
   soonest (ties: higher rate, then id; rate ≤ 0 can't act); reset via
   `atb_reset_formula` (default subtract `atb_threshold`). A skipped unit's
