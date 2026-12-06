@@ -1,8 +1,7 @@
 # Team turns (#143, with #262): design in progress
 
 Status: being settled with the user; nothing is built. §1-§9 were decided
-in chat, §10 lists what is still open (8, and 9 to discuss during the
-build), §11 what waits for later. Read this
+in chat, §10 lists what is still open (9), §11 what waits for later. Read this
 whole file before building, and ask before deviating from it.
 
 The mode: a whole side takes its turn at once. Any of its units act in any
@@ -124,9 +123,15 @@ it is" are adjusted or refused (§6).
 - Both kinds (user call): `grant_turn(<unit>)` gives a unit a solo turn
   (only it, its attached parts and riders act; `this` is that unit),
   `grant_turn('team:<t>')` (working form) gives a side an extra side turn.
-- Timing: a grant doesn't wait for the unit's own side (user call: a unit
-  of team 2 granted a turn during team 5's turn gets it sooner). When
-  exactly is open (§10, 8).
+- Timing (user call): an extra turn interrupts the side turn under way.
+  A grant made during team 5's turn to a unit of team 2 suspends team
+  5's turn; the extra turn runs, and team 5's turn resumes where it
+  stopped, its done marks kept and its side-start effects not run again.
+  Proposed when building (confirm then): the extra turn starts at the
+  end of the command that granted it (the settle point `end_turn()`
+  uses), never in the middle of a formula; several grants run one after
+  another before the side resumes; `!turn next` ends the extra turn; the
+  extra turn counts in `turns_elapsed`, the resumption doesn't.
 - A unit's extra turn keeps the unit-mode rules for what fires
   (`extra_turn_passives`, `extra_turn_status_ticks`,
   `extra_turn_schedules`, a status's `extra_turn_ticks`).
@@ -145,12 +150,6 @@ it is" are adjusted or refused (§6).
 
 ## 10. Open questions
 
-- **8. When an extra turn runs.** (a) Right after the side turn under way
-  ends, before the next side, as unit mode runs one after the turn under
-  way (recommended: interrupting a side means suspending it and carrying
-  its done marks and turn state across); (b) at once, suspending the side
-  under way and resuming it afterward. A grant to a member of the acting
-  side, and a whole-team grant, would queue at the same point.
 - **9. One turn a round per unit** (user: discuss in detail during the
   build). The problem: a unit that switches to a team that hasn't acted
   this round would act twice. Proposed: `round_acted` keeps recording
