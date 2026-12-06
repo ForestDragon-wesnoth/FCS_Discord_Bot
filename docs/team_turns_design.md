@@ -1,7 +1,8 @@
 # Team turns (#143, with #262): design in progress
 
 Status: being settled with the user; nothing is built. §1-§9 were decided
-in chat, §10 lists what is still open, §11 what waits for later. Read this
+in chat, §10 lists what is still open (8, and 9 to discuss during the
+build), §11 what waits for later. Read this
 whole file before building, and ask before deviating from it.
 
 The mode: a whole side takes its turn at once. Any of its units act in any
@@ -39,9 +40,24 @@ it is" are adjusted or refused (§6).
 - **Free play** (user call, as Wesnoth): during the side's turn any of its
   units moves and uses actions, in any order, interleaved. No unit "takes"
   a turn; nothing starts or ends per unit.
-- Units "done" for the turn: open (§10, 13-15). The user's direction: a GM
-  condition decides whether a unit is done, e.g. "no usable actions but
-  ones with a blacklisted tag".
+- **Done units** (user call: both kinds). A manual mark, `!turn done
+  <unit>` or `end_turn()` naming the unit, refuses its further typed
+  actions this side turn. A rule `unit_done_condition` (expression, self
+  = the unit, empty = never done by itself) with a per-unit
+  `__done_condition` only describes: the roster and forecast show the
+  unit done, `unit_done(eid)` reads it, and it refuses nothing (a
+  "nothing left but free actions" condition must not block the free
+  actions).
+- **`usable_actions(eid, tag=<filter>)`** (user call): the actions the
+  unit could start now, judged without a target (its condition, cooldown,
+  the own-turn check, forbids, actor tag filters, suppressed status
+  actions); the user's example condition is `len(usable_actions(self,
+  tag='not free')) == 0`. Targets aren't judged (range lives in the GM's
+  `target_condition`).
+- **`side_auto_end`** (user call, default off): on, the side passes as
+  `!turn next` once every unit of it is done (mark or condition), read at
+  `end_turn()`'s settle point after each command; the conditions read for
+  it share a per-command cap like `watcher_unit_checks`.
 
 ## 4. Per-turn effects
 
@@ -141,30 +157,12 @@ it is" are adjusted or refused (§6).
   units, and a unit that acted with one side doesn't act with another the
   same round; a unit joining (spawn, revive) during its own side's turn
   acts at once.
-- **13. What a done unit is.** (a) A manual mark, `!turn done <unit>` or
-  `end_turn()` naming it, that refuses the unit's further typed actions
-  this side turn; (b) a rule `unit_done_condition` (expression, self = the
-  unit, empty = never done by itself) with a per-unit `__done_condition`,
-  which only describes: the roster and forecast show the unit done,
-  `unit_done(eid)` reads it. Recommended: both, the condition refusing
-  nothing (a "nothing left but free actions" condition must not block the
-  free actions).
-- **14. `usable_actions(eid, tag=<filter>)`**: the actions the unit could
-  start now, judged without a target (its condition, cooldown, the
-  own-turn check, forbids, actor tag filters, suppressed status actions);
-  the user's example becomes `len(usable_actions(self, tag='not free'))
-  == 0`. Targets aren't judged (range lives in the GM's
-  `target_condition`). Recommended.
-- **15. `side_auto_end`** (default off): on, the side passes as `!turn
-  next` once every unit of it is done, read at `end_turn()`'s settle
-  point after each command; the conditions share a per-command cap like
-  `watcher_unit_checks`. Recommended off by default, with the cap.
 
 ## 11. Later
 
 - **Alternating activation** (Kill Team, Descent, Lancer; was in #262): a
   side activates one unit, then play passes to the next side, until every
-  unit has acted. A third mode built on §3's done mark.
+  unit has acted. A third mode built on §3's done marks.
 - **Limited activations** (user, chess-like): a side may use at most N
   units in its turn, then the turn ends (chess: 1, any unit each time).
   Alternating activation is N = 1 plus §10 9's once-a-round rule; design
@@ -181,7 +179,7 @@ it is" are adjusted or refused (§6).
 3. Sides, side order, the side turn sequence (§2, §4), hooks and bindings
    (§5), `!turn next` / `set` / forecast / why.
 4. The adjusted and refused features (§6), extra turns (§7).
-5. Done marks, `usable_actions`, `side_auto_end` (§10).
+5. Done marks, `usable_actions`, `side_auto_end` (§3).
 
 Tests: one scenario per behaviour plus refusals, on multi-tile units,
 body parts and riders; a side-turn forecast differential like the unit
