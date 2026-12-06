@@ -1802,7 +1802,8 @@ hardcodes**.
   `Entity.tp` tp, `move_dirs` / `move_group_dirs` walk, `push_entity` /
   `pull_entity` push / pull (their inner walk passes `move_kind=`),
   `swap_entities` swap, `move_to_map` map, `_zone_step_once` zone, a
-  rider ejected by its vehicle's fate carried; a redirected driver keeps
+  rider ejected by its vehicle's fate carried, a landing unit `arrive`
+  (#557); a redirected driver keeps
   the kind), is bound as `move_kind` in on_entity_moved / on_entity_step,
   the tile and zone hooks and the unit-side hooks. `fire_tile_hook` /
   `fire_zone_hook` wrap `_fire_tile_hook` / `_fire_zone_hook`: after a
@@ -1814,6 +1815,31 @@ hardcodes**.
   passive listens), whether or not the tile or zone holds a hook;
   bindings tile_x / tile_y / tile_map, zone_name / zone_map (tags are
   read with `zone_tags()` / `tile_tags()`, functions of those names).
+- **Arrival hooks** (#557, user design, 1420-1421): rule
+  `arrival_fires_enter_hooks` (off). On, a unit landing fires what a
+  teleport landing there would (`Match.fire_arrival_hooks`: tile on_enter
+  / on_stop per body cell, zone on_enter / on_stop once per body and
+  on_cell_enter / on_cell_stop per cell, the unit-side passives; move_kind
+  `arrive`; glued and region parts and hidden riders fire nothing, a
+  located part or segment its own cells), after on_entity_spawned.
+  `Entity.spawn` records its unit in `logic.ARRIVALS` right after it joins
+  `entities`; `held_arrivals(out)` (module level, `_holds_arrivals` on
+  `Entity.spawn`, `summon_entity`, `spawn_template`, `revive_corpse`,
+  `copy_entity`; the clone loop, a prefab stamp before `prefab_stamped`,
+  a template spawn after its on_spawn code) fires them once the outermost
+  body-building call ends without an error; `_quiet_arrivals` on
+  `apply_statblock` drops a transform's new parts. A zone appearing over
+  units (`zone_cover_before` / `zone_appeared`, `zone_made` for a new one:
+  `Match.zone_add_cell` / `zone_fill_rect`, `anchor_zone` (a status aura's
+  holder enters its own aura), `!zone place`, `zone_place`, `zone_spawn`,
+  `!zone copy`, expires_into, a stamp's zones) fires on_enter (when it
+  covered none of the unit) and on_cell_enter per cell gained, then on a
+  unit it didn't cover on_stop / on_cell_stop, `zone_created` bound; a
+  tile placed under a unit (`place_tile_template`, `!tile set ...
+  _template`, tile_set) fires its on_enter / on_stop there (`tile_appeared`,
+  `tile_created`). move_kind is None in both; units whose own arrival is
+  still held are skipped. An aura's re-stamps, `zone_shift`, a stamp's
+  tiles and a transform stay quiet.
 - **Event bus:** `emit(name, payload, target, zone=None)` / `!emit ...
   [zone=<zone>]`. Global handlers
   fire ONCE (self = target, else the current unit); a directed event also
@@ -3470,6 +3496,27 @@ hardcodes**.
   tp / swap raise `Blocked`, push / pull stop before the wall. `!map cell
   <x> <y> for=<eid>` explains a cell, naming conditions that failed.
   `cell_blocks` (raw), `_check_block(mode)`, prim `cell_blocked`.
+- **Arriving on a blocking cell** (#556, user design, 1418-1419): rule
+  `spawn_block_mode` ignore (default: occupancy only) / refuse / nearest.
+  `Entity.spawn` judges the body's cells as a teleport does
+  (`Match.arrival_blocked_cell`, block_tp, every cell and a located part's;
+  a glued or region part and a rider arriving mounted never) with `self` = the arriving unit, registered for the
+  check by `Match.arriving(e)` (in `entities`, on no map, so no index or
+  geometry meets it). refuse raises `Blocked` (`Occupied` inside a revive,
+  so revive_blocked_mode decides: refuse keeps the corpse, nearest
+  searches past blocking cells); nearest moves the spawn to
+  `_nearest_fit_cell` (which skips tp-blocking cells) with a ⚠️ naming
+  both cells. The searching forms (`_find_free_cell_near`: summon_near,
+  count=) pass over blocking cells unless ignore; a clone without
+  coordinates always did (`_clone_spot`). Every creation path goes through spawn: `!ent add`, summons,
+  template spawns, clones, `copy_entity` arrivals, prefab stamps; a stamp
+  sets `SPAWN_NO_RELOCATE` and, under refuse or nearest, refuses whole
+  naming the blocked units (`prefab._spawn_each`). A located part or a
+  segment never moves aside: blocked, it is refused (a summon names the
+  part it couldn't make, a clone or copy refuses whole). A clone or copy whose
+  root moved lays its located parts (and a copy its snake trail) from
+  where the root landed. Replies print where the unit stands (`e.x` /
+  `e.y`), never the typed cell.
 - **Facing:** `!ent face <id> <dir|cw|ccw|toward ...>`, `set_facing`,
   `face_toward` all via `set_entity_facing` (`allow_diagonal_facing`;
   re-seats region-slot riders). `facing_toward` is angle-based from the body
@@ -6282,11 +6329,6 @@ rejected already. Update this section in the PR that resolves an item.
   limitation): a map's default ground (#472) gives its cells everything a
   placed template does but its time hooks; a GM needing them places the
   template with `!tile fill`.
-
-- **Stamped units ignore blocking tiles:** a prefab stamp (like every
-  spawn) checks occupancy only, so a stamped unit can land on a cell whose
-  tile, zone or corpse blocks it. Known issue (user: list it); idea #556
-  proposes a rule.
 
 - **Large match state, what is left** (user: discuss later): the
   serialization caches, diff undo and diff journal entries (#197, §7.16)

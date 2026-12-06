@@ -4826,6 +4826,9 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
     # moved); a zone's on_moved also binds zone_dx / zone_dy (the move)
     # and zone_covered (the units it covers now).
     "zone_moved", "zone_dx", "zone_dy", "zone_covered",
+    # Arrival hooks (#557, arrival_fires_enter_hooks): True in the enter /
+    # stop hooks a zone or a tile appearing under a unit fires on it.
+    "zone_created", "tile_created",
     # Reactions (#36): the incoming action's locals as a reaction, the
     # incoming body and a reaction's condition see them (`incoming.damage`,
     # `incoming.cancel = True`); the units the action directly affects;
@@ -6366,7 +6369,8 @@ class FormulaEngine:
         # args defaults to an empty dict (so attribute access via
         # ArgsProxy never NPEs); everything else defaults to None.
         _CONTEXT_DEFAULTS = {"was_clamped": False, "args": {},
-                             "zone_moved": False,
+                             "zone_moved": False, "zone_created": False,
+                             "tile_created": False,
                              "this_hook_unit": _UNBOUND_HOOK_UNIT}
         for name in HOOK_CONTEXT_NAMES:
             val = extras.get(name, _CONTEXT_DEFAULTS.get(name))
@@ -6739,6 +6743,8 @@ class FormulaEngine:
             try:
                 value = match.tile_data_value(path, value)
                 _cur_map().tile_set_path(x, y, path, value)
+                if path == "_template":
+                    match.tile_appeared(_cur_map(), x, y)      # #557
             except VTTError as ex:
                 raise FormulaError(str(ex))
             return value
@@ -11080,6 +11086,7 @@ class FormulaEngine:
                 mp.zone_add_cell(zn, cx, cy, create=False)
             if own is not None:
                 match.set_zone_owner(zn, own)
+            match.zone_made(zn)
             return zn
 
         def _tile_tags(x: Any, y: Any) -> list:
@@ -11276,6 +11283,7 @@ class FormulaEngine:
             mp.zone_add_cell(zn, px, py, create=False)
             if own is not None:
                 match.set_zone_owner(zn, own)
+            match.zone_made(zn)
             return zn
 
         def _zone_move(name: Any, dx: Any, dy: Any, hooks: Any = True) -> bool:

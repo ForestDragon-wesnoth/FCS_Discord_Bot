@@ -52,7 +52,7 @@ import re
 import contextvars
 from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from logic import (VTTError, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
+from logic import (VTTError, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
                    ACTIONS_USED_MAX,
                    check_tag_filter, tag_filter_matches, tag_filter_empty,
                    RULES_REGISTRY)
@@ -2207,13 +2207,34 @@ async def template_spawn(match: Any, mgr: Any, ctx: Any, name: str,
     # rolled back) drops it, as a rolled-back action drops its buffered
     # lines (L60).
     mark = match._surface_mark()
+    if not code:
+        try:
+            ids, log = place()
+        except BaseException:
+            match._take_surfaced(mark)
+            raise
+        return True, None, ids, log
+    # The units' arrival hooks (#557) fire once their code has run.
+    arrived: List[str] = []
+    with held_arrivals(arrived):
+        res = await _template_spawn_code(match, mgr, ctx, name, tpl, filled,
+                                         code, pre, hist, mark, place)
+    if res[0]:
+        res[3].extend(arrived)
+    return res
+
+
+async def _template_spawn_code(match: Any, mgr: Any, ctx: Any, name: str,
+                               tpl: Dict[str, Any], filled: Dict[str, Any],
+                               code: str, pre: Any, hist: Any, mark: Any,
+                               place: Any) -> Tuple[bool, Optional[Any],
+                                                    List[str], List[str]]:
+    """template_spawn's place() and on_spawn runs."""
     try:
         ids, log = place()
     except BaseException:
         match._take_surfaced(mark)
         raise
-    if not code:
-        return True, None, ids, log
     act = Action(name=f"{name}.on_spawn", body=code, description="",
                  target_type="none", container_path="",
                  full_path=f"template:{name}.on_spawn")

@@ -1157,15 +1157,21 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
                 _, vlog = m.set_voids(mp, want, confirm=True)
                 log.extend(vlog)
         _merge_definitions(m, pf, notes)
-        _stamp_tiles(m, mp, pf, turn, x, y, mode, notes)
-        _stamp_corpses(m, mp, pf, turn, x, y, idmap, notes)
-        roots = _spawn_units(m, mp, pf, units, idmap, x, y, team, log)
-        new_zones = _stamp_zones(m, mp, pf, turn, x, y, idmap, renamed,
-                                 notes)
-        for g, members in (pf.get("groups") or {}).items():
-            for oid in members:
-                if idmap.get(oid) in m.entities:
-                    m.add_to_group(g, idmap[oid])
+        # Arrival hooks (#557): the stamped units' once all of them and the
+        # zones stand, before prefab_stamped; the stamped zones' on the
+        # units already there.
+        with m.held_arrivals(log):
+            _stamp_tiles(m, mp, pf, turn, x, y, mode, notes)
+            _stamp_corpses(m, mp, pf, turn, x, y, idmap, notes)
+            roots = _spawn_units(m, mp, pf, units, idmap, x, y, team, log)
+            new_zones = _stamp_zones(m, mp, pf, turn, x, y, idmap, renamed,
+                                     notes)
+            for g, members in (pf.get("groups") or {}).items():
+                for oid in members:
+                    if idmap.get(oid) in m.entities:
+                        m.add_to_group(g, idmap[oid])
+            for zn in new_zones:
+                log += m.zone_made(zn, surface=False)
         all_units = [idmap[u["id"]] for u in units
                      if idmap.get(u["id"]) in m.entities]
         log += m.emit_event("prefab_stamped", {
@@ -1374,7 +1380,42 @@ def _spawn_units(m: Match, mp: Map, pf: Dict[str, Any],
     cells, links remapped, then lay glued / region parts and riders on
     their bodies. Returns the new top-level ids."""
     roots: List[str] = []
+    blocked: List[str] = []
+    # A stamp keeps its layout (#556): a unit a cell blocks refuses the
+    # stamp under spawn_block_mode refuse and nearest alike, every one named.
+    relocate = logic.SPAWN_NO_RELOCATE.set(True)
+    try:
+        _spawn_each(m, mp, pf, units, idmap, x, y, team, log, roots,
+                    blocked)
+    finally:
+        logic.SPAWN_NO_RELOCATE.reset(relocate)
+    if blocked:
+        raise VTTError(
+            "Stamping refused: " + ", ".join(f"`{b}`" for b in blocked)
+            + " would arrive on cells that block "
+            + ("it" if len(blocked) == 1 else "them")
+            + f" (spawn_block_mode {m.spawn_block_mode()}); nothing was "
+              f"stamped.")
     for u in units:
+        nid = idmap[u["id"]]
+        if nid in m.entities and not u.get("part_of"):
+            m._restamp_parts_for(nid)
+    for u in units:
+        nid = idmap[u["id"]]
+        if nid in m.entities and any(v.get("mounted_on") == u["id"]
+                                     for v in units):
+            m._restamp_riders_for(nid)
+    return roots
+
+
+def _spawn_each(m: Match, mp: Map, pf: Dict[str, Any],
+                units: List[Dict[str, Any]], idmap: Dict[str, str],
+                x: int, y: int, team: Optional[str], log: List[str],
+                roots: List[str], blocked: List[str]) -> None:
+    for u in units:
+        if any(u.get(k) and idmap.get(u[k]) in blocked
+               for k in ("part_of", "mounted_on")):
+            continue        # its body or vehicle didn't arrive
         d = copy.deepcopy(u)
         oid = d["id"]
         d["id"] = idmap[oid]
@@ -1401,6 +1442,9 @@ def _spawn_units(m: Match, mp: Map, pf: Dict[str, Any],
         try:
             _, slog = ne.spawn(m, x + int(u["x"]), y + int(u["y"]),
                                map_name=mp.name)
+        except logic.Blocked:
+            blocked.append(d["id"])
+            continue
         finally:
             logic.PLACEMENT_IGNORE.reset(token)
         log.extend(slog)
@@ -1415,16 +1459,6 @@ def _spawn_units(m: Match, mp: Map, pf: Dict[str, Any],
                 log.append(f"⚠️ `{ne2.id}` keeps facing {ne2.facing}: {ex}")
         if not d.get("part_of") and not d.get("mounted_on"):
             roots.append(d["id"])
-    for u in units:
-        nid = idmap[u["id"]]
-        if nid in m.entities and not u.get("part_of"):
-            m._restamp_parts_for(nid)
-    for u in units:
-        nid = idmap[u["id"]]
-        if nid in m.entities and any(v.get("mounted_on") == u["id"]
-                                     for v in units):
-            m._restamp_riders_for(nid)
-    return roots
 
 
 def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,

@@ -1097,6 +1097,58 @@ def _move_kind(kind: str):
     return deco
 
 
+@contextmanager
+def held_arrivals(out: List[str], quiet: bool = False):
+    """Hold the arrival hooks (#557) of the units spawned inside (a body
+    being built), then fire them into `out` once the block ends without an
+    error; `quiet` drops them (a transform's new parts arrive on no map of
+    their own). Inside another holder the outermost one fires them."""
+    if ARRIVALS.get() is not None and not quiet:
+        yield
+        return
+    held: List[Tuple[Any, str]] = []
+    tok = ARRIVALS.set(held)
+    try:
+        yield
+    finally:
+        ARRIVALS.reset(tok)
+    if quiet:
+        return
+    by_match: Dict[int, Tuple[Any, List[str]]] = {}
+    for m, eid in held:
+        by_match.setdefault(id(m), (m, []))[1].append(eid)
+    for m, ids in by_match.values():
+        out.extend(m.fire_arrival_hooks(ids))
+
+
+def _holds_arrivals(fn):
+    """Decorator for a body-building call returning (id, log): the arrival
+    hooks of the units it spawns fire at its end, into its log."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self, *a, **k):
+        extra: List[str] = []
+        with held_arrivals(extra):
+            out = fn(self, *a, **k)
+        if extra and isinstance(out, tuple) and isinstance(out[-1], list):
+            out[-1].extend(extra)
+        return out
+    return wrapper
+
+
+def _quiet_arrivals(fn):
+    """Decorator: the units a call spawns fire no arrival hooks (a
+    transform's new parts join a body already standing)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self, *a, **k):
+        with held_arrivals([], quiet=True):
+            return fn(self, *a, **k)
+    return wrapper
+
+
 def _bounded_move_hooks(fn):
     """Decorator for the Match methods that fire movement hooks: past
     move_hook_recursion_limit nested levels they fire nothing (one ⚠️ per
@@ -1418,6 +1470,19 @@ CURRENT_WORKSPACE: "contextvars.ContextVar[Optional[Any]]" = (
 # vehicle mustn't read as standing in its way. Empty outside one.
 PLACEMENT_IGNORE: "contextvars.ContextVar[Tuple[str, ...]]" = (
     contextvars.ContextVar("vtt_placement_ignore", default=()))
+
+# A spawn under spawn_block_mode nearest may move to the nearest cell that
+# doesn't block it (#556); a prefab stamp keeps its layout, so it sets this
+# and a blocked unit refuses the stamp instead.
+SPAWN_NO_RELOCATE: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_spawn_no_relocate", default=False)
+
+# Units whose arrival hooks (#557) wait until the body they belong to
+# stands: a list of (match, unit id) while a body-building call (a summon,
+# a template spawn, a revive, a copy, a clone, a stamp) runs; None = fire at
+# the end of each spawn.
+ARRIVALS: "contextvars.ContextVar[Optional[List[Tuple[Any, str]]]]" = \
+    contextvars.ContextVar("vtt_arrivals", default=None)
 
 # Discord-role capabilities (#190): what a server's administrators let the
 # members of a role do beyond a player's reach. A fixed set (user call, "for
@@ -5332,6 +5397,52 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "(typically the negative value at death, so the entity "
             "would re-die immediately unless an on_revive passive "
             "heals it). Runs with `self` bound to the revived entity."
+        ),
+    },
+    "spawn_block_mode": {
+        "default": "ignore",
+        "schema": {"type": "enum", "choices": ["ignore", "refuse",
+                                               "nearest"]},
+        "desc": (
+            "Whether a unit may arrive on a cell that blocks it (#556): "
+            "`!ent add`, the summon functions, template spawns, clones, "
+            "copies and transfers into a match, prefab stamps. Cells are "
+            "judged as a teleport judges them (block_tp: the tile's, a "
+            "covering zone's and a corpse's block condition, with `self` = "
+            "the arriving unit), for every cell of its body and each "
+            "located part. 'ignore' (default): occupancy only, as before. "
+            "'refuse': a spawn onto a blocking cell is refused, and the "
+            "searching forms (summon_near, count=, a clone without "
+            "coordinates) pass over blocking cells. 'nearest': a spawn "
+            "onto a blocking cell lands on the nearest cell its body fits "
+            "that doesn't block it, and the reply names it; a prefab "
+            "stamp keeps its layout and refuses as under 'refuse', naming "
+            "the blocked units. A revive follows revive_blocked_mode, "
+            "counting blocking cells as taken unless this is 'ignore'."
+        ),
+    },
+    "arrival_fires_enter_hooks": {
+        "default": False,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Whether something arriving under a unit fires the enter and "
+            "stop hooks a unit walking there would (#557). On: a unit "
+            "landing on the map (`!ent add`, summons, template spawns, "
+            "clones, revives, copies and transfers into a match, prefab "
+            "stamps) fires each tile's on_enter / on_stop per body cell "
+            "and each zone's on_enter / on_stop once per body plus "
+            "on_cell_enter / on_cell_stop per cell, with the unit-side "
+            "on_tile_entered / on_zone_entered passives, `move_kind` "
+            "'arrive'; after on_entity_spawned, once its whole body (parts, "
+            "riders) stands, a stamp's after all its units. A zone "
+            "appearing over units (made, placed, spawned, copied, filled, "
+            "given cells, made by expires_into, a status aura) fires "
+            "on_enter / on_cell_enter then on_stop / on_cell_stop on each "
+            "unit it newly covers, `zone_created` bound; an aura following "
+            "its anchor and zone_shift stay quiet. A tile placed under a "
+            "unit (`!tile place`, tile_place, a `_template` set) fires its "
+            "on_enter / on_stop there, `tile_created` bound. Off "
+            "(default): only movement fires them."
         ),
     },
     "revive_blocked_mode": {
@@ -13589,6 +13700,7 @@ class Entity:
         self.hp = self.hp + max(0, amount)
 
     # ---------- high-level actions (Entity-owned) ----------
+    @_holds_arrivals
     def spawn(self, match: "Match", x: int, y: int, initiative: Optional[int] = None,
               map_name: Optional[str] = None) -> Tuple[str, List[str]]:
         """
@@ -13656,6 +13768,35 @@ class Entity:
         # never gated by movement-block (mode=None), matching the
         # "spawn/summon are never block-gated" convention.
         match._validate_placement(self, x, y, None)
+        # #556: a cell that blocks the arriving unit (judged as a teleport,
+        # with `self` = the unit) refuses the spawn, or under nearest moves
+        # it to the nearest cell its body fits that doesn't block it.
+        relocated: Optional[Tuple[int, int]] = None
+        if match.spawn_block_mode() != "ignore":
+            smp = match.get_map(self.map)
+            near = None
+            with match.arriving(self):
+                bad = match.arrival_blocked_cell(self, x, y, smp)
+                # A located part or a segment keeps its place in its body.
+                moves = (match.spawn_block_mode() == "nearest"
+                         and not SPAWN_NO_RELOCATE.get()
+                         and not REVIVING.get() and not self.part_of)
+                if bad is not None and moves:
+                    w, h = match.entity_footprint(self)
+                    near = match._nearest_fit_cell(
+                        self, x + (w - 1) / 2, y + (h - 1) / 2, smp)
+            if bad is not None:
+                if near is None:
+                    why = (f"({bad[0]},{bad[1]}) blocks `{self.id}`"
+                           + (" and no cell on the map fits it"
+                              if moves else "")
+                           + " (spawn_block_mode "
+                           + match.spawn_block_mode() + ").")
+                    raise (Occupied if REVIVING.get() else Blocked)(why)
+                relocated = bad
+                x, y = near
+                self.move_to(x, y)
+                match._validate_placement(self, x, y, None)
         # #534: statuses no definition describes (refuse refuses the
         # spawn; warn waits until the unit stands, to name it).
         undefined = [] if REVIVING.get() else [
@@ -13694,6 +13835,12 @@ class Entity:
             self.initiative = initiative
 
         match.entities[self.id] = self
+        # Its arrival hooks (#557) wait for the end of the spawn (this
+        # method holds them) or of the body being built; a zone appearing
+        # over it meanwhile (an aura its statuses carry) leaves it to them.
+        held = ARRIVALS.get()
+        if held is not None:
+            held.append((match, self.id))
         match._rebuild_turn_order()
         # Now that the entity is registered, apply any deferred max_hp
         # default via write_var so any passives watching max_hp see the
@@ -13747,6 +13894,11 @@ class Entity:
             for n in undefined:
                 match.undefined_status(n, self.id)
             log += match.arrival_notes(self)
+        if relocated is not None:
+            log = [match.unit_tag(self.id)
+                   + f"⚠️ ({relocated[0]},{relocated[1]}) blocks "
+                     f"`{self.id}`; it arrived at ({x},{y}) instead "
+                     f"(spawn_block_mode nearest)."] + log
         return (self.id, log)
 
     def remove(self, *, despawn: bool = True,
@@ -17700,8 +17852,12 @@ class Match:
 
     def zone_add_cell(self, name: str, x: int, y: int, *,
                       create: bool = True, mp: Optional["Map"] = None) -> bool:
-        return self._zone_for_write(name, create, mp).zone_add_cell(
-            name, x, y, create=False)
+        owner = self._zone_for_write(name, create, mp)
+        before = self.zone_cover_before(name, owner)
+        added = owner.zone_add_cell(name, x, y, create=False)
+        if added:
+            self.zone_appeared(name, before)
+        return added
 
     def zone_remove_cell(self, name: str, x: int, y: int) -> bool:
         return self._zone_owner(name).zone_remove_cell(name, x, y)
@@ -17709,8 +17865,12 @@ class Match:
     def zone_fill_rect(self, name: str, x1: int, y1: int, x2: int, y2: int,
                        *, create: bool = True,
                        mp: Optional["Map"] = None) -> int:
-        return self._zone_for_write(name, create, mp).zone_fill_rect(
-            name, x1, y1, x2, y2, create=False)
+        owner = self._zone_for_write(name, create, mp)
+        before = self.zone_cover_before(name, owner)
+        n = owner.zone_fill_rect(name, x1, y1, x2, y2, create=False)
+        if n:
+            self.zone_appeared(name, before)
+        return n
 
     def zone_shift(self, name: str, dx: int, dy: int) -> int:
         return self._zone_owner(name).zone_shift(name, dx, dy)
@@ -17777,14 +17937,16 @@ class Match:
 
     def _zone_unit_hook(self, name: str, eid: str, when: str,
                         cell: Tuple[int, int], mp: "Map",
-                        log: List[str]) -> bool:
-        """Fire zone `name`'s hook `when` on unit `eid` for a zone move;
-        False once the zone or the unit is gone or dead (ghost firing)."""
+                        log: List[str],
+                        extra: Optional[Dict[str, Any]] = None) -> bool:
+        """Fire zone `name`'s hook `when` on unit `eid` for a zone move (or,
+        with `extra`, a zone appearing); False once the zone or the unit is
+        gone or dead (ghost firing)."""
         if name not in mp.zones or eid not in self.entities \
                 or not self.entities[eid].is_alive:
             return False
         log.extend(self.fire_zone_hook(when, name, eid, cell[0], cell[1], mp,
-                                       extra={"zone_moved": True}))
+                                       extra=extra or {"zone_moved": True}))
         return (name in mp.zones and eid in self.entities
                 and self.entities[eid].is_alive)
 
@@ -21914,6 +22076,213 @@ class Match:
         return self._nearest_fit_cell(
             rider, ox, oy, self.map_of(veh if veh is not None else rider))
 
+    # ---- arrivals onto blocking cells (#556) ---------------------------
+    def spawn_block_mode(self) -> str:
+        v = str(self.rules.get("spawn_block_mode", "ignore"))
+        return v if v in ("ignore", "refuse", "nearest") else "ignore"
+
+    @contextmanager
+    def arriving(self, e: "Entity"):
+        """`e`, a unit not yet in the match, readable by the block
+        conditions judging its arrival (`entity[self]`, its tags) while the
+        block runs: registered by id but on no map, so no geometry or index
+        meets it. Nothing when it is already in the match."""
+        if e.id in self.entities or e._match is not None:
+            yield
+            return
+        saved_map = e.map
+        e.map = None
+        self.entities[e.id] = e
+        e._match = self
+        try:
+            yield
+        finally:
+            if self.entities.get(e.id) is e:
+                del self.entities[e.id]
+            e._match = None
+            e.map = saved_map
+
+    def arrival_blocked_cell(self, e: "Entity", ax: int, ay: int,
+                             mp: "Map") -> Optional[Tuple[int, int]]:
+        """The first cell of `e`'s body anchored at (ax, ay) on `mp` that
+        blocks it for a teleport (block_tp), or None. A glued part (it sits
+        on its body's cells) and a rider arriving mounted (a stamp's: its
+        vehicle stands on the ground) never meet one. Call inside
+        `arriving(e)`."""
+        if (e.part_of and not e.vars.get("__part_located")) or e.mounted_on:
+            return None
+        for cx, cy in self.entity_cells(e, ax, ay):
+            if mp.in_bounds(cx, cy) and self._check_block(
+                    e.id, cx, cy, "tp", mp):
+                return (cx, cy)
+        return None
+
+    def spawn_cell_blocks(self, e: "Entity", ax: int, ay: int,
+                          mp: "Map") -> bool:
+        """For the searching spawns (summon_near, count=, a clone without
+        coordinates): whether spawn_block_mode passes over the anchor
+        (ax, ay) because a cell of `e`'s body blocks it."""
+        if self.spawn_block_mode() == "ignore":
+            return False
+        with self.arriving(e):
+            return self.arrival_blocked_cell(e, ax, ay, mp) is not None
+
+    # ---- arrival hooks (#557) ------------------------------------------
+    # Under arrival_fires_enter_hooks a unit landing on the map fires the
+    # enter / stop hooks of what lies under it (move_kind 'arrive'), and a
+    # zone or tile appearing under units fires its enter / stop hooks on
+    # them (`zone_created` / `tile_created`). A body-building call holds its
+    # units' arrival hooks until the whole body stands (held_arrivals).
+    def arrival_hooks_on(self) -> bool:
+        return bool(self.rules.get("arrival_fires_enter_hooks", False))
+
+    def held_arrivals(self, out: List[str]):
+        return held_arrivals(out)
+
+    def _arriving_ids(self) -> Set[str]:
+        """The units whose arrival hooks a holder still holds: a zone or
+        tile appearing under them leaves them to their own arrival."""
+        return {eid for m, eid in (ARRIVALS.get() or ()) if m is self}
+
+    def fire_arrival_hooks(self, eids: Any) -> List[str]:
+        """Each of `eids` that stands on the map (alive, not a glued or
+        region part, not a rider hidden in its vehicle) fires the tile
+        on_enter / on_stop of its body's cells and the zone on_enter /
+        on_cell_enter / on_stop / on_cell_stop of the zones it covers, as
+        a teleport landing there would; nothing while the rule is off."""
+        if not self.arrival_hooks_on():
+            return []
+        log: List[str] = []
+        tok = MOVE_KIND.set("arrive")
+        try:
+            for eid in eids:
+                e = self.entities.get(eid)
+                if (e is None or not e.is_alive or e.is_glued_part
+                        or e.is_region_part or e.is_hidden_rider):
+                    continue
+                mp = self.map_of(e)
+                spot = (e.x, e.y, e.map)
+                cells = list(self.entity_cells(e))
+
+                def here() -> bool:
+                    u = self.entities.get(eid)
+                    return (u is e and u.is_alive
+                            and (u.x, u.y, u.map) == spot)
+                log.extend(self.fire_footprint_tile_enter(eid, [], cells, mp))
+                if here():
+                    log.extend(self.fire_footprint_tile_stop(eid, cells, mp))
+                if here():
+                    log.extend(self.fire_footprint_zone_enter(
+                        eid, [], cells, True, mp))
+        finally:
+            MOVE_KIND.reset(tok)
+        return log
+
+    def zone_cover_before(self, name: str,
+                          mp: Optional["Map"] = None
+                          ) -> Optional[Dict[str, Set[Tuple[int, int]]]]:
+        """The units zone `name` covers before its cells change ({} for a
+        zone not made yet), for zone_appeared; None while the rule is
+        off."""
+        if not self.arrival_hooks_on():
+            return None
+        mp = mp if mp is not None else self.zone_map(name)
+        if mp is None or name not in mp.zones:
+            return {}
+        return self._zone_cover(mp, mp.zones[name].get("cells") or ())
+
+    def zone_appeared(self, name: str,
+                      before: Optional[Dict[str, Set[Tuple[int, int]]]],
+                      surface: bool = True) -> List[str]:
+        """Zone `name` has appeared or gained cells: each unit it now covers
+        on cells it didn't fires on_enter (when the zone covered none of
+        it) and on_cell_enter per cell gained, then a unit it didn't cover
+        before on_stop and on_cell_stop, `zone_created` bound. Surfaced
+        (surface_log) unless `surface` is False, then returned."""
+        if before is None:
+            return []
+        mp = self.zone_map(name)
+        if mp is None:
+            return []
+        after = self._zone_cover(mp, mp.zones[name].get("cells") or ())
+        pending = self._arriving_ids()
+        extra = {"zone_created": True}
+        log: List[str] = []
+        tok = MOVE_KIND.set(None)
+        try:
+            with move_hook_level(self.rules, log, self.id, move=True) as ok:
+                if ok:
+                    for eid in self._turn_ordered(after):
+                        e = self.entities.get(eid)
+                        if e is None or eid in pending or name not in mp.zones:
+                            continue
+                        b = before.get(eid, set())
+                        new = [c for c in self.entity_cells(e)
+                               if c in after[eid] and c not in b]
+                        if not new:
+                            continue
+                        alive = True
+                        if not b:
+                            alive = self._zone_unit_hook(
+                                name, eid, "on_enter", new[0], mp, log, extra)
+                        for c in new:
+                            if not alive:
+                                break
+                            alive = self._zone_unit_hook(
+                                name, eid, "on_cell_enter", c, mp, log, extra)
+                        if alive and not b:
+                            alive = self._zone_unit_hook(
+                                name, eid, "on_stop", new[0], mp, log, extra)
+                            for c in new:
+                                if not alive:
+                                    break
+                                alive = self._zone_unit_hook(
+                                    name, eid, "on_cell_stop", c, mp, log,
+                                    extra)
+        finally:
+            MOVE_KIND.reset(tok)
+        if surface:
+            self.surface_log(log)
+            return []
+        return log
+
+    def zone_made(self, name: str, surface: bool = True) -> List[str]:
+        """zone_appeared for a zone made just now (it covered no one)."""
+        return self.zone_appeared(
+            name, {} if self.arrival_hooks_on() else None, surface)
+
+    def tile_appeared(self, mp: "Map", x: int, y: int,
+                      surface: bool = True) -> List[str]:
+        """A tile was placed at (x, y) of `mp`: each unit standing on the
+        cell fires its on_enter then on_stop, `tile_created` bound (nothing
+        while the rule is off). Surfaced unless `surface` is False."""
+        if not self.arrival_hooks_on():
+            return []
+        cover = self._zone_cover(mp, {(x, y)})
+        pending = self._arriving_ids()
+        extra = {"tile_created": True}
+        log: List[str] = []
+        tok = MOVE_KIND.set(None)
+        try:
+            with move_hook_level(self.rules, log, self.id, move=True) as ok:
+                if ok:
+                    for eid in self._turn_ordered(cover):
+                        if eid in pending:
+                            continue
+                        log.extend(self.fire_tile_hook(
+                            "on_enter", eid, x, y, mp, extra))
+                        e = self.entities.get(eid)
+                        if (e is not None and e.is_alive and e.map == mp.name
+                                and (x, y) in self.entity_cells(e)):
+                            log.extend(self.fire_tile_hook(
+                                "on_stop", eid, x, y, mp, extra))
+        finally:
+            MOVE_KIND.reset(tok)
+        if surface:
+            self.surface_log(log)
+            return []
+        return log
+
     def _nearest_fit_cell(self, e: "Entity", ox: float, oy: float,
                           mp: "Map", avoid: Optional[Set[Tuple[int, int]]] = None,
                           block_mode: Optional[str] = "tp",
@@ -23651,11 +24020,15 @@ class Match:
             raise VTTError(
                 f"anchor: unknown metric '{metric}'. Use one of: "
                 f"{', '.join(AURA_METRICS)}.")
+        before = self.zone_cover_before(name, mp)
         z["anchor"] = eid
         z["anchor_radius"] = radius
         z["anchor_metric"] = metric
         mp.zone_changed(name)
         self._stamp_anchored_zone(name, mp)
+        # An aura made (or a zone made one) appears over the units it now
+        # covers (#557); its later re-stamps as the anchor moves are quiet.
+        self.zone_appeared(name, before)
         return len(z["cells"])
 
     def unanchor_zone(self, name: str, mp: Optional["Map"] = None) -> bool:
@@ -24931,6 +25304,8 @@ class Match:
             tile.update(copy.deepcopy(overrides))
         tile["_template"] = name
         mp.tiles[(x, y)] = tile
+        # Units standing there step onto the new tile (#557).
+        self.tile_appeared(mp, x, y)
         return tile
 
     def reapply_tile_template(self, name: str, maps: List["Map"],
@@ -28037,18 +28412,19 @@ class Match:
         return None
 
     def fire_tile_hook(self, when: str, entity_id: Optional[str], x: int,
-                       y: int, mp: Optional["Map"] = None) -> List[str]:
+                       y: int, mp: Optional["Map"] = None,
+                       extra: Optional[Dict[str, Any]] = None) -> List[str]:
         """_fire_tile_hook, then for a movement hook the unit's own
         on_tile_entered / on_tile_exited / on_tile_stopped passives (#386),
         per cell, whether or not the tile holds a hook."""
-        log = self._fire_tile_hook(when, entity_id, x, y, mp)
+        log = self._fire_tile_hook(when, entity_id, x, y, mp, extra)
         side = UNIT_TILE_HOOKS.get(when)
         if side and entity_id:
             mp2 = self._map_for(mp, self.entities.get(entity_id))
             if mp2.in_bounds(x, y):
                 log.extend(self._unit_side_hook(
                     side, entity_id, {"tile_x": x, "tile_y": y,
-                                      "tile_map": mp2.name}))
+                                      "tile_map": mp2.name, **(extra or {})}))
         return log
 
     def _unit_side_hook(self, when: str, eid: str,
@@ -28063,7 +28439,8 @@ class Match:
             **extras, "hook_name": when, "move_kind": MOVE_KIND.get()})
 
     def _fire_tile_hook(self, when: str, entity_id: Optional[str], x: int, y: int,
-                        mp: Optional["Map"] = None) -> List[str]:
+                        mp: Optional["Map"] = None,
+                        extra: Optional[Dict[str, Any]] = None) -> List[str]:
         """Fire the tile hook at (x, y) of map `mp` (None: the bound
         entity's map, else the only map) of the given `when`.
 
@@ -28152,6 +28529,7 @@ class Match:
             "tile_map": mp.name,
             "hook_name": when,
             "move_kind": MOVE_KIND.get(),
+            **(extra or {}),
         }
         if entity_id and entity_id in self.entities:
             extras["this_hook_unit"] = HookUnitProxy(
@@ -28666,6 +29044,7 @@ class Match:
         if owner is not None:
             mp.zones[new][ZONE_OWNER_KEY] = owner
         mp.zone_touch(new)
+        log += self.zone_made(new, surface=False)
         return log
 
     def expire_tile(self, x: int, y: int, mp: "Map") -> List[str]:
@@ -31626,6 +32005,7 @@ class Match:
         return out
 
     @template_routed("spawn")
+    @_holds_arrivals
     def spawn_template(self, name: str, template: Dict[str, Any], x: int, y: int,
                        near_radius: Optional[int] = None,
                        mp: Optional["Map"] = None,
@@ -32403,6 +32783,7 @@ class Match:
         return f"{base}{n}"
 
     @template_routed("summon")
+    @_holds_arrivals
     def summon_entity(
         self, template: Any, x: int, y: int, *,
         id_prefix: Optional[str] = None,
@@ -32633,6 +33014,9 @@ class Match:
         order: rings nearest-first, within a ring by (dy, dx) so
         placement is reproducible."""
         mp = self._map_for(mp, e)
+        # Under spawn_block_mode refuse / nearest a cell that blocks the
+        # arriving unit is passed over (#556).
+        judge = e is not None and self.spawn_block_mode() != "ignore"
 
         def fits(cx: int, cy: int) -> bool:
             if e is None:
@@ -32640,14 +33024,17 @@ class Match:
                     cx, cy, mp=mp)
             if not self.footprint_in_bounds(e, cx, cy, mp):
                 return False
-            if e.is_cell_stackable:
-                return True
-            return all(self.cell_occupant(fx, fy, mp=mp) is None
-                       for fx, fy in self.entity_cells(e, cx, cy))
-        for r in self._ring_radii(x, y, radius, mp):
-            for cx, cy in self._ring_cells(x, y, r, mp):
-                if fits(cx, cy):
-                    return (cx, cy)
+            if not e.is_cell_stackable and any(
+                    self.cell_occupant(fx, fy, mp=mp) is not None
+                    for fx, fy in self.entity_cells(e, cx, cy)):
+                return False
+            return not (judge and self.arrival_blocked_cell(
+                e, cx, cy, mp) is not None)
+        with (self.arriving(e) if judge else contextlib.nullcontext()):
+            for r in self._ring_radii(x, y, radius, mp):
+                for cx, cy in self._ring_cells(x, y, r, mp):
+                    if fits(cx, cy):
+                        return (cx, cy)
         return None
 
     def _ring_radii(self, x: int, y: int, radius: int, mp: "Map") -> range:
@@ -34286,6 +34673,7 @@ class Match:
             dest.lay_corpse(cid, rec, int(x), int(y))
         return dest
 
+    @_holds_arrivals
     def revive_corpse(self, eid: str) -> Tuple[str, List[str]]:
         """Resurrect the corpse keyed by `eid` (see _revive_corpse). Its
         unit existed, so an id a later formula binding took still comes
@@ -34363,8 +34751,9 @@ class Match:
                                           "refuse")) != "nearest":
                         raise
                     w, h = self.entity_footprint(e)
-                    near = self._nearest_fit_cell(
-                        e, x + (w - 1) / 2, y + (h - 1) / 2, cmap)
+                    with self.arriving(e):
+                        near = self._nearest_fit_cell(
+                            e, x + (w - 1) / 2, y + (h - 1) / 2, cmap)
                     if near is None:
                         raise VTTError(f"{ex} No free cell on the map fits "
                                        f"`{eid}`'s body.")
@@ -34372,7 +34761,7 @@ class Match:
                     _, spawn_log = e.spawn(self, near[0], near[1],
                                            map_name=cmap.name)
                     moved_note.append(
-                        f"⚠️ `{eid}`'s cell ({x},{y}) is taken ({ex}); "
+                        f"⚠️ `{eid}`'s cell ({x},{y}) is taken ({str(ex).rstrip('.')}); "
                         f"revived at ({near[0]},{near[1]}) "
                         f"(revive_blocked_mode nearest).")
                     # Located parts keep their offset from the anchor.
@@ -34891,6 +35280,7 @@ class Match:
         self._restamp_parts_for(parent.id)
         return log
 
+    @_quiet_arrivals
     def apply_statblock(self, e: "Entity", statblock: Dict[str, Any], *,
                         hp_mode: Optional[str] = None,
                         statuses: str = "merge",
@@ -42576,6 +42966,7 @@ class MatchManager:
         self.matches[m.id] = m
         return m.id
 
+    @_holds_arrivals
     def copy_entity(self, src_mid: str, dest_mid: str, eid: str,
                     x: Optional[int] = None, y: Optional[int] = None,
                     *, move: bool = False,
@@ -42744,6 +43135,12 @@ class MatchManager:
                 px, py = tx + (oe.x - e.x), ty + (oe.y - e.y)
             _, slog = ne.spawn(dest, px, py, map_name=dmap)
             log.extend(slog)
+            if oid == e.id and (ne.x, ne.y) != (px, py):
+                # spawn_block_mode nearest moved it (#556): its located
+                # parts and trail follow where it landed.
+                Match._shift_snake_path_vars(ne.vars, ne.x - px, ne.y - py)
+                ne.mark_changed()
+                tx, ty = ne.x, ne.y
         dest._restamp_parts_for(idmap[e.id])
 
     def apply_system_rules(self, m: "Match",
