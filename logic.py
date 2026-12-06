@@ -10181,8 +10181,8 @@ TILE_HOOK_NAMES: Set[str] = {
 #   Time hooks (on_round_*, on_turn_*) fire once per zone carrying them
 #     at the lifecycle moment, like tile time hooks.
 # Bindings: zone_name, plus tile_x/tile_y (the crossed/stepped cell) for
-# movement hooks. `self` = the moving/acting entity (or current-turn
-# entity for time hooks; unbound if none). Kept separate from HOOK_NAMES
+# movement hooks. `self` = the moving/acting entity (unbound for time
+# hooks; `this` is the turn unit). Kept separate from HOOK_NAMES
 # and TILE_HOOK_NAMES — only zone-stored formulas subscribe. See
 # Match.fire_zone_hook / fire_zone_move_hooks / fire_zone_time_hooks.
 ZONE_HOOK_NAMES: Set[str] = {
@@ -11107,6 +11107,9 @@ def _run_passive_body(engine, p: "Passive", ctx, m: Optional["Match"],
                       when: str) -> Tuple[str, str]:
     """(kind, line) of running passive `p`'s condition and formula."""
     from formula import FormulaError
+    # " on `<unit>`", or nothing for a passive about no unit (a global
+    # handler of an event emitted without a target).
+    on = f" on `{target_id}`" if target_id else ""
     try:
         if p.condition.strip():
             # #461: false skips the run silently. `entity[self].<path> <op>
@@ -11123,23 +11126,23 @@ def _run_passive_body(engine, p: "Passive", ctx, m: Optional["Match"],
         result = engine.eval_program(p.formula, ctx, action_bindings=binds,
                                      attr_roots=PASSIVE_DATA_ROOTS)
         if result is None:
-            return "fired", f"⚙️ {label} fired on `{target_id}` ({when})"
+            return "fired", f"⚙️ {label} fired{on} ({when})"
         return ("result",
-                f"⚙️ {label} fired on `{target_id}` ({when}) → {result!r}")
+                f"⚙️ {label} fired{on} ({when}) → {result!r}")
     except FormulaError as ex:
-        return "error", f"⚠️ {label} on `{target_id}` ({when}) FAILED: {ex}"
+        return "error", f"⚠️ {label}{on} ({when}) FAILED: {ex}"
     except RecursionError:
         # Hooks that keep setting each other off past what Python's stack
         # holds (a var_hook_recursion_limit raised past ~90 levels): the
         # chain stops here, as at the limit; no crash entry, nothing broke.
         return "error", (
-            f"⚠️ {label} on `{target_id}` ({when}) stopped: hooks set "
+            f"⚠️ {label}{on} ({when}) stopped: hooks set "
             f"each other off too deep (lower var_hook_recursion_limit).")
     except Exception as ex:
         # Defensive: programmer-error or unexpected bug shouldn't nuke a turn.
-        ref = crash_ref(f"{label} on `{target_id}` ({when})", ex)
+        ref = crash_ref(f"{label}{on} ({when})", ex)
         return "error", (
-            f"💥 {label} on `{target_id}` ({when}) CRASHED{ref}: "
+            f"💥 {label}{on} ({when}) CRASHED{ref}: "
             f"{type(ex).__name__}: {ex}")
 
 
@@ -28539,9 +28542,9 @@ class Match:
             target=entity_id or None,  # "" -> None for unbound `self`
             extras=extras,
         )
-        # Log-line tag: show "for `eid`" when there's an acting entity,
-        # otherwise "(no acting entity)" for time hooks during a wrap.
-        tag = f"for `{entity_id}`" if entity_id else "(no acting entity)"
+        # Log-line tag: " for `eid`" when the hook fired for a unit;
+        # nothing for a time hook or a targetless event (no unit).
+        tag = f" for `{entity_id}`" if entity_id else ""
         # Read before the hook runs: it may remove the unit.
         # Who may read the trace (V38).
         _seen = lambda t: self.tile_visible_to(x, y, t, mp)
@@ -28551,17 +28554,17 @@ class Match:
         except FormulaError as ex:
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
-                f"⚠️ tile ({x},{y}) hook `{when}` {tag} FAILED: {ex}"))
+                f"⚠️ tile ({x},{y}) hook `{when}`{tag} FAILED: {ex}"))
         except Exception as ex:
             # Defensive: any non-FormulaError exception is a bug, but
             # don't bring down the move on it.
-            ref = crash_ref(f"tile ({x},{y}) hook `{when}` {tag}", ex)
+            ref = crash_ref(f"tile ({x},{y}) hook `{when}`{tag}", ex)
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
-                f"⚠️ tile ({x},{y}) hook `{when}` {tag} "
+                f"⚠️ tile ({x},{y}) hook `{when}`{tag} "
                 f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
         return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
-            f"⚙️ tile ({x},{y}) hook `{when}` fired {tag}", result))
+            f"⚙️ tile ({x},{y}) hook `{when}` fired{tag}", result))
 
     def _hook_lines_about(self, entity_id: Optional[str], about: str,
                           lines: List[str],
@@ -28666,7 +28669,7 @@ class Match:
             target=entity_id or None,
             extras=extras,
         )
-        tag = f"for `{entity_id}`" if entity_id else "(no acting entity)"
+        tag = f" for `{entity_id}`" if entity_id else ""
         # Read before the hook runs: it may remove the unit.
         # Who may read the trace (V38).
         _seen = lambda t: self.zone_visible_to(name, t, mp)
@@ -28676,15 +28679,15 @@ class Match:
         except FormulaError as ex:
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
-                f"⚠️ zone `{name}` hook `{when}` {tag} FAILED: {ex}"))
+                f"⚠️ zone `{name}` hook `{when}`{tag} FAILED: {ex}"))
         except Exception as ex:
-            ref = crash_ref(f"zone `{name}` hook `{when}` {tag}", ex)
+            ref = crash_ref(f"zone `{name}` hook `{when}`{tag}", ex)
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
-                f"⚠️ zone `{name}` hook `{when}` {tag} "
+                f"⚠️ zone `{name}` hook `{when}`{tag} "
                 f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
         return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
-            f"⚙️ zone `{name}` hook `{when}` fired {tag}", result))
+            f"⚙️ zone `{name}` hook `{when}` fired{tag}", result))
 
     def fire_zone_exit_hooks(self, entity_id: Optional[str],
                              fx: int, fy: int, tx: int, ty: int,
@@ -28867,13 +28870,12 @@ class Match:
         """Fire zone time hooks (on_round_start/end, on_turn_start/end) on
         every zone carrying a hook of that name. Iterates a snapshot of
         zone names sorted for determinism, skipping zones deleted
-        mid-iteration. self binds to the currently-acting entity (if any);
-        zone_name to the zone; tile_x/tile_y are unbound (None) for time
+        mid-iteration. self is unbound (`this` is the turn unit);
+        zone_name binds to the zone; tile_x/tile_y are unbound (None) for time
         hooks — there's no single cell, so a time hook that needs cells
         should loop zone_cells(zone_name)."""
         if when not in ZONE_HOOK_NAMES:
             return []
-        cur = self.current_entity_id()
         log: List[str] = []
         # Every map's zones, maps in order. A hook can delete a map.
         defs = [d for d, dd in self.zone_definitions.items()
@@ -28906,7 +28908,7 @@ class Match:
                 # firing cell); fire_zone_hook still binds zone_name.
                 if self.zone_hook_source(mp.zones.get(name), when) is None:
                     continue
-                log.extend(self._fire_zone_time_hook(when, name, cur, mp))
+                log.extend(self._fire_zone_time_hook(when, name, None, mp))
         # Lifetimes count down at the same moments (#117).
         log.extend(self.tick_lifetimes(when))
         return log
@@ -29094,7 +29096,7 @@ class Match:
             target=entity_id or None,
             extras=extras,
         )
-        tag = f"for `{entity_id}`" if entity_id else "(no acting entity)"
+        tag = f" for `{entity_id}`" if entity_id else ""
         # Read before the hook runs: it may remove the unit.
         # Who may read the trace (V38).
         _seen = lambda t: self.zone_visible_to(name, t, mp)
@@ -29104,15 +29106,15 @@ class Match:
         except FormulaError as ex:
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
-                f"⚠️ zone `{name}` hook `{when}` {tag} FAILED: {ex}"))
+                f"⚠️ zone `{name}` hook `{when}`{tag} FAILED: {ex}"))
         except Exception as ex:
-            ref = crash_ref(f"zone `{name}` hook `{when}` {tag}", ex)
+            ref = crash_ref(f"zone `{name}` hook `{when}`{tag}", ex)
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
-                f"⚠️ zone `{name}` hook `{when}` {tag} "
+                f"⚠️ zone `{name}` hook `{when}`{tag} "
                 f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
         return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
-            f"⚙️ zone `{name}` hook `{when}` fired {tag}", result))
+            f"⚙️ zone `{name}` hook `{when}` fired{tag}", result))
 
     # ---- status definitions (self-describing statuses) --------------
     # A status DEFINITION holds the behaviour a status of that name has:
@@ -35761,9 +35763,9 @@ class Match:
         on every tile that has a hook of that name. Iterates a snapshot
         of tile coords so a hook that calls tile_clear/tile_del during
         firing doesn't break the loop. Sorted by (x, y) for deterministic
-        order across rounds. Each fire has self bound to whatever entity
-        is currently acting (if any); tile_x/tile_y bind to the tile's
-        coords as usual.
+        order across rounds. Each fire has self unbound (a tile's time
+        hook is about no unit; `this` is the turn unit) and tile_x / tile_y
+        bound to the tile's coords as usual.
 
         Tile time hooks are an alternative to entity-attached passives
         for terrain effects: 'fire spreads at round end', 'trap rearms
@@ -35772,7 +35774,6 @@ class Match:
         """
         if when not in TILE_HOOK_NAMES:
             return []
-        cur = self.current_entity_id()
         log: List[str] = []
         # The templates with a hook of this kind.
         tpls = {n for n, t in self.tile_templates.items()
@@ -35792,7 +35793,7 @@ class Match:
                 # handles all the per-tile lookup so we just delegate.
                 if (x, y) not in mp.tiles:
                     continue
-                log.extend(self.fire_tile_hook(when, cur, x, y, mp))
+                log.extend(self.fire_tile_hook(when, None, x, y, mp))
         return log
 
     def _ordered_passives(self, target_eid: Optional[str], pred, *,
@@ -35916,8 +35917,9 @@ class Match:
                    zone: Optional[str] = None) -> List[str]:
         """Fire the custom event `name` — the GM-extensible event bus. Runs
         every passive whose `when` is 'event:<name>':
-          - GLOBAL passives fire ONCE (self = `target` if given, else the
-            current-turn entity, else None): match-level decoupled handlers.
+          - GLOBAL passives fire ONCE (self = `target` if given, else
+            unbound; `this` is the turn unit): match-level decoupled
+            handlers.
           - When `target` is given, the target's TEAM passives + its OWN
             passives also fire (self = target): a DIRECTED event.
         For a broadcast to many entities the GM loops emit per target (cause
@@ -35949,14 +35951,16 @@ class Match:
         self._event_stack.append(dict(payload or {}))
         log: List[str] = []
         try:
-            gself = target if target else this_id
+            # self is the target or unbound: never the turn unit (the
+            # this / self split, docs/team_turns_design.md §6).
+            gself = target if target else None
             extras: Dict[str, Any] = {"event_name": str(name), "hook_name": when}
             if target is not None:
                 extras["target"] = target
             gctx = EvalCtx(this=this_id, target=gself, extras=extras)
             tctx = EvalCtx(this=this_id, target=target, extras=extras)
-            # Global handlers fire once (self = the target, else the current
-            # unit); a directed event also fires the target's team and own
+            # Global handlers fire once (self = the target, else unbound);
+            # a directed event also fires the target's team and own
             # handlers (self = target). All by priority; a handler that
             # removed the target stops its own handlers afterward.
             for p, kind in (self._ordered_passives(

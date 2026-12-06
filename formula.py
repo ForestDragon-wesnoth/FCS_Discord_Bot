@@ -4909,10 +4909,10 @@ class EvalCtx:
                 raise FormulaError("'self' is unbound in this context.")
             return self.target
         if token == "parent":
-            # The parent of the contextual entity (self, falling back to
-            # the current-turn entity). Used by a body part's passives /
-            # actions to reach the whole creature: entity[parent].hp.
-            base = self.target or self.this
+            # The parent of the contextual entity (self; never the turn
+            # unit). Used by a body part's passives / actions to reach the
+            # whole creature: entity[parent].hp.
+            base = self.target
             if not base:
                 raise FormulaError("'parent' is unbound in this context.")
             if self.match is None:

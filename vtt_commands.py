@@ -36052,7 +36052,7 @@ async def watch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         "(#438): a zone (or zone definition) holding an `event:<name>` hook "
         "(`!zone hook <zone> event:<name> \"<formula>\"`) fires once per "
         "emit, after the passives, with zone_name / zone_map / event_name "
-        "bound and self = the target (else the current unit): a lever emits "
+        "bound and self = the target (else unbound; `this` is the turn unit): a lever emits "
         "`lever_pulled` and the door's own hook opens it. `zone=<zone>` "
         "fires that zone's hook alone."
     ),

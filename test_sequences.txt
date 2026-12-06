@@ -41280,7 +41280,7 @@ SCENARIO 1149 — A buzzsaw: a one-cell zone that walks a row, bounces off a wal
 !zone def data buzzsaw move_block "tile_has_tag(tile_x, tile_y, 'wall')"
 !zone def hook buzzsaw on_round_start "d = zone_get(zone_name, 'dir')\nif zone_step(zone_name, d, 1, face=True) == 0:\n    d = 'left' if d == 'right' else 'right'\n    zone_set(zone_name, 'dir', d)\n    zone_step(zone_name, d, 1, face=True)"
 !zone def hook buzzsaw on_enter "if zone_moved:\n    deal_damage(self, zone_get(zone_name, 'dmg'))"
-!zone def hook buzzsaw on_turn_start "if in_zone(self, zone_name):\n    deal_damage(self, zone_get(zone_name, 'dmg'))"
+!zone def hook buzzsaw on_turn_start "if in_zone(this, zone_name):\n    deal_damage(this, zone_get(zone_name, 'dmg'))"
 !system set default hook_output_lines none
 !zone place buzzsaw 1 2
 ?? Placed zone `buzzsaw` of definition `buzzsaw` at (1,2).
@@ -41316,7 +41316,8 @@ hook steps it one cell with zone_step(..., face=True) and, when the step
 is refused (0 steps), turns around and steps the other way. Its on_enter
 hook cuts a unit the saw moves onto (`zone_moved` is true there; a unit
 walking in would read false), and its on_turn_start hook cuts the unit
-whose turn starts on it. The 2x2 ogre covers (3,1)-(4,2): the saw
+whose turn starts on it (`this`, the turn's unit: a zone's time hook
+binds no `self`). The 2x2 ogre covers (3,1)-(4,2): the saw
 arrives on (3,2) in round 2 (50 → 45) and cuts it again at its turn
 start (40). In round 3 it steps to (4,2), still over the ogre, so the
 ogre gets no second on_enter (it was covered before and after the step,
@@ -41783,7 +41784,7 @@ SCENARIO 1159 — Tile and zone hook lines about a unit a team view can't see ar
 !match fog on
 !zone fill saw 9 5 9 5
 !zone hook add saw on_enter "deal_damage(self, 3)"
-!zone hook add saw on_turn_start "entity[self].hp"
+!zone hook add saw on_turn_start "entity[this].hp"
 !tile set 10 4 hooks.on_enter "entity[self].hp"
 !tile set 2 1 hooks.on_enter "entity[self].hp"
 !zone move saw right 1
@@ -41809,7 +41810,7 @@ SCENARIO 1159 — Tile and zone hook lines about a unit a team view can't see ar
 !ent move lurker 1 down
 !turn next
 !turn next
-?? ⚙️ zone `saw` hook `on_turn_start` fired for `lurker` → 11
+?? ⚙️ zone `saw` hook `on_turn_start` fired → 11
 
 Expected: under fog the blue scout can't see the red lurker (2 cells
 wide). In the omniscient channel a zone moving onto the lurker prints its
@@ -41819,9 +41820,12 @@ zone's own reply: a tile's or zone's hook line is a line about the unit
 it fired for, tagged like a passive's or a status hook's, so a channel
 whose view can't see that unit drops it. It used to name the hidden
 unit and print what the hook returned about it (here its hp) in the
-team's channel, on a zone move, on the unit's walk over a tile hook and
-at its turn start. Hook lines about a unit the view sees (the scout's
-tile hook) still show, and the omniscient channel sees all of them.
+team's channel, on a zone move and on the unit's walk over a tile hook.
+A zone's time hook is about no unit (`self` unbound, `this` the turn's
+unit): its line at the lurker's turn start is dropped under the blue view
+because that view can't see the zone. Hook lines about a unit the view
+sees (the scout's tile hook) still show, and the omniscient channel sees
+all of them.
 
 
 SCENARIO 1160 — A barrel chain: lethal damage dealt from on_death kills, one death after another; kill credit; death_chain_limit (a 2x2 keg)
@@ -54086,17 +54090,18 @@ SCENARIO 1407 — Zones answer events: a definition's hook, `zone=`, order after
 !zone remove door1
 !emit lever_pulled
 ?! door1
-?? door2 toggles
+?? door2 toggles, pulled by None
 !zone hook door2 event:lever_pulled "zone_get(zone_name, 'missing')"
 !emit lever_pulled
-?? hook `event:lever_pulled` for `hero` FAILED
+?? hook `event:lever_pulled` FAILED
 !emit lever_pulled zone=ghost
 ?? ❌
 
 Expected: A zone hook `event:<name>` (on the zone, or on its
 definition, read live) fires once per emit. The lever's on_enter emits
 lever_pulled at the hero, and both doors of the `door` definition
-toggle, `self` the event's target. `!emit ... zone=door2` fires that
+toggle, `self` the event's target; an emit without a target binds no
+`self` (the door prints None), whoever's turn it is. `!emit ... zone=door2` fires that
 zone alone. A global passive on the event fires first, then the zones
 in creation order; a removed zone fires nothing. A hook that fails
 prints its FAILED line and the emit goes on; naming a missing zone is
@@ -54919,3 +54924,47 @@ ogre fires its enter (26131). A prefab of the corner (ogre, the flood's
 three cells, the snare, the ice) stamped elsewhere: the stamped ogre
 fires each hook once as it arrives (flood 131 over three cells, snare 20000, ice on_stop
 5000, ice on_enter 0 as tile_created is False): 25131.
+
+SCENARIO 1422 — `self` never falls back to the turn unit: a targetless event, a tile's and a zone's time hooks, `parent` (a 2x2 ogre and its arm)
+----------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ts TS 8 6
+!match use ts
+!ent add hero Hero 20 1 1 15
+!ent add ogre Ogre 40 4 3 5
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!part add ogre oarm arm 10 10
+!ent init oarm 10
+!gpassive add ping event:ping "say(f'event self={self} this={this}')"
+!tile set 1 6 hooks.on_turn_start "say(f'tile self={self} this={this}')"
+!zone fill pad 8 6 8 6
+!zone hook add pad on_turn_start "say(f'zone self={self} this={this}')"
+!turn next
+?? tile self=None this=hero
+?? zone self=None this=hero
+!emit ping
+?? event self=None this=hero
+?? global passive `ping` fired (event:ping)
+!emit ping to=ogre
+?? event self=ogre this=hero
+!turn next
+?? tile self=None this=oarm
+!eval --as oarm "entity[parent].hp"
+?? 40
+!eval "entity[parent].hp"
+?? 'parent' is unbound
+!eval "entity[this].hp"
+?? 10
+!assert "current_id() == 'oarm'"
+
+Expected: `this` (and `current`) is the unit whose turn it is, `self`
+the unit a formula is about, and `self` no longer falls back to the turn
+unit anywhere. A tile's and a zone's on_turn_start hooks are about no
+unit: `self` reads None and `this` the turn's unit (hero, then the
+ogre's arm, which has an initiative of its own). A global event handler
+of an emit without a target binds no `self` (its line names no unit);
+with `to=ogre` it is the ogre. On the arm's turn `entity[parent]` names the 2x2 ogre for a
+formula about the arm (`--as oarm`: 40); a plain `!eval` has no `self`,
+so `parent` is unbound there (it used to resolve through the turn unit),
+while `entity[this]` reads the arm (10).
+HARNESS-ALLOWS-ERRORS

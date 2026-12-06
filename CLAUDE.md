@@ -983,7 +983,11 @@ conditions and what a `!func` they call would write are refused there.
 `_MATCH_FUNC_NAMES` (match-bound), `HOOK_CONTEXT_NAMES` (bindings a fire site
 supplies in EvalCtx.extras: actor, target, args, changed_key, pov_team,
 tile_x, corpse_id, vehicle, slot, skip_status, event_name, ...),
-`_ENTITY_TOKEN_NAMES` (self / this / current, and `parent` for a body part),
+`_ENTITY_TOKEN_NAMES` (self / this / current, and `parent` for a body part;
+`this` / `current` are the unit whose turn it is, `self` the unit the
+formula is about, never falling back to the turn unit: unbound in a
+tile's or zone's time hook, a targetless event's handlers and a plain
+`!eval`, and `parent` is `self`'s body only, 1422),
 `known_funcs` (the match's `!func`s), `known_params` (loop variables, and
 the locals of every program).
 
@@ -1861,12 +1865,13 @@ hardcodes**.
   tiles and a transform stay quiet.
 - **Event bus:** `emit(name, payload, target, zone=None)` / `!emit ...
   [zone=<zone>]`. Global handlers
-  fire ONCE (self = target, else the current unit); a directed event also
+  fire ONCE (self = target, else unbound: `self` never falls back to the
+  turn unit, `this` is that unit, 1422); a directed event also
   fires the target's team + own handlers. Zones answer too (#438, 1407):
   a zone's or its definition's `event:<name>` hook (`is_zone_hook`,
   `!zone hook` / `!zone def hook`) fires once per emit after the
   passives, maps in order and zones in creation order (a zone deleted
-  meanwhile skipped), self = the target else the current unit,
+  meanwhile skipped), self = the target else unbound,
   `zone_name` / `event_name` bound (`_fire_zone_hook(extra=)`); `zone=`
   fires that zone alone. Payload via `event_get` /
   `event_has`; `event_name` binding; `event_recursion_limit`.
