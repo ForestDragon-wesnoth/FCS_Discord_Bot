@@ -4887,6 +4887,26 @@ _TEAM_THIS_TEXT = (
     "current_team(); a unit taking an extra turn is `this` again.")
 
 
+class _TeamSideToken:
+    """A bare `this` / `current` while a side acts under turn_mode team:
+    any use of it refuses with the team-mode message (L104)."""
+    __slots__ = ("token",)
+
+    def __init__(self, token: str) -> None:
+        object.__setattr__(self, "token", token)
+
+    def _refuse(self, *a: Any, **k: Any) -> Any:
+        raise FormulaError(_TEAM_THIS_TEXT.format(
+            token=object.__getattribute__(self, "token")))
+
+    __str__ = __repr__ = __format__ = __bool__ = __hash__ = _refuse
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _refuse
+    __add__ = __radd__ = __contains__ = __iter__ = __len__ = _refuse
+
+    def __getattr__(self, name: str) -> Any:
+        self._refuse()
+
+
 def _team_side_acts(match: Any) -> bool:
     """Whether a side holds the turn under turn_mode team (no extra turn)."""
     return (match is not None
@@ -6423,6 +6443,11 @@ class FormulaEngine:
         ns["self"]    = ctx.target
         ns["this"]    = ctx.this
         ns["current"] = ctx.this
+        if ctx.this is None and _team_side_acts(self._match):
+            # L104: under team turns a bare `this` / `current` refuses as
+            # `entity[this]` does (it read None, a silent fallback).
+            ns["this"] = _TeamSideToken("this")
+            ns["current"] = _TeamSideToken("current")
 
         # Seeded RNG: when the random_seed rule is non-empty, shadow the
         # global-RNG random_int/random_string with versions bound to a

@@ -55353,3 +55353,279 @@ the condition emptied, blue passes when the hero is marked and the mage's
 bolt marks the mage; red waits until `!turn done ogre`, then round 3
 begins.
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1429 — Team turns: side_auto_end after reads, a whole round of sides done at their start, done marks as undo steps (L107, X39, L110, L109; a 2x2 ogre)
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ta TA 10 8
+!match use ta
+!system set default turn_mode team
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!ent set_var hero __done_condition "entity[self].hp < 5"
+?! isn't a var the engine reads
+!ent unset_var hero __done_condition
+!turn next
+?? It is now **blue**'s turn
+!turn done hero
+?? `hero` is done for this turn
+!ent hp mage -3
+!turn done mage
+?? done for this turn
+!history list command
+?? before '!turn done mage'
+!undo command preview
+?? done marks: mage removed
+!undo command
+!assert "entity[mage].hp == 9 and unit_done('hero') and not unit_done('mage') and current_team() == 'blue'"
+!dry turn done mage
+?? done marks: mage added
+!system set default unit_done_condition "True"
+!system set default side_auto_end true
+?? side_auto_end: every unit of `blue` is done.
+?? side_auto_end: every unit of `red` is done.
+?? ⚠️ side_auto_end: every side was done at the start of its turn for a whole round; the turn stays with `blue`.
+!assert "round_number() == 2 and current_team() == 'blue'"
+!as player pat
+?! side_auto_end
+!map
+?! side_auto_end
+!turn why hero
+?! side_auto_end
+!as host
+?! side_auto_end
+!history list command
+?! side_auto_end:
+!assert "round_number() == 2 and current_team() == 'blue'"
+!ent set_var ogre note 1
+?? side_auto_end: every unit of `blue` is done.
+?? the turn stays with `blue`
+!assert "round_number() == 3 and current_team() == 'blue'"
+
+Expected: `__done_condition` is a var the engine reads (no data warning). A done mark is an undo step of its own:
+`!history list command` lists `!turn done mage`, the undo preview names "done marks: mage removed", and `!undo command`
+takes back the mark alone (the damage before it stays; hero's mark stays). `!dry turn done mage` lists the mark. With
+every unit done and side_auto_end on, the edit passes blue and red, then stops with a ⚠️ once a whole round of sides was
+done at the start of its turn: the turn stays with blue in round 2. Reads and `!as` (a player's `!map`, `!turn why`, a
+host's `!history list`) pass nothing; the next command that changes the match (a var write) passes one more round, and
+stops again on blue in round 3.
+
+SCENARIO 1430 — Team turns: a stunned unit joining the acting side is skipped, a side emptied by team switches ends its turn, a joiner during an extra side turn, a death chain on the acting side (L108, L100, L101, L112; a 2x2 troll)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new tj TJ 12 8
+!match use tj
+!system set default turn_mode team
+!system set default actions_need_own_turn true
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add orc Orc 10 6 1 12
+!ent add gob Goblin 10 7 1 11
+!ent add troll Troll 30 4 5 13
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars orc team=red
+!ent set_vars gob team=red
+!ent set_vars troll team=red footprint_w=2 footprint_h=2
+!ent status troll set stun skips_turn true
+!ent status troll set stun duration 3
+!ent set_var troll kit.actions.smash.target none
+!ent set_var troll kit.actions.smash.body "say('smash')"
+!gpassive add skipnote on_turn_skipped "say(f'{self} skipped')"
+!turn next
+?? It is now **blue**'s turn
+!ent set_var troll team blue
+?? `troll`'s turn skipped (stun)
+?? troll skipped
+!assert "'troll' in side_units()"
+!turn
+?? `troll` **Troll** (initiative 13) — skipped
+!action troll smash
+?? can use `smash` only on its own turn
+!ent set_var troll team red
+!ent set_var hero team red
+!ent set_var mage team red
+?? end_turn()
+!assert "current_team() == 'red' and round_number() == 1"
+!ent set_var hero team blue
+!ent set_var mage team blue
+!turn next
+?? — Round 2 —
+?? It is now **blue**'s turn
+!turn grant team:red
+?? interrupting the side's turn
+?? It is now **red**'s turn (an extra turn)
+!ent add imp Imp 6 9 6 14
+!ent set_vars imp team=red
+!assert "'imp' in side_units()"
+!turn next
+?? It is now **blue**'s turn
+!turn next
+?? It is now **red**'s turn
+!assert "'imp' in side_units()"
+!passive add orc spite on_death "deal_damage('gob', 50, attacker=self)"
+!eval "deal_damage('orc', 50)"
+?? **Goblin** (`gob`) died (Orc)
+!assert "'gob' not in side_units() and 'orc' not in side_units() and not exists('gob') and current_team() == 'red'"
+!eval "deal_damage('imp', 50)"
+!eval "deal_damage('troll', 50)"
+?? end_turn()
+?? It is now **blue**'s turn
+!assert "current_team() == 'blue' and round_number() == 3"
+
+Expected: troll, stunned and red, switches to blue during blue's turn: it joins blue's turn as a skipped unit (the skip
+line and on_turn_skipped), `!turn` marks it skipped and its own-turn action is refused. When hero and mage both switch
+to red under team_switch_turns once, blue's turn has nobody left and ends by itself (end_turn()), red's begins in round
+1. A unit joining red during red's extra side turn takes red's regular turn later in the round (it isn't marked as having
+acted). orc's on_death deals 50 to gob: both die, and neither stays among red's side units. When red's last units die the
+side's turn ends by itself and blue's turn opens round 3.
+
+SCENARIO 1431 — Team turns: `!turn set` opening round 1, bare `this` refused, an undo across a turn_mode switch, team_turn_order re-sorting, a unit-mode death chain (L103, L104, L105, L106, L112)
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new tk TK 12 8
+!match use tk
+!system set default turn_mode team
+!system set default match_start_message_format "MATCH START"
+!ent add hero Hero 20 1 1 15
+!ent add orc Orc 30 6 1 12
+!ent add ogre Ogre 40 4 5 10
+!ent set_vars hero team=blue
+!ent set_vars orc team=red
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!status def regen
+!status tick regen "say(f'regen {self}')"
+!status when regen round_start
+!ent status orc add regen
+!gpassive add rs on_round_start "say('round start')"
+!turn set red
+?? MATCH START
+?? — Round 1 —
+?? round start
+?? regen orc
+?? It is now **red**'s turn
+!eval "this"
+?? names no unit under turn_mode team
+!eval "str(current) + '!'"
+?? names no unit under turn_mode team
+!system set default team_turn_order "red,blue"
+!turn next
+?? It is now **blue**'s turn
+!turn next
+?? — Round 2 —
+?? It is now **red**'s turn
+!status def burn
+!status tick burn "say(f'burn {self}')"
+!status when burn turn_start
+!ent status hero add burn
+!turn grant team:blue
+?? It is now **blue**'s turn (an extra turn)
+!system set default turn_mode unit
+!undo command
+!eval "extra_turn"
+?? False
+!turn next
+?? burn hero
+!system set default turn_mode unit
+!system set default team_turn_order ""
+!ent hp orc 30
+!passive add orc spite on_death "deal_damage('ogre', 99, attacker=self)"
+!turn set ogre
+!ent add imp Imp 6 9 6 5
+!gpassive add te on_turn_end "say(f'end {self}')"
+!eval "deal_damage('orc', 99)"
+?? **Ogre** (`ogre`) died (Orc)
+!assert "not exists('ogre') and not exists('orc')"
+!turn next
+?! end hero
+?? It is now **Imp**'s turn
+
+Expected: a `!turn set red` before any turn opens round 1 as `!turn next` would: MATCH START, the round line,
+on_round_start and orc's round_start regen tick, then red's turn. Bare `this` and `current` refuse with the team-mode
+message while a side acts. Setting team_turn_order "red,blue" mid-round re-sorts the order, so round 2 opens with red.
+An undo across the switch to unit mode leaves no extra side turn behind: `extra_turn` reads False and hero's burn ticks
+at its turn start. In unit mode, on ogre's turn, orc's on_death kills ogre (a 2x2 body) as orc dies: the turn passes to
+imp, the next unit, without firing a turn end on hero.
+
+SCENARIO 1432 — Team turns: the forecast around extra turns, counts by the view, every side stunned for good, history labels, `!match info`, Tab (L102, V45, X38, L111)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new tf TF 12 8
+!match use tf
+!system set default turn_mode team
+!ent add hero Hero 20 1 1 15
+!ent add orc Orc 30 4 1 12
+!ent add spy Spy 10 11 7 11
+!ent add gob Gob 10 10 7 10
+!ent add ogre Ogre 40 10 1 9
+!ent set_vars hero team=blue fog_vision_radius=4
+!ent set_vars orc team=red
+!ent set_vars spy team=red
+!ent set_vars gob team=red
+!ent set_vars ogre team=green footprint_w=2 footprint_h=2
+!turn next
+?? It is now **blue**'s turn
+!match info
+?? current turn: side **blue**
+!turn grant orc 2
+!turn forecast
+?? ➡️ now: `orc` (extra)
+?? 1. `orc` (extra)
+?? 2. **blue** (resumes)
+?? 3. **red**
+!turn next
+!turn grant team:red
+?? after the extra turn under way
+!turn forecast
+?? ➡️ now: `orc` (extra)
+?? 1. **red** (extra)
+?? 2. **blue** (resumes)
+?? 3. **red**
+?? 4. **green**
+!eval "next_turns(3)"
+?? ['red', 'blue', 'red']
+!history list command
+?? before '!turn grant team:red' (round 1 (orc's turn))
+!turn next
+?? It is now **red**'s turn (an extra turn)
+!turn next
+?? It is now **blue**'s turn
+!match bind pov=blue
+!match fog on
+!system set default side_start_message_format "It is now **{team}**'s turn ({units} units)"
+!as player pat
+!turn why hero
+?? side 1 of 2
+?? turn slot 1 of 2
+!as host
+!turn next
+?? It is now **red**'s turn (1 units)
+!match unbind
+!match use tf
+!match fog off
+!system set default side_start_message_format ""
+!ent status hero set stun skips_turn true
+!ent status orc set stun skips_turn true
+!ent status spy set stun skips_turn true
+!ent status gob set stun skips_turn true
+!ent status ogre set stun skips_turn true
+!turn next
+?? (no status changed, so nothing would)
+!assert "round_number() <= 4"
+?tab "!turn set b"
+?? blue
+?tab "!turn grant team:g"
+?? team:green
+
+Expected: during blue's turn, `!match info` names side blue. Two extra turns for orc interrupt blue: the forecast lists
+orc's second extra turn, then blue resuming, then red. A team grant during orc's extra turn says it waits behind the
+extra turn under way; the forecast then shows red's extra side turn, blue resuming and red's regular turn, and
+next_turns() names red by its team. The history labels a command typed during orc's extra turn with that turn. In a
+channel bound to blue's view with fog on (hero sees 4 cells: orc, not spy, gob or the ogre), `!turn why hero` counts the
+sides and turn slots blue sees, and red's side line counts the one red unit blue sees. With every side stunned for good,
+one `!turn next` stops after a round in which no status changed. Tab after `!turn set` offers teams, after `!turn grant
+team:` the team entries.

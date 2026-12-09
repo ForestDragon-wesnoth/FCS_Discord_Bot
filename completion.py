@@ -382,6 +382,16 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return sorted(m.pending_requests) if m is not None else []
     if slot == "capability":
         return list(logic.CAPABILITIES)
+    if root == "turn" and sub in ("set", "grant") and slot == "id" \
+            and m is not None and m._team_turns():
+        # Team turns: `!turn set` takes a team (a side) too, `!turn grant`
+        # a `team:<t>` entry (an extra side turn).
+        teams = _teams(mgr, ctx)
+        if sub == "grant" and word.startswith("team:"):
+            return ["team:" + t for t in teams]
+        units = _entity_ids(mgr, ctx)
+        return sorted(set(units) | set(teams if sub == "set" else
+                                        ["team:" + t for t in teams]))
     if root == "help" and slot == "sub":
         meta = registry._help.get((binds.get("command") or "").lower()) or {}
         return sorted(meta.get("subs") or {})

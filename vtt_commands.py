@@ -944,7 +944,7 @@ class CommandRegistry:
             finally:
                 READ_ONLY_EVAL.reset(read_token)
             await _close_unanswered_window(ctx, mgr, name, args)
-            await _settle_end_turn(ctx, mgr)
+            await _settle_end_turn(ctx, mgr, _changes_match(name, args))
         except VTTError as e:
             # Inside a batch / macro / sweep / action nobody can be asked:
             # a near-miss name is named in the refusal (W20).
@@ -1627,7 +1627,7 @@ class CommandRegistry:
             finally:
                 READ_ONLY_EVAL.reset(read_token)
             await _close_unanswered_window(ctx, mgr, name, args)
-            await _settle_end_turn(ctx, mgr)
+            await _settle_end_turn(ctx, mgr, _changes_match(name, args))
         except VTTError as e:
             await _refuse_with_suggestions(ctx, mgr, name, args, e,
                                            offer=_RUN_DEPTH.get() <= 1)
@@ -1788,7 +1788,7 @@ class CommandRegistry:
                     try:
                         await _close_unanswered_window(ctx, mgr, name, args)
                         # A watcher's effect may have called end_turn().
-                        await _settle_end_turn(ctx, mgr)
+                        await _settle_end_turn(ctx, mgr, True)
                     except VTTError as e:
                         await ctx.send(f"❌ {e}")
             finally:
@@ -2294,7 +2294,7 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
 # Subcommands of a command registered without undo snapshots that change
 # the match and take a command snapshot of their own.
 _SNAPSHOT_SUBS = frozenset({("turn", "set"), ("turn", "grant"),
-                            ("turn", "roll")})
+                            ("turn", "roll"), ("turn", "done")})
 
 # Commands that only read the match (no undo snapshot either): the journal
 # doesn't serialize it around them.
@@ -2339,28 +2339,48 @@ def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
     return "\n".join(lines) if lines else "✅"
 
 
-async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager) -> None:
+def _changes_match(name: str, args: List[str]) -> bool:
+    """Whether a command may change the match, for the settling that
+    reads the GM's formulas after it (side_auto_end's done conditions):
+    a read or `!as` reads nothing (L107, X39: a player's `!map` passed
+    sides and read every done condition)."""
+    return name.lower() != "as" and not _guarded_read(name, args)
+
+
+async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager,
+                           changed: bool = True) -> None:
     """end_turn() (#391): after a command, or a batch / macro / sweep line,
     the channel match's pending request passes the turn, once no action is
     running and no reaction exchange waits. A turn change whose hooks call
     end_turn() again passes the turn again, at most once per unit in the
-    turn order (and once more) per command, then a ⚠️ drops the rest."""
+    turn order (and once more) per command, then a ⚠️ drops the rest.
+    side_auto_end is read only after a command that may change the match
+    (`changed`), and passes at most one round of sides per command."""
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
-    auto = _side_auto_end_due(m)
+    auto = changed and _side_auto_end_due(m)
     if m is None or not (m.end_turn_pending or auto) \
             or getattr(m, "_action_depth", 0) > 0 \
             or m.reaction_stack or m.reaction_queue:
         await _settle_extra_turns(ctx, m)
         return
     bound = len(m.turn_order) + 1
+    side_bound = max(1, len(m._side_order()))
     passes = 0
+    auto_passes = 0
     while m.end_turn_pending or auto:
         if auto and not m.end_turn_pending:
             # side_auto_end: every unit taking the side's turn is done.
-            if passes >= bound:
-                return
+            if auto_passes >= side_bound or passes >= bound:
+                # L107: a whole round of sides done at their start; the
+                # turn stays with this side until a command changes it.
+                await ctx.send(
+                    f"⚠️ side_auto_end: every side was done at the start "
+                    f"of its turn for a whole round; the turn stays with "
+                    f"`{m.side_label(m.side_key)}`.")
+                break
             passes += 1
+            auto_passes += 1
             await ctx.send(f"⏭ side_auto_end: every unit of "
                            f"`{m.side_label(m.side_key)}` is done.\n"
                            + _turn_next_text(ctx, m))
@@ -5974,7 +5994,13 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         cur = (m.current_entity_id() if m.round_started and (
             m.extra_turn is not None
             or 0 <= m.active_index < len(m.turn_order)) else None)
-        if cur is None:
+        if cur is None and m._team_turns() and m.side_key:
+            members = [u for u in m.side_units if u in m.entities]
+            turn = (f"side **{m.side_label(m.side_key)}**"
+                    if pov is None or not members or not all(
+                        _pov_hides(m, pov, u) for u in members)
+                    else "an unseen side")
+        elif cur is None:
             turn = "not started"
         elif _pov_hides(m, pov, cur):
             turn = "an unseen unit"
@@ -18970,7 +18996,8 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         lines = m.turn_why(eid, shows=lambda u: not _pov_hides(m, pov, u),
                            read=_read)
         if m._team_turns():
-            lines = m.side_why(eid) + lines
+            lines = m.side_why(
+                eid, shows=lambda u: not _pov_hides(m, pov, u)) + lines
         return await ctx.send("\n".join(lines))
     if sub == "set" and m._team_turns() and len(args) > 1:
         key = _side_key_arg(m, args[1])
@@ -19099,7 +19126,9 @@ def _turn_grant(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         except ValueError:
             raise VTTError(f"`{rest[1]}` isn't a number of turns.")
     m.grant_extra_turns(eid, n)
-    if m._team_turns() and m.round_started:
+    if m._team_turns() and m.round_started and m.in_extra_turn():
+        when = "after the extra turn under way"
+    elif m._team_turns() and m.round_started:
         when = "now, interrupting the side's turn"
     elif m.round_started:
         when = "after the turn under way"
@@ -19131,7 +19160,7 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         last_round = None
         k = 0
         for ent in entries:
-            if ent.get("extra"):
+            if ent.get("extra") and not ent.get("side_turn"):
                 eid = ent["eid"]
                 if eid not in m.entities or _pov_hides(m, pov, eid):
                     continue
@@ -19143,7 +19172,9 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
                         _pov_hides(m, pov, u) for u in members):
                     # A side the view sees none of: left out whole.
                     continue
-                label = f"**{ent['eid']}**"
+                label = f"**{ent['eid']}**" + (
+                    " (extra)" if ent.get("extra") else "") + (
+                    " (resumes)" if ent.get("resume") else "")
             if not ent["now"]:
                 k += 1
             if ent["round"] is not None and ent["round"] != last_round:
@@ -22098,8 +22129,10 @@ def _side_now_line(m: "Match", pov: Optional[str]) -> str:
     fmt = str(m.rules.get("side_start_message_format", "") or "")
     if not fmt:
         return ""
+    # V45: {units} counts the units the view sees.
+    shown = [u for u in units if pov is None or not _pov_hides(m, pov, u)]
     line = _render_template(fmt, {"team": m.side_label(m.side_key),
-                                  "units": len(units),
+                                  "units": len(shown),
                                   "round": m.round_number})
     return line + (" (an extra turn)" if m.extra_side else "")
 
@@ -25129,7 +25162,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 more = await _offer_further(
                     ctx, m, "turn", n,
                     f"Nothing has changed since "
-                    f"{snap.active_entity_id or 'no-active'}'s turn began "
+                    f"{_snap_turn_name(snap)}'s turn began "
                     f"(round {snap.round_at_snapshot}): `!undo turn {n}` "
                     f"lands where the board is now.")
                 if more is None:
@@ -25149,7 +25182,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     else f"round {snap.round_at_snapshot}")
             return await ctx.send(
                 f"Undid {n} turn(s). Now at start of "
-                f"{snap.active_entity_id or 'no-active'}'s turn ({when})."
+                f"{_snap_turn_name(snap)}'s turn ({when})."
                 + _bindings_suffix(notes)
             )
 
@@ -25416,7 +25449,7 @@ async def _offer_further(ctx, m: Match, kind: str, n: int,
     except (VTTError, IndexError, KeyError):
         await ctx.send(nothing + " There is no earlier one to go back to.")
         return None
-    where = (f"{snap.active_entity_id or 'no-active'}'s turn (round "
+    where = (f"{_snap_turn_name(snap)}'s turn (round "
              f"{snap.round_at_snapshot})" if kind == "turn"
              else f"round {snap.round_at_snapshot}")
     question = f"{nothing} Undo to the start of {where} instead?"
@@ -25648,6 +25681,21 @@ _DIFF_SKIP_KEYS = frozenset({
 })
 
 
+def _snap_turn_name(snap: Snapshot) -> str:
+    """Whose turn a snapshot was taken in, for undo replies: the acting
+    unit, else under team turns the side (its state's side_key), else
+    `no-active`."""
+    if snap.active_entity_id:
+        return str(snap.active_entity_id)
+    try:
+        key = str((snap.state or {}).get("side_key") or "")
+    except Exception:
+        key = ""
+    if key:
+        return f"side {key[2:]}"
+    return "no-active"
+
+
 def _active_id(state: Dict[str, Any]) -> Optional[str]:
     xt = state.get("extra_turn")
     if isinstance(xt, str):
@@ -25706,6 +25754,18 @@ def _format_snapshot_diff(snap_a: Snapshot, snap_b: Snapshot,
     if not same_value(sa.get("extra_turns") or [], sb.get("extra_turns") or []):
         lines.append(f"- extra turns queued: {sa.get('extra_turns') or []} "
                      f"-> {sb.get('extra_turns') or []}")
+    if not same_value(sa.get("side_key") or "", sb.get("side_key") or ""):
+        lines.append(f"- side taking its turn: {sa.get('side_key') or None!r}"
+                     f" -> {sb.get('side_key') or None!r}")
+    done_a = list(sa.get("side_done") or [])
+    done_b = list(sb.get("side_done") or [])
+    if not same_value(done_a, done_b):
+        # L110: a done mark is an undo step of its own; say what it did.
+        added = [u for u in done_b if u not in done_a]
+        gone = [u for u in done_a if u not in done_b]
+        bits = ([f"{', '.join(added)} added"] if added else []) + (
+            [f"{', '.join(gone)} removed"] if gone else [])
+        lines.append(f"- done marks: {'; '.join(bits) or done_b}")
     if not same_value(sa.get("outcome"), sb.get("outcome")):
         lines.append(f"- outcome: {sa.get('outcome')!r} -> {sb.get('outcome')!r}")
     # Rule changes: report at the key level (one line per changed rule).
