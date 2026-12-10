@@ -22839,7 +22839,7 @@ SCENARIO 772 — Formula unit colours, and cone / line fog reveals
 !reveal_fog red line 1 6 6 6
 ?? Revealed 6 cell(s) to team `red` permanently.
 !reveal_fog red cone 2 2 sideways 3
-?? ❌ cells_in_cone(...): direction 'sideways' must be a named direction
+?? ❌ direction 'sideways' must be a named direction
 !reveal_fog red line 1 1
 ?? ❌ bad arguments for that form
 !reveal_fog red cone 2 2 up 2 30 turns=2
@@ -42762,7 +42762,10 @@ SCENARIO 1179 — `!map preview burst from=<eid>` measures from a 2x2 body
 !map preview burst ogre 1
 ?? 9 cell(s)
 !map preview cone from=ogre up 3
-?? measures a burst from a unit's whole body
+?? cone up length 3
+?! In area: Ogre
+!map preview line from=ogre 1 1 3 3
+?? names a cone's caster
 !map preview burst from=nobody 1
 ?? Entity 'nobody' not found.
 !map preview burst from=ogre 1 sideways
@@ -56635,3 +56638,167 @@ SCENARIO 1452 — Zone name clashes: owner= / map= filters on the zone listings,
 !assert "zone_names(definition='fire', owner='nobody') == []"
 
 Expected: owner= keeps the zones a unit owns on zone_names, zones_at, entity_zones and zones_with_tag (with tag= / definition= alongside); zone_names(map=) lists one map's zones (`hatch` on the deck). A prefab stamp with prefix=north names its zone `north_gate` (no minted number); a second stamp under the same prefix is refused whole, naming the clash, and stamps nothing (no ogre3, still five zones on main); a prefix that can't start a zone name is refused; stamp_prefab(..., prefix='south') makes `south_gate`; a stamp without prefix= still mints `gate2`. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1453 — Cone shapes: end= round|flat, origin= cell|edge, caster=, metric= and the cone rules, on a 2x2 dragon (#639, user picks)
+--------------------------------------------------------------------------------------------------------------------------------------
+
+!match new cn Cone 12 9
+!match use cn
+!ent add drake Drake 50 3 3 10
+!ent set_vars drake footprint_w=2 footprint_h=2 team=red
+!ent add a1 Archer 10 6 3 5
+!ent add a2 Archer 10 7 4 5
+!ent add a3 Archer 10 8 6 5
+!assert "cells_in_cone(3, 3, 'right', 2) == [[4, 2], [5, 3]]"
+!assert "cells_in_cone(3, 3, 'right', 3, 26.57, end='flat', origin='edge') == [[6, 3], [6, 4], [7, 3], [7, 4]]"
+!assert "entities_in_cone(3, 3, 'right', 3, 26.57, end='flat', origin='edge') == ['a1', 'a2']"
+!assert "cells_in_cone(9, 9, 'up', 3, 26.57, end='flat', origin='edge', caster='drake') == cells_in_cone(3, 3, 'up', 3, 26.57, end='flat', origin='edge')"
+!assert "len(cells_in_cone(3, 3, 'right', 3, 45, metric='square_radius')) > len(cells_in_cone(3, 3, 'right', 3, 45))"
+!system set default cone_end flat
+!system set default cone_half_angle 26.57
+!system set default cone_origin edge
+!assert "entities_in_cone(3, 3, 'right', 3) == ['a1', 'a2'] and len(cells_in_cone(3, 3, 'right', 3, 45, end='round', origin='cell')) > len(cells_in_cone(3, 3, 'right', 3))"
+!map preview cone drake right 3
+?? 4 cell(s)
+?? Archer (`a1`), Archer (`a2`)
+!map preview cone 3 3 right 3 45 end=round origin=cell
+?? cone right length 3
+?! — 4 cell(s)
+!map preview cone from=drake right 3
+?? 4 cell(s)
+!reveal_fog blue cone 3 3 right 3 origin=edge
+?? Revealed 4 cell(s)
+!map preview cone drake right 3 end=square
+?? end= takes round or flat
+!eval "cells_in_cone(3, 3, 'right', 3, origin='corner')"
+?? origin= takes cell or edge
+!eval "cells_in_cone(3, 3, 'right', 3, caster='nobody')"
+?? caster=
+!reveal_fog blue at 2 2 1 end=flat
+?? shapes a cone
+!ent set_var a3 hits $(len(cells_in_cone(3, 3, 'right', 3)))
+!assert "entity[a3].hits == 4"
+!system set default cone_half_angle 181
+?? 180
+HARNESS-ALLOWS-ERRORS
+
+Expected: A plain cone keeps its shape (a round 90° cone from the 2x2 drake's anchor, the body left out: two cells at length 2). end='flat', origin='edge' and half_angle 26.57 make 5e's cone: it starts at the half cell where the centreline leaves the drake's body (x 4.5) and covers the 2x2 block of cells two and three squares out, catching both archers in front and not the one off to the side. caster= names the source body wherever the cell given lies (an up cone from it equals the cone from its own anchor). A square_radius round end covers more than the euclidean one. With the three cone rules set, a call without the options takes them (half_angle=45, end='round', origin='cell' in one call give the old, wider cone), and `!map preview cone` and `!reveal_fog cone` follow the rules, a point-less `from=<eid>` too. A bad end= or origin=, a missing caster and a cone word on another reveal form are refused; cells_in_cone reads inside `$()`; a half angle past 180 is refused.
+
+SCENARIO 1454 — `!turn reset` / turn_reset() end a battle's turns: the match idles, every unit may act, the next round keeps counting; the turns_reset event; ATB's warning; team turns; a reaction window refuses it (#632, user design)
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new tr Reset 10 8
+!match use tr
+!ent add hero Hero 20 1 1 15
+!ent set_vars hero footprint_w=2 footprint_h=2 team=blue
+!ent add gob Gob 10 6 6 9
+!ent set_var gob team red
+!system set default actions_need_own_turn true
+!ent set_var hero actions.wave.target none
+!ent set_var hero actions.wave.body "say('wave')"
+!ent set_var gob actions.wave.target none
+!ent set_var gob actions.wave.body "say('gob waves')"
+!ent set_vars hero ends=0
+!ent set_vars gob ends=0
+!gpassive add tick on_turn_end "entity[self].ends += 1"
+!gpassive add rs event:turns_reset "say(fmt('reset for round {r}', r=event_get('round')))"
+!turn next
+!turn next
+!turn next
+!turn grant gob
+!assert "round_number() == 2 and current_id() == 'hero' and len(extra_turn_queue()) == 1"
+!action gob wave
+?? only on its own turn
+!turn reset
+?? reset for round 3
+?? Turns reset
+?? `!turn next` opens round 3
+!assert "entity[hero].ends == 2 and len(extra_turn_queue()) == 0 and round_number() == 3"
+!turn
+?! Hero's turn
+!action gob wave
+?? gob waves
+!turn next
+?? Round 3
+!assert "current_id() == 'hero' and round_number() == 3"
+!eval "turn_reset(quiet=True)"
+?? reset for round 4
+!assert "entity[hero].ends == 2 and round_number() == 4"
+!ent set_var hero actions.wave.tags taunt
+!ent set_var gob actions.parry.reacts_to taunt
+!ent set_var gob actions.parry.reacts_on any
+!ent set_var gob actions.parry.before "pass"
+!ent set_var gob actions.parry.condition true
+!turn next
+!action hero wave
+!turn reset
+?? A reaction window is open
+!react skip
+!eval "turn_reset('yes')"
+?? quiet is True or False
+!system set default turn_mode team
+!turn next
+!turn reset
+?? Turns reset
+!assert "current_team() == None and len(side_units()) == 0"
+!turn next
+!assert "current_team() == 'blue'"
+!system set default turn_mode atb
+!turn next
+!turn reset
+?? no unit's charge bar
+!gpassive add bars event:turns_reset "entity[hero].atb_charge = 0\nentity[gob].atb_charge = 0"
+!turn next
+!turn reset
+?! no unit's charge bar
+HARNESS-ALLOWS-ERRORS
+
+Expected: In round 2 with an extra turn queued for the gob, `!turn reset` ends the hero's turn (its on_turn_end passive counts a second end), clears the queue, fires `turns_reset` (its passive names round 3) and leaves the match idle: no one's turn, and under actions_need_own_turn the gob may act. `!turn next` opens round 3 at the top of the order. turn_reset(quiet=True) resets again without the turn-end effects (the count stays 2), round 4 next. A reset while a reaction window waits is refused, as is a quiet= that isn't a bool. Under team turns a reset leaves no side holding the turn, and `!turn next` starts blue's. Under ATB a reset that moves no charge bar ends with a ⚠️; once an `event:turns_reset` passive sets the bars it doesn't.
+
+SCENARIO 1455 — Lifetimes on their own clock: expires_when on a zone and a tile, a zone counting on its owner's turns, a lost owner falling back to lifetime_when (#644, user picks)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new lw Life 10 8
+!match use lw
+!ent add mage Mage 20 1 1 15
+!ent set_vars mage footprint_w=2 footprint_h=2
+!ent add gob Gob 10 8 6 9
+!zone def new wall
+!zone place wall 5 3 owner=mage
+!zone set wall expires_in 1
+!zone set wall expires_when owner_turn_end
+!zone place wall 5 5 name=fog
+!zone set fog expires_in 2
+!zone set fog expires_when turn_end
+!tile set 9 1 expires_in 1
+!tile set 9 1 expires_when turn_start
+!turn next
+!assert "zone_exists('wall') and zone_get('fog', 'expires_in') == 2 and not tile_has(9, 1, 'expires_in')"
+!turn next
+!assert "not zone_exists('wall') and zone_get('fog', 'expires_in') == 1"
+!turn next
+!assert "not zone_exists('fog')"
+!zone place wall 5 3 name=w2 owner=gob
+!zone set w2 expires_in 2
+!zone set w2 expires_when owner_turn_end
+!turn next
+!assert "zone_get('w2', 'expires_in') == 2"
+!turn next
+!assert "zone_get('w2', 'expires_in') == 1"
+!ent remove gob
+!system set default zone_owner_lost clear
+!zone place wall 6 3 name=w3 owner=mage
+!zone set w3 expires_in 3
+!zone set w3 expires_when owner_turn_start
+!zone set w3 expires_when someday
+?? takes round_end
+!tile set 9 2 expires_when owner_turn_end
+?? a tile has no owner
+!assert "zone_owner('w2') == None"
+!turn next
+!assert "not zone_exists('w2') and zone_get('w3', 'expires_in') == 2"
+!turn next
+!assert "zone_get('w3', 'expires_in') == 1"
+HARNESS-ALLOWS-ERRORS
+
+Expected: The 2x2 mage's wall counts on its owner's turns (owner_turn_end): placed during no turn with 1, it ends as the mage's first turn ends (the gob's turn start doesn't count it), while the fog counts down at every turn end and the tile at every turn start, each on its own clock whatever lifetime_when (round_end) says: the tile is gone at the mage's first turn start, the fog at the second turn end. A wall owned by the gob counts only on the gob's turns (the mage's turn end leaves it). Once the gob is gone (zone_owner_lost clear) the zone has no owner and counts on the lifetime_when rule: round 3's end takes it from 1 to 0. A wall counting on owner_turn_start counts at each of the mage's turn starts. A word expires_when doesn't take is refused, and a tile refuses the owner words.

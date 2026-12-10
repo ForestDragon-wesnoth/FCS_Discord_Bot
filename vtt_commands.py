@@ -2300,7 +2300,8 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
 # Subcommands of a command registered without undo snapshots that change
 # the match and take a command snapshot of their own.
 _SNAPSHOT_SUBS = frozenset({("turn", "set"), ("turn", "grant"),
-                            ("turn", "roll"), ("turn", "done")})
+                            ("turn", "roll"), ("turn", "done"),
+                            ("turn", "reset")})
 
 # Commands that only read the match (no undo snapshot either): the journal
 # doesn't serialize it around them.
@@ -19248,6 +19249,16 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send("\n".join(lines))
     if sub == "grant":
         return await ctx.send(_turn_grant(ctx, m, args[1:]))
+    if sub == "reset":
+        # #632: end the battle's turns; the match idles until `!turn next`.
+        _check_tail(args, 2, ("quiet",), "!turn reset [quiet]")
+        quiet = len(args) > 1 and str(args[1]).lower() == "quiet"
+        log = m.reset_turns(quiet=quiet)
+        return await ctx.send("\n".join(
+            log + [f"⏹ Turns reset: no turn is under way and every unit may "
+                   f"act. `!turn next` "
+                   + ("starts the next turn." if m.rules.get("turn_mode")
+                      == "atb" else f"opens round {m.round_number}.")]))
     if sub == "done":
         # Team turns: a unit is done for the side's turn (or no longer).
         if len(args) < 2:
@@ -19453,6 +19464,21 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
 
 
 #annonate subcommands next to the command itself:
+registry.annotate_sub(
+    "turn", "reset",
+    usage="!turn reset [quiet]",
+    desc=("End the battle's turns (#632): the turn under way ends (its "
+          "turn-end effects run unless `quiet`), and who acted this round, "
+          "queued extra turns, the side state and any end_turn() request "
+          "are cleared. The match then idles: no turn is current and every "
+          "unit may act (actions_need_own_turn included), as before a "
+          "match's first turn. `!turn next` opens the next round; the "
+          "round number keeps counting. A `turns_reset` event goes out "
+          "(payload `round`, `quiet`): under ATB reset the charge bars in "
+          "an `event:turns_reset` passive (a ⚠️ says when no bar moved). "
+          "Refused while a reaction window is open. turn_reset() does it "
+          "from a formula."),
+)
 registry.annotate_sub(
     "turn", "done",
     usage="!turn done <id> [off]",
@@ -20497,7 +20523,8 @@ def _map_cell(ctx: ReplyContext, m, args: List[str], mp: "Map") -> str:
 _PREVIEW_USAGE = (
     "`!map preview burst <x> <y>|<eid> <r> [metric]` | "
     "`burst from=<eid> <r> [metric]` | "
-    "`cone <x> <y>|<eid> <dir> <length> [half_angle]` | "
+    "`cone <x> <y>|<eid> <dir> <length> [half_angle] [end=round|flat] "
+    "[origin=cell|edge] [metric=<m>] [from=<eid>]` | "
     "`line <x1> <y1>|<eid> <x2> <y2>|<eid>` | `rect <x1> <y1> <x2> <y2>` "
     "[color=<r,g,b|#rrggbb>] [opacity=<0-100>]")
 
@@ -20583,7 +20610,8 @@ def _body_burst_cells(ctx, m, token: str, r: Any, metric: str,
 
 
 def _preview_cells(ctx, m, toks: List[str],
-                   mp: "Map", origin: Optional[str] = None
+                   mp: "Map", origin: Optional[str] = None,
+                   cone_kv: Optional[Dict[str, str]] = None
                    ) -> Tuple[str, List[Tuple[int, int]]]:
     """(description, cells) for a `!map preview` shape. Same geometry as the
     cells_in_* formula functions, bounded by formula_cell_limit, clipped to
@@ -20611,10 +20639,13 @@ def _preview_cells(ctx, m, toks: List[str],
             raise VTTError(f"Unexpected `{' '.join(toks[maxn:])}` — usage: "
                            f"{_PREVIEW_USAGE}")
 
-    if origin is not None and shape != "burst":
+    if origin is not None and shape not in ("burst", "cone"):
         raise VTTError("`from=<eid>` measures a burst from a unit's whole "
-                       "body; the other shapes take a cell or a unit's id "
-                       "as their point.")
+                       "body and names a cone's caster; the other shapes "
+                       "take a cell or a unit's id as their point.")
+    if cone_kv and shape != "cone":
+        raise VTTError("`end=` / `origin=` / `metric=` shape a cone (#639); "
+                       "a burst takes its metric as a word.")
     if shape == "burst" and origin is not None:
         r = _preview_num(toks, 1, "the radius")
         metric = "square_radius"
@@ -20642,7 +20673,16 @@ def _preview_cells(ctx, m, toks: List[str],
         cells = _cells_in_burst(x, y, r, metric, limit=limit, bounds=bounds)
         desc = f"burst r{r} at ({x},{y}) [{metric}]"
     elif shape == "cone":
-        x, y, i = _preview_point(ctx, m, toks, 1, "the origin", mp)
+        from logic import normalize_direction as _nd
+        if origin is not None and 1 < len(toks) <= 4 and (
+                _nd(toks[1]) is not None or _is_number_word(toks[1])):
+            # from=<eid> without a point: the cone starts at the caster's
+            # own area origin (#639), as `cone <eid> ...` would.
+            x, y, _n = _preview_point(ctx, m, [toks[0], origin], 1,
+                                      "the origin", mp)
+            i = 1
+        else:
+            x, y, i = _preview_point(ctx, m, toks, 1, "the origin", mp)
         if i >= len(toks):
             raise VTTError(f"`!map preview`: missing the direction. Usage: "
                            f"{_PREVIEW_USAGE}")
@@ -20653,13 +20693,14 @@ def _preview_cells(ctx, m, toks: List[str],
             from logic import normalize_direction
             direction = normalize_direction(direction) or direction
         length = _preview_num(toks, i + 1, "the length")
-        half = _preview_num(toks, i + 2, "the half-angle") if i + 2 < len(toks) else 45
+        half = (_preview_num(toks, i + 2, "the half-angle")
+                if i + 2 < len(toks) else None)
         done(i, i + 3)
-        # The unit on the origin and its body stay out, as cells_in_cone
-        # leaves them (L114).
-        cells = _cells_in_cone(x, y, direction, length, half, limit=limit,
-                               bounds=bounds,
-                               body=m.cone_source_cells(mp, x, y)[0])
+        # The cone's source body (the unit on the origin, or from=) stays
+        # out, as cells_in_cone leaves it (L114); its shape follows the
+        # cone rules unless end= / origin= / metric= say (#639).
+        cells = _cone_cells_cmd(ctx, m, mp, x, y, direction, length, half,
+                                cone_kv or {}, origin, limit, bounds)
         desc = f"cone {toks[i]} length {length} from ({x},{y})"
     elif shape == "line":
         x1, y1, i = _preview_point(ctx, m, toks, 1, "the start", mp)
@@ -20683,6 +20724,38 @@ def _preview_cells(ctx, m, toks: List[str],
     return desc, sorted({(cx, cy) for (cx, cy) in cells if mp.in_bounds(cx, cy)})
 
 
+def _is_number_word(w: str) -> bool:
+    try:
+        float(w)
+        return True
+    except ValueError:
+        return False
+
+
+def _cone_cells_cmd(ctx, m, mp: "Map", x: int, y: int, direction: Any,
+                    length: Any, half: Any, kv: Dict[str, str],
+                    caster: Optional[str], limit: int, bounds: Any) -> list:
+    """The cells of a cone a command draws (`!map preview cone`,
+    `!reveal_fog cone`): the cells_in_cone geometry with the cone rules'
+    defaults and end= / origin= / metric= / from= (#639)."""
+    from formula import _cells_in_cone, FormulaError
+    end = kv.get("end", m.rules.get("cone_end", "round")).lower()
+    org = kv.get("origin", m.rules.get("cone_origin", "cell")).lower()
+    metric = kv.get("metric", "euclidean").lower()
+    if half is None:
+        half = m.rules.get("cone_half_angle", 45)
+    cid = None
+    if caster is not None:
+        cid = _resolve_eid(m, caster)
+    cells, _ids, rect = m.cone_source(mp, x, y, cid)
+    try:
+        return _cells_in_cone(x, y, direction, length, half, end=end,
+                              origin=org, metric=metric, limit=limit,
+                              bounds=bounds, body=cells, body_rect=rect)
+    except FormulaError as ex:
+        raise VTTError(str(ex).replace("cells_in_cone(...): ", ""))
+
+
 async def _map_preview(ctx, m, args: List[str], mp: "Map"):
     """`!map preview <shape> ...`: show the cells an area shape covers,
     without doing anything. ASCII marks the covered cells that aren't
@@ -20693,11 +20766,14 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
     the channel can't see reads as missing) and aren't listed."""
     opts = [a for a in args if "=" in a]
     toks = [a for a in args if "=" not in a]
-    _check_options(opts, {"color", "opacity", "from"}, "map preview")
+    _check_options(opts, {"color", "opacity", "from", "end", "origin",
+                          "metric"}, "map preview")
     kv = {a.split("=", 1)[0].lower(): a.split("=", 1)[1] for a in opts}
     origin = kv.pop("from", None)
+    cone_kv = {k: kv.pop(k) for k in ("end", "origin", "metric") if k in kv}
     rgb, opacity = _mark_style(m, kv)
-    desc, cells = _preview_cells(ctx, m, toks, mp, origin=origin)
+    desc, cells = _preview_cells(ctx, m, toks, mp, origin=origin,
+                                 cone_kv=cone_kv)
     pov = _view_pov(ctx, m, [])
     area = set(cells)
     inside = []
@@ -24444,6 +24520,7 @@ async def dist_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     "reveal_fog",
     usage=("!reveal_fog <team> <all | at <x> <y> <r> | rect <x1> <y1> <x2> <y2> "
            "| around <eid> <r> | cone <x> <y> <dir> <length> [half_angle] "
+           "[end=<round|flat>] [origin=<cell|edge>] [metric=<m>] [from=<eid>] "
            "| line <x1> <y1> <x2> <y2> | clear> [turns=N] [map=<map>] "
            "| !reveal_fog list"),
     desc=(
@@ -24503,9 +24580,17 @@ async def reveal_fog_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # are the form's positional args.
     duration: Optional[int] = None
     rest: List[str] = []
-    _check_options(args[2:], {"turns"}, "!reveal_fog")
+    _check_options(args[2:], {"turns", "end", "origin", "metric", "from"},
+                   "!reveal_fog")
+    cone_kv: Dict[str, str] = {}
     for t in args[2:]:
-        if t.lower().startswith("turns="):
+        k0 = t.split("=", 1)[0].lower() if "=" in t else ""
+        if k0 in ("end", "origin", "metric", "from"):
+            if form != "cone":
+                return await ctx.send(
+                    f"❌ `{k0}=` shapes a cone (#639); `{form}` takes none.")
+            cone_kv[k0] = t.split("=", 1)[1]
+        elif t.lower().startswith("turns="):
             try:
                 duration = int(t[6:])
             except ValueError:
@@ -24549,11 +24634,18 @@ async def reveal_fog_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if form == "cone":
                 # cone <x> <y> <dir> <length> [half_angle]
                 cx, cy, ln = int(rest[0]), int(rest[1]), int(rest[3])
-                half = int(rest[4]) if len(rest) > 4 else 45
+                half = float(rest[4]) if len(rest) > 4 else None
                 if len(rest) > 5:
                     raise IndexError
-                got = _cells_in_cone(cx, cy, rest[2], ln, half, limit=limit,
-                                     bounds=grid)
+                direction: Any = rest[2]
+                try:
+                    direction = float(direction)
+                except ValueError:
+                    from logic import normalize_direction
+                    direction = normalize_direction(direction) or direction
+                caster = cone_kv.pop("from", None)
+                got = _cone_cells_cmd(ctx, m, mp, cx, cy, direction, ln,
+                                      half, cone_kv, caster, limit, grid)
             else:
                 # line <x1> <y1> <x2> <y2>
                 if len(rest) != 4:

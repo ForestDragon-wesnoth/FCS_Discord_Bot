@@ -4502,6 +4502,39 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "hit_location."
         ),
     },
+    "cone_end": {
+        "default": "round",
+        "schema": {"type": "str", "choices": ["round", "flat"]},
+        "desc": (
+            "How a cone ends when a call doesn't say (#639; end= on "
+            "cells_in_cone / entities_in_cone, `!map preview cone`, "
+            "`!reveal_fog cone`). round (default): a cell within the "
+            "length of the origin (metric=, euclidean by default). flat: "
+            "a cell at most the length along the centreline, so the cone "
+            "is a triangle (5e's cone: flat, cone_half_angle 26.57, "
+            "cone_origin edge)."),
+    },
+    "cone_half_angle": {
+        "default": 45,
+        "schema": {"type": "number", "min": 0, "max": 180},
+        "desc": (
+            "Half a cone's width in degrees when a call doesn't give "
+            "half_angle (#639). 45 (default) is a 90° cone; 26.57 "
+            "(atan 1/2) a cone as wide as it is long at its end."),
+    },
+    "cone_origin": {
+        "default": "cell",
+        "schema": {"type": "str", "choices": ["cell", "edge"]},
+        "desc": (
+            "Where a cone starts when a call doesn't say (#639; origin= "
+            "on cells_in_cone / entities_in_cone, `!map preview cone`, "
+            "`!reveal_fog cone`). cell (default): the centre of the "
+            "origin cell. edge: where the centreline from the centre of "
+            "the source's body (the unit on the origin cell, or caster= / "
+            "from=) leaves the body, snapped to half cells, so a 2x2 "
+            "dragon's breath starts at its snout's edge; a free cell is "
+            "its own body."),
+    },
     "flanking_mode": {
         "default": "angle",
         "schema": {"type": "enum", "choices": ["angle", "line"]},
@@ -4791,7 +4824,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "zone_description_hidden_data": {
-        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
+        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, expires_when, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
         "schema": {"type": "str"},
         "desc": (
             "#526: a blacklist for a zone description's {data}: a path "
@@ -4809,7 +4842,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "tile_description_hidden_data": {
-        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
+        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, expires_when, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
         "schema": {"type": "str"},
         "desc": (
             "#526: a blacklist for a tile description's {data}, as "
@@ -10345,6 +10378,26 @@ ZONE_HOOK_NAMES: Set[str] = {
 # (lifetime_when, lifetime_tick_formula) and naming its successor.
 LIFETIME_KEY = "expires_in"
 LIFETIME_INTO_KEY = "expires_into"
+# #644: a zone's or tile's own countdown clock (its data), else the
+# lifetime_when rule; a zone may also count on its owner's turns.
+LIFETIME_WHEN_KEY = "expires_when"
+LIFETIME_RULE_WORDS = ("round_end", "round_start", "turn_end", "turn_start",
+                       "never")
+LIFETIME_OWNER_WORDS = ("owner_turn_start", "owner_turn_end")
+
+
+def checked_lifetime_when(path: Any, value: Any, zone: bool) -> None:
+    """Refuse an `expires_when` data value its countdown can't read (#644):
+    the lifetime_when words, plus owner_turn_start / owner_turn_end on a
+    zone (a tile has no owner)."""
+    if str(path) != LIFETIME_WHEN_KEY:
+        return
+    words = LIFETIME_RULE_WORDS + (LIFETIME_OWNER_WORDS if zone else ())
+    if value not in words:
+        raise VTTError(
+            f"`{LIFETIME_WHEN_KEY}` takes {', '.join(words)}"
+            + ("" if zone else " (a tile has no owner to count on)")
+            + f"; got {value!r}.")
 # A zone's owner (#358): a unit id, the default dealer of the packets its
 # hooks deal; zone_owner_lost decides what the zone does when it goes.
 ZONE_OWNER_KEY = "owner"
@@ -16149,6 +16202,7 @@ class Map:
         check_store_path(path, "tile path")
         value = checked_facing_data(path, value)
         checked_glyph_write(path, value, f"tile ({x},{y})")
+        checked_lifetime_when(path, value, zone=False)
         # Checked before any container on the path is made: a refused
         # value left an empty `{}` tile behind (L35).
         owned = _own_value(value)
@@ -16466,6 +16520,7 @@ class Map:
     def zone_set_path(self, name: str, path: str, value: Any,
                       *, create: bool = True) -> None:
         check_store_path(path, "zone path")
+        checked_lifetime_when(path, value, zone=True)
         owned = _own_value(value)
         z = self.zones.get(name)
         if z is None:
@@ -20136,26 +20191,36 @@ class Match:
         return mp, renamed
 
     # ---- nested maps (map vehicles, `!map attach`) ------------------------
-    def cone_source_cells(self, mp: Optional["Map"], x: int, y: int
-                          ) -> Tuple[set, set]:
-        """(cells, ids) of the body standing on (x, y) of `mp`: the unit
-        covering the cell (cell_occupant), its body root and every part
-        of that body on the map. A cone from the cell leaves these out
-        (L114, user call); ((), ()) on a free cell."""
+    def cone_source(self, mp: Optional["Map"], x: int, y: int,
+                    caster: Optional[str] = None
+                    ) -> Tuple[set, set, Optional[Tuple[int, int, int, int]]]:
+        """(cells, ids, rect) of a cone's source (#639): the body standing
+        on (x, y), or the body of the unit `caster` names (its root and
+        the root's parts on `mp`). `rect` is the root's footprint
+        (anchor x, anchor y, width, height), the body an edge origin is
+        measured on; None without a source."""
         mp = mp or self.get_map()
-        occ = self.cell_occupant(x, y, mp=mp)
-        if occ is None:
-            return set(), set()
-        root = self.body_root(self.entities[occ])
-        units = [root] + self.entity_part_subtree(root.id)
+        if caster is None:
+            occ = self.cell_occupant(x, y, mp=mp)
+            if occ is None:
+                return set(), set(), None
+            root = self.body_root(self.entities[occ])
+        else:
+            if caster not in self.entities:
+                raise VTTError(f"Entity '{caster}' not found.")
+            root = self.body_root(self.entities[caster])
+            if root.map != mp.name:
+                raise VTTError(f"`{caster}` stands on map `{root.map}`, "
+                               f"not on `{mp.name}`.")
         cells: set = set()
         ids: set = set()
-        for u in units:
+        for u in [root] + self.entity_part_subtree(root.id):
             if u.map != mp.name:
                 continue
             ids.add(u.id)
             cells.update((int(c[0]), int(c[1])) for c in self.entity_cells(u))
-        return cells, ids
+        w, h = self.entity_footprint(root)
+        return cells, ids, (int(root.x), int(root.y), int(w), int(h))
 
     def body_root(self, e: "Entity") -> "Entity":
         """The root body `e` belongs to (itself when not a part); a walk
@@ -27461,7 +27526,8 @@ class Match:
         the turn's unit is its body (a body part acts on its body's turn)
         or its vehicle, or rides it (a vehicle acts on its riders'
         turns)."""
-        if self.turns_elapsed == 0:
+        if self.turns_elapsed == 0 or not self.round_started:
+            # Before the first turn, or idle after `!turn reset` (#632).
             return True
         # The acting unit left mid-turn: the pointer names its successor,
         # whose turn hasn't begun (no turn-start hooks, ticks or skip
@@ -28095,6 +28161,81 @@ class Match:
             state = "its side's turn is still to come this round"
         lines.append(f"- This round: {state}.")
         return lines
+
+    def reset_turns(self, quiet: bool = False) -> List[str]:
+        """`!turn reset` / turn_reset() (#632, user design): end the turn
+        under way (its turn-end effects unless `quiet`), then clear the
+        turn state (who acted this round, queued extra turns, the side
+        state, a closing round, an end_turn() request, a side_auto_end
+        stall) and leave the match idle: no turn is current and every
+        unit may act (actions_need_own_turn reads it as before the first
+        turn). The next `!turn next` opens a new round; the round number
+        keeps counting (user call) and turns_elapsed doesn't move. A
+        `turns_reset` event goes out on the bus (payload `round`,
+        `quiet`); under ATB the bars are that handler's (user call), and a
+        reset that leaves every bar as it was ends with a ⚠️. Refused
+        while a reaction window is open."""
+        if self.reaction_stack or self.reaction_queue:
+            raise VTTError("A reaction window is open: resolve or cancel the "
+                           "pending action (`!react`) before resetting the "
+                           "turns.")
+        log: List[str] = []
+        atb = self.rules.get("turn_mode") == "atb"
+        started = self.round_started
+        if started and not quiet:
+            if self.extra_turn is not None:
+                self._end_extra_turn(log)
+            elif self._team_turns():
+                if self.side_key:
+                    self._end_side(log)
+                if self.suspended_side:
+                    self._resume_side(log)
+                    self._end_side(log)
+            elif (not self.turn_vacated
+                    and 0 <= self.active_index < len(self.turn_order)):
+                cur = self.turn_order[self.active_index]
+                if cur in self.entities:
+                    log.extend(self._atb_turn_phase(
+                        cur, "turn_end",
+                        act=not (atb and self._atb_last_skipped)))
+        if started and not atb:
+            self.round_number += 1
+        self.round_started = False
+        self.round_acted = []
+        self.round_closing = False
+        self.extra_turns = []
+        self.extra_turn = None
+        self.turn_vacated = None
+        self.end_turn_pending = False
+        self.side_auto_end_stalled = None
+        self.side_key = ""
+        self.side_units = []
+        self.side_skipped = []
+        self.side_done = []
+        self.suspended_side = {}
+        self.extra_side = ""
+        self.round_sides = []
+        self.round_side_order = []
+        self._atb_last_skipped = False
+        self.active_index = 0
+        self._rebuild_turn_order(full=True)
+        self.active_index = 0
+        if self._team_turns():
+            self.round_side_order = self._side_order()
+        bar = str(self.rules.get("atb_charge_var", "atb_charge"))
+        before = ({u: jcopy(e.vars.get(bar)) for u, e in self.entities.items()}
+                  if atb else {})
+        log.extend(self.emit_event(
+            "turns_reset", {"round": self.round_number, "quiet": bool(quiet)}))
+        if atb and self.turn_order and all(
+                same_value(e.vars.get(bar), before.get(u))
+                for u, e in self.entities.items() if u in before):
+            log.append(
+                f"⚠️ turn reset under ATB: no unit's charge bar (`{bar}`) "
+                f"changed, so the next turn goes to whoever was closest to "
+                f"acting. Reset the bars in an `event:turns_reset` passive "
+                f"if a new battle should start them afresh.")
+        return log
 
     def set_side(self, key: str) -> List[str]:
         """`!turn set <team|unit>` under turn_mode team: the turn under way
@@ -30184,7 +30325,31 @@ class Match:
         lifetime_tick_formula's value, then those at 0 or less expire
         (expire_zone / expire_tile), zones first, each map in order."""
         want = str(self.rules.get("lifetime_when", "round_end"))
-        if want == "never" or hook != "on_" + want:
+        rule_now = want != "never" and hook == "on_" + want
+        phase = hook[3:] if hook.startswith("on_") else hook
+        turn_units: Optional[set] = None
+
+        def _counts(data: Any, owner: Optional[str]) -> bool:
+            """Whether a thing whose data is `data` counts down at this
+            phase (#644): its own expires_when, else the rule; an
+            owner_turn_* clock counts on its owner's turns while the owner
+            is in play, else on the rule's clock."""
+            nonlocal turn_units
+            w = data.get(LIFETIME_WHEN_KEY) if isinstance(data, dict) \
+                else None
+            if w in LIFETIME_OWNER_WORDS:
+                if owner is None:
+                    return rule_now
+                if phase != w[len("owner_"):]:
+                    return False
+                if turn_units is None:
+                    turn_units = set(self.turn_units())
+                return owner in turn_units
+            if w in LIFETIME_RULE_WORDS:
+                return w != "never" and phase == w
+            return rule_now
+
+        if not rule_now and not self._lifetime_clocks_held():
             return []
         src = str(self.rules.get("lifetime_tick_formula")
                   or "expires_in - 1")
@@ -30222,11 +30387,13 @@ class Match:
             for name in sorted(mp.zones):
                 z = mp.zones.get(name)
                 data = z.get("data") if isinstance(z, dict) else None
-                if _lifetime_number(data) is not None:
+                if _lifetime_number(data) is not None and _counts(
+                        data, self.zone_owner(name)):
                     cands.append(("zone", mname, name))
             for c in sorted(c for c, rec in mp.hook_cells().items()
                             if rec[3]):
-                if _lifetime_number(mp.tiles.get(c)) is not None:
+                d = mp.tiles.get(c)
+                if _lifetime_number(d) is not None and _counts(d, None):
                     cands.append(("tile", mname, c))
         if step is None and cands:
             # L83: past the limit each countdown starts where the last one
@@ -30286,6 +30453,20 @@ class Match:
             else:
                 log.extend(self.expire_tile(key[0], key[1], mp))
         return log
+
+    def _lifetime_clocks_held(self) -> bool:
+        """Whether some zone or counting tile holds its own expires_when
+        (#644), so a phase other than the rule's may count something."""
+        for mp in self.maps.values():
+            for z in mp.zones.values():
+                data = z.get("data") if isinstance(z, dict) else None
+                if isinstance(data, dict) and LIFETIME_WHEN_KEY in data:
+                    return True
+            for c, rec in mp.hook_cells().items():
+                d = mp.tiles.get(c) if rec[3] else None
+                if isinstance(d, dict) and LIFETIME_WHEN_KEY in d:
+                    return True
+        return False
 
     def _lifetime_step(self, src: str, left: Any, extras: Dict[str, Any],
                        what: str, log: List[str]) -> Optional[Any]:

@@ -2327,6 +2327,19 @@ hardcodes**.
   turn (its unit done, `_side_auto_end_due`) and an extra side turn (its
   side all done), passing as `!turn next` would (user call, 1444).
   Team audit fixes: 1429-1432.
+- **Turn reset** (#632, user design, 1454): `!turn reset [quiet]` (an
+  undo step, `_SNAPSHOT_SUBS`) / `turn_reset(quiet=False)` (mutating)
+  through `Match.reset_turns`: the turn under way ends (turn-end effects
+  unless quiet; a side's, a suspended side's, an extra turn's), then
+  round_acted, extra turns, the side state, round_closing,
+  end_turn_pending, the side_auto_end stall and turn_vacated clear, the
+  order re-sorts fully and `round_started` goes False: the match idles
+  as before a first turn (`acts_on_turn` lets every unit act), and the
+  next `!turn next` opens the next round (round_number + 1, user call:
+  it keeps counting; turns_elapsed doesn't move). It emits
+  `turns_reset` (payload round, quiet); under ATB the bars are that
+  handler's (user call), and a reset that changed no unit's charge bar
+  ends with a ⚠️. Refused while a reaction window is open.
 - **`Match.turns_elapsed`**: serialized count of turn boundaries in both
   models (`_begin_turn`); `turns_elapsed()`; the clock for ATB-safe expiry
   (reveals record which clock they used) (566-567).
@@ -3708,12 +3721,22 @@ hardcodes**.
   the map, free and not blocking `mode`; on another map the located parts
   at their offsets too, as `move_to_map` carries them; a same-map move
   leaves them standing; #540) (1181, 1184-1185).
-  Cones (L114, user call, 1447): the body standing on the origin cell
-  (`Match.cone_source_cells`: the occupant's body root and its parts on
-  the map) is left out of `cells_in_cone`, `entities_in_cone` and `!map
-  preview cone`, so a multi-tile caster's cone from aoe_origin never lists
-  it; `include_origin=True` lists the origin cell and those cells and
-  units. Bursts and lines keep their source.
+  Cones (L114, #639, user calls, 1447, 1453): the cone's source body
+  (`Match.cone_source(mp, x, y, caster)`: the occupant of the origin
+  cell, or `caster=` / `from=<eid>`, its body root and parts on the map,
+  with the root's footprint rectangle) is left out of `cells_in_cone`,
+  `entities_in_cone`, `!map preview cone` and `!reveal_fog cone`, so a
+  multi-tile caster's cone never lists it; `include_origin=True` lists
+  the origin cell and those cells. Bursts and lines keep their source.
+  Shape options (formula keywords; `key=` on both commands, the
+  command's `from=` the caster): `end=round|flat` (a cell within the
+  length by `metric=`, euclidean by default, or at most the length along
+  the centreline: a triangle), `origin=cell|edge` (`formula.
+  cone_edge_origin`: where the centreline from the body's centre leaves
+  the body, snapped to half cells, user call), half_angle; unset, the
+  rules `cone_end`, `cone_half_angle`, `cone_origin` (formula wrapper
+  `_cone_call`, command helper `_cone_cells_cmd`). 5e's cone: flat,
+  26.57, edge. A cell centre is tested (#647 adds exact shares).
   Membership in an area = ANY covered cell. Every area search (burst,
   rect, cone, line, zone, `!find near:` / `within:`) leaves out glued
   parts and riders hidden in a vehicle (`formula._alive_at` /
@@ -4191,7 +4214,14 @@ and carried maps' handling; L71). Message and log conditionals nest
   (2000) zones and tiles per countdown, the rest keeping their count with
   a ⚠️ (X29: 40,000 tiles took 75 s a round end); the next countdown
   starts after the last one read (`Match.lifetime_cursor`, saved, L83),
-  so every lifetime comes round.
+  so every lifetime comes round. `expires_when` (#644, user picks,
+  1455; `LIFETIME_WHEN_KEY`, copied in like other data, checked at the
+  write by `checked_lifetime_when`) gives a zone or tile its own clock:
+  the lifetime_when words, and on a zone `owner_turn_start` /
+  `owner_turn_end` (counted when its owner is among `turn_units()`; an
+  owner lost reads the rule's clock). `tick_lifetimes` runs at every
+  time-hook moment while some zone or counting tile holds the field
+  (`_lifetime_clocks_held`).
 - **Zone owners** (#358, 1352): a zone's `owner` (`ZONE_OWNER_KEY`, a
   unit id, saved; `!zone owner <name> [<unit> | -]`, `owner=` on `!zone
   place` / `zone_place` / `zone_spawn`, `zone_set_owner` mutating,

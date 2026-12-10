@@ -2550,31 +2550,71 @@ _DIRECTION_ANGLES: Dict[str, float] = {
 }
 
 
+CONE_ENDS = ("round", "flat")
+CONE_ORIGINS = ("cell", "edge")
+
+
+def cone_edge_origin(rect: Tuple[int, int, int, int],
+                     center: float) -> Tuple[float, float]:
+    """#639: where a cone's centreline, drawn from the centre of the body
+    rectangle `rect` (anchor x, anchor y, width, height) along compass
+    bearing `center`, leaves the body: the cone's origin under
+    origin='edge'. Snapped to half cells (user call: halves only, so a
+    cell's edge midpoint or corner), in cell-centre coordinates."""
+    ax, ay, w, h = rect
+    cx = ax + (w - 1) / 2.0
+    cy = ay + (h - 1) / 2.0
+    rad = math.radians(center)
+    ux, uy = math.sin(rad), -math.cos(rad)
+    ts = []
+    if abs(ux) > 1e-12:
+        ts.append((w / 2.0) / abs(ux))
+    if abs(uy) > 1e-12:
+        ts.append((h / 2.0) / abs(uy))
+    t = min(ts) if ts else 0.0
+    return (round((cx + t * ux) * 2) / 2.0, round((cy + t * uy) * 2) / 2.0)
+
+
 def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
-                   half_angle: Any = 45, include_origin: Any = False, *,
-                   limit: int = _DEFAULT_CELL_LIMIT,
+                   half_angle: Any = None, include_origin: Any = False,
+                   end: Any = None, origin: Any = None, metric: Any = None,
+                   *, limit: int = _DEFAULT_CELL_LIMIT,
                    bounds: Optional[Tuple[int, int]] = None,
-                   body: Optional[set] = None) -> list:
-    """cells_in_cone(x, y, direction, length, half_angle=45,
-    include_origin=False): the cells inside a cone emanating from (x, y).
-    The unit standing on (x, y) is the cone's source: every cell of its
-    body (parts included) is left out, so a multi-tile caster's cone from
-    aoe_origin never lists the caster. include_origin=True lists the
-    origin cell and the source's cells too (a breath that also burns the
-    tile it is breathed from).
+                   body: Optional[set] = None,
+                   body_rect: Optional[Tuple[int, int, int, int]] = None,
+                   caster: Any = None) -> list:
+    """cells_in_cone(x, y, direction, length, half_angle=None,
+    include_origin=False, end=None, origin=None, metric=None, caster=None):
+    the cells inside a cone emanating from (x, y). The unit standing on
+    (x, y) (or the unit caster= names) is the cone's source: every cell
+    of its body (parts included) is left out, so a multi-tile caster's
+    cone never lists the caster. include_origin=True lists the origin
+    cell and the source's cells too (a breath that also burns the tile it
+    is breathed from).
 
     direction   a named direction ("up", "up_right", ...) OR a compass
                 angle in degrees (0=up, clockwise) giving the cone's
                 centerline.
-    length      the cone's reach in cells (euclidean). The origin (x,y)
-                itself is included only with include_origin=True.
-    half_angle  half the cone's angular width in degrees (default 45, so
-                a 90°-wide cone). A cell is in the cone if its angular
-                offset from the centerline is <= half_angle.
+    length      the cone's reach in cells.
+    half_angle  half the cone's angular width in degrees (default the
+                cone_half_angle rule, 45: a 90°-wide cone). A cell is in
+                the cone if its angular offset from the centerline is
+                <= half_angle.
+    end         'round' (a cell within `length` of the origin, by
+                `metric`) or 'flat' (a cell at most `length` along the
+                centerline: a triangle, 5e's cone); default the cone_end
+                rule.
+    origin      'cell' (the centre of (x, y)) or 'edge' (where the
+                centerline from the source body's centre leaves the body,
+                snapped to half cells; a free cell is its own body);
+                default the cone_origin rule.
+    metric      round ends: euclidean (default), square_radius,
+                manhattan.
+    caster      a unit whose body is the cone's source (left out, and the
+                body an edge origin is measured on) in place of the unit
+                standing on (x, y).
 
-    Returns a list of (cx, cy) tuples sorted in (x, y) order. Reuses
-    angle()/distance() internally so the cone respects the same compass
-    conventions as the rest of the engine."""
+    Returns a list of [cx, cy] cells sorted in (x, y) order."""
     cx0 = _coord_int(x, "cells_in_cone", "x")
     cy0 = _coord_int(y, "cells_in_cone", "y")
     if isinstance(direction, str):
@@ -2592,44 +2632,82 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
             f"cells_in_cone(...): direction must be a named direction or "
             f"a number, got {type(direction).__name__}."
         )
-    if isinstance(length, bool) or not isinstance(length, (int, float)):
+    if isinstance(length, bool) or not isinstance(length, (int, float)) \
+            or not math.isfinite(length):
         raise FormulaError(
             f"cells_in_cone(...): length must be a number, got "
             f"{type(length).__name__}."
         )
-    if isinstance(half_angle, bool) or not isinstance(half_angle, (int, float)):
+    if half_angle is None:
+        half_angle = 45
+    if isinstance(half_angle, bool) or not isinstance(half_angle, (int, float)) \
+            or not math.isfinite(half_angle):
         raise FormulaError(
             f"cells_in_cone(...): half_angle must be a number, got "
             f"{type(half_angle).__name__}."
         )
-    li = int(math.floor(length))
-    xs, ys = _clip_range(cx0 - li, cx0 + li, cy0 - li, cy0 + li, bounds)
-    _cell_budget(len(xs) * len(ys), "cells_in_cone", limit)
-    out = []
-    for cx in xs:
-        for cy in ys:
-            if cx == cx0 and cy == cy0:
-                continue  # exclude the origin
-            if _distance(cx0, cy0, cx, cy, "euclidean_distance") > length:
-                continue
-            # Unrounded (L113: a bearing rounded to a whole degree made a
-            # 26.565 deg cone a 3-cell line); a cell on the edge counts.
-            a = _angle(cx0, cy0, cx, cy, as_int=False)
-            diff = abs(a - center) % 360.0
-            if diff > 180.0:
-                diff = 360.0 - diff
-            if diff <= half_angle + 1e-9:
-                out.append((cx, cy))
+    end = "round" if end is None else end
+    if end not in CONE_ENDS:
+        raise FormulaError(f"cells_in_cone(...): end= takes "
+                           f"{' or '.join(CONE_ENDS)}, got {end!r}.")
+    origin = "cell" if origin is None else origin
+    if origin not in CONE_ORIGINS:
+        raise FormulaError(f"cells_in_cone(...): origin= takes "
+                           f"{' or '.join(CONE_ORIGINS)}, got {origin!r}.")
+    metric = "euclidean" if metric is None else metric
+    if not isinstance(metric, str) or metric not in _DISTANCE_MODES:
+        allowed = ", ".join(sorted(set(_DISTANCE_MODES)))
+        raise FormulaError(f"cells_in_cone(...): metric= takes one of "
+                           f"{allowed}, got {metric!r}.")
     if not isinstance(include_origin, bool):
         raise FormulaError(
             "cells_in_cone(...): include_origin must be True or False.")
+    if origin == "edge":
+        ox, oy = cone_edge_origin(body_rect or (cx0, cy0, 1, 1), center)
+    else:
+        ox, oy = float(cx0), float(cy0)
+    rad = math.radians(center)
+    ux, uy = math.sin(rad), -math.cos(rad)
+    reach = int(math.floor(length)) + 1
+    xs, ys = _clip_range(int(math.floor(ox)) - reach,
+                         int(math.ceil(ox)) + reach,
+                         int(math.floor(oy)) - reach,
+                         int(math.ceil(oy)) + reach, bounds)
+    _cell_budget(len(xs) * len(ys), "cells_in_cone", limit)
+    eps = 1e-9
+    out = []
+    for cx in xs:
+        for cy in ys:
+            dx, dy = cx - ox, cy - oy
+            if abs(dx) < eps and abs(dy) < eps:
+                continue  # the origin cell itself
+            if end == "flat":
+                if dx * ux + dy * uy > length + eps:
+                    continue
+            else:
+                if metric.startswith("square_radius"):
+                    d = max(abs(dx), abs(dy))
+                elif metric.startswith("manhattan"):
+                    d = abs(dx) + abs(dy)
+                else:
+                    d = math.hypot(dx, dy)
+                if d > length + eps:
+                    continue
+            # Unrounded (L113: a bearing rounded to a whole degree made a
+            # 26.565 deg cone a 3-cell line); a cell on the edge counts.
+            a = math.degrees(math.atan2(dx, -dy)) % 360.0
+            diff = abs(a - center) % 360.0
+            if diff > 180.0:
+                diff = 360.0 - diff
+            if diff <= half_angle + eps:
+                out.append((cx, cy))
     src = set(body or ()) | {(cx0, cy0)}
     if include_origin:
         if bounds is not None:
             w, h = bounds[0], bounds[1]
             src = {(a, b) for a, b in src if 1 <= a <= w and 1 <= b <= h}
         out = sorted(set(out) | src)
-    elif body:
+    else:
         out = [c for c in out if c not in src]
     return _drop_voids(out, bounds)
 
@@ -4087,7 +4165,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     "actions_used", "actions_used_list", "actions_used_add",
     "actions_used_remove", "count_use",
     "action_get", "action_set", "action_var_path",
-    "end_turn",
+    "end_turn", "turn_reset",
     # A passive's own data (#10).
     "passive_get", "passive_set",
     # The damage pipeline (#25, damage.py): packets through the steps, the
@@ -4239,7 +4317,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "corpse_var_set", "corpse_var_del", "corpse_move",
     # #307 / #22 / #391: the use log, an action's data, the turn pass.
     "actions_used_add", "actions_used_remove", "count_use", "action_set",
-    "end_turn", "passive_set",
+    "end_turn", "turn_reset", "passive_set",
     # The forecasts run the GM's steps (rolled back after), and the step_
     # helpers only work inside a step.
     "deal_damage", "heal", "damage_forecast", "healing_forecast",
@@ -6408,17 +6486,47 @@ class FormulaEngine:
             gm = _cur_map()
             return (gm.grid_width, gm.grid_height, gm.voids)
 
-        def _cone_body(a: tuple) -> Optional[set]:
-            """The cells of the body standing on a cone's origin (L114),
-            read from the call's first two arguments; None when they
-            aren't a cell (cells_in_cone refuses them)."""
-            if self._match is None or len(a) < 2:
-                return None
-            try:
-                ox, oy = int(a[0]), int(a[1])
-            except (TypeError, ValueError):
-                return None
-            return self._match.cone_source_cells(_cur_map(), ox, oy)[0]
+        _CONE_ARGS = ("x", "y", "direction", "length", "half_angle",
+                      "include_origin", "end", "origin", "metric")
+
+        def _cone_call(fn: Any, fname: str, a: tuple, k: dict) -> Any:
+            """cells_in_cone / entities_in_cone with the source body
+            (L114: the unit standing on the origin, or caster=; #639) and
+            the rule defaults (cone_half_angle, cone_end, cone_origin)."""
+            if len(a) > len(_CONE_ARGS):
+                raise FormulaError(f"{fname}(...) takes at most "
+                                   f"{len(_CONE_ARGS)} plain arguments.")
+            kw = dict(zip(_CONE_ARGS, a))
+            for n, v in k.items():
+                if n in kw:
+                    raise FormulaError(f"{fname}(...): {n} given twice.")
+                kw[n] = v
+            caster = kw.pop("caster", None)
+            m_ = self._match
+            if m_ is not None:
+                rules = m_.rules
+                for n, rule, dflt in (("half_angle", "cone_half_angle", 45),
+                                      ("end", "cone_end", "round"),
+                                      ("origin", "cone_origin", "cell")):
+                    if kw.get(n) is None:
+                        kw[n] = rules.get(rule, dflt)
+                try:
+                    ox, oy = int(kw.get("x")), int(kw.get("y"))
+                except (TypeError, ValueError):
+                    ox = oy = None
+                if ox is not None:
+                    if caster is not None and not isinstance(caster, str):
+                        raise FormulaError(f"{fname}(...): caster= takes a "
+                                           f"unit id.")
+                    try:
+                        cells, _ids, rect = m_.cone_source(
+                            _cur_map(), ox, oy,
+                            _eid(caster) if caster is not None else None)
+                    except VTTError as ex:
+                        raise FormulaError(f"{fname}(...): caster=: {ex}")
+                    kw["body"] = cells
+                    kw["body_rect"] = rect
+            return fn(**kw)
         # The namespace is the formula's globals AND locals: one dict, so
         # a lambda body (#174) resolves names (`__read`, locals, a !func's
         # parameters) where its formula does; with separate globals a nested
@@ -6495,7 +6603,7 @@ class FormulaEngine:
             # y slots and !help function shows its parameters.)
             "cells_in_burst": _wrapping(_cells_in_burst, lambda *a, **k: _cells_in_burst(*a, limit=cell_limit, bounds=_grid(), **k)),
             "cells_in_line": _wrapping(_cells_in_line, lambda *a, **k: _cells_in_line(*a, limit=cell_limit, bounds=_grid(), **k)),
-            "cells_in_cone": _wrapping(_cells_in_cone, lambda *a, **k: _cells_in_cone(*a, limit=cell_limit, bounds=_grid(), body=_cone_body(a), **k)),
+            "cells_in_cone": _wrapping(_cells_in_cone, lambda *a, **k: _cone_call(lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(), **k2), "cells_in_cone", a, k)),
             "cells_in_rect": _wrapping(_cells_in_rect, lambda *a, **k: _cells_in_rect(*a, limit=cell_limit, bounds=_grid(), **k)),
             "range": lambda *a: _charge(_range(*a, limit=size_limit),
                                         "range"),
@@ -12529,6 +12637,25 @@ class FormulaEngine:
             return True
         ns["end_turn"] = _end_turn
 
+        def _turn_reset(quiet: Any = False) -> bool:
+            """turn_reset(quiet=False): end the battle's turns, as `!turn
+            reset` (#632): the turn under way ends (its turn-end effects
+            unless quiet=True), who acted this round, queued extra turns,
+            the side state and an end_turn() request are cleared, and the
+            match idles (no turn current, every unit may act) until the
+            next `!turn next` opens a new round; the round number keeps
+            counting. Fires the `turns_reset` event. Refused while a
+            reaction window is open. Returns True."""
+            if not isinstance(quiet, bool):
+                raise FormulaError("turn_reset(quiet=...): quiet is True or "
+                                   "False.")
+            try:
+                match.surface_log(match.reset_turns(quiet=quiet))
+            except VTTError as ex:
+                raise FormulaError(f"turn_reset: {ex}")
+            return True
+        ns["turn_reset"] = _turn_reset
+
         def _passive_where(owner: Any, pid: Any, fn: str):
             """(place, passive id) of the passive `pid` of `owner`: a unit
             id (its own passive, else one it holds in a status or an item),
@@ -13480,17 +13607,23 @@ class FormulaEngine:
             return match.raycast(vid, cx1, cy1, cx2, cy2, _view_map(vid))
 
         def _entities_in_cone(x: Any, y: Any, direction: Any, length: Any,
-                              half_angle: Any = 45,
-                              include_origin: Any = False) -> list:
-            """entities_in_cone(x, y, direction, length, half_angle=45,
-            include_origin=False): alive entity ids inside the cone (see
-            cells_in_cone), sorted by (distance from origin, id). The unit
-            standing on (x, y) and its body are left out unless
-            include_origin=True."""
-            cells = set(_cells_in_cone(x, y, direction, length, half_angle,
-                                       include_origin, limit=cell_limit,
-                                       bounds=_grid(),
-                                       body=_cone_body((x, y))))
+                              half_angle: Any = None,
+                              include_origin: Any = False, end: Any = None,
+                              origin: Any = None, metric: Any = None,
+                              caster: Any = None) -> list:
+            """entities_in_cone(x, y, direction, length, half_angle=None,
+            include_origin=False, end=None, origin=None, metric=None,
+            caster=None): alive entity ids inside the cone (see
+            cells_in_cone, whose options it takes), sorted by (distance
+            from origin, id). The cone's source body (the unit standing on
+            (x, y), or caster=) is left out unless include_origin=True."""
+            cells = set(_cone_call(
+                lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(),
+                                            **k2),
+                "entities_in_cone",
+                (x, y, direction, length, half_angle, include_origin, end,
+                 origin, metric),
+                {"caster": caster} if caster is not None else {}))
             cx0 = _coord_int(x, "entities_in_cone", "x")
             cy0 = _coord_int(y, "entities_in_cone", "y")
             # Order by NEAREST covered cell to the origin (so a large entity
