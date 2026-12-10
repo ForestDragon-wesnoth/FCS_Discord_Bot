@@ -396,7 +396,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import random
 
-from logic import store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
+from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
 
 
 class FormulaError(VTTError):
@@ -8745,6 +8745,18 @@ class FormulaEngine:
 
         def _end_read(eid: str, e: Any, path: str) -> Tuple[bool, Any]:
             if _is_store(e):
+                reader = _view_reader()
+                if reader is not None and e[0] == "zone":
+                    # V41: a zone store reads as zone_get does (#437),
+                    # without the paths the view's reader may not read.
+                    cur = match.reader_data(
+                        "zone", match.store_root("zone", e[1]), reader,
+                        match.zone_data_team(e[1]))
+                    for k in path.split(".") if path else []:
+                        if not isinstance(cur, dict) or k not in cur:
+                            return False, None
+                        cur = cur[k]
+                    return True, cur
                 return match.store_read(e[0], e[1], path)
             cur: Any = _end_root(eid, e)
             for k in path.split(".") if path else []:
@@ -9347,6 +9359,11 @@ class FormulaEngine:
             if not isinstance(path, str):
                 raise FormulaError("var_clear(eid, path): path must be a string.")
             eid, e = _var_end(eid_t, "var_clear")
+            if _is_store(e) and path.split(".")[0] == STORE_CLAMPS_KEY \
+                    and e[0] in ("team", "map"):
+                raise FormulaError(
+                    f"var_clear: `{STORE_CLAMPS_KEY}` holds the store's "
+                    f"clamps; edit them with `!clamp`.")
             found, cur = _end_read(eid, e, path)
             if not found:
                 return 0

@@ -55870,3 +55870,79 @@ Expected: a status aura held by the boss's head (a region part over the front co
 the boss turns from right to down (the front becomes the bottom row: the ring leaves (5,2) and takes (2,5)) and when
 `!part region` moves the head to the back (the top row: the ring takes (2,2) and leaves (2,5)). An aura clipped by a map shrink takes all 9 cells again once the map
 grows back. A red player sees one cell of the ring around the hidden blue spy: `!zone list` lists the zone without naming the spy, while the host's list does.
+
+SCENARIO 1438 — Pass 86 fixes: private zone data through the `zone:` store ends, death causes a view can't see (a tile, a dead actor's action), `!ent var_move` refused whole, an aura made while grants settle, a store's clamp table (V41, V42, L85, L86; a 2x2 captain)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ps PS 12 10
+!match use ps
+!ent add hero Hero 30 2 2 5
+!ent set_vars hero team=red fog_vision_radius=6
+!system set default private_zone_data secret
+!zone new chest
+!zone cell add chest 4 4
+!zone set chest gold 50
+!zone set chest secret.code 1234
+!zone set chest secret.gems 7
+!match fog on
+!match bind pov=red
+!as player pat
+!roll $(var_sum('zone:chest', 'secret'))
+?? → **0**
+!roll $(len(var_keys('zone:chest', '')))
+?? → **1**
+!as host
+!match unbind
+!match use ps
+!assert "var_sum('zone:chest', 'secret') == 1241"
+!tile def new zqxlava
+!tile def hook zqxlava on_enter "deal_damage(self, 99)"
+!tile place zqxlava 3 4
+!system set default tile_visibility_condition "tile_x != 3"
+!ent add vic Vic 10 3 3 1
+!ent set_vars vic team=red
+!match bind pov=red
+!ent tp vic 3 4
+?? died
+?! zqxlava
+!match unbind
+!match use ps
+!system set default tile_visibility_condition ""
+!ent add gob Gob 10 8 8 1
+!ent var_move hero hp gob loot
+?? Cannot remove vital var
+!assert "not var_has('gob', 'loot')"
+!team set red pool 20
+!clamp add team:red pool max=10 mode=hard
+!ent var_move team:red __clamps hero stolen
+?? holds the store's clamps
+!assert "not var_has('hero', 'stolen')"
+!eval "var_clear('team:red', '__clamps')"
+?? holds the store's clamps
+!map var set note 1
+!clamp add map:main note max=5
+!map var list
+?! __clamps
+!status def steady
+!zone def new morale
+!zone def grant morale steady
+!status def rallied
+!status aura rallied morale radius=1
+!zone def new banner
+!zone def grant banner rallied
+!status def leader
+!status aura leader banner radius=1
+!ent add cap Captain 30 8 3 1
+!ent set_vars cap footprint_w=2 footprint_h=2
+!ent add sol Soldier 20 10 3 1
+!ent add rec Recruit 20 11 3 1
+!status apply cap leader 1
+?? Soldier gains rallied
+?? Recruit gains steady
+
+Expected: with `secret` private zone data, a red player's `var_sum('zone:chest', 'secret')` reads 0 and the chest's
+keys count 1 (gold), as `zone_get` reads them; the host reads 1241. A death on a tile the red view can't see reads in
+the red channel without the tile template's name. `!ent var_move` of a vital is refused and leaves nothing on the
+destination; moving or clearing a team's clamp table is refused; `!map var list` leaves the clamp table out. Applying
+leader to the 2x2 captain makes the banner aura, whose grant of rallied makes the morale auras, whose grant of steady
+reaches the recruit in the same command.

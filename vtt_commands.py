@@ -17392,6 +17392,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if dest_path.startswith(src_path + "."):
                 raise VTTError(f"`{dest_path}` is inside `{src_path}`, which "
                                f"the move deletes.")
+        move_pre = (m.to_dict(include_history=False)
+                    if sub == "var_move" else None)
         with template_route("move" if sub == "var_move" else "copy"):
             log: List[str] = []
             if dest_ref:
@@ -17401,12 +17403,20 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             else:
                 m.corpse_var_set(dest_id, dest_path, copy.deepcopy(val))
             if sub == "var_move":
-                if src_ref:
-                    m.store_delete(*src_ref, src_path)
-                elif src_cid is not None:
-                    m.corpse_var_del(src_id, src_path)
-                elif src_id in m.entities:
-                    log.extend(m.entities[src_id].remove_var(src_path))
+                try:
+                    if src_ref:
+                        m.store_delete(*src_ref, src_path)
+                    elif src_cid is not None:
+                        m.corpse_var_del(src_id, src_path)
+                    elif src_id in m.entities:
+                        log.extend(m.entities[src_id].remove_var(src_path))
+                except VTTError:
+                    # L85: a source that can't be deleted (a vital, a
+                    # store's clamp table) leaves the destination as it
+                    # was, as the formula form does.
+                    from action import _rollback_match
+                    _rollback_match(m, mgr, move_pre)
+                    raise
         verb = "Moved" if sub == "var_move" else "Copied"
 
         def who(rid: str, cid_: Optional[str], ref_: Any, path: str) -> str:
@@ -21313,11 +21323,13 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         return await ctx.send(f"Removed {where} var `{args[2]}`.")
     if vsub == "list":
         _check_tail(args, 2, (), "!map var list")
-        if not mp.vars:
+        shown = {k: v for k, v in mp.vars.items()
+                 if k != STORE_CLAMPS_KEY}        # `!clamp list map:<m>`
+        if not shown:
             return await ctx.send(f"No vars set on {where}.")
         return await ctx.send(f"**Vars of {where}:**\n" + "\n".join(
             f"- `{k}` = {_hide_formula_at(k, v)!r}"
-            for k, v in mp.vars.items()))
+            for k, v in shown.items()))
     raise VTTError(f"Unknown `!map var` subcommand '{vsub}'. Use set / get / "
                    f"del / list.")
 

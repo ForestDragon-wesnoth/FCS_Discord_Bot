@@ -17928,6 +17928,7 @@ class Match:
             running[self.id] = True
             return []
         log: List[str] = []
+        before = self._aura_zone_sig() if self._grant_syncing else None
         try:
             for _ in range(ZONE_GRANT_PASSES):
                 running[self.id] = False
@@ -17938,7 +17939,22 @@ class Match:
             running.pop(self.id, None)
             if token is not None:
                 AURA_SYNCING.reset(token)
+        if before is not None and self._aura_zone_sig() != before:
+            # L86: an aura zone made, moved or dropped while zone grants
+            # settle asks that settle for another pass (its grants landed
+            # one command late).
+            self._grant_dirty = True
         return log
+
+    def _aura_zone_sig(self) -> Tuple[Any, ...]:
+        out = []
+        for mp in self.maps.values():
+            for zn, z in mp.zones.items():
+                if isinstance(z.get(ZONE_STATUS_AURA_KEY), dict):
+                    cells = z.get("cells") or ()
+                    out.append((mp.name, zn, len(cells), min(cells)
+                                if cells else None))
+        return tuple(sorted(out, key=str))
 
     def _sync_status_auras_once(self, warn: bool) -> List[str]:
         log: List[str] = []
@@ -34543,20 +34559,33 @@ class Match:
                 return []
             return [t for t in teams if not self.zone_visible_to(rest, t)]
         if kind == "tile" and rest:
+            # Two forms: `tile:<map>:<x>,<y>` and a tile hook's packet's
+            # `tile:<x>,<y>[,<map>]` (V42: the second failed open).
             mname, _, cell = rest.rpartition(":")
+            bits = cell.split(",")
+            if not mname and len(bits) == 3:
+                mname = bits[2]
+                bits = bits[:2]
             try:
-                tx, ty = (int(v) for v in cell.split(","))
+                tx, ty = (int(v) for v in bits)
             except ValueError:
-                return []
+                return list(teams)
             mp = self.maps.get(mname) if mname else None
             if mname and mp is None:
-                return []
+                return list(teams)
             return [t for t in teams
                     if not self.tile_visible_to(tx, ty, t, mp)]
         if kind == "action":
             actor = killer or rest.partition(".")[0]
             if actor not in self.entities:
-                return []
+                # V42: an actor gone in the same command: its corpse's
+                # visibility, or hidden from every team view.
+                loc = self.find_corpse(actor)
+                if loc is not None:
+                    cx, cy, corpse, cmp_ = loc
+                    return [t for t in teams if not self.corpse_visible_to(
+                        actor, corpse, cx, cy, t, cmp_)]
+                return list(teams)
             return [t for t in teams
                     if not self.entity_visible_to(actor, t)]
         return []
