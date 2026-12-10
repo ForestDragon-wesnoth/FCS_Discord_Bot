@@ -2053,6 +2053,24 @@ hardcodes**.
   Switching ATB off starts a fresh memory holding the unit whose turn it
   is (user calls, L52, 1147). A saved enum rule value this build lacks is dropped at load
   (`GameSystem.from_dict`, a console note), so the default applies.
+- **A round's opening re-sorts** (L116, user call, 1450): an initiative
+  change before the round's first turn begins (its on_round_start hooks,
+  ticks and schedules: a card deal, a per-round roll) re-sorts at once
+  under `deferred` too (`_mark_turn_order_dirty`: nobody in `round_acted`),
+  and when the start hooks changed the order the round opens at its top
+  (`Match._round_start_resorted`, in the round-1 path, the wrap and team
+  turns, where `round_side_order` is taken again).
+- **Extra turns granted at a round's end** (L122, user call, 1451): the
+  wrap is two halves, `_close_round` (the round-end line, on_round_end,
+  round_end ticks, tile / zone round-end hooks) and `_open_round` (round
+  memory cleared, the round number, reroll, re-sort, on_round_start,
+  scratch reset, ticks, schedules). `!turn next`'s regular advance
+  (`_advance_index(may_close=True)`; team `_start_next_side` on a wrap
+  before any side passed) leaves the round CLOSING when the queue holds
+  extra turns then (`Match.round_closing`, saved, undo state): they run
+  as the old round (`round_number()`, `this_round` unchanged), extra
+  turns they grant too, and the new round opens once the queue drains; a
+  `!turn set` / set_side during them opens it first.
 - **Joining and leaving under `deferred`** (user call, 1038, 1040): a
   structural rebuild mid-round (`_rebuild_turn_order` without `full`:
   spawn, revive, death, removal, transform) only drops the gone and
@@ -2254,7 +2272,10 @@ hardcodes**.
   turn is one turn (`turns_elapsed`, the autosave; `_note_actor` counts
   each unit's own turn). `team_switch_turns` once (a unit takes one side
   turn a round, `round_acted`) / side; `_side_joiners` (from the rebuild)
-  lets a unit joining the acting side act at once; a side emptied in its
+  lets a unit joining the acting side act at once; under `once` a unit
+  switched away finishes the turn it started with (user call, L100, 1449;
+  `!turn` lists it under the acting side as "finishing this turn, now on
+  <side>"); a side emptied in its
   turn sets `end_turn_pending` (`_leave_turns`). `turn_units()` (fire_status_tick
   targets, side_units()) is the turn's units in every mode.
   `current_entity_id()` is None while a side acts; `this` / `current` /

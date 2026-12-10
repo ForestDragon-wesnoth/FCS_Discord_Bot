@@ -19103,6 +19103,18 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     tag = " — sits this turn out"
                 lines.append(f"     `{u}` **{m.entity_display_name(e, pov)}**"
                              f" ({init_label} {e.initiative}){tag}")
+            if key == m.side_key and m.extra_turn is None:
+                # A unit switched away under team_switch_turns once acts
+                # on for the turn it started with (user call, L100).
+                for u in m.side_units:
+                    e = m.entities.get(u)
+                    if e is None or m.side_of(u) == key \
+                            or _pov_hides(m, pov, u):
+                        continue
+                    lines.append(
+                        f"     `{u}` **{m.entity_display_name(e, pov)}** "
+                        f"({init_label} {e.initiative}) — finishing this "
+                        f"turn, now on **{m.side_label(m.side_of(u))}**")
         if len(lines) == 1:
             lines.append("(empty)")
         extra = _extra_turn_lines(m, pov)

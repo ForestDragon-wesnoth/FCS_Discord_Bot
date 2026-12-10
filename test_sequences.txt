@@ -56421,3 +56421,153 @@ private name. `swing` is readable, and its condition reads `rage`, a private
 var, in the reader's view: "Met now: unknown to this view". The hero's `kit`
 is team-private, so red reads `peek` whole; its condition also reads `rage`.
 The host in an unbound channel reads every action and every condition.
+
+SCENARIO 1449 — team_switch_turns once: a 2×2 unit switched to the other side mid-turn finishes the turn it started with, and `!turn` lists it there (L100, user call)
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new sw SW 10 8
+!match use sw
+!system set default turn_mode team
+!system set default team_switch_turns once
+!system set default actions_need_own_turn true
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 4 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue footprint_w=2 footprint_h=2
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red
+!ent set_var hero actions.poke.body "say('poke')"
+!turn next
+?? It is now **blue**'s turn
+!ent set_var hero team red
+!turn
+?? `hero` **Hero** (initiative 15) — finishing this turn, now on **red**
+!assert "current_team() == 'blue' and 'hero' in side_units()"
+!action hero poke
+?? used action `poke`
+!turn next
+?? It is now **red**'s turn
+!turn
+?? `hero` **Hero** (initiative 15) — sits this turn out
+!action hero poke
+?? can use `poke` only on its own turn
+!turn next
+?? — Round 2 —
+?? It is now **red**'s turn
+!action hero poke
+?? used action `poke`
+!system unset default team_switch_turns
+!system unset default actions_need_own_turn
+!system unset default turn_mode
+
+Expected: under `team_switch_turns once` the 2×2 hero switches from blue to
+red during blue's turn and goes on acting for it (`poke` works), and `!turn`
+lists it under blue as finishing the turn, now on red. In red's turn of that
+round it sits out (its turn this round is spent), and from round 2 it acts
+in red's turns.
+
+SCENARIO 1450 — An initiative change in on_round_start opens the round at the top of the new order, under `live` and `deferred` (L116, user call)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new rs RS 10 8
+!match use rs
+!ent add a A 10 1 1 0
+!ent add b B 10 3 1 0
+!ent add c C 10 5 1 0
+!ent set_vars c footprint_w=2 footprint_h=2
+!gpassive add deal on_round_start "if self == 'a' and round_number() % 2 == 1:\n    entity[a].initiative = 10\n    entity[b].initiative = 20\n    entity[c].initiative = 30\nelif self == 'a':\n    entity[a].initiative = 30\n    entity[b].initiative = 20\n    entity[c].initiative = 10"
+!turn next
+?? It is now **C**'s turn
+!turn next
+!turn next
+!turn next
+?? — Round 2 —
+?? It is now **A**'s turn
+!system set default turnorder_change_policy deferred
+!turn next
+!turn next
+!turn next
+?? — Round 3 —
+?? It is now **C**'s turn
+?! turn order change deferred
+!turn next
+?? It is now **B**'s turn
+!assert "round_number() == 3 and current_id() == 'b'"
+!system unset default turnorder_change_policy
+
+Expected: a global on_round_start passive deals new initiatives each round.
+Under `live` round 1 opens with the 2×2 C (30) and round 2 with A: the round
+starts at the top of the order the hooks left, as the initiative reroll does.
+Under `deferred` the deal before round 3's first turn re-sorts at once
+(nobody has had a turn in the round yet), with no "deferred" line, so round
+3 runs C, B, A.
+
+SCENARIO 1451 — Extra turns granted at a round's end run before the next round, as the old round; a chained grant too; `!turn set` opens the new round; team turns (L122, user call)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new ce CE 10 8
+!match use ce
+!ent add a A 10 1 1 9
+!ent add b B 10 3 1 7
+!ent add c C 10 6 1 5
+!ent set_vars b footprint_w=2 footprint_h=2 this_round={}
+!ent set_var b actions.celerity.body "var_set(self, 'this_round.cel', 2)"
+!gpassive add cel on_round_end "n = var_get(self, 'this_round.cel', 0)\nif n > 0:\n    grant_turn(self, n)\n    say(f'{self}: {n} extra turns at the end of round {round_number()}')"
+!gpassive add who on_turn_start "say(f'round {round_number()}: {self} acts' + (' (extra)' if extra_turn else ''))"
+!turn next
+!turn next
+!action b celerity
+!turn next
+!turn next
+?? b: 2 extra turns at the end of round 1
+?? round 1: b acts (extra)
+!assert "round_number() == 1 and current_id() == 'b' and var_get('b', 'this_round.cel') == 2"
+!eval "grant_turn('a', 1)"
+!turn next
+?? round 1: b acts (extra)
+!turn next
+?? round 1: a acts (extra)
+!turn next
+?? — Round 2 —
+?? round 2: a acts
+!assert "round_number() == 2 and var_get('b', 'this_round.cel', 0) == 0"
+!turn next
+!action b celerity
+!turn next
+!turn next
+?? round 2: b acts (extra)
+!turn set c
+?? — Round 3 —
+?? round 3: c acts
+!assert "round_number() == 3 and extra_turn_queue() == ['b']"
+!match new ct CT 10 8
+!match use ct
+!system set default turn_mode team
+!ent add a A 10 1 1 9
+!ent add b B 10 3 1 7
+!ent add c C 10 6 1 5
+!ent set_vars a team=blue
+!ent set_vars b team=red footprint_w=2 footprint_h=2
+!ent set_vars c team=green
+!gpassive add cel on_round_end "if round_number() == 1 and self == 'a':\n    grant_turn('b', 1)\n    grant_turn('team:blue', 1)"
+!gpassive add deal on_round_start "if round_number() == 2 and self == 'a':\n    entity[c].initiative = 30"
+!turn next
+!turn next
+!turn next
+!turn next
+?? It is now **B**'s extra turn
+!assert "round_number() == 1"
+!turn next
+?? It is now **blue**'s turn (an extra turn)
+!assert "round_number() == 1 and current_team() == 'blue'"
+!turn next
+?? — Round 2 —
+?? It is now **green**'s turn
+!system unset default turn_mode
+
+Expected: in unit turns the 2×2 B's `celerity` records 2 in its `this_round`
+scratch var, and an on_round_end passive grants that many extra turns. They
+run before round 2, as round 1 (`round_number()` 1, `this_round` still
+readable); an extra turn granted during them (A's) runs before the new round
+too. Round 2 then opens with A, and `this_round` is reset. A `!turn set`
+while round-end extra turns run opens the new round (round 3, C) and keeps
+the queue. Under team turns the round-end grants (B, then an extra side turn
+for blue) run as round 1 before round 2, whose on_round_start deal puts
+green first (answer 13 under team turns).

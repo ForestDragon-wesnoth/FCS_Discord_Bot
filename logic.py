@@ -17291,6 +17291,11 @@ class Match:
     # the end of the command (vtt_commands._settle_end_turn). Serialized,
     # undo state: a failed action's rollback drops its request.
     end_turn_pending: bool = False
+    # L122, user call: a round whose end half has run (on_round_end, its
+    # ticks and time hooks) while extra turns waited in the queue: those
+    # turns run as the old round, and the new round opens once the queue
+    # drains (_open_round). Serialized, undo state.
+    round_closing: bool = False
     _reaction_opened: Optional[float] = field(default=None, repr=False)
     # Game system binding - currently NOT YET DIRECTLY CONNECTED TO A GAMESYSTEM CLASS, JUST COPYING THE DICTIONARY OF RULES FROM IT.
     rules: Dict[str, Any] = field(default_factory=dict)  # denormalized copy for fast access
@@ -27413,8 +27418,13 @@ class Match:
         # and setting up initiatives must re-sort at once. Team turns
         # re-sort the units at once; 'deferred' freezes the side order
         # (round_side_order).
+        # A round whose first turn hasn't begun (its round-start hooks: a
+        # card deal, a per-round roll) re-sorts at once too: the round's
+        # order isn't fixed until a unit takes a turn in it (user call,
+        # L116).
+        opening = self._one_turn_a_round() and not self.round_acted
         if policy == "deferred" and self.round_started \
-                and not self._team_turns():
+                and not self._team_turns() and not opening:
             # Every deferred change says when it lands: a joiner placed
             # mid-round may already have marked the order for the round
             # end, so "first change this round" can't pick the wording.
@@ -27424,8 +27434,9 @@ class Match:
             self._turn_order_dirty = True
             return
         # 'live': re-sort now (the turn advance passes over units that
-        # have acted).
-        self._rebuild_turn_order()
+        # have acted); 'deferred' before the round's first turn re-sorts
+        # whole, as its round end would.
+        self._rebuild_turn_order(full=(policy == "deferred" and opening))
 
     @property
     def reaction_exchange(self) -> Optional[Dict[str, Any]]:
@@ -27848,12 +27859,17 @@ class Match:
         # repeat it skip_all_round_limit times).
         sides = len(self._side_order()) or 1
         before = json_text({k: e.status for k, e in self.entities.items()})
+        if self.round_closing:
+            # L122: the extra turns granted at the round's end have run.
+            self._open_round(log)
         while True:
             if not self.turn_order:
                 return
             key = self._next_side_key()
             if key is None:
-                self._wrap_round(log)
+                self._wrap_round(log, may_close=passed == 0)
+                if self.round_closing:
+                    return
                 if not self.turn_order:
                     return
                 key = self._next_side_key()
@@ -27898,6 +27914,7 @@ class Match:
                      self.round_start_line()):
             if line:
                 log.append(line)
+        opened_with = list(self.turn_order)
         log.extend(self._reset_round_scratch())
         log.extend(self.fire_hook(
             "on_round_start",
@@ -27906,6 +27923,7 @@ class Match:
         log.extend(self.fire_tile_time_hooks("on_round_start"))
         log.extend(self.fire_zone_time_hooks("on_round_start"))
         log.extend(self.fire_scheduled_round())
+        self._round_start_resorted(opened_with)
 
     def _team_next_turn(self) -> Tuple[Optional[str], List[str]]:
         """next_turn under turn_mode team: the side turn under way ends (or
@@ -27931,6 +27949,13 @@ class Match:
             self.end_turn_pending = False
             self._end_side(log)
         self._start_next_side(log)
+        if self.round_closing:
+            # L122: extra turns granted at the round's end run before the
+            # new round, as the old round.
+            if self._start_extra_turn(log) is not None:
+                self._begin_turn()
+                return (self.extra_turn or self.side_key, log)
+            self._start_next_side(log)
         self._begin_turn()
         return (self.side_key or None, log)
 
@@ -28082,6 +28107,10 @@ class Match:
             self._end_side(log)
         if not self.round_started:
             self._open_first_side_round(log)
+        elif self.round_closing:
+            # L122: a jump while round-end extra turns ran lands in the
+            # new round.
+            self._open_round(log)
         units = self.side_members(key)
         if not units:
             log.append(f"⏭ `{self.side_label(key)}` left the turn order as "
@@ -28211,6 +28240,7 @@ class Match:
                          self.round_start_line()):
                 if line:
                     log.append(line)
+            opened_with = list(self.turn_order)
             log.extend(self._reset_round_scratch())
             log.extend(self.fire_hook(
                 "on_round_start",
@@ -28219,6 +28249,7 @@ class Match:
             log.extend(self.fire_tile_time_hooks("on_round_start"))
             log.extend(self.fire_zone_time_hooks("on_round_start"))
             log.extend(self.fire_scheduled_round())
+            self._round_start_resorted(opened_with)
             # The round-start autosave is taken as the round's first turn
             # begins (_begin_turn, T12).
             # An opening round_start hook/tick may have removed every
@@ -28259,21 +28290,33 @@ class Match:
             return (None, log)
         # The actor may also have died at its own turn end.
         vacated, self.turn_vacated = self.turn_vacated, None
-        if vacated == "same":
+        if self.round_closing:
+            # L122: the extra turns granted at the round's end have run;
+            # the new round opens at its top.
+            self._open_round(log)
+        elif vacated == "same":
             # The next unit already sits at active_index; under 'live' the
             # first unit still to act may sit before it.
             if self._live_turns():
-                self._advance_index(log)
+                self._advance_index(log, may_close=True)
         elif vacated == "wrap":
             self.active_index = len(self.turn_order) - 1
-            self._advance_index(log)
+            self._advance_index(log, may_close=True)
         else:
-            self._advance_index(log)
+            self._advance_index(log, may_close=True)
         # _advance_index's round-wrap hooks (on_round_end/start ticks) can
         # likewise empty the order; re-check before reading the next entity.
         if not self.turn_order:
+            self.round_closing = False
             self._begin_turn()
             return (None, log)
+        if self.round_closing and self._start_extra_turn(log) is not None:
+            # Extra turns granted at the round's end run before the new
+            # round, as the old round (L122).
+            self._begin_turn()
+            return (self.extra_turn, log)
+        if self.round_closing:
+            self._open_round(log)
         new_cur = self._start_current_turn(log)
         self._begin_turn()
         return (new_cur, log)
@@ -28485,6 +28528,10 @@ class Match:
                 log.extend(self._atb_turn_phase(
                     cur, "turn_end",
                     act=not (atb and self._atb_last_skipped)))
+        if self.round_closing:
+            # L122: a jump while round-end extra turns ran lands in the
+            # new round; the queue stays for after `eid`'s turn.
+            self._open_round(log)
         self.round_started = True
         if eid not in self.turn_order or eid not in self.entities:
             log.append(f"⏭ `{eid}` left the turn order as the turn ended; "
@@ -29123,7 +29170,7 @@ class Match:
             log.append("⏭ The turn passes to the next unit.")
         return new_cur
 
-    def _advance_index(self, log: List[str]) -> None:
+    def _advance_index(self, log: List[str], may_close: bool = False) -> None:
         """Advance active_index by one, handling round wrap: fire
         on_round_end + status_tick(round_end), flush any deferred
         turn-order rebuild, bump the round number, fire on_round_start
@@ -29146,16 +29193,31 @@ class Match:
                 return
             new_index, wrapped = 0, True
         if wrapped:
-            self._wrap_round(log)
+            self._wrap_round(log, may_close=may_close)
             return
         self.active_index = new_index
 
-    def _wrap_round(self, log: List[str]) -> None:
+    def _wrap_round(self, log: List[str], may_close: bool = False) -> None:
         """The round wrap: the round-end line, on_round_end hooks and round
         ticks, then the round memory cleared, the round number bumped, a
         deferred re-sort applied, and the new round's line, hooks, ticks
         and schedules; the pointer at the top. Shared by the unit order
-        (_advance_index) and team turns (_start_next_side)."""
+        (_advance_index) and team turns (_start_next_side).
+
+        With `may_close` (the regular advance of `!turn next`), extra turns
+        queued by then (granted at the round's end, L122, user call) run
+        before the new round: the round is left closing (`round_closing`),
+        the extra turns count as the old round, and `_open_round` runs once
+        the queue drains."""
+        self._close_round(log)
+        if may_close and self.extra_turns and self.turn_order:
+            self.round_closing = True
+            return
+        self._open_round(log)
+
+    def _close_round(self, log: List[str]) -> None:
+        """The end half of a round wrap: the round-end line, on_round_end,
+        round_end ticks and the tile / zone round-end hooks."""
         # What the turn so far surfaced (a skipped unit's passives, its
         # ticks) reads before the round lines.
         self._pull_surfaced(log)
@@ -29168,6 +29230,12 @@ class Match:
         log.extend(self.fire_status_tick("round_end"))
         log.extend(self.fire_tile_time_hooks("on_round_end"))
         log.extend(self.fire_zone_time_hooks("on_round_end"))
+
+    def _open_round(self, log: List[str]) -> None:
+        """The start half of a round wrap: the round memory cleared, the
+        round number bumped, the reroll and a deferred re-sort, then the
+        new round's line, scratch reset, hooks, ticks and schedules."""
+        self.round_closing = False
         self.active_index = 0
         self.round_acted = []
         self.round_sides = []
@@ -29189,6 +29257,7 @@ class Match:
         line = self.round_start_line()
         if line:
             log.append(line)
+        opened_with = list(self.turn_order)
         log.extend(self._reset_round_scratch())
         log.extend(self.fire_hook(
             "on_round_start",
@@ -29197,8 +29266,22 @@ class Match:
         log.extend(self.fire_tile_time_hooks("on_round_start"))
         log.extend(self.fire_zone_time_hooks("on_round_start"))
         log.extend(self.fire_scheduled_round())
+        self._round_start_resorted(opened_with)
         # The round-start autosave is taken as the round's first turn
         # begins (_begin_turn, T12).
+
+    def _round_start_resorted(self, opened_with: List[str]) -> None:
+        """After a round's start hooks, ticks and schedules: when they
+        re-sorted the order (a card deal, a per-round roll), the round
+        starts at the top of the new order, as the initiative reroll does,
+        since nobody has had a turn yet (L116); a team-turn round takes its
+        side order again."""
+        if self.turn_order == opened_with or self.round_acted \
+                or self.turn_vacated:
+            return
+        self.active_index = 0
+        if self._team_turns():
+            self.round_side_order = self._side_order()
 
     _ROUND_FMT_RE = re.compile(r"\{(round|match)(?:\.([\w.]+))?\}")
 
@@ -38088,6 +38171,7 @@ class Match:
             "reaction_log": jcopy(self.reaction_log),
             "action_log": jcopy(self.action_log),
             "end_turn_pending": bool(self.end_turn_pending),
+            "round_closing": bool(self.round_closing),
             "own_turn_at": dict(self.own_turn_at),
             "own_turn_counts": {k: list(v) for k, v in
                                 self.own_turn_counts.items()},
@@ -38339,6 +38423,7 @@ class Match:
         m.action_log = ([jcopy(r) for r in al if isinstance(r, dict)]
                         if isinstance(al, list) else [])
         m.end_turn_pending = d.get("end_turn_pending") is True
+        m.round_closing = d.get("round_closing") is True
         ot = d.get("own_turn_at")
         m.own_turn_at = ({str(k): v for k, v in ot.items()
                           if isinstance(v, int) and not isinstance(v, bool)}
