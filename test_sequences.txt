@@ -55823,3 +55823,50 @@ Renaming the definition to halo rewrites glow's aura field, so the aura zone sta
 warning of halo names glow's aura. The aura zone refuses `!zone shift`, `!zone cell add` and `!zone fill` (its cells
 follow its anchor). A zone owned by wiz keeps naming it while its corpse lies there (zone_owner_lost keep); once `!corpse
 remove` takes the corpse away, the zone names no owner.
+
+SCENARIO 1437 — Pass 87 fixes: an aura on a region part follows its parent's turns and region changes, a ring clipped by a shrink grows back, `!zone list` hides a hidden aura holder (L88, V43; a 2x2 boss)
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pr PR 16 12
+!match use pr
+!ent add boss Boss 40 3 3 5
+!ent set_vars boss footprint_w=2 footprint_h=2
+!ent face boss right
+!part add boss head head 10 10
+!part region head front
+!zone def new ring
+!status def glow
+!status aura glow ring radius=1
+!ent status head add glow
+!assert "[5, 2] in zone_cells(get(zone_names(definition='ring'), 0)) and not [2, 5] in zone_cells(get(zone_names(definition='ring'), 0))"
+!ent face boss down
+!assert "[2, 5] in zone_cells(get(zone_names(definition='ring'), 0)) and not [5, 2] in zone_cells(get(zone_names(definition='ring'), 0))"
+!part region head back
+!assert "[2, 2] in zone_cells(get(zone_names(definition='ring'), 0)) and not [2, 5] in zone_cells(get(zone_names(definition='ring'), 0))"
+!ent add edge Edge 10 13 6 1
+!ent status edge add glow
+!map resize 13 12
+!map resize 16 12
+!assert "len(zone_cells(get(zone_names(definition='ring'), 1))) == 9"
+!ent add spy Spy 10 9 6 1
+!ent set_vars spy team=blue
+!ent set_vars boss team=red fog_vision_radius=4
+!zone cell add halo 9 6
+!zone anchor halo spy 1
+!match fog on
+!match bind pov=red
+!as player pat
+!zone list
+?? `halo`
+?! spy
+!as host
+!match unbind
+!match use pr
+!zone list
+?? `halo`
+?? aura→`spy`
+
+Expected: a status aura held by the boss's head (a region part over the front column of the 2x2 body) re-stamps when
+the boss turns from right to down (the front becomes the bottom row: the ring leaves (5,2) and takes (2,5)) and when
+`!part region` moves the head to the back (the top row: the ring takes (2,2) and leaves (2,5)). An aura clipped by a map shrink takes all 9 cells again once the map
+grows back. A red player sees one cell of the ring around the hidden blue spy: `!zone list` lists the zone without naming the spy, while the host's list does.

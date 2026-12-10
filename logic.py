@@ -21112,6 +21112,8 @@ class Match:
         mp.voids = {(x + ox, y + oy) for (x, y) in mp.voids
                     if in_new(x + ox, y + oy)}
         mp.grid_width, mp.grid_height = new_w, new_h
+        # L88: a ring a shrink clipped takes its cells back on a grow.
+        self.restamp_all_anchors(mp)
         return ({"offset": (ox, oy), "anchor": key, "killed": killed,
                  "dropped_tiles": dropped_tiles,
                  "dropped_corpses": dropped_corpses,
@@ -21300,6 +21302,24 @@ class Match:
         if e.id in self.entities:
             self._restamp_anchors_for(e.id)
             self._restamp_riders_for(e.id)
+            self._restamp_region_parts(e.id)
+
+    def _restamp_region_parts(self, eid: str) -> None:
+        """L88: a unit turned or reshaped moves its region parts' cells, so
+        the auras anchored to them re-stamp (and their riders re-seat)."""
+        for p in self.entity_parts(eid):
+            if p.is_region_part and p.id in self.entities:
+                self._restamp_anchors_for(p.id)
+                self._restamp_riders_for(p.id)
+
+    def restamp_all_anchors(self, mp: "Map") -> None:
+        """Every anchored zone on map `mp` re-stamps around its anchor (a
+        map that grew back gives a clipped ring its cells again, L88)."""
+        anchors = sorted({str(z.get("anchor")) for z in mp.zones.values()
+                          if isinstance(z, dict) and z.get("anchor")})
+        for a in anchors:
+            if a in self.entities:
+                self._restamp_anchors_for(a)
 
     def _restamp_anchors_for(self, eid: str) -> None:
         """Re-stamp every aura anchored to `eid` (called when it moves)."""
@@ -21936,6 +21956,7 @@ class Match:
         p.mark_changed()
         self._spatial.touch(p.id)       # its kind of part changed
         self._restamp_parts_for(p.part_of)        # snap anchor to the parent
+        self._restamp_anchors_for(p.id)           # L88: its ring follows
         return p
 
     @staticmethod
@@ -40944,6 +40965,7 @@ class Match:
         canon = self.checked_facing(raw, e.facing)
         e.facing = canon
         self._restamp_riders_for(e.id)
+        self._restamp_region_parts(e.id)
         return canon
 
     def checked_facing(self, raw: Any, current: str = "up") -> Direction:

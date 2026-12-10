@@ -30525,7 +30525,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             g = m.zone_look(z, "glyph")
             if g is not None:
                 extras.append(f"glyph '{g}'")
-            if z.get("anchor"):
+            if z.get("anchor") and not _pov_hides(
+                    m, _query_pov(ctx, m), str(z["anchor"])):
+                # V43: the unit an aura follows only where the view sees it.
                 extras.append(
                     f"aura→`{z['anchor']}` r{z.get('anchor_radius', 0)}")
             tail = (" — " + "; ".join(extras)) if extras else ""
