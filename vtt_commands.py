@@ -3199,6 +3199,17 @@ _ACTION_FORMULA_FIELDS = frozenset({
     "condition_message", "target_condition_message", "list_note"})
 
 
+def _refuse_anchored_edit(m: "Match", name: str) -> None:
+    """L90: an anchored zone (an aura) takes its cells from its anchor:
+    `!zone shift`, `!zone cell add|remove` and `!zone fill` are refused,
+    as zone_move refuses it (they reshaped it until the next move)."""
+    z = m.find_zone(name)
+    if isinstance(z, dict) and z.get("anchor"):
+        raise VTTError(f"Zone `{name}` is an aura of `{z['anchor']}`: its "
+                       f"cells follow its anchor (`!zone unanchor {name}` "
+                       f"first).")
+
+
 def _check_action_name(aname: str) -> None:
     """An action a status or a zone holds is named by a dict key, which
     the action's data readers join to a field path with dots (L98): a
@@ -29954,6 +29965,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 "❌ `!zone add` takes one cell (`<name> <x> <y>`); use "
                 "`!zone fill <name> <x1> <y1> <x2> <y2>` for a rectangle.")
         name = args[1]
+        _refuse_anchored_edit(m, name)
         x, y = _parse_xy(args, offset=2)
         try:
             added = m.zone_add_cell(name, x, y, mp=_new_zone_map(name))
@@ -29970,6 +29982,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 4, "zone", "cell"):
             return
         name = args[1]
+        _refuse_anchored_edit(m, name)
         x, y = _parse_xy(args, offset=2)
         try:
             removed = m.zone_remove_cell(name, x, y)
@@ -29986,6 +29999,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 6, "zone", "fill"):
             return
         name = args[1]
+        _refuse_anchored_edit(m, name)
         x1, y1 = _parse_xy(args, offset=2)
         x2, y2 = _parse_xy(args, offset=4)
         try:
@@ -30003,6 +30017,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 4, "zone", "shift"):
             return
         name = args[1]
+        _refuse_anchored_edit(m, name)
         try:
             dx = int(args[2]); dy = int(args[3])
         except (ValueError, IndexError):
@@ -31207,7 +31222,10 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
         if name not in m.zone_definitions:
             raise NotFound(f"No zone definition `{name}`.")
         used = m.zones_using_def(name)
-        if used and not extra:
+        # L89: a status aura naming the definition makes no zone once it
+        # is gone; those statuses are named before the confirm.
+        auras = m.statuses_with_aura_def(name)
+        if (used or auras) and not extra:
             return await ctx.send(
                 f"⚠️ zone definition `{name}` is used by {len(used)} "
                 f"zone(s): " + ", ".join(f"`{z}`" for z in used[:10])
@@ -31217,8 +31235,12 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
                 f"clamps, grants and actions, "
                 f"and no longer name it (a later definition of that name "
                 f"won't take them over). `!undo command` after the delete "
-                f"brings the definition and the links back. To proceed: "
-                f"`!zone def {dsub} {name} confirm`.")
+                f"brings the definition and the links back."
+                + (f" The aura of status(es) "
+                   + ", ".join(f"`{a}`" for a in auras)
+                   + " names it: their holders lose their aura zones."
+                   if auras else "")
+                + f" To proceed: `!zone def {dsub} {name} confirm`.")
         del m.zone_definitions[name]
         # Detached: a zone still naming it would take over whatever
         # definition is next made under the name.

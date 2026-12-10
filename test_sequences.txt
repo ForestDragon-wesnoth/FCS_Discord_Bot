@@ -55779,3 +55779,47 @@ a dotted path under `fog` is refused, as `!map var set` refuses them. A player i
 zone path from Tab (`secret`) and no zone's data under `!zone def data <definition>`; `!clamp list` leaves out the clamp
 on the private zone path and the match var clamp (a host's read), while the host's listing names them. Tab on `!zone
 def data vault` offers the definition's own data (`lock.`). A team store takes a clamp on its own `size_total` key.
+
+SCENARIO 1436 — Pass 88 fixes: a zone definition rename keeps the status auras naming it, its delete warning names them, anchored zones refuse reshaping, zones of an owner whose corpse is gone (L89, L90, L91; a 2x2 orb)
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pa PA 12 10
+!match use pa
+!ent add orb Orb 30 4 4 5
+!ent set_vars orb footprint_w=2 footprint_h=2
+!ent add elf Elf 20 6 4 3
+!status def blessed
+!zone def new ring
+!zone def grant ring blessed
+!status def glow
+!status aura glow ring radius=1
+!ent status orb add glow
+?? Elf gains blessed
+!zone def rename ring halo
+?! loses blessed
+!status info glow
+?? "definition": "halo"
+!assert "status_has('elf', 'blessed')"
+!zone def remove halo
+?? The aura of status(es) `glow` names it
+!assert "zone_exists(get(zone_names(definition='halo'), 0))"
+!zone shift $(get(zone_names(definition='halo'), 0)) 3 0
+?? its cells follow its anchor
+!zone cell add $(get(zone_names(definition='halo'), 0)) 1 1
+?? its cells follow its anchor
+!zone fill $(get(zone_names(definition='halo'), 0)) 1 1 2 2
+?? its cells follow its anchor
+!zone def new trap
+!ent add wiz Wiz 10 9 8 2
+!zone place trap 10 2 name=t1 owner=wiz
+!ent kill wiz
+!assert "zone_owner('t1') == 'wiz'"
+!corpse remove wiz
+!zone info t1 full
+?! wiz
+
+Expected: orb (2x2) holds glow, whose aura is zone definition ring granting blessed: the elf beside it is blessed.
+Renaming the definition to halo rewrites glow's aura field, so the aura zone stays and nobody loses blessed. The delete
+warning of halo names glow's aura. The aura zone refuses `!zone shift`, `!zone cell add` and `!zone fill` (its cells
+follow its anchor). A zone owned by wiz keeps naming it while its corpse lies there (zone_owner_lost keep); once `!corpse
+remove` takes the corpse away, the zone names no owner.

@@ -1234,6 +1234,7 @@ def _clear_rect(m: Match, mp: Map, x: int, y: int, w: int, h: int,
             mp.tiles.pop((cx, cy), None)
             for cid in mp.corpse_ids_at(cx, cy):
                 mp.take_corpse(cid)
+                m.corpses_gone([cid])
     for zname in list(mp.zones):
         z = mp.zones[zname]
         cells = z.get("cells") or set()

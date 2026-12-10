@@ -18506,7 +18506,40 @@ class Match:
                     z["def"] = new
                     mp.zone_touch(zname)
                     n += 1
+        # L89: a status aura naming the definition follows it (its zone
+        # was made anew under no definition before: every holder lost it).
+        def fix(holder: Any) -> bool:
+            a = holder.get(STATUS_AURA_FIELD) if isinstance(holder, dict) \
+                else None
+            if isinstance(a, dict) and a.get("definition") == old:
+                holder[STATUS_AURA_FIELD] = dict(a, definition=new)
+                return True
+            return False
+        for d in self.status_definitions.values():
+            if not isinstance(d, dict):
+                continue
+            fix(d)
+            for entry in (d.get("levels") or {}).values():
+                fix(entry)
+        for e in self.entities.values():
+            if any([fix(inst) for inst in e.status.values()]):
+                e.mark_changed()
         return n
+
+    def statuses_with_aura_def(self, name: str) -> List[str]:
+        """The status definitions (or their level entries) whose aura is
+        zone definition `name` (L89: named in its delete warning)."""
+        out = []
+        for sn, d in self.status_definitions.items():
+            if not isinstance(d, dict):
+                continue
+            specs = [d] + list((d.get("levels") or {}).values())
+            if any(isinstance(x, dict) and isinstance(
+                    x.get(STATUS_AURA_FIELD), dict)
+                    and x[STATUS_AURA_FIELD].get("definition") == name
+                    for x in specs):
+                out.append(sn)
+        return out
 
     # ---- status-granting zones (#136) ------------------------------------
     def zone_grants_of(self, z: Any) -> Dict[str, Dict[str, Any]]:
@@ -19883,8 +19916,10 @@ class Match:
             log.append(f"⚠️ Map `{name}` was kept: the deaths on it took "
                        f"every other map, and a match needs one.")
             return log
+        gone_corpses = list(mp.corpses)
         del self.maps[mp.name]
         self._forget_map(mp.name)
+        self.corpses_gone(gone_corpses)
         # A wreck's corpse no longer names it (a later map under the name
         # isn't the wreck).
         for _mp, _x, _y, _cid, corpse in self.every_corpse():
@@ -21031,6 +21066,7 @@ class Match:
                 dropped_corpses.append(str(cid))
         dropped_corpses.sort()
         mp.corpses = kept_corpses
+        self.corpses_gone(dropped_corpses)
 
         # Shift + clip zone cells.
         clipped_cells = 0
@@ -21168,6 +21204,7 @@ class Match:
                                  for cid in mp.corpse_ids_at(*c))
         for cid in dropped_corpses:
             mp.take_corpse(cid)
+        self.corpses_gone(dropped_corpses)
         dropped_tiles = 0
         for c in added:
             cell = mp.tiles.pop(c, None)
@@ -24179,6 +24216,15 @@ class Match:
                 continue
             mp.zones[name].pop(ZONE_OWNER_KEY, None)
             mp.zone_touch(name)
+
+    def corpses_gone(self, cids: Any) -> None:
+        """L91: corpses left the match (removed, a map deleted or cut, a
+        stamp's replace): the zones their units owned no longer name an
+        id nobody holds."""
+        for cid in cids:
+            cid = str(cid)
+            if cid not in self.entities and self.find_corpse(cid) is None:
+                self._release_owned_zones(cid, corpse_kept=False)
 
     def forget_unit_focus(self, eid: str) -> None:
         """Drop every user's `!ent focus` naming unit `eid` (L72)."""
@@ -35487,6 +35533,7 @@ class Match:
         if loc is None:
             return False
         loc[3].take_corpse(eid)
+        self.corpses_gone([eid])
         return True
 
     # ---- corpse writes and moves (#268, #329) ---------------------------
