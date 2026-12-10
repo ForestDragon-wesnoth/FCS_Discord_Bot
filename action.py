@@ -324,8 +324,16 @@ async def _obtain_answer(ctx: Any, nc: "ChoiceNeeded") -> Any:
     accept on replay."""
     prompter = getattr(ctx, "prompt_choice", None)
     if not callable(prompter):
+        # L121: the options are listed, so the first try names them.
+        if nc.options is not None:
+            what = (f"'{nc.prompt}': "
+                    + ", ".join(str(o) for o in nc.options))
+        elif nc.lo is not None or nc.hi is not None:
+            what = f"'{nc.prompt}': a number from {nc.lo} to {nc.hi}"
+        else:
+            what = f"'{nc.prompt}'"
         raise ActionFail(
-            f"this action needs a choice ('{nc.prompt}') but no answer was "
+            f"this action needs a choice ({what}) but no answer was "
             f"supplied — pass it as an `answer=<value>` token, or run on a "
             f"surface that can prompt.",
             reason="needs_choice",
@@ -3530,6 +3538,9 @@ async def _run_action_impl(
                     if _log is not None:
                         _log.append(ans)
                 except ActionFail as af:
+                    # L121: a try refused by a choice keeps no draw: the
+                    # same command again shows the same options.
+                    _restore_rng(match, rng_state)
                     return _finish_action_fail(af)
                 match._choice_answers.append(ans)
                 continue
@@ -3538,6 +3549,11 @@ async def _run_action_impl(
                 # Buffered command echoes are DISCARDED — the action
                 # rolled back, so its partial output would mislead.
                 _rollback_all()
+                if is_top_level:
+                    # L121 (user call): a refused top-level action changes
+                    # nothing, its dice included; a nested one keeps its
+                    # draws (the outer body goes on).
+                    _restore_rng(match, rng_state)
                 if fail_out is not None:
                     fail_out["refund"] = bool(getattr(af, "refund", False))
                 return _finish_action_fail(af)
@@ -3582,6 +3598,7 @@ async def _run_action_impl(
                 match._action_depth = pre_action_depth
                 if is_top_level:
                     match._runtime_buffer = None
+                    _restore_rng(match, rng_state)       # L121, as fail()
                 raise
             else:
                 if target_out is not None:

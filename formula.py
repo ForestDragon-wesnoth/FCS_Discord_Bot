@@ -444,6 +444,58 @@ def _line_note(exc: BaseException, src: str, filename: str,
     return f" ({where}line {lineno}: `{text}`)"
 
 
+_KEYWORD_DOT_RE = re.compile(r"\.\s*([A-Za-z_]\w*)")
+_KEYWORD_ASSIGN_RE = re.compile(r"^\s*(?:for\s+)?([A-Za-z_]\w*)\s*(?:=(?!=)|\bin\b)")
+_KEYWORD_ARG_RE = re.compile(r"[(,]\s*([A-Za-z_]\w*)\s*=(?!=)")
+
+
+def keyword_hint(text: str) -> str:
+    """L118: the reason a line fails to parse when a Python keyword stands
+    where a name goes (soft keywords such as `match` parse as names), with
+    the way around it; "" when none does."""
+    import keyword as _kw
+    for m_ in _KEYWORD_DOT_RE.finditer(text):
+        w = m_.group(1)
+        if _kw.iskeyword(w):
+            return (f"`{w}` is a reserved word: read it with "
+                    f"`var_get(<unit>, '{w}')` (`get(<dict>, '{w}')` for a "
+                    f"nested key)")
+    for m_ in _KEYWORD_ARG_RE.finditer(text):
+        w = m_.group(1)
+        if _kw.iskeyword(w):
+            return f"`{w}` is a reserved word and can't name an argument"
+    m_ = _KEYWORD_ASSIGN_RE.match(text)
+    if m_ and _kw.iskeyword(m_.group(1)) and m_.group(1) not in (
+            "for", "if", "elif", "while", "return", "not", "else"):
+        return (f"`{m_.group(1)}` is a reserved word: name the variable "
+                f"something else")
+    return ""
+
+
+def _syntax_error_text(e: SyntaxError, src: str) -> str:
+    """L118: a syntax error with its line (as #354 names a runtime error's:
+    only the number while formula text is hidden) and, when a reserved
+    word caused it, the reason."""
+    lines = (src or "").split("\n")
+    lineno = getattr(e, "lineno", None)
+    text = ""
+    if isinstance(lineno, int) and 1 <= lineno <= len(lines):
+        text = lines[lineno - 1]
+    hint = keyword_hint(text) if text else ""
+    out = f"Syntax error: {e.msg}"
+    if text and sum(1 for ln in lines if ln.strip()) >= 2:
+        if FORMULA_TEXT_HIDDEN.get():
+            out += f" (line {lineno})"
+        else:
+            shown = text.strip()
+            if len(shown) > 80:
+                shown = shown[:77] + "..."
+            out += f" (line {lineno}: `{shown}`)"
+    if hint and not FORMULA_TEXT_HIDDEN.get():
+        out += f". {hint}."
+    return out
+
+
 def _noted(err: "FormulaError", note: str) -> "FormulaError":
     """`err` with the line note added once: an inner body's note stays
     (the error names the deepest line it can)."""
@@ -2379,6 +2431,10 @@ def _runtime_msg(e: BaseException) -> str:
         if mt.group(1) in _ALLOWED_FUNCS:
             # A pure helper works on the values it is given (L24).
             return f"{mt.group(1)} takes no map=."
+        if mt.group(1) == "zone_names":
+            # L119: it lists every map's zones (zone names are unique).
+            return ("zone_names takes no map= (it lists the zones of every "
+                    "map); zones_with_tag(tag, map=) keeps one map's.")
         return (f"{mt.group(1)} takes no map= (it works on one map: its "
                 f"unit's, its zone's or the formula's).")
     return msg
@@ -2554,11 +2610,13 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
                 continue  # exclude the origin
             if _distance(cx0, cy0, cx, cy, "euclidean_distance") > length:
                 continue
-            a = _angle(cx0, cy0, cx, cy)  # compass degrees, 0=up cw
+            # Unrounded (L113: a bearing rounded to a whole degree made a
+            # 26.565 deg cone a 3-cell line); a cell on the edge counts.
+            a = _angle(cx0, cy0, cx, cy, as_int=False)
             diff = abs(a - center) % 360.0
             if diff > 180.0:
                 diff = 360.0 - diff
-            if diff <= half_angle:
+            if diff <= half_angle + 1e-9:
                 out.append((cx, cy))
     return _drop_voids(out, bounds)
 
@@ -14739,7 +14797,7 @@ class FormulaEngine:
         except SyntaxError as e:
             if mode == "eval" and _RETURN_WORD.search(src):
                 raise FormulaError(_RETURN_IN_EXPRESSION)
-            raise FormulaError(f"Syntax error: {e.msg}")
+            raise FormulaError(_syntax_error_text(e, src))
         # In action mode every bare-name Assign target becomes an
         # implicit local; pre-collect them all so the validator allows
         # forward references (e.g. `x = x + 1` at line 1 — Python
@@ -14877,7 +14935,7 @@ class FormulaEngine:
         try:
             full = ast.parse(src, mode="exec")
         except SyntaxError as e:
-            raise FormulaError(f"Syntax error: {e.msg}")
+            raise FormulaError(_syntax_error_text(e, src))
         _refuse_engine_names(full)
 
         known = self._known_funcs()

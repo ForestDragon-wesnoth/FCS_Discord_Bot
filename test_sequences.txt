@@ -43301,7 +43301,7 @@ SCENARIO 1192 — `!ent add` with starting vars; why there is no turn order (#43
 !gpassive add watch on_var_written target=speed "match_var_set('hooked', 1)"
 !ent add hero Hero 30 2 2 team=blue speed=2 stats.str=3 note="old soldier"
 ?? Added `Hero` with id `hero` at (2,2). Vars: team='blue', speed=2, stats={'str': 3}, note='old soldier'.
-?? ℹ️ `hero` has no `initiative`, so it stands outside the turn order: `!ent init hero <n>` or `!turn roll` puts it in.
+?? ℹ️ `hero` has no `initiative`, so it stands outside the turn order: `!ent init hero <n>` or `!turn roll hero` puts it in.
 !assert "entity[hero].team == 'blue' and entity[hero].speed == 2 and entity[hero].stats.str == 3 and entity[hero].note == 'old soldier'"
 !assert "not match_var_has('hooked')"
 !ent set_var hero speed 3
@@ -56037,3 +56037,66 @@ sight and the ghost dies with no corpse, both players' `me` answer "no focus" al
 mark goes with it: a new hook on the cell fires for the hero again. With lifetime_formula_checks at 2, four tiles
 counting through a custom formula all count within two countdowns (each countdown starts where the last stopped).
 `!match rerun undo` under a changed team_var records the restored match in its journal.
+
+SCENARIO 1440 — Fit-check fixes: unrounded cone bearings, `!turn roll <id>`, syntax errors naming their line and reserved words, `!zone list map=`, a refused action keeps no draw, `from=` naming no unit (L113, L117, L118, L119, L121, L123)
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new fc FC 20 20
+!match use fc
+!eval "cells_in_cone(10, 10, 'right', 3, 26.565051177077986)"
+?? [12, 9]
+!system set default initiative_roll_formula "roll('1d1') + 9"
+!ent add solo Solo 20 2 5
+?? `!turn roll solo` puts it in
+!turn roll solo
+?? Rolled initiative for 1 unit(s)
+!assert "entity[solo].initiative == 10"
+!ent set_vars solo def=6
+?? `def` is a reserved word in formulas
+!eval "x = 1\nd = entity[solo].def + 1\nd"
+?? (line 2: `d = entity[solo].def + 1`)
+?? read it with `var_get(<unit>, 'def')`
+!eval "class = 3\nclass + 1"
+?? `class` is a reserved word: name the variable something else
+!func def f from,x "return x"
+?? `from` is a reserved word in formulas and can't name a parameter
+!map new deck 6 4
+!zone new zmain map=main
+!zone cell add zmain 3 3
+!zone new zdeck map=deck
+!zone cell add zdeck 2 2
+!zone list map=deck
+?? zdeck
+?! zmain
+!zone list map=nosuchmap
+?? nosuchmap
+!system set default random_seed 3
+!ent set_var solo kit.actions.reward.target none
+!ent set_var solo kit.actions.reward.body "opts = take(shuffle(['a', 'b', 'c', 'd', 'e', 'f']), 3)\nc = choose('Pick one', opts)\nsay('got ' + c)"
+!action solo reward
+?? ('Pick one': b, a, f)
+!action solo reward answer=zz
+?? options: ['b', 'a', 'f']
+!action solo reward answer=a
+?? got a
+!ent set_var solo kit.actions.dice.target none
+!ent set_var solo kit.actions.dice.body "r = roll('1d100')\nfail('rolled ' + str(r))"
+!action solo dice
+?? rolled 5
+!action solo dice
+?? rolled 5
+!ent add gob Gob 10 4 4 1 map=main
+!ent damage gob 2 from=nobody
+?? No unit `nobody` for `from=`
+!assert "entity[gob].hp == 10"
+!ent kill solo
+!ent damage gob 2 from=solo
+?? (it is dead)
+
+Expected: a 15-ft 5e cone along a row (half angle atan(1/2) = 26.565°) keeps the edge cells (12,9) and (12,11): bearings
+aren't rounded any more. `!ent add` names `!turn roll solo`, and `!turn roll solo` rolls a unit outside the order. A var
+named `def` is stored with a ⚠️; a syntax error names the failing line and the reserved word with the way around it;
+`!func` refuses a parameter named `from`. `!zone list map=deck` keeps the deck's zones; an unknown map is refused. A
+choice with no answer lists its options; with random_seed set, the same command repeated shows the same options and a
+`fail()` after a roll rolls the same number on each try. `from=` naming no unit, or a dead one, is refused.
+HARNESS-ALLOWS-SYNTAX-ERRORS

@@ -96,6 +96,7 @@ _ALLOW_ERRORS_TAG = "harness-allows-errors"
 # `HARNESS-ALLOWS-ASSERT-FAIL` tag.
 _ASSERT_MARKERS = ("❌ Assertion failed", "❌ Expectation failed")
 _ALLOW_ASSERT_TAG = "harness-allows-assert-fail"
+_ALLOW_SYNTAX_TAG = "harness-allows-syntax-errors"
 
 
 class _Ctx:
@@ -176,7 +177,8 @@ def parse_scenarios(path: str) -> List[Tuple[int, str, List[str], "frozenset[str
         low = body.lower()
         allows = frozenset(
             (["errors"] if _ALLOW_ERRORS_TAG in low else [])
-            + (["assert"] if _ALLOW_ASSERT_TAG in low else []))
+            + (["assert"] if _ALLOW_ASSERT_TAG in low else [])
+            + (["syntax"] if _ALLOW_SYNTAX_TAG in low else []))
         # Commands live ABOVE the "Expected:" prose. Stop collecting at
         # the Expected marker so prose lines that happen to start with
         # `!` (e.g. "!ent info shows ...", "!map renders ...") aren't
@@ -474,7 +476,9 @@ def _flagged(transcript: List[Tuple[str, List[str]]],
     Syntax error always flag; a top-level ❌ Runtime/Unexpected error flags too
     unless the scenario opted out ("errors" in allows); a failed !assert
     flags unless "assert" is in allows."""
-    markers = _FAILURE_MARKERS
+    # A scenario testing the wording of a parse refusal (L118) opts out
+    # of the Syntax error marker with HARNESS-ALLOWS-SYNTAX-ERRORS.
+    markers = () if "syntax" in allows else _FAILURE_MARKERS
     if "errors" not in allows:
         markers = markers + _ERROR_MARKERS
     if "assert" not in allows:

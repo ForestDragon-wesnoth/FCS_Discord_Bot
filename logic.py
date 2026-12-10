@@ -12671,9 +12671,16 @@ def parse_func_params(token: str) -> Tuple[List[str], Dict[str, Any]]:
     comma-separated names, each with an optional default (`a,b=0,c='x'`),
     or "", "-" or "none" for none. Returns (names, defaults)."""
     import ast as _ast
+    import keyword as _kwmod
     text = (token or "").strip()
     if text.lower() in ("", "-", "none"):
         return [], {}
+    for piece in text.split(","):
+        word = piece.split("=")[0].strip()
+        if _kwmod.iskeyword(word):
+            # L118: the body could never read it.
+            raise VTTError(f"`{word}` is a reserved word in formulas and "
+                           f"can't name a parameter.")
     if "=" not in text:
         return [p.strip() for p in text.split(",") if p.strip()], {}
     # The order is judged on the pieces themselves (L62: Python 3.13 words
@@ -31419,6 +31426,15 @@ class Match:
         walk(path.split("."), value, 0)
         out: List[str] = []
         sim = self._similarity()
+        import keyword as _kwmod
+        for seg in path.split("."):
+            if _kwmod.iskeyword(seg) and warn_once(("kw", self.id, e.id,
+                                                    path)):
+                # L118: stored, with the way to read it.
+                out.append(f"⚠️ `{seg}` is a reserved word in formulas: "
+                           f"`entity[{e.id}].{path}` won't parse; read it "
+                           f"with `var_get('{e.id}', '{path}')`.")
+                break
         for k in dict.fromkeys(keys):
             if k in ENGINE_UNIT_VAR_KEYS:
                 continue

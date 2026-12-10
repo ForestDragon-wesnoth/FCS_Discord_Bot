@@ -17100,8 +17100,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if init_var not in e.vars and eid in m.entities \
                 and eid not in m.turn_order:
             msg += (f"\nℹ️ `{eid}` has no `{init_var}`, so it stands outside "
-                    f"the turn order: `!ent init {eid} <n>` or `!turn roll` "
-                    f"puts it in.")
+                    f"the turn order: `!ent init {eid} <n>` or `!turn roll "
+                    f"{eid}` puts it in.")
         if spawn_log:
             msg += "\n" + "\n".join(spawn_log)
         return await ctx.send(msg)
@@ -19169,12 +19169,28 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "roll":
         # #59: new initiatives from the initiative_roll_formula rule, for
         # the units a `!find` selector picks (default: the turn order).
-        if len(args) > 1:
+        # L117: bare unit ids roll those units (one outside the order
+        # too); the other words are a `!find` selector.
+        named: List[str] = []
+        words: List[str] = []
+        for t in args[1:]:
+            if (":" not in t and not any(op in t for op in "=<>!")
+                    and t not in ("dead", "all", "count", "ids")):
+                eid = _resolve_eid(m, t)
+                if eid not in m.entities:
+                    raise NotFound(f"Entity '{t}' not found.")
+                named.append(eid)
+            else:
+                words.append(t)
+        if words:
             predicates = _bind_find_maps(
-                ctx, m, [_parse_find_selector(t) for t in args[1:]])
+                ctx, m, [_parse_find_selector(t) for t in words])
             with _selector_view(m, predicates):
                 ids = [e.id for e in m.entities_in_turn_order()
                        if _find_match_entity(m, e, predicates, None)]
+            ids = named + [i for i in ids if i not in named]
+        elif named:
+            ids = named
         else:
             ids = list(m.turn_order)
         if not ids:
@@ -19393,7 +19409,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "turn", "roll",
-    usage="!turn roll [<selector> ...]",
+    usage="!turn roll [<id> ...] [<selector> ...]",
     desc=(
         "Roll a new initiative for each unit in the turn order (or the "
         "units a `!find` selector picks: `!turn roll team=red`) from the "
@@ -30582,6 +30598,12 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 else v
         pov = _view_pov(ctx, m, args)
         names = [n for n in m.zone_names() if m.zone_visible_to(n, pov)]
+        if mapspec is not None:
+            # L119: only the maps `map=` names (an unknown map refused).
+            keep = {mp.name for mp in _resolve_maps(ctx, m, mapspec,
+                                                    many=True)}
+            names = [n for n in names
+                     if getattr(m.zone_map(n), "name", None) in keep]
         names = m.zones_matching(names, opts.get("tag"), opts.get("def"))
         if not names:
             return await ctx.send("No zones in this match"
@@ -37532,8 +37554,17 @@ def _packet_kwargs(ctx: ReplyContext, m: Match, tail: List[str],
                                        "`quiet`, `message=`"
                                        for k in allowed) + ".")
         if key == "from":
-            opts["dealer"] = (None if val in ("", "-", "none")
-                              else _resolve_eid(m, val))
+            dealer = (None if val in ("", "-", "none")
+                      else _resolve_eid(m, val))
+            if dealer is not None and dealer not in m.entities:
+                # L123: as deal_damage(attacker=) refuses it; a typo dealt
+                # the packet with no attacker and no word.
+                dead = m.find_corpse(dealer) is not None
+                raise NotFound(
+                    f"No unit `{val}` for `from=`"
+                    + (" (it is dead)" if dead else "")
+                    + "; `from=none` names no attacker.")
+            opts["dealer"] = dealer
         elif key in ("tags", "packet_tags"):
             opts[key] = [w for w in val.split(",") if w]
         else:
