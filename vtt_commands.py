@@ -3,6 +3,8 @@
 from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
 from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec
+from logic import held_arrivals as logic_held_arrivals, ID_RE
+from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
@@ -944,7 +946,7 @@ class CommandRegistry:
             finally:
                 READ_ONLY_EVAL.reset(read_token)
             await _close_unanswered_window(ctx, mgr, name, args)
-            await _settle_end_turn(ctx, mgr)
+            await _settle_end_turn(ctx, mgr, _changes_match(name, args))
         except VTTError as e:
             # Inside a batch / macro / sweep / action nobody can be asked:
             # a near-miss name is named in the refusal (W20).
@@ -1251,6 +1253,9 @@ class CommandRegistry:
         # run shares the outer command's.
         odds_token = (ODDS_BUDGET.set([0]) if ODDS_BUDGET.get() is None
                       else None)
+        # The selector budget the same way (X34).
+        query_token = (_QUERY_COMMAND.set([None])
+                       if _QUERY_COMMAND.get() is None else None)
         # Lines about one unit (deaths, revives) carry a tag naming it; every
         # reply of this command drops those its channel's view can't see
         # and strips the tag from the rest.
@@ -1339,6 +1344,8 @@ class CommandRegistry:
                 PRIVATE_SCAN.reset(scan_token)
             if odds_token is not None:
                 ODDS_BUDGET.reset(odds_token)
+            if query_token is not None:
+                _QUERY_COMMAND.reset(query_token)
             CURRENT_WORKSPACE.reset(ws_token)
             COMMAND_CTX.reset(cctx_token)
             FORMULA_LOG_SINK.reset(sink_token)
@@ -1627,7 +1634,7 @@ class CommandRegistry:
             finally:
                 READ_ONLY_EVAL.reset(read_token)
             await _close_unanswered_window(ctx, mgr, name, args)
-            await _settle_end_turn(ctx, mgr)
+            await _settle_end_turn(ctx, mgr, _changes_match(name, args))
         except VTTError as e:
             await _refuse_with_suggestions(ctx, mgr, name, args, e,
                                            offer=_RUN_DEPTH.get() <= 1)
@@ -1788,7 +1795,7 @@ class CommandRegistry:
                     try:
                         await _close_unanswered_window(ctx, mgr, name, args)
                         # A watcher's effect may have called end_turn().
-                        await _settle_end_turn(ctx, mgr)
+                        await _settle_end_turn(ctx, mgr, True)
                     except VTTError as e:
                         await ctx.send(f"❌ {e}")
             finally:
@@ -2294,7 +2301,8 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
 # Subcommands of a command registered without undo snapshots that change
 # the match and take a command snapshot of their own.
 _SNAPSHOT_SUBS = frozenset({("turn", "set"), ("turn", "grant"),
-                            ("turn", "roll")})
+                            ("turn", "roll"), ("turn", "done"),
+                            ("turn", "reset")})
 
 # Commands that only read the match (no undo snapshot either): the journal
 # doesn't serialize it around them.
@@ -2310,7 +2318,7 @@ def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
     # Output of the changes the turn's hooks made through formulas goes
     # with the hook lines, ahead of whose turn it now is.
     fire_log = list(fire_log) + _take_formula_log()
-    if m._team_turns() and m.extra_turn is None:
+    if (m._team_turns() or m.extra_group) and m.extra_turn is None:
         if not m.side_key:
             if not fire_log:
                 return _no_turn_order_text(ctx, m)
@@ -2339,30 +2347,72 @@ def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
     return "\n".join(lines) if lines else "✅"
 
 
-async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager) -> None:
+def _changes_match(name: str, args: List[str]) -> bool:
+    """Whether a command may change the match, for the settling that
+    reads the GM's formulas after it (side_auto_end's done conditions):
+    a read or `!as` reads nothing (L107, X39: a player's `!map` passed
+    sides and read every done condition)."""
+    return name.lower() != "as" and not _guarded_read(name, args)
+
+
+async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager,
+                           changed: bool = True) -> None:
     """end_turn() (#391): after a command, or a batch / macro / sweep line,
     the channel match's pending request passes the turn, once no action is
     running and no reaction exchange waits. A turn change whose hooks call
     end_turn() again passes the turn again, at most once per unit in the
-    turn order (and once more) per command, then a ⚠️ drops the rest."""
+    turn order (and once more) per command, then a ⚠️ drops the rest.
+    side_auto_end is read only after a command that may change the match
+    (`changed`), and passes at most one round of sides per command."""
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
-    auto = _side_auto_end_due(m)
+    auto = changed and _side_auto_end_due(m)
+    if m is not None and m.side_auto_end_stalled is not None and changed:
+        # L107: stalled, side_auto_end passes nothing until a side the
+        # turn sits on has a unit that isn't done; a host's `!turn next`
+        # moves one side and the stall follows it.
+        if auto:
+            m.side_auto_end_stalled = m.turns_elapsed
+            auto = False
+        elif not m.end_turn_pending:
+            m.side_auto_end_stalled = None
     if m is None or not (m.end_turn_pending or auto) \
             or getattr(m, "_action_depth", 0) > 0 \
             or m.reaction_stack or m.reaction_queue:
         await _settle_extra_turns(ctx, m)
         return
     bound = len(m.turn_order) + 1
+    sides_all = set(m._side_order())
+    # L107: sides seen done at the start of their turn by this command's
+    # passes; once every side is and a round has opened, it stops there.
+    seen: Set[str] = set()
+    start_round = m.round_number
+    auto_cap = 2 * max(1, len(sides_all)) + 2
     passes = 0
+    auto_passes = 0
     while m.end_turn_pending or auto:
         if auto and not m.end_turn_pending:
             # side_auto_end: every unit taking the side's turn is done.
-            if passes >= bound:
-                return
+            if m.extra_turn is None and not m.extra_side and m.side_key:
+                seen.add(m.side_key)
+            if ((sides_all <= seen and m.round_number > start_round
+                    and not m.round_closing and m.extra_turn is None
+                    and not m.extra_side)
+                    or auto_passes >= auto_cap or passes >= bound):
+                # L107: a whole round of sides done at their start; the
+                # turn stays with this side until a unit of it isn't done
+                # or a host moves the turn.
+                m.side_auto_end_stalled = m.turns_elapsed
+                await ctx.send(
+                    f"⚠️ side_auto_end: every side was done at the start "
+                    f"of its turn for a whole round; the turn stays with "
+                    f"`{m.side_label(m.side_key)}`, and side_auto_end passes "
+                    f"nothing until a side the turn reaches has a unit that "
+                    f"isn't done (`!turn next` moves it by hand).")
+                break
             passes += 1
-            await ctx.send(f"⏭ side_auto_end: every unit of "
-                           f"`{m.side_label(m.side_key)}` is done.\n"
+            auto_passes += 1
+            await ctx.send(_side_auto_end_line(m) + "\n"
                            + _turn_next_text(ctx, m))
             m = mgr.matches.get(mid)
             if m is None or m.reaction_stack or m.reaction_queue:
@@ -2386,12 +2436,34 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager) -> None:
 
 
 def _side_auto_end_due(m: Optional[Match]) -> bool:
-    """side_auto_end (team turns): every unit taking the side's regular
-    turn is done; never during an extra turn or an interruption."""
-    return bool(m is not None and m._team_turns()
-                and m.rules.get("side_auto_end") and m.side_key
-                and m.extra_turn is None and not m.extra_side
-                and not m.suspended_side and m.side_all_done())
+    """side_auto_end (team turns): every unit taking the side's turn is
+    done; also an extra turn under way once its unit is done, or an extra
+    side turn once its side is (user call: a done mark there ended
+    nothing, and the turn waited with nobody able to act)."""
+    if not (m is not None and (m._team_turns() or m.extra_group)
+            and m.rules.get("side_auto_end")):
+        return False
+    if m.extra_turn is not None:
+        return bool(m.extra_turn) and m.unit_done(m.extra_turn)
+    if m.extra_side:
+        return bool(m.side_key) and m.side_all_done()
+    return bool(m.side_key and not m.suspended_side and m.side_all_done())
+
+
+def _side_auto_end_line(m: Match) -> str:
+    """The line side_auto_end passes the turn under."""
+    if m.extra_turn:
+        return (f"⏭ side_auto_end: {m.say_name(m.extra_turn)} is done "
+                f"with its extra turn.")
+    if m.extra_group:
+        return ("⏭ side_auto_end: "
+                + ", ".join(m.say_name(u) for u in m.side_units)
+                + " are done with their extra turn.")
+    if m.extra_side:
+        return (f"⏭ side_auto_end: every unit of "
+                f"`{m.side_label(m.side_key)}` is done with its extra turn.")
+    return (f"⏭ side_auto_end: every unit of "
+            f"`{m.side_label(m.side_key)}` is done.")
 
 
 async def _settle_extra_turns(ctx: ReplyContext, m: Optional[Match]) -> None:
@@ -3093,7 +3165,7 @@ _UNCHANGED = object()
 
 HELD_PASSIVE_USAGE = ('add <passive_id> <when> [target=PATH] '
                       '[scope=exact|children|deep] [priority=<n>] '
-                      '[extra_turns=on|off] [condition=<expr>] "<formula>" '
+                      '[extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>" '
                       '| remove <passive_id> '
                       '| list | clear')
 
@@ -3145,7 +3217,7 @@ def edit_held_passives(words: List[str], bundle: Any, what: str,
     if len(words) < 4:
         raise VTTError(f"Usage: `{usage}`.")
     pid, when = words[1], ",".join(passive_hooks(words[2].lower()))
-    target, scope, prio, xturns, cond, rest = _passive_opts(words[3:])
+    target, scope, prio, xturns, joiners, gturns, cond, rest = _passive_opts(words[3:])
     formula = normalize_body_source(" ".join(rest).strip())
     if not formula:
         raise VTTError("Passive formula cannot be empty.")
@@ -3161,6 +3233,10 @@ def edit_held_passives(words: List[str], bundle: Any, what: str,
         rec["priority"] = prio
     if xturns is not None:
         rec["extra_turns"] = xturns
+    if joiners is not None:
+        rec["joiners"] = joiners
+    if gturns is not None:
+        rec["group_turns"] = gturns
     _p, problem = held_passive_spec(pid, rec)
     if problem:
         raise VTTError(f"Passive `{pid}`: {problem}")
@@ -3176,6 +3252,30 @@ _ACTION_FORMULA_FIELDS = frozenset({
     "body", "prepare", "cost", "condition", "affects", "target_condition",
     "before", "after", "auto_when", "description", "say_format",
     "condition_message", "target_condition_message", "list_note"})
+
+
+def _refuse_anchored_edit(m: "Match", name: str) -> None:
+    """L90: an anchored zone (an aura) takes its cells from its anchor:
+    `!zone shift`, `!zone cell add|remove` and `!zone fill` are refused,
+    as zone_move refuses it (they reshaped it until the next move)."""
+    why = m.status_aura_refusal(name, "reshaped")
+    if why:
+        raise VTTError(why)
+    z = m.find_zone(name)
+    if isinstance(z, dict) and z.get("anchor"):
+        raise VTTError(f"Zone `{name}` is an aura of `{z['anchor']}`: its "
+                       f"cells follow its anchor (`!zone unanchor {name}` "
+                       f"first).")
+
+
+def _check_action_name(aname: str) -> None:
+    """An action a status or a zone holds is named by a dict key, which
+    the action's data readers join to a field path with dots (L98): a
+    name holding a dot is refused, as an action in a unit's vars can't
+    have one."""
+    if "." in aname or not aname.strip():
+        raise VTTError(f"`{aname}` can't name an action: no dots (an "
+                       f"action's data is read at `<name>.<field>`).")
 
 
 ZONE_ACTION_USAGE = ("list | remove <action> | reach <n|-> | tags "
@@ -3258,6 +3358,7 @@ def _zone_action_edit(holder: Dict[str, Any], words: List[str], what: str,
     if len(words) < 3:
         raise VTTError(f"Usage: `{usage}`.")
     aname, field = words[0], words[1]
+    _check_action_name(aname)
     if aname.lower() in ("list", "remove", "reach", "tags"):
         raise VTTError(f"`{aname}` is a word of `{usage}`, not an action "
                        f"name.")
@@ -4638,12 +4739,20 @@ def _private_text(m: Match) -> str:
     return str(m.rules.get("private_var_text", "?"))
 
 
-def _visible_actions(m: Match, e: Entity,
-                     pov: Optional[str]) -> Dict[str, List[Any]]:
+def _private_action_name(m: Match) -> str:
+    return str(m.rules.get("private_action_name_text", "???"))
+
+
+def _visible_actions(m: Match, e: Entity, pov: Optional[str], *,
+                     private_too: bool = False) -> Dict[str, List[Any]]:
     """The actions of `e` (its own, without a seat's) a viewer on `pov`
     may see, as discover_actions gives them: under a disguise the decoy
     actions in its `vars`, else those entity_description_action_visibility
-    lets the view see (every one without a team view)."""
+    lets the view see (every one without a team view). The actions whose
+    path the command's reader may not read (#648) only with `private_too`
+    (the listings, which show them as private_action_name_text) and never
+    under private_container_effects hide: a lookup by name, `!find
+    action:` and Tab answer them as missing."""
     from types import SimpleNamespace
     from action import discover_actions
     dis = m._effective_disguise(e, pov) if pov is not None else None
@@ -4658,7 +4767,8 @@ def _visible_actions(m: Match, e: Entity,
     droot = src.vars if dis is not None else None
     for name, acts in discover_actions(src, m.rules).items():
         keep = [a for a in acts if m.action_visible(e, a.full_path, pov)
-                and not (hide and _path_private(m, e, a.full_path, droot))]
+                and not ((hide or not private_too)
+                         and _path_private(m, e, a.full_path, droot))]
         if keep:
             out[name] = keep
     return out
@@ -4672,7 +4782,7 @@ def _description_actions(m: Match, e: Entity, pov: Optional[str],
     from action import discover_mount_actions
     fmt = _description_rule(m, "entity_description_action_format")
     rows: List[Tuple[Any, Optional[Entity], str]] = []
-    found = _visible_actions(m, e, pov)
+    found = _visible_actions(m, e, pov, private_too=True)
     for name in sorted(found):
         for act in found[name]:
             rows.append((act, None if dis is not None else e, ""))
@@ -4684,6 +4794,7 @@ def _description_actions(m: Match, e: Entity, pov: Optional[str],
                 for act in acts:
                     rows.append((act, veh, e.mounted_on or ""))
     lines = []
+    hidden_lines = []
     droot = (dis.get("vars") if dis is not None
              and isinstance(dis.get("vars"), dict) else None)
     for act, holder, via in rows:
@@ -4693,6 +4804,15 @@ def _description_actions(m: Match, e: Entity, pov: Optional[str],
                                 None if via else droot)
         if private and via and _effects_hidden(m):
             continue
+        if private:
+            # A private action (#648): listed, everything about it hidden,
+            # after the others (its place in name order would tell its name).
+            q = _private_text(m)
+            hidden_lines.append(_render_template(fmt, {
+                "name": _private_action_name(m), "target": q,
+                "description": "", "tags": q, "path": q, "forbidden": "",
+                "via": via}))
+            continue
         forbid = (_action_forbid_note(m, e.id, act, via or None)
                   if holder is not None else "")
         actx = {
@@ -4700,12 +4820,12 @@ def _description_actions(m: Match, e: Entity, pov: Optional[str],
             "target": "" if act.target_type == "none" else act.target_type,
             "description": act.description,
             "tags": ", ".join(act.tags),
-            "path": _private_text(m) if private else act.full_path,
+            "path": act.full_path,
             "forbidden": forbid,
             "via": via,
         }
         lines.append(_render_template(fmt, actx))
-    return lines
+    return lines + hidden_lines
 
 
 def _description_statuses(m: Match, status: Dict[str, Any]) -> List[str]:
@@ -5367,6 +5487,28 @@ async def _private_reminder(ctx: ReplyContext, mgr: MatchManager,
         f"or `!ent info <id> full` shows them (private_var_host_reminder).")
 
 
+def _resolve_me_seen(m: Any, token: Any) -> Any:
+    """`me` (#400) as resolve_me reads it; for a player under a team view,
+    a focused unit (or corpse) the view can't see answers as no focus at
+    all (V40: a hidden unit and a deleted one answered apart)."""
+    eid = resolve_me(m, token)
+    tv = _TYPED_UNIT_VIEW.get()
+    if eid != token and tv is not None and tv[0] == getattr(m, "id", None) \
+            and not tv[2]:
+        if eid in m.entities:
+            hidden = _pov_hides(m, tv[1], eid)
+        else:
+            loc = m.find_corpse(eid)
+            hidden = loc is None or not m.corpse_visible_to(
+                eid, loc[2], loc[0], loc[1], tv[1], loc[3])
+    else:
+        hidden = False
+    if hidden:
+        raise NotFound("`me` names the unit you focused, and you have none "
+                       "on this match: `!ent focus <unit>` sets it.")
+    return eid
+
+
 def _resolve_eid(m, token: str, view: bool = True) -> str:
     """
     Accepts an entity id token and returns a concrete entity id.
@@ -5391,7 +5533,7 @@ def _resolve_eid(m, token: str, view: bool = True) -> str:
         if not eid:
             raise NotFound("No current entity (turn order is empty).")
     elif t == "me":
-        eid = resolve_me(m, token)
+        eid = _resolve_me_seen(m, token)
     tv = _TYPED_UNIT_VIEW.get() if view else None
     if tv is not None and tv[0] == getattr(m, "id", None) and (
             eid not in m.entities or _pov_hides(m, tv[1], eid)):
@@ -5510,7 +5652,8 @@ def _passive_opts(tokens: List[str]):
     one is the formula (`x=1`), and a mistyped option is refused, since it
     would otherwise start the formula and fail as a bare "Syntax error"."""
     opts: Dict[str, Any] = {"target": "", "scope": "deep", "priority": 0,
-                            "extra_turns": None, "condition": ""}
+                            "extra_turns": None, "joiners": None, "group_turns": None,
+                            "condition": ""}
     rest = list(tokens)
 
     def take(word: str) -> None:
@@ -5527,10 +5670,14 @@ def _passive_opts(tokens: List[str]):
             opts["priority"] = checked_priority(val, "priority=")
         elif key == "extra_turns":
             opts["extra_turns"] = _extra_turns_word(val, "extra_turns=")
+        elif key == "joiners":
+            opts["joiners"] = _joiners_word(val, "joiners=")
+        elif key == "group_turns":
+            opts["group_turns"] = _group_turns_word(val, "group_turns=")
         else:
             raise VTTError(f"Unknown option `{key}=` (it takes: `target=`, "
                            f"`scope=`, `priority=`, `extra_turns=`, "
-                           f"`condition=`).")
+                           f"`joiners=`, `group_turns=`, `condition=`).")
 
     while len(rest) > 1 and (re.fullmatch(r"[A-Za-z_]\w*=\S*", rest[0])
                              or rest[0].startswith("condition=")):
@@ -5538,10 +5685,13 @@ def _passive_opts(tokens: List[str]):
     # #584: the options may also follow the formula (only the option
     # words: a formula's last word `x=1` stays the formula's).
     while len(rest) > 1 and re.match(
-            r"(target|scope|priority|extra_turns|condition)=", rest[-1]):
+            r"(target|scope|priority|extra_turns|joiners|group_turns|"
+            r"condition)=",
+            rest[-1]):
         take(rest.pop())
     return (opts["target"], opts["scope"], opts["priority"],
-            opts["extra_turns"], opts["condition"], rest)
+            opts["extra_turns"], opts["joiners"], opts["group_turns"],
+            opts["condition"], rest)
 
 
 def _check_passive_formulas(formula: str, condition: str,
@@ -5643,6 +5793,42 @@ def _extra_turns_text(v: Optional[bool]) -> str:
             else ("on" if v else "off"))
 
 
+def _joiners_word(word: str, what: str) -> Optional[bool]:
+    """A passive's joiner setting: on / off, or `default` (the
+    side_joiner_turn_start rule decides)."""
+    w = str(word).strip().lower()
+    if w in ("default", "rule", "-"):
+        return None
+    try:
+        return _parse_bool(w)
+    except VTTError:
+        raise VTTError(f"`{what}` takes on, off or default (the "
+                       f"side_joiner_turn_start rule), not `{word}`.")
+
+
+def _group_turns_word(word: str, what: str) -> Optional[bool]:
+    """A passive's group-turn setting (#653): on / off, or `default` (the
+    group_turn_side_hooks rule decides)."""
+    w = str(word).strip().lower()
+    if w in ("default", "rule", "-"):
+        return None
+    try:
+        return _parse_bool(w)
+    except VTTError:
+        raise VTTError(f"`{what}` takes on, off or default (the "
+                       f"group_turn_side_hooks rule), not `{word}`.")
+
+
+def _group_turns_text(v: Optional[bool]) -> str:
+    return ("default (group_turn_side_hooks)" if v is None
+            else ("on" if v else "off"))
+
+
+def _joiners_text(v: Optional[bool]) -> str:
+    return ("default (side_joiner_turn_start)" if v is None
+            else ("on" if v else "off"))
+
+
 def _priority_text(p) -> str:
     """` pri N` for a passive with a priority (0 shows nothing), and its
     extra-turn setting when it has one (#224)."""
@@ -5650,6 +5836,12 @@ def _priority_text(p) -> str:
     xt = getattr(p, "extra_turns", None)
     if xt is not None:
         out += f" extra_turns {'on' if xt else 'off'}"
+    jn = getattr(p, "joiners", None)
+    if jn is not None:
+        out += f" joiners {'on' if jn else 'off'}"
+    gt = getattr(p, "group_turns", None)
+    if gt is not None:
+        out += f" group_turns {'on' if gt else 'off'}"
     fx = getattr(p, "sprite_effects", None)
     if fx is not None:
         names = [k or "1" for k, _r in sprite_effect_items(fx)]
@@ -5974,7 +6166,19 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         cur = (m.current_entity_id() if m.round_started and (
             m.extra_turn is not None
             or 0 <= m.active_index < len(m.turn_order)) else None)
-        if cur is None:
+        if cur is None and m.extra_group and m.side_key:
+            members = [u for u in m.side_units if u in m.entities
+                       and not _pov_hides(m, pov, u)]
+            turn = ("an extra turn for "
+                    + ", ".join(f"`{u}`" for u in members)
+                    if members else "an unseen extra turn")
+        elif cur is None and m._team_turns() and m.side_key:
+            members = [u for u in m.side_units if u in m.entities]
+            turn = (f"side **{m.side_label(m.side_key)}**"
+                    if pov is None or not members or not all(
+                        _pov_hides(m, pov, u) for u in members)
+                    else "an unseen side")
+        elif cur is None:
             turn = "not started"
         elif _pov_hides(m, pov, cur):
             turn = "an unseen unit"
@@ -9783,6 +9987,19 @@ def _no_turn_order_text(ctx: ReplyContext, m: Match) -> str:
             f"add {init_var} <n>`) starts every new unit with one.")
 
 
+def _carried_maps_note(m: Match, eid: str, what: str) -> Optional[str]:
+    """W31: until #509 a template save or clone leaves the maps a body
+    carries out; say so, naming them, as `!prefab save` does."""
+    names: List[str] = []
+    for uid in [eid] + [u.id for u in m.entity_part_subtree(eid)]:
+        names += [mp.name for mp in m.maps_carried_by(uid)]
+    if not names:
+        return None
+    return (f"{what} leaves out the map(s) `{eid}` carries ("
+            + ", ".join(f"`{n}`" for n in names)
+            + "): carried maps aren't copied yet.")
+
+
 def _clone_spot(m: Match, src: Entity, mp: "Map",
                 near: Optional[int]) -> Optional[Tuple[int, int]]:
     """Where `!ent clone` without coordinates puts a copy of `src` (#590):
@@ -9832,11 +10049,16 @@ def _spawn_many(m: Match, name: str, tpl: Dict[str, Any], x: int, y: int,
     ids: List[str] = []
     log: List[str] = []
     try:
-        for _ in range(count):
-            new_id, more = m.spawn_template(name, tpl, x, y,
-                                            near_radius=radius, mp=mp)
-            ids.append(new_id)
-            log += [str(v) for v in more]
+        # L95: every copy stands before any copy's arrival hooks fire (as
+        # `!ent clone ... count=` does), so a killing cell takes one copy.
+        arrived: List[str] = []
+        with logic_held_arrivals(arrived):
+            for _ in range(count):
+                new_id, more = m.spawn_template(name, tpl, x, y,
+                                                near_radius=radius, mp=mp)
+                ids.append(new_id)
+                log += [str(v) for v in more]
+        log += [str(v) for v in arrived]
     except VTTError as ex:
         _rollback_match(m, None, pre)
         raise VTTError(f"Only {len(ids)} of {count} `{name}` fit"
@@ -10134,6 +10356,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         else:
             name = check_template_name(words[1] if len(words) > 1 else e.id)
             data = m.capture_template(e, notes=notes)
+            carried = _carried_maps_note(m, e.id, "The template")
+            if carried:
+                notes.append(carried)
             old = mgr.templates.get(name)
             if isinstance(old, dict) and not _is_partial(old):
                 # A re-save keeps what a spawn of it takes and runs (#627).
@@ -10802,8 +11027,13 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         ran = (" (its on_spawn ran" + (" for each" if count > 1 else "")
                + ")") if tpl.get(TEMPLATE_ON_SPAWN_KEY) else ""
         if count > 1:
-            spots = ", ".join(f"`{i}` ({m.entities[i].x},{m.entities[i].y})"
-                              for i in ids if i in m.entities)
+            def spot(i: str) -> str:
+                if i in m.entities:
+                    return f"`{i}` ({m.entities[i].x},{m.entities[i].y})"
+                # L95: a copy its arrival killed or removed is named so.
+                return (f"`{i}` (died on arrival)" if m.find_corpse(i)
+                        else f"`{i}` (gone on arrival)")
+            spots = ", ".join(spot(i) for i in ids)
             return await ctx.send("\n".join(
                 [f"✨ Spawned {count} from template `{name}`"
                  f"{_on_map(m, smp)}: {spots}{ran}."] + log))
@@ -11353,7 +11583,8 @@ _PREFAB_USAGE = {
     "save": ("!prefab save <name> [<x1> <y1> <x2> <y2>] [map=<map>] "
              "[only=<kinds>] [definitions=all] [folder=<folder>]"),
     "stamp": ("!prefab stamp <name> <x> <y> [map=<map>] [mode=<mode>] "
-              "[rotate=<deg>] [flip=<h|v>] [team=<team>] [confirm]"),
+              "[rotate=<deg>] [flip=<h|v>] [team=<team>] [prefix=<word>] "
+              "[confirm]"),
     "show": "!prefab show <name> [text|image]",
     "list": "!prefab list [tag=<filter>] [folder=<folder>] [prefix]",
     "tags": "!prefab tags <name> [<tag ...> | -]",
@@ -11602,8 +11833,8 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if words not in ([], ["confirm"]):
             raise VTTError(f"Unexpected `{' '.join(words)}` — usage: "
                            f"`{usage}`.")
-        _check_options(args[4:], {"map", "mode", "rotate", "flip", "team"},
-                       "prefab stamp")
+        _check_options(args[4:], {"map", "mode", "rotate", "flip", "team",
+                                  "prefix"}, "prefab stamp")
         m = active_match(mgr, ctx)
         smp = _one_map(ctx, m, opts.get("map"), strict=True)
         name, pf = _get_prefab(mgr, args[1], read=True)
@@ -11616,7 +11847,7 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         res = stamp_prefab(mgr, m, name, pf, x, y, smp,
                            mode=opts.get("mode", "").lower() or None,
                            rotate=rotate, flip=flip, team=opts.get("team"),
-                           confirm=bool(words))
+                           confirm=bool(words), prefix=opts.get("prefix"))
         lines = [f"🧱 Stamped prefab `{name}` at ({x},{y})"
                  + _on_map(m, smp)
                  + (f", turned {rotate}°" if rotate else "")
@@ -12872,6 +13103,26 @@ async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
         _rerun_handover(mgr, m, old)
     mgr.matches[mid] = old
     mgr.apply_system_rules(old)
+    if old.journal is not None and old.system_name in mgr.systems:
+        # J19: the restore under today's rules (a var-name rule changed
+        # meanwhile renames vars) is journaled, chain and state, so a
+        # replay goes on from what the server holds.
+        now = chain_systems(mgr, old)
+        if now != _journal_known_systems(old.journal):
+            old.journal.add({"kind": "systems", "at": _now_iso(),
+                             "by": COMMAND_USER.get() or "",
+                             "uid": ctx_user(ctx),
+                             "cmd": ["match", "rerun", "undo", mid],
+                             "system_name": old.system_name,
+                             "systems": now})
+        post = old.to_dict(include_history=False)
+        old.journal.add_state({"kind": "state", "at": _now_iso(),
+                               "by": COMMAND_USER.get() or "",
+                               "cmd": ["match", "rerun", "undo", mid],
+                               "rng": [effective_seed(old),
+                                       old.rng_position(),
+                                       old.rng_position()],
+                               "hash": state_hash(post, old)}, post)
     handled = getattr(mgr, "_journal_handled", None)
     if handled is not None:
         handled.add(mid)
@@ -12987,6 +13238,21 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                 # checked unchanged before the replay began.
                 if m.system_name in mgr.systems:
                     mgr.apply_system_rules(m, sync_defaults=True)
+                # J20: the edit's command settled the match after it (the
+                # suppression judgement, the watcher poll) before the entry
+                # took its hash; the replay settles the same way and checks.
+                try:
+                    if m.suppress_trigger_names():
+                        m.judge_suppression()
+                    if m.has_watchers():
+                        m.fire_watchers()
+                except VTTError:
+                    pass
+                _take_formula_log()
+                if (first_off is None and e.get("hash")
+                        and state_hash(m.to_dict(include_history=False))
+                        != e["hash"]):
+                    first_off = f"at #{n} (systems `{m.system_name}` changed)"
                 if verbose:
                     out.append(journal_entry_text(e))
             elif kind == "template":
@@ -16146,8 +16412,8 @@ registry.annotate_sub(
     "system", "defpassive",
     usage=("!system defpassive <add <system> <id> <when> [target=PATH] "
            "[scope=exact|children|deep] [priority=<n>] "
-           "[extra_turns=on|off] [condition=<expr>] <formula ...> | remove <system> <id> | "
-           "extra_turns <system> <id> <on|off|default> | "
+           "[extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] <formula ...> | remove <system> <id> | "
+           "extra_turns <system> <id> <on|off|default> | joiners <system> <id> <on|off|default> | group_turns <system> <id> <on|off|default> | "
            "enable <system> <id|all> | disable <system> <id|all> | "
            "priority <system> <id> <n> | list <system> | hooks <system>>"),
     desc=(
@@ -16855,7 +17121,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         args[1] = resolve_arg_token(args[1], m, self_id=None)
         if sub != "add":
             # `me` (#400): the caller's focused unit.
-            args[1] = resolve_me(m, args[1])
+            args[1] = _resolve_me_seen(m, args[1])
 
     self_id: Optional[str] = None
     if len(args) >= 2:
@@ -16979,8 +17245,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if init_var not in e.vars and eid in m.entities \
                 and eid not in m.turn_order:
             msg += (f"\nℹ️ `{eid}` has no `{init_var}`, so it stands outside "
-                    f"the turn order: `!ent init {eid} <n>` or `!turn roll` "
-                    f"puts it in.")
+                    f"the turn order: `!ent init {eid} <n>` or `!turn roll "
+                    f"{eid}` puts it in.")
         if spawn_log:
             msg += "\n" + "\n".join(spawn_log)
         return await ctx.send(msg)
@@ -17318,6 +17584,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if dest_path.startswith(src_path + "."):
                 raise VTTError(f"`{dest_path}` is inside `{src_path}`, which "
                                f"the move deletes.")
+        move_pre = (m.to_dict(include_history=False)
+                    if sub == "var_move" else None)
         with template_route("move" if sub == "var_move" else "copy"):
             log: List[str] = []
             if dest_ref:
@@ -17327,12 +17595,20 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             else:
                 m.corpse_var_set(dest_id, dest_path, copy.deepcopy(val))
             if sub == "var_move":
-                if src_ref:
-                    m.store_delete(*src_ref, src_path)
-                elif src_cid is not None:
-                    m.corpse_var_del(src_id, src_path)
-                elif src_id in m.entities:
-                    log.extend(m.entities[src_id].remove_var(src_path))
+                try:
+                    if src_ref:
+                        m.store_delete(*src_ref, src_path)
+                    elif src_cid is not None:
+                        m.corpse_var_del(src_id, src_path)
+                    elif src_id in m.entities:
+                        log.extend(m.entities[src_id].remove_var(src_path))
+                except VTTError:
+                    # L85: a source that can't be deleted (a vital, a
+                    # store's clamp table) leaves the destination as it
+                    # was, as the formula form does.
+                    from action import _rollback_match
+                    _rollback_match(m, mgr, move_pre)
+                    raise
         verb = "Moved" if sub == "var_move" else "Copied"
 
         def who(rid: str, cid_: Optional[str], ref_: Any, path: str) -> str:
@@ -17806,6 +18082,11 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return
         src_id = _resolve_eid(m, args[1])
         new_id_base = args[2]
+        if not ID_RE.fullmatch(new_id_base):
+            # L99: the copy's id passes the check `!ent add` makes.
+            return await ctx.send(
+                f"❌ `{new_id_base}` can't be a unit id: letters, digits, "
+                f"`_` and `-`, at most 40.")
         coord_tokens, map_spec = _pop_map_opt(args[3:])
         clone_count: Optional[int] = None
         clone_near: Optional[int] = None
@@ -17991,6 +18272,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             placed = ", ".join(f"`{cid}`@({x},{y})" for cid, x, y in plan)
             msg = (f"Cloned `{src_id}` → {len(plan)} copies"
                    f"{_on_map(m, cmap)}: {placed}.")
+        carried = _carried_maps_note(m, src_id, "The clone")
+        if carried:
+            msg += "\n⚠️ " + carried
         if logs:
             msg += "\n" + "\n".join(logs)
         return await ctx.send(msg)
@@ -18895,18 +19179,32 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             else:
                 mark, note = "  ", ""
             lines.append(f"{mark} **{m.side_label(key)}**{note}")
+            if key == m.side_key:
+                done_budget = [owner_limit("done_condition_checks")]
             for u in members:
                 e = m.entities[u]
                 tag = ""
                 if key == m.side_key and u in m.side_skipped:
                     tag = " — skipped"
                 elif key == m.side_key and u in m.side_units \
-                        and m.unit_done(u):
+                        and _done_tag(m, u, done_budget):
                     tag = " — done"
                 elif key == m.side_key and u not in m.side_units:
                     tag = " — sits this turn out"
                 lines.append(f"     `{u}` **{m.entity_display_name(e, pov)}**"
                              f" ({init_label} {e.initiative}){tag}")
+            if key == m.side_key and m.extra_turn is None:
+                # A unit switched away under team_switch_turns once acts
+                # on for the turn it started with (user call, L100).
+                for u in m.side_units:
+                    e = m.entities.get(u)
+                    if e is None or m.side_of(u) == key \
+                            or _pov_hides(m, pov, u):
+                        continue
+                    lines.append(
+                        f"     `{u}` **{m.entity_display_name(e, pov)}** "
+                        f"({init_label} {e.initiative}) — finishing this "
+                        f"turn, now on **{m.side_label(m.side_of(u))}**")
         if len(lines) == 1:
             lines.append("(empty)")
         extra = _extra_turn_lines(m, pov)
@@ -18970,7 +19268,8 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         lines = m.turn_why(eid, shows=lambda u: not _pov_hides(m, pov, u),
                            read=_read)
         if m._team_turns():
-            lines = m.side_why(eid) + lines
+            lines = m.side_why(
+                eid, shows=lambda u: not _pov_hides(m, pov, u)) + lines
         return await ctx.send("\n".join(lines))
     if sub == "set" and m._team_turns() and len(args) > 1:
         key = _side_key_arg(m, args[1])
@@ -19015,6 +19314,16 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send("\n".join(lines))
     if sub == "grant":
         return await ctx.send(_turn_grant(ctx, m, args[1:]))
+    if sub == "reset":
+        # #632: end the battle's turns; the match idles until `!turn next`.
+        _check_tail(args, 2, ("quiet",), "!turn reset [quiet]")
+        quiet = len(args) > 1 and str(args[1]).lower() == "quiet"
+        log = m.reset_turns(quiet=quiet)
+        return await ctx.send("\n".join(
+            log + [f"⏹ Turns reset: no turn is under way and every unit may "
+                   f"act. `!turn next` "
+                   + ("starts the next turn." if m.rules.get("turn_mode")
+                      == "atb" else f"opens round {m.round_number}.")]))
     if sub == "done":
         # Team turns: a unit is done for the side's turn (or no longer).
         if len(args) < 2:
@@ -19030,12 +19339,28 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "roll":
         # #59: new initiatives from the initiative_roll_formula rule, for
         # the units a `!find` selector picks (default: the turn order).
-        if len(args) > 1:
+        # L117: bare unit ids roll those units (one outside the order
+        # too); the other words are a `!find` selector.
+        named: List[str] = []
+        words: List[str] = []
+        for t in args[1:]:
+            if (":" not in t and not any(op in t for op in "=<>!")
+                    and t not in ("dead", "all", "count", "ids")):
+                eid = _resolve_eid(m, t)
+                if eid not in m.entities:
+                    raise NotFound(f"Entity '{t}' not found.")
+                named.append(eid)
+            else:
+                words.append(t)
+        if words:
             predicates = _bind_find_maps(
-                ctx, m, [_parse_find_selector(t) for t in args[1:]])
+                ctx, m, [_parse_find_selector(t) for t in words])
             with _selector_view(m, predicates):
                 ids = [e.id for e in m.entities_in_turn_order()
                        if _find_match_entity(m, e, predicates, None)]
+            ids = named + [i for i in ids if i not in named]
+        elif named:
+            ids = named
         else:
             ids = list(m.turn_order)
         if not ids:
@@ -19066,11 +19391,60 @@ def _extra_turn_lines(m: Match, pov: Optional[str]) -> List[str]:
         shown = name(m.extra_turn)
         if shown:
             out.append(f"⏩ now taking an extra turn: {shown}")
-    queued = [x for x in (name(eid) for eid in m.extra_turns) if x]
+    if m.extra_group and m.side_key:
+        shown = [x for x in (name(u) for u in m.side_units) if x]
+        if shown:
+            out.append("⏩ now taking an extra turn together: "
+                       + ", ".join(shown))
+
+    def entry(x: str) -> Optional[str]:
+        return _extra_entry_label(m, pov, x)
+    queued = [x for x in (entry(eid) for eid in m.extra_turns) if x]
     if queued:
         out.append("Extra turns queued (after the turn under way): "
                    + ", ".join(queued))
     return out
+
+
+def _extra_entry_label(m: Match, pov: Optional[str], x: str) -> Optional[str]:
+    """A queued extra-turn entry as the view `pov` sees it (None: it sees
+    none of its units): a unit, `team:<t>`, a group turn's units
+    (#653) or a named group."""
+    def name(eid: str) -> Optional[str]:
+        e = m.entities.get(eid)
+        if e is None or _pov_hides(m, pov, eid):
+            return None
+        return f"`{eid}` **{m.entity_display_name(e, pov)}**"
+    if x.startswith("team:"):
+        units = m.side_members("t:" + x[5:])
+        if pov is not None and units and all(_pov_hides(m, pov, u)
+                                             for u in units):
+            return None
+        return f"team **{x[5:]}**"
+    if x.startswith(GROUP_NAME_PREFIX):
+        units = m.extra_turn_units(x)
+        if pov is not None and units and all(_pov_hides(m, pov, u)
+                                             for u in units):
+            return None
+        return f"group **{x[len(GROUP_NAME_PREFIX):]}** (together)"
+    if x.startswith(GROUP_TURN_PREFIX):
+        shown = [n for n in (name(u) for u in m.extra_turn_units(x)) if n]
+        return ("(" + " + ".join(shown) + ", together)") if shown else None
+    return name(x)
+
+
+def _grant_target(m: Match, word: str) -> Any:
+    """What `!turn grant` names: a unit, `team:<t>`, `group:<name>`, or
+    units joined by commas (a group extra turn, #653)."""
+    if word.startswith(("team:", GROUP_NAME_PREFIX)):
+        return word
+    if "," in word:
+        parts = [w for w in word.split(",") if w]
+        if not parts:
+            raise VTTError("Name the units of a group extra turn "
+                           "(`!turn grant a,b`).")
+        return [_resolve_eid(m, w) for w in parts]
+    return _resolve_eid(m, word)
 
 
 def _turn_grant(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
@@ -19085,21 +19459,30 @@ def _turn_grant(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
     if word == "clear":
         eid = _resolve_eid(m, rest[1]) if len(rest) > 1 else None
         n = m.clear_extra_turns(eid)
-        whose = f" of `{eid}`" if eid else ""
-        return (f"Dropped {n} queued extra turn(s){whose}." if n else
-                f"No extra turns{whose} were queued.")
-    if rest[0].startswith("team:"):
-        eid = rest[0]
-    else:
-        eid = _resolve_eid(m, rest[0])
+        if eid:
+            return (f"Took `{eid}` out of {n} queued extra turn(s)." if n
+                    else f"No extra turns of `{eid}` were queued.")
+        return (f"Dropped {n} queued extra turn(s)." if n else
+                "No extra turns were queued.")
+    eid = _grant_target(m, rest[0])
     n = 1
     if len(rest) > 1:
         try:
             n = int(rest[1])
         except ValueError:
             raise VTTError(f"`{rest[1]}` isn't a number of turns.")
-    m.grant_extra_turns(eid, n)
-    if m._team_turns() and m.round_started:
+    added = m.grant_extra_turns(eid, n)
+    if isinstance(eid, list):
+        # #653: the grant as queued, split by team.
+        pov = _query_pov(ctx, m)
+        labels = [x for x in (_extra_entry_label(m, pov, a)
+                              for a in added[:len(added) // n]) if x]
+        return (f"⏩ Extra turns queued ({n} each): "
+                + "; then ".join(labels or ["(units this view can't see)"])
+                + f" ({len(m.extra_turns)} queued in all).")
+    if m._team_turns() and m.round_started and m.in_extra_turn():
+        when = "after the extra turn under way"
+    elif m._team_turns() and m.round_started:
         when = "now, interrupting the side's turn"
     elif m.round_started:
         when = "after the turn under way"
@@ -19131,11 +19514,17 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         last_round = None
         k = 0
         for ent in entries:
-            if ent.get("extra"):
+            if ent.get("extra") and not ent.get("side_turn"):
                 eid = ent["eid"]
-                if eid not in m.entities or _pov_hides(m, pov, eid):
+                if eid.startswith((GROUP_TURN_PREFIX, GROUP_NAME_PREFIX)):
+                    label = _extra_entry_label(m, pov, eid)
+                    if label is None:
+                        continue
+                    label += " (extra)"
+                elif eid not in m.entities or _pov_hides(m, pov, eid):
                     continue
-                label = f"`{eid}` (extra)"
+                else:
+                    label = f"`{eid}` (extra)"
             else:
                 members = [u for u in m.side_members(ent["side"])
                            if u in m.entities]
@@ -19143,7 +19532,9 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
                         _pov_hides(m, pov, u) for u in members):
                     # A side the view sees none of: left out whole.
                     continue
-                label = f"**{ent['eid']}**"
+                label = f"**{ent['eid']}**" + (
+                    " (extra)" if ent.get("extra") else "") + (
+                    " (resumes)" if ent.get("resume") else "")
             if not ent["now"]:
                 k += 1
             if ent["round"] is not None and ent["round"] != last_round:
@@ -19165,6 +19556,21 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
     k = 0
     for ent in entries:
         eid = ent["eid"]
+        if eid.startswith((GROUP_TURN_PREFIX, GROUP_NAME_PREFIX)):
+            # A group extra turn (#653): its units together.
+            label = _extra_entry_label(m, pov, eid)
+            if label is None:
+                continue
+            if not ent["now"]:
+                if want is not None and k >= want:
+                    break
+                k += 1
+            if ent["round"] is not None and ent["round"] != last_round:
+                last_round = ent["round"]
+                lines.append(f"— Round {last_round} —")
+            mark = "➡️ now:" if ent["now"] else f"{k}."
+            lines.append(f"{mark} {label} (extra)")
+            continue
         e = m.entities.get(eid)
         if e is None:
             continue
@@ -19200,6 +19606,21 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
 
 
 #annonate subcommands next to the command itself:
+registry.annotate_sub(
+    "turn", "reset",
+    usage="!turn reset [quiet]",
+    desc=("End the battle's turns (#632): the turn under way ends (its "
+          "turn-end effects run unless `quiet`), and who acted this round, "
+          "queued extra turns, the side state and any end_turn() request "
+          "are cleared. The match then idles: no turn is current and every "
+          "unit may act (actions_need_own_turn included), as before a "
+          "match's first turn. `!turn next` opens the next round; the "
+          "round number keeps counting. A `turns_reset` event goes out "
+          "(payload `round`, `quiet`): under ATB reset the charge bars in "
+          "an `event:turns_reset` passive (a ⚠️ says when no bar moved). "
+          "Refused while a reaction window is open. turn_reset() does it "
+          "from a formula."),
+)
 registry.annotate_sub(
     "turn", "done",
     usage="!turn done <id> [off]",
@@ -19250,7 +19671,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "turn", "roll",
-    usage="!turn roll [<selector> ...]",
+    usage="!turn roll [<id> ...] [<selector> ...]",
     desc=(
         "Roll a new initiative for each unit in the turn order (or the "
         "units a `!find` selector picks: `!turn roll team=red`) from the "
@@ -19277,7 +19698,20 @@ registry.annotate_sub(
           "the turn's line is extra_turn_message_format. A unit that dies "
           "or leaves loses its turns; `!turn set` keeps the queue. `list` "
           "shows the queue, `clear [id]` empties it (of <id> only). The "
-          "formula grant_turn(eid, n=1) grants from an action.")
+          "formula grant_turn(eid, n=1) grants from an action. Group "
+          "extra turns (#653): `!turn grant a,b,c` (or `group:<name>`, "
+          "its members when the turn starts) gives the units ONE extra "
+          "turn they share, run as a side's turn: any of them acts, in "
+          "any order, and `!turn next` ends it. A group turn holds one "
+          "team: a grant naming several is split into one group turn per "
+          "team, in the order of each team's first unit (`red1,blue1,red2` "
+          "-> red1 + red2, then blue1); a teamless unit, or a team's only "
+          "unit, takes a unit's extra turn. While one runs no single unit "
+          "holds the turn (current_id() / `this` refuse, side_units() "
+          "names them); a unit gone or dead by then is left out. "
+          "on_side_start / on_side_end fire per group_turn_side_hooks (a "
+          "passive's `group_turns`); the line is "
+          "group_turn_message_format.")
 )
 registry.annotate_sub(
     "turn", "set",
@@ -20244,7 +20678,8 @@ def _map_cell(ctx: ReplyContext, m, args: List[str], mp: "Map") -> str:
 _PREVIEW_USAGE = (
     "`!map preview burst <x> <y>|<eid> <r> [metric]` | "
     "`burst from=<eid> <r> [metric]` | "
-    "`cone <x> <y>|<eid> <dir> <length> [half_angle]` | "
+    "`cone <x> <y>|<eid> <dir> <length> [half_angle] [end=round|flat] "
+    "[origin=cell|edge] [metric=<m>] [from=<eid>]` | "
     "`line <x1> <y1>|<eid> <x2> <y2>|<eid>` | `rect <x1> <y1> <x2> <y2>` "
     "[color=<r,g,b|#rrggbb>] [opacity=<0-100>]")
 
@@ -20330,7 +20765,8 @@ def _body_burst_cells(ctx, m, token: str, r: Any, metric: str,
 
 
 def _preview_cells(ctx, m, toks: List[str],
-                   mp: "Map", origin: Optional[str] = None
+                   mp: "Map", origin: Optional[str] = None,
+                   cone_kv: Optional[Dict[str, str]] = None
                    ) -> Tuple[str, List[Tuple[int, int]]]:
     """(description, cells) for a `!map preview` shape. Same geometry as the
     cells_in_* formula functions, bounded by formula_cell_limit, clipped to
@@ -20358,10 +20794,13 @@ def _preview_cells(ctx, m, toks: List[str],
             raise VTTError(f"Unexpected `{' '.join(toks[maxn:])}` — usage: "
                            f"{_PREVIEW_USAGE}")
 
-    if origin is not None and shape != "burst":
+    if origin is not None and shape not in ("burst", "cone"):
         raise VTTError("`from=<eid>` measures a burst from a unit's whole "
-                       "body; the other shapes take a cell or a unit's id "
-                       "as their point.")
+                       "body and names a cone's caster; the other shapes "
+                       "take a cell or a unit's id as their point.")
+    if cone_kv and shape != "cone":
+        raise VTTError("`end=` / `origin=` / `metric=` shape a cone (#639); "
+                       "a burst takes its metric as a word.")
     if shape == "burst" and origin is not None:
         r = _preview_num(toks, 1, "the radius")
         metric = "square_radius"
@@ -20389,7 +20828,16 @@ def _preview_cells(ctx, m, toks: List[str],
         cells = _cells_in_burst(x, y, r, metric, limit=limit, bounds=bounds)
         desc = f"burst r{r} at ({x},{y}) [{metric}]"
     elif shape == "cone":
-        x, y, i = _preview_point(ctx, m, toks, 1, "the origin", mp)
+        from logic import normalize_direction as _nd
+        if origin is not None and 1 < len(toks) <= 4 and (
+                _nd(toks[1]) is not None or _is_number_word(toks[1])):
+            # from=<eid> without a point: the cone starts at the caster's
+            # own area origin (#639), as `cone <eid> ...` would.
+            x, y, _n = _preview_point(ctx, m, [toks[0], origin], 1,
+                                      "the origin", mp)
+            i = 1
+        else:
+            x, y, i = _preview_point(ctx, m, toks, 1, "the origin", mp)
         if i >= len(toks):
             raise VTTError(f"`!map preview`: missing the direction. Usage: "
                            f"{_PREVIEW_USAGE}")
@@ -20400,10 +20848,14 @@ def _preview_cells(ctx, m, toks: List[str],
             from logic import normalize_direction
             direction = normalize_direction(direction) or direction
         length = _preview_num(toks, i + 1, "the length")
-        half = _preview_num(toks, i + 2, "the half-angle") if i + 2 < len(toks) else 45
+        half = (_preview_num(toks, i + 2, "the half-angle")
+                if i + 2 < len(toks) else None)
         done(i, i + 3)
-        cells = _cells_in_cone(x, y, direction, length, half, limit=limit,
-                               bounds=bounds)
+        # The cone's source body (the unit on the origin, or from=) stays
+        # out, as cells_in_cone leaves it (L114); its shape follows the
+        # cone rules unless end= / origin= / metric= say (#639).
+        cells = _cone_cells_cmd(ctx, m, mp, x, y, direction, length, half,
+                                cone_kv or {}, origin, limit, bounds)
         desc = f"cone {toks[i]} length {length} from ({x},{y})"
     elif shape == "line":
         x1, y1, i = _preview_point(ctx, m, toks, 1, "the start", mp)
@@ -20427,6 +20879,38 @@ def _preview_cells(ctx, m, toks: List[str],
     return desc, sorted({(cx, cy) for (cx, cy) in cells if mp.in_bounds(cx, cy)})
 
 
+def _is_number_word(w: str) -> bool:
+    try:
+        float(w)
+        return True
+    except ValueError:
+        return False
+
+
+def _cone_cells_cmd(ctx, m, mp: "Map", x: int, y: int, direction: Any,
+                    length: Any, half: Any, kv: Dict[str, str],
+                    caster: Optional[str], limit: int, bounds: Any) -> list:
+    """The cells of a cone a command draws (`!map preview cone`,
+    `!reveal_fog cone`): the cells_in_cone geometry with the cone rules'
+    defaults and end= / origin= / metric= / from= (#639)."""
+    from formula import _cells_in_cone, FormulaError
+    end = kv.get("end", m.rules.get("cone_end", "round")).lower()
+    org = kv.get("origin", m.rules.get("cone_origin", "cell")).lower()
+    metric = kv.get("metric", "euclidean").lower()
+    if half is None:
+        half = m.rules.get("cone_half_angle", 45)
+    cid = None
+    if caster is not None:
+        cid = _resolve_eid(m, caster)
+    cells, _ids, rect = m.cone_source(mp, x, y, cid)
+    try:
+        return _cells_in_cone(x, y, direction, length, half, end=end,
+                              origin=org, metric=metric, limit=limit,
+                              bounds=bounds, body=cells, body_rect=rect)
+    except FormulaError as ex:
+        raise VTTError(str(ex).replace("cells_in_cone(...): ", ""))
+
+
 async def _map_preview(ctx, m, args: List[str], mp: "Map"):
     """`!map preview <shape> ...`: show the cells an area shape covers,
     without doing anything. ASCII marks the covered cells that aren't
@@ -20437,11 +20921,14 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
     the channel can't see reads as missing) and aren't listed."""
     opts = [a for a in args if "=" in a]
     toks = [a for a in args if "=" not in a]
-    _check_options(opts, {"color", "opacity", "from"}, "map preview")
+    _check_options(opts, {"color", "opacity", "from", "end", "origin",
+                          "metric"}, "map preview")
     kv = {a.split("=", 1)[0].lower(): a.split("=", 1)[1] for a in opts}
     origin = kv.pop("from", None)
+    cone_kv = {k: kv.pop(k) for k in ("end", "origin", "metric") if k in kv}
     rgb, opacity = _mark_style(m, kv)
-    desc, cells = _preview_cells(ctx, m, toks, mp, origin=origin)
+    desc, cells = _preview_cells(ctx, m, toks, mp, origin=origin,
+                                 cone_kv=cone_kv)
     pov = _view_pov(ctx, m, [])
     area = set(cells)
     inside = []
@@ -21227,11 +21714,13 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         return await ctx.send(f"Removed {where} var `{args[2]}`.")
     if vsub == "list":
         _check_tail(args, 2, (), "!map var list")
-        if not mp.vars:
+        shown = {k: v for k, v in mp.vars.items()
+                 if k != STORE_CLAMPS_KEY}        # `!clamp list map:<m>`
+        if not shown:
             return await ctx.send(f"No vars set on {where}.")
         return await ctx.send(f"**Vars of {where}:**\n" + "\n".join(
             f"- `{k}` = {_hide_formula_at(k, v)!r}"
-            for k, v in mp.vars.items()))
+            for k, v in shown.items()))
     raise VTTError(f"Unknown `!map var` subcommand '{vsub}'. Use set / get / "
                    f"del / list.")
 
@@ -22087,6 +22576,20 @@ for _sub, _usage, _desc in (
     registry.annotate_sub("corpse", _sub, usage=_usage, desc=_desc)
 
 
+def _done_tag(m: "Match", u: str, budget: List[int]) -> bool:
+    """`!turn`'s "— done" tag: a done mark, else the unit's done condition
+    read within the done_condition_checks budget (X39: past it no tag)."""
+    if m.done_marked(u):
+        return True
+    e = m.entities.get(u)
+    if e is None or not m._done_condition(e):
+        return False
+    if budget[0] <= 0:
+        return False
+    budget[0] -= 1
+    return m.unit_done(u)
+
+
 def _side_now_line(m: "Match", pov: Optional[str]) -> str:
     """Under turn_mode team, the line naming the side whose turn it is
     (side_start_message_format: {team}, {units}, {round}), or the hidden
@@ -22095,11 +22598,24 @@ def _side_now_line(m: "Match", pov: Optional[str]) -> str:
     if pov is not None and units and all(_pov_hides(m, pov, u)
                                          for u in units):
         return str(m.rules.get("turn_start_hidden_message_format", "") or "")
+    if m.extra_group:
+        # A group extra turn (#653): its units by name, as the view sees
+        # each (a hidden one reads as someone).
+        fmt = str(m.rules.get("group_turn_message_format", "") or "")
+        if not fmt:
+            return ""
+        shown = [u for u in units if pov is None or not _pov_hides(m, pov, u)]
+        return _render_template(fmt, {
+            "units": ", ".join(m.say_name(u) for u in shown),
+            "count": len(shown), "team": m.side_label(m.side_key),
+            "round": m.round_number})
     fmt = str(m.rules.get("side_start_message_format", "") or "")
     if not fmt:
         return ""
+    # V45: {units} counts the units the view sees.
+    shown = [u for u in units if pov is None or not _pov_hides(m, pov, u)]
     line = _render_template(fmt, {"team": m.side_label(m.side_key),
-                                  "units": len(units),
+                                  "units": len(shown),
                                   "round": m.round_number})
     return line + (" (an extra turn)" if m.extra_side else "")
 
@@ -22899,12 +23415,29 @@ class _WhereState:
         self.first: Optional[str] = None
 
 
+# X34: the selector budget of the top-level command under way, shared by
+# every query it runs (each `!find`, a `!foreach` selector and every inner
+# line), as the dice odds budget is: a sweep of queries got a fresh budget
+# per line. [budget dict or None]; None outside a command.
+_QUERY_COMMAND: "contextvars.ContextVar[Optional[list]]" = \
+    contextvars.ContextVar("vtt_query_command", default=None)
+
+
 def _query_budget(m: Match) -> Dict[str, Any]:
-    """One selector query's budget (X32): selector_formula_checks readings
-    over all its `where:` words, and one formula_cell_limit of cells for
-    every area builder they call and every `sees:` sight line."""
-    return {"left": owner_limit("selector_formula_checks"),
-            "cells": [int(m.rules.get("formula_cell_limit", 100000))]}
+    """The selector budget (X32, X34): selector_formula_checks readings over
+    every `where:` word of the command, one formula_cell_limit of cells for
+    every area builder they call and every `sees:` sight line, and ten
+    formula_size_limit of list values their readings build."""
+    holder = _QUERY_COMMAND.get()
+    if holder is not None and holder[0] is not None:
+        return holder[0]
+    size = int(m.rules.get("formula_size_limit", 100000) or 100000)
+    budget = {"left": owner_limit("selector_formula_checks"),
+              "cells": [int(m.rules.get("formula_cell_limit", 100000))],
+              "work": [0, size * 10]}
+    if holder is not None:
+        holder[0] = budget
+    return budget
 
 
 def _where_matches(m: Match, cid: str, st: "_WhereState") -> bool:
@@ -22916,11 +23449,13 @@ def _where_matches(m: Match, cid: str, st: "_WhereState") -> bool:
         raise VTTError(
             f"`where:` would read more units or corpses than the owner "
             f"limit selector_formula_checks "
-            f"({owner_limit('selector_formula_checks')}) allows one query: "
-            f"narrow the query with other words first (they are read "
-            f"before `where:`).")
+            f"({owner_limit('selector_formula_checks')}) allows one command "
+            f"(every query it runs together): narrow the query with other "
+            f"words first (they are read before `where:`).")
     st.shared["left"] -= 1
+    from formula import QUERY_WORK
     token = QUERY_CELL_BUDGET.set(st.shared["cells"])
+    wtoken = QUERY_WORK.set(st.shared.get("work"))
     try:
         return bool(FormulaEngine(m).eval_expression(
             st.src, EvalCtx(this=m.current_entity_id(), target=cid)))
@@ -22932,6 +23467,7 @@ def _where_matches(m: Match, cid: str, st: "_WhereState") -> bool:
             st.first = f"`{cid}`: {ex}"
         return False
     finally:
+        QUERY_WORK.reset(wtoken)
         QUERY_CELL_BUDGET.reset(token)
 
 
@@ -24150,6 +24686,7 @@ async def dist_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     "reveal_fog",
     usage=("!reveal_fog <team> <all | at <x> <y> <r> | rect <x1> <y1> <x2> <y2> "
            "| around <eid> <r> | cone <x> <y> <dir> <length> [half_angle] "
+           "[end=<round|flat>] [origin=<cell|edge>] [metric=<m>] [from=<eid>] "
            "| line <x1> <y1> <x2> <y2> | clear> [turns=N] [map=<map>] "
            "| !reveal_fog list"),
     desc=(
@@ -24209,9 +24746,17 @@ async def reveal_fog_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # are the form's positional args.
     duration: Optional[int] = None
     rest: List[str] = []
-    _check_options(args[2:], {"turns"}, "!reveal_fog")
+    _check_options(args[2:], {"turns", "end", "origin", "metric", "from"},
+                   "!reveal_fog")
+    cone_kv: Dict[str, str] = {}
     for t in args[2:]:
-        if t.lower().startswith("turns="):
+        k0 = t.split("=", 1)[0].lower() if "=" in t else ""
+        if k0 in ("end", "origin", "metric", "from"):
+            if form != "cone":
+                return await ctx.send(
+                    f"❌ `{k0}=` shapes a cone (#639); `{form}` takes none.")
+            cone_kv[k0] = t.split("=", 1)[1]
+        elif t.lower().startswith("turns="):
             try:
                 duration = int(t[6:])
             except ValueError:
@@ -24255,11 +24800,18 @@ async def reveal_fog_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if form == "cone":
                 # cone <x> <y> <dir> <length> [half_angle]
                 cx, cy, ln = int(rest[0]), int(rest[1]), int(rest[3])
-                half = int(rest[4]) if len(rest) > 4 else 45
+                half = float(rest[4]) if len(rest) > 4 else None
                 if len(rest) > 5:
                     raise IndexError
-                got = _cells_in_cone(cx, cy, rest[2], ln, half, limit=limit,
-                                     bounds=grid)
+                direction: Any = rest[2]
+                try:
+                    direction = float(direction)
+                except ValueError:
+                    from logic import normalize_direction
+                    direction = normalize_direction(direction) or direction
+                caster = cone_kv.pop("from", None)
+                got = _cone_cells_cmd(ctx, m, mp, cx, cy, direction, ln,
+                                      half, cone_kv, caster, limit, grid)
             else:
                 # line <x1> <y1> <x2> <y2>
                 if len(rest) != 4:
@@ -25129,7 +25681,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 more = await _offer_further(
                     ctx, m, "turn", n,
                     f"Nothing has changed since "
-                    f"{snap.active_entity_id or 'no-active'}'s turn began "
+                    f"{_snap_turn_name(snap)}'s turn began "
                     f"(round {snap.round_at_snapshot}): `!undo turn {n}` "
                     f"lands where the board is now.")
                 if more is None:
@@ -25149,7 +25701,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     else f"round {snap.round_at_snapshot}")
             return await ctx.send(
                 f"Undid {n} turn(s). Now at start of "
-                f"{snap.active_entity_id or 'no-active'}'s turn ({when})."
+                f"{_snap_turn_name(snap)}'s turn ({when})."
                 + _bindings_suffix(notes)
             )
 
@@ -25416,7 +25968,7 @@ async def _offer_further(ctx, m: Match, kind: str, n: int,
     except (VTTError, IndexError, KeyError):
         await ctx.send(nothing + " There is no earlier one to go back to.")
         return None
-    where = (f"{snap.active_entity_id or 'no-active'}'s turn (round "
+    where = (f"{_snap_turn_name(snap)}'s turn (round "
              f"{snap.round_at_snapshot})" if kind == "turn"
              else f"round {snap.round_at_snapshot}")
     question = f"{nothing} Undo to the start of {where} instead?"
@@ -25648,6 +26200,21 @@ _DIFF_SKIP_KEYS = frozenset({
 })
 
 
+def _snap_turn_name(snap: Snapshot) -> str:
+    """Whose turn a snapshot was taken in, for undo replies: the acting
+    unit, else under team turns the side (its state's side_key), else
+    `no-active`."""
+    if snap.active_entity_id:
+        return str(snap.active_entity_id)
+    try:
+        key = str((snap.state or {}).get("side_key") or "")
+    except Exception:
+        key = ""
+    if key:
+        return f"side {key[2:]}"
+    return "no-active"
+
+
 def _active_id(state: Dict[str, Any]) -> Optional[str]:
     xt = state.get("extra_turn")
     if isinstance(xt, str):
@@ -25706,6 +26273,18 @@ def _format_snapshot_diff(snap_a: Snapshot, snap_b: Snapshot,
     if not same_value(sa.get("extra_turns") or [], sb.get("extra_turns") or []):
         lines.append(f"- extra turns queued: {sa.get('extra_turns') or []} "
                      f"-> {sb.get('extra_turns') or []}")
+    if not same_value(sa.get("side_key") or "", sb.get("side_key") or ""):
+        lines.append(f"- side taking its turn: {sa.get('side_key') or None!r}"
+                     f" -> {sb.get('side_key') or None!r}")
+    done_a = list(sa.get("side_done") or [])
+    done_b = list(sb.get("side_done") or [])
+    if not same_value(done_a, done_b):
+        # L110: a done mark is an undo step of its own; say what it did.
+        added = [u for u in done_b if u not in done_a]
+        gone = [u for u in done_a if u not in done_b]
+        bits = ([f"{', '.join(added)} added"] if added else []) + (
+            [f"{', '.join(gone)} removed"] if gone else [])
+        lines.append(f"- done marks: {'; '.join(bits) or done_b}")
     if not same_value(sa.get("outcome"), sb.get("outcome")):
         lines.append(f"- outcome: {sa.get('outcome')!r} -> {sb.get('outcome')!r}")
     # Rule changes: report at the key level (one line per changed rule).
@@ -26232,7 +26811,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
     if sub == "add":
         # Syntax:
-        #   !passive add <eid> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] "<formula>"
+        #   !passive add <eid> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>"
         #
         # target/scope are optional and only meaningful for var hooks
         # (on_var_*). For other hooks they're stored but ignored at fire time.
@@ -26250,7 +26829,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # the formula. Named args may appear in any order but must all
         # come before any formula content so simple cases stay terse
         # (`!pas add ... <formula>` without typing target=/scope=).
-        target_val, scope_val, prio, xturns, cond, formula_parts = _passive_opts(args[4:])
+        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[4:])
         # Translate `\n`/`\t` so a multi-line body typed at the CLI
         # (where shlex preserves literal backslash-n) compiles. See
         # formula.normalize_body_source.
@@ -26268,7 +26847,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         e.passives[pid] = Passive(
             id=pid, when=when, formula=formula,
             target=target_val, scope=scope_val, priority=prio,
-            extra_turns=xturns, condition=cond,
+            extra_turns=xturns, joiners=joiners, group_turns=gturns, condition=cond,
         )
         e.mark_changed()
         # Mention target/scope in the ack only for var hooks where they apply
@@ -26369,6 +26948,38 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Passive `{eid}.{p.id}` on extra turns: "
                               f"{_extra_turns_text(p.extra_turns)}.")
 
+    if sub == "joiners":
+        if await return_help_if_not_enough_args(ctx, args, 4, "passive", "joiners"):
+            return
+        _check_tail(args, 4, (),
+                    "!passive joiners <entity_id> <passive_id> <on|off|default>")
+        eid = _resolve_eid(m, args[1])
+        if eid not in m.entities:
+            raise NotFound(f"Entity '{eid}' not found.")
+        p = m.entities[eid].passives.get(args[2])
+        if p is None:
+            raise NotFound(f"Passive '{args[2]}' not found on entity '{eid}'.")
+        p.joiners = _joiners_word(args[3], "joiners")
+        m.entities[eid].mark_changed()
+        return await ctx.send(f"Passive `{eid}.{p.id}` for joiners: "
+                              f"{_joiners_text(p.joiners)}.")
+
+    if sub == "group_turns":
+        if await return_help_if_not_enough_args(ctx, args, 4, "passive", "group_turns"):
+            return
+        _check_tail(args, 4, (),
+                    "!passive group_turns <entity_id> <passive_id> <on|off|default>")
+        eid = _resolve_eid(m, args[1])
+        if eid not in m.entities:
+            raise NotFound(f"Entity '{eid}' not found.")
+        p = m.entities[eid].passives.get(args[2])
+        if p is None:
+            raise NotFound(f"Passive '{args[2]}' not found on entity '{eid}'.")
+        p.group_turns = _group_turns_word(args[3], "group_turns")
+        m.entities[eid].mark_changed()
+        return await ctx.send(f"Passive `{eid}.{p.id}` for group turns: "
+                              f"{_group_turns_text(p.group_turns)}.")
+
     if sub in ("remove", "del", "rm"):
         if await return_help_if_not_enough_args(ctx, args, 3, "passive", "remove"):
             return
@@ -26461,6 +27072,10 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             + (f"Priority: {p.priority}\n" if p.priority else "")
             + (f"On extra turns: {_extra_turns_text(p.extra_turns)}\n"
                if p.extra_turns is not None else "") +
+            (f"For joiners: {_joiners_text(p.joiners)}\n"
+             if p.joiners is not None else "") +
+            (f"For group turns: {_group_turns_text(p.group_turns)}\n"
+             if p.group_turns is not None else "") +
             f""
             f"{scope_block}"
             f"{_passive_info_extra(p)}"
@@ -26471,7 +27086,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 registry.annotate_sub(
     "passive", "add",
-    usage='!passive add <entity_id> <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] "<formula>"',
+    usage='!passive add <entity_id> <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>"',
     desc=(
         "Attach a passive to an entity. <when> must be one of the hook names "
         "(see `!passive hooks`), or several joined by commas "
@@ -26503,6 +27118,18 @@ registry.annotate_sub(
     "passive", "extra_turns",
     usage="!passive extra_turns <entity_id> <passive_id> <on|off|default>",
     desc=("Whether this passive fires on an extra turn's on_turn_start / on_turn_end (#224): on, off, or default (the extra_turn_passives rule decides)."
+          + (" Reaches entities created from now on." if "passive" == "defpassive" else "")),
+)
+registry.annotate_sub(
+    "passive", "joiners",
+    usage="!passive joiners <entity_id> <passive_id> <on|off|default>",
+    desc=("Whether this passive's on_turn_start fires for a unit joining the acting side mid-turn (team turns): on, off, or default (the side_joiner_turn_start rule decides)."
+          + (" Reaches entities created from now on." if "passive" == "defpassive" else "")),
+)
+registry.annotate_sub(
+    "passive", "group_turns",
+    usage="!passive group_turns <entity_id> <passive_id> <on|off|default>",
+    desc=("Whether this passive's on_side_start / on_side_end fire for a group extra turn (#653): on, off, or default (the group_turn_side_hooks rule decides)."
           + (" Reaches entities created from now on." if "passive" == "defpassive" else "")),
 )
 registry.annotate_sub(
@@ -26582,7 +27209,7 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
     if sub == "add":
         # Syntax:
-        #   !gpassive add <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] "<formula>"
+        #   !gpassive add <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>"
         #
         # See passive_cmd `add` for the rationale on the named-arg parsing.
         # Globals follow the same per-entity iteration model — for var hooks,
@@ -26593,7 +27220,7 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         pid = args[1]
         when = args[2].lower()
 
-        target_val, scope_val, prio, xturns, cond, formula_parts = _passive_opts(args[3:])
+        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[3:])
         # Same `\n`/`\t` normalization as entity-scoped !passive add.
         formula = normalize_body_source(" ".join(formula_parts).strip())
 
@@ -26606,7 +27233,7 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         m.global_passives[pid] = Passive(
             id=pid, when=when, formula=formula,
             target=target_val, scope=scope_val, priority=prio,
-            extra_turns=xturns, condition=cond,
+            extra_turns=xturns, joiners=joiners, group_turns=gturns, condition=cond,
         )
         scope_note = ""
         if any(h in PATH_HOOKS for h in when.split(",")):
@@ -26669,6 +27296,30 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Global passive `{p.id}` on extra turns: "
                               f"{_extra_turns_text(p.extra_turns)}.")
 
+    if sub == "joiners":
+        if await return_help_if_not_enough_args(ctx, args, 3, "gpassive", "joiners"):
+            return
+        _check_tail(args, 3, (),
+                    "!gpassive joiners <passive_id> <on|off|default>")
+        p = m.global_passives.get(args[1])
+        if p is None:
+            raise NotFound(f"Global passive '{args[1]}' not found.")
+        p.joiners = _joiners_word(args[2], "joiners")
+        return await ctx.send(f"Global passive `{p.id}` for joiners: "
+                              f"{_joiners_text(p.joiners)}.")
+
+    if sub == "group_turns":
+        if await return_help_if_not_enough_args(ctx, args, 3, "gpassive", "group_turns"):
+            return
+        _check_tail(args, 3, (),
+                    "!gpassive group_turns <passive_id> <on|off|default>")
+        p = m.global_passives.get(args[1])
+        if p is None:
+            raise NotFound(f"Global passive '{args[1]}' not found.")
+        p.group_turns = _group_turns_word(args[2], "group_turns")
+        return await ctx.send(f"Global passive `{p.id}` for group turns: "
+                              f"{_group_turns_text(p.group_turns)}.")
+
     if sub in ("remove", "del", "rm"):
         if await return_help_if_not_enough_args(ctx, args, 2, "gpassive", "remove"):
             return
@@ -26705,6 +27356,10 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             + (f"Priority: {p.priority}\n" if p.priority else "")
             + (f"On extra turns: {_extra_turns_text(p.extra_turns)}\n"
                if p.extra_turns is not None else "") +
+            (f"For joiners: {_joiners_text(p.joiners)}\n"
+             if p.joiners is not None else "") +
+            (f"For group turns: {_group_turns_text(p.group_turns)}\n"
+             if p.group_turns is not None else "") +
             f""
             f"{scope_block}"
             f"{_passive_info_extra(p)}"
@@ -26715,7 +27370,7 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 registry.annotate_sub(
     "gpassive", "add",
-    usage='!gpassive add <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] "<formula>"',
+    usage='!gpassive add <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>"',
     desc=(
         "Add a global passive. Fires once per entity in turn order on the given "
         "hook (or hooks, joined by commas: `on_turn_start,on_revive`). Inside the formula: `self` = the entity being iterated, "
@@ -26741,6 +27396,18 @@ registry.annotate_sub(
     "gpassive", "extra_turns",
     usage="!gpassive extra_turns <passive_id> <on|off|default>",
     desc=("Whether this passive fires on an extra turn's on_turn_start / on_turn_end (#224): on, off, or default (the extra_turn_passives rule decides)."
+          + (" Reaches entities created from now on." if "gpassive" == "defpassive" else "")),
+)
+registry.annotate_sub(
+    "gpassive", "joiners",
+    usage="!gpassive joiners <passive_id> <on|off|default>",
+    desc=("Whether this passive's on_turn_start fires for a unit joining the acting side mid-turn (team turns): on, off, or default (the side_joiner_turn_start rule decides)."
+          + (" Reaches entities created from now on." if "gpassive" == "defpassive" else "")),
+)
+registry.annotate_sub(
+    "gpassive", "group_turns",
+    usage="!gpassive group_turns <passive_id> <on|off|default>",
+    desc=("Whether this passive's on_side_start / on_side_end fire for a group extra turn (#653): on, off, or default (the group_turn_side_hooks rule decides)."
           + (" Reaches entities created from now on." if "gpassive" == "defpassive" else "")),
 )
 registry.annotate_sub(
@@ -26886,10 +27553,13 @@ async def clamp_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if len(args) >= 2:
             eid = _query_eid(ctx, m, args[1])
             e = m.entities[eid]
-            if not e.clamps:
+            # V44: a clamp on a path the reader can't read isn't listed.
+            shown = {p: c for p, c in e.clamps.items()
+                     if not _path_private(m, e, p)}
+            if not shown:
                 return await ctx.send(f"`{eid}` has no entity-level clamps.")
             lines = [f"**Entity clamps on `{eid}`:**"]
-            for path, c in e.clamps.items():
+            for path, c in shown.items():
                 lines.append(_format_clamp_line(path, c))
             return await ctx.send("\n".join(lines))
         # All entities
@@ -26899,12 +27569,16 @@ async def clamp_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         for eid, e in m.entities.items():
             if not e.clamps or _pov_hides(m, pov, eid):
                 continue
-            any_found = True
             for path, c in e.clamps.items():
+                if _path_private(m, e, path):
+                    continue
+                any_found = True
                 lines.append(_format_clamp_line(f"{eid}.{path}", c))
         # The stores' own clamps (#364), as each store may be read here.
         for ref in _clamp_store_refs(ctx, m):
             for path, raw in m.store_clamps(*ref).items():
+                if _store_clamp_hidden(ctx, m, ref, path):
+                    continue
                 try:
                     c = ClampSpec.from_dict(raw)
                 except (VTTError, KeyError):
@@ -26926,15 +27600,33 @@ def _store_ref_text(ref: Tuple[str, str]) -> str:
 def _clamp_store_refs(ctx: ReplyContext, m: "Match") -> List[Tuple[str, str]]:
     """The stores whose clamps `!clamp list` shows: the match, each map,
     each zone the view sees, each team whose data it may read."""
-    pov = None if _acts_as_host(ctx, m) else _query_pov(ctx, m)
-    refs: List[Tuple[str, str]] = [("match", "")]
-    refs += [("map", n) for n in m.maps]
+    host = _acts_as_host(ctx, m)
+    pov = None if host else _query_pov(ctx, m)
+    # V44: the match's and the maps' clamps name var paths whose reads a
+    # host approves, so a host alone lists them.
+    refs: List[Tuple[str, str]] = [("match", "")] if host else []
+    refs += [("map", n) for n in m.maps] if host else []
     for mp in m.maps.values():
         refs += [("zone", z) for z in mp.zones
                  if pov is None or m.zone_visible_to(z, pov, mp)]
     refs += [("team", t) for t in sorted(m.team_data)
              if _team_data_readable(ctx, m, t)]
     return refs
+
+
+def _store_clamp_hidden(ctx: ReplyContext, m: "Match",
+                        ref: Tuple[str, str], path: str) -> bool:
+    """V44: a store clamp on a path the reader may not read: a zone's
+    private data path, or a match / map var path for a non-host."""
+    kind, name = ref
+    if kind in ("match", "map"):
+        return not _acts_as_host(ctx, m)
+    if kind == "zone":
+        reader = VAR_READER.get()
+        z = m.find_zone(name) or {}
+        return m.data_path_hidden("zone", z.get("data") or {}, path, reader,
+                                  m.zone_data_team(name))
+    return False
 
 
 async def _clamp_store(ctx: ReplyContext, m: "Match", sub: str,
@@ -26949,6 +27641,8 @@ async def _clamp_store(ctx: ReplyContext, m: "Match", sub: str,
         own = m.store_own_clamps(*ref) or {}
         rows = []
         for path, raw in m.store_clamps(*ref).items():
+            if _store_clamp_hidden(ctx, m, ref, path):
+                continue
             try:
                 c = ClampSpec.from_dict(raw)
             except (VTTError, KeyError):
@@ -27251,7 +27945,7 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
             return
         pid = args[1]
         when = args[2].lower()
-        target_val, scope_val, prio, xturns, cond, formula_parts = _passive_opts(args[3:])
+        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[3:])
         formula = normalize_body_source(" ".join(formula_parts).strip())
         if not formula:
             raise VTTError("Passive formula cannot be empty.")
@@ -27262,7 +27956,7 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
         spec = Passive(
             id=pid, when=when, formula=formula,
             target=target_val, scope=scope_val, priority=prio,
-            extra_turns=xturns, condition=cond,
+            extra_turns=xturns, joiners=joiners, group_turns=gturns, condition=cond,
         )
         existing = _read_specs()
         if any(isinstance(s, dict) and s.get("id") == pid for s in existing):
@@ -27420,6 +28114,58 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
             f"{_extra_turns_text(xt)} [refreshed {refreshed} live "
             f"match{'es' if refreshed != 1 else ''}]." + _reach())
 
+    if sub == "joiners":
+        if await return_help_if_not_enough_args(ctx, args, 3, "defpassive", "joiners"):
+            return
+        _check_tail(args, 3, (), "!defpassive joiners <id> <on|off|default>")
+        pid = args[1]
+        xt = _joiners_word(args[2], "joiners")
+        existing = _read_specs()
+        if not any(isinstance(sp, dict) and sp.get("id") == pid
+                   for sp in existing):
+            raise NotFound(
+                f"No default passive '{pid}' in system '{sys_name}'.")
+        new_list = []
+        for spec in existing:
+            if isinstance(spec, dict) and spec.get("id") == pid:
+                spec = dict(spec)
+                if xt is None:
+                    spec.pop("joiners", None)
+                else:
+                    spec["joiners"] = xt
+            new_list.append(spec)
+        refreshed = _write_specs(new_list)
+        return await ctx.send(
+            f"Default passive `{pid}` of system `{sys_name}` for joiners: "
+            f"{_joiners_text(xt)} [refreshed {refreshed} live "
+            f"match{'es' if refreshed != 1 else ''}]." + _reach())
+
+    if sub == "group_turns":
+        if await return_help_if_not_enough_args(ctx, args, 3, "defpassive", "group_turns"):
+            return
+        _check_tail(args, 3, (), "!defpassive group_turns <id> <on|off|default>")
+        pid = args[1]
+        xt = _group_turns_word(args[2], "group_turns")
+        existing = _read_specs()
+        if not any(isinstance(sp, dict) and sp.get("id") == pid
+                   for sp in existing):
+            raise NotFound(
+                f"No default passive '{pid}' in system '{sys_name}'.")
+        new_list = []
+        for spec in existing:
+            if isinstance(spec, dict) and spec.get("id") == pid:
+                spec = dict(spec)
+                if xt is None:
+                    spec.pop("group_turns", None)
+                else:
+                    spec["group_turns"] = xt
+            new_list.append(spec)
+        refreshed = _write_specs(new_list)
+        return await ctx.send(
+            f"Default passive `{pid}` of system `{sys_name}` for group turns: "
+            f"{_group_turns_text(xt)} [refreshed {refreshed} live "
+            f"match{'es' if refreshed != 1 else ''}]." + _reach())
+
     if sub in ("remove", "del", "rm"):
         if await return_help_if_not_enough_args(ctx, args, 2, "defpassive", "remove"):
             return
@@ -27460,7 +28206,7 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
 
 registry.annotate_sub(
     "defpassive", "add",
-    usage='!defpassive add <id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] "<formula>"',
+    usage='!defpassive add <id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>"',
     desc=(
         "Add a default passive to the game system: it is copied onto every "
         "entity at creation (add / summon / revive), applied before "
@@ -27487,6 +28233,18 @@ registry.annotate_sub(
     "defpassive", "extra_turns",
     usage="!defpassive extra_turns <id> <on|off|default>",
     desc=("Whether this passive fires on an extra turn's on_turn_start / on_turn_end (#224): on, off, or default (the extra_turn_passives rule decides)."
+          + " Reaches the copies already on units that still equal the default (default_passives_existing_units), and units created from now on."),
+)
+registry.annotate_sub(
+    "defpassive", "joiners",
+    usage="!defpassive joiners <id> <on|off|default>",
+    desc=("Whether this passive's on_turn_start fires for a unit joining the acting side mid-turn (team turns): on, off, or default (the side_joiner_turn_start rule decides)."
+          + " Reaches the copies already on units that still equal the default (default_passives_existing_units), and units created from now on."),
+)
+registry.annotate_sub(
+    "defpassive", "group_turns",
+    usage="!defpassive group_turns <id> <on|off|default>",
+    desc=("Whether this passive's on_side_start / on_side_end fire for a group extra turn (#653): on, off, or default (the group_turn_side_hooks rule decides)."
           + " Reaches the copies already on units that still equal the default (default_passives_existing_units), and units created from now on."),
 )
 registry.annotate_sub(
@@ -28490,6 +29248,11 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         gone = [c for c in cells if c in mp.tiles]
         for c in gone:
             mp.tiles.pop(c, None)
+        if gone:
+            # L84: the cleared tiles' per-unit hook marks go with them, so
+            # a new hook on the cell starts fresh (a deleted zone's do).
+            dead = {f"tile:{mp.name}:{x},{y}" for x, y in gone}
+            m.rekey_hook_unit_data(lambda k: None if k in dead else k)
         if not gone:
             return await ctx.send("No tile data there to clear"
                                   f"{_on_map(m, mp)}.")
@@ -29707,6 +30470,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 3, "zone", "rename"):
             return
         _check_tail(args, 3, (), "!zone rename <name> <new_name>")
+        why = m.status_aura_refusal(args[1], "renamed")
+        if why:
+            raise VTTError(why)
         if m.has_zone(args[2]):
             raise DuplicateId(f"A zone `{args[2]}` already exists.")
         zmp = m.zone_map(args[1])
@@ -29788,6 +30554,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         z = m.find_zone(name)
         if z is None:
             return await ctx.send(f"❌ Zone '{name}' not found.")
+        why = m.status_aura_refusal(name, "removed")
+        if why:
+            raise VTTError(why)
         n = len(z.get("cells") or ())
         m.delete_zone(name)
         return await ctx.send(f"Removed zone `{name}` ({n} cell(s)).")
@@ -29809,6 +30578,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 "❌ `!zone add` takes one cell (`<name> <x> <y>`); use "
                 "`!zone fill <name> <x1> <y1> <x2> <y2>` for a rectangle.")
         name = args[1]
+        _refuse_anchored_edit(m, name)
         x, y = _parse_xy(args, offset=2)
         try:
             added = m.zone_add_cell(name, x, y, mp=_new_zone_map(name))
@@ -29825,6 +30595,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 4, "zone", "cell"):
             return
         name = args[1]
+        _refuse_anchored_edit(m, name)
         x, y = _parse_xy(args, offset=2)
         try:
             removed = m.zone_remove_cell(name, x, y)
@@ -29841,6 +30612,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 6, "zone", "fill"):
             return
         name = args[1]
+        _refuse_anchored_edit(m, name)
         x1, y1 = _parse_xy(args, offset=2)
         x2, y2 = _parse_xy(args, offset=4)
         try:
@@ -29858,6 +30630,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 4, "zone", "shift"):
             return
         name = args[1]
+        _refuse_anchored_edit(m, name)
         try:
             dx = int(args[2]); dy = int(args[3])
         except (ValueError, IndexError):
@@ -29878,6 +30651,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 3, "zone", "anchor"):
             return
         name = args[1]
+        why = m.status_aura_refusal(name, "re-anchored")
+        if why:
+            raise VTTError(why)
         # Through the view, like every unit a typed command names: a
         # player the command was opened to anchored a zone to a unit their
         # view hides, and learned it exists.
@@ -29905,6 +30681,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "zone", "unanchor"):
             return
         name = args[1]
+        why = m.status_aura_refusal(name, "unanchored")
+        if why:
+            raise VTTError(why)
         try:
             was = m.unanchor_zone(name)
         except NotFound as ex:
@@ -30338,6 +31117,12 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 else v
         pov = _view_pov(ctx, m, args)
         names = [n for n in m.zone_names() if m.zone_visible_to(n, pov)]
+        if mapspec is not None:
+            # L119: only the maps `map=` names (an unknown map refused).
+            keep = {mp.name for mp in _resolve_maps(ctx, m, mapspec,
+                                                    many=True)}
+            names = [n for n in names
+                     if getattr(m.zone_map(n), "name", None) in keep]
         names = m.zones_matching(names, opts.get("tag"), opts.get("def"))
         if not names:
             return await ctx.send("No zones in this match"
@@ -30365,7 +31150,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             g = m.zone_look(z, "glyph")
             if g is not None:
                 extras.append(f"glyph '{g}'")
-            if z.get("anchor"):
+            if z.get("anchor") and not _pov_hides(
+                    m, _query_pov(ctx, m), str(z["anchor"])):
+                # V43: the unit an aura follows only where the view sees it.
                 extras.append(
                     f"aura→`{z['anchor']}` r{z.get('anchor_radius', 0)}")
             tail = (" — " + "; ".join(extras)) if extras else ""
@@ -31062,17 +31849,25 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
         if name not in m.zone_definitions:
             raise NotFound(f"No zone definition `{name}`.")
         used = m.zones_using_def(name)
-        if used and not extra:
+        # L89: a status aura naming the definition makes no zone once it
+        # is gone; those statuses are named before the confirm.
+        auras = m.statuses_with_aura_def(name)
+        if (used or auras) and not extra:
             return await ctx.send(
                 f"⚠️ zone definition `{name}` is used by {len(used)} "
                 f"zone(s): " + ", ".join(f"`{z}`" for z in used[:10])
                 + (" ..." if len(used) > 10 else "")
                 + f". Deleting it detaches them: they keep their own data "
-                f"and settings, lose the definition's hooks, look and tags, "
+                f"and settings, lose the definition's hooks, look, tags, "
+                f"clamps, grants and actions, "
                 f"and no longer name it (a later definition of that name "
                 f"won't take them over). `!undo command` after the delete "
-                f"brings the definition and the links back. To proceed: "
-                f"`!zone def {dsub} {name} confirm`.")
+                f"brings the definition and the links back."
+                + (f" The aura of status(es) "
+                   + ", ".join(f"`{a}`" for a in auras)
+                   + " names it: their holders lose their aura zones."
+                   if auras else "")
+                + f" To proceed: `!zone def {dsub} {name} confirm`.")
         del m.zone_definitions[name]
         # Detached: a zone still naming it would take over whatever
         # definition is next made under the name.
@@ -31170,7 +31965,9 @@ registry.annotate_sub(
           "(applied, a spawn or revive holding it), re-stamped when a "
           "level entry changes the radius, deleted when the status ends "
           "or the holder dies. `-` removes the field. A level entry may "
-          "set its own (`!status level <name> <n> aura ...`)."),
+          "set its own (`!status level <name> <n> aura ...`); there `-` "
+          "means no aura at that level, and `unset aura` removes the "
+          "entry's field so the definition's applies."),
 )
 registry.annotate_sub(
     "status", "if_source_lost",
@@ -31578,6 +32375,15 @@ async def _status_level_sub(ctx: ReplyContext, args: List[str], m: Any,
             f"removes, blocked_by, hooks and data decide how a status "
             f"arrives or what kind it is, and stay on the definition.")
     entry = copy.deepcopy(levels.get(spec) or {})
+    if (root == STATUS_AURA_FIELD and field == root and len(args) == 5
+            and args[4].lower() in ("-", "none", "clear", "default")):
+        # User call: on a level entry `-` means no aura at that level (the
+        # entry holds None, which hides the definition's); `unset aura`
+        # deletes the entry's field, so the definition's applies again.
+        entry[root] = None
+        levels[spec] = entry
+        return (f"At level `{spec}`: `{name}` has no aura (`!status level "
+                f"{name} {spec} unset aura` lets the definition's apply).")
     if root in _LEVEL_FIELD_SUBS:
         if field != root:
             raise VTTError(f"`{root}` is one value; set it whole.")
@@ -31945,6 +32751,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         if len(words) < 3:
             raise VTTError(f"Usage: `{usage}`.")
         aname, field = words[0], words[1]
+        _check_action_name(aname)
         check_store_path(field, "action field")
         raw = " ".join(words[2:])
         if field in _ACTION_FORMULA_FIELDS:
@@ -36296,7 +37103,7 @@ for _subs, _usage in (
         (('get',), '!team get <team> <path>'),
         (('list',), '!team list [team]'),
         (('clear',), '!team clear <team> [path]'),
-        (('passive',), '!team passive <add <team> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [condition=<expr>] <formula ...> | remove <team> <pid> | list <team> | priority <team> <pid> <n> | extra_turns <team> <pid> <on|off|default> | condition <team> <pid> [<expr ...> | -] | data <team> <pid> [<path> [<value ...> | -]] | enable <team> <pid|all> | disable <team> <pid|all> | effect <team> <pid> <add <name> <effect> [<field>=<value> ...] | remove <name> | list | clear>>')):
+        (('passive',), '!team passive <add <team> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] <formula ...> | remove <team> <pid> | list <team> | priority <team> <pid> <n> | extra_turns <team> <pid> <on|off|default> | joiners <team> <pid> <on|off|default> | group_turns <team> <pid> <on|off|default> | condition <team> <pid> [<expr ...> | -] | data <team> <pid> [<path> [<value ...> | -]] | enable <team> <pid|all> | disable <team> <pid|all> | effect <team> <pid> <add <name> <effect> [<field>=<value> ...] | remove <name> | list | clear>>')):
     registry.annotate_sub('team', *_subs, usage=_usage)
 
 
@@ -36410,7 +37217,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if await return_help_if_not_enough_args(ctx, args, 6, "team", "passive"):
                 return
             team, pid, when = args[2], args[3], args[4]
-            target_val, scope_val, prio, xturns, cond, words = _passive_opts(args[5:])
+            target_val, scope_val, prio, xturns, joiners, gturns, cond, words = _passive_opts(args[5:])
             formula = normalize_body_source(" ".join(words).strip())
             try:
                 when = ",".join(passive_hooks(when.lower()))
@@ -36428,7 +37235,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 return await ctx.send(f"❌ team `{team}` already has passive `{pid}`.")
             bucket[pid] = Passive(id=pid, when=when, formula=formula,
                                   target=target_val, scope=scope_val,
-                                  priority=prio, extra_turns=xturns,
+                                  priority=prio, extra_turns=xturns, joiners=joiners, group_turns=gturns,
                                   condition=cond)
             return await ctx.send(f"Added team passive `{pid}` ({when}) to `{team}`.")
         if psub == "priority":
@@ -36491,6 +37298,30 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             p.extra_turns = _extra_turns_word(args[4], "extra_turns")
             return await ctx.send(f"Team passive `{team}.{pid}` on extra "
                                   f"turns: {_extra_turns_text(p.extra_turns)}.")
+        if psub == "joiners":
+            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
+                return
+            _check_tail(args, 5, (), "!team passive joiners <team> "
+                                     "<passive_id> <on|off|default>")
+            team, pid = args[2], args[3]
+            p = m.team_passives.get(team, {}).get(pid)
+            if p is None:
+                return await ctx.send(f"❌ team `{team}` has no passive `{pid}`.")
+            p.joiners = _joiners_word(args[4], "joiners")
+            return await ctx.send(f"Team passive `{team}.{pid}` for "
+                                  f"joiners: {_joiners_text(p.joiners)}.")
+        if psub == "group_turns":
+            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
+                return
+            _check_tail(args, 5, (), "!team passive group_turns <team> "
+                                     "<passive_id> <on|off|default>")
+            team, pid = args[2], args[3]
+            p = m.team_passives.get(team, {}).get(pid)
+            if p is None:
+                return await ctx.send(f"❌ team `{team}` has no passive `{pid}`.")
+            p.group_turns = _group_turns_word(args[4], "group_turns")
+            return await ctx.send(f"Team passive `{team}.{pid}` for "
+                                  f"group_turns: {_group_turns_text(p.group_turns)}.")
         if psub in ("remove", "del", "rm"):
             if await return_help_if_not_enough_args(ctx, args, 4, "team", "passive"):
                 return
@@ -37277,8 +38108,17 @@ def _packet_kwargs(ctx: ReplyContext, m: Match, tail: List[str],
                                        "`quiet`, `message=`"
                                        for k in allowed) + ".")
         if key == "from":
-            opts["dealer"] = (None if val in ("", "-", "none")
-                              else _resolve_eid(m, val))
+            dealer = (None if val in ("", "-", "none")
+                      else _resolve_eid(m, val))
+            if dealer is not None and dealer not in m.entities:
+                # L123: as deal_damage(attacker=) refuses it; a typo dealt
+                # the packet with no attacker and no word.
+                dead = m.find_corpse(dealer) is not None
+                raise NotFound(
+                    f"No unit `{val}` for `from=`"
+                    + (" (it is dead)" if dead else "")
+                    + "; `from=none` names no attacker.")
+            opts["dealer"] = dealer
         elif key in ("tags", "packet_tags"):
             opts[key] = [w for w in val.split(",") if w]
         else:
@@ -37920,7 +38760,7 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
         pov is not None and m.body_team(actor) != str(pov)
         and str(m.rules.get("entity_description_action_visibility",
                             "all")) != "all")
-    actions = _visible_actions(m, actor, pov)
+    actions = _visible_actions(m, actor, pov, private_too=True)
     mount_actions: Dict[str, List[Any]] = {}
     if actor.is_mounted and not disguised:
         veh = m.entities.get(actor.mounted_on or "")
@@ -37955,11 +38795,18 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
     # The list notes (W23): never on a disguised unit, to other teams'
     # views per action_list_note_visibility.
     notes_shown = not disguised and _action_note_shown(m, actor, pov)
+    # A private action (#648): its name private_action_name_text, every
+    # detail private_var_text, no 🚫 and no note (its condition isn't run
+    # for this reader), listed after the rest.
+    q = _private_text(m)
+    hidden_row = f"- `{_private_action_name(m)}` (target: `{q}`, at `{q}`, tags: {q})"
+    hidden_rows: List[str] = []
     for name in sorted(actions.keys()):
         for act in actions[name]:
             container = act.container_path or "(entity root)"
             if _path_private(m, actor, act.full_path, dvars):
-                container = _private_text(m)
+                hidden_rows.append(hidden_row)
+                continue
             desc = f" — {act.description}" if act.description else ""
             tags = f", tags: {', '.join(act.tags)}" if act.tags else ""
             forbid = "" if disguised else _action_forbid_note(m, actor_id,
@@ -37986,9 +38833,11 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                     _action_forbid_note(m, actor_id, act, actor.mounted_on),
                     _action_condition_note(m, actor_id, act,
                                            actor.mounted_on)) if x)
-                where = (_private_text(m) if _path_private(
-                    m, m.entities.get(actor.mounted_on or ""),
-                    act.full_path) else act.full_path)
+                if _path_private(m, m.entities.get(actor.mounted_on or ""),
+                                 act.full_path):
+                    hidden_rows.append(hidden_row)
+                    continue
+                where = act.full_path
                 note = (_action_list_note(m, actor_id, act, actor.mounted_on)
                         if notes_shown else "")
                 lines.append(
@@ -37997,7 +38846,7 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                     + (f" {note}" if note else "")
                     + (f" 🚫 {forbid}" if forbid else "")
                 )
-    await ctx.send("\n".join(lines + notes))
+    await ctx.send("\n".join(lines + hidden_rows + notes))
 
 
 def _textless_bodies(vars_: Any, at: str = "") -> List[Tuple[str, Any]]:
@@ -38701,12 +39550,35 @@ def _action_condition_note(m: Match, actor_id: str, act: Any,
         return ""
     from action import action_condition_ok, action_condition_text
     eff, act, extra = _action_eval_actor(m, actor_id, act, vehicle)
-    ok, err = action_condition_ok(act, eff, m, extra=extra)
+    ok, err = _condition_in_view(m, act, eff, extra)
     if ok:
         return ""
     if err:
-        return "its condition failed"
+        # Under a reader on a match holding something private, a failure
+        # may be a var the view can't read: no mark (#648; `!action info`
+        # says "unknown to this view").
+        return "" if _condition_unknown(m) else "its condition failed"
     return action_condition_text(act, eff, m)
+
+
+def _condition_unknown(m: Match) -> bool:
+    """Whether a condition that failed in the reader's view reads as
+    unknown (#648): a reader, on a match holding something private."""
+    return VAR_READER.get() is not None and _match_has_private(m)
+
+
+def _condition_in_view(m: Match, act: Any, eff: str,
+                       extra: Optional[Dict[str, Any]] = None
+                       ) -> Tuple[bool, Optional[str]]:
+    """action_condition_ok read as the command's reader may (#648): in its
+    private_view, so a condition reading a private var fails instead of
+    answering from what the view hides."""
+    from action import action_condition_ok
+    reader = VAR_READER.get()
+    view = (m.private_view(reader) if reader is not None
+            else contextlib.nullcontext())
+    with view:
+        return action_condition_ok(act, eff, m, extra=extra)
 
 
 def _action_note_shown(m: Match, e: Entity, pov: Optional[str]) -> bool:
@@ -38827,11 +39699,12 @@ async def _action_info(
             if act.condition_message:
                 lines.append(f"Refusal:     {act.condition_message}")
         else:
-            ok, err = action_condition_ok(act, actor_id, m)
+            ok, err = _condition_in_view(m, act, actor_id)
             lines.append("Refusal:     "
                          + action_condition_text(act, actor_id, m))
             lines.append("Met now:     " + (
                 "yes" if ok else "no" if not err
+                else "unknown to this view" if _condition_unknown(m)
                 else "its condition failed" + (
                     f" ({formula_text(err)})"
                     if VAR_READER.get() is None else "")))
@@ -38961,6 +39834,18 @@ async def _run_action_dispatch_impl(
             for act in acts:
                 actions.setdefault(name, []).append(act)
                 mount_paths[act.full_path] = actor.mounted_on
+    # A player can't name an action whose path it may not read (#648): it
+    # answers as a missing one, as `!action info` and Tab do.
+    reader = VAR_READER.get()
+    if reader is not None and not reader.host:
+        for name in list(actions):
+            keep = [a for a in actions[name] if not _path_private(
+                m, m.entities.get(mount_paths.get(a.full_path, actor_id))
+                or actor, a.full_path)]
+            if keep:
+                actions[name] = keep
+            else:
+                del actions[name]
     # First: full-path match. The disambiguation menu directs users
     # to type the full path (e.g. `inventory.sword.actions.slice`),
     # so we resolve that BEFORE falling through to the bare-name

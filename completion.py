@@ -382,6 +382,16 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return sorted(m.pending_requests) if m is not None else []
     if slot == "capability":
         return list(logic.CAPABILITIES)
+    if root == "turn" and sub in ("set", "grant") and slot == "id" \
+            and m is not None and m._team_turns():
+        # Team turns: `!turn set` takes a team (a side) too, `!turn grant`
+        # a `team:<t>` entry (an extra side turn).
+        teams = _teams(mgr, ctx)
+        if sub == "grant" and word.startswith("team:"):
+            return ["team:" + t for t in teams]
+        units = _entity_ids(mgr, ctx)
+        return sorted(set(units) | set(teams if sub == "set" else
+                                        ["team:" + t for t in teams]))
     if root == "help" and slot == "sub":
         meta = registry._help.get((binds.get("command") or "").lower()) or {}
         return sorted(meta.get("subs") or {})
@@ -417,13 +427,30 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
                     vis == "own" and team != str(pov))):
                 return []
             return _var_paths(m.team_data.get(team), word)
+        from vtt_commands import _var_reader
+        reader = (_var_reader(ctx, mgr, mgr.active_by_channel.get(
+            ctx.channel_key)) if m is not None else None)
         if root == "match" and m is not None:
-            return _var_paths(m.vars, word) if pov is None else []
+            # A host's read (V44: a player in an omniscient channel got
+            # the match var paths whose reads a host must approve).
+            return _var_paths(m.vars, word) if pov is None \
+                and reader is None else []
         if root == "zone" and m is not None:
             zname = binds.get("name", "")
+            if sub == "sprite":
+                return []               # a sprite key, no data path (L93)
+            if sub == "def":
+                # L93: a definition's own data, not a zone of its name.
+                d = m.zone_definitions.get(zname)
+                return _var_paths(d.get("data") if isinstance(d, dict)
+                                  else None, word) if pov is None else []
             if zname not in _zones(m, ctx):
                 return []
-            return _var_paths((m.find_zone(zname) or {}).get("data"), word)
+            data = (m.find_zone(zname) or {}).get("data")
+            # V44: the paths this caller may read (private zone data).
+            data = m.reader_data("zone", data, reader,
+                                 m.zone_data_team(zname))
+            return _var_paths(data, word)
         if root == "system" and slot == "key":
             return sorted(logic.RULES_REGISTRY)
         if slot == "dest_path":
@@ -435,9 +462,6 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
                 return _var_paths(cv, word)
         if m is not None and ent in _entity_ids(mgr, ctx):
             # Only the vars this caller may read (#70: private vars).
-            from vtt_commands import _var_reader
-            reader = _var_reader(ctx, mgr, mgr.active_by_channel.get(
-                ctx.channel_key))
             paths = _var_paths(m.reader_vars(m.entities[ent], None, reader)
                                if reader is not None
                                else m.entities[ent].vars, word)

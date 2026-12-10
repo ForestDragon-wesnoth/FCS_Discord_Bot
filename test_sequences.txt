@@ -22839,7 +22839,7 @@ SCENARIO 772 — Formula unit colours, and cone / line fog reveals
 !reveal_fog red line 1 6 6 6
 ?? Revealed 6 cell(s) to team `red` permanently.
 !reveal_fog red cone 2 2 sideways 3
-?? ❌ cells_in_cone(...): direction 'sideways' must be a named direction
+?? ❌ direction 'sideways' must be a named direction
 !reveal_fog red line 1 1
 ?? ❌ bad arguments for that form
 !reveal_fog red cone 2 2 up 2 30 turns=2
@@ -35141,12 +35141,13 @@ SCENARIO 1022 — private_container_effects: a private container's actions, modi
 !as player bob
 !ent info boss
 ?? Tags: armed
-?? - **zap**: A spark.
+?? - **???** (target: ?)
+?! zap
 !action list boss
-?? - `zap` (target: `none`, at `?`) — A spark.
+?? - `???` (target: `?`, at `?`, tags: ?)
+?! zap
 !action info boss zap
-?? Path:        `?`
-?! entity[self].z
+?? no action `zap` on `boss`.
 !mod show boss atk 0
 ?? add 7 (pri 0) [?]
 ?? → base 0 becomes 7
@@ -35180,8 +35181,9 @@ SCENARIO 1022 — private_container_effects: a private container's actions, modi
 Expected: with `inventory` and `equipped` private, the boss's wand gives it
 `zap`, its ring the tag `armed` and an attack modifier. Under the default
 `show` a player in red's view reads what they do: the description lists
-`armed` and `zap`, `!action list` and `!action info` show the action with
-`?` in place of its path (and of its body), `!mod show` the record with
+`armed` and one action shown as `???` with every detail `?` (a private
+action, #648), `!action list` lists it the same way and `!action info boss
+zap` answers as for a missing action, `!mod show` the record with
 `?` as its source, and `!find tag:armed` finds the boss. Under `hide` all of
 it is left out, as if the containers weren't there: no tag, no action (the
 refusals read like a view that sees none), no modifier, and the fold reads
@@ -36597,7 +36599,7 @@ SCENARIO 1046 — Extra turns (#224): !turn grant runs a unit's extra turn right
 !turn next
 ?? It is now **Beta**'s extra turn (id `b`).
 !turn grant clear b
-?? Dropped 2 queued extra turn(s) of `b`.
+?? Took `b` out of 2 queued extra turn(s).
 !undo command
 !turn grant list
 ?? `b` **Beta**, `b` **Beta**
@@ -42760,7 +42762,10 @@ SCENARIO 1179 — `!map preview burst from=<eid>` measures from a 2x2 body
 !map preview burst ogre 1
 ?? 9 cell(s)
 !map preview cone from=ogre up 3
-?? measures a burst from a unit's whole body
+?? cone up length 3
+?! In area: Ogre
+!map preview line from=ogre 1 1 3 3
+?? names a cone's caster
 !map preview burst from=nobody 1
 ?? Entity 'nobody' not found.
 !map preview burst from=ogre 1 sideways
@@ -43301,7 +43306,7 @@ SCENARIO 1192 — `!ent add` with starting vars; why there is no turn order (#43
 !gpassive add watch on_var_written target=speed "match_var_set('hooked', 1)"
 !ent add hero Hero 30 2 2 team=blue speed=2 stats.str=3 note="old soldier"
 ?? Added `Hero` with id `hero` at (2,2). Vars: team='blue', speed=2, stats={'str': 3}, note='old soldier'.
-?? ℹ️ `hero` has no `initiative`, so it stands outside the turn order: `!ent init hero <n>` or `!turn roll` puts it in.
+?? ℹ️ `hero` has no `initiative`, so it stands outside the turn order: `!ent init hero <n>` or `!turn roll hero` puts it in.
 !assert "entity[hero].team == 'blue' and entity[hero].speed == 2 and entity[hero].stats.str == 3 and entity[hero].note == 'old soldier'"
 !assert "not match_var_has('hooked')"
 !ent set_var hero speed 3
@@ -55003,7 +55008,7 @@ SCENARIO 1423 — Team turns: sides take their turns, their units' turn effects 
 !assert "entity[hero].hp == 18 and entity[mage].hp == 10"
 !assert "current_team() == 'blue' and sorted(side_units()) == ['hero', 'mage']"
 !eval "current_id()"
-?? names no unit under turn_mode team
+?? names no unit while a side or a group extra turn acts
 !turn forecast
 !turn next
 ?? It is now **wisp**'s turn
@@ -55353,3 +55358,1714 @@ the condition emptied, blue passes when the hero is marked and the mage's
 bolt marks the mage; red waits until `!turn done ogre`, then round 3
 begins.
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1429 — Team turns: side_auto_end after reads, a whole round of sides done at their start, done marks as undo steps (L107, X39, L110, L109; a 2x2 ogre)
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ta TA 10 8
+!match use ta
+!system set default turn_mode team
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!ent set_var hero __done_condition "entity[self].hp < 5"
+?! isn't a var the engine reads
+!ent unset_var hero __done_condition
+!turn next
+?? It is now **blue**'s turn
+!turn done hero
+?? `hero` is done for this turn
+!ent hp mage -3
+!turn done mage
+?? done for this turn
+!history list command
+?? before '!turn done mage'
+!undo command preview
+?? done marks: mage removed
+!undo command
+!assert "entity[mage].hp == 9 and unit_done('hero') and not unit_done('mage') and current_team() == 'blue'"
+!dry turn done mage
+?? done marks: mage added
+!system set default unit_done_condition "True"
+!system set default side_auto_end true
+?? side_auto_end: every unit of `blue` is done.
+?? side_auto_end: every unit of `red` is done.
+?? ⚠️ side_auto_end: every side was done at the start of its turn for a whole round; the turn stays with `blue`, and side_auto_end passes nothing until a side the turn reaches has a unit that isn't done
+!assert "round_number() == 2 and current_team() == 'blue'"
+!as player pat
+?! side_auto_end
+!map
+?! side_auto_end
+!turn why hero
+?! side_auto_end
+!as host
+?! side_auto_end
+!history list command
+?! side_auto_end:
+!assert "round_number() == 2 and current_team() == 'blue'"
+!ent set_var ogre note 1
+?! side_auto_end
+!assert "round_number() == 2 and current_team() == 'blue'"
+!turn next
+?? It is now **red**'s turn
+?! side_auto_end
+!ent set_var ogre note 2
+?! side_auto_end
+!assert "round_number() == 2 and current_team() == 'red'"
+!system set default unit_done_condition "entity[self].team == 'blue'"
+?! side_auto_end
+!assert "round_number() == 2 and current_team() == 'red'"
+!turn next
+?? side_auto_end: every unit of `blue` is done.
+!assert "round_number() == 3 and current_team() == 'red'"
+!system set default unit_done_condition "True"
+?? side_auto_end: every unit of `red` is done.
+?? — Round 4 —
+?? the turn stays with `blue`
+?! — Round 5 —
+!assert "round_number() == 4 and current_team() == 'blue'"
+
+Expected: `__done_condition` is a var the engine reads (no data warning). A done mark is an undo step of its own:
+`!history list command` lists `!turn done mage`, the undo preview names "done marks: mage removed", and `!undo command`
+takes back the mark alone (the damage before it stays; hero's mark stays). `!dry turn done mage` lists the mark. With
+every unit done and side_auto_end on, the edit passes blue and red, then stops with a ⚠️ once a whole round of sides was
+done at the start of its turn and round 2 has opened: the turn stays with blue in round 2 (L107, user call). Reads and
+`!as` (a player's `!map`, `!turn why`, a host's `!history list`) pass nothing, and once stalled neither does a command
+that changes the match (a var write): side_auto_end passes nothing until a side the turn reaches has a unit that isn't
+done. A host's `!turn next` moves one side (red) and the stall follows it. With red never done the stall clears; the
+next `!turn next` opens round 3, blue passes at once and red keeps the turn. Every unit done again, from red mid-round:
+red passes, round 4 opens on blue, every side has been seen done, and it stops there (one round wrap, not a full count
+of sides from red).
+
+SCENARIO 1430 — Team turns: a stunned unit joining the acting side is skipped, a side emptied by team switches ends its turn, a joiner during an extra side turn, a death chain on the acting side (L108, L100, L101, L112; a 2x2 troll)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new tj TJ 12 8
+!match use tj
+!system set default turn_mode team
+!system set default actions_need_own_turn true
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add orc Orc 10 6 1 12
+!ent add gob Goblin 10 7 1 11
+!ent add troll Troll 30 4 5 13
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars orc team=red
+!ent set_vars gob team=red
+!ent set_vars troll team=red footprint_w=2 footprint_h=2
+!ent status troll set stun skips_turn true
+!ent status troll set stun duration 3
+!ent set_var troll kit.actions.smash.target none
+!ent set_var troll kit.actions.smash.body "say('smash')"
+!gpassive add skipnote on_turn_skipped "say(f'{self} skipped')"
+!turn next
+?? It is now **blue**'s turn
+!ent set_var troll team blue
+?? `troll`'s turn skipped (stun)
+?? troll skipped
+!assert "'troll' in side_units()"
+!turn
+?? `troll` **Troll** (initiative 13) — skipped
+!action troll smash
+?? can use `smash` only on its own turn
+!ent set_var troll team red
+!ent set_var hero team red
+!ent set_var mage team red
+?? end_turn()
+!assert "current_team() == 'red' and round_number() == 1"
+!ent set_var hero team blue
+!ent set_var mage team blue
+!turn next
+?? — Round 2 —
+?? It is now **blue**'s turn
+!turn grant team:red
+?? interrupting the side's turn
+?? It is now **red**'s turn (an extra turn)
+!ent add imp Imp 6 9 6 14
+!ent set_vars imp team=red
+!assert "'imp' in side_units()"
+!turn next
+?? It is now **blue**'s turn
+!turn next
+?? It is now **red**'s turn
+!assert "'imp' in side_units()"
+!passive add orc spite on_death "deal_damage('gob', 50, attacker=self)"
+!eval "deal_damage('orc', 50)"
+?? **Goblin** (`gob`) died (Orc)
+!assert "'gob' not in side_units() and 'orc' not in side_units() and not exists('gob') and current_team() == 'red'"
+!eval "deal_damage('imp', 50)"
+!eval "deal_damage('troll', 50)"
+?? end_turn()
+?? It is now **blue**'s turn
+!assert "current_team() == 'blue' and round_number() == 3"
+
+Expected: troll, stunned and red, switches to blue during blue's turn: it joins blue's turn as a skipped unit (the skip
+line and on_turn_skipped), `!turn` marks it skipped and its own-turn action is refused. When hero and mage both switch
+to red under team_switch_turns once, blue's turn has nobody left and ends by itself (end_turn()), red's begins in round
+1. A unit joining red during red's extra side turn takes red's regular turn later in the round (it isn't marked as having
+acted). orc's on_death deals 50 to gob: both die, and neither stays among red's side units. When red's last units die the
+side's turn ends by itself and blue's turn opens round 3.
+
+SCENARIO 1431 — Team turns: `!turn set` opening round 1, bare `this` refused, an undo across a turn_mode switch, team_turn_order re-sorting, a unit-mode death chain (L103, L104, L105, L106, L112)
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new tk TK 12 8
+!match use tk
+!system set default turn_mode team
+!system set default match_start_message_format "MATCH START"
+!ent add hero Hero 20 1 1 15
+!ent add orc Orc 30 6 1 12
+!ent add ogre Ogre 40 4 5 10
+!ent set_vars hero team=blue
+!ent set_vars orc team=red
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!status def regen
+!status tick regen "say(f'regen {self}')"
+!status when regen round_start
+!ent status orc add regen
+!gpassive add rs on_round_start "say('round start')"
+!turn set red
+?? MATCH START
+?? — Round 1 —
+?? round start
+?? regen orc
+?? It is now **red**'s turn
+!eval "this"
+?? names no unit while a side or a group extra turn acts
+!eval "str(current) + '!'"
+?? names no unit while a side or a group extra turn acts
+!system set default team_turn_order "red,blue"
+!turn next
+?? It is now **blue**'s turn
+!turn next
+?? — Round 2 —
+?? It is now **red**'s turn
+!status def burn
+!status tick burn "say(f'burn {self}')"
+!status when burn turn_start
+!ent status hero add burn
+!turn grant team:blue
+?? It is now **blue**'s turn (an extra turn)
+!system set default turn_mode unit
+!undo command
+!eval "extra_turn"
+?? False
+!turn next
+?? burn hero
+!system set default turn_mode unit
+!system set default team_turn_order ""
+!ent hp orc 30
+!passive add orc spite on_death "deal_damage('ogre', 99, attacker=self)"
+!turn set ogre
+!ent add imp Imp 6 9 6 5
+!gpassive add te on_turn_end "say(f'end {self}')"
+!eval "deal_damage('orc', 99)"
+?? **Ogre** (`ogre`) died (Orc)
+!assert "not exists('ogre') and not exists('orc')"
+!turn next
+?! end hero
+?? It is now **Imp**'s turn
+
+Expected: a `!turn set red` before any turn opens round 1 as `!turn next` would: MATCH START, the round line,
+on_round_start and orc's round_start regen tick, then red's turn. Bare `this` and `current` refuse with the team-mode
+message while a side acts. Setting team_turn_order "red,blue" mid-round re-sorts the order, so round 2 opens with red.
+An undo across the switch to unit mode leaves no extra side turn behind: `extra_turn` reads False and hero's burn ticks
+at its turn start. In unit mode, on ogre's turn, orc's on_death kills ogre (a 2x2 body) as orc dies: the turn passes to
+imp, the next unit, without firing a turn end on hero.
+
+SCENARIO 1432 — Team turns: the forecast around extra turns, counts by the view, every side stunned for good, history labels, `!match info`, Tab (L102, V45, X38, L111)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new tf TF 12 8
+!match use tf
+!system set default turn_mode team
+!ent add hero Hero 20 1 1 15
+!ent add orc Orc 30 4 1 12
+!ent add spy Spy 10 11 7 11
+!ent add gob Gob 10 10 7 10
+!ent add ogre Ogre 40 10 1 9
+!ent set_vars hero team=blue fog_vision_radius=4
+!ent set_vars orc team=red
+!ent set_vars spy team=red
+!ent set_vars gob team=red
+!ent set_vars ogre team=green footprint_w=2 footprint_h=2
+!turn next
+?? It is now **blue**'s turn
+!match info
+?? current turn: side **blue**
+!turn grant orc 2
+!turn forecast
+?? ➡️ now: `orc` (extra)
+?? 1. `orc` (extra)
+?? 2. **blue** (resumes)
+?? 3. **red**
+!turn next
+!turn grant team:red
+?? after the extra turn under way
+!turn forecast
+?? ➡️ now: `orc` (extra)
+?? 1. **red** (extra)
+?? 2. **blue** (resumes)
+?? 3. **red**
+?? 4. **green**
+!eval "next_turns(3)"
+?? ['red', 'blue', 'red']
+!history list command
+?? before '!turn grant team:red' (round 1 (orc's turn))
+!turn next
+?? It is now **red**'s turn (an extra turn)
+!turn next
+?? It is now **blue**'s turn
+!match bind pov=blue
+!match fog on
+!system set default side_start_message_format "It is now **{team}**'s turn ({units} units)"
+!as player pat
+!turn why hero
+?? side 1 of 2
+?? turn slot 1 of 2
+!as host
+!turn next
+?? It is now **red**'s turn (1 units)
+!match unbind
+!match use tf
+!match fog off
+!system set default side_start_message_format ""
+!ent status hero set stun skips_turn true
+!ent status orc set stun skips_turn true
+!ent status spy set stun skips_turn true
+!ent status gob set stun skips_turn true
+!ent status ogre set stun skips_turn true
+!turn next
+?? (no status changed, so nothing would)
+!assert "round_number() <= 4"
+?tab "!turn set b"
+?? blue
+?tab "!turn grant team:g"
+?? team:green
+
+Expected: during blue's turn, `!match info` names side blue. Two extra turns for orc interrupt blue: the forecast lists
+orc's second extra turn, then blue resuming, then red. A team grant during orc's extra turn says it waits behind the
+extra turn under way; the forecast then shows red's extra side turn, blue resuming and red's regular turn, and
+next_turns() names red by its team. The history labels a command typed during orc's extra turn with that turn. In a
+channel bound to blue's view with fog on (hero sees 4 cells: orc, not spy, gob or the ogre), `!turn why hero` counts the
+sides and turn slots blue sees, and red's side line counts the one red unit blue sees. With every side stunned for good,
+one `!turn next` stops after a round in which no status changed. Tab after `!turn set` offers teams, after `!turn grant
+team:` the team entries.
+
+SCENARIO 1433 — Pass 90 fixes: a zone action's cooldown after its user dies, `count=` spawns onto a killing tile, located parts under spawn_block_mode, dotted action names, clone ids, the layer limit (L94, L95, L96, L98, L99, X37)
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pz PZ 12 10
+!match use pz
+!ent add hero Hero 30 2 2 5 team=red
+!ent set_vars hero footprint_w=2 footprint_h=2
+!ent add elf Elf 20 3 5 3 team=red
+!zone def new chest
+!zone def action chest open target none
+!zone def action chest open body "say(f'{self} opens')"
+!zone def action chest open cooldown 2
+!zone place chest 4 4 name=box
+!action hero open
+?? hero opens
+!action elf open
+?? on cooldown
+!ent kill hero
+!turn next
+!turn next
+!turn next
+!action elf open
+?? elf opens
+!zone action box a.b body "say('x')"
+?? can't name an action: no dots
+!status def glow
+!status action glow c.d body "say('x')"
+?? can't name an action: no dots
+!ent clone elf at=6,3
+?? can't be a unit id
+!ent clone elf "a b"
+?? can't be a unit id
+!system set default arrival_fires_enter_hooks true
+!tile def new lava
+!tile def hook lava on_enter "kill(self)"
+!tile place lava 9 2
+!ent add imp Imp 5 11 9 1
+!template save imp imp_t
+!template spawn imp_t 9 2 count=3
+?? `imp_t` (died on arrival)
+!assert "exists('imp_t2') and exists('imp_t3') and not exists('imp_t')"
+!system set default arrival_fires_enter_hooks false
+!tile def new wall
+!tile def data wall block true
+!tile place wall 6 9
+!tile place wall 6 6
+!ent add ogre Ogre 20 4 8 1
+!part add ogre ogre_arm arm 5 5
+!part locate ogre_arm 5 8
+!template save ogre ogre_t
+!system set default spawn_block_mode nearest
+!template spawn ogre_t 5 9
+?! couldn't return
+!assert "entity[ogre_t_arm].x == entity[ogre_t].x + 1 and not (entity[ogre_t_arm].x == 6 and entity[ogre_t_arm].y == 9)"
+!system set default spawn_block_mode refuse
+!template spawn ogre_t 5 6
+?? (6,6) blocks
+!status def rage
+!status stack rage layered_sum
+!owner ceiling status_layer_limit 3
+!eval "for i in range(5):\n    status_apply('elf', 'rage', 1)"
+!assert "status_level('elf', 'rage') == 3 and len(status_layers('elf', 'rage')) == 3"
+!owner ceiling status_layer_limit reset
+
+Expected: hero opens the chest (cooldown 2), then dies: the action's cooldown counts down at every turn's end with no
+user, so elf opens it three turns later. Action names with a dot are refused by the zone and status action editors,
+and `!ent clone` refuses an id `ID_RE` doesn't take. With arrival hooks on, three template copies spawned onto lava stand
+on three cells before any arrival fires, so each copy that lands on lava dies there and the reply names it "died on
+arrival"; the copy off the lava lives. Under spawn_block_mode nearest a template whose located arm would land on a wall
+moves the whole body to (4,9), where the arm fits (no "couldn't return" line); under refuse the spawn is refused,
+naming the blocked cell (6,6). With the layer
+limit at 3, five layered_sum applications keep the newest three layers.
+
+SCENARIO 1434 — A journal replay settles a `systems` entry as the edit did: a watcher's edge and a suppression judgement, then the hash check (J20)
+---------------------------------------------------------------------------------------------------------------------------------------------------
+
+!store save blank1434
+!match new jw JW 8 6
+!match use jw
+!ent add hero Hero 40 2 2 5
+!status def calm
+!status suspended_while calm "entity[self].hp < 30"
+!ent status hero add calm
+!watch add alive "entity[hero].hp > 0" "match_var_set('w', 1)"
+!ent set_var hero n 1
+!system set default hp_var health
+!ent set_var hero n 2
+!match journal export jw1434.json
+?? 📼 Wrote the journal of `jw`
+!store load blank1434
+!match replay jw1434.json
+?? ✅ The state matched the recording after every command.
+!system set default hp_var hp
+
+Expected: renaming hp_var settles the match after the edit (the watcher's condition reads no hp now, and calm's
+suspended_while fails), and the journal records the edit as a `systems` entry. Replaying the journal on the server as
+it was before runs the same settling after that entry and compares the entry's hash: the replay matches the recording.
+
+SCENARIO 1435 — Pass 89 fixes: map settings through the store helpers, private zone paths in Tab and `!clamp list`, Tab on zone definitions, store clamps on size names (L92, V44, L93)
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pv PV 10 8
+!match use pv
+!ent add hero Hero 30 2 2 5
+!ent set_vars hero team=red word=abc num=250
+!ent set_vars hero footprint_w=2 footprint_h=2
+!ent var_copy hero word map:main border_opacity
+?? The border opacity is a number 0-100
+!eval "var_copy('hero', 'num', 'map:main', 'fog.x')"
+?? holds one value
+!assert "not map_var_has('fog.x')"
+!system set default private_zone_data secret
+!zone def new vault
+!zone def data vault gold 5
+!zone def data vault lock.code 7
+!zone new camp
+!zone cell add camp 5 5
+!zone set camp food 3
+!zone set camp secret.code 1234
+!clamp add zone:camp secret.code max=9999
+!clamp add zone:camp food max=50
+!clamp add match gm_only.x max=1
+!clamp add team:red size_total max=5
+?? Added clamp
+!match bind pov=red
+!as player pat
+?tab "!zone set camp "
+?! secret
+?tab "!zone def data vault "
+?! crate
+!clamp list zone:camp
+?! secret.code
+?? food
+!clamp list
+?! gm_only
+?! secret.code
+!as host
+!match unbind
+!match use pv
+?tab "!zone def data vault l"
+?? lock.
+!clamp list
+?? gm_only.x
+
+Expected: `!ent var_copy` into a map setting var (border_opacity) is checked as `!map border` checks it and refused, and
+a dotted path under `fog` is refused, as `!map var set` refuses them. A player in a red-view channel gets no private
+zone path from Tab (`secret`) and no zone's data under `!zone def data <definition>`; `!clamp list` leaves out the clamp
+on the private zone path and the match var clamp (a host's read), while the host's listing names them. Tab on `!zone
+def data vault` offers the definition's own data (`lock.`). A team store takes a clamp on its own `size_total` key.
+
+SCENARIO 1436 — Pass 88 fixes: a zone definition rename keeps the status auras naming it, its delete warning names them, anchored zones refuse reshaping, zones of an owner whose corpse is gone (L89, L90, L91; a 2x2 orb)
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pa PA 12 10
+!match use pa
+!ent add orb Orb 30 4 4 5
+!ent set_vars orb footprint_w=2 footprint_h=2
+!ent add elf Elf 20 6 4 3
+!status def blessed
+!zone def new ring
+!zone def grant ring blessed
+!status def glow
+!status aura glow ring radius=1
+!ent status orb add glow
+?? Elf gains blessed
+!zone def rename ring halo
+?! loses blessed
+!status info glow
+?? "definition": "halo"
+!assert "status_has('elf', 'blessed')"
+!zone def remove halo
+?? The aura of status(es) `glow` names it
+!assert "zone_exists(get(zone_names(definition='halo'), 0))"
+!zone shift $(get(zone_names(definition='halo'), 0)) 3 0
+?? it follows the status
+!zone cell add $(get(zone_names(definition='halo'), 0)) 1 1
+?? it follows the status
+!zone fill $(get(zone_names(definition='halo'), 0)) 1 1 2 2
+?? it follows the status
+!zone def new trap
+!ent add wiz Wiz 10 9 8 2
+!zone place trap 10 2 name=t1 owner=wiz
+!ent kill wiz
+!assert "zone_owner('t1') == 'wiz'"
+!corpse remove wiz
+!zone info t1 full
+?! wiz
+
+Expected: orb (2x2) holds glow, whose aura is zone definition ring granting blessed: the elf beside it is blessed.
+Renaming the definition to halo rewrites glow's aura field, so the aura zone stays and nobody loses blessed. The delete
+warning of halo names glow's aura. The aura zone refuses `!zone shift`, `!zone cell add` and `!zone fill`, naming glow on orb
+(it follows the status, L87). A zone owned by wiz keeps naming it while its corpse lies there (zone_owner_lost keep); once `!corpse
+remove` takes the corpse away, the zone names no owner.
+
+SCENARIO 1437 — Pass 87 fixes: an aura on a region part follows its parent's turns and region changes, a ring clipped by a shrink grows back, `!zone list` hides a hidden aura holder (L88, V43; a 2x2 boss)
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pr PR 16 12
+!match use pr
+!ent add boss Boss 40 3 3 5
+!ent set_vars boss footprint_w=2 footprint_h=2
+!ent face boss right
+!part add boss head head 10 10
+!part region head front
+!zone def new ring
+!status def glow
+!status aura glow ring radius=1
+!ent status head add glow
+!assert "[5, 2] in zone_cells(get(zone_names(definition='ring'), 0)) and not [2, 5] in zone_cells(get(zone_names(definition='ring'), 0))"
+!ent face boss down
+!assert "[2, 5] in zone_cells(get(zone_names(definition='ring'), 0)) and not [5, 2] in zone_cells(get(zone_names(definition='ring'), 0))"
+!part region head back
+!assert "[2, 2] in zone_cells(get(zone_names(definition='ring'), 0)) and not [2, 5] in zone_cells(get(zone_names(definition='ring'), 0))"
+!ent add edge Edge 10 13 6 1
+!ent status edge add glow
+!map resize 13 12
+!map resize 16 12
+!assert "len(zone_cells(get(zone_names(definition='ring'), 1))) == 9"
+!ent add spy Spy 10 9 6 1
+!ent set_vars spy team=blue
+!ent set_vars boss team=red fog_vision_radius=4
+!zone cell add halo 9 6
+!zone anchor halo spy 1
+!match fog on
+!match bind pov=red
+!as player pat
+!zone list
+?? `halo`
+?! spy
+!as host
+!match unbind
+!match use pr
+!zone list
+?? `halo`
+?? aura→`spy`
+
+Expected: a status aura held by the boss's head (a region part over the front column of the 2x2 body) re-stamps when
+the boss turns from right to down (the front becomes the bottom row: the ring leaves (5,2) and takes (2,5)) and when
+`!part region` moves the head to the back (the top row: the ring takes (2,2) and leaves (2,5)). An aura clipped by a map shrink takes all 9 cells again once the map
+grows back. A red player sees one cell of the ring around the hidden blue spy: `!zone list` lists the zone without naming the spy, while the host's list does.
+
+SCENARIO 1438 — Pass 86 fixes: private zone data through the `zone:` store ends, death causes a view can't see (a tile, a dead actor's action), `!ent var_move` refused whole, an aura made while grants settle, a store's clamp table (V41, V42, L85, L86; a 2x2 captain)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ps PS 12 10
+!match use ps
+!ent add hero Hero 30 2 2 5
+!ent set_vars hero team=red fog_vision_radius=6
+!system set default private_zone_data secret
+!zone new chest
+!zone cell add chest 4 4
+!zone set chest gold 50
+!zone set chest secret.code 1234
+!zone set chest secret.gems 7
+!match fog on
+!match bind pov=red
+!as player pat
+!roll $(var_sum('zone:chest', 'secret'))
+?? → **0**
+!roll $(len(var_keys('zone:chest', '')))
+?? → **1**
+!as host
+!match unbind
+!match use ps
+!assert "var_sum('zone:chest', 'secret') == 1241"
+!tile def new zqxlava
+!tile def hook zqxlava on_enter "deal_damage(self, 99)"
+!tile place zqxlava 3 4
+!system set default tile_visibility_condition "tile_x != 3"
+!ent add vic Vic 10 3 3 1
+!ent set_vars vic team=red
+!match bind pov=red
+!ent tp vic 3 4
+?? died
+?! zqxlava
+!match unbind
+!match use ps
+!system set default tile_visibility_condition ""
+!ent add gob Gob 10 8 8 1
+!ent var_move hero hp gob loot
+?? Cannot remove vital var
+!assert "not var_has('gob', 'loot')"
+!team set red pool 20
+!clamp add team:red pool max=10 mode=hard
+!ent var_move team:red __clamps hero stolen
+?? holds the store's clamps
+!assert "not var_has('hero', 'stolen')"
+!eval "var_clear('team:red', '__clamps')"
+?? holds the store's clamps
+!map var set note 1
+!clamp add map:main note max=5
+!map var list
+?! __clamps
+!status def steady
+!zone def new morale
+!zone def grant morale steady
+!status def rallied
+!status aura rallied morale radius=1
+!zone def new banner
+!zone def grant banner rallied
+!status def leader
+!status aura leader banner radius=1
+!ent add cap Captain 30 8 3 1
+!ent set_vars cap footprint_w=2 footprint_h=2
+!ent add sol Soldier 20 10 3 1
+!ent add rec Recruit 20 11 3 1
+!status apply cap leader 1
+?? Soldier gains rallied
+?? Recruit gains steady
+
+Expected: with `secret` private zone data, a red player's `var_sum('zone:chest', 'secret')` reads 0 and the chest's
+keys count 1 (gold), as `zone_get` reads them; the host reads 1241. A death on a tile the red view can't see reads in
+the red channel without the tile template's name. `!ent var_move` of a vital is refused and leaves nothing on the
+destination; moving or clearing a team's clamp table is refused; `!map var list` leaves the clamp table out. Applying
+leader to the 2x2 captain makes the banner aura, whose grant of rallied makes the morale auras, whose grant of steady
+reaches the recruit in the same command.
+
+SCENARIO 1439 — Pass 85 fixes: one selector budget for the whole command, list work counted, `me` on a hidden focus, `!match rerun undo` journaled, lifetimes in turn past the formula limit, hook marks of cleared tiles and deleted maps (X34, V40, J19, L83, L84)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pq PQ 12 10
+!match use pq
+!ent add hero Hero 30 2 2 5
+!ent add a1 A 5 4 4 1
+!ent add a2 A 5 5 4 1
+!ent add a3 A 5 6 4 1
+!ent set_vars hero team=red fog_vision_radius=3
+!owner ceiling selector_formula_checks 6
+!find "where:1 > 0" count
+?? **4** matches
+!foreach team=red ; find "where:1 > 0" count
+!foreach "where:1 > 0" ; find "where:1 > 0" count
+?? owner limit selector_formula_checks
+!owner ceiling selector_formula_checks reset
+!system set default formula_size_limit 1000
+!find "where:len(range(900)) + len(range(900)) + len(range(900)) > 0" count
+?? list values over the query
+!system set default formula_size_limit 100000
+!ent add spy Spy 5 4 2 1
+!ent set_vars spy team=blue
+!ent add ghost Ghost 5 5 2 1
+!ent set_vars ghost team=blue __death_result=delete
+!match fog on
+!match bind pov=red
+!as player pat
+!ent focus spy
+!as player ann
+!ent focus ghost
+!dist hero me
+?? `ghost`
+!as host
+!ent tp spy 11 9
+!ent kill ghost
+!as player pat
+!dist hero me
+?? `me` names the unit you focused, and you have none
+!as player ann
+!dist hero me
+?? `me` names the unit you focused, and you have none
+!as host
+!match unbind
+!match use pq
+!tile def new plate
+!tile def hook plate on_enter "if not get(this_hook_unit, 'done', False):\n    this_hook_unit.done = True\n    say('pressed')"
+!tile place plate 3 2
+!ent move hero 1 right
+?? pressed
+!tile clear 3 2
+!tile hook 3 2 on_enter "say('new plate')"
+!ent move hero 1 left
+!ent move hero 1 right
+?? new plate
+!assert "not var_has('hero', 'passive_data')"
+!system set default lifetime_when turn_end
+!system set default lifetime_tick_formula "max(expires_in - 1, 1)"
+!owner ceiling lifetime_formula_checks 2
+!tile set 1 9 expires_in 5
+!tile set 2 9 expires_in 5
+!tile set 3 9 expires_in 5
+!tile set 4 9 expires_in 5
+!turn next
+!turn next
+!turn next
+!assert "tile_get(4, 9, 'expires_in') < 5 and tile_get(1, 9, 'expires_in') < 5"
+!owner ceiling lifetime_formula_checks reset
+!system set default lifetime_tick_formula ""
+!system set default lifetime_when round_end
+
+!match new rq RQ 6 6
+!match use rq
+!ent add hero Hero 20 2 2 5 team=red
+!ent hp hero -1
+!match rerun
+!system set default team_var side
+!match rerun undo
+!match journal 3
+?? after `!match rerun undo
+!assert "var_get('hero', 'side', '') == 'red'"
+!system set default team_var team
+Expected: with selector_formula_checks at 6, one `!find` with `where:` reads 4 units; a `!foreach` whose every line
+queries `where:` again shares that budget across the command, so the sweep is refused once 6 readings are spent. With
+formula_size_limit 1000 (10,000 list values for a query), reading `len(range(900))` for each unit runs past the
+query's allowance and is refused. Two players focus blue units while red sees them (the ghost's `me` resolves); once the spy walks out of
+sight and the ghost dies with no corpse, both players' `me` answer "no focus" alike. A cleared tile's per-unit
+mark goes with it: a new hook on the cell fires for the hero again. With lifetime_formula_checks at 2, four tiles
+counting through a custom formula all count within two countdowns (each countdown starts where the last stopped).
+`!match rerun undo` under a changed team_var records the restored match in its journal.
+
+SCENARIO 1440 — Fit-check fixes: unrounded cone bearings, `!turn roll <id>`, syntax errors naming their line and reserved words, `!zone list map=`, a refused action keeps no draw, `from=` naming no unit (L113, L117, L118, L119, L121, L123)
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new fc FC 20 20
+!match use fc
+!eval "cells_in_cone(10, 10, 'right', 3, 26.565051177077986)"
+?? [12, 9]
+!system set default initiative_roll_formula "roll('1d1') + 9"
+!ent add solo Solo 20 2 5
+?? `!turn roll solo` puts it in
+!turn roll solo
+?? Rolled initiative for 1 unit(s)
+!assert "entity[solo].initiative == 10"
+!ent set_vars solo def=6
+?? `def` is a reserved word in formulas
+!eval "x = 1\nd = entity[solo].def + 1\nd"
+?? (line 2: `d = entity[solo].def + 1`)
+?? read it with `var_get(<unit>, 'def')`
+!eval "class = 3\nclass + 1"
+?? `class` is a reserved word: name the variable something else
+!func def f from,x "return x"
+?? `from` is a reserved word in formulas and can't name a parameter
+!map new deck 6 4
+!zone new zmain map=main
+!zone cell add zmain 3 3
+!zone new zdeck map=deck
+!zone cell add zdeck 2 2
+!zone list map=deck
+?? zdeck
+?! zmain
+!zone list map=nosuchmap
+?? nosuchmap
+!system set default random_seed 3
+!ent set_var solo kit.actions.reward.target none
+!ent set_var solo kit.actions.reward.body "opts = take(shuffle(['a', 'b', 'c', 'd', 'e', 'f']), 3)\nc = choose('Pick one', opts)\nsay('got ' + c)"
+!action solo reward
+?? ('Pick one': b, a, f)
+!action solo reward answer=zz
+?? options: ['b', 'a', 'f']
+!action solo reward answer=a
+?? got a
+!ent set_var solo kit.actions.dice.target none
+!ent set_var solo kit.actions.dice.body "r = roll('1d100')\nfail('rolled ' + str(r))"
+!action solo dice
+?? rolled 5
+!action solo dice
+?? rolled 5
+!ent add gob Gob 10 4 4 1 map=main
+!ent damage gob 2 from=nobody
+?? No unit `nobody` for `from=`
+!assert "entity[gob].hp == 10"
+!ent kill solo
+!ent damage gob 2 from=solo
+?? (it is dead)
+
+Expected: a 15-ft 5e cone along a row (half angle atan(1/2) = 26.565°) keeps the edge cells (12,9) and (12,11): bearings
+aren't rounded any more. `!ent add` names `!turn roll solo`, and `!turn roll solo` rolls a unit outside the order. A var
+named `def` is stored with a ⚠️; a syntax error names the failing line and the reserved word with the way around it;
+`!func` refuses a parameter named `from`. `!zone list map=deck` keeps the deck's zones; an unknown map is refused. A
+choice with no answer lists its options; with random_seed set, the same command repeated shows the same options and a
+`fail()` after a roll rolls the same number on each try. `from=` naming no unit, or a dead one, is refused.
+HARNESS-ALLOWS-SYNTAX-ERRORS
+
+SCENARIO 1441 — A template save or clone of a map carrier says the carried maps are left out (W31)
+-----------------------------------------------------------------------------------------------------
+!match new w31 W31 10 8
+!match use w31
+!ent add ship Ship 20 2 2 1 map=main
+!ent set_var ship footprint_width 2
+!ent set_var ship footprint_height 2
+!map new deck 4 3
+!map attach deck ship
+!template save ship galleon
+?? leaves out the map(s) `ship` carries (`deck`)
+!ent clone ship ship_b
+?? The clone leaves out the map(s) `ship` carries (`deck`)
+!assert "len(inner_maps('ship_b')) == 0"
+!assert "len(inner_maps('ship')) == 1"
+!ent add rat Rat 5 6 6 1 map=main
+!template save rat rat_t
+?! leaves out
+Expected: a 2×2 ship carrying `deck`: `!template save` stores the ship with a ⚠️ naming `deck` as left out, `!ent clone`
+says the same and the copy carries nothing; a unit carrying no map saves with no such line.
+
+SCENARIO 1442 — Status aura zones refuse edits, `aura -` on a level entry, a glued part's aura rings its body (L87, user answers 6, 8, 9)
+---------------------------------------------------------------------------------------------------------------------------------------
+!match new ax AX 14 10
+!match use ax
+!ent add ogre Ogre 30 3 3 9
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!status def holy
+!zone def new holy_ring
+!status aura holy holy_ring radius=1
+!status apply ogre holy 1
+!zone rename holy_ring myring
+?? Zone `holy_ring` is the aura of `ogre`'s status `holy`: it can't be renamed
+!zone remove holy_ring
+?? it can't be removed
+!zone unanchor holy_ring
+?? it can't be unanchored
+!zone anchor holy_ring ogre 3
+?? it can't be re-anchored
+!zone shift holy_ring 1 0
+?? it can't be reshaped
+!eval "delete_zone('holy_ring')"
+?? it can't be removed
+!eval "zone_add_cell('holy_ring', 9, 9)"
+?? it can't be reshaped
+!assert "zone_names() == ['holy_ring'] and len(zone_cells('holy_ring')) == 16"
+!status level holy 2 aura -
+?? At level `2`: `holy` has no aura
+!status apply ogre holy 2
+!assert "status_level('ogre', 'holy') == 2 and zone_names() == []"
+!status level holy 2 unset aura
+!status apply ogre holy 2
+!assert "zone_names() == ['holy_ring'] and len(zone_cells('holy_ring')) == 16"
+!part add ogre crown Crown 5 5
+!zone new crownring
+!zone anchor crownring crown 1
+!assert "len(zone_cells('crownring')) == 16 and [5, 5] in zone_cells('crownring') and [2, 2] in zone_cells('crownring')"
+!ent tp ogre 7 3
+!assert "len(zone_cells('crownring')) == 16 and [9, 5] in zone_cells('crownring') and not [5, 5] in zone_cells('crownring')"
+!ent set_var ogre footprint_w 3
+!assert "len(zone_cells('crownring')) == 20 and [10, 5] in zone_cells('crownring')"
+Expected: a 2×2 ogre holding `holy` carries the 16-cell `holy_ring`; `!zone rename`, `remove`, `unanchor`, `anchor`,
+`shift`, `delete_zone()` and `zone_add_cell()` on it are refused naming the status and its holder, and the zone keeps its
+16 cells. A level 2 entry with `aura -` means no aura at level 2 (the zone goes when the ogre reaches level 2);
+`unset aura` deletes the entry's field, so the definition's aura comes back. An aura anchored to the ogre's glued part
+`crown` rings the whole 2×2 body (16 cells, (2,2) to (5,5)), follows it to (7,3) and grows with the body to 3×2 (20 cells).
+
+SCENARIO 1443 — A suppressed status gives nothing to suspended_by, blocked_by or removes (L97, user answer 7; a 2x2 hero)
+-------------------------------------------------------------------------------------------------------------------------
+!match new sq SQ 10 10
+!match use sq
+!ent add hero Hero 50 1 1 10
+!ent set_vars hero footprint_w=2 footprint_h=2
+!status def haste
+!status def antimagic
+!status def nullfield
+!status def ward
+!status def curse
+!status def cleanse
+!status def poison
+!status suspended_by haste antimagic
+!status suspended_by antimagic nullfield
+!status suspended_by ward nullfield
+!status suspended_by cleanse nullfield
+!status blockedby curse ward
+!status removes cleanse poison
+!status apply hero haste 1
+!status apply hero antimagic 1
+!assert "status_has('hero', 'haste') and not status_active('hero', 'haste')"
+!status apply hero nullfield 1
+!assert "not status_active('hero', 'antimagic') and status_active('hero', 'haste')"
+!status apply hero ward 1
+!status apply hero curse 1
+!assert "status_has('hero', 'curse') and not status_active('hero', 'ward')"
+!status apply hero poison 1
+!status apply hero cleanse 1
+!assert "status_has('hero', 'cleanse') and not status_active('hero', 'cleanse') and status_has('hero', 'poison')"
+!ent status hero remove nullfield
+!assert "status_active('hero', 'antimagic') and not status_active('hero', 'haste') and status_active('hero', 'ward')"
+!assert "status_has('hero', 'poison')"
+!ent status hero remove curse
+!status apply hero curse 1
+?? blocked
+!assert "not status_has('hero', 'curse')"
+Expected: antimagic suppresses haste; once nullfield suppresses antimagic, haste resumes (an inactive antimagic suppresses
+nothing). A suppressed ward doesn't block curse. cleanse arrives suppressed (nullfield held), so its `removes` doesn't run
+and poison stays; removing nullfield brings antimagic, haste's suppression and ward back, poison stays (removes runs at
+application only), and a new curse is blocked by the active ward.
+
+SCENARIO 1444 — side_auto_end: a done mark ends an extra turn and an extra side turn (user answer 5; a 2x2 ogre)
+------------------------------------------------------------------------------------------------------------------
+!match new tx TX 10 8
+!match use tx
+!system set default turn_mode team
+!system set default side_auto_end true
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!ent set_var ogre kit.actions.rest.target none
+!ent set_var ogre kit.actions.rest.body "end_turn(self)"
+!turn next
+?? It is now **blue**'s turn
+!turn grant ogre
+?? extra turn interrupts
+!assert "current_id() == 'ogre'"
+!action ogre rest
+?? side_auto_end: Ogre is done with its extra turn.
+!assert "current_team() == 'blue' and sorted(side_units()) == ['hero', 'mage']"
+!turn grant team:red
+?? extra turn interrupts
+!assert "current_team() == 'red'"
+!action ogre rest
+?? side_auto_end: every unit of `red` is done with its extra turn.
+!assert "current_team() == 'blue'"
+!system set default side_auto_end false
+!turn grant ogre
+!action ogre rest
+?! side_auto_end
+!assert "current_id() == 'ogre'"
+Expected: during blue's turn an extra turn granted to the 2×2 ogre interrupts it; the ogre's `rest` marks it done
+(`end_turn(self)`), and side_auto_end ends the extra turn ("Ogre is done with its extra turn."), so blue's turn resumes.
+An extra side turn for red ends the same way once its only unit is done. With side_auto_end off the extra turn waits for
+`!turn next`.
+
+SCENARIO 1445 — Forced moves keep facing: push and pull (command and formula) leave a 2×2 body's facing, a walk turns it, set_facing turns a pushed unit on purpose (L115)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new fm Forced 10 10
+!match use fm
+!ent add ogre Ogre 30 3 3 5
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!ent add gob Gob 5 7 3 4
+!ent face ogre down
+!ent push ogre right 1
+?? to (4,3)
+!assert "facing_of('ogre') == 'down' and entity[ogre].x == 4"
+!ent pull ogre 4 8 1
+!assert "facing_of('ogre') == 'down' and entity[ogre].y == 4"
+!ent face gob left
+!eval "push_entity('gob', 'up', 1)"
+!assert "facing_of('gob') == 'left' and entity[gob].y == 2"
+!eval "pull_entity('gob', 7, 8, 1)"
+!assert "facing_of('gob') == 'left' and entity[gob].y == 3"
+!ent move ogre 1 up
+!assert "facing_of('ogre') == 'up'"
+!eval "push_entity('gob', 'down', 1)\nset_facing('gob', 'down')"
+!assert "facing_of('gob') == 'down' and entity[gob].y == 4"
+
+Expected: a push or a pull (the commands and push_entity / pull_entity) moves
+the 2×2 ogre and the goblin without turning them: the ogre still faces down
+after being pushed right and pulled down, the goblin left after being pushed
+up and pulled back. A walk turns the walker (the ogre faces up after `!ent
+move ogre 1 up`), and a formula that wants a pushed unit turned calls
+set_facing.
+
+SCENARIO 1446 — Store names in the single-value var readers: var_get / var_has / var_count / var_has_key / var_max_key / var_pick_random on team, zone, map and match stores and a corpse
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new sv Stores 8 8
+!match use sv
+!ent add hero Hero 10 1 1 5
+!ent set_vars hero footprint_w=2 footprint_h=2 bag.knife=1 bag.rope=4
+!team set red gold 7
+!team set red loot.gem 3
+!team set red loot.coin 9
+!clamp add team:red gold min=0
+!match var set pot.a 1
+!map var set depth 4 map=main
+!zone new trap
+!zone add trap 5 5
+!zone set trap charges 4
+!assert "var_get('team:red', 'gold') == 7 and var_get('team:red', 'nope', 42) == 42"
+!assert "var_has('match', 'pot.a') and var_has('zone:trap', 'charges') and var_has('map:main', 'depth')"
+!assert "not var_has('zone:trap', 'nope')"
+!assert "var_count('team:red', '') == 2 and var_count('team:red', 'loot') == 2"
+!assert "var_has_key('team:red', 'loot', 'gem') and not var_has_key('team:red', 'loot', 'axe')"
+!assert "var_max_key('team:red', 'loot') == 'coin'"
+!assert "var_pick_random('team:red', 'loot') in ['gem', 'coin']"
+!eval "var_get('team:red', 'nope')"
+?? `team:red` has no var at 'nope'.
+!eval "var_get('zone:gone', 'x')"
+?? var_get: Zone 'gone' not found.
+!ent kill hero
+!assert "var_get('hero', 'hp') == 0 and var_has('hero', 'bag.rope')"
+!assert "var_max_key('hero', 'bag') == 'rope' and var_count('hero', 'bag') == 2"
+HARNESS-ALLOWS-ERRORS
+
+Expected: the single-value readers take the store names var_keys and var_sum
+take (`team:<t>`, `zone:<name>`, `map:<name>`, `match`) and a corpse's id.
+A team's own clamps (`__clamps`) aren't counted among its vars, so red's data
+counts 2 (gold, loot); a missing path takes the default or is refused naming
+the store, and a missing zone is refused. The 2×2 hero's corpse reads its
+bag.
+
+SCENARIO 1447 — Cones leave out their source's body: a 2×2 caster's cone from aoe_origin lists none of its cells or itself; include_origin lists them; a body part's cells too; !map preview cone (L114)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new cn Cones 9 9
+!match use cn
+!ent add ogre Ogre 20 3 3 5
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!part add ogre ogre_tail tail 5 5
+!part locate ogre_tail 2 4
+!ent add gob Gob 5 6 4 3
+!ent add imp Imp 5 1 4 3
+!assert "cells_in_cone(4, 4, 'right', 3) == [[5, 3], [5, 4], [5, 5], [6, 2], [6, 3], [6, 4], [6, 5], [6, 6], [7, 4]]"
+!assert "[4, 4] not in cells_in_cone(4, 4, 'left', 3) and [3, 4] not in cells_in_cone(4, 4, 'left', 3) and [2, 4] not in cells_in_cone(4, 4, 'left', 3)"
+!assert "[1, 4] in cells_in_cone(4, 4, 'left', 3)"
+!assert "entities_in_cone(4, 4, 'left', 3) == ['imp']"
+!assert "entities_in_cone(4, 4, 'right', 3) == ['gob']"
+!assert "take(cells_in_cone(4, 4, 'right', 3, 45, True), 5) == [[2, 4], [3, 3], [3, 4], [4, 3], [4, 4]]"
+!assert "entities_in_cone(4, 4, 'right', 3, include_origin=True) == ['ogre', 'gob', 'ogre_tail']"
+!assert "cells_in_cone(8, 8, 'up', 1) == [[8, 7]] and cells_in_cone(8, 8, 'up', 1, include_origin=True) == [[8, 7], [8, 8]]"
+!eval "cells_in_cone(4, 4, 'up', 2, include_origin=1)"
+?? include_origin must be True or False
+!map preview cone 4 4 left 3
+?? cone left length 3 from (4,4)
+?? In area: Imp (`imp`)
+?! Ogre
+HARNESS-ALLOWS-ERRORS
+
+Expected: the 2×2 ogre at (3,3) with a located tail at (2,4) casts from
+(4,4), a cell of its body: no cone lists any cell of the ogre or its tail,
+nor either unit, so `entities_in_cone` finds only the imp to the left and the
+goblin to the right. `include_origin=True` lists the source's cells (body and
+tail) and the units on them; from a free cell it adds just the origin cell. A
+non-bool include_origin is refused. `!map preview cone` shows the same cells.
+
+SCENARIO 1448 — Private actions (#648): a 2×2 boss's hidden hand lists as `???` with every detail `?`; named, it answers as missing (info, use, !find, Tab); a readable action's condition reading a private var is "unknown to this view"; the host reads all
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new pa Hands 10 10
+!match use pa
+!ent add hero Hero 20 2 2 5
+!ent set_var hero team red
+!ent add boss Boss 50 6 6 5
+!ent set_vars boss team=blue footprint_w=2 footprint_h=2 rage=5
+!ent set_var boss hand.__private_container true
+!ent set_var boss hand.actions.fireball.body "entity[self].z = 1"
+!ent set_var boss hand.actions.fireball.target entity
+!ent set_var boss hand.actions.fireball.tags fire
+!ent set_var boss hand.actions.fireball.description "A ball of fire."
+!ent set_var boss actions.swing.body "entity[self].z = 2"
+!ent set_var boss actions.swing.condition "entity[self].rage > 2"
+!ent set_var hero kit.__private_container team
+!ent set_var hero kit.actions.peek.body "entity[self].z = 3"
+!ent set_var hero kit.actions.peek.condition "entity[self].rage > 1"
+!ent set_var hero rage 0
+!system set default private_vars rage
+!host access set action all
+!match bind pov=red
+!as player bob
+!action list boss
+?? - `swing` (target: `none`, at `(entity root)`)
+?? - `???` (target: `?`, at `?`, tags: ?)
+?! fire
+?! 🚫
+!ent info boss
+?? - **???** (target: ?)
+?! fireball
+!action info boss fireball
+?? no action `fireball` on `boss`. Available: `swing`
+!action info boss hand.actions.fireball
+?? no action `hand.actions.fireball` on `boss`. Available: `swing`
+!action info boss swing
+?? Met now:     unknown to this view
+!action boss fireball hero
+?? no action `fireball` on `boss`
+!find action:fireball
+?? No entities match.
+?tab "!action info boss "
+?! fireball
+!action list hero
+?? - `peek` (target: `none`, at `kit`)
+!action info hero peek
+?? Met now:     unknown to this view
+!as host
+!match unbind
+!match use pa
+!assert "not var_has('boss', 'z')"
+!action list boss
+?? - `fireball` (target: `entity`, at `hand`, tags: fire) — A ball of fire.
+!action info boss swing
+?? Met now:     yes
+!action info hero peek
+?? Met now:     no
+!system unset default private_vars
+!host access clear action
+
+Expected: the boss's `hand` is a private container, so `fireball` is a
+private action to a player in red's view: `!action list` and the description
+list one `???` entry with target, path and tags `?`, no 🚫 and no
+description, after the readable `swing`. Named by its name or path it
+answers as a missing action does (`!action info`, using it through the
+access override that opens `!action`, `!find action:`), and Tab offers no
+private name. `swing` is readable, and its condition reads `rage`, a private
+var, in the reader's view: "Met now: unknown to this view". The hero's `kit`
+is team-private, so red reads `peek` whole; its condition also reads `rage`.
+The host in an unbound channel reads every action and every condition.
+
+SCENARIO 1449 — team_switch_turns once: a 2×2 unit switched to the other side mid-turn finishes the turn it started with, and `!turn` lists it there (L100, user call)
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new sw SW 10 8
+!match use sw
+!system set default turn_mode team
+!system set default team_switch_turns once
+!system set default actions_need_own_turn true
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 4 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue footprint_w=2 footprint_h=2
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red
+!ent set_var hero actions.poke.body "say('poke')"
+!turn next
+?? It is now **blue**'s turn
+!ent set_var hero team red
+!turn
+?? `hero` **Hero** (initiative 15) — finishing this turn, now on **red**
+!assert "current_team() == 'blue' and 'hero' in side_units()"
+!action hero poke
+?? used action `poke`
+!turn next
+?? It is now **red**'s turn
+!turn
+?? `hero` **Hero** (initiative 15) — sits this turn out
+!action hero poke
+?? can use `poke` only on its own turn
+!turn next
+?? — Round 2 —
+?? It is now **red**'s turn
+!action hero poke
+?? used action `poke`
+!system unset default team_switch_turns
+!system unset default actions_need_own_turn
+!system unset default turn_mode
+
+Expected: under `team_switch_turns once` the 2×2 hero switches from blue to
+red during blue's turn and goes on acting for it (`poke` works), and `!turn`
+lists it under blue as finishing the turn, now on red. In red's turn of that
+round it sits out (its turn this round is spent), and from round 2 it acts
+in red's turns.
+
+SCENARIO 1450 — An initiative change in on_round_start opens the round at the top of the new order, under `live` and `deferred` (L116, user call)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new rs RS 10 8
+!match use rs
+!ent add a A 10 1 1 0
+!ent add b B 10 3 1 0
+!ent add c C 10 5 1 0
+!ent set_vars c footprint_w=2 footprint_h=2
+!gpassive add deal on_round_start "if self == 'a' and round_number() % 2 == 1:\n    entity[a].initiative = 10\n    entity[b].initiative = 20\n    entity[c].initiative = 30\nelif self == 'a':\n    entity[a].initiative = 30\n    entity[b].initiative = 20\n    entity[c].initiative = 10"
+!turn next
+?? It is now **C**'s turn
+!turn next
+!turn next
+!turn next
+?? — Round 2 —
+?? It is now **A**'s turn
+!system set default turnorder_change_policy deferred
+!turn next
+!turn next
+!turn next
+?? — Round 3 —
+?? It is now **C**'s turn
+?! turn order change deferred
+!turn next
+?? It is now **B**'s turn
+!assert "round_number() == 3 and current_id() == 'b'"
+!system unset default turnorder_change_policy
+
+Expected: a global on_round_start passive deals new initiatives each round.
+Under `live` round 1 opens with the 2×2 C (30) and round 2 with A: the round
+starts at the top of the order the hooks left, as the initiative reroll does.
+Under `deferred` the deal before round 3's first turn re-sorts at once
+(nobody has had a turn in the round yet), with no "deferred" line, so round
+3 runs C, B, A.
+
+SCENARIO 1451 — Extra turns granted at a round's end run before the next round, as the old round; a chained grant too; `!turn set` opens the new round; team turns (L122, user call)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new ce CE 10 8
+!match use ce
+!ent add a A 10 1 1 9
+!ent add b B 10 3 1 7
+!ent add c C 10 6 1 5
+!ent set_vars b footprint_w=2 footprint_h=2 this_round={}
+!ent set_var b actions.celerity.body "var_set(self, 'this_round.cel', 2)"
+!gpassive add cel on_round_end "n = var_get(self, 'this_round.cel', 0)\nif n > 0:\n    grant_turn(self, n)\n    say(f'{self}: {n} extra turns at the end of round {round_number()}')"
+!gpassive add who on_turn_start "say(f'round {round_number()}: {self} acts' + (' (extra)' if extra_turn else ''))"
+!turn next
+!turn next
+!action b celerity
+!turn next
+!turn next
+?? b: 2 extra turns at the end of round 1
+?? round 1: b acts (extra)
+!assert "round_number() == 1 and current_id() == 'b' and var_get('b', 'this_round.cel') == 2"
+!eval "grant_turn('a', 1)"
+!turn next
+?? round 1: b acts (extra)
+!turn next
+?? round 1: a acts (extra)
+!turn next
+?? — Round 2 —
+?? round 2: a acts
+!assert "round_number() == 2 and var_get('b', 'this_round.cel', 0) == 0"
+!turn next
+!action b celerity
+!turn next
+!turn next
+?? round 2: b acts (extra)
+!turn set c
+?? — Round 3 —
+?? round 3: c acts
+!assert "round_number() == 3 and extra_turn_queue() == ['b']"
+!match new ct CT 10 8
+!match use ct
+!system set default turn_mode team
+!ent add a A 10 1 1 9
+!ent add b B 10 3 1 7
+!ent add c C 10 6 1 5
+!ent set_vars a team=blue
+!ent set_vars b team=red footprint_w=2 footprint_h=2
+!ent set_vars c team=green
+!gpassive add cel on_round_end "if round_number() == 1 and self == 'a':\n    grant_turn('b', 1)\n    grant_turn('team:blue', 1)"
+!gpassive add deal on_round_start "if round_number() == 2 and self == 'a':\n    entity[c].initiative = 30"
+!turn next
+!turn next
+!turn next
+!turn next
+?? It is now **B**'s extra turn
+!assert "round_number() == 1"
+!turn next
+?? It is now **blue**'s turn (an extra turn)
+!assert "round_number() == 1 and current_team() == 'blue'"
+!turn next
+?? — Round 2 —
+?? It is now **green**'s turn
+!system unset default turn_mode
+
+Expected: in unit turns the 2×2 B's `celerity` records 2 in its `this_round`
+scratch var, and an on_round_end passive grants that many extra turns. They
+run before round 2, as round 1 (`round_number()` 1, `this_round` still
+readable); an extra turn granted during them (A's) runs before the new round
+too. Round 2 then opens with A, and `this_round` is reset. A `!turn set`
+while round-end extra turns run opens the new round (round 3, C) and keeps
+the queue. Under team turns the round-end grants (B, then an extra side turn
+for blue) run as round 1 before round 2, whose on_round_start deal puts
+green first (answer 13 under team turns).
+
+SCENARIO 1452 — Zone name clashes: owner= / map= filters on the zone listings, prefab stamps naming their zones with prefix= (#646 ways 2 and 3, user picks)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new zn Zn 12 10
+!match use zn
+!ent add hero Hero 20 1 1 10
+!ent set_vars hero footprint_w=2 footprint_h=2 team=blue
+!ent add gob Gob 10 8 1 5
+!zone def new fire
+!zone def tags fire hazard
+!zone place fire 4 4 owner=hero
+!zone place fire 9 4 owner=gob
+!zone place fire 2 2
+!assert "zone_names(owner='hero') == ['fire'] and zone_names(definition='fire', owner='gob') == ['fire2']"
+!assert "zones_at(2, 2, owner='hero') == [] and zones_at(2, 2) == ['fire3']"
+!assert "entity_zones('hero') == ['fire3'] and entity_zones('hero', owner='gob') == []"
+!assert "zones_with_tag('hazard', owner='gob') == ['fire2'] and len(zones_with_tag('hazard')) == 3"
+!map new deck 4 4
+!zone new hatch map=deck
+!zone add hatch 1 1
+!assert "zone_names(map='deck') == ['hatch'] and len(zone_names()) == 4 and zone_names(map='main', owner='hero') == ['fire']"
+!ent add ogre Ogre 30 6 7 3 map=main
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!zone new gate map=main
+!zone add gate 6 9
+!zone add gate 7 9
+!prefab save camp 6 7 8 9 map=main
+!prefab stamp camp 1 7 map=main prefix=north
+?? `north_gate`
+!assert "zone_exists('north_gate') and zone_cells('north_gate') == [[1, 9], [2, 9]] and len(entities_at(1, 7, map='main')) == 1"
+!prefab stamp camp 9 7 map=main prefix=north
+?? zone(s) `north_gate` already exist
+!assert "not exists('ogre3') and len(zone_names(map='main')) == 5"
+!prefab stamp camp 9 7 map=main prefix="no way"
+?? can't be one
+!eval "stamp_prefab('camp', 9, 7, map='main', prefix='south')"
+!assert "zone_exists('south_gate') and exists('ogre3') and not zone_exists('gate2')"
+!prefab stamp camp 4 1 map=main
+?? `gate2`
+!assert "zone_names(definition='fire', owner='nobody') == []"
+
+Expected: owner= keeps the zones a unit owns on zone_names, zones_at, entity_zones and zones_with_tag (with tag= / definition= alongside); zone_names(map=) lists one map's zones (`hatch` on the deck). A prefab stamp with prefix=north names its zone `north_gate` (no minted number); a second stamp under the same prefix is refused whole, naming the clash, and stamps nothing (no ogre3, still five zones on main); a prefix that can't start a zone name is refused; stamp_prefab(..., prefix='south') makes `south_gate`; a stamp without prefix= still mints `gate2`. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1453 — Cone shapes: end= round|flat, origin= cell|edge, caster=, metric= and the cone rules, on a 2x2 dragon (#639, user picks)
+--------------------------------------------------------------------------------------------------------------------------------------
+
+!match new cn Cone 12 9
+!match use cn
+!ent add drake Drake 50 3 3 10
+!ent set_vars drake footprint_w=2 footprint_h=2 team=red
+!ent add a1 Archer 10 6 3 5
+!ent add a2 Archer 10 7 4 5
+!ent add a3 Archer 10 8 6 5
+!assert "cells_in_cone(3, 3, 'right', 2) == [[4, 2], [5, 3]]"
+!assert "cells_in_cone(3, 3, 'right', 3, 26.57, end='flat', origin='edge') == [[6, 3], [6, 4], [7, 3], [7, 4]]"
+!assert "entities_in_cone(3, 3, 'right', 3, 26.57, end='flat', origin='edge') == ['a1', 'a2']"
+!assert "cells_in_cone(9, 9, 'up', 3, 26.57, end='flat', origin='edge', caster='drake') == cells_in_cone(3, 3, 'up', 3, 26.57, end='flat', origin='edge')"
+!assert "len(cells_in_cone(3, 3, 'right', 3, 45, metric='square_radius')) > len(cells_in_cone(3, 3, 'right', 3, 45))"
+!system set default cone_end flat
+!system set default cone_half_angle 26.57
+!system set default cone_origin edge
+!assert "entities_in_cone(3, 3, 'right', 3) == ['a1', 'a2'] and len(cells_in_cone(3, 3, 'right', 3, 45, end='round', origin='cell')) > len(cells_in_cone(3, 3, 'right', 3))"
+!map preview cone drake right 3
+?? 4 cell(s)
+?? Archer (`a1`), Archer (`a2`)
+!map preview cone 3 3 right 3 45 end=round origin=cell
+?? cone right length 3
+?! — 4 cell(s)
+!map preview cone from=drake right 3
+?? 4 cell(s)
+!reveal_fog blue cone 3 3 right 3 origin=edge
+?? Revealed 4 cell(s)
+!map preview cone drake right 3 end=square
+?? end= takes round or flat
+!eval "cells_in_cone(3, 3, 'right', 3, origin='corner')"
+?? origin= takes cell or edge
+!eval "cells_in_cone(3, 3, 'right', 3, caster='nobody')"
+?? caster=
+!reveal_fog blue at 2 2 1 end=flat
+?? shapes a cone
+!ent set_var a3 hits $(len(cells_in_cone(3, 3, 'right', 3)))
+!assert "entity[a3].hits == 4"
+!system set default cone_half_angle 181
+?? 180
+HARNESS-ALLOWS-ERRORS
+
+Expected: A plain cone keeps its shape (a round 90° cone from the 2x2 drake's anchor, the body left out: two cells at length 2). end='flat', origin='edge' and half_angle 26.57 make 5e's cone: it starts at the half cell where the centreline leaves the drake's body (x 4.5) and covers the 2x2 block of cells two and three squares out, catching both archers in front and not the one off to the side. caster= names the source body wherever the cell given lies (an up cone from it equals the cone from its own anchor). A square_radius round end covers more than the euclidean one. With the three cone rules set, a call without the options takes them (half_angle=45, end='round', origin='cell' in one call give the old, wider cone), and `!map preview cone` and `!reveal_fog cone` follow the rules, a point-less `from=<eid>` too. A bad end= or origin=, a missing caster and a cone word on another reveal form are refused; cells_in_cone reads inside `$()`; a half angle past 180 is refused.
+
+SCENARIO 1454 — `!turn reset` / turn_reset() end a battle's turns: the match idles, every unit may act, the next round keeps counting; the turns_reset event; ATB's warning; team turns; a reaction window refuses it (#632, user design)
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new tr Reset 10 8
+!match use tr
+!ent add hero Hero 20 1 1 15
+!ent set_vars hero footprint_w=2 footprint_h=2 team=blue
+!ent add gob Gob 10 6 6 9
+!ent set_var gob team red
+!system set default actions_need_own_turn true
+!ent set_var hero actions.wave.target none
+!ent set_var hero actions.wave.body "say('wave')"
+!ent set_var gob actions.wave.target none
+!ent set_var gob actions.wave.body "say('gob waves')"
+!ent set_vars hero ends=0
+!ent set_vars gob ends=0
+!gpassive add tick on_turn_end "entity[self].ends += 1"
+!gpassive add rs event:turns_reset "say(fmt('reset for round {r}', r=event_get('round')))"
+!turn next
+!turn next
+!turn next
+!turn grant gob
+!assert "round_number() == 2 and current_id() == 'hero' and len(extra_turn_queue()) == 1"
+!action gob wave
+?? only on its own turn
+!turn reset
+?? reset for round 3
+?? Turns reset
+?? `!turn next` opens round 3
+!assert "entity[hero].ends == 2 and len(extra_turn_queue()) == 0 and round_number() == 3"
+!turn
+?! Hero's turn
+!action gob wave
+?? gob waves
+!turn next
+?? Round 3
+!assert "current_id() == 'hero' and round_number() == 3"
+!eval "turn_reset(quiet=True)"
+?? reset for round 4
+!assert "entity[hero].ends == 2 and round_number() == 4"
+!ent set_var hero actions.wave.tags taunt
+!ent set_var gob actions.parry.reacts_to taunt
+!ent set_var gob actions.parry.reacts_on any
+!ent set_var gob actions.parry.before "pass"
+!ent set_var gob actions.parry.condition true
+!turn next
+!action hero wave
+!turn reset
+?? A reaction window is open
+!react skip
+!eval "turn_reset('yes')"
+?? quiet is True or False
+!system set default turn_mode team
+!turn next
+!turn reset
+?? Turns reset
+!assert "current_team() == None and len(side_units()) == 0"
+!turn next
+!assert "current_team() == 'blue'"
+!system set default turn_mode atb
+!turn next
+!turn reset
+?? no unit's charge bar
+!gpassive add bars event:turns_reset "entity[hero].atb_charge = 0\nentity[gob].atb_charge = 0"
+!turn next
+!turn reset
+?! no unit's charge bar
+HARNESS-ALLOWS-ERRORS
+
+Expected: In round 2 with an extra turn queued for the gob, `!turn reset` ends the hero's turn (its on_turn_end passive counts a second end), clears the queue, fires `turns_reset` (its passive names round 3) and leaves the match idle: no one's turn, and under actions_need_own_turn the gob may act. `!turn next` opens round 3 at the top of the order. turn_reset(quiet=True) resets again without the turn-end effects (the count stays 2), round 4 next. A reset while a reaction window waits is refused, as is a quiet= that isn't a bool. Under team turns a reset leaves no side holding the turn, and `!turn next` starts blue's. Under ATB a reset that moves no charge bar ends with a ⚠️; once an `event:turns_reset` passive sets the bars it doesn't.
+
+SCENARIO 1455 — Lifetimes on their own clock: expires_when on a zone and a tile, a zone counting on its owner's turns, a lost owner falling back to lifetime_when (#644, user picks)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new lw Life 10 8
+!match use lw
+!ent add mage Mage 20 1 1 15
+!ent set_vars mage footprint_w=2 footprint_h=2
+!ent add gob Gob 10 8 6 9
+!zone def new wall
+!zone place wall 5 3 owner=mage
+!zone set wall expires_in 1
+!zone set wall expires_when owner_turn_end
+!zone place wall 5 5 name=fog
+!zone set fog expires_in 2
+!zone set fog expires_when turn_end
+!tile set 9 1 expires_in 1
+!tile set 9 1 expires_when turn_start
+!turn next
+!assert "zone_exists('wall') and zone_get('fog', 'expires_in') == 2 and not tile_has(9, 1, 'expires_in')"
+!turn next
+!assert "not zone_exists('wall') and zone_get('fog', 'expires_in') == 1"
+!turn next
+!assert "not zone_exists('fog')"
+!zone place wall 5 3 name=w2 owner=gob
+!zone set w2 expires_in 2
+!zone set w2 expires_when owner_turn_end
+!turn next
+!assert "zone_get('w2', 'expires_in') == 2"
+!turn next
+!assert "zone_get('w2', 'expires_in') == 1"
+!ent remove gob
+!system set default zone_owner_lost clear
+!zone place wall 6 3 name=w3 owner=mage
+!zone set w3 expires_in 3
+!zone set w3 expires_when owner_turn_start
+!zone set w3 expires_when someday
+?? takes round_end
+!tile set 9 2 expires_when owner_turn_end
+?? a tile has no owner
+!assert "zone_owner('w2') == None"
+!turn next
+!assert "not zone_exists('w2') and zone_get('w3', 'expires_in') == 2"
+!turn next
+!assert "zone_get('w3', 'expires_in') == 1"
+HARNESS-ALLOWS-ERRORS
+
+Expected: The 2x2 mage's wall counts on its owner's turns (owner_turn_end): placed during no turn with 1, it ends as the mage's first turn ends (the gob's turn start doesn't count it), while the fog counts down at every turn end and the tile at every turn start, each on its own clock whatever lifetime_when (round_end) says: the tile is gone at the mage's first turn start, the fog at the second turn end. A wall owned by the gob counts only on the gob's turns (the mage's turn end leaves it). Once the gob is gone (zone_owner_lost clear) the zone has no owner and counts on the lifetime_when rule: round 3's end takes it from 1 to 0. A wall counting on owner_turn_start counts at each of the mage's turn starts. A word expires_when doesn't take is refused, and a tile refuses the owner words.
+
+SCENARIO 1456 — Joiners: a 2×2 unit joining the acting side mid-turn gets the side's turn start under side_joiner_turn_start (scratch reset, own_turns, on_turn_start, turn_start ticks); a passive's `joiners` and a status's `joiner_ticks` override the rule; `joined_turn` (user design)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new jn JN 10 8
+!match use jn
+!system set default turn_mode team
+!system set default team_switch_turns side
+!defvar add starts 0
+!defvar add joins 0
+!defvar add ticks 0
+!defvar add jt false
+!defvar add this_turn {}
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 4 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!gpassive add cnt on_turn_start "entity[self].starts = entity[self].starts + 1"
+!passive add ogre j on_turn_start joiners=on "entity[self].joins = entity[self].joins + 1; entity[self].jt = joined_turn"
+!passive list ogre
+?? joiners on
+!status def burn
+!status tick burn "entity[self].ticks = entity[self].ticks + 1"
+!status when burn turn_start
+!status def chill
+!status tick chill "entity[self].ticks = entity[self].ticks + 10"
+!status when chill turn_start
+!status data chill joiner_ticks false
+!status apply ogre burn
+!status apply ogre chill
+!turn next
+?? It is now **blue**'s turn
+!assert "entity[hero].starts == 1 and entity[ogre].starts == 0 and entity[ogre].ticks == 0"
+!ent set_var ogre this_turn.moved true
+!ent set_var ogre team blue
+!assert "'ogre' in side_units() and entity[ogre].starts == 0 and entity[ogre].joins == 1 and entity[ogre].jt == True"
+!assert "entity[ogre].ticks == 0 and own_turns('ogre') == 0 and entity[ogre].this_turn.moved == True"
+!ent set_var ogre team red
+!assert "'ogre' not in side_units()"
+!system set default side_joiner_turn_start true
+!ent set_var ogre team blue
+!assert "entity[ogre].starts == 1 and entity[ogre].joins == 2 and entity[ogre].ticks == 1"
+!assert "own_turns('ogre') == 1 and keys(entity[ogre].this_turn) == []"
+!assert "joined_turn == False and entity[hero].starts == 1"
+!ent set_var ogre team red
+!passive joiners ogre j off
+?? for joiners: off
+!status data chill joiner_ticks true
+!eval "status_set('ogre', 'chill', 'joiner_ticks', True)"
+!ent set_var ogre team blue
+!assert "entity[ogre].starts == 2 and entity[ogre].joins == 2 and entity[ogre].ticks == 12"
+!passive add ogre k on_turn_start joiners=maybe "x = 1"
+?? takes on, off or default
+!eval "passive_add('ogre', 'q', 'on_turn_start', 'x = 1', joiners='yes')"
+?? joiners is True, False or None
+!system unset default side_joiner_turn_start
+!system unset default team_switch_turns
+!system unset default turn_mode
+HARNESS-ALLOWS-ERRORS
+
+Expected: under team_switch_turns side, blue's turn starts for the hero and the mage (the global counter
+fires for them). The 2×2 ogre switching to blue joins the turn under way;
+with side_joiner_turn_start off it gets nothing of the turn start but what
+opts in: its passive `j` (joiners=on) fires with `joined_turn` True, while
+the global counter, burn's and chill's ticks, the own_turns count and the
+this_turn reset don't happen. Switched back to red it leaves the turn.
+With the rule on, joining again resets this_turn, counts the turn in
+own_turns, fires the global counter and `j`, and ticks burn but not chill
+(`joiner_ticks false`). `joined_turn` reads False outside the join.
+`!passive joiners ... off` and `joiner_ticks true` on chill (its
+definition, and the ogre's instance, which took a copy of the definition's
+data when applied) reverse those two: the next join ticks chill (+10) and burn (+1) and leaves `j` silent.
+A bad `joiners=` word is refused, as is a non-bool in passive_add.
+
+SCENARIO 1457 — Group extra turns in unit mode: `!turn grant red1,blue1,red2` splits by team (red1 + red2 together, then blue1), the group acts in any order with no single unit holding the turn, on a 2×2 unit; the regular order goes on after (#653, user design)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new gx GX 12 8
+!match use gx
+!system set default actions_need_own_turn true
+!defvar add starts 0
+!ent add red1 Red1 20 1 1 15
+!ent add red2 Red2 20 4 1 10
+!ent add blue1 Blue1 20 8 1 12
+!ent add lone Lone 20 1 6 5
+!ent set_vars red1 team=red
+!ent set_vars red2 team=red footprint_w=2 footprint_h=2
+!ent set_vars blue1 team=blue
+!gpassive add cnt on_turn_start "entity[self].starts = entity[self].starts + 1"
+!ent set_var red1 actions.poke.body "say('poke')"
+!ent set_var red2 actions.poke.body "say('poke')"
+!ent set_var blue1 actions.poke.body "say('poke')"
+!turn next
+?? `red1`
+!turn grant red1,blue1,red2
+?? red1
+!assert "extra_turn_queue() == ['units:red1,red2', 'blue1']"
+!turn grant list
+?? together
+!turn forecast 3
+?? (extra)
+!turn next
+?? An extra turn for
+!assert "side_units() == ['red1', 'red2'] and extra_turn and current_team() == 'red'"
+!eval "current_id()"
+?? names no unit while a side or a group extra turn acts
+!action red2 poke
+?? used action `poke`
+!action red1 poke
+?? used action `poke`
+!action blue1 poke
+?? only on its own turn
+!assert "entity[red1].starts == 2 and entity[red2].starts == 1"
+!turn
+?? now taking an extra turn together
+!turn next
+!assert "current_id() == 'blue1' and extra_turn"
+!turn next
+!assert "current_id() == 'blue1' and not extra_turn"
+!turn next
+!assert "current_id() == 'red2'"
+!turn grant lone,red1
+!assert "extra_turn_queue() == ['lone', 'red1']"
+!turn grant clear
+!turn grant red1,red2 2
+!assert "extra_turn_queue() == ['units:red1,red2', 'units:red1,red2']"
+!turn grant clear red2
+!assert "extra_turn_queue() == ['units:red1', 'units:red1']"
+!turn grant clear
+!system unset default actions_need_own_turn
+HARNESS-ALLOWS-ERRORS
+
+Expected: red1's turn; the grant of red1, blue1, red2 queues one red group
+turn (red1 + red2) and then blue1's own extra turn, in the order of each
+team's first unit. The red group turn: both act, in any order, while
+current_id() refuses and blue1 can't; on_turn_start fires for each red
+unit. Then blue1's extra turn, then the order goes on (blue1's regular
+turn, then red2's). A teamless unit and a lone red unit each get a unit's
+extra turn; `n` repeats the group turn; clearing a unit takes it out of
+the group entries.
+
+SCENARIO 1458 — Group extra turns in team mode: a group grant interrupts the side under way, on_side_start fires for it only where a passive's `group_turns` or group_turn_side_hooks says so, done marks and side_auto_end end it, the side resumes; `group:<name>` leaves out a dead member and passes with none left (#653, user design)
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new gt GT 12 8
+!match use gt
+!system set default turn_mode team
+!defvar add sides 0
+!ent add r1 R1 20 1 1 15
+!ent add r2 R2 20 4 1 10
+!ent add b1 B1 20 8 1 12
+!ent add b2 B2 20 8 4 11
+!ent set_vars r1 team=red footprint_w=2 footprint_h=2
+!ent set_vars r2 team=red
+!ent set_vars b1 team=blue
+!ent set_vars b2 team=blue
+!match var set side_starts 0
+!match var set marked 0
+!gpassive add ss on_side_start "match.side_starts = match.side_starts + 1"
+!gpassive add mk on_side_start group_turns=on "match.marked = match.marked + 1"
+!gpassive list
+?? group_turns on
+!turn next
+!turn next
+?? **blue**
+!assert "match.side_starts == 2 and match.marked == 2"
+!eval "grant_turn(['r1', 'b2', 'r2'])"
+!assert "extra_turn_queue() == ['b2']"
+!assert "side_units() == ['r1', 'r2'] and current_team() == 'red' and extra_turn"
+!assert "match.side_starts == 2 and match.marked == 3"
+!turn
+?? now taking an extra turn together
+!system set default side_auto_end true
+!turn done r1
+!turn done r2
+!assert "side_units() == ['b2'] and extra_turn"
+!turn next
+!assert "current_team() == 'blue' and not extra_turn and side_units() == ['b1', 'b2']"
+!system set default group_turn_side_hooks true
+!ent group add trio r1 r2 b1
+!ent kill r2
+!turn grant group:trio
+!assert "side_units() == ['r1'] and extra_turn and match.side_starts == 3"
+!turn next
+!assert "side_units() == ['b1'] and extra_turn"
+!turn grant group:nobody
+?? not found
+!system unset default group_turn_side_hooks
+!system unset default side_auto_end
+!system unset default turn_mode
+HARNESS-ALLOWS-ERRORS
+
+Expected: blue's side turn is under way when an action-style grant_turn
+gives r1, b2 and r2 extra turns: split by team (r1 + r2, then b2), they
+interrupt blue's side at once. The red group turn fires the global
+on_side_start counter only where the passive opts in (`mk`,
+group_turns=on), not `ss`. Both red units marked done end the group turn
+under side_auto_end; b2's own extra turn follows, then blue's side
+resumes. With group_turn_side_hooks on, a grant of the named group `trio`
+(r1, r2 dead, b1) runs r1's group turn (r2 left out) with on_side_start
+firing, then b1's. An unknown group is refused.
+
+SCENARIO 1459 — Group extra turns under ATB and their edges: no charge bar moves for a group turn, a member removed mid-turn leaves it and the last one leaving ends it, a group whose units all died by its start passes with a line, `!turn set` ends one, and a team's lone unit takes a plain extra turn (#653, user design)
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new ga GA 12 8
+!match use ga
+!system set default turn_mode atb
+!ent add a1 A1 20 1 1 10
+!ent add a2 A2 20 4 1 10
+!ent add a3 A3 20 7 1 10
+!ent add z1 Z1 20 10 1 10
+!ent set_vars a1 team=red atb_charge=0 footprint_w=2 footprint_h=2
+!ent set_vars a2 team=red atb_charge=0
+!ent set_vars a3 team=red atb_charge=0
+!ent set_vars z1 team=blue atb_charge=0
+!turn next
+!turn grant a1,a2,a3
+!assert "extra_turn_queue() == ['units:a1,a2,a3']"
+!match var set bars $(entity[a1].atb_charge + entity[a2].atb_charge + entity[z1].atb_charge)
+!turn next
+?? An extra turn for
+!assert "side_units() == ['a1', 'a2', 'a3'] and extra_turn"
+!assert "entity[a1].atb_charge + entity[a2].atb_charge + entity[z1].atb_charge == match.bars"
+!ent remove a3
+!assert "side_units() == ['a1', 'a2']"
+!ent remove a2
+!ent remove a1
+?? end_turn()
+!assert "not extra_turn"
+!system unset default turn_mode
+!ent add b1 B1 20 1 1 12
+!ent add b2 B2 20 4 1 11
+!ent add c1 C1 20 7 1 9
+!ent set_vars b1 team=gold
+!ent set_vars b2 team=gold
+!ent set_vars c1 team=green
+!turn grant b1,b2,c1
+!assert "extra_turn_queue() == ['units:b1,b2', 'c1']"
+!ent kill b1
+!ent kill b2
+?? none of its units is left
+!turn next
+!assert "current_id() == 'c1' and extra_turn"
+!turn grant b2
+?? not found
+!turn grant z1,c1
+!turn next
+!assert "side_units() == ['z1'] or current_id() == 'z1'"
+!assert "current_id() == 'z1' and extra_turn"
+!turn grant clear
+!ent revive b1
+!ent revive b2
+!turn grant b1,b2
+!turn next
+!assert "side_units() == ['b1', 'b2'] and extra_turn"
+!turn set c1
+!assert "current_id() == 'c1' and not extra_turn"
+HARNESS-ALLOWS-ERRORS
+
+Expected: under ATB a group extra turn of the three red units leaves every
+charge bar where it was. A member removed mid-turn leaves the group; the
+last one removed ends the turn (end_turn() passes it). Back in unit mode,
+a grant of b1, b2 (gold) and c1 (green) queues the gold pair together and
+c1 alone; both gold units killed before it starts, their queued turn is
+lost with a line and c1's extra turn runs. A dead unit (a corpse) can't
+be granted one.
+z1 and c1 on two teams, each alone, take plain extra turns. A revived
+pair's group turn ends at `!turn set`, which gives c1 its turn.

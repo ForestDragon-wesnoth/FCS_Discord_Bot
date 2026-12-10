@@ -196,6 +196,17 @@ def record_trace(kind: str, who: str, path: str, old: Any = None,
                       "depth": depth})
 
 
+# Group extra turns (#653): a queue entry `units:<a>,<b>` is one extra
+# turn the listed units (one team) share, run as an extra side turn;
+# `group:<name>` is the named group's members when it starts.
+GROUP_TURN_PREFIX = "units:"
+GROUP_NAME_PREFIX = "group:"
+# Joiners (team turns): set while a unit that joined the acting side
+# mid-turn runs the side's turn-start sequence (side_joiner_turn_start,
+# a passive's `joiners`, a status's `joiner_ticks`); the `joined_turn`
+# binding reads it.
+JOINED_TURN: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "JOINED_TURN", default=False)
 # The (unit, status) whose tick formula is running: removing that status
 # from that unit inside its own tick is an expiry (`removed_by` expired).
 STATUS_TICKING: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = (
@@ -840,6 +851,13 @@ def write_sum_layers(inst: Dict[str, Any], layers: List[List[Any]],
     sum held by `cap` (max_level), its duration the longest; the list kept
     while it holds two or more, or one whose level `cap` lowers."""
     inst.pop(STATUS_LAYERS_KEY, None)
+    try:
+        keep = int(owner_limit("status_layer_limit"))
+    except Exception:
+        keep = 500
+    if len(layers) > keep:
+        # X37: the oldest layers go past the owner limit.
+        layers = layers[-keep:]
     total = sum(lv for lv, _du in layers)
     if total == int(total):
         total = int(total)
@@ -1078,6 +1096,9 @@ UNIT_TILE_HOOKS = {"on_enter": "on_tile_entered", "on_exit": "on_tile_exited",
 # reads `push`.
 MOVE_KIND: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
     "vtt_move_kind", default=None)
+# The kinds that move a unit by force: its facing stays as it was (user
+# call, L115); only a unit moving itself turns with its steps.
+FORCED_MOVE_KINDS = frozenset({"push", "pull"})
 
 
 def _move_kind(kind: str):
@@ -1095,6 +1116,26 @@ def _move_kind(kind: str):
                 MOVE_KIND.reset(tok)
         return wrapper
     return deco
+
+
+def _located_part_offsets(parts_spec: Any) -> Tuple[Any, ...]:
+    """The located parts of a body spec (a template's or a statblock's
+    `parts`: a list of part dicts, or {role: part}) as (dx, dy, dict)
+    offsets from the anchor, for spawn_block_mode (L96)."""
+    items = (list(parts_spec.values()) if isinstance(parts_spec, dict)
+             else list(parts_spec) if isinstance(parts_spec, (list, tuple))
+             else [])
+    out = []
+    for d in items:
+        if not isinstance(d, dict) or not (d.get("vars") or {}).get(
+                "__part_located"):
+            continue
+        try:
+            out.append((int(d.get("x", 0)), int(d.get("y", 0)),
+                        {k: v for k, v in d.items() if k != "parts"}))
+        except (TypeError, ValueError):
+            continue
+    return tuple(out)
 
 
 @contextmanager
@@ -1476,6 +1517,12 @@ PLACEMENT_IGNORE: "contextvars.ContextVar[Tuple[str, ...]]" = (
 # and a blocked unit refuses the stamp instead.
 SPAWN_NO_RELOCATE: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
     "vtt_spawn_no_relocate", default=False)
+
+# L96: the located parts (and segments) a spawning body brings, as
+# (dx, dy, part entity dict) offsets from its anchor, so spawn_block_mode
+# judges and searches with the whole body; empty outside a body spawn.
+SPAWN_BODY_PARTS: "contextvars.ContextVar[Tuple[Any, ...]]" = (
+    contextvars.ContextVar("vtt_spawn_body_parts", default=()))
 
 # Units whose arrival hooks (#557) wait until the body they belong to
 # stands: a list of (match, unit id) while a body-building call (a summon,
@@ -4466,6 +4513,39 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "hit_location."
         ),
     },
+    "cone_end": {
+        "default": "round",
+        "schema": {"type": "str", "choices": ["round", "flat"]},
+        "desc": (
+            "How a cone ends when a call doesn't say (#639; end= on "
+            "cells_in_cone / entities_in_cone, `!map preview cone`, "
+            "`!reveal_fog cone`). round (default): a cell within the "
+            "length of the origin (metric=, euclidean by default). flat: "
+            "a cell at most the length along the centreline, so the cone "
+            "is a triangle (5e's cone: flat, cone_half_angle 26.57, "
+            "cone_origin edge)."),
+    },
+    "cone_half_angle": {
+        "default": 45,
+        "schema": {"type": "number", "min": 0, "max": 180},
+        "desc": (
+            "Half a cone's width in degrees when a call doesn't give "
+            "half_angle (#639). 45 (default) is a 90° cone; 26.57 "
+            "(atan 1/2) a cone as wide as it is long at its end."),
+    },
+    "cone_origin": {
+        "default": "cell",
+        "schema": {"type": "str", "choices": ["cell", "edge"]},
+        "desc": (
+            "Where a cone starts when a call doesn't say (#639; origin= "
+            "on cells_in_cone / entities_in_cone, `!map preview cone`, "
+            "`!reveal_fog cone`). cell (default): the centre of the "
+            "origin cell. edge: where the centreline from the centre of "
+            "the source's body (the unit on the origin cell, or caster= / "
+            "from=) leaves the body, snapped to half cells, so a 2x2 "
+            "dragon's breath starts at its snout's edge; a free cell is "
+            "its own body."),
+    },
     "flanking_mode": {
         "default": "angle",
         "schema": {"type": "enum", "choices": ["angle", "line"]},
@@ -4755,7 +4835,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "zone_description_hidden_data": {
-        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
+        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, expires_when, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
         "schema": {"type": "str"},
         "desc": (
             "#526: a blacklist for a zone description's {data}: a path "
@@ -4773,7 +4853,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "tile_description_hidden_data": {
-        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
+        "default": "name, description, hooks, action_data, block, opaque, move_block, expires_in, expires_into, expires_when, facing, tags, grants, grant_condition, grant_bodies, looks, sprite_variants, _template, *.glyph, *.glyphs, *.color, *.ascii_color, *.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, *.legend, *.sprite_effects",
         "schema": {"type": "str"},
         "desc": (
             "#526: a blacklist for a tile description's {data}, as "
@@ -4947,6 +5027,15 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": ("What a placeholder (the short card, roster lines, the "
                  "description's formats) prints for a private var its "
                  "reader may not see."),
+    },
+    "private_action_name_text": {
+        "default": "???",
+        "schema": {"type": "str"},
+        "desc": ("The name a private action (#648: one whose path its "
+                 "reader may not read, under private_container_effects "
+                 "show) is listed under in `!action list` and the "
+                 "description; its target type, tags and path print as "
+                 "private_var_text. Typed, it answers as a missing action."),
     },
     "private_var_host_reminder": {
         "default": True,
@@ -8232,6 +8321,50 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "when its unit is granted an extra turn it then can't take."
         ),
     },
+    "group_turn_message_format": {
+        "default": "⏩ An extra turn for {units}, together: any of them "
+                   "acts, in any order.",
+        "schema": {"type": "str"},
+        "desc": (
+            "The line naming a group extra turn as it starts (#653). "
+            "Placeholders: {units} (the units' names, as the channel's "
+            "view sees each; a unit it can't see is left out), {count}, "
+            "{team}, {round}. Empty = no line; a view seeing none of the "
+            "units gets turn_start_hidden_message_format."
+        ),
+    },
+    "group_turn_side_hooks": {
+        "default": False,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Group extra turns (#653: `grant_turn(['a', 'b'])`, `!turn "
+            "grant a,b`, `group:<name>`): whether on_side_start / "
+            "on_side_end passives fire for a group extra turn (off by "
+            "default: a group turn is a few units acting together, not a "
+            "side's turn). A passive's own `group_turns` setting "
+            "(`group_turns=on|off` when added, `!passive group_turns`) "
+            "overrides this for that passive."
+        ),
+    },
+    "side_joiner_turn_start": {
+        "default": False,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Team turns: whether a unit joining the side whose turn is "
+            "under way (a summon or revive on that team, a team change, a "
+            "unit entering the turn order) gets the side's turn start when "
+            "it joins: its turn-scratch reset, the turn counted in "
+            "own_turns, its on_turn_start passives and its turn_start "
+            "status ticks (cooldowns at that phase too). Off by default: "
+            "it acts at once with none of them. A passive's own `joiners` "
+            "setting (`joiners=on|off` when added, `!passive joiners`) and "
+            "a status's `joiner_ticks` (`!status data <name> joiner_ticks "
+            "true`, per level too) override this for that passive or "
+            "status; the scratch reset and the own_turns count follow the "
+            "rule alone. Formulas fired for a joiner read `joined_turn` "
+            "True."
+        ),
+    },
     "extra_turn_schedules": {
         "default": False,
         "schema": {"type": "bool"},
@@ -10300,6 +10433,26 @@ ZONE_HOOK_NAMES: Set[str] = {
 # (lifetime_when, lifetime_tick_formula) and naming its successor.
 LIFETIME_KEY = "expires_in"
 LIFETIME_INTO_KEY = "expires_into"
+# #644: a zone's or tile's own countdown clock (its data), else the
+# lifetime_when rule; a zone may also count on its owner's turns.
+LIFETIME_WHEN_KEY = "expires_when"
+LIFETIME_RULE_WORDS = ("round_end", "round_start", "turn_end", "turn_start",
+                       "never")
+LIFETIME_OWNER_WORDS = ("owner_turn_start", "owner_turn_end")
+
+
+def checked_lifetime_when(path: Any, value: Any, zone: bool) -> None:
+    """Refuse an `expires_when` data value its countdown can't read (#644):
+    the lifetime_when words, plus owner_turn_start / owner_turn_end on a
+    zone (a tile has no owner)."""
+    if str(path) != LIFETIME_WHEN_KEY:
+        return
+    words = LIFETIME_RULE_WORDS + (LIFETIME_OWNER_WORDS if zone else ())
+    if value not in words:
+        raise VTTError(
+            f"`{LIFETIME_WHEN_KEY}` takes {', '.join(words)}"
+            + ("" if zone else " (a tile has no owner to count on)")
+            + f"; got {value!r}.")
 # A zone's owner (#358): a unit id, the default dealer of the packets its
 # hooks deal; zone_owner_lost decides what the zone does when it goes.
 ZONE_OWNER_KEY = "owner"
@@ -10420,6 +10573,14 @@ class Passive:
     # Extra turns (#224): whether this passive fires on an extra turn's
     # on_turn_start / on_turn_end. None = the extra_turn_passives rule.
     extra_turns: Optional[bool] = None
+    # Joiners: whether this passive's on_turn_start fires for a unit
+    # joining the acting side mid-turn (team turns). None = the
+    # side_joiner_turn_start rule.
+    joiners: Optional[bool] = None
+    # Group extra turns (#653): whether this passive's on_side_start /
+    # on_side_end fires for a group extra turn. None = the
+    # group_turn_side_hooks rule.
+    group_turns: Optional[bool] = None
     # Sprite effects (#624) drawn on every unit this passive is on (a
     # global one: every unit; a team one: the team's) while it is there.
     # A bundle (list or object of named records), None = none.
@@ -10457,6 +10618,12 @@ class Passive:
         if self.extra_turns is not None and \
                 not isinstance(self.extra_turns, bool):
             raise VTTError("Passive extra_turns must be true, false or unset.")
+        if self.joiners is not None and not isinstance(self.joiners, bool):
+            raise VTTError("Passive joiners must be true, false or unset.")
+        if self.group_turns is not None \
+                and not isinstance(self.group_turns, bool):
+            raise VTTError("Passive group_turns must be true, false or "
+                           "unset.")
         # One hook or several (#489); stored joined by commas, so the
         # saved shape stays one text.
         self.hooks = tuple(passive_hooks(self.when))
@@ -10522,6 +10689,10 @@ class Passive:
             d["priority"] = self.priority
         if self.extra_turns is not None:
             d["extra_turns"] = self.extra_turns
+        if self.joiners is not None:
+            d["joiners"] = self.joiners
+        if self.group_turns is not None:
+            d["group_turns"] = self.group_turns
         if self.sprite_effects is not None:
             d["sprite_effects"] = jcopy(self.sprite_effects)
         if not self.enabled:
@@ -10546,6 +10717,11 @@ class Passive:
             priority=d.get("priority", 0),
             extra_turns=(d.get("extra_turns")
                          if isinstance(d.get("extra_turns"), bool) else None),
+            joiners=(d.get("joiners")
+                     if isinstance(d.get("joiners"), bool) else None),
+            group_turns=(d.get("group_turns")
+                         if isinstance(d.get("group_turns"), bool)
+                         else None),
             sprite_effects=jcopy(d.get("sprite_effects")),
             enabled=d.get("enabled", True) is not False,
             condition=(d.get("condition") if isinstance(d.get("condition"),
@@ -11615,7 +11791,8 @@ ENGINE_UNIT_VAR_KEYS: "frozenset[str]" = frozenset("__" + k for k in (
     "status_immune", "size_total_mode", "size_parts_inherit",
     "segment_removal_mode", "segment_follow", "segment_death_mode",
     "segment_spacing", "segment_split_head_template",
-    "segment_self_collision", "death_condition", "death_mode",
+    "segment_self_collision", "death_condition", "done_condition",
+    "death_mode",
     "death_result", "reactions_while_hidden", "reaction_mode",
     "reactions_per_window", "mount_on_vehicle_death", "mount_death_effect",
     "map_vehicle_death_map", "map_vehicle_death_effect",
@@ -11926,7 +12103,8 @@ WATCHERS_KEY = "watchers"
 # passive_sources roots fires as the unit's own passives while it is there.
 PASSIVES_KEY = "passives"
 HELD_PASSIVE_FIELDS = ("when", "formula", "target", "scope", "priority",
-                       "extra_turns", "condition", "enabled")
+                       "extra_turns", "joiners", "group_turns", "condition",
+                       "enabled")
 
 
 # The fields that define a match watcher (the rest is its edge state).
@@ -11992,6 +12170,8 @@ def held_passive_spec(pid: str, spec: Any) -> Tuple[Optional["Passive"],
                     scope=spec.get("scope", "deep"),
                     priority=spec.get("priority", 0),
                     extra_turns=spec.get("extra_turns"),
+                    joiners=spec.get("joiners"),
+                    group_turns=spec.get("group_turns"),
                     enabled=spec.get("enabled", True),
                     condition=spec.get("condition") or "")
     except VTTError as ex:
@@ -12051,6 +12231,12 @@ def held_passive_write_problem(path: str, value: Any, roots: List[str],
             if "extra_turns" in rec and \
                     not isinstance(rec["extra_turns"], bool):
                 return (f"passive `{pid}`: extra_turns must be true or "
+                        f"false.")
+            if "joiners" in rec and not isinstance(rec["joiners"], bool):
+                return f"passive `{pid}`: joiners must be true or false."
+            if "group_turns" in rec \
+                    and not isinstance(rec["group_turns"], bool):
+                return (f"passive `{pid}`: group_turns must be true or "
                         f"false.")
             if "enabled" in rec and not isinstance(rec["enabled"], bool):
                 return f"passive `{pid}`: enabled must be true or false."
@@ -12637,9 +12823,16 @@ def parse_func_params(token: str) -> Tuple[List[str], Dict[str, Any]]:
     comma-separated names, each with an optional default (`a,b=0,c='x'`),
     or "", "-" or "none" for none. Returns (names, defaults)."""
     import ast as _ast
+    import keyword as _kwmod
     text = (token or "").strip()
     if text.lower() in ("", "-", "none"):
         return [], {}
+    for piece in text.split(","):
+        word = piece.split("=")[0].strip()
+        if _kwmod.iskeyword(word):
+            # L118: the body could never read it.
+            raise VTTError(f"`{word}` is a reserved word in formulas and "
+                           f"can't name a parameter.")
     if "=" not in text:
         return [p.strip() for p in text.split(",") if p.strip()], {}
     # The order is judged on the pieces themselves (L62: Python 3.13 words
@@ -12834,10 +13027,19 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
                 "past it are left out with a warning.",
     },
     "done_condition_checks": {
-        "default": 2000, "min": 1, "max": 1000000,
-        "desc": "How many unit_done_condition readings side_auto_end may "
-                "make after one command (~1 ms each); past it the side's "
-                "turn doesn't pass that command.",
+        "default": 200, "min": 1, "max": 1000000,
+        "desc": "How many unit_done_condition readings side_auto_end (after "
+                "a command that changed the match) and `!turn`'s done tags "
+                "may make (~3 ms each, a usable_actions() condition 25-60 "
+                "ms; X39); past it the side's turn doesn't pass that "
+                "command, and `!turn` shows no tag for the rest.",
+    },
+    "status_layer_limit": {
+        "default": 500, "min": 1, "max": 100000,
+        "desc": "How many layers a `layered_sum` status (#625) keeps on "
+                "one unit; past it the oldest layer goes (X37: each "
+                "application walks the list, so 10,000 applications in one "
+                "formula held the bot minutes).",
     },
     "watcher_unit_checks": {
         "default": 2000, "min": 1, "max": 1000000,
@@ -12848,17 +13050,18 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
     },
     "selector_formula_checks": {
         "default": 2000, "min": 1, "max": 1000000,
-        "desc": "How many units (or corpses) one selector's `where:` "
-                "formula (#552) may read through the formula engine (~1 ms "
-                "each; read only after every other word of the selector "
-                "matched). Past it the query is refused, naming this limit: "
-                "narrow it with other words first.",
+        "desc": "How many units (or corpses) the `where:` formulas (#552) "
+                "of one command may read through the formula engine, every "
+                "query of it together (a `!foreach` and its lines share it, "
+                "X34; ~2 ms each, read only after every other word of the "
+                "selector matched). Past it the query is refused, naming "
+                "this limit: narrow it with other words first.",
     },
     "suppression_checks": {
-        "default": 2000, "min": 0, "max": 1000000,
+        "default": 200, "min": 0, "max": 1000000,
         "desc": "How many statuses one suppression judgement (#340, after "
                 "each command and at status changes) may read through a "
-                "`suspended_while` formula (about 1 ms each; a formula of "
+                "`suspended_while` formula (about 3 ms each, X35; a formula of "
                 "the shape `entity[self].<var> <op> <number>` isn't "
                 "counted). Past it the rest stay as they were until the "
                 "next judgement, with a warning.",
@@ -13869,15 +14072,24 @@ class Entity:
             smp = match.get_map(self.map)
             near = None
             with match.arriving(self):
+                body = () if self.part_of else SPAWN_BODY_PARTS.get()
                 bad = match.arrival_blocked_cell(self, x, y, smp)
+                if bad is None and body:
+                    # L96: the body's located parts at their offsets.
+                    bad = match._body_parts_blocked(body, x, y, smp)
                 # A located part or a segment keeps its place in its body.
                 moves = (match.spawn_block_mode() == "nearest"
                          and not SPAWN_NO_RELOCATE.get()
                          and not REVIVING.get() and not self.part_of)
                 if bad is not None and moves:
                     w, h = match.entity_footprint(self)
+                    fits = None
+                    if body:
+                        def fits(ax: int, ay: int, _b=body) -> bool:
+                            return match._body_parts_fit(_b, ax, ay, smp)
                     near = match._nearest_fit_cell(
-                        self, x + (w - 1) / 2, y + (h - 1) / 2, smp)
+                        self, x + (w - 1) / 2, y + (h - 1) / 2, smp,
+                        fits=fits)
             if bad is not None:
                 if near is None:
                     why = (f"({bad[0]},{bad[1]}) blocks `{self.id}`"
@@ -14269,6 +14481,10 @@ class Entity:
         log: List[str] = []
         origin_x, origin_y = self.x, self.y
         placed = (self.map, self.x, self.y)
+        # A forced move (a push or a pull) keeps the unit's facing: only a
+        # unit moving itself turns with its steps (user call, L115). A
+        # formula that wants the pushed unit turned calls set_facing.
+        turns = MOVE_KIND.get() not in FORCED_MOVE_KINDS
         for nx, ny, step_facing in step_path:
             # A hook on an earlier step (a lethal tile/zone, a passive) may
             # have removed the mover: stop. Walking on would move a detached
@@ -14291,7 +14507,8 @@ class Entity:
                 # zones it fully leaves.
                 log.extend(m.fire_footprint_tile_exit(self.id, old_cells, new_cells))
                 log.extend(m.fire_footprint_zone_exit(self.id, old_cells, new_cells))
-            self.facing = step_facing
+            if turns:
+                self.facing = step_facing
             self.move_to(nx, ny)
             placed = (self.map, nx, ny)
             if fire_hooks:
@@ -16072,6 +16289,7 @@ class Map:
         check_store_path(path, "tile path")
         value = checked_facing_data(path, value)
         checked_glyph_write(path, value, f"tile ({x},{y})")
+        checked_lifetime_when(path, value, zone=False)
         # Checked before any container on the path is made: a refused
         # value left an empty `{}` tile behind (L35).
         owned = _own_value(value)
@@ -16389,6 +16607,7 @@ class Map:
     def zone_set_path(self, name: str, path: str, value: Any,
                       *, create: bool = True) -> None:
         check_store_path(path, "zone path")
+        checked_lifetime_when(path, value, zone=True)
         owned = _own_value(value)
         z = self.zones.get(name)
         if z is None:
@@ -17184,6 +17403,11 @@ class Match:
     # under way (`grant_turn('team:<t>')`). Serialized and undo state.
     suspended_side: Dict[str, Any] = field(default_factory=dict)
     extra_side: str = ""
+    # Group extra turns (#653): True while the extra side turn under way is
+    # a group's (`grant_turn(['a', 'b'])`, `group:<name>`): its units are
+    # the ones granted, not the side's members, in every turn mode.
+    # Serialized and undo state.
+    extra_group: bool = False
     # The units marked done for the side's turn (`!turn done`,
     # end_turn(<unit>)): their typed actions are refused until it ends.
     side_done: List[str] = field(default_factory=list)
@@ -17214,6 +17438,17 @@ class Match:
     # the end of the command (vtt_commands._settle_end_turn). Serialized,
     # undo state: a failed action's rollback drops its request.
     end_turn_pending: bool = False
+    # L122, user call: a round whose end half has run (on_round_end, its
+    # ticks and time hooks) while extra turns waited in the queue: those
+    # turns run as the old round, and the new round opens once the queue
+    # drains (_open_round). Serialized, undo state.
+    round_closing: bool = False
+    # L107, user call: side_auto_end found every side done at the start of
+    # its turn for a whole round and stopped at the next round's start;
+    # the turns_elapsed it stopped at. While it equals turns_elapsed the
+    # side stays (no command passes it) until a unit of it isn't done or a
+    # host moves the turn. Serialized, undo state.
+    side_auto_end_stalled: Optional[int] = None
     _reaction_opened: Optional[float] = field(default=None, repr=False)
     # Game system binding - currently NOT YET DIRECTLY CONNECTED TO A GAMESYSTEM CLASS, JUST COPYING THE DICTIONARY OF RULES FROM IT.
     rules: Dict[str, Any] = field(default_factory=dict)  # denormalized copy for fast access
@@ -17490,6 +17725,9 @@ class Match:
     # window after the last one's. Serialized and undone with
     # the watcher state.
     watcher_cursor: int = 0
+    # L83: where the next lifetime countdown starts reading formulas past
+    # lifetime_formula_checks (saved, undone, as watcher_cursor).
+    lifetime_cursor: int = 0
 
     # Coordinate rulers: None = the map_coords rule, else this match's
     # override (`!map coords on|off|clear`). Serialized.
@@ -17855,6 +18093,21 @@ class Match:
         return any(isinstance(z.get(ZONE_STATUS_AURA_KEY), dict)
                    for mp in self.maps.values() for z in mp.zones.values())
 
+    def status_aura_refusal(self, name: str, verb: str) -> Optional[str]:
+        """L87 (user call: refuse): a zone a status aura holds is rebuilt
+        by the next sync from the status, so renaming, removing,
+        re-anchoring or reshaping it would be undone by the same command.
+        The refusal names the status and its holder; None for any other
+        zone."""
+        z = self.find_zone(name)
+        mark = z.get(ZONE_STATUS_AURA_KEY) if isinstance(z, dict) else None
+        if not isinstance(mark, dict):
+            return None
+        unit, status = mark.get("unit"), mark.get("status")
+        return (f"Zone `{name}` is the aura of `{unit}`'s status `{status}`: "
+                f"it can't be {verb}; it follows the status (change the "
+                f"status's `aura`, or remove the status from `{unit}`).")
+
     def sync_status_auras(self, warn: bool = True) -> List[str]:
         """#439: every living unit holding a status whose aura field
         (status_field: instance, definition, level entries) is usable holds
@@ -17876,6 +18129,7 @@ class Match:
             running[self.id] = True
             return []
         log: List[str] = []
+        before = self._aura_zone_sig() if self._grant_syncing else None
         try:
             for _ in range(ZONE_GRANT_PASSES):
                 running[self.id] = False
@@ -17886,7 +18140,22 @@ class Match:
             running.pop(self.id, None)
             if token is not None:
                 AURA_SYNCING.reset(token)
+        if before is not None and self._aura_zone_sig() != before:
+            # L86: an aura zone made, moved or dropped while zone grants
+            # settle asks that settle for another pass (its grants landed
+            # one command late).
+            self._grant_dirty = True
         return log
+
+    def _aura_zone_sig(self) -> Tuple[Any, ...]:
+        out = []
+        for mp in self.maps.values():
+            for zn, z in mp.zones.items():
+                if isinstance(z.get(ZONE_STATUS_AURA_KEY), dict):
+                    cells = z.get("cells") or ()
+                    out.append((mp.name, zn, len(cells), min(cells)
+                                if cells else None))
+        return tuple(sorted(out, key=str))
 
     def _sync_status_auras_once(self, warn: bool) -> List[str]:
         log: List[str] = []
@@ -18317,14 +18586,18 @@ class Match:
         return d if isinstance(d, str) and d else None
 
     def zones_matching(self, names: Any, tag: Optional[str] = None,
-                       definition: Optional[str] = None) -> List[str]:
+                       definition: Optional[str] = None,
+                       owner: Optional[str] = None) -> List[str]:
         """`names` (zone names) kept in order when their tags match the
-        tag filter `tag` and they name `definition` (None = any)."""
+        tag filter `tag`, they name `definition` and their owner (#358) is
+        `owner` (None = any; #646)."""
         out = []
         for n in names:
             if tag is not None and not self.zone_has_tag(n, tag):
                 continue
             if definition is not None and self.zone_def_name(n) != definition:
+                continue
+            if owner is not None and self.zone_owner(n) != owner:
                 continue
             out.append(n)
         return out
@@ -18454,7 +18727,40 @@ class Match:
                     z["def"] = new
                     mp.zone_touch(zname)
                     n += 1
+        # L89: a status aura naming the definition follows it (its zone
+        # was made anew under no definition before: every holder lost it).
+        def fix(holder: Any) -> bool:
+            a = holder.get(STATUS_AURA_FIELD) if isinstance(holder, dict) \
+                else None
+            if isinstance(a, dict) and a.get("definition") == old:
+                holder[STATUS_AURA_FIELD] = dict(a, definition=new)
+                return True
+            return False
+        for d in self.status_definitions.values():
+            if not isinstance(d, dict):
+                continue
+            fix(d)
+            for entry in (d.get("levels") or {}).values():
+                fix(entry)
+        for e in self.entities.values():
+            if any([fix(inst) for inst in e.status.values()]):
+                e.mark_changed()
         return n
+
+    def statuses_with_aura_def(self, name: str) -> List[str]:
+        """The status definitions (or their level entries) whose aura is
+        zone definition `name` (L89: named in its delete warning)."""
+        out = []
+        for sn, d in self.status_definitions.items():
+            if not isinstance(d, dict):
+                continue
+            specs = [d] + list((d.get("levels") or {}).values())
+            if any(isinstance(x, dict) and isinstance(
+                    x.get(STATUS_AURA_FIELD), dict)
+                    and x[STATUS_AURA_FIELD].get("definition") == name
+                    for x in specs):
+                out.append(sn)
+        return out
 
     # ---- status-granting zones (#136) ------------------------------------
     def zone_grants_of(self, z: Any) -> Dict[str, Dict[str, Any]]:
@@ -19312,9 +19618,11 @@ class Match:
         None when the formula budget ran out."""
         toks = self._token_list(self.status_field(inst, sname,
                                                   "suspended_by"))
-        if toks and any(other != sname and any(
+        if toks and any(other != sname and not status_suppressed(
+                e.status.get(other)) and any(
                 self._status_token_matches(t, other) for t in toks)
                 for other in e.status):
+            # L97: only an active status suppresses another.
             return True
         cond = self.status_field(inst, sname, "suspended_while")
         if cond is True:
@@ -19419,6 +19727,11 @@ class Match:
                 if want is None or want == was:
                     continue
                 log += self._flip_suppression(e, sname, inst, want)
+                # L97: a flip can change what suspended_by reads for the
+                # unit's other statuses; judge it again (the pass bound
+                # stops a cycle).
+                if self._supp_dirty != "all":
+                    self._supp_dirty = set(self._supp_dirty or ()) | {eid}
                 if eid not in self.entities:
                     break
         return log
@@ -19831,8 +20144,16 @@ class Match:
             log.append(f"⚠️ Map `{name}` was kept: the deaths on it took "
                        f"every other map, and a match needs one.")
             return log
+        gone_corpses = list(mp.corpses)
+        gone_zones = {f"zone:{z}" for z in mp.zones}
         del self.maps[mp.name]
         self._forget_map(mp.name)
+        self.corpses_gone(gone_corpses)
+        # L84: the map's tiles' and zones' per-unit hook marks go too.
+        tile_pre = f"tile:{name}:"
+        self.rekey_hook_unit_data(
+            lambda k: None if k.startswith(tile_pre) or k in gone_zones
+            else k)
         # A wreck's corpse no longer names it (a later map under the name
         # isn't the wreck).
         for _mp, _x, _y, _cid, corpse in self.every_corpse():
@@ -19962,6 +20283,37 @@ class Match:
         return mp, renamed
 
     # ---- nested maps (map vehicles, `!map attach`) ------------------------
+    def cone_source(self, mp: Optional["Map"], x: int, y: int,
+                    caster: Optional[str] = None
+                    ) -> Tuple[set, set, Optional[Tuple[int, int, int, int]]]:
+        """(cells, ids, rect) of a cone's source (#639): the body standing
+        on (x, y), or the body of the unit `caster` names (its root and
+        the root's parts on `mp`). `rect` is the root's footprint
+        (anchor x, anchor y, width, height), the body an edge origin is
+        measured on; None without a source."""
+        mp = mp or self.get_map()
+        if caster is None:
+            occ = self.cell_occupant(x, y, mp=mp)
+            if occ is None:
+                return set(), set(), None
+            root = self.body_root(self.entities[occ])
+        else:
+            if caster not in self.entities:
+                raise VTTError(f"Entity '{caster}' not found.")
+            root = self.body_root(self.entities[caster])
+            if root.map != mp.name:
+                raise VTTError(f"`{caster}` stands on map `{root.map}`, "
+                               f"not on `{mp.name}`.")
+        cells: set = set()
+        ids: set = set()
+        for u in [root] + self.entity_part_subtree(root.id):
+            if u.map != mp.name:
+                continue
+            ids.add(u.id)
+            cells.update((int(c[0]), int(c[1])) for c in self.entity_cells(u))
+        w, h = self.entity_footprint(root)
+        return cells, ids, (int(root.x), int(root.y), int(w), int(h))
+
     def body_root(self, e: "Entity") -> "Entity":
         """The root body `e` belongs to (itself when not a part); a walk
         that remembers the units it passed, so a part loop ends."""
@@ -20979,6 +21331,7 @@ class Match:
                 dropped_corpses.append(str(cid))
         dropped_corpses.sort()
         mp.corpses = kept_corpses
+        self.corpses_gone(dropped_corpses)
 
         # Shift + clip zone cells.
         clipped_cells = 0
@@ -21024,6 +21377,8 @@ class Match:
         mp.voids = {(x + ox, y + oy) for (x, y) in mp.voids
                     if in_new(x + ox, y + oy)}
         mp.grid_width, mp.grid_height = new_w, new_h
+        # L88: a ring a shrink clipped takes its cells back on a grow.
+        self.restamp_all_anchors(mp)
         return ({"offset": (ox, oy), "anchor": key, "killed": killed,
                  "dropped_tiles": dropped_tiles,
                  "dropped_corpses": dropped_corpses,
@@ -21116,6 +21471,7 @@ class Match:
                                  for cid in mp.corpse_ids_at(*c))
         for cid in dropped_corpses:
             mp.take_corpse(cid)
+        self.corpses_gone(dropped_corpses)
         dropped_tiles = 0
         for c in added:
             cell = mp.tiles.pop(c, None)
@@ -21190,7 +21546,15 @@ class Match:
         r = max(0, int(z.get("anchor_radius", 0) or 0))
         metric = str(z.get("anchor_metric", "square_radius"))
         new: Set[Tuple[int, int]] = set()
-        for (fx, fy) in self.entity_cells(e):
+        # A glued part has no cell of its own (it mirrors its parent's
+        # anchor): its aura rings the body it sits on, the nearest
+        # ancestor that isn't glued (user call).
+        body, seen = e, {e.id}
+        while body.is_glued_part and body.part_of in self.entities \
+                and body.part_of not in seen:
+            body = self.entities[body.part_of]
+            seen.add(body.id)
+        for (fx, fy) in self.entity_cells(body):
             for yy in range(max(1, fy - r), min(mp.grid_height, fy + r) + 1):
                 for xx in range(max(1, fx - r), min(mp.grid_width, fx + r) + 1):
                     if (xx, yy) in new or (xx, yy) in mp.voids:
@@ -21211,6 +21575,29 @@ class Match:
         if e.id in self.entities:
             self._restamp_anchors_for(e.id)
             self._restamp_riders_for(e.id)
+            self._restamp_region_parts(e.id)
+
+    def _restamp_region_parts(self, eid: str) -> None:
+        """L88: a unit turned or reshaped moves its region parts' cells, so
+        the auras anchored to them re-stamp (and their riders re-seat)."""
+        for p in self.entity_parts(eid):
+            if p.is_region_part and p.id in self.entities:
+                self._restamp_anchors_for(p.id)
+                self._restamp_riders_for(p.id)
+            elif p.is_glued_part and p.id in self.entities:
+                # A glued part's aura rings the body it sits on (user
+                # call), and its own glued parts' auras with it.
+                self._restamp_anchors_for(p.id)
+                self._restamp_region_parts(p.id)
+
+    def restamp_all_anchors(self, mp: "Map") -> None:
+        """Every anchored zone on map `mp` re-stamps around its anchor (a
+        map that grew back gives a clipped ring its cells again, L88)."""
+        anchors = sorted({str(z.get("anchor")) for z in mp.zones.values()
+                          if isinstance(z, dict) and z.get("anchor")})
+        for a in anchors:
+            if a in self.entities:
+                self._restamp_anchors_for(a)
 
     def _restamp_anchors_for(self, eid: str) -> None:
         """Re-stamp every aura anchored to `eid` (called when it moves)."""
@@ -21847,6 +22234,7 @@ class Match:
         p.mark_changed()
         self._spatial.touch(p.id)       # its kind of part changed
         self._restamp_parts_for(p.part_of)        # snap anchor to the parent
+        self._restamp_anchors_for(p.id)           # L88: its ring follows
         return p
 
     @staticmethod
@@ -22396,6 +22784,45 @@ class Match:
             self.surface_log(log)
             return []
         return log
+
+    def _body_parts_blocked(self, body: Any, ax: int, ay: int, mp: "Map"
+                            ) -> Optional[Tuple[int, int]]:
+        """spawn_block_mode (L96): the first cell blocking one of a
+        spawning body's located parts placed from anchor (ax, ay)."""
+        for dx, dy, pd in body:
+            try:
+                pe = Entity.from_dict(dict(pd, x=ax + dx, y=ay + dy,
+                                           id="spawn_probe", part_of=None))
+            except Exception:
+                continue
+            pe.map = mp.name
+            with self.arriving(pe):
+                bad = self.arrival_blocked_cell(pe, ax + dx, ay + dy, mp)
+            if bad is not None:
+                return bad
+        return None
+
+    def _body_parts_fit(self, body: Any, ax: int, ay: int, mp: "Map"
+                        ) -> bool:
+        """Whether every located part of a spawning body fits from anchor
+        (ax, ay): on the map, on no unit, on no cell blocking it."""
+        for dx, dy, pd in body:
+            try:
+                pe = Entity.from_dict(dict(pd, x=ax + dx, y=ay + dy,
+                                           id="spawn_probe", part_of=None))
+            except Exception:
+                return False
+            pe.map = mp.name
+            px, py = ax + dx, ay + dy
+            if not self.footprint_in_bounds(pe, px, py, mp):
+                return False
+            if any(self.cell_occupant(cx, cy, mp=mp) is not None
+                   for cx, cy in self.entity_cells(pe, px, py)):
+                return False
+            with self.arriving(pe):
+                if self.arrival_blocked_cell(pe, px, py, mp) is not None:
+                    return False
+        return True
 
     def _nearest_fit_cell(self, e: "Entity", ox: float, oy: float,
                           mp: "Map", avoid: Optional[Set[Tuple[int, int]]] = None,
@@ -23232,9 +23659,8 @@ class Match:
         return c
 
     def store_clamp_set(self, kind: str, name: str, spec: "ClampSpec") -> None:
-        derived = derived_clamp_error(spec.path, self.rules)
-        if derived:
-            raise VTTError(derived)
+        # Stores derive no size (#242 derives a unit's): `size_total` in a
+        # store is a GM's own key, clamped like any.
         d = self.store_own_clamps(kind, name, create=True)
         d[spec.path] = spec.to_dict()
 
@@ -23289,6 +23715,16 @@ class Match:
         if msg:
             raise VTTError(msg)
         check_store_path(path, "map var")
+        # L92: a setting's var takes what its own command stores, on every
+        # route (the container helpers' store ends wrote any value, and a
+        # dotted path under `fog` turned the fog on).
+        setting = {self.map_var_name(k): k for k in MAP_SETTING_RULES}.get(
+            path.split(".")[0])
+        if setting is not None:
+            if "." in path:
+                raise VTTError(f"`{path.split('.')[0]}` is the map's "
+                               f"{setting} setting: it holds one value.")
+            value = map_setting_value(setting, value)
         check_no_value_ancestor(mp.vars, path, "map var")
         value = self._store_clamped("map", mp.name, path, value)
         owned = _own_value(value)
@@ -24079,6 +24515,15 @@ class Match:
                 continue
             mp.zones[name].pop(ZONE_OWNER_KEY, None)
             mp.zone_touch(name)
+
+    def corpses_gone(self, cids: Any) -> None:
+        """L91: corpses left the match (removed, a map deleted or cut, a
+        stamp's replace): the zones their units owned no longer name an
+        id nobody holds."""
+        for cid in cids:
+            cid = str(cid)
+            if cid not in self.entities and self.find_corpse(cid) is None:
+                self._release_owned_zones(cid, corpse_kept=False)
 
     def forget_unit_focus(self, eid: str) -> None:
         """Drop every user's `!ent focus` naming unit `eid` (L72)."""
@@ -26517,9 +26962,14 @@ class Match:
         order. `round_no` seeds the random_stable tiebreaker (default: the
         round now), so the turn forecast can sort a later round."""
         rn = self.round_number if round_no is None else round_no
+        # L112: a unit whose death waits behind another's (_death_recheck)
+        # keeps its place until that death runs, so its own removal leaves
+        # the turns as any removal does (the side's units, turn_vacated).
+        pending = self._death_recheck
         candidates = [
             e for e in self.entities.values()
-            if e.initiative is not None and e.is_alive
+            if e.initiative is not None and (
+                e.is_alive or (e.id in pending and e.id in self.turn_order))
         ]
 
         direction = self.rules.get("turnorder_direction", "highest_first")
@@ -26747,10 +27197,28 @@ class Match:
                 self.active_index = max(0, len(self.turn_order) - 1)
             elif self.active_index > idx:
                 self.active_index = max(0, self.active_index - 1)
+        if self.extra_group and not self._team_turns() \
+                and eid in self.side_units:
+            # A group extra turn (#653) goes on without the unit, and ends
+            # by itself once nobody of it is left.
+            self.side_units = [u for u in self.side_units if u != eid]
+            self.side_skipped = [u for u in self.side_skipped if u != eid]
+            self.side_done = [u for u in self.side_done if u != eid]
+            if not self.side_units:
+                self.end_turn_pending = True
         # Extra turns (#224): a gone unit's queued extra turns go with it,
-        # and an extra turn under way ends with nothing to fire on.
-        if eid in self.extra_turns:
-            self.extra_turns = [x for x in self.extra_turns if x != eid]
+        # and an extra turn under way ends with nothing to fire on; a
+        # group's queued turn (#653) goes on without it.
+        was = len([x for x in self.extra_turns
+                   if str(x).startswith(GROUP_TURN_PREFIX)])
+        self.extra_turns = self._queue_without(eid)
+        lost = was - len([x for x in self.extra_turns
+                          if str(x).startswith(GROUP_TURN_PREFIX)])
+        if lost:
+            # Q4 (#653): a group turn left with none of its units is lost,
+            # with a line.
+            self.surface_log([f"⏭ {lost} queued group extra turn(s) "
+                              f"lost: none of its units is left."])
         if self.extra_turn == eid:
             self.extra_turn = ""
 
@@ -26931,11 +27399,16 @@ class Match:
         if self.round_started and self.extra_turn:
             out.append({"eid": self.extra_turn, "round": rnd, "now": True,
                         "skip": [], "extra": True})
+        elif self.round_started and self.extra_group:
+            # A group extra turn under way (#653), its units together.
+            out.append({"eid": GROUP_TURN_PREFIX + ",".join(self.side_units),
+                        "round": rnd, "now": True, "skip": [],
+                        "extra": True})
         if not self.round_started:
             upcoming.append((rnd, order[ptr]))
             acted.add(order[ptr])
         elif self.turn_vacated is None:
-            if self.extra_turn is None:
+            if self.extra_turn is None and not self.extra_group:
                 out.append({"eid": order[ptr], "round": rnd, "now": True,
                             "skip": []})
             # A unit the round rests on (every unit skippable) holds the
@@ -27049,6 +27522,10 @@ class Match:
         if self.round_started and self.extra_turn:
             out.append({"eid": self.extra_turn, "round": None, "now": True,
                         "skip": [], "extra": True})
+        elif self.round_started and self.extra_group:
+            out.append({"eid": GROUP_TURN_PREFIX + ",".join(self.side_units),
+                        "round": None, "now": True, "skip": [],
+                        "extra": True})
         elif (self.round_started and self.extra_turn is None
                 and self.turn_vacated is None
                 and 0 <= self.active_index < len(self.turn_order)):
@@ -27135,8 +27612,13 @@ class Match:
         # and setting up initiatives must re-sort at once. Team turns
         # re-sort the units at once; 'deferred' freezes the side order
         # (round_side_order).
+        # A round whose first turn hasn't begun (its round-start hooks: a
+        # card deal, a per-round roll) re-sorts at once too: the round's
+        # order isn't fixed until a unit takes a turn in it (user call,
+        # L116).
+        opening = self._one_turn_a_round() and not self.round_acted
         if policy == "deferred" and self.round_started \
-                and not self._team_turns():
+                and not self._team_turns() and not opening:
             # Every deferred change says when it lands: a joiner placed
             # mid-round may already have marked the order for the round
             # end, so "first change this round" can't pick the wording.
@@ -27146,8 +27628,9 @@ class Match:
             self._turn_order_dirty = True
             return
         # 'live': re-sort now (the turn advance passes over units that
-        # have acted).
-        self._rebuild_turn_order()
+        # have acted); 'deferred' before the round's first turn re-sorts
+        # whole, as its round end would.
+        self._rebuild_turn_order(full=(policy == "deferred" and opening))
 
     @property
     def reaction_exchange(self) -> Optional[Dict[str, Any]]:
@@ -27162,15 +27645,17 @@ class Match:
         the turn's unit is its body (a body part acts on its body's turn)
         or its vehicle, or rides it (a vehicle acts on its riders'
         turns)."""
-        if self.turns_elapsed == 0:
+        if self.turns_elapsed == 0 or not self.round_started:
+            # Before the first turn, or idle after `!turn reset` (#632).
             return True
         # The acting unit left mid-turn: the pointer names its successor,
         # whose turn hasn't begun (no turn-start hooks, ticks or skip
         # check yet), so nobody holds a turn until `!turn next` (L74).
         if self.extra_turn is None and self.turn_vacated \
-                and not self._team_turns():
+                and not self._team_turns() and not self.extra_group:
             return False
-        if self._team_turns() and self.extra_turn is None:
+        if (self._team_turns() or self.extra_group) \
+                and self.extra_turn is None:
             # Team turns: any unit taking the side's turn (a skipped one
             # can't act), with its parts, riders and vehicles.
             skipped = set(self.side_skipped)
@@ -27216,7 +27701,7 @@ class Match:
         turn_mode team no unit holds the turn while a side acts: None."""
         if self.extra_turn is not None:
             return self.extra_turn or None
-        if not self.turn_order or self._team_turns():
+        if not self.turn_order or self._team_turns() or self.extra_group:
             return None
         return self.turn_order[self.active_index]
 
@@ -27248,7 +27733,8 @@ class Match:
     def side_team(self) -> Optional[str]:
         """The team whose side turn is under way (None between sides, for
         a teamless unit's side, outside team mode)."""
-        if self._team_turns() and self.side_key.startswith("t:"):
+        if (self._team_turns() or self.extra_group) \
+                and self.side_key.startswith("t:"):
             return self.side_key[2:]
         return None
 
@@ -27287,7 +27773,7 @@ class Match:
         active_index ([] when none)."""
         if self.extra_turn is not None:
             return [self.extra_turn] if self.extra_turn else []
-        if self._team_turns():
+        if self._team_turns() or self.extra_group:
             return [u for u in self.side_units if u in self.entities]
         if not self.turn_order or not (
                 0 <= self.active_index < len(self.turn_order)):
@@ -27321,6 +27807,13 @@ class Match:
             passives += [(p, "team") for p in
                          (self.team_passives.get(team) or {}).values()
                          if p.fires_on(when)]
+        if self.extra_group:
+            # A group extra turn (#653): on_side_* fire only where the
+            # passive's `group_turns` (else group_turn_side_hooks) says so.
+            rule = bool(self.rules.get("group_turn_side_hooks", False))
+            passives = [(p, k) for p, k in passives
+                        if (rule if p.group_turns is None
+                            else p.group_turns)]
         passives.sort(key=lambda t: -t[0].priority)
         if not passives:
             return []
@@ -27335,7 +27828,9 @@ class Match:
 
     def in_extra_turn(self) -> bool:
         """Whether an extra turn is under way: a unit's, or a side's."""
-        return self.extra_turn is not None or bool(self.extra_side)
+        return self.extra_turn is not None or (
+            bool(self.extra_side) and (self._team_turns()
+                                       or self.extra_group))
 
     def _start_side(self, key: str, log: List[str],
                     units: Optional[List[str]] = None,
@@ -27365,7 +27860,7 @@ class Match:
         if not extra:
             for u in units:
                 self._mark_acted(u)
-        members = self.side_members(key)
+        members = [] if self.extra_group else self.side_members(key)
         if members:
             self.active_index = self.turn_order.index(members[0])
         log.extend(self._fire_side_hook("on_side_start", key))
@@ -27431,14 +27926,16 @@ class Match:
         self.side_skipped = []
         self.side_done = []
         self.extra_side = ""
+        self.extra_group = False
 
     def mark_done(self, eid: str, on: bool = True) -> None:
         """`!turn done <unit> [off]` / end_turn(<unit>): unit `eid`, taking
         the side's turn, is done for it (its typed actions are refused
         until the turn ends), or no longer."""
-        if not self._team_turns():
-            raise VTTError("A done mark needs turn_mode team (end_turn() "
-                           "without a unit passes the turn).")
+        if not (self._team_turns() or self.extra_group):
+            raise VTTError("A done mark needs turn_mode team or a group "
+                           "extra turn (end_turn() without a unit passes "
+                           "the turn).")
         if eid not in self.turn_units():
             raise VTTError(f"`{eid}` isn't taking the turn under way: only "
                            f"a unit taking the side's turn is marked done.")
@@ -27450,7 +27947,8 @@ class Match:
     def done_marked(self, eid: str) -> bool:
         """Whether unit `eid` (or the body it belongs to) is marked done
         for the side's turn under way."""
-        if not self.side_done or not self._team_turns():
+        if not self.side_done or not (self._team_turns()
+                                      or self.extra_group):
             return False
         e = self.entities.get(eid)
         if e is None:
@@ -27564,12 +28062,22 @@ class Match:
         except (TypeError, ValueError):
             skip_limit = 20
         passed = 0
+        # X38: as unit mode does, a whole round of sides passing with no
+        # status changing ends the walk (a permanent stun would only
+        # repeat it skip_all_round_limit times).
+        sides = len(self._side_order()) or 1
+        before = json_text({k: e.status for k, e in self.entities.items()})
+        if self.round_closing:
+            # L122: the extra turns granted at the round's end have run.
+            self._open_round(log)
         while True:
             if not self.turn_order:
                 return
             key = self._next_side_key()
             if key is None:
-                self._wrap_round(log)
+                self._wrap_round(log, may_close=passed == 0)
+                if self.round_closing:
+                    return
                 if not self.turn_order:
                     return
                 key = self._next_side_key()
@@ -27582,12 +28090,48 @@ class Match:
             if passed >= bound:
                 self._pull_surfaced(log)
                 log.append("⏭️ every side is skippable; the turn stays "
-                           "with this side without anyone acting.")
+                           "with this side without anyone acting "
+                           f"(skip_all_round_limit is {skip_limit}).")
                 return
+            if passed % sides == 0:
+                now = json_text({k: e.status
+                                 for k, e in self.entities.items()})
+                if now == before:
+                    self._pull_surfaced(log)
+                    log.append("⏭️ every side is skippable; the turn stays "
+                               "with this side without anyone acting (no "
+                               "status changed, so nothing would).")
+                    return
+                before = now
             self._pull_surfaced(log)
             log.append(f"⏭️ `{self.side_label(key)}`'s turn passes: none "
                        f"of its units can act.")
             self._end_side(log)
+
+    def _open_first_side_round(self, log: List[str]) -> None:
+        """Team turns: round 1 opens (the first `!turn next`, or a `!turn
+        set` before any turn, L103): the match-start and round lines, the
+        reroll, on_round_start, round_start ticks, tile and zone round
+        hooks and round schedules."""
+        self.round_started = True
+        if self.rules.get("initiative_reroll_each_round"):
+            log.extend(self._round_initiative_reroll())
+        self.active_index = 0
+        self.round_side_order = self._side_order()
+        for line in (self.round_message_line("match_start_message_format"),
+                     self.round_start_line()):
+            if line:
+                log.append(line)
+        opened_with = list(self.turn_order)
+        log.extend(self._reset_round_scratch())
+        log.extend(self.fire_hook(
+            "on_round_start",
+            own_only_targets=self._attached_tick_parts(list(self.turn_order))))
+        log.extend(self.fire_status_tick("round_start"))
+        log.extend(self.fire_tile_time_hooks("on_round_start"))
+        log.extend(self.fire_zone_time_hooks("on_round_start"))
+        log.extend(self.fire_scheduled_round())
+        self._round_start_resorted(opened_with)
 
     def _team_next_turn(self) -> Tuple[Optional[str], List[str]]:
         """next_turn under turn_mode team: the side turn under way ends (or
@@ -27596,23 +28140,7 @@ class Match:
         the unit taking an extra turn, log)."""
         log: List[str] = []
         if not self.round_started:
-            self.round_started = True
-            if self.rules.get("initiative_reroll_each_round"):
-                log.extend(self._round_initiative_reroll())
-            self.active_index = 0
-            self.round_side_order = self._side_order()
-            for line in (self.round_message_line("match_start_message_format"),
-                         self.round_start_line()):
-                if line:
-                    log.append(line)
-            log.extend(self._reset_round_scratch())
-            log.extend(self.fire_hook(
-                "on_round_start",
-                own_only_targets=self._attached_tick_parts(list(self.turn_order))))
-            log.extend(self.fire_status_tick("round_start"))
-            log.extend(self.fire_tile_time_hooks("on_round_start"))
-            log.extend(self.fire_zone_time_hooks("on_round_start"))
-            log.extend(self.fire_scheduled_round())
+            self._open_first_side_round(log)
         elif self.extra_turn is not None:
             self._end_extra_turn(log)
         else:
@@ -27621,8 +28149,21 @@ class Match:
             self._begin_turn()
             return (self.extra_turn or self.side_key, log)
         if self._resume_side(log):
-            return (self.side_key or None, log)
+            if self.side_units:
+                return (self.side_key or None, log)
+            # Every unit of the waiting side left during the extra turns:
+            # its turn ends here, and the next side's starts (no line
+            # announcing a turn nobody takes).
+            self.end_turn_pending = False
+            self._end_side(log)
         self._start_next_side(log)
+        if self.round_closing:
+            # L122: extra turns granted at the round's end run before the
+            # new round, as the old round.
+            if self._start_extra_turn(log) is not None:
+                self._begin_turn()
+                return (self.extra_turn or self.side_key, log)
+            self._start_next_side(log)
         self._begin_turn()
         return (self.side_key or None, log)
 
@@ -27639,13 +28180,34 @@ class Match:
             out.append({"side": self.side_of(self.extra_turn),
                         "eid": self.extra_turn, "round": rnd, "now": True,
                         "skip": [], "extra": True})
+        elif self.round_started and self.extra_group:
+            out.append({"side": self.side_key,
+                        "eid": GROUP_TURN_PREFIX + ",".join(self.side_units),
+                        "round": rnd, "now": True, "skip": [],
+                        "extra": True})
         elif self.round_started and self.side_key:
             out.append({"side": self.side_key,
                         "eid": self.side_label(self.side_key), "round": rnd,
-                        "now": True, "skip": []})
+                        "now": True, "skip": [], "side_turn": True,
+                        "extra": bool(self.extra_side)})
         for x in self.extra_turns:
-            out.append({"side": self.side_of(x), "eid": x, "round": rnd,
+            if str(x).startswith("team:"):
+                # L102: a queued team grant is a side's extra turn.
+                key = "t:" + str(x)[5:]
+                out.append({"side": key, "eid": self.side_label(key),
+                            "round": rnd, "now": False, "skip": [],
+                            "extra": True, "side_turn": True})
+                continue
+            units = self.extra_turn_units(str(x))
+            out.append({"side": self.side_of(units[0]) if units else None,
+                        "eid": x, "round": rnd,
                         "now": False, "skip": [], "extra": True})
+        waiting = str((self.suspended_side or {}).get("key") or "")
+        if waiting and self.round_started:
+            # L102: the side the extra turns interrupted resumes after them.
+            out.append({"side": waiting, "eid": self.side_label(waiting),
+                        "round": rnd, "now": False, "skip": [],
+                        "side_turn": True, "resume": True})
         order = self._side_order()
         if self._turn_policy() == "deferred" and self.round_side_order \
                 and self.round_started:
@@ -27655,36 +28217,53 @@ class Match:
         else:
             first = order
         done = set(self.round_sides) if self.round_started else set()
+        # The side under way is still to act this round during its extra
+        # side turn (L102), unless it had its regular turn already.
+        under_way = ("" if not self.round_started or self.extra_side
+                     else self.side_key)
         rounds: List[Tuple[int, List[str]]] = [
             (rnd, [k for k in first if k not in done
-                   and k != (self.side_key if self.round_started else "")
+                   and k != under_way and k != waiting
                    and self._side_units_for(k)])]
         end_round = rnd + (1 if self.round_started else 0)
         r = rnd
         limit = owner_limit("turn_forecast_limit")
         want = n if n is not None else limit
-        count = 0
+        # The extra turns and a resuming side count toward n.
+        count = sum(1 for ent in out if not ent["now"])
+        if count >= want:
+            keep = []
+            for ent in out:
+                if ent["now"] or want > 0:
+                    keep.append(ent)
+                    if not ent["now"]:
+                        want -= 1
+            return keep, notes
         while True:
             for rr, keys in rounds:
                 for k in keys:
                     if count >= want:
                         return out, notes
                     out.append({"side": k, "eid": self.side_label(k),
-                                "round": rr, "now": False, "skip": []})
+                                "round": rr, "now": False, "skip": [],
+                                "side_turn": True})
                     count += 1
             r += 1
             if (n is None and r > end_round) or not order:
                 return out, notes
             rounds = [(r, list(order))]
 
-    def side_why(self, eid: str) -> List[str]:
+    def side_why(self, eid: str, shows: Any = None) -> List[str]:
         """`!turn why` under turn_mode team: unit `eid`'s side, where the
         side stands in the side order and why, and whether the unit takes
-        the side's turn (lines read before turn_why's)."""
+        the side's turn (lines read before turn_why's). `shows(unit_id)`:
+        a side the reader sees none of isn't counted (V45)."""
         key = self.side_of(eid)
         if key is None:
             return []
-        order = self._side_order()
+        seen = shows or (lambda _u: True)
+        order = [k for k in self._side_order()
+                 if k == key or any(seen(u) for u in self.side_members(k))]
         label = self.side_label(key)
         lines = [f"Team turns: `{eid}` is on side **{label}**"
                  + ("" if key.startswith("t:") else " (a teamless unit, a "
@@ -27722,6 +28301,84 @@ class Match:
         lines.append(f"- This round: {state}.")
         return lines
 
+    def reset_turns(self, quiet: bool = False) -> List[str]:
+        """`!turn reset` / turn_reset() (#632, user design): end the turn
+        under way (its turn-end effects unless `quiet`), then clear the
+        turn state (who acted this round, queued extra turns, the side
+        state, a closing round, an end_turn() request, a side_auto_end
+        stall) and leave the match idle: no turn is current and every
+        unit may act (actions_need_own_turn reads it as before the first
+        turn). The next `!turn next` opens a new round; the round number
+        keeps counting (user call) and turns_elapsed doesn't move. A
+        `turns_reset` event goes out on the bus (payload `round`,
+        `quiet`); under ATB the bars are that handler's (user call), and a
+        reset that leaves every bar as it was ends with a ⚠️. Refused
+        while a reaction window is open."""
+        if self.reaction_stack or self.reaction_queue:
+            raise VTTError("A reaction window is open: resolve or cancel the "
+                           "pending action (`!react`) before resetting the "
+                           "turns.")
+        log: List[str] = []
+        atb = self.rules.get("turn_mode") == "atb"
+        started = self.round_started
+        if started and not quiet:
+            if self.extra_turn is not None:
+                self._end_extra_turn(log)
+            elif self.extra_group:
+                self._end_side(log)
+            elif self._team_turns():
+                if self.side_key:
+                    self._end_side(log)
+                if self.suspended_side:
+                    self._resume_side(log)
+                    self._end_side(log)
+            elif (not self.turn_vacated
+                    and 0 <= self.active_index < len(self.turn_order)):
+                cur = self.turn_order[self.active_index]
+                if cur in self.entities:
+                    log.extend(self._atb_turn_phase(
+                        cur, "turn_end",
+                        act=not (atb and self._atb_last_skipped)))
+        if started and not atb:
+            self.round_number += 1
+        self.round_started = False
+        self.round_acted = []
+        self.round_closing = False
+        self.extra_turns = []
+        self.extra_turn = None
+        self.turn_vacated = None
+        self.end_turn_pending = False
+        self.side_auto_end_stalled = None
+        self.side_key = ""
+        self.side_units = []
+        self.side_skipped = []
+        self.side_done = []
+        self.suspended_side = {}
+        self.extra_side = ""
+        self.extra_group = False
+        self.round_sides = []
+        self.round_side_order = []
+        self._atb_last_skipped = False
+        self.active_index = 0
+        self._rebuild_turn_order(full=True)
+        self.active_index = 0
+        if self._team_turns():
+            self.round_side_order = self._side_order()
+        bar = str(self.rules.get("atb_charge_var", "atb_charge"))
+        before = ({u: jcopy(e.vars.get(bar)) for u, e in self.entities.items()}
+                  if atb else {})
+        log.extend(self.emit_event(
+            "turns_reset", {"round": self.round_number, "quiet": bool(quiet)}))
+        if atb and self.turn_order and all(
+                same_value(e.vars.get(bar), before.get(u))
+                for u, e in self.entities.items() if u in before):
+            log.append(
+                f"⚠️ turn reset under ATB: no unit's charge bar (`{bar}`) "
+                f"changed, so the next turn goes to whoever was closest to "
+                f"acting. Reset the bars in an `event:turns_reset` passive "
+                f"if a new battle should start them afresh.")
+        return log
+
     def set_side(self, key: str) -> List[str]:
         """`!turn set <team|unit>` under turn_mode team: the turn under way
         ends and side `key`'s starts, every unit of it taking the turn
@@ -27742,8 +28399,11 @@ class Match:
             self.end_turn_pending = False
             self._end_side(log)
         if not self.round_started:
-            self.round_started = True
-            self.round_side_order = self._side_order()
+            self._open_first_side_round(log)
+        elif self.round_closing:
+            # L122: a jump while round-end extra turns ran lands in the
+            # new round.
+            self._open_round(log)
         units = self.side_members(key)
         if not units:
             log.append(f"⏭ `{self.side_label(key)}` left the turn order as "
@@ -27763,23 +28423,105 @@ class Match:
         team_switch_turns once, unless it had a turn this round), and
         under 'side' a unit that left the side leaves its turn."""
         if not (self._team_turns() and self.side_key and self.round_started
-                and self.extra_turn is None):
+                and self.extra_turn is None and not self.extra_group):
             return
         members = self.side_members(self.side_key)
         once = self._side_switch_once()
+        joined: List[str] = []
         for u in members:
             if u in self.side_units:
                 continue
             if once and u in self.round_acted:
                 continue
             self.side_units.append(u)
-            self._mark_acted(u)
+            joined.append(u)
+            if not self.extra_side:
+                # L101: an extra side turn isn't the side's turn of the
+                # round, for a joiner as for the units it started with.
+                self._mark_acted(u)
         if not once:
             keep = set(members)
             self.side_units = [u for u in self.side_units if u in keep]
             self.side_skipped = [u for u in self.side_skipped if u in keep]
         if members:
             self.active_index = self.turn_order.index(members[0])
+        if self.side_key and not any(
+                self.side_of(u) == self.side_key for u in self.side_units
+                if u in self.entities):
+            # L100: a side emptied by team switches ends its turn by
+            # itself, as one emptied by removals does.
+            self.end_turn_pending = True
+        joining = bool(self.rules.get("side_joiner_turn_start", False))
+        if joining:
+            for u in joined:
+                if u not in self.entities:
+                    continue
+                if not self.extra_side:
+                    self.surface_log(self._reset_turn_scratch(u))
+        for u in joined:
+            # L108: a joiner held by a skips_turn status is skipped as the
+            # side's own units were at its start.
+            e = self.entities.get(u)
+            if e is None or not self._skipping_statuses(e) or (
+                    self.extra_side and not self.rules.get(
+                        "extra_turn_skippable", True)):
+                continue
+            if u not in self.side_skipped:
+                self.side_skipped.append(u)
+            matched = ", ".join(sorted(self._skipping_statuses(e)))
+            self.surface_log([self.unit_line(
+                u, f"⏭️ `{u}`'s turn skipped ({matched}).")])
+            self.surface_log(self.fire_hook(
+                "on_turn_skipped", target_ids=[u],
+                extras={"skip_status": matched}))
+        if joined:
+            self._joiner_turn_start(joined, joining)
+
+    def _joiner_turn_start(self, joined: List[str], joining: bool) -> None:
+        """The side's turn start for units that joined it mid-turn: under
+        side_joiner_turn_start the turn counts in own_turns; then the
+        on_turn_start passives that fire for joiners (a passive's
+        `joiners`, else the rule; an extra side turn's filter as well) on
+        the joiners not skipped, and the turn_start ticks of the statuses
+        that tick for joiners (a status's `joiner_ticks`, else the rule).
+        `joined_turn` reads True meanwhile."""
+        skipped = set(self.side_skipped)
+        if joining:
+            for u in joined:
+                if u in self.entities:
+                    self.own_turn_at[u] = self.turns_elapsed
+                    self._count_own_turn(u, u not in skipped)
+        rule = joining
+        xf = self._extra_passive_filter() if self.extra_side else None
+
+        def flt(p: "Passive") -> bool:
+            ok = rule if p.joiners is None else p.joiners
+            return bool(ok) and (xf is None or xf(p))
+
+        tok = JOINED_TURN.set(True)
+        try:
+            for u in joined:
+                if u not in self.entities:
+                    continue
+                if u not in skipped:
+                    self.surface_log(self.fire_hook(
+                        "on_turn_start", target_ids=[u],
+                        own_only_targets=self._attached_tick_parts([u]),
+                        passive_filter=flt))
+                if u in self.entities:
+                    self.surface_log(self.fire_status_tick(
+                        "turn_start", units=[u], joiner=True))
+        finally:
+            JOINED_TURN.reset(tok)
+
+    def _ticks_for_joiner(self, inst: Any, sname: str) -> bool:
+        """Whether status `sname` ticks in a joiner's turn start: its
+        `joiner_ticks` (instance, definition, level entries), else the
+        side_joiner_turn_start rule."""
+        v = flag_value(self.status_field(inst, sname, "joiner_ticks"))
+        if v is None:
+            return bool(self.rules.get("side_joiner_turn_start", False))
+        return v
 
     def _attached_tick_parts(self, base_targets: List[str]) -> List[str]:
         """The attached parts that should share the status/turn-passive
@@ -27846,6 +28588,7 @@ class Match:
                          self.round_start_line()):
                 if line:
                     log.append(line)
+            opened_with = list(self.turn_order)
             log.extend(self._reset_round_scratch())
             log.extend(self.fire_hook(
                 "on_round_start",
@@ -27854,6 +28597,7 @@ class Match:
             log.extend(self.fire_tile_time_hooks("on_round_start"))
             log.extend(self.fire_zone_time_hooks("on_round_start"))
             log.extend(self.fire_scheduled_round())
+            self._round_start_resorted(opened_with)
             # The round-start autosave is taken as the round's first turn
             # begins (_begin_turn, T12).
             # An opening round_start hook/tick may have removed every
@@ -27871,6 +28615,8 @@ class Match:
         # unit now at active_index hasn't had its turn yet).
         if self.extra_turn is not None:
             self._end_extra_turn(log)
+        elif self.extra_group:
+            self._end_side(log)
         elif not self.turn_vacated and self.turn_order:
             cur = self.turn_order[self.active_index]
             log.extend(self.fire_status_tick("turn_end"))
@@ -27883,7 +28629,7 @@ class Match:
         # marker waits for the regular advance after them).
         if self._start_extra_turn(log) is not None:
             self._begin_turn()
-            return (self.extra_turn, log)
+            return (self.extra_turn or self.side_key or None, log)
         # A turn_end hook/tick may have removed the last entity (e.g. a
         # lethal DoT — directly, or routed to a parent via a part tick).
         # With no one left, end here rather than advancing into an empty
@@ -27894,21 +28640,33 @@ class Match:
             return (None, log)
         # The actor may also have died at its own turn end.
         vacated, self.turn_vacated = self.turn_vacated, None
-        if vacated == "same":
+        if self.round_closing:
+            # L122: the extra turns granted at the round's end have run;
+            # the new round opens at its top.
+            self._open_round(log)
+        elif vacated == "same":
             # The next unit already sits at active_index; under 'live' the
             # first unit still to act may sit before it.
             if self._live_turns():
-                self._advance_index(log)
+                self._advance_index(log, may_close=True)
         elif vacated == "wrap":
             self.active_index = len(self.turn_order) - 1
-            self._advance_index(log)
+            self._advance_index(log, may_close=True)
         else:
-            self._advance_index(log)
+            self._advance_index(log, may_close=True)
         # _advance_index's round-wrap hooks (on_round_end/start ticks) can
         # likewise empty the order; re-check before reading the next entity.
         if not self.turn_order:
+            self.round_closing = False
             self._begin_turn()
             return (None, log)
+        if self.round_closing and self._start_extra_turn(log) is not None:
+            # Extra turns granted at the round's end run before the new
+            # round, as the old round (L122).
+            self._begin_turn()
+            return (self.extra_turn or self.side_key or None, log)
+        if self.round_closing:
+            self._open_round(log)
         new_cur = self._start_current_turn(log)
         self._begin_turn()
         return (new_cur, log)
@@ -27935,6 +28693,13 @@ class Match:
         """Why `eid` can't be granted an extra turn (None = it can): any
         living unit can, in the turn order or not, except a glued or region
         body part outside the turn order (it can't act by itself)."""
+        if isinstance(eid, str) and eid.startswith(GROUP_NAME_PREFIX):
+            name = eid[len(GROUP_NAME_PREFIX):]
+            if name not in self.groups:
+                return f"Group '{name}' not found in match '{self.id}'."
+            if not self.groups.get(name):
+                return f"Group `{name}` has no members."
+            return None
         if isinstance(eid, str) and eid.startswith("team:"):
             if not self._team_turns():
                 return ("An extra turn for a team (`team:<t>`) needs "
@@ -27954,29 +28719,115 @@ class Match:
                     f"`{self.body_root(e).id}`: it doesn't act by itself.")
         return None
 
-    def grant_extra_turns(self, eid: str, n: int = 1) -> None:
-        """Queue `n` extra turns for `eid` after those already queued."""
-        problem = self.extra_turn_problem(eid)
-        if problem:
-            raise VTTError(problem)
+    def grant_extra_turns(self, eid: Any, n: int = 1) -> List[str]:
+        """Queue `n` extra turns for `eid` after those already queued: a
+        unit, `team:<t>`, `group:<name>` (a group extra turn of the
+        group's members when it starts, #653) or a list of units (one
+        group extra turn per team, in the order of each team's first unit
+        in the list; a teamless unit, or a team's only unit, takes a
+        unit's extra turn). Returns the queue entries added."""
         if isinstance(n, bool) or not isinstance(n, int) or n < 1:
             raise VTTError("An extra-turn grant needs a whole number of "
                            "turns, at least 1.")
+        if isinstance(eid, (list, tuple)):
+            units: List[str] = []
+            for u in eid:
+                u = str(u)
+                problem = self.extra_turn_problem(u)
+                if problem:
+                    raise VTTError(problem)
+                if u not in units:
+                    units.append(u)
+            if not units:
+                raise VTTError("A group extra turn needs at least one unit.")
+            pieces = self._group_pieces(units)
+        else:
+            problem = self.extra_turn_problem(eid)
+            if problem:
+                raise VTTError(problem)
+            pieces = [eid]
+        add = pieces * n
         limit = owner_limit("extra_turn_queue_limit")
-        if len(self.extra_turns) + n > limit:
+        if len(self.extra_turns) + len(add) > limit:
             raise VTTError(
                 f"At most {limit} extra turns can wait in the queue (owner "
                 f"limit extra_turn_queue_limit); {len(self.extra_turns)} "
                 f"already do.")
-        self.extra_turns.extend([eid] * n)
+        self.extra_turns.extend(add)
+        return add
+
+    def _group_pieces(self, units: List[str],
+                      single_plain: bool = True) -> List[str]:
+        """Group extra turns (#653): `units` split by team (a group turn
+        holds one team, user call), the teams in the order of their first
+        unit; a teamless unit is its own entry at its place, and (with
+        `single_plain`) so is a team's only unit."""
+        order: List[str] = []
+        by: Dict[str, List[str]] = {}
+        for u in units:
+            e = self.entities.get(u)
+            team = self._root_team(e) if e is not None else None
+            if team in (None, ""):
+                key = "u:" + u
+            else:
+                key = "t:" + str(team)
+            if key not in by:
+                by[key] = []
+                order.append(key)
+            by[key].append(u)
+        out: List[str] = []
+        for key in order:
+            us = by[key]
+            if key.startswith("u:") or (single_plain and len(us) == 1):
+                out.extend(us)
+            else:
+                out.append(GROUP_TURN_PREFIX + ",".join(us))
+        return out
+
+    def _queue_without(self, eid: str) -> List[str]:
+        """The extra-turn queue without unit `eid`'s turns: its own entries
+        go, and it leaves the group entries naming it (one left empty
+        goes)."""
+        out: List[str] = []
+        for x in self.extra_turns:
+            if x == eid:
+                continue
+            if isinstance(x, str) and x.startswith(GROUP_TURN_PREFIX):
+                us = [u for u in x[len(GROUP_TURN_PREFIX):].split(",")
+                      if u and u != eid]
+                if not us:
+                    continue
+                x = GROUP_TURN_PREFIX + ",".join(us)
+            out.append(x)
+        return out
+
+    def extra_turn_units(self, entry: str) -> List[str]:
+        """The units a queued extra-turn entry names: a unit, a group
+        turn's units, a named group's members now, a team's side."""
+        if not isinstance(entry, str):
+            return []
+        if entry.startswith(GROUP_TURN_PREFIX):
+            return [u for u in entry[len(GROUP_TURN_PREFIX):].split(",")
+                    if u]
+        if entry.startswith(GROUP_NAME_PREFIX):
+            return list(self.groups.get(entry[len(GROUP_NAME_PREFIX):])
+                        or [])
+        if entry.startswith("team:"):
+            return self.side_members("t:" + entry[5:])
+        return [entry]
 
     def clear_extra_turns(self, eid: Optional[str] = None) -> int:
         """Drop the queued extra turns (of `eid` only, when given); returns
         how many went. An extra turn under way isn't touched."""
         before = len(self.extra_turns)
-        self.extra_turns = ([] if eid is None else
-                            [x for x in self.extra_turns if x != eid])
-        return before - len(self.extra_turns)
+        if eid is None:
+            self.extra_turns = []
+            return before
+        was = list(self.extra_turns)
+        self.extra_turns = self._queue_without(eid)
+        return sum(1 for x in was if x == eid or (
+            isinstance(x, str) and x.startswith(GROUP_TURN_PREFIX)
+            and eid in x[len(GROUP_TURN_PREFIX):].split(",")))
 
     def _extra_passive_filter(self):
         rule = bool(self.rules.get("extra_turn_passives", True))
@@ -28032,6 +28883,49 @@ class Match:
         order)."""
         while self.extra_turns:
             eid = self.extra_turns.pop(0)
+            if eid.startswith(GROUP_NAME_PREFIX):
+                # A named group's turn (#653): its members now, split by
+                # team, the pieces taking this entry's place.
+                name = eid[len(GROUP_NAME_PREFIX):]
+                members = [u for u in (self.groups.get(name) or [])
+                           if u in self.entities
+                           and self.entities[u].is_alive
+                           and not self.extra_turn_problem(u)]
+                if not members:
+                    log.append(f"⏭ group `{name}`'s extra turn passes: "
+                               f"none of its units can take it.")
+                    continue
+                self.extra_turns[0:0] = self._group_pieces(
+                    members, single_plain=False)
+                continue
+            if eid.startswith(GROUP_TURN_PREFIX):
+                # A group extra turn (#653): the listed units still alive
+                # (one gone or dead is left out), split again should a
+                # team have changed meanwhile; run as an extra side turn.
+                units = [u for u in eid[len(GROUP_TURN_PREFIX):].split(",")
+                         if u in self.entities and self.entities[u].is_alive]
+                if not units:
+                    log.append("⏭ A group extra turn passes: none of its "
+                               "units is left.")
+                    continue
+                pieces = self._group_pieces(units, single_plain=False)
+                if len(pieces) > 1:
+                    self.extra_turns[0:0] = pieces
+                    continue
+                if not pieces[0].startswith(GROUP_TURN_PREFIX):
+                    # A teamless unit left alone: a unit's extra turn.
+                    self.extra_turns.insert(0, pieces[0])
+                    continue
+                key = self.side_of(units[0]) or ("u:" + units[0])
+                self.extra_group = True
+                if self._start_side(key, log, units=units, extra=True):
+                    return key
+                self._end_side(log)
+                self._pull_surfaced(log)
+                log.append(f"⏭ The extra turn of "
+                           f"{', '.join(self.say_name(u) for u in units)} "
+                           f"passes: none of them can act.")
+                continue
             if eid.startswith("team:"):
                 # An extra side turn (team turns): every unit of the team.
                 key = "t:" + eid[5:]
@@ -28113,6 +29007,8 @@ class Match:
             # An extra turn under way ends; the queue stays for after
             # `eid`'s turn (#224).
             self._end_extra_turn(log)
+        elif self.extra_group:
+            self._end_side(log)
         elif (self.round_started and not vacated
                 and 0 <= self.active_index < len(self.turn_order)):
             cur = self.turn_order[self.active_index]
@@ -28120,6 +29016,10 @@ class Match:
                 log.extend(self._atb_turn_phase(
                     cur, "turn_end",
                     act=not (atb and self._atb_last_skipped)))
+        if self.round_closing:
+            # L122: a jump while round-end extra turns ran lands in the
+            # new round; the queue stays for after `eid`'s turn.
+            self._open_round(log)
         self.round_started = True
         if eid not in self.turn_order or eid not in self.entities:
             log.append(f"⏭ `{eid}` left the turn order as the turn ended; "
@@ -28385,16 +29285,22 @@ class Match:
         """Record the unit whose turn starts as its team's (and the table's)
         latest actor, for the boards that follow it (followed_map). Under
         team turns every unit taking the side's turn."""
-        if self._team_turns() and self.extra_turn is None:
+        if (self._team_turns() or self.extra_group) \
+                and self.extra_turn is None:
             skipped = set(self.side_skipped)
             first = True
+            # The boards follow the first unit able to act (a stunned
+            # first unit kept them on its map while the side acted on
+            # another), else the first unit.
+            lead = next((u for u in self.side_units if u in self.entities
+                         and u not in skipped), None)
             for u in self.side_units:
                 e = self.entities.get(u)
                 if e is None:
                     continue
                 self.own_turn_at[u] = self.turns_elapsed
                 self._count_own_turn(u, u not in skipped)
-                if first:
+                if first and (lead is None or u == lead):
                     first = False
                     rec = [e.id, e.map]
                     self.last_actors[""] = list(rec)
@@ -28686,6 +29592,8 @@ class Match:
                 log.append(line)
         if self.extra_turn is not None:
             self._end_extra_turn(log)
+        elif self.extra_group:
+            self._end_side(log)
         elif (self.round_started and not vacated
                 and 0 <= self.active_index < len(self.turn_order)):
             cur = self.turn_order[self.active_index]
@@ -28697,7 +29605,7 @@ class Match:
         # them. Before the first turn the queue waits for it.
         if was_started and self._start_extra_turn(log) is not None:
             self._begin_turn()
-            return (self.extra_turn, log)
+            return (self.extra_turn or self.side_key or None, log)
         if not self.turn_order:
             self._begin_turn()
             return (None, log)
@@ -28753,7 +29661,7 @@ class Match:
             log.append("⏭ The turn passes to the next unit.")
         return new_cur
 
-    def _advance_index(self, log: List[str]) -> None:
+    def _advance_index(self, log: List[str], may_close: bool = False) -> None:
         """Advance active_index by one, handling round wrap: fire
         on_round_end + status_tick(round_end), flush any deferred
         turn-order rebuild, bump the round number, fire on_round_start
@@ -28776,16 +29684,31 @@ class Match:
                 return
             new_index, wrapped = 0, True
         if wrapped:
-            self._wrap_round(log)
+            self._wrap_round(log, may_close=may_close)
             return
         self.active_index = new_index
 
-    def _wrap_round(self, log: List[str]) -> None:
+    def _wrap_round(self, log: List[str], may_close: bool = False) -> None:
         """The round wrap: the round-end line, on_round_end hooks and round
         ticks, then the round memory cleared, the round number bumped, a
         deferred re-sort applied, and the new round's line, hooks, ticks
         and schedules; the pointer at the top. Shared by the unit order
-        (_advance_index) and team turns (_start_next_side)."""
+        (_advance_index) and team turns (_start_next_side).
+
+        With `may_close` (the regular advance of `!turn next`), extra turns
+        queued by then (granted at the round's end, L122, user call) run
+        before the new round: the round is left closing (`round_closing`),
+        the extra turns count as the old round, and `_open_round` runs once
+        the queue drains."""
+        self._close_round(log)
+        if may_close and self.extra_turns and self.turn_order:
+            self.round_closing = True
+            return
+        self._open_round(log)
+
+    def _close_round(self, log: List[str]) -> None:
+        """The end half of a round wrap: the round-end line, on_round_end,
+        round_end ticks and the tile / zone round-end hooks."""
         # What the turn so far surfaced (a skipped unit's passives, its
         # ticks) reads before the round lines.
         self._pull_surfaced(log)
@@ -28798,6 +29721,12 @@ class Match:
         log.extend(self.fire_status_tick("round_end"))
         log.extend(self.fire_tile_time_hooks("on_round_end"))
         log.extend(self.fire_zone_time_hooks("on_round_end"))
+
+    def _open_round(self, log: List[str]) -> None:
+        """The start half of a round wrap: the round memory cleared, the
+        round number bumped, the reroll and a deferred re-sort, then the
+        new round's line, scratch reset, hooks, ticks and schedules."""
+        self.round_closing = False
         self.active_index = 0
         self.round_acted = []
         self.round_sides = []
@@ -28819,6 +29748,7 @@ class Match:
         line = self.round_start_line()
         if line:
             log.append(line)
+        opened_with = list(self.turn_order)
         log.extend(self._reset_round_scratch())
         log.extend(self.fire_hook(
             "on_round_start",
@@ -28827,8 +29757,22 @@ class Match:
         log.extend(self.fire_tile_time_hooks("on_round_start"))
         log.extend(self.fire_zone_time_hooks("on_round_start"))
         log.extend(self.fire_scheduled_round())
+        self._round_start_resorted(opened_with)
         # The round-start autosave is taken as the round's first turn
         # begins (_begin_turn, T12).
+
+    def _round_start_resorted(self, opened_with: List[str]) -> None:
+        """After a round's start hooks, ticks and schedules: when they
+        re-sorted the order (a card deal, a per-round roll), the round
+        starts at the top of the new order, as the initiative reroll does,
+        since nobody has had a turn yet (L116); a team-turn round takes its
+        side order again."""
+        if self.turn_order == opened_with or self.round_acted \
+                or self.turn_vacated:
+            return
+        self.active_index = 0
+        if self._team_turns():
+            self.round_side_order = self._side_order()
 
     _ROUND_FMT_RE = re.compile(r"\{(round|match)(?:\.([\w.]+))?\}")
 
@@ -28943,12 +29887,15 @@ class Match:
                    if e.part_of else "it isn't placed yet")
             out.append(f"`{eid}` isn't in the turn order: {why}.")
         else:
-            i = self.turn_order.index(eid)
+            # V45: the slot counts the units the reader may see.
+            shown = [u for u in self.turn_order if u == eid or seen(u)]
+            i = shown.index(eid)
             cur = self.current_entity_id()
+            team = self._team_turns()
             out.append(f"`{eid}` is turn slot {i + 1} of "
-                       f"{len(self.turn_order)}"
+                       f"{len(shown)}"
                        + (" (its turn now)" if cur == eid else "") + ".")
-            if not atb and self.round_started and cur != eid:
+            if not atb and not team and self.round_started and cur != eid:
                 out.append("It has had its turn this round."
                            if eid in self.round_acted else
                            "It hasn't had its turn this round yet.")
@@ -29012,7 +29959,7 @@ class Match:
             if self._turn_order_dirty:
                 out.append(f"turnorder_change_policy {policy}: a change "
                            f"waits; the order re-sorts at the round's end.")
-            elif policy == "live" and not atb:
+            elif policy == "live" and not atb and not self._team_turns():
                 out.append("turnorder_change_policy live: the next turn is "
                            "the first unit in this order that hasn't acted.")
         queued = sum(1 for x in self.extra_turns if x == eid)
@@ -29718,7 +30665,31 @@ class Match:
         lifetime_tick_formula's value, then those at 0 or less expire
         (expire_zone / expire_tile), zones first, each map in order."""
         want = str(self.rules.get("lifetime_when", "round_end"))
-        if want == "never" or hook != "on_" + want:
+        rule_now = want != "never" and hook == "on_" + want
+        phase = hook[3:] if hook.startswith("on_") else hook
+        turn_units: Optional[set] = None
+
+        def _counts(data: Any, owner: Optional[str]) -> bool:
+            """Whether a thing whose data is `data` counts down at this
+            phase (#644): its own expires_when, else the rule; an
+            owner_turn_* clock counts on its owner's turns while the owner
+            is in play, else on the rule's clock."""
+            nonlocal turn_units
+            w = data.get(LIFETIME_WHEN_KEY) if isinstance(data, dict) \
+                else None
+            if w in LIFETIME_OWNER_WORDS:
+                if owner is None:
+                    return rule_now
+                if phase != w[len("owner_"):]:
+                    return False
+                if turn_units is None:
+                    turn_units = set(self.turn_units())
+                return owner in turn_units
+            if w in LIFETIME_RULE_WORDS:
+                return w != "never" and phase == w
+            return rule_now
+
+        if not rule_now and not self._lifetime_clocks_held():
             return []
         src = str(self.rules.get("lifetime_tick_formula")
                   or "expires_in - 1")
@@ -29746,6 +30717,9 @@ class Match:
             budget["left"] -= 1
             return self._lifetime_step(src, left, extras, what, log)
 
+        # Every zone and tile counting, in a fixed order (zones by name,
+        # then each map's tiles by cell, maps in order).
+        cands: List[Tuple[str, str, Any]] = []
         for mname in list(self.maps):
             mp = self.maps.get(mname)
             if mp is None:
@@ -29753,38 +30727,63 @@ class Match:
             for name in sorted(mp.zones):
                 z = mp.zones.get(name)
                 data = z.get("data") if isinstance(z, dict) else None
+                if _lifetime_number(data) is not None and _counts(
+                        data, self.zone_owner(name)):
+                    cands.append(("zone", mname, name))
+            for c in sorted(c for c, rec in mp.hook_cells().items()
+                            if rec[3]):
+                d = mp.tiles.get(c)
+                if _lifetime_number(d) is not None and _counts(d, None):
+                    cands.append(("tile", mname, c))
+        if step is None and cands:
+            # L83: past the limit each countdown starts where the last one
+            # stopped, so every zone and tile counts in its turn.
+            k = self.lifetime_cursor % len(cands)
+            cands = cands[k:] + cands[:k]
+            self.lifetime_cursor = (k + min(
+                len(cands), owner_limit("lifetime_formula_checks"))) \
+                % len(cands)
+        for kind, mname, key in cands:
+            mp = self.maps.get(mname)
+            if mp is None:
+                continue
+            if kind == "zone":
+                z = mp.zones.get(key)
+                data = z.get("data") if isinstance(z, dict) else None
                 left = _lifetime_number(data)
                 if left is None:
                     continue
-                new = _next(left, {"zone_name": name, "zone_map": mp.name},
-                            f"zone `{name}`")
+                new = _next(left, {"zone_name": key, "zone_map": mp.name},
+                            f"zone `{key}`")
                 if new is None:
                     continue
                 data[LIFETIME_KEY] = new
-                mp.zone_changed(name)
+                mp.zone_changed(key)
                 if new <= 0:
-                    due.append(("zone", mname, name))
-            cells = sorted(c for c, rec in mp.hook_cells().items() if rec[3])
-            for (x, y) in cells:
-                d = mp.tiles.get((x, y))
-                left = _lifetime_number(d)
-                if left is None:
-                    continue
-                new = _next(left, {"tile_x": x, "tile_y": y,
-                                   "tile_map": mp.name}, f"tile ({x},{y})")
-                if new is None:
-                    continue
-                d[LIFETIME_KEY] = new
-                mp.tile_touch(x, y)
-                if new <= 0:
-                    due.append(("tile", mname, (x, y)))
+                    due.append(("zone", mname, key))
+                continue
+            x, y = key
+            d = mp.tiles.get((x, y))
+            left = _lifetime_number(d)
+            if left is None:
+                continue
+            new = _next(left, {"tile_x": x, "tile_y": y,
+                               "tile_map": mp.name}, f"tile ({x},{y})")
+            if new is None:
+                continue
+            d[LIFETIME_KEY] = new
+            mp.tile_touch(x, y)
+            if new <= 0:
+                due.append(("tile", mname, (x, y)))
         if budget["skipped"]:
             log.append(f"⚠️ lifetime_tick_formula read "
                        f"{owner_limit('lifetime_formula_checks')} zones and "
                        f"tiles (the owner limit lifetime_formula_checks); "
-                       f"{budget['skipped']} more keep their count until "
-                       f"the next countdown. The default `expires_in - 1` "
-                       f"has no such limit.")
+                       f"{budget['skipped']} more keep their count this "
+                       f"time (each countdown starts where the last one "
+                       f"stopped). The default `expires_in - 1` has no "
+                       f"such limit.")
+        due.sort(key=lambda t: 0 if t[0] == "zone" else 1)
         for kind, mname, key in due:
             mp = self.maps.get(mname)
             if mp is None:
@@ -29794,6 +30793,20 @@ class Match:
             else:
                 log.extend(self.expire_tile(key[0], key[1], mp))
         return log
+
+    def _lifetime_clocks_held(self) -> bool:
+        """Whether some zone or counting tile holds its own expires_when
+        (#644), so a phase other than the rule's may count something."""
+        for mp in self.maps.values():
+            for z in mp.zones.values():
+                data = z.get("data") if isinstance(z, dict) else None
+                if isinstance(data, dict) and LIFETIME_WHEN_KEY in data:
+                    return True
+            for c, rec in mp.hook_cells().items():
+                d = mp.tiles.get(c) if rec[3] else None
+                if isinstance(d, dict) and LIFETIME_WHEN_KEY in d:
+                    return True
+        return False
 
     def _lifetime_step(self, src: str, left: Any, extras: Dict[str, Any],
                        what: str, log: List[str]) -> Optional[Any]:
@@ -30488,11 +31501,16 @@ class Match:
                      f"{hit['error']})")
         return text
 
-    def _statuses_matching_tokens(self, e: "Entity",
-                                  tokens: List[str]) -> List[str]:
-        """Names of statuses currently on `e` that match ANY of `tokens`."""
+    def _statuses_matching_tokens(self, e: "Entity", tokens: List[str],
+                                  active: bool = False) -> List[str]:
+        """Names of statuses currently on `e` that match ANY of `tokens`;
+        with `active`, only those not suppressed (#340, L97: blocked_by
+        and suspended_by read what a status gives, and a suppressed one
+        gives nothing)."""
         out = []
         for sname in e.status:
+            if active and status_suppressed(e.status.get(sname)):
+                continue
             if any(self._status_token_matches(tok, sname) for tok in tokens):
                 out.append(sname)
         return out
@@ -31100,6 +32118,15 @@ class Match:
         walk(path.split("."), value, 0)
         out: List[str] = []
         sim = self._similarity()
+        import keyword as _kwmod
+        for seg in path.split("."):
+            if _kwmod.iskeyword(seg) and warn_once(("kw", self.id, e.id,
+                                                    path)):
+                # L118: stored, with the way to read it.
+                out.append(f"⚠️ `{seg}` is a reserved word in formulas: "
+                           f"`entity[{e.id}].{path}` won't parse; read it "
+                           f"with `var_get('{e.id}', '{path}')`.")
+                break
         for k in dict.fromkeys(keys):
             if k in ENGINE_UNIT_VAR_KEYS:
                 continue
@@ -31254,7 +32281,7 @@ class Match:
             return tag_block
         sdef = self.status_definitions.get(name) or {}
         blockers = self._statuses_matching_tokens(
-            e, self._token_list(sdef.get("blocked_by")))
+            e, self._token_list(sdef.get("blocked_by")), active=True)
         if blockers:
             if not self.presents_status(e, blockers[0]):
                 return f"`{name}` blocked by a status on `{eid}`"
@@ -31366,7 +32393,7 @@ class Match:
         # Cross-status blocking is ALWAYS honored (a different status the
         # target already has prevents this one — independent of resistance).
         blockers = self._statuses_matching_tokens(
-            e, self._token_list(sdef.get("blocked_by")))
+            e, self._token_list(sdef.get("blocked_by")), active=True)
         if blockers:
             return blocked("blocked_by")
         # Resistance / immunity gating — skipped entirely when force=True.
@@ -31546,8 +32573,12 @@ class Match:
         # cancels (burn removes freeze). Fires even on a no-change refresh
         # so re-applying still purges the opposite. Tokens are names or
         # `tag:<x>`; the status itself is never self-removed.
-        for other in self._statuses_matching_tokens(
-                e, self._token_list(sdef.get("removes"))):
+        # L97 (user call): a status that arrives suppressed (judged at the
+        # end of its status change above) gives nothing, its `removes`
+        # included; a later resume doesn't run it either.
+        arrived_off = name in e.status and status_suppressed(e.status[name])
+        for other in ([] if arrived_off else self._statuses_matching_tokens(
+                e, self._token_list(sdef.get("removes")))):
             if other == name or other not in e.status:
                 continue
             ob = copy.deepcopy(e.status[other])
@@ -31708,7 +32739,9 @@ class Match:
                   and name in self.entities[to_eid].status)
         return landed, log
 
-    def fire_status_tick(self, when: str) -> List[str]:
+    def fire_status_tick(self, when: str,
+                         units: Optional[List[str]] = None,
+                         joiner: bool = False) -> List[str]:
         """Run each status's tick at the given `when`. A status WITH a
         matching definition runs that definition's `tick` formula when the
         definition's `tick_when` equals `when`; a status with NO definition
@@ -31737,7 +32770,12 @@ class Match:
         """
         # Targeting depends only on `when`: a turn tick hits the entity
         # whose turn it is; a round tick hits everyone in turn order.
-        if when in ("turn_start", "turn_end"):
+        if units is not None:
+            # A joiner's turn start (team turns): its own statuses only.
+            targets = [u for u in units if u in self.entities]
+            if not targets:
+                return []
+        elif when in ("turn_start", "turn_end"):
             # The unit whose turn it is (an extra turn's), or under team
             # turns every unit taking the side's turn.
             targets = self.turn_units()
@@ -31775,7 +32813,8 @@ class Match:
                        if when in ("turn_start", "turn_end") else None)
         jobs: List[Tuple[str, Optional[List[str]]]] = [
             (eid, None) for eid in targets]
-        if source_when is not None and self._source_clock_defined():
+        if source_when is not None and units is None \
+                and self._source_clock_defined():
             order = list(self.turn_order) + [
                 x for x in self.entities if x not in set(self.turn_order)]
             for bid in order:
@@ -31796,6 +32835,9 @@ class Match:
                           else self.status_tick_order(e)):
                 if extra and sname in e.status and \
                         not self._ticks_on_extra_turn(e.status[sname], sname):
+                    continue
+                if joiner and sname in e.status and \
+                        not self._ticks_for_joiner(e.status[sname], sname):
                     continue
                 # A PRIOR status's tick may have killed/removed this entity
                 # (e.g. a lethal DoT). Its remaining statuses must not tick
@@ -31874,6 +32916,8 @@ class Match:
         # phase of their holder's own turn (attached parts on their body's,
         # skipped turns too); an extra turn doesn't count.
         if when in ("turn_start", "turn_end") and not extra \
+                and (not joiner or bool(self.rules.get(
+                    "side_joiner_turn_start", False))) \
                 and self.rules.get("action_cooldown_when",
                                    "turn_end") == when:
             from action import tick_cooldowns
@@ -32821,10 +33865,15 @@ class Match:
                 if k not in ("parts",) + _TEMPLATE_LIBRARY_KEYS}
         if not root.get("name"):
             root["name"] = name
+        body_tok = SPAWN_BODY_PARTS.set(
+            _located_part_offsets(template.get("parts")))
         try:
-            new_id, log = self.summon_entity(root, x, y, id_prefix=name,
-                                             near_radius=near_radius, mp=mp,
-                                             exact_id=exact_id)
+            try:
+                new_id, log = self.summon_entity(
+                    root, x, y, id_prefix=name, near_radius=near_radius,
+                    mp=mp, exact_id=exact_id)
+            finally:
+                SPAWN_BODY_PARTS.reset(body_tok)
             e = self.entities.get(new_id)
             if e is not None and template.get("facing") \
                     and template.get("facing") != e.facing:
@@ -33713,7 +34762,13 @@ class Match:
         # fires on_entity_spawned. We pre-validated for a clean error
         # message; spawn's checks are the authoritative gate.
         self._summon_count += 1
-        _, log = e.spawn(self, place_x, place_y, map_name=mp.name)
+        offs = _located_part_offsets(template.get("parts"))
+        body_tok = SPAWN_BODY_PARTS.set(offs) if offs else None
+        try:
+            _, log = e.spawn(self, place_x, place_y, map_name=mp.name)
+        finally:
+            if body_tok is not None:
+                SPAWN_BODY_PARTS.reset(body_tok)
         # Consume a `parts` body spec (locational damage): a dict
         # {role: part-template} or a list of part-template dicts. Each is
         # auto-spawned at the parent's cell and linked via part_of. A dict
@@ -34265,20 +35320,33 @@ class Match:
                 return []
             return [t for t in teams if not self.zone_visible_to(rest, t)]
         if kind == "tile" and rest:
+            # Two forms: `tile:<map>:<x>,<y>` and a tile hook's packet's
+            # `tile:<x>,<y>[,<map>]` (V42: the second failed open).
             mname, _, cell = rest.rpartition(":")
+            bits = cell.split(",")
+            if not mname and len(bits) == 3:
+                mname = bits[2]
+                bits = bits[:2]
             try:
-                tx, ty = (int(v) for v in cell.split(","))
+                tx, ty = (int(v) for v in bits)
             except ValueError:
-                return []
+                return list(teams)
             mp = self.maps.get(mname) if mname else None
             if mname and mp is None:
-                return []
+                return list(teams)
             return [t for t in teams
                     if not self.tile_visible_to(tx, ty, t, mp)]
         if kind == "action":
             actor = killer or rest.partition(".")[0]
             if actor not in self.entities:
-                return []
+                # V42: an actor gone in the same command: its corpse's
+                # visibility, or hidden from every team view.
+                loc = self.find_corpse(actor)
+                if loc is not None:
+                    cx, cy, corpse, cmp_ = loc
+                    return [t for t in teams if not self.corpse_visible_to(
+                        actor, corpse, cx, cy, t, cmp_)]
+                return list(teams)
             return [t for t in teams
                     if not self.entity_visible_to(actor, t)]
         return []
@@ -35276,6 +36344,7 @@ class Match:
         if loc is None:
             return False
         loc[3].take_corpse(eid)
+        self.corpses_gone([eid])
         return True
 
     # ---- corpse writes and moves (#268, #329) ---------------------------
@@ -35990,8 +37059,9 @@ class Match:
                 except VTTError as ex:
                     # A located part (a snake segment, a turret on its own
                     # cell) whose stored cell is now taken or off-grid goes
-                    # to the nearest free cell instead.
-                    if not located:
+                    # to the nearest free cell instead; one blocked under
+                    # spawn_block_mode refuses the body (L96, as a clone).
+                    if not located or isinstance(ex, Blocked):
                         raise
                     if not relocate:
                         return False
@@ -36014,6 +37084,10 @@ class Match:
                     pe.facing = spec["facing"]
                 log.extend(slog)
             except VTTError as ex:
+                if isinstance(ex, Blocked):
+                    # L96: a located part on a cell that blocks it under
+                    # spawn_block_mode refuses the body (as a clone does).
+                    raise
                 # Malformed, or a located part with no free cell left: skip
                 # it rather than abort the swap, but say so (it used to
                 # vanish silently).
@@ -37634,6 +38708,7 @@ class Match:
             "round_side_order": list(self.round_side_order),
             "suspended_side": jcopy(self.suspended_side),
             "extra_side": self.extra_side,
+            "extra_group": bool(self.extra_group),
             "side_done": list(self.side_done),
             "reaction_stack": jcopy(self.reaction_stack),
             "reaction_queue": jcopy(self.reaction_queue),
@@ -37641,6 +38716,8 @@ class Match:
             "reaction_log": jcopy(self.reaction_log),
             "action_log": jcopy(self.action_log),
             "end_turn_pending": bool(self.end_turn_pending),
+            "round_closing": bool(self.round_closing),
+            "side_auto_end_stalled": self.side_auto_end_stalled,
             "own_turn_at": dict(self.own_turn_at),
             "own_turn_counts": {k: list(v) for k, v in
                                 self.own_turn_counts.items()},
@@ -37687,6 +38764,7 @@ class Match:
             "watchers": copy.deepcopy(self.watchers),
             "watcher_state": copy.deepcopy(self.watcher_state),
             "watcher_cursor": self.watcher_cursor,
+            "lifetime_cursor": self.lifetime_cursor,
             "outcome": copy.deepcopy(self.outcome),
             "team_data": copy.deepcopy(self.team_data),
             "team_passives": {
@@ -37872,6 +38950,7 @@ class Match:
         m.suspended_side = jcopy(ss) if isinstance(ss, dict) else {}
         xs = d.get("extra_side")
         m.extra_side = xs if isinstance(xs, str) else ""
+        m.extra_group = d.get("extra_group") is True and bool(m.extra_side)
         for key in ("side_units", "side_skipped", "round_sides",
                     "round_side_order", "side_done"):
             v = d.get(key)
@@ -37891,6 +38970,10 @@ class Match:
         m.action_log = ([jcopy(r) for r in al if isinstance(r, dict)]
                         if isinstance(al, list) else [])
         m.end_turn_pending = d.get("end_turn_pending") is True
+        m.round_closing = d.get("round_closing") is True
+        st = d.get("side_auto_end_stalled")
+        m.side_auto_end_stalled = (st if isinstance(st, int)
+                                   and not isinstance(st, bool) else None)
         ot = d.get("own_turn_at")
         m.own_turn_at = ({str(k): v for k, v in ot.items()
                           if isinstance(v, int) and not isinstance(v, bool)}
@@ -38003,6 +39086,9 @@ class Match:
             str(k): copy.deepcopy(v) for k, v in raw_ws.items()
             if isinstance(k, str) and isinstance(v, dict)
         } if isinstance(raw_ws, dict) else {}
+        lc = d.get("lifetime_cursor", 0)
+        m.lifetime_cursor = (lc if isinstance(lc, int)
+                             and not isinstance(lc, bool) and lc >= 0 else 0)
         wc = d.get("watcher_cursor", 0)
         m.watcher_cursor = (wc if isinstance(wc, int)
                             and not isinstance(wc, bool) and wc >= 0 else 0)
@@ -40681,6 +41767,7 @@ class Match:
         canon = self.checked_facing(raw, e.facing)
         e.facing = canon
         self._restamp_riders_for(e.id)
+        self._restamp_region_parts(e.id)
         return canon
 
     def checked_facing(self, raw: Any, current: str = "up") -> Direction:
@@ -43987,7 +45074,11 @@ class MatchManager:
         m._rules_stub = False
         if old and not stub and any(
                 old.get(k) != m.rules.get(k) for k in m.rules
-                if k.startswith("turnorder_")):
+                if k.startswith("turnorder_")
+                or k in ("team_turn_order", "turn_mode",
+                         "team_switch_turns")):
+            # L106: team_turn_order and a switch into team mode (grouping
+            # by team) re-sort the order too.
             before = len(m._var_event_warnings)
             m._mark_turn_order_dirty("turn-order rules changed")
             # The deferred note goes on the reply of the edit that made
@@ -44016,6 +45107,18 @@ class MatchManager:
             m.extra_side = ""
             m.round_side_order = (m._side_order() if m._team_turns()
                                   else [])
+        if not m._team_turns() and (m.side_key or m.side_units
+                                    or m.suspended_side or m.extra_side
+                                    or m.side_done):
+            # L105: a match restored from a team-mode state (an undo across
+            # a switch: snapshots carry no rules) keeps no side state under
+            # another mode; an extra side turn read as an extra turn forever.
+            m.side_key = ""
+            m.side_units = []
+            m.side_skipped = []
+            m.side_done = []
+            m.suspended_side = {}
+            m.extra_side = ""
         # Which units of a body hold zone grants changed (#136): they settle
         # now, in every match on the system (a replay of the edit's journal
         # entry settles the same way).

@@ -226,7 +226,9 @@ code. How the harness works (`run_scenarios.py`, scenarios in
   `HARNESS-ALLOWS-ERRORS`; a false `!assert "<formula>"` (`❌ Assertion
   failed`) and a missed `?? <text>` / `?! <text>` reply check (`❌ Expectation
   failed`) ALWAYS (only `HARNESS-ALLOWS-ASSERT-FAIL` opts out, for a scenario
-  demonstrating a failing assert).
+  demonstrating a failing assert); a "Syntax error" line unless the prose
+  carries `HARNESS-ALLOWS-SYNTAX-ERRORS` (a scenario showing a syntax
+  error's wording, 1440).
 - **What it doesn't.** Anything else. A scenario "passes" with a `❌` reply
   that means the opposite of what it should, so new scenarios check their end
   state with `!assert` (see 597-608) and their reply wording with `??` / `?!`
@@ -931,6 +933,11 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
   line n: ...)" for a function), the deepest line of that body in the traceback
   (`_line_note`, `_noted`: added once, so the innermost body's line
   wins); only `(line n)` while formula text is hidden from the caller.
+  A syntax error names its line too, and when a reserved word caused it
+  the word and the way around it (`formula.keyword_hint`,
+  `_syntax_error_text`); `!func` refuses a keyword parameter, and a var
+  path segment that is a keyword (`def`) is stored with a ⚠️ naming
+  `var_get` (L118, 1440).
 
 **One namespace dict.** A formula runs with its namespace as globals AND
 locals (`exec(code, ns)`, `ns["__builtins__"] = {}`), so a lambda body
@@ -1518,8 +1525,12 @@ hardcodes**.
 - **Stores** (#436, user design, 1404): a store name stands where a unit
   id goes in the container helpers (`var_add`, `var_move`, `var_copy`,
   `item_add` / `item_consume`, `var_sum_field`, `var_keys`, `var_sum`,
-  `var_clear`; `!ent var_add|var_move|var_copy|clear_var`, either end of
-  a move or copy): `team:<t>` (team data), `zone:<name>` (a zone's data),
+  `var_clear`, and the single-value readers `var_get`, `var_has`,
+  `var_count`, `var_has_key`, `var_max_key` / `var_min_key`,
+  `var_pick_random` through `formula._other_end`, a corpse's id too, a
+  store's `__clamps` not counted, 1446; `!ent
+  var_add|var_move|var_copy|clear_var`, either end of a move or copy):
+  `team:<t>` (team data), `zone:<name>` (a zone's data),
   `map:<name>` (map vars), `match` (match vars; `match` is a RESERVED_IDS
   entry). Tiles aren't stores. `logic.parse_store_ref`,
   `Match.store_root / store_read / store_write / store_delete` (the
@@ -2042,6 +2053,24 @@ hardcodes**.
   Switching ATB off starts a fresh memory holding the unit whose turn it
   is (user calls, L52, 1147). A saved enum rule value this build lacks is dropped at load
   (`GameSystem.from_dict`, a console note), so the default applies.
+- **A round's opening re-sorts** (L116, user call, 1450): an initiative
+  change before the round's first turn begins (its on_round_start hooks,
+  ticks and schedules: a card deal, a per-round roll) re-sorts at once
+  under `deferred` too (`_mark_turn_order_dirty`: nobody in `round_acted`),
+  and when the start hooks changed the order the round opens at its top
+  (`Match._round_start_resorted`, in the round-1 path, the wrap and team
+  turns, where `round_side_order` is taken again).
+- **Extra turns granted at a round's end** (L122, user call, 1451): the
+  wrap is two halves, `_close_round` (the round-end line, on_round_end,
+  round_end ticks, tile / zone round-end hooks) and `_open_round` (round
+  memory cleared, the round number, reroll, re-sort, on_round_start,
+  scratch reset, ticks, schedules). `!turn next`'s regular advance
+  (`_advance_index(may_close=True)`; team `_start_next_side` on a wrap
+  before any side passed) leaves the round CLOSING when the queue holds
+  extra turns then (`Match.round_closing`, saved, undo state): they run
+  as the old round (`round_number()`, `this_round` unchanged), extra
+  turns they grant too, and the new round opens once the queue drains; a
+  `!turn set` / set_side during them opens it first.
 - **Joining and leaving under `deferred`** (user call, 1038, 1040): a
   structural rebuild mid-round (`_rebuild_turn_order` without `full`:
   spawn, revive, death, removal, transform) only drops the gone and
@@ -2207,8 +2236,10 @@ hardcodes**.
   turn), `round_end_message_format` at each wrap before the on_round_end
   hooks (`logic.round_message_line`; both empty by default).
   `initiative_roll_formula` (expression, self = the unit) gives `!turn roll
-  [selector ...]` (the `!find` grammar, default the turn order; an undo
-  step) its numbers through `Match.roll_initiative`: a result that isn't a
+  [<id> ...] [selector ...]` (unit ids, a unit outside the order
+  included, and the `!find` grammar; default the turn order; an undo
+  step; `!ent add` names `!turn roll <id>` for a unit added without
+  initiative, L117) its numbers through `Match.roll_initiative`: a result that isn't a
   whole number keeps the old value with a ⚠️ tagged as about the unit.
   `initiative_reroll_each_round` rolls every unit in the order before
   round 1 and after each wrap, then re-sorts (`_round_initiative_reroll`).
@@ -2241,7 +2272,19 @@ hardcodes**.
   turn is one turn (`turns_elapsed`, the autosave; `_note_actor` counts
   each unit's own turn). `team_switch_turns` once (a unit takes one side
   turn a round, `round_acted`) / side; `_side_joiners` (from the rebuild)
-  lets a unit joining the acting side act at once; a side emptied in its
+  lets a unit joining the acting side act at once (joiners, user
+  design, 1456: under `side_joiner_turn_start`, off by default, the join
+  runs the side's turn start for it, `_joiner_turn_start`: scratch reset
+  and own_turns count by the rule alone, on_turn_start passives filtered
+  by `Passive.joiners` (`joiners=on|off` on every passive add, `!passive
+  / !gpassive / !team passive / !defpassive joiners`, held records too)
+  else the rule, turn_start ticks via `fire_status_tick(units=,
+  joiner=True)` filtered by a status's `joiner_ticks` else the rule,
+  cooldowns by the rule; `joined_turn` binding from `logic.JOINED_TURN`);
+  under `once` a unit
+  switched away finishes the turn it started with (user call, L100, 1449;
+  `!turn` lists it under the acting side as "finishing this turn, now on
+  <side>"); a side emptied in its
   turn sets `end_turn_pending` (`_leave_turns`). `turn_units()` (fire_status_tick
   targets, side_units()) is the turn's units in every mode.
   `current_entity_id()` is None while a side acts; `this` / `current` /
@@ -2277,9 +2320,65 @@ hardcodes**.
   own-turn check, condition, forbids, actor tags). `side_auto_end`
   (default off): `_settle_end_turn` passes the side (`⏭ side_auto_end:`)
   once `Match.side_all_done` (skipped and marked units count; condition
-  readings capped by the owner limit `done_condition_checks`), chained up
-  to the order's length per command; never during an extra turn or an
-  interruption.
+  readings capped by the owner limit `done_condition_checks`, 200), only
+  after a command that changed the match (a read passes nothing). When
+  every side has been seen done at its start and a round has opened, it
+  stops there with a ⚠️ and records `Match.side_auto_end_stalled` (the
+  turns_elapsed, saved, undo state): later commands pass nothing until a
+  side the turn sits on has a unit that isn't done; a host's `!turn next`
+  moves one side and the stall follows (L107, user call, 1429); never during an extra turn or an interruption. A unit
+  joining the acting side (`_side_joiners`) held by skips_turn is
+  skipped there (L108); a side its units all left ends at the next
+  settle (L100); bare `this` / `current` refuse while a side acts (L104).
+  A done mark refuses typed actions only: a done unit still reacts (user
+  call; a system limits reactions with a condition such as `not
+  unit_done(self)`). Under side_auto_end a done mark also ends an extra
+  turn (its unit done, `_side_auto_end_due`) and an extra side turn (its
+  side all done), passing as `!turn next` would (user call, 1444).
+  Team audit fixes: 1429-1432.
+- **Group extra turns** (#653, user design, 1457-1459): `!turn grant
+  a,b,c [n]` / `!turn grant group:<name>` / `grant_turn(['a', 'b'])` /
+  `grant_turn('group:<name>')` queue ONE extra turn the units share, in
+  every turn mode, run as an extra side turn (`Match.extra_group`, saved,
+  undo state; `_start_side(units=, extra=True)` without moving the
+  regular pointer, `_end_side` clears it). Queue entries
+  `units:<a>,<b>` (`GROUP_TURN_PREFIX`) and `group:<name>`
+  (`GROUP_NAME_PREFIX`, its members when it starts). A group turn holds
+  one team (user call: no mixing): `_group_pieces` splits a grant per
+  team in the order of each team's first unit (`red1,blue1,red2` ->
+  red1 + red2, then blue1); a teamless unit, or a team's only unit at
+  grant, takes a plain extra turn; separate grants stay separate
+  entries. At its start the units still alive are split again (a team
+  changed meanwhile); a unit removed or killed leaves its entries
+  (`_queue_without`, also `clear_extra_turns(eid)`), and an entry left
+  with none is lost with a line (`_leave_turns`); a member leaving mid-
+  turn leaves `side_units`, the last one ends it (end_turn_pending).
+  While one runs, `current_entity_id()` is None, `this` /
+  `current_id()` refuse (`formula._team_side_acts`), `turn_units()` /
+  side_units() name the units, `current_team()` their team,
+  `acts_on_turn` admits any of them, done marks and side_auto_end work
+  (`_side_auto_end_due`), extra-turn rules decide what fires;
+  on_side_start / on_side_end fire per `group_turn_side_hooks` (off) or
+  a passive's `group_turns` (`group_turns=on|off` on every passive add,
+  `!passive / !gpassive / !team passive / !defpassive group_turns`,
+  held records). In team mode it interrupts the side like any extra turn;
+  `_side_joiners` never adds to it. Lines: `group_turn_message_format`;
+  `!turn`, `!turn grant list`, the forecast and `!match info` name the
+  units through the view (`_extra_entry_label`); next_turns /
+  extra_turn_queue() show the raw entries.
+- **Turn reset** (#632, user design, 1454): `!turn reset [quiet]` (an
+  undo step, `_SNAPSHOT_SUBS`) / `turn_reset(quiet=False)` (mutating)
+  through `Match.reset_turns`: the turn under way ends (turn-end effects
+  unless quiet; a side's, a suspended side's, an extra turn's), then
+  round_acted, extra turns, the side state, round_closing,
+  end_turn_pending, the side_auto_end stall and turn_vacated clear, the
+  order re-sorts fully and `round_started` goes False: the match idles
+  as before a first turn (`acts_on_turn` lets every unit act), and the
+  next `!turn next` opens the next round (round_number + 1, user call:
+  it keeps counting; turns_elapsed doesn't move). It emits
+  `turns_reset` (payload round, quiet); under ATB the bars are that
+  handler's (user call), and a reset that changed no unit's charge bar
+  ends with a ⚠️. Refused while a reaction window is open.
 - **`Match.turns_elapsed`**: serialized count of turn boundaries in both
   models (`_begin_turn`); `turns_elapsed()`; the clock for ATB-safe expiry
   (reveals record which clock they used) (566-567).
@@ -2392,7 +2491,8 @@ hardcodes**.
   `STATUS_SUM_LAYERS_KEY` (`__sum_layers`, kept while two or more, or one
   whose level max_level caps; `write_sum_layers`); the instance shows the
   sum of the levels held to max_level (the layers stay whole) and the
-  longest duration. An application without a level adds one at the
+  longest duration; at most the owner limit `status_layer_limit` (500)
+  layers are kept, the oldest dropped (X37). An application without a level adds one at the
   definition's `level` data, else 1 (`_layer_default_level`), without a
   duration as long as the status lasts now; resistance per application
   (`_resistance_applies` answers yes), max_duration per layer at its own
@@ -2456,7 +2556,12 @@ hardcodes**.
   resistance / immunity records, held passives (listed with the reason as
   their problem) and watchers, its actions (`discover_actions`), its aura
   zone, skips_turn, its tick and its look (glyph, colour, overlays,
-  sprite effects). Its duration: `suppressed_countdown` counts / pauses
+  sprite effects), and it counts for no other status (L97, user call,
+  1443): `suspended_by` and `blocked_by` match active statuses only
+  (`_statuses_matching_tokens(active=True)`; a flip re-judges the unit,
+  so chains settle in passes, ZONE_GRANT_PASSES bounding a cycle), and a
+  status that arrives suppressed runs no `removes` (nor later, when it
+  resumes). Its duration: `suppressed_countdown` counts / pauses
   (`status_field`, else `status_default_suppressed_countdown`, counts):
   under counts an automatic duration goes on and a manual one loses 1
   where its tick would have run; under pauses neither moves.
@@ -2955,7 +3060,11 @@ hardcodes**.
   `prompt_choice`; the harness must pre-supply; answers the body never asks
   for are named in a ⚠️, user call). Per attempt the RNG, output
   buffer and summon budget are reset, so side effects before a choice apply
-  once. `cancel` aborts; `action_choice_limit` (394-395).
+  once. `cancel` aborts; `action_choice_limit` (394-395). A top-level
+  action refused (a choice left unanswered, a fail(), an error) puts the
+  RNG back where it stood before (`action._restore_rng`, L121), so the
+  retry sees the same options and rolls; the needs_choice refusal lists
+  the options (1440).
 - **Dice line** (#520, 1231): `roll()` / `roll_dice()` take `label=`
   and note (label, spec, total) in `formula.DICE_LOG`, which `run_action`
   sets to a fresh list per attempt (a choose() replay or a failed attempt
@@ -3123,7 +3232,10 @@ hardcodes**.
   `_query_budget`): the readings of all its `where:` words together, and
   one formula_cell_limit of cells shared by every area builder they call
   (`formula.QUERY_CELL_BUDGET`, charged by `_cell_budget`) and every
-  `sees:` sight line; a runtime error is no match,
+  `sees:` sight line; since X34 the budget covers the whole COMMAND
+  (`_QUERY_COMMAND`, set in `_run_top`: a sweep's or batch's queries
+  share it) plus a work counter `formula.QUERY_WORK` charged by the list
+  budget (1439); a runtime error is no match,
   counted in one ⚠️, and a comparison whose value names a var the units
   hold (`hp<max_hp`) ends with a ⚠️ naming `where:` (`_selector_notes`).
   A `|` inside a `where:` formula is formula text.
@@ -3548,7 +3660,10 @@ hardcodes**.
   passenger is refused; a glued or region part can't move by itself, the
   refusal names its root, `Match.body_root`). `!ent swap` checks the two
   new footprints against each other. The raw `move_to` and spawns are
-  never gated.
+  never gated. A forced move (push, pull: `logic.FORCED_MOVE_KINDS`, read
+  from MOVE_KIND in `move_dirs`) keeps the unit's facing; a walk turns it
+  each step; a formula turns a pushed unit with set_facing (user call,
+  L115, 1445).
 - **Group teleport** (#604, user design, 1360-1363): `!ent tp group:NAME
   <x> <y> [<map>] [near=<r>]` / `group_tp(group, x, y, map=None,
   near=None)` (mutating; returns [id, x, y(, map)] per member) through
@@ -3600,7 +3715,12 @@ hardcodes**.
   part it couldn't make, a clone or copy refuses whole). A clone or copy whose
   root moved lays its located parts (and a copy its snake trail) from
   where the root landed. Replies print where the unit stands (`e.x` /
-  `e.y`), never the typed cell.
+  `e.y`), never the typed cell. A body's located parts are judged with
+  it (`logic.SPAWN_BODY_PARTS`, set by summon_entity / spawn_template:
+  `_body_parts_blocked` / `_body_parts_fit`, so `nearest` finds a spot
+  where the whole body fits, and a Blocked part re-raises from
+  `_apply_statblock_parts`, L96, 1433). A template or clone of a map
+  carrier names the carried maps as left out until #509 (1441).
 - **Facing:** `!ent face <id> <dir|cw|ccw|toward ...>`, `set_facing`,
   `face_toward` all via `set_entity_facing` (`allow_diagonal_facing`;
   re-seats region-slot riders). `facing_toward` is angle-based from the body
@@ -3640,6 +3760,22 @@ hardcodes**.
   the map, free and not blocking `mode`; on another map the located parts
   at their offsets too, as `move_to_map` carries them; a same-map move
   leaves them standing; #540) (1181, 1184-1185).
+  Cones (L114, #639, user calls, 1447, 1453): the cone's source body
+  (`Match.cone_source(mp, x, y, caster)`: the occupant of the origin
+  cell, or `caster=` / `from=<eid>`, its body root and parts on the map,
+  with the root's footprint rectangle) is left out of `cells_in_cone`,
+  `entities_in_cone`, `!map preview cone` and `!reveal_fog cone`, so a
+  multi-tile caster's cone never lists it; `include_origin=True` lists
+  the origin cell and those cells. Bursts and lines keep their source.
+  Shape options (formula keywords; `key=` on both commands, the
+  command's `from=` the caster): `end=round|flat` (a cell within the
+  length by `metric=`, euclidean by default, or at most the length along
+  the centreline: a triangle), `origin=cell|edge` (`formula.
+  cone_edge_origin`: where the centreline from the body's centre leaves
+  the body, snapped to half cells, user call), half_angle; unset, the
+  rules `cone_end`, `cone_half_angle`, `cone_origin` (formula wrapper
+  `_cone_call`, command helper `_cone_cells_cmd`). 5e's cone: flat,
+  26.57, edge. A cell centre is tested (#647 adds exact shares).
   Membership in an area = ANY covered cell. Every area search (burst,
   rect, cone, line, zone, `!find near:` / `within:`) leaves out glued
   parts and riders hidden in a vehicle (`formula._alive_at` /
@@ -4115,7 +4251,16 @@ and carried maps' handling; L71). Message and log conditionals nest
   default) is worked out without the formula engine (`_LIFETIME_FAST`);
   any other reads at most the owner limit `lifetime_formula_checks`
   (2000) zones and tiles per countdown, the rest keeping their count with
-  a ⚠️ (X29: 40,000 tiles took 75 s a round end).
+  a ⚠️ (X29: 40,000 tiles took 75 s a round end); the next countdown
+  starts after the last one read (`Match.lifetime_cursor`, saved, L83),
+  so every lifetime comes round. `expires_when` (#644, user picks,
+  1455; `LIFETIME_WHEN_KEY`, copied in like other data, checked at the
+  write by `checked_lifetime_when`) gives a zone or tile its own clock:
+  the lifetime_when words, and on a zone `owner_turn_start` /
+  `owner_turn_end` (counted when its owner is among `turn_units()`; an
+  owner lost reads the rule's clock). `tick_lifetimes` runs at every
+  time-hook moment while some zone or counting tile holds the field
+  (`_lifetime_clocks_held`).
 - **Zone owners** (#358, 1352): a zone's `owner` (`ZONE_OWNER_KEY`, a
   unit id, saved; `!zone owner <name> [<unit> | -]`, `owner=` on `!zone
   place` / `zone_place` / `zone_spawn`, `zone_set_owner` mutating,
@@ -4195,7 +4340,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   map=)`, `zone_def_of`, `tile_tags`, `tile_has_tag`, `tiles_with_tag`, and
   `tag=` / `definition=` filters on `zones_at`, `entity_zones`,
   `zone_names` (`def` is a Python keyword), `tag=` / `def=` on `!zone
-  list`. `zone_spawn(definition, cells, map=None, name=None)` (mutating)
+  list`; `owner=` on `zone_names`, `zones_at`, `entity_zones` and
+  `zones_with_tag`, `map=` on `zone_names` (#646, 1452). `zone_spawn(definition, cells, map=None, name=None)` (mutating)
   makes a zone of a definition (905, 907).
 - **Auras:** a zone anchored to a unit (`!zone anchor <name> <eid> [radius]
   [metric]`): cells re-stamped around every footprint cell when the anchor
@@ -4204,7 +4350,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   its unit through `_resolve_eid` (tokens, and the channel's view for a
   non-host an override opened it to, 1166). On anchor loss
   `anchored_zone_on_anchor_loss`: delete / freeze / suspend (cells cleared,
-  binding kept, resumes on revive or a part heal). The binding is by id, so
+  binding kept, resumes on revive or a part heal). An aura anchored to a
+  glued part rings the body it sits on, the nearest ancestor that isn't
+  glued (user call, 1442; `_stamp_anchored_zone`), and re-stamps when
+  that body reshapes (`_restamp_region_parts`). The binding is by id, so
   a suspended aura also resumes around a LATER unit that reuses the id
   (left as-is) (388-389, 519-520).
 - **Status auras** (#439, user design, 1408-1409): a status's `aura`
@@ -4228,7 +4377,12 @@ and carried maps' handling; L71). Message and log conditionals nest
   templates and prefabs strip `__aura` (`without_zone_grants`); a prefab
   leaves the aura zones out and carries the zone definitions a carried
   status's aura names (`prefab._aura_definitions`); `!zone copy` drops
-  the mark.
+  the mark. The zone follows its status, so `!zone rename | remove |
+  anchor | unanchor | shift | cell | fill` and the formula twins
+  (`delete_zone`, `zone_add_cell`, ...) refuse it naming the status and
+  its holder (`Match.status_aura_refusal`, L87, user call). On a level
+  entry `aura -` stores None: no aura at that level; `unset aura`
+  deletes the entry's field so the definition's applies (1442).
 - **Status-granting zones** (#136, 961-964): a zone's / definition's
   `grants` (status -> {level, data, linger}; `!zone grant | ungrant |
   grant_condition | grant_bodies`, the same under `!zone def` and `!system
@@ -5620,7 +5774,9 @@ design is `docs/zones_prefabs_design.md` §5-§9) (908-915).
   `part_of`, `mounted_on`, `__follows` and aura anchors are remapped; GM
   vars holding ids stay as written. A zone name clash mints a new name
   (`mint_zone_name`, named in the reply); groups join existing ones;
-  `team=` sets every stamped unit's team.
+  `team=` sets every stamped unit's team. `prefix=` (#646, 1452) names
+  each stamped zone `<prefix>_<saved name>` and refuses the whole stamp
+  when such a name is taken.
 - **Spawning** (`_spawn_units`): parents and vehicles first through
   `Entity.spawn` (on_entity_spawned fires; no tile enter / stop hooks);
   riders spawn mounted, their vehicle ignored for occupancy through the
@@ -5932,8 +6088,17 @@ dump` is the raw data for the GM.
   Both rules are SECRET_RULES: their entries name what is hidden.
   What a private container gives the unit follows
   `private_container_effects` (user call, V17, 1022): `show` (default)
-  lists its actions, modifiers and granted tags with private_var_text in
-  place of the path (and of an action's body), `hide` leaves them out of
+  lists its modifiers and granted tags with private_var_text in place of
+  the path, and its actions as PRIVATE ACTIONS (#648, user call, 1448):
+  an action whose path the reader may not read lists as
+  `private_action_name_text` (`???`) with target, path and tags
+  private_var_text, no description, 🚫 or note, after the readable ones
+  (`_visible_actions(private_too=True)` in `!action list` and the
+  description); named (`!action info`, a player's `!action`, `!find
+  action:`, Tab) it answers as a missing action. A readable action's
+  condition runs in the reader's `private_view` (`_condition_in_view`):
+  failing there on a match holding something private reads "Met now:
+  unknown to this view" and no 🚫. `hide` leaves them out of
   the description, `!action list` / `info`, `!find action:` / `tag:`,
   the tag placeholders, Tab and `!mod show` (gathered and folded in the
   reader's view); helpers `_path_private`, `_effects_hidden`,

@@ -532,6 +532,21 @@ class Snapshot:
         return f"manual '{self.label}' (round {self.round_at_snapshot}{who})"
 
 
+def _state_active_id(state: Dict[str, Any], match: "Match") -> Optional[str]:
+    """The unit whose turn it is in a serialized match state, as
+    Match.current_entity_id reads it on the live match."""
+    xt = state.get("extra_turn")
+    if isinstance(xt, str):
+        return xt or None
+    order = state.get("turn_order") or []
+    if not order or match.rules.get("turn_mode") == "team":
+        return None
+    idx = state.get("active_index")
+    if isinstance(idx, int) and 0 <= idx < len(order):
+        return order[idx]
+    return None
+
+
 @dataclass
 class MatchHistory:
     """The save store for one match.
@@ -613,15 +628,35 @@ class MatchHistory:
         the first one, one every autosave_full_snapshot_interval, a round
         autosave under autosave_round_snapshot_mode `full` and a manual
         save are full states."""
+        turn_index = self._turn_index
+        round_no = match.round_number
+        active_index = match.active_index
+        active_id = match.current_entity_id()
         if state is None:
             state = match.to_dict(include_history=False)
+        elif kind == "command":
+            # L111: a command's snapshot is the state before it; its stamp
+            # (round, pointer, acting unit, the turn counter) is taken from
+            # that state too, so a command that passed the turn isn't
+            # labelled with the turn it led to.
+            try:
+                passed = int(match.turns_elapsed) - int(
+                    state.get("turns_elapsed", match.turns_elapsed))
+            except (TypeError, ValueError):
+                passed = 0
+            turn_index = max(0, self._turn_index - max(0, passed))
+            if isinstance(state.get("round_number"), int):
+                round_no = state["round_number"]
+            if isinstance(state.get("active_index"), int):
+                active_index = state["active_index"]
+            active_id = _state_active_id(state, match)
         snap = self._adopt(Snapshot(
             kind=kind,
             sequence=self._next_seq(),
-            turn_index_at_snapshot=self._turn_index,
-            round_at_snapshot=match.round_number,
-            active_index=match.active_index,
-            active_entity_id=match.current_entity_id(),
+            turn_index_at_snapshot=turn_index,
+            round_at_snapshot=round_no,
+            active_index=active_index,
+            active_entity_id=active_id,
             timestamp=_now_iso(),
             label=label,
             _state=state,

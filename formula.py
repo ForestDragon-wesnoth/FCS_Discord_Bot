@@ -396,7 +396,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import random
 
-from logic import store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
+from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
 
 
 class FormulaError(VTTError):
@@ -442,6 +442,58 @@ def _line_note(exc: BaseException, src: str, filename: str,
     if len(text) > 80:
         text = text[:77] + "..."
     return f" ({where}line {lineno}: `{text}`)"
+
+
+_KEYWORD_DOT_RE = re.compile(r"\.\s*([A-Za-z_]\w*)")
+_KEYWORD_ASSIGN_RE = re.compile(r"^\s*(?:for\s+)?([A-Za-z_]\w*)\s*(?:=(?!=)|\bin\b)")
+_KEYWORD_ARG_RE = re.compile(r"[(,]\s*([A-Za-z_]\w*)\s*=(?!=)")
+
+
+def keyword_hint(text: str) -> str:
+    """L118: the reason a line fails to parse when a Python keyword stands
+    where a name goes (soft keywords such as `match` parse as names), with
+    the way around it; "" when none does."""
+    import keyword as _kw
+    for m_ in _KEYWORD_DOT_RE.finditer(text):
+        w = m_.group(1)
+        if _kw.iskeyword(w):
+            return (f"`{w}` is a reserved word: read it with "
+                    f"`var_get(<unit>, '{w}')` (`get(<dict>, '{w}')` for a "
+                    f"nested key)")
+    for m_ in _KEYWORD_ARG_RE.finditer(text):
+        w = m_.group(1)
+        if _kw.iskeyword(w):
+            return f"`{w}` is a reserved word and can't name an argument"
+    m_ = _KEYWORD_ASSIGN_RE.match(text)
+    if m_ and _kw.iskeyword(m_.group(1)) and m_.group(1) not in (
+            "for", "if", "elif", "while", "return", "not", "else"):
+        return (f"`{m_.group(1)}` is a reserved word: name the variable "
+                f"something else")
+    return ""
+
+
+def _syntax_error_text(e: SyntaxError, src: str) -> str:
+    """L118: a syntax error with its line (as #354 names a runtime error's:
+    only the number while formula text is hidden) and, when a reserved
+    word caused it, the reason."""
+    lines = (src or "").split("\n")
+    lineno = getattr(e, "lineno", None)
+    text = ""
+    if isinstance(lineno, int) and 1 <= lineno <= len(lines):
+        text = lines[lineno - 1]
+    hint = keyword_hint(text) if text else ""
+    out = f"Syntax error: {e.msg}"
+    if text and sum(1 for ln in lines if ln.strip()) >= 2:
+        if FORMULA_TEXT_HIDDEN.get():
+            out += f" (line {lineno})"
+        else:
+            shown = text.strip()
+            if len(shown) > 80:
+                shown = shown[:77] + "..."
+            out += f" (line {lineno}: `{shown}`)"
+    if hint and not FORMULA_TEXT_HIDDEN.get():
+        out += f". {hint}."
+    return out
 
 
 def _noted(err: "FormulaError", note: str) -> "FormulaError":
@@ -1865,6 +1917,13 @@ def _cell_budget(n: int, fname: str, limit: int) -> None:
                 f"query.")
 
 
+# X34: the list values a selector query's `where:` readings may build
+# together ([built, cap]); a reading past it stops the query. None outside
+# a query's reading.
+QUERY_WORK: "contextvars.ContextVar[Optional[List[int]]]" = \
+    contextvars.ContextVar("vtt_query_work", default=None)
+
+
 class QueryBudgetSpent(FormulaError):
     """A selector query spent its shared cell budget: refuses the whole
     query (a `where:` reading's other errors are only a non-match)."""
@@ -2491,25 +2550,71 @@ _DIRECTION_ANGLES: Dict[str, float] = {
 }
 
 
+CONE_ENDS = ("round", "flat")
+CONE_ORIGINS = ("cell", "edge")
+
+
+def cone_edge_origin(rect: Tuple[int, int, int, int],
+                     center: float) -> Tuple[float, float]:
+    """#639: where a cone's centreline, drawn from the centre of the body
+    rectangle `rect` (anchor x, anchor y, width, height) along compass
+    bearing `center`, leaves the body: the cone's origin under
+    origin='edge'. Snapped to half cells (user call: halves only, so a
+    cell's edge midpoint or corner), in cell-centre coordinates."""
+    ax, ay, w, h = rect
+    cx = ax + (w - 1) / 2.0
+    cy = ay + (h - 1) / 2.0
+    rad = math.radians(center)
+    ux, uy = math.sin(rad), -math.cos(rad)
+    ts = []
+    if abs(ux) > 1e-12:
+        ts.append((w / 2.0) / abs(ux))
+    if abs(uy) > 1e-12:
+        ts.append((h / 2.0) / abs(uy))
+    t = min(ts) if ts else 0.0
+    return (round((cx + t * ux) * 2) / 2.0, round((cy + t * uy) * 2) / 2.0)
+
+
 def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
-                   half_angle: Any = 45, *,
-                   limit: int = _DEFAULT_CELL_LIMIT,
-                   bounds: Optional[Tuple[int, int]] = None) -> list:
-    """cells_in_cone(x, y, direction, length, half_angle=45): the cells
-    inside a cone emanating from (x, y).
+                   half_angle: Any = None, include_origin: Any = False,
+                   end: Any = None, origin: Any = None, metric: Any = None,
+                   *, limit: int = _DEFAULT_CELL_LIMIT,
+                   bounds: Optional[Tuple[int, int]] = None,
+                   body: Optional[set] = None,
+                   body_rect: Optional[Tuple[int, int, int, int]] = None,
+                   caster: Any = None) -> list:
+    """cells_in_cone(x, y, direction, length, half_angle=None,
+    include_origin=False, end=None, origin=None, metric=None, caster=None):
+    the cells inside a cone emanating from (x, y). The unit standing on
+    (x, y) (or the unit caster= names) is the cone's source: every cell
+    of its body (parts included) is left out, so a multi-tile caster's
+    cone never lists the caster. include_origin=True lists the origin
+    cell and the source's cells too (a breath that also burns the tile it
+    is breathed from).
 
     direction   a named direction ("up", "up_right", ...) OR a compass
                 angle in degrees (0=up, clockwise) giving the cone's
                 centerline.
-    length      the cone's reach in cells (euclidean). The origin (x,y)
-                itself is NOT included.
-    half_angle  half the cone's angular width in degrees (default 45, so
-                a 90°-wide cone). A cell is in the cone if its angular
-                offset from the centerline is <= half_angle.
+    length      the cone's reach in cells.
+    half_angle  half the cone's angular width in degrees (default the
+                cone_half_angle rule, 45: a 90°-wide cone). A cell is in
+                the cone if its angular offset from the centerline is
+                <= half_angle.
+    end         'round' (a cell within `length` of the origin, by
+                `metric`) or 'flat' (a cell at most `length` along the
+                centerline: a triangle, 5e's cone); default the cone_end
+                rule.
+    origin      'cell' (the centre of (x, y)) or 'edge' (where the
+                centerline from the source body's centre leaves the body,
+                snapped to half cells; a free cell is its own body);
+                default the cone_origin rule.
+    metric      round ends: euclidean (default), square_radius,
+                manhattan.
+    caster      a unit whose body is the cone's source (left out, and the
+                body an edge origin is measured on) in place of the unit
+                standing on (x, y).
 
-    Returns a list of (cx, cy) tuples sorted in (x, y) order. Reuses
-    angle()/distance() internally so the cone respects the same compass
-    conventions as the rest of the engine."""
+    Returns a list of [cx, cy] cells sorted in (x, y) order."""
     cx0 = _coord_int(x, "cells_in_cone", "x")
     cy0 = _coord_int(y, "cells_in_cone", "y")
     if isinstance(direction, str):
@@ -2527,32 +2632,83 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
             f"cells_in_cone(...): direction must be a named direction or "
             f"a number, got {type(direction).__name__}."
         )
-    if isinstance(length, bool) or not isinstance(length, (int, float)):
+    if isinstance(length, bool) or not isinstance(length, (int, float)) \
+            or not math.isfinite(length):
         raise FormulaError(
             f"cells_in_cone(...): length must be a number, got "
             f"{type(length).__name__}."
         )
-    if isinstance(half_angle, bool) or not isinstance(half_angle, (int, float)):
+    if half_angle is None:
+        half_angle = 45
+    if isinstance(half_angle, bool) or not isinstance(half_angle, (int, float)) \
+            or not math.isfinite(half_angle):
         raise FormulaError(
             f"cells_in_cone(...): half_angle must be a number, got "
             f"{type(half_angle).__name__}."
         )
-    li = int(math.floor(length))
-    xs, ys = _clip_range(cx0 - li, cx0 + li, cy0 - li, cy0 + li, bounds)
+    end = "round" if end is None else end
+    if end not in CONE_ENDS:
+        raise FormulaError(f"cells_in_cone(...): end= takes "
+                           f"{' or '.join(CONE_ENDS)}, got {end!r}.")
+    origin = "cell" if origin is None else origin
+    if origin not in CONE_ORIGINS:
+        raise FormulaError(f"cells_in_cone(...): origin= takes "
+                           f"{' or '.join(CONE_ORIGINS)}, got {origin!r}.")
+    metric = "euclidean" if metric is None else metric
+    if not isinstance(metric, str) or metric not in _DISTANCE_MODES:
+        allowed = ", ".join(sorted(set(_DISTANCE_MODES)))
+        raise FormulaError(f"cells_in_cone(...): metric= takes one of "
+                           f"{allowed}, got {metric!r}.")
+    if not isinstance(include_origin, bool):
+        raise FormulaError(
+            "cells_in_cone(...): include_origin must be True or False.")
+    if origin == "edge":
+        ox, oy = cone_edge_origin(body_rect or (cx0, cy0, 1, 1), center)
+    else:
+        ox, oy = float(cx0), float(cy0)
+    rad = math.radians(center)
+    ux, uy = math.sin(rad), -math.cos(rad)
+    reach = int(math.floor(length)) + 1
+    xs, ys = _clip_range(int(math.floor(ox)) - reach,
+                         int(math.ceil(ox)) + reach,
+                         int(math.floor(oy)) - reach,
+                         int(math.ceil(oy)) + reach, bounds)
     _cell_budget(len(xs) * len(ys), "cells_in_cone", limit)
+    eps = 1e-9
     out = []
     for cx in xs:
         for cy in ys:
-            if cx == cx0 and cy == cy0:
-                continue  # exclude the origin
-            if _distance(cx0, cy0, cx, cy, "euclidean_distance") > length:
-                continue
-            a = _angle(cx0, cy0, cx, cy)  # compass degrees, 0=up cw
+            dx, dy = cx - ox, cy - oy
+            if abs(dx) < eps and abs(dy) < eps:
+                continue  # the origin cell itself
+            if end == "flat":
+                if dx * ux + dy * uy > length + eps:
+                    continue
+            else:
+                if metric.startswith("square_radius"):
+                    d = max(abs(dx), abs(dy))
+                elif metric.startswith("manhattan"):
+                    d = abs(dx) + abs(dy)
+                else:
+                    d = math.hypot(dx, dy)
+                if d > length + eps:
+                    continue
+            # Unrounded (L113: a bearing rounded to a whole degree made a
+            # 26.565 deg cone a 3-cell line); a cell on the edge counts.
+            a = math.degrees(math.atan2(dx, -dy)) % 360.0
             diff = abs(a - center) % 360.0
             if diff > 180.0:
                 diff = 360.0 - diff
-            if diff <= half_angle:
+            if diff <= half_angle + eps:
                 out.append((cx, cy))
+    src = set(body or ()) | {(cx0, cy0)}
+    if include_origin:
+        if bounds is not None:
+            w, h = bounds[0], bounds[1]
+            src = {(a, b) for a, b in src if 1 <= a <= w and 1 <= b <= h}
+        out = sorted(set(out) | src)
+    else:
+        out = [c for c in out if c not in src]
     return _drop_voids(out, bounds)
 
 
@@ -4009,7 +4165,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     "actions_used", "actions_used_list", "actions_used_add",
     "actions_used_remove", "count_use",
     "action_get", "action_set", "action_var_path",
-    "end_turn",
+    "end_turn", "turn_reset",
     # A passive's own data (#10).
     "passive_get", "passive_set",
     # The damage pipeline (#25, damage.py): packets through the steps, the
@@ -4161,7 +4317,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "corpse_var_set", "corpse_var_del", "corpse_move",
     # #307 / #22 / #391: the use log, an action's data, the turn pass.
     "actions_used_add", "actions_used_remove", "count_use", "action_set",
-    "end_turn", "passive_set",
+    "end_turn", "turn_reset", "passive_set",
     # The forecasts run the GM's steps (rolled back after), and the step_
     # helpers only work inside a step.
     "deal_damage", "heal", "damage_forecast", "healing_forecast",
@@ -4826,6 +4982,10 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
     # passives, status ticks, tile / zone turn hooks, action bodies); False
     # during a regular turn.
     "extra_turn",
+    # Joiners (team turns): True in what fires for a unit joining the
+    # acting side mid-turn (its on_turn_start passives, status ticks;
+    # side_joiner_turn_start), False otherwise.
+    "joined_turn",
     # Team turns (turn_mode team): the team whose side's turn is under way
     # (None for a teamless unit's side, between sides and outside team
     # mode); on_side_start / on_side_end bind it, every formula reads it.
@@ -4882,15 +5042,37 @@ _ENTITY_TOKEN_NAMES: Tuple[str, ...] = ("self", "this", "current", "parent")
 # Under turn_mode team a whole side acts, so no unit is "the one whose turn
 # it is" (docs/team_turns_design.md §6), as rounds are no concept under ATB.
 _TEAM_THIS_TEXT = (
-    "`{token}` names no unit under turn_mode team: a whole side acts. "
-    "Read side_units() (the units taking the side's turn) or "
-    "current_team(); a unit taking an extra turn is `this` again.")
+    "`{token}` names no unit while a side or a group extra turn acts "
+    "(turn_mode team, #653): several units hold the turn. Read "
+    "side_units() (the units taking it) or current_team(); a unit taking "
+    "an extra turn of its own is `this` again.")
+
+
+class _TeamSideToken:
+    """A bare `this` / `current` while a side acts under turn_mode team:
+    any use of it refuses with the team-mode message (L104)."""
+    __slots__ = ("token",)
+
+    def __init__(self, token: str) -> None:
+        object.__setattr__(self, "token", token)
+
+    def _refuse(self, *a: Any, **k: Any) -> Any:
+        raise FormulaError(_TEAM_THIS_TEXT.format(
+            token=object.__getattribute__(self, "token")))
+
+    __str__ = __repr__ = __format__ = __bool__ = __hash__ = _refuse
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _refuse
+    __add__ = __radd__ = __contains__ = __iter__ = __len__ = _refuse
+
+    def __getattr__(self, name: str) -> Any:
+        self._refuse()
 
 
 def _team_side_acts(match: Any) -> bool:
     """Whether a side holds the turn under turn_mode team (no extra turn)."""
     return (match is not None
-            and getattr(match, "rules", {}).get("turn_mode") == "team"
+            and (getattr(match, "rules", {}).get("turn_mode") == "team"
+                 or bool(getattr(match, "extra_group", False)))
             and getattr(match, "extra_turn", None) is None)
 
 
@@ -6309,6 +6491,48 @@ class FormulaEngine:
                 return None
             gm = _cur_map()
             return (gm.grid_width, gm.grid_height, gm.voids)
+
+        _CONE_ARGS = ("x", "y", "direction", "length", "half_angle",
+                      "include_origin", "end", "origin", "metric")
+
+        def _cone_call(fn: Any, fname: str, a: tuple, k: dict) -> Any:
+            """cells_in_cone / entities_in_cone with the source body
+            (L114: the unit standing on the origin, or caster=; #639) and
+            the rule defaults (cone_half_angle, cone_end, cone_origin)."""
+            if len(a) > len(_CONE_ARGS):
+                raise FormulaError(f"{fname}(...) takes at most "
+                                   f"{len(_CONE_ARGS)} plain arguments.")
+            kw = dict(zip(_CONE_ARGS, a))
+            for n, v in k.items():
+                if n in kw:
+                    raise FormulaError(f"{fname}(...): {n} given twice.")
+                kw[n] = v
+            caster = kw.pop("caster", None)
+            m_ = self._match
+            if m_ is not None:
+                rules = m_.rules
+                for n, rule, dflt in (("half_angle", "cone_half_angle", 45),
+                                      ("end", "cone_end", "round"),
+                                      ("origin", "cone_origin", "cell")):
+                    if kw.get(n) is None:
+                        kw[n] = rules.get(rule, dflt)
+                try:
+                    ox, oy = int(kw.get("x")), int(kw.get("y"))
+                except (TypeError, ValueError):
+                    ox = oy = None
+                if ox is not None:
+                    if caster is not None and not isinstance(caster, str):
+                        raise FormulaError(f"{fname}(...): caster= takes a "
+                                           f"unit id.")
+                    try:
+                        cells, _ids, rect = m_.cone_source(
+                            _cur_map(), ox, oy,
+                            _eid(caster) if caster is not None else None)
+                    except VTTError as ex:
+                        raise FormulaError(f"{fname}(...): caster=: {ex}")
+                    kw["body"] = cells
+                    kw["body_rect"] = rect
+            return fn(**kw)
         # The namespace is the formula's globals AND locals: one dict, so
         # a lambda body (#174) resolves names (`__read`, locals, a !func's
         # parameters) where its formula does; with separate globals a nested
@@ -6321,9 +6545,22 @@ class FormulaEngine:
         built = [0]
         value_cap = size_limit * 10
 
+        qwork = QUERY_WORK.get()
+
+        def _work(n: int) -> None:
+            # X34: a query's readings share one allowance of list values.
+            if qwork is not None:
+                qwork[0] += n
+                if qwork[0] > qwork[1]:
+                    raise QueryBudgetSpent(
+                        f"built more than {qwork[1]} list values over the "
+                        f"query (10 x formula_size_limit for all its "
+                        f"readings together): narrow the query.")
+
         def _charge(v: Any, what: str) -> Any:
             if isinstance(v, list):
                 built[0] += len(v)
+                _work(len(v))
                 if built[0] > value_cap:
                     raise FormulaError(
                         f"{what}(...): this formula built more than "
@@ -6341,6 +6578,7 @@ class FormulaEngine:
                 added = len(b) if isinstance(b, list) else len(r)
                 kept = len(a) if isinstance(a, list) else 0
                 built[0] += added + kept // 100
+                _work(added + kept // 100)
                 if built[0] > value_cap:
                     raise FormulaError(
                         f"+(...): this formula built more than {value_cap} "
@@ -6371,7 +6609,7 @@ class FormulaEngine:
             # y slots and !help function shows its parameters.)
             "cells_in_burst": _wrapping(_cells_in_burst, lambda *a, **k: _cells_in_burst(*a, limit=cell_limit, bounds=_grid(), **k)),
             "cells_in_line": _wrapping(_cells_in_line, lambda *a, **k: _cells_in_line(*a, limit=cell_limit, bounds=_grid(), **k)),
-            "cells_in_cone": _wrapping(_cells_in_cone, lambda *a, **k: _cells_in_cone(*a, limit=cell_limit, bounds=_grid(), **k)),
+            "cells_in_cone": _wrapping(_cells_in_cone, lambda *a, **k: _cone_call(lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(), **k2), "cells_in_cone", a, k)),
             "cells_in_rect": _wrapping(_cells_in_rect, lambda *a, **k: _cells_in_rect(*a, limit=cell_limit, bounds=_grid(), **k)),
             "range": lambda *a: _charge(_range(*a, limit=size_limit),
                                         "range"),
@@ -6403,6 +6641,9 @@ class FormulaEngine:
                 val = (self._match.in_extra_turn()
                        if hasattr(self._match, "in_extra_turn") else
                        getattr(self._match, "extra_turn", None) is not None)
+            if name == "joined_turn" and name not in extras:
+                from logic import JOINED_TURN as _JT
+                val = bool(_JT.get())
             if name == "side_team" and name not in extras \
                     and self._match is not None \
                     and hasattr(self._match, "side_team"):
@@ -6423,6 +6664,11 @@ class FormulaEngine:
         ns["self"]    = ctx.target
         ns["this"]    = ctx.this
         ns["current"] = ctx.this
+        if ctx.this is None and _team_side_acts(self._match):
+            # L104: under team turns a bare `this` / `current` refuses as
+            # `entity[this]` does (it read None, a silent fallback).
+            ns["this"] = _TeamSideToken("this")
+            ns["current"] = _TeamSideToken("current")
 
         # Seeded RNG: when the random_seed rule is non-empty, shadow the
         # global-RNG random_int/random_string with versions bound to a
@@ -8545,6 +8791,31 @@ class FormulaEngine:
                 raise FormulaError(f"{fname}: unknown entity id '{eid}'.")
             return eid, e
 
+        def _other_end(token: Any, fname: str):
+            """(id, end) when `token` names a store (`team:<t>`,
+            `zone:<name>`, `map:<name>`, `match`) or a corpse, for the
+            single-value readers (var_get, var_has, var_count, ...); None
+            for a living unit (their own path). The read goes through
+            _end_read, so a zone store hides what the view's reader may
+            not read."""
+            if parse_store_ref(token) is None:
+                eid = _eid(token)
+                if eid in match.entities or match.find_corpse(eid) is None:
+                    return None
+            return _var_end(token, fname)
+
+        def _other_read(token: Any, path: str, fname: str):
+            """(handled, found, value) for _other_end's ends."""
+            end = _other_end(token, fname)
+            if end is None:
+                return False, False, None
+            found, cur = _end_read(end[0], end[1], path)
+            if _is_store(end[1]) and not path and isinstance(cur, dict) \
+                    and STORE_CLAMPS_KEY in cur:
+                # A store's own clamps are no var of it (as var_keys).
+                cur = {k: v for k, v in cur.items() if k != STORE_CLAMPS_KEY}
+            return True, found, cur
+
         def _walk_vars(e, path: str, *, must_exist: bool):
             """Walk a dotted path into e.vars. Returns the value at the
             leaf when must_exist is True (raises on missing), or
@@ -8596,9 +8867,13 @@ class FormulaEngine:
         def _var_has(eid_t: Any, path: Any) -> bool:
             """var_has(eid, path): True iff the dotted vars path resolves
             on this entity. Off-grid / nested-into-scalar / missing all
-            return False (no raise)."""
+            return False (no raise). `eid` may be a corpse or a store
+            (`team:<t>`, `zone:<name>`, `map:<name>`, `match`)."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_has(eid, path): path must be a non-empty string.")
+            handled, found, _v = _other_read(eid_t, path, "var_has")
+            if handled:
+                return found
             _, e = _resolve_entity(eid_t, "var_has")
             if path.split(".", 1)[0] in RESERVED_VAR_PATHS:
                 # A reserved path always exists at the top and never nests.
@@ -8617,9 +8892,17 @@ class FormulaEngine:
             entity[eid].path. Raises on a missing path UNLESS a `default` is
             supplied, in which case it's returned instead (mirrors corpse_var,
             so `var_get('hero','alarms',0)+1` works — the obvious create-or-read
-            idiom without a var_has guard)."""
+            idiom without a var_has guard). `eid` may be a corpse or a
+            store (`team:<t>`, `zone:<name>`, `map:<name>`, `match`)."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_get(eid, path): path must be a non-empty string.")
+            handled, found, v = _other_read(eid_t, path, "var_get")
+            if handled:
+                if found:
+                    return v
+                if default is not _VAR_GET_MISSING:
+                    return default
+                raise FormulaError(f"`{eid_t}` has no var at '{path}'.")
             _, e = _resolve_entity(eid_t, "var_get")
             if default is not _VAR_GET_MISSING and not _var_has(eid_t, path):
                 return default
@@ -8720,6 +9003,18 @@ class FormulaEngine:
 
         def _end_read(eid: str, e: Any, path: str) -> Tuple[bool, Any]:
             if _is_store(e):
+                reader = _view_reader()
+                if reader is not None and e[0] == "zone":
+                    # V41: a zone store reads as zone_get does (#437),
+                    # without the paths the view's reader may not read.
+                    cur = match.reader_data(
+                        "zone", match.store_root("zone", e[1]), reader,
+                        match.zone_data_team(e[1]))
+                    for k in path.split(".") if path else []:
+                        if not isinstance(cur, dict) or k not in cur:
+                            return False, None
+                        cur = cur[k]
+                    return True, cur
                 return match.store_read(e[0], e[1], path)
             cur: Any = _end_root(eid, e)
             for k in path.split(".") if path else []:
@@ -9185,8 +9480,11 @@ class FormulaEngine:
                     "var_has_key(eid, path, key): key must be a "
                     "non-empty string."
                 )
+            handled, found, cur = _other_read(eid_t, path, "var_has_key")
+            if handled:
+                return found and isinstance(cur, dict) and key in cur
             _, e = _resolve_entity(eid_t, "var_has_key")
-            cur: Any = e.vars
+            cur = e.vars
             if path:
                 for seg in path.split("."):
                     if not isinstance(cur, dict) or seg not in cur:
@@ -9202,13 +9500,17 @@ class FormulaEngine:
             shape valid")."""
             if not isinstance(path, str):
                 raise FormulaError("var_count(eid, path): path must be a string.")
-            _, e = _resolve_entity(eid_t, "var_count")
-            cur: Any = e.vars
-            if path:
-                for seg in path.split("."):
-                    if not isinstance(cur, dict) or seg not in cur:
-                        return 0
-                    cur = cur[seg]
+            handled, found, cur = _other_read(eid_t, path, "var_count")
+            if not handled:
+                _, e = _resolve_entity(eid_t, "var_count")
+                cur = e.vars
+                if path:
+                    for seg in path.split("."):
+                        if not isinstance(cur, dict) or seg not in cur:
+                            return 0
+                        cur = cur[seg]
+            elif not found:
+                return 0
             if not isinstance(cur, dict):
                 return 0
             return len(cur)
@@ -9248,13 +9550,17 @@ class FormulaEngine:
             missing path / non-dict / no numeric children."""
             if not isinstance(path, str):
                 raise FormulaError(f"{fname}(eid, path): path must be a string.")
-            _, e = _resolve_entity(eid_t, fname)
-            cur: Any = e.vars
-            if path:
-                for seg in path.split("."):
-                    if not isinstance(cur, dict) or seg not in cur:
-                        return None
-                    cur = cur[seg]
+            handled, found, cur = _other_read(eid_t, path, fname)
+            if not handled:
+                _, e = _resolve_entity(eid_t, fname)
+                cur = e.vars
+                if path:
+                    for seg in path.split("."):
+                        if not isinstance(cur, dict) or seg not in cur:
+                            return None
+                        cur = cur[seg]
+            elif not found:
+                return None
             if not isinstance(cur, dict):
                 return None
             best_key: Any = None
@@ -9291,13 +9597,17 @@ class FormulaEngine:
             a session is reproducible."""
             if not isinstance(path, str):
                 raise FormulaError("var_pick_random(eid, path): path must be a string.")
-            _, e = _resolve_entity(eid_t, "var_pick_random")
-            cur: Any = e.vars
-            if path:
-                for seg in path.split("."):
-                    if not isinstance(cur, dict) or seg not in cur:
-                        return None
-                    cur = cur[seg]
+            handled, found, cur = _other_read(eid_t, path, "var_pick_random")
+            if not handled:
+                _, e = _resolve_entity(eid_t, "var_pick_random")
+                cur = e.vars
+                if path:
+                    for seg in path.split("."):
+                        if not isinstance(cur, dict) or seg not in cur:
+                            return None
+                        cur = cur[seg]
+            elif not found:
+                return None
             if not isinstance(cur, dict) or not cur:
                 return None
             keys = list(cur.keys())
@@ -9322,6 +9632,11 @@ class FormulaEngine:
             if not isinstance(path, str):
                 raise FormulaError("var_clear(eid, path): path must be a string.")
             eid, e = _var_end(eid_t, "var_clear")
+            if _is_store(e) and path.split(".")[0] == STORE_CLAMPS_KEY \
+                    and e[0] in ("team", "map"):
+                raise FormulaError(
+                    f"var_clear: `{STORE_CLAMPS_KEY}` holds the store's "
+                    f"clamps; edit them with `!clamp`.")
             found, cur = _end_read(eid, e, path)
             if not found:
                 return 0
@@ -10310,15 +10625,17 @@ class FormulaEngine:
 
         def _stamp_prefab(name: Any, x: Any, y: Any, map: Any = None,
                           mode: Any = None, rotate: Any = 0, flip: Any = None,
-                          team: Any = None, confirm: Any = False) -> list:
+                          team: Any = None, confirm: Any = False,
+                          prefix: Any = None) -> list:
             """stamp_prefab(name, x, y, map=None, mode=None, rotate=0,
-            flip=None, team=None, confirm=False): stamp the server's prefab
+            flip=None, team=None, confirm=False, prefix=None): stamp the server's prefab
             `name` (`!prefab save`) with its top-left cell at (x, y), as
             `!prefab stamp` does: mode overlay / keep / replace (default the
             prefab_stamp_mode rule; replace deletes what lies in the
             rectangle and needs confirm=True), rotate 0 / 90 / 180 / 270
-            clockwise, flip 'h' / 'v', team= for every stamped unit.
-            Returns the new top-level unit ids; refused whole when it
+            clockwise, flip 'h' / 'v', team= for every stamped unit,
+            prefix= naming each stamped zone `<prefix>_<saved name>` (a
+            name taken refuses the stamp). Returns the new top-level unit ids; refused whole when it
             can't be done."""
             from prefab import stamp_prefab as _stamp, NeedsConfirm
             ws, key_name, pf = _prefab_get("stamp_prefab", name)
@@ -10326,7 +10643,8 @@ class FormulaEngine:
                 if not isinstance(v, int) or isinstance(v, bool):
                     raise FormulaError(f"stamp_prefab: {what} must be a "
                                        f"whole number.")
-            for v, what in ((mode, "mode"), (flip, "flip"), (team, "team")):
+            for v, what in ((mode, "mode"), (flip, "flip"), (team, "team"),
+                            (prefix, "prefix")):
                 if v is not None and not isinstance(v, str):
                     raise FormulaError(f"stamp_prefab: {what}= must be text.")
             mp = _map_arg(map, "stamp_prefab") if map is not None \
@@ -10334,7 +10652,7 @@ class FormulaEngine:
             try:
                 res = _stamp(ws, match, key_name, pf, x, y, mp,
                              mode=mode, rotate=rotate, flip=flip, team=team,
-                             confirm=bool(confirm))
+                             confirm=bool(confirm), prefix=prefix)
             except NeedsConfirm as ex:
                 raise FormulaError(f"stamp_prefab: {ex} (in a formula: "
                                    f"confirm=True).")
@@ -10928,25 +11246,29 @@ class FormulaEngine:
             return match.has_zone(_zone_name(name, "zone_exists"))
 
         def _zone_filter(names: Any, tag: Any, definition: Any,
-                         fname: str) -> list:
-            """`names` kept when they carry `tag` and are of zone definition
-            `definition` (None = any), the tag= / definition= filters."""
+                         fname: str, owner: Any = None) -> list:
+            """`names` kept when they carry `tag`, are of zone definition
+            `definition` and owned by `owner` (None = any), the tag= /
+            definition= / owner= filters (#646)."""
             if definition is not None and (not isinstance(definition, str)
                                            or not definition):
                 raise FormulaError(f"{fname}(...): definition= takes a "
                                    f"name, got {definition!r}.")
             if tag is not None:
                 tag = _tag_filter_arg(tag, fname)
-            return match.zones_matching(names, tag, definition)
+            if owner is not None:
+                owner = _eid(owner)
+            return match.zones_matching(names, tag, definition, owner)
 
         def _zones_at(x: Any, y: Any, tag: Any = None,
-                      definition: Any = None) -> list:
-            """zones_at(x, y, tag=None, definition=None): list of zone names
-            covering cell (x,y) (sorted; loopable); tag= keeps the zones
-            carrying that tag, definition= those of that zone definition."""
+                      definition: Any = None, owner: Any = None) -> list:
+            """zones_at(x, y, tag=None, definition=None, owner=None): list
+            of zone names covering cell (x,y) (sorted; loopable); tag=
+            keeps the zones carrying that tag, definition= those of that
+            zone definition, owner= those the unit owns (#358)."""
             xi, yi = _zone_xy(x, y, "zones_at")
             return _zone_filter(sorted(_cur_map().zones_at(xi, yi)), tag,
-                                definition, "zones_at")
+                                definition, "zones_at", owner)
 
         def _cell_in_zone(x: Any, y: Any, name: Any) -> bool:
             """cell_in_zone(x, y, name): True iff (x,y) is in the zone."""
@@ -10964,12 +11286,12 @@ class FormulaEngine:
                 zn in match.entity_zones(eid)
 
         def _entity_zones(eid_t: Any, tag: Any = None,
-                          definition: Any = None) -> list:
-            """entity_zones(eid, tag=None, definition=None): zone names the
-            entity currently stands in (sorted; loopable); tag= /
-            definition= filter as in zones_at."""
+                          definition: Any = None, owner: Any = None) -> list:
+            """entity_zones(eid, tag=None, definition=None, owner=None):
+            zone names the entity currently stands in (sorted; loopable);
+            tag= / definition= / owner= filter as in zones_at."""
             return _zone_filter(sorted(match.entity_zones(_eid(eid_t))), tag,
-                                definition, "entity_zones")
+                                definition, "entity_zones", owner)
 
         def _entities_in_zone(name: Any) -> list:
             """entities_in_zone(name): alive entity ids standing in the
@@ -10983,11 +11305,15 @@ class FormulaEngine:
             loop with `for (cx,cy) in zone_cells(name)`)."""
             return match.zone_cell_list(_zone_name(name, "zone_cells"))
 
-        def _zone_names(tag: Any = None, definition: Any = None) -> list:
-            """zone_names(tag=None, definition=None): every zone name
-            (sorted; loopable); tag= / definition= filter as in zones_at."""
-            return _zone_filter(match.zone_names(), tag, definition,
-                                "zone_names")
+        def _zone_names(tag: Any = None, definition: Any = None,
+                        owner: Any = None, map: Any = None) -> list:
+            """zone_names(tag=None, definition=None, owner=None, map=None):
+            every zone name (sorted; loopable), or the zones of the map
+            map= names; tag= / definition= / owner= filter as in
+            zones_at."""
+            names = (match.zone_names() if map is None
+                     else sorted(_map_arg(map, "zone_names").zones))
+            return _zone_filter(names, tag, definition, "zone_names", owner)
 
         def _zone_tags(name: Any) -> list:
             """zone_tags(zone): the zone's tags, its zone definition's then
@@ -11001,14 +11327,17 @@ class FormulaEngine:
             f = _tag_filter_arg(tag, "zone_has_tag")
             return match.zone_has_tag(_zone_name(name, "zone_has_tag"), f)
 
-        def _zones_with_tag(tag: Any, map: Any = None) -> list:
-            """zones_with_tag(filter, map=None): the zones whose tags match
-            the tag filter (sorted; loopable), on every map, or on the map
-            `map=` names."""
+        def _zones_with_tag(tag: Any, map: Any = None,
+                            owner: Any = None) -> list:
+            """zones_with_tag(filter, map=None, owner=None): the zones whose
+            tags match the tag filter (sorted; loopable), on every map, or
+            on the map `map=` names; owner= keeps the zones the unit owns."""
             tag = _tag_filter_arg(tag, "zones_with_tag")
             names = (match.zone_names() if map is None
                      else sorted(_map_arg(map, "zones_with_tag").zones))
-            return match.zones_matching(names, tag)
+            return match.zones_matching(
+                names, tag, None,
+                _eid(owner) if owner is not None else None)
 
         def _zone_def_of(name: Any) -> Any:
             """zone_def_of(zone): the name of the zone definition the zone
@@ -11240,12 +11569,22 @@ class FormulaEngine:
             match.create_zone(zn)
             return True
 
+        def _aura_zone(zn: str, verb: str) -> str:
+            """L87: a status aura's zone follows its status; refuse."""
+            why = match.status_aura_refusal(zn, verb)
+            if why:
+                raise FormulaError(why)
+            return zn
+
         def _delete_zone(name: Any) -> bool:
             """delete_zone(name): remove a zone entirely. Returns True iff
             it existed."""
             zn = _zone_name(name, "delete_zone")
             if not match.has_zone(zn):
                 return False
+            _aura_why = match.status_aura_refusal(zn, "removed")
+            if _aura_why:
+                raise FormulaError(_aura_why)
             match.delete_zone(zn)
             return True
 
@@ -11254,7 +11593,7 @@ class FormulaEngine:
             needed). Returns True iff newly added. Off-grid raises."""
             xi, yi = _zone_xy(x, y, "zone_add_cell")
             try:
-                return match.zone_add_cell(_zone_name(name, "zone_add_cell"), xi, yi)
+                return match.zone_add_cell(_aura_zone(_zone_name(name, "zone_add_cell"), "reshaped"), xi, yi)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -11263,7 +11602,7 @@ class FormulaEngine:
             it was present."""
             xi, yi = _zone_xy(x, y, "zone_remove_cell")
             try:
-                return match.zone_remove_cell(_zone_name(name, "zone_remove_cell"), xi, yi)
+                return match.zone_remove_cell(_aura_zone(_zone_name(name, "zone_remove_cell"), "reshaped"), xi, yi)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -11274,7 +11613,7 @@ class FormulaEngine:
             ax, ay = _zone_xy(x1, y1, "zone_fill")
             bx, by = _zone_xy(x2, y2, "zone_fill")
             try:
-                return match.zone_fill_rect(_zone_name(name, "zone_fill"), ax, ay, bx, by)
+                return match.zone_fill_rect(_aura_zone(_zone_name(name, "zone_fill"), "reshaped"), ax, ay, bx, by)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -11284,7 +11623,7 @@ class FormulaEngine:
             count retained. The 'gas cloud drifts' primitive."""
             ddx, ddy = _zone_xy(dx, dy, "zone_shift")
             try:
-                return match.zone_shift(_zone_name(name, "zone_shift"), ddx, ddy)
+                return match.zone_shift(_aura_zone(_zone_name(name, "zone_shift"), "reshaped"), ddx, ddy)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -11384,7 +11723,7 @@ class FormulaEngine:
                 raise FormulaError("zone_anchor(...): radius must be a number.")
             try:
                 return match.anchor_zone(
-                    _zone_name(name, "zone_anchor"), _eid(eid),
+                    _aura_zone(_zone_name(name, "zone_anchor"), "re-anchored"), _eid(eid),
                     int(radius), str(metric))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
@@ -11394,7 +11733,7 @@ class FormulaEngine:
             current cells as a static zone. Returns True iff it was
             anchored."""
             try:
-                return match.unanchor_zone(_zone_name(name, "zone_unanchor"))
+                return match.unanchor_zone(_aura_zone(_zone_name(name, "zone_unanchor"), "unanchored"))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
 
@@ -11602,7 +11941,9 @@ class FormulaEngine:
         # #55, #392, #393): the twins of their commands. ----
         def _new_passive(fname: str, pid: Any, when: Any, formula: Any,
                          priority: Any, target: Any, scope: Any,
-                         extra_turns: Any, condition: Any = "") -> Any:
+                         extra_turns: Any, condition: Any = "",
+                         joiners: Any = None,
+                         group_turns: Any = None) -> Any:
             from logic import Passive, VTTError as _VE
             if not isinstance(pid, str) or not pid.strip():
                 raise FormulaError(f"{fname}: the passive id is a text.")
@@ -11634,11 +11975,19 @@ class FormulaEngine:
             if extra_turns is not None and not isinstance(extra_turns, bool):
                 raise FormulaError(f"{fname}: extra_turns is True, False "
                                    f"or None.")
+            if joiners is not None and not isinstance(joiners, bool):
+                raise FormulaError(f"{fname}: joiners is True, False or "
+                                   f"None.")
+            if group_turns is not None and not isinstance(group_turns,
+                                                          bool):
+                raise FormulaError(f"{fname}: group_turns is True, False "
+                                   f"or None.")
             try:
                 return Passive(id=pid, when=when.lower(), formula=formula,
                                target="" if target is None else str(target),
                                scope=str(scope), priority=priority,
-                               extra_turns=extra_turns,
+                               extra_turns=extra_turns, joiners=joiners,
+                               group_turns=group_turns,
                                condition=condition.strip())
             except _VE as ex:
                 raise FormulaError(f"{fname}: {ex}")
@@ -11652,10 +12001,11 @@ class FormulaEngine:
         def _passive_add(eid_t: Any, pid: Any, when: Any, formula: Any,
                          priority: Any = 0, target: Any = "",
                          scope: Any = "deep", extra_turns: Any = None,
-                         condition: Any = ""
+                         condition: Any = "", joiners: Any = None,
+                         group_turns: Any = None
                          ) -> bool:
             """passive_add(eid, id, when, formula, priority=0, target='',
-            scope='deep', extra_turns=None, condition=''): give the unit its own passive,
+            scope='deep', extra_turns=None, condition='', joiners=None, group_turns=None): give the unit its own passive,
             as `!passive add` (an ability learned mid-fight). `when` is a
             hook or several joined by commas; `condition` an expression
             read before the formula (false skips the run, #461). Refused
@@ -11663,7 +12013,8 @@ class FormulaEngine:
             True."""
             e = _passive_owner("passive_add", eid_t)
             p = _new_passive("passive_add", pid, when, formula, priority,
-                             target, scope, extra_turns, condition)
+                             target, scope, extra_turns, condition, joiners,
+                             group_turns)
             if p.id in e.passives:
                 raise FormulaError(f"passive_add: `{e.id}` already has a "
                                    f"passive `{p.id}`.")
@@ -11684,14 +12035,16 @@ class FormulaEngine:
         def _gpassive_add(pid: Any, when: Any, formula: Any,
                           priority: Any = 0, target: Any = "",
                           scope: Any = "deep", extra_turns: Any = None,
-                         condition: Any = ""
+                         condition: Any = "", joiners: Any = None,
+                         group_turns: Any = None
                           ) -> bool:
             """gpassive_add(id, when, formula, priority=0, target='',
-            scope='deep', extra_turns=None, condition=''): a global passive, as
+            scope='deep', extra_turns=None, condition='', joiners=None, group_turns=None): a global passive, as
             `!gpassive add` (it fires for every unit). Refused when the
             match has one of that id. Returns True."""
             p = _new_passive("gpassive_add", pid, when, formula, priority,
-                             target, scope, extra_turns, condition)
+                             target, scope, extra_turns, condition, joiners,
+                             group_turns)
             if p.id in match.global_passives:
                 raise FormulaError(f"gpassive_add: the match already has a "
                                    f"global passive `{p.id}`.")
@@ -11716,16 +12069,18 @@ class FormulaEngine:
         def _team_passive_add(team: Any, pid: Any, when: Any, formula: Any,
                               priority: Any = 0, target: Any = "",
                               scope: Any = "deep", extra_turns: Any = None,
-                         condition: Any = ""
+                         condition: Any = "", joiners: Any = None,
+                         group_turns: Any = None
                               ) -> bool:
             """team_passive_add(team, id, when, formula, priority=0,
-            target='', scope='deep', extra_turns=None, condition=''): a passive on every
+            target='', scope='deep', extra_turns=None, condition='', joiners=None, group_turns=None): a passive on every
             unit of `team`, as `!team passive add` (an aura spell buffing a
             side). Refused when the team has one of that id. Returns
             True."""
             t = _team_key("team_passive_add", team)
             p = _new_passive("team_passive_add", pid, when, formula,
-                             priority, target, scope, extra_turns, condition)
+                             priority, target, scope, extra_turns, condition,
+                             joiners, group_turns)
             bucket = match.team_passives.setdefault(t, {})
             if p.id in bucket:
                 raise FormulaError(f"team_passive_add: team `{t}` already "
@@ -12021,9 +12376,18 @@ class FormulaEngine:
             Example, an action granting its target another turn:
             `grant_turn(target)`. Under turn_mode team the extra turn
             interrupts the side turn under way (at the end of the command),
-            and `grant_turn('team:<t>')` gives team t an extra side turn."""
-            if isinstance(eid_t, str) and eid_t.startswith("team:"):
+            and `grant_turn('team:<t>')` gives team t an extra side turn.
+            A list of units, `grant_turn(['a', 'b'])`, or
+            `grant_turn('group:<name>')` gives them ONE extra turn they
+            share, acting in any order (#653), split into one per team.
+            The queue (extra_turn_queue()) names such a turn
+            `units:a,b`."""
+            from logic import GROUP_NAME_PREFIX as _GNP
+            if isinstance(eid_t, str) and eid_t.startswith(("team:", _GNP)):
                 eid = eid_t
+            elif isinstance(eid_t, (list, tuple)):
+                # #653: one extra turn the units share (split by team).
+                eid = [_resolve_entity(u, "grant_turn")[0] for u in eid_t]
             else:
                 eid, _e = _resolve_entity(eid_t, "grant_turn")
             if isinstance(n, bool) or not isinstance(n, int):
@@ -12306,6 +12670,25 @@ class FormulaEngine:
             match.end_turn_pending = True
             return True
         ns["end_turn"] = _end_turn
+
+        def _turn_reset(quiet: Any = False) -> bool:
+            """turn_reset(quiet=False): end the battle's turns, as `!turn
+            reset` (#632): the turn under way ends (its turn-end effects
+            unless quiet=True), who acted this round, queued extra turns,
+            the side state and an end_turn() request are cleared, and the
+            match idles (no turn current, every unit may act) until the
+            next `!turn next` opens a new round; the round number keeps
+            counting. Fires the `turns_reset` event. Refused while a
+            reaction window is open. Returns True."""
+            if not isinstance(quiet, bool):
+                raise FormulaError("turn_reset(quiet=...): quiet is True or "
+                                   "False.")
+            try:
+                match.surface_log(match.reset_turns(quiet=quiet))
+            except VTTError as ex:
+                raise FormulaError(f"turn_reset: {ex}")
+            return True
+        ns["turn_reset"] = _turn_reset
 
         def _passive_where(owner: Any, pid: Any, fn: str):
             """(place, passive id) of the passive `pid` of `owner`: a unit
@@ -13258,12 +13641,23 @@ class FormulaEngine:
             return match.raycast(vid, cx1, cy1, cx2, cy2, _view_map(vid))
 
         def _entities_in_cone(x: Any, y: Any, direction: Any, length: Any,
-                              half_angle: Any = 45) -> list:
-            """entities_in_cone(x, y, direction, length, half_angle=45):
-            alive entity ids inside the cone (see cells_in_cone), sorted
-            by (distance from origin, id)."""
-            cells = set(_cells_in_cone(x, y, direction, length, half_angle,
-                                       limit=cell_limit, bounds=_grid()))
+                              half_angle: Any = None,
+                              include_origin: Any = False, end: Any = None,
+                              origin: Any = None, metric: Any = None,
+                              caster: Any = None) -> list:
+            """entities_in_cone(x, y, direction, length, half_angle=None,
+            include_origin=False, end=None, origin=None, metric=None,
+            caster=None): alive entity ids inside the cone (see
+            cells_in_cone, whose options it takes), sorted by (distance
+            from origin, id). The cone's source body (the unit standing on
+            (x, y), or caster=) is left out unless include_origin=True."""
+            cells = set(_cone_call(
+                lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(),
+                                            **k2),
+                "entities_in_cone",
+                (x, y, direction, length, half_angle, include_origin, end,
+                 origin, metric),
+                {"caster": caster} if caster is not None else {}))
             cx0 = _coord_int(x, "entities_in_cone", "x")
             cy0 = _coord_int(y, "entities_in_cone", "y")
             # Order by NEAREST covered cell to the origin (so a large entity
@@ -14676,7 +15070,7 @@ class FormulaEngine:
         except SyntaxError as e:
             if mode == "eval" and _RETURN_WORD.search(src):
                 raise FormulaError(_RETURN_IN_EXPRESSION)
-            raise FormulaError(f"Syntax error: {e.msg}")
+            raise FormulaError(_syntax_error_text(e, src))
         # In action mode every bare-name Assign target becomes an
         # implicit local; pre-collect them all so the validator allows
         # forward references (e.g. `x = x + 1` at line 1 — Python
@@ -14814,7 +15208,7 @@ class FormulaEngine:
         try:
             full = ast.parse(src, mode="exec")
         except SyntaxError as e:
-            raise FormulaError(f"Syntax error: {e.msg}")
+            raise FormulaError(_syntax_error_text(e, src))
         _refuse_engine_names(full)
 
         known = self._known_funcs()
