@@ -196,6 +196,12 @@ def record_trace(kind: str, who: str, path: str, old: Any = None,
                       "depth": depth})
 
 
+# Joiners (team turns): set while a unit that joined the acting side
+# mid-turn runs the side's turn-start sequence (side_joiner_turn_start,
+# a passive's `joiners`, a status's `joiner_ticks`); the `joined_turn`
+# binding reads it.
+JOINED_TURN: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "JOINED_TURN", default=False)
 # The (unit, status) whose tick formula is running: removing that status
 # from that unit inside its own tick is an expiry (`removed_by` expired).
 STATUS_TICKING: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = (
@@ -8310,6 +8316,25 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "when its unit is granted an extra turn it then can't take."
         ),
     },
+    "side_joiner_turn_start": {
+        "default": False,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Team turns: whether a unit joining the side whose turn is "
+            "under way (a summon or revive on that team, a team change, a "
+            "unit entering the turn order) gets the side's turn start when "
+            "it joins: its turn-scratch reset, the turn counted in "
+            "own_turns, its on_turn_start passives and its turn_start "
+            "status ticks (cooldowns at that phase too). Off by default: "
+            "it acts at once with none of them. A passive's own `joiners` "
+            "setting (`joiners=on|off` when added, `!passive joiners`) and "
+            "a status's `joiner_ticks` (`!status data <name> joiner_ticks "
+            "true`, per level too) override this for that passive or "
+            "status; the scratch reset and the own_turns count follow the "
+            "rule alone. Formulas fired for a joiner read `joined_turn` "
+            "True."
+        ),
+    },
     "extra_turn_schedules": {
         "default": False,
         "schema": {"type": "bool"},
@@ -10518,6 +10543,10 @@ class Passive:
     # Extra turns (#224): whether this passive fires on an extra turn's
     # on_turn_start / on_turn_end. None = the extra_turn_passives rule.
     extra_turns: Optional[bool] = None
+    # Joiners: whether this passive's on_turn_start fires for a unit
+    # joining the acting side mid-turn (team turns). None = the
+    # side_joiner_turn_start rule.
+    joiners: Optional[bool] = None
     # Sprite effects (#624) drawn on every unit this passive is on (a
     # global one: every unit; a team one: the team's) while it is there.
     # A bundle (list or object of named records), None = none.
@@ -10555,6 +10584,8 @@ class Passive:
         if self.extra_turns is not None and \
                 not isinstance(self.extra_turns, bool):
             raise VTTError("Passive extra_turns must be true, false or unset.")
+        if self.joiners is not None and not isinstance(self.joiners, bool):
+            raise VTTError("Passive joiners must be true, false or unset.")
         # One hook or several (#489); stored joined by commas, so the
         # saved shape stays one text.
         self.hooks = tuple(passive_hooks(self.when))
@@ -10620,6 +10651,8 @@ class Passive:
             d["priority"] = self.priority
         if self.extra_turns is not None:
             d["extra_turns"] = self.extra_turns
+        if self.joiners is not None:
+            d["joiners"] = self.joiners
         if self.sprite_effects is not None:
             d["sprite_effects"] = jcopy(self.sprite_effects)
         if not self.enabled:
@@ -10644,6 +10677,8 @@ class Passive:
             priority=d.get("priority", 0),
             extra_turns=(d.get("extra_turns")
                          if isinstance(d.get("extra_turns"), bool) else None),
+            joiners=(d.get("joiners")
+                     if isinstance(d.get("joiners"), bool) else None),
             sprite_effects=jcopy(d.get("sprite_effects")),
             enabled=d.get("enabled", True) is not False,
             condition=(d.get("condition") if isinstance(d.get("condition"),
@@ -12025,7 +12060,7 @@ WATCHERS_KEY = "watchers"
 # passive_sources roots fires as the unit's own passives while it is there.
 PASSIVES_KEY = "passives"
 HELD_PASSIVE_FIELDS = ("when", "formula", "target", "scope", "priority",
-                       "extra_turns", "condition", "enabled")
+                       "extra_turns", "joiners", "condition", "enabled")
 
 
 # The fields that define a match watcher (the rest is its edge state).
@@ -12091,6 +12126,7 @@ def held_passive_spec(pid: str, spec: Any) -> Tuple[Optional["Passive"],
                     scope=spec.get("scope", "deep"),
                     priority=spec.get("priority", 0),
                     extra_turns=spec.get("extra_turns"),
+                    joiners=spec.get("joiners"),
                     enabled=spec.get("enabled", True),
                     condition=spec.get("condition") or "")
     except VTTError as ex:
@@ -12151,6 +12187,8 @@ def held_passive_write_problem(path: str, value: Any, roots: List[str],
                     not isinstance(rec["extra_turns"], bool):
                 return (f"passive `{pid}`: extra_turns must be true or "
                         f"false.")
+            if "joiners" in rec and not isinstance(rec["joiners"], bool):
+                return f"passive `{pid}`: joiners must be true or false."
             if "enabled" in rec and not isinstance(rec["enabled"], bool):
                 return f"passive `{pid}`: enabled must be true or false."
         except VTTError as ex:
@@ -28309,6 +28347,13 @@ class Match:
             # L100: a side emptied by team switches ends its turn by
             # itself, as one emptied by removals does.
             self.end_turn_pending = True
+        joining = bool(self.rules.get("side_joiner_turn_start", False))
+        if joining:
+            for u in joined:
+                if u not in self.entities:
+                    continue
+                if not self.extra_side:
+                    self.surface_log(self._reset_turn_scratch(u))
         for u in joined:
             # L108: a joiner held by a skips_turn status is skipped as the
             # side's own units were at its start.
@@ -28325,6 +28370,54 @@ class Match:
             self.surface_log(self.fire_hook(
                 "on_turn_skipped", target_ids=[u],
                 extras={"skip_status": matched}))
+        if joined:
+            self._joiner_turn_start(joined, joining)
+
+    def _joiner_turn_start(self, joined: List[str], joining: bool) -> None:
+        """The side's turn start for units that joined it mid-turn: under
+        side_joiner_turn_start the turn counts in own_turns; then the
+        on_turn_start passives that fire for joiners (a passive's
+        `joiners`, else the rule; an extra side turn's filter as well) on
+        the joiners not skipped, and the turn_start ticks of the statuses
+        that tick for joiners (a status's `joiner_ticks`, else the rule).
+        `joined_turn` reads True meanwhile."""
+        skipped = set(self.side_skipped)
+        if joining:
+            for u in joined:
+                if u in self.entities:
+                    self.own_turn_at[u] = self.turns_elapsed
+                    self._count_own_turn(u, u not in skipped)
+        rule = joining
+        xf = self._extra_passive_filter() if self.extra_side else None
+
+        def flt(p: "Passive") -> bool:
+            ok = rule if p.joiners is None else p.joiners
+            return bool(ok) and (xf is None or xf(p))
+
+        tok = JOINED_TURN.set(True)
+        try:
+            for u in joined:
+                if u not in self.entities:
+                    continue
+                if u not in skipped:
+                    self.surface_log(self.fire_hook(
+                        "on_turn_start", target_ids=[u],
+                        own_only_targets=self._attached_tick_parts([u]),
+                        passive_filter=flt))
+                if u in self.entities:
+                    self.surface_log(self.fire_status_tick(
+                        "turn_start", units=[u], joiner=True))
+        finally:
+            JOINED_TURN.reset(tok)
+
+    def _ticks_for_joiner(self, inst: Any, sname: str) -> bool:
+        """Whether status `sname` ticks in a joiner's turn start: its
+        `joiner_ticks` (instance, definition, level entries), else the
+        side_joiner_turn_start rule."""
+        v = flag_value(self.status_field(inst, sname, "joiner_ticks"))
+        if v is None:
+            return bool(self.rules.get("side_joiner_turn_start", False))
+        return v
 
     def _attached_tick_parts(self, base_targets: List[str]) -> List[str]:
         """The attached parts that should share the status/turn-passive
@@ -32399,7 +32492,9 @@ class Match:
                   and name in self.entities[to_eid].status)
         return landed, log
 
-    def fire_status_tick(self, when: str) -> List[str]:
+    def fire_status_tick(self, when: str,
+                         units: Optional[List[str]] = None,
+                         joiner: bool = False) -> List[str]:
         """Run each status's tick at the given `when`. A status WITH a
         matching definition runs that definition's `tick` formula when the
         definition's `tick_when` equals `when`; a status with NO definition
@@ -32428,7 +32523,12 @@ class Match:
         """
         # Targeting depends only on `when`: a turn tick hits the entity
         # whose turn it is; a round tick hits everyone in turn order.
-        if when in ("turn_start", "turn_end"):
+        if units is not None:
+            # A joiner's turn start (team turns): its own statuses only.
+            targets = [u for u in units if u in self.entities]
+            if not targets:
+                return []
+        elif when in ("turn_start", "turn_end"):
             # The unit whose turn it is (an extra turn's), or under team
             # turns every unit taking the side's turn.
             targets = self.turn_units()
@@ -32466,7 +32566,8 @@ class Match:
                        if when in ("turn_start", "turn_end") else None)
         jobs: List[Tuple[str, Optional[List[str]]]] = [
             (eid, None) for eid in targets]
-        if source_when is not None and self._source_clock_defined():
+        if source_when is not None and units is None \
+                and self._source_clock_defined():
             order = list(self.turn_order) + [
                 x for x in self.entities if x not in set(self.turn_order)]
             for bid in order:
@@ -32487,6 +32588,9 @@ class Match:
                           else self.status_tick_order(e)):
                 if extra and sname in e.status and \
                         not self._ticks_on_extra_turn(e.status[sname], sname):
+                    continue
+                if joiner and sname in e.status and \
+                        not self._ticks_for_joiner(e.status[sname], sname):
                     continue
                 # A PRIOR status's tick may have killed/removed this entity
                 # (e.g. a lethal DoT). Its remaining statuses must not tick
@@ -32565,6 +32669,8 @@ class Match:
         # phase of their holder's own turn (attached parts on their body's,
         # skipped turns too); an extra turn doesn't count.
         if when in ("turn_start", "turn_end") and not extra \
+                and (not joiner or bool(self.rules.get(
+                    "side_joiner_turn_start", False))) \
                 and self.rules.get("action_cooldown_when",
                                    "turn_end") == when:
             from action import tick_cooldowns

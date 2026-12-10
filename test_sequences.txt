@@ -56802,3 +56802,77 @@ SCENARIO 1455 — Lifetimes on their own clock: expires_when on a zone and a til
 HARNESS-ALLOWS-ERRORS
 
 Expected: The 2x2 mage's wall counts on its owner's turns (owner_turn_end): placed during no turn with 1, it ends as the mage's first turn ends (the gob's turn start doesn't count it), while the fog counts down at every turn end and the tile at every turn start, each on its own clock whatever lifetime_when (round_end) says: the tile is gone at the mage's first turn start, the fog at the second turn end. A wall owned by the gob counts only on the gob's turns (the mage's turn end leaves it). Once the gob is gone (zone_owner_lost clear) the zone has no owner and counts on the lifetime_when rule: round 3's end takes it from 1 to 0. A wall counting on owner_turn_start counts at each of the mage's turn starts. A word expires_when doesn't take is refused, and a tile refuses the owner words.
+
+SCENARIO 1456 — Joiners: a 2×2 unit joining the acting side mid-turn gets the side's turn start under side_joiner_turn_start (scratch reset, own_turns, on_turn_start, turn_start ticks); a passive's `joiners` and a status's `joiner_ticks` override the rule; `joined_turn` (user design)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new jn JN 10 8
+!match use jn
+!system set default turn_mode team
+!system set default team_switch_turns side
+!defvar add starts 0
+!defvar add joins 0
+!defvar add ticks 0
+!defvar add jt false
+!defvar add this_turn {}
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 4 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!gpassive add cnt on_turn_start "entity[self].starts = entity[self].starts + 1"
+!passive add ogre j on_turn_start joiners=on "entity[self].joins = entity[self].joins + 1; entity[self].jt = joined_turn"
+!passive list ogre
+?? joiners on
+!status def burn
+!status tick burn "entity[self].ticks = entity[self].ticks + 1"
+!status when burn turn_start
+!status def chill
+!status tick chill "entity[self].ticks = entity[self].ticks + 10"
+!status when chill turn_start
+!status data chill joiner_ticks false
+!status apply ogre burn
+!status apply ogre chill
+!turn next
+?? It is now **blue**'s turn
+!assert "entity[hero].starts == 1 and entity[ogre].starts == 0 and entity[ogre].ticks == 0"
+!ent set_var ogre this_turn.moved true
+!ent set_var ogre team blue
+!assert "'ogre' in side_units() and entity[ogre].starts == 0 and entity[ogre].joins == 1 and entity[ogre].jt == True"
+!assert "entity[ogre].ticks == 0 and own_turns('ogre') == 0 and entity[ogre].this_turn.moved == True"
+!ent set_var ogre team red
+!assert "'ogre' not in side_units()"
+!system set default side_joiner_turn_start true
+!ent set_var ogre team blue
+!assert "entity[ogre].starts == 1 and entity[ogre].joins == 2 and entity[ogre].ticks == 1"
+!assert "own_turns('ogre') == 1 and keys(entity[ogre].this_turn) == []"
+!assert "joined_turn == False and entity[hero].starts == 1"
+!ent set_var ogre team red
+!passive joiners ogre j off
+?? for joiners: off
+!status data chill joiner_ticks true
+!eval "status_set('ogre', 'chill', 'joiner_ticks', True)"
+!ent set_var ogre team blue
+!assert "entity[ogre].starts == 2 and entity[ogre].joins == 2 and entity[ogre].ticks == 12"
+!passive add ogre k on_turn_start joiners=maybe "x = 1"
+?? takes on, off or default
+!eval "passive_add('ogre', 'q', 'on_turn_start', 'x = 1', joiners='yes')"
+?? joiners is True, False or None
+!system unset default side_joiner_turn_start
+!system unset default team_switch_turns
+!system unset default turn_mode
+HARNESS-ALLOWS-ERRORS
+
+Expected: under team_switch_turns side, blue's turn starts for the hero and the mage (the global counter
+fires for them). The 2×2 ogre switching to blue joins the turn under way;
+with side_joiner_turn_start off it gets nothing of the turn start but what
+opts in: its passive `j` (joiners=on) fires with `joined_turn` True, while
+the global counter, burn's and chill's ticks, the own_turns count and the
+this_turn reset don't happen. Switched back to red it leaves the turn.
+With the rule on, joining again resets this_turn, counts the turn in
+own_turns, fires the global counter and `j`, and ticks burn but not chill
+(`joiner_ticks false`). `joined_turn` reads False outside the join.
+`!passive joiners ... off` and `joiner_ticks true` on chill (its
+definition, and the ogre's instance, which took a copy of the definition's
+data when applied) reverse those two: the next join ticks chill (+10) and burn (+1) and leaves `j` silent.
+A bad `joiners=` word is refused, as is a non-bool in passive_add.

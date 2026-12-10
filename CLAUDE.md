@@ -2272,7 +2272,16 @@ hardcodes**.
   turn is one turn (`turns_elapsed`, the autosave; `_note_actor` counts
   each unit's own turn). `team_switch_turns` once (a unit takes one side
   turn a round, `round_acted`) / side; `_side_joiners` (from the rebuild)
-  lets a unit joining the acting side act at once; under `once` a unit
+  lets a unit joining the acting side act at once (joiners, user
+  design, 1456: under `side_joiner_turn_start`, off by default, the join
+  runs the side's turn start for it, `_joiner_turn_start`: scratch reset
+  and own_turns count by the rule alone, on_turn_start passives filtered
+  by `Passive.joiners` (`joiners=on|off` on every passive add, `!passive
+  / !gpassive / !team passive / !defpassive joiners`, held records too)
+  else the rule, turn_start ticks via `fire_status_tick(units=,
+  joiner=True)` filtered by a status's `joiner_ticks` else the rule,
+  cooldowns by the rule; `joined_turn` binding from `logic.JOINED_TURN`);
+  under `once` a unit
   switched away finishes the turn it started with (user call, L100, 1449;
   `!turn` lists it under the acting side as "finishing this turn, now on
   <side>"); a side emptied in its

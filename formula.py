@@ -4982,6 +4982,10 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
     # passives, status ticks, tile / zone turn hooks, action bodies); False
     # during a regular turn.
     "extra_turn",
+    # Joiners (team turns): True in what fires for a unit joining the
+    # acting side mid-turn (its on_turn_start passives, status ticks;
+    # side_joiner_turn_start), False otherwise.
+    "joined_turn",
     # Team turns (turn_mode team): the team whose side's turn is under way
     # (None for a teamless unit's side, between sides and outside team
     # mode); on_side_start / on_side_end bind it, every formula reads it.
@@ -6635,6 +6639,9 @@ class FormulaEngine:
                 val = (self._match.in_extra_turn()
                        if hasattr(self._match, "in_extra_turn") else
                        getattr(self._match, "extra_turn", None) is not None)
+            if name == "joined_turn" and name not in extras:
+                from logic import JOINED_TURN as _JT
+                val = bool(_JT.get())
             if name == "side_team" and name not in extras \
                     and self._match is not None \
                     and hasattr(self._match, "side_team"):
@@ -11932,7 +11939,8 @@ class FormulaEngine:
         # #55, #392, #393): the twins of their commands. ----
         def _new_passive(fname: str, pid: Any, when: Any, formula: Any,
                          priority: Any, target: Any, scope: Any,
-                         extra_turns: Any, condition: Any = "") -> Any:
+                         extra_turns: Any, condition: Any = "",
+                         joiners: Any = None) -> Any:
             from logic import Passive, VTTError as _VE
             if not isinstance(pid, str) or not pid.strip():
                 raise FormulaError(f"{fname}: the passive id is a text.")
@@ -11964,11 +11972,14 @@ class FormulaEngine:
             if extra_turns is not None and not isinstance(extra_turns, bool):
                 raise FormulaError(f"{fname}: extra_turns is True, False "
                                    f"or None.")
+            if joiners is not None and not isinstance(joiners, bool):
+                raise FormulaError(f"{fname}: joiners is True, False or "
+                                   f"None.")
             try:
                 return Passive(id=pid, when=when.lower(), formula=formula,
                                target="" if target is None else str(target),
                                scope=str(scope), priority=priority,
-                               extra_turns=extra_turns,
+                               extra_turns=extra_turns, joiners=joiners,
                                condition=condition.strip())
             except _VE as ex:
                 raise FormulaError(f"{fname}: {ex}")
@@ -11982,10 +11993,10 @@ class FormulaEngine:
         def _passive_add(eid_t: Any, pid: Any, when: Any, formula: Any,
                          priority: Any = 0, target: Any = "",
                          scope: Any = "deep", extra_turns: Any = None,
-                         condition: Any = ""
+                         condition: Any = "", joiners: Any = None
                          ) -> bool:
             """passive_add(eid, id, when, formula, priority=0, target='',
-            scope='deep', extra_turns=None, condition=''): give the unit its own passive,
+            scope='deep', extra_turns=None, condition='', joiners=None): give the unit its own passive,
             as `!passive add` (an ability learned mid-fight). `when` is a
             hook or several joined by commas; `condition` an expression
             read before the formula (false skips the run, #461). Refused
@@ -11993,7 +12004,7 @@ class FormulaEngine:
             True."""
             e = _passive_owner("passive_add", eid_t)
             p = _new_passive("passive_add", pid, when, formula, priority,
-                             target, scope, extra_turns, condition)
+                             target, scope, extra_turns, condition, joiners)
             if p.id in e.passives:
                 raise FormulaError(f"passive_add: `{e.id}` already has a "
                                    f"passive `{p.id}`.")
@@ -12014,14 +12025,14 @@ class FormulaEngine:
         def _gpassive_add(pid: Any, when: Any, formula: Any,
                           priority: Any = 0, target: Any = "",
                           scope: Any = "deep", extra_turns: Any = None,
-                         condition: Any = ""
+                         condition: Any = "", joiners: Any = None
                           ) -> bool:
             """gpassive_add(id, when, formula, priority=0, target='',
-            scope='deep', extra_turns=None, condition=''): a global passive, as
+            scope='deep', extra_turns=None, condition='', joiners=None): a global passive, as
             `!gpassive add` (it fires for every unit). Refused when the
             match has one of that id. Returns True."""
             p = _new_passive("gpassive_add", pid, when, formula, priority,
-                             target, scope, extra_turns, condition)
+                             target, scope, extra_turns, condition, joiners)
             if p.id in match.global_passives:
                 raise FormulaError(f"gpassive_add: the match already has a "
                                    f"global passive `{p.id}`.")
@@ -12046,16 +12057,17 @@ class FormulaEngine:
         def _team_passive_add(team: Any, pid: Any, when: Any, formula: Any,
                               priority: Any = 0, target: Any = "",
                               scope: Any = "deep", extra_turns: Any = None,
-                         condition: Any = ""
+                         condition: Any = "", joiners: Any = None
                               ) -> bool:
             """team_passive_add(team, id, when, formula, priority=0,
-            target='', scope='deep', extra_turns=None, condition=''): a passive on every
+            target='', scope='deep', extra_turns=None, condition='', joiners=None): a passive on every
             unit of `team`, as `!team passive add` (an aura spell buffing a
             side). Refused when the team has one of that id. Returns
             True."""
             t = _team_key("team_passive_add", team)
             p = _new_passive("team_passive_add", pid, when, formula,
-                             priority, target, scope, extra_turns, condition)
+                             priority, target, scope, extra_turns, condition,
+                             joiners)
             bucket = match.team_passives.setdefault(t, {})
             if p.id in bucket:
                 raise FormulaError(f"team_passive_add: team `{t}` already "
