@@ -42434,7 +42434,7 @@ SCENARIO 1172 — chance, roll_dice, exists and is_alive in an action, a 2x2 uni
 ?? all= must be True or False
 !eval "chance('half')"
 ?? chance(percent): percent must be a number
-!eval "roll_dice('0d6')"
+!eval "roll_dice('2d0')"
 ?? roll_dice(spec)
 !help function roll_dice
 ?? the kept dice of every group
@@ -57187,3 +57187,50 @@ takes text. A table with years formats a year and a day. A table without a
 base unit, or naming a unit twice, is refused; an unknown unit, a negative
 time and a fractional time are refused. format_duration works in a `$()`
 argument (it only reads).
+
+SCENARIO 1463 — Typed modifier stacking: modifier_stack_groups keeps the highest of a bonus type and the lowest of a penalty type, a formula pick, list_mods passing every field and the key, `!mod show` naming what each group left out (#640, user design)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new mg MG 8 6
+!match use mg
+!ent add hero Hero 20 1 1 10
+!ent set_vars hero footprint_w=2 footprint_h=2
+!ent set_vars hero modifiers.ring.stat=ac modifiers.ring.op=add modifiers.ring.value=1 modifiers.ring.tags=deflection modifiers.ring.type=deflection
+!ent set_vars hero modifiers.shield.stat=ac modifiers.shield.op=add modifiers.shield.value=2 modifiers.shield.tags=deflection modifiers.shield.type=deflection
+!ent set_vars hero modifiers.armor.stat=ac modifiers.armor.op=add modifiers.armor.value=3 modifiers.armor.tags=armor
+!ent set_vars hero modifiers.curse.stat=ac modifiers.curse.op=add modifiers.curse.value=-1 modifiers.curse.tags=penalty
+!ent set_vars hero modifiers.hex.stat=ac modifiers.hex.op=add modifiers.hex.value=-3 modifiers.hex.tags=penalty
+!assert "apply_mods('hero', 'ac', 10, ['deflection', 'armor', 'penalty']) == 12"
+!system modgroup set default deflection pick=highest tags=deflection
+?? Stack group `deflection`
+!system modgroup set default penalty pick=lowest tags=penalty
+!assert "apply_mods('hero', 'ac', 10, ['deflection', 'armor', 'penalty']) == 12"
+!mod show hero ac 10 deflection armor penalty
+?? left out: add 1 [modifiers.ring] (group `deflection`, highest)
+?? left out: add -1 [modifiers.curse] (group `penalty`, lowest)
+?? becomes 12
+!assert "len(list_mods('hero', 'ac', ['deflection', 'armor', 'penalty'])) == 5"
+!assert "get(get(list_mods('hero', 'ac', ['deflection', 'armor', 'penalty']), 0), 'type') == 'deflection' and get(get(list_mods('hero', 'ac', ['deflection', 'armor', 'penalty']), 0), 'key') == 'ring' and get(get(list_mods('hero', 'ac', ['deflection', 'armor', 'penalty']), 2), 'key') == 'armor'"
+!system modgroup set default deflection pick="get(stack_candidates[0], 'key')"
+!assert "apply_mods('hero', 'ac', 10, ['deflection', 'armor', 'penalty']) == 11"
+!system modgroup set default deflection pick="0 if stack_base > 100 else 1"
+!assert "apply_mods('hero', 'ac', 10, ['deflection', 'armor', 'penalty']) == 12"
+!system modgroup list default
+?? `deflection`
+!system modgroup set default bad pick=highest tags="a and"
+?? Stack group `bad`
+!system modgroup remove default deflection penalty
+!assert "apply_mods('hero', 'ac', 10, ['deflection', 'armor', 'penalty']) == 12"
+!system modgroup list default
+?? every record stacks
+HARNESS-ALLOWS-ERRORS
+
+Expected: the records' tags gate them as always, so the queries carry
+deflection, armor and penalty. Without groups every record stacks: 10 + 1 + 2 + 3 - 1 - 3 =
+12. A deflection group keeping the highest drops the ring (+1), and a
+penalty group keeping the lowest drops the curse (-1): 10 + 2 + 3 - 3 =
+12 again, and `!mod show` names both left-out records with their group
+and pick. list_mods returns all five records, passing the GM's own `type`
+field through and adding each record's key. A formula pick returning the
+first candidate's key keeps the ring (11); one returning an index keeps
+the shield (12). A group whose tag filter doesn't parse is refused;
+removing the groups stacks everything again.

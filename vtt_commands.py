@@ -548,7 +548,7 @@ def _systems_capability(name: str, sub: str, args: List[str]) -> bool:
             return len(args) < 3 or args[2].lower() != "list"
         if sub in ("alias", "tile", "func", "status", "table", "macro",
                    "zone", "tags", "labels", "defpassive", "defvar",
-                   "clamp"):
+                   "clamp", "modgroup"):
             # !system alias <action> <sys> ...
             return len(args) < 2 or args[1].lower() not in ("list", "info",
                                                             "show")
@@ -3679,7 +3679,7 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
 ] + [("system", (_lib,), 1, {**_REMOVE_ALIAS_MAP, **_DEF_DATA_ALIAS_MAP})
      for _lib in ("alias", "tile", "func", "zone", "status", "watch",
                   "table", "macro", "damage", "healing", "defpassive",
-                  "defvar", "clamp", "labels", "tags")]
+                  "defvar", "clamp", "labels", "tags", "modgroup")]
 
 
 def _canonical_sub(name: str, args: List[str]) -> List[str]:
@@ -14361,6 +14361,8 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await _system_tags(ctx, args, mgr)
     if sub == "labels":
         return await _system_labels(ctx, args, mgr)
+    if sub == "modgroup":
+        return await _system_modgroup(ctx, args, mgr)
     if sub in ("table", "macro"):
         return await _system_text_lib(ctx, args, mgr, sub)
     if sub == "watch":
@@ -15907,6 +15909,94 @@ async def _system_labels(ctx: ReplyContext, args: List[str],
         _system_deleted_line(mgr, s, kind, "label", k) for k in gone))
 
 
+_SYSTEM_MODGROUP_USAGE = (
+    "!system modgroup <list <system> | set <system> <name> "
+    "[pick=<highest|lowest|expr>] [tags=<filter>] [not_tags=<filter>] | "
+    + " | ".join(f"{d} <system> <name ...>" for d in _SYSTEM_LIB_DELETES)
+    + ">")
+
+
+async def _system_modgroup(ctx: ReplyContext, args: List[str],
+                           mgr: MatchManager):
+    """`!system modgroup <list|set|remove> <system> ...` (#640): the
+    modifier_stack_groups rule, entry by entry (a child system's own entries
+    over its parent's)."""
+    from logic import stack_group_problem
+    if await return_help_if_not_enough_args(ctx, args, 3, "system", "modgroup"):
+        return
+    action, sys_name = args[1].lower(), args[2]
+    s = mgr.get_system(sys_name)
+    rule = "modifier_stack_groups"
+    cur = dict(mgr.system_value(s, rule) or {})
+    if action == "list":
+        _check_tail(args, 3, (), "!system modgroup list <system>")
+        if not cur:
+            return await ctx.send(f"System `{sys_name}` has no modifier "
+                                  f"stack groups: every record stacks.")
+        lines = [f"**Modifier stack groups of `{sys_name}`** (picked in "
+                 f"this order):"]
+        for name, spec in cur.items():
+            bits = [f"pick {formula_text(str(spec.get('pick', 'highest')))}"]
+            if spec.get("tags") not in (None, "", []):
+                bits.append(f"tags {spec['tags']}")
+            if spec.get("not_tags") not in (None, "", []):
+                bits.append(f"not_tags {spec['not_tags']}")
+            bad = stack_group_problem(spec)
+            lines.append(f"- `{name}`: " + "; ".join(bits)
+                         + (f" ⚠️ {bad}" if bad else ""))
+        return await ctx.send("\n".join(lines))
+    if await return_help_if_not_enough_args(ctx, args, 4, "system", "modgroup"):
+        return
+    if action == "set":
+        name = args[3]
+        if not re.fullmatch(r"[A-Za-z0-9_\-]+", name):
+            raise VTTError(f"A stack group's name is a word (letters, "
+                           f"digits, `_`, `-`), not `{name}`.")
+        spec = dict(cur.get(name) or {})
+        for tok in args[4:]:
+            key, sep, val = tok.partition("=")
+            if not sep or key not in ("pick", "tags", "not_tags"):
+                raise VTTError(f"`{tok}`: `!system modgroup set` takes "
+                               f"pick=, tags= and not_tags=.")
+            val = normalize_body_source(val).strip() if key == "pick" else val
+            if val in ("", "-"):
+                spec.pop(key, None)
+            else:
+                spec[key] = val
+        spec.setdefault("pick", "highest")
+        bad = stack_group_problem(spec)
+        if bad:
+            raise VTTError(f"Stack group `{name}` {bad}.")
+        cur[name] = spec
+        mgr.system_rule_write(s, rule, cur)
+        refreshed = mgr.refresh_match_rules(sys_name)
+        return await ctx.send(
+            f"Stack group `{name}` on `{sys_name}`: pick "
+            f"{formula_text(spec['pick'])}"
+            + (f", tags {spec['tags']}" if spec.get("tags") else "")
+            + (f", not_tags {spec['not_tags']}" if spec.get("not_tags")
+               else "")
+            + f" [refreshed {refreshed} live "
+            f"match{'es' if refreshed != 1 else ''}].")
+    if action in _SYSTEM_LIB_DELETES:
+        gone = []
+        for raw in args[3:]:
+            if raw not in cur:
+                raise VTTError(f"No stack group `{raw}` on system "
+                               f"`{sys_name}` (`!system modgroup list "
+                               f"{sys_name}`).")
+            gone.append(raw)
+        for k in gone:
+            del cur[k]
+        mgr.system_rule_write(s, rule, cur)
+        refreshed = mgr.refresh_match_rules(sys_name)
+        return await ctx.send(
+            "Removed stack group(s) " + ", ".join(f"`{k}`" for k in gone)
+            + f" from `{sys_name}` [refreshed {refreshed} live "
+            f"match{'es' if refreshed != 1 else ''}].")
+    return await _help_fallback(ctx, ["system", "modgroup"], args[1])
+
+
 async def _system_text_lib(ctx: ReplyContext, args: List[str],
                            mgr: MatchManager, sub: str):
     """`!system table|macro <action> <system> ...` — the tables (`!table`
@@ -16453,6 +16543,22 @@ registry.annotate_sub(
           "active_unit_highlight on) or `corpse` (corpse_sprite_effects: a "
           "corpse drawn with its living sprite). The rule's JSON is "
           "rewritten and the system's matches refresh. `!help effects`."),
+)
+registry.annotate_sub(
+    "system", "modgroup",
+    usage=_SYSTEM_MODGROUP_USAGE,
+    desc=("Typed modifier stacking (#640): the modifier_stack_groups rule. "
+          "`set <sys> <name> pick=highest|lowest|<expr> tags=<filter> "
+          "[not_tags=<filter>]` makes the modifier records whose tags match "
+          "one group, of which apply_mods keeps one: the highest or lowest "
+          "by the result it gives (folded with the base and the records "
+          "in no group), or the one an expression returns (a record, its "
+          "key or its index; `stack_candidates` holds the records, each "
+          "with its `result`, `stack_base` the base). Groups pick in the "
+          "order they were made; a record one leaves out is gone for the "
+          "next. `!mod show <unit> <stat> <base>` lists what each group "
+          "left out. A child system inherits its parent's groups entry by "
+          "entry."),
 )
 registry.annotate_sub(
     "system", "labels",
@@ -34109,6 +34215,21 @@ async def mod_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 lines.append(f"  → base {base:g} becomes {result:g}")
             except VTTError as ex:
                 lines.append(str(ex))
+        if mods and m.modifier_stack_groups():
+            # #640: what each stack group left out of the fold.
+            try:
+                with (m.private_view(VAR_READER.get()) if _effects_hidden(m)
+                      else contextlib.nullcontext()):
+                    _kept, left = m.stack_group_picks(
+                        eid, stat, base if base is not None else 0.0, mods,
+                        {})
+            except VTTError as ex:
+                left = []
+                lines.append(f"⚠️ {ex}")
+            for rec, grp, pick in left:
+                lines.append(f"  left out: {rec['op']} {rec['value']:g} "
+                             f"[{rec.get('source')}] (group `{grp}`, "
+                             f"{pick})")
         unknown = m.unknown_modifier_ops(mods)
         if unknown:
             lines.append(

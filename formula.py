@@ -4988,6 +4988,9 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
     # passives, status ticks, tile / zone turn hooks, action bodies); False
     # during a regular turn.
     "extra_turn",
+    # Typed modifier stacking (#640): a modifier_stack_groups pick formula
+    # reads the group's records (each with its `result`) and the base.
+    "stack_candidates", "stack_base",
     # Joiners (team turns): True in what fires for a unit joining the
     # acting side mid-turn (its on_turn_start passives, status ticks;
     # side_joiner_turn_start), False otherwise.
@@ -13452,15 +13455,22 @@ class FormulaEngine:
                        defender: Any = None, other: Any = None) -> list:
             """list_mods(entity, stat, tags=None, target=None, attacker=None,
             defender=None, other=None): the active modifier records for stat+tags
-            (same filtering as apply_mods), for introspection / breakdowns.
+            (same filtering as apply_mods, before modifier_stack_groups
+            picks), for introspection / breakdowns and a GM's own fold:
+            each record with every field it holds (`type`, ...), op /
+            value (a number) / priority / tags / not_tags resolved, its
+            `source` and its `key` in its bundle (#640).
             Mostly useful at the command layer or via len() ('is any X
             modifier active?')."""
             eid, _e = _resolve_entity(entity_token, "list_mods")
             if not isinstance(stat, str) or not stat:
                 raise FormulaError("list_mods(...): stat must be a non-empty string.")
-            return match.gather_modifiers(
-                eid, stat, _norm_mod_tags(tags, "list_mods"),
-                _mod_context(target, attacker, defender, other))
+            # Every field the record holds, the known ones resolved, plus
+            # its `key` (#640); the engine's own working keys stay out.
+            return [{k: v for k, v in r.items() if not k.startswith("_")}
+                    for r in match.gather_modifiers(
+                        eid, stat, _norm_mod_tags(tags, "list_mods"),
+                        _mod_context(target, attacker, defender, other))]
         ns["list_mods"] = _list_mods
 
         # ---- team-level resources ----

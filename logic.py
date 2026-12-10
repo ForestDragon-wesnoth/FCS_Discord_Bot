@@ -3287,6 +3287,28 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "same text, or a dict) replaces it for that call."
         ),
     },
+    "modifier_stack_groups": {
+        "default": {},
+        "schema": {"type": "dict"},
+        "desc": (
+            "Typed modifier stacking (#640): group name -> {tags, not_tags, "
+            "pick}. A modifier record joins a group when its tags match "
+            "the group's `tags` filter and none of `not_tags`; among a "
+            "group's records apply_mods keeps one: `highest` / `lowest` "
+            "(judged by the result: each folded with the base and the "
+            "records in no group), or an expression returning one of them "
+            "(a record, its key or its index; self = the unit, "
+            "`stack_candidates` the records each with its `result`, "
+            "`stack_base` the base, the call's target / attacker / "
+            "defender / other). Records in no "
+            "group fold as before; groups pick in this rule's order, and a "
+            "record one leaves out is gone for the next. `!mod show` names "
+            "what each group left out. Merged entry by entry down a system "
+            "chain. Edit with `!system modgroup`. 4e: one group per bonus "
+            "type, highest; PF2e: a bonus tag keeping the highest and a "
+            "penalty tag the lowest per type."
+        ),
+    },
     "modifier_stat_caps": {
         "default": "",
         "schema": {"type": "str"},
@@ -8755,6 +8777,36 @@ def _check_stat_caps(key: str, raw: str) -> str:
     return ",".join(out)
 
 
+def stack_group_problem(spec: Any) -> Optional[str]:
+    """Why a modifier_stack_groups entry (#640) can't be used (None = it
+    can): a dict with `pick` (highest, lowest or an expression) and
+    optional `tags` / `not_tags` tag filters."""
+    if not isinstance(spec, dict):
+        return "isn't a {tags, not_tags, pick} dict"
+    bad = [k for k in spec if k not in ("tags", "not_tags", "pick")]
+    if bad:
+        return f"has unknown field(s) {', '.join(map(str, bad))}"
+    pick = spec.get("pick", "highest")
+    if not isinstance(pick, str) or not pick.strip():
+        return "needs a `pick`: highest, lowest or an expression"
+    for k in ("tags", "not_tags"):
+        v = spec.get(k)
+        if v in (None, "", []):
+            continue
+        try:
+            check_tag_filter(v)
+        except VTTError as ex:
+            return f"`{k}`: {str(ex).rstrip('.')}"
+    if pick not in ("highest", "lowest"):
+        from formula import validate_formula, FormulaError
+        try:
+            validate_formula(pick, mode="eval",
+                             known_params=frozenset({"stack_candidates", "stack_base"}))
+        except FormulaError as ex:
+            return f"its pick formula doesn't parse ({ex})"
+    return None
+
+
 TIME_UNITS_MAX = 20
 
 
@@ -13024,6 +13076,7 @@ MERGE_RULES: Dict[str, Optional[str]] = {
     "command_access": None, "default_entity_vars": None,
     "default_map_vars": None, "default_match_vars": None,
     "event_log_format": None, "default_clamps": "path",
+    "modifier_stack_groups": None,
     "default_entity_passives": "id",
 }
 SYSTEM_LIBRARIES: Tuple[str, ...] = ("aliases", "tile_templates",
@@ -23391,15 +23444,144 @@ class Match:
             if not math.isfinite(pri):
                 _note(src, f"priority {pri} isn't a finite number (read as 0)")
                 pri = 0.0
-            out.append({
+            # #640: every field the stored record holds passes through
+            # (a GM's own fold reads `type`), the known ones resolved, plus
+            # the record's key in its bundle.
+            rec_out = {k: jcopy(v) for k, v in m.items()
+                       if isinstance(k, str)}
+            rec_out.update({
                 "op": str(m.get("op", "add")),
                 "value": val,
                 "priority": pri,
                 "tags": self._record_tags_shown(m.get("tags")),
                 "not_tags": sorted(notg),
                 "source": src,
+                "key": str(src).rsplit(".", 1)[-1],
             })
+            rec_out["_raw_tags"] = sorted(self._modifier_tagset(m.get("tags")))
+            out.append(rec_out)
         return out
+
+    def modifier_stack_groups(self) -> List[Tuple[str, Dict[str, Any]]]:
+        """The modifier_stack_groups rule (#640) as [(name, spec)] in the
+        rule's order; a spec that can't be read is left out."""
+        raw = self.rules.get("modifier_stack_groups") or {}
+        out: List[Tuple[str, Dict[str, Any]]] = []
+        if isinstance(raw, dict):
+            for name, spec in raw.items():
+                if isinstance(spec, dict) and not stack_group_problem(spec):
+                    out.append((str(name), spec))
+        return out
+
+    def stack_group_picks(self, eid: str, stat: str, base: float,
+                          mods: List[dict],
+                          context: Optional[Dict[str, Any]] = None
+                          ) -> Tuple[List[dict], List[Tuple[dict, str, str]]]:
+        """Typed stacking (#640): (the records kept, [(record left out,
+        group, pick)]). A record joins a group when its tags match the
+        group's `tags` filter (and none of `not_tags`); groups pick in the
+        rule's order, each keeping one of its records: `highest` /
+        `lowest` judged by the result (each candidate folded with the base
+        and the records in no group), or an expression returning one of
+        them (self = the owner, `stack_candidates` the records with their
+        `result`, `stack_base`, the call's roles bound). A record one group
+        leaves out is gone for the next."""
+        groups = self.modifier_stack_groups()
+        if not groups or len(mods) < 2:
+            return list(mods), []
+
+        def joins(m: dict, spec: Dict[str, Any]) -> bool:
+            tags = m.get("_raw_tags") or []
+            try:
+                if spec.get("tags") not in (None, "", []) and \
+                        not tag_filter_matches(tags, spec.get("tags")):
+                    return False
+                if spec.get("not_tags") not in (None, "", []) and \
+                        tag_filter_matches(tags, spec.get("not_tags")):
+                    return False
+            except VTTError:
+                return False
+            return True
+
+        in_any = {id(m) for m in mods for _n, sp in groups if joins(m, sp)}
+        ungrouped = [m for m in mods if id(m) not in in_any]
+        remaining = list(mods)
+        left: List[Tuple[dict, str, str]] = []
+        for name, spec in groups:
+            members = [m for m in remaining if joins(m, spec)]
+            if len(members) < 2:
+                continue
+            pick = str(spec.get("pick", "highest"))
+            results = [self._fold_modifier_list(base, ungrouped + [m])
+                       for m in members]
+            if pick in ("highest", "lowest"):
+                best = (max if pick == "highest" else min)(range(len(members)),
+                                                            key=lambda i: results[i])
+                keep = members[best]
+            else:
+                keep = self._stack_pick_formula(eid, pick, members, results,
+                                                base, context, name)
+            for m in members:
+                if m is not keep:
+                    left.append((m, name, pick if pick in ("highest", "lowest")
+                                 else "formula"))
+            gone = {id(m) for m in members if m is not keep}
+            remaining = [m for m in remaining if id(m) not in gone]
+        return remaining, left
+
+    def _stack_pick_formula(self, eid: str, pick: str, members: List[dict],
+                            results: List[float], base: float,
+                            context: Optional[Dict[str, Any]],
+                            group: str) -> dict:
+        from formula import FormulaEngine, EvalCtx, FormulaError
+        cands = []
+        for m, r in zip(members, results):
+            c = {k: v for k, v in m.items() if not k.startswith("_")}
+            c["result"] = r
+            cands.append(c)
+        extras = dict(context or {})
+        extras.update({"stack_candidates": cands, "stack_base": base})
+        try:
+            got = FormulaEngine(self).eval_expression(
+                pick, EvalCtx(this=self.current_entity_id(), target=eid,
+                              extras=extras))
+        except FormulaError as ex:
+            raise VTTError(f"modifier_stack_groups `{group}`: the pick "
+                           f"formula failed ({formula_text(str(ex))}).")
+        if isinstance(got, int) and not isinstance(got, bool) \
+                and 0 <= got < len(members):
+            return members[got]
+        for m, c in zip(members, cands):
+            if isinstance(got, dict) and got.get("source") == c["source"] \
+                    and got.get("key") == c["key"]:
+                return m
+            if isinstance(got, str) and got in (c["key"], c["source"]):
+                return m
+        raise VTTError(f"modifier_stack_groups `{group}`: the pick formula "
+                       f"gave {got!r}, not one of the candidates (a record, "
+                       f"its key or its index).")
+
+    def _fold_modifier_list(self, base: float, mods: List[dict]) -> float:
+        """The fold of apply_modifiers over `mods`, without the stat cap."""
+        running = float(base)
+        if not mods:
+            return running
+        offsets = self._modifier_op_offsets()
+        order = [t.strip() for t in
+                 str(self.rules.get("modifier_op_order", "")).split(",")
+                 if t.strip()]
+
+        def order_key(op: str) -> int:
+            return order.index(op) if op in order else len(order)
+
+        effs = [(m, m["priority"] + offsets.get(m["op"], 0.0)) for m in mods]
+        for tier in sorted({e_ for _m, e_ in effs}, reverse=True):
+            tier_mods = [m for m, e_ in effs if e_ == tier]
+            for op in sorted(dict.fromkeys(m["op"] for m in tier_mods),
+                             key=order_key):
+                vals = [m["value"] for m in tier_mods if m["op"] == op]
+                running = self._apply_modifier_op(running, op, vals)
+        return running
 
     def _modifier_op_offsets(self) -> Dict[str, float]:
         offsets: Dict[str, float] = {}
@@ -23462,24 +23644,12 @@ class Match:
         mods = self.gather_modifiers(eid, stat, tags, context)
         if not mods:
             return self._apply_stat_cap(stat, running)
-        offsets = self._modifier_op_offsets()
-        order = [t.strip() for t in
-                 str(self.rules.get("modifier_op_order", "")).split(",") if t.strip()]
-
-        def order_key(op: str) -> int:
-            return order.index(op) if op in order else len(order)
-
-        for m in mods:
-            m["_eff"] = m["priority"] + offsets.get(m["op"], 0.0)
-        # Higher priority folds first (the engine-wide priority rule).
-        for tier in sorted({m["_eff"] for m in mods}, reverse=True):
-            tier_mods = [m for m in mods if m["_eff"] == tier]
-            # Unlisted ops go last in source order (the rule's promise); a
-            # set here folded them in the process's hash order.
-            for op in sorted(dict.fromkeys(m["op"] for m in tier_mods),
-                             key=order_key):
-                vals = [m["value"] for m in tier_mods if m["op"] == op]
-                running = self._apply_modifier_op(running, op, vals)
+        # Typed stacking (#640): each group keeps one of its records.
+        mods, _left = self.stack_group_picks(eid, stat, running, mods,
+                                             context)
+        # Higher priority folds first (the engine-wide priority rule);
+        # unlisted ops go last in source order.
+        running = self._fold_modifier_list(running, mods)
         result = self._apply_stat_cap(stat, running)
         if not math.isfinite(result):
             # Stacked more% / huge values overflow a float: refused, since
