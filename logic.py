@@ -1085,6 +1085,9 @@ UNIT_TILE_HOOKS = {"on_enter": "on_tile_entered", "on_exit": "on_tile_exited",
 # reads `push`.
 MOVE_KIND: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
     "vtt_move_kind", default=None)
+# The kinds that move a unit by force: its facing stays as it was (user
+# call, L115); only a unit moving itself turns with its steps.
+FORCED_MOVE_KINDS = frozenset({"push", "pull"})
 
 
 def _move_kind(kind: str):
@@ -4980,6 +4983,15 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": ("What a placeholder (the short card, roster lines, the "
                  "description's formats) prints for a private var its "
                  "reader may not see."),
+    },
+    "private_action_name_text": {
+        "default": "???",
+        "schema": {"type": "str"},
+        "desc": ("The name a private action (#648: one whose path its "
+                 "reader may not read, under private_container_effects "
+                 "show) is listed under in `!action list` and the "
+                 "description; its target type, tags and path print as "
+                 "private_var_text. Typed, it answers as a missing action."),
     },
     "private_var_host_reminder": {
         "default": True,
@@ -14329,6 +14341,10 @@ class Entity:
         log: List[str] = []
         origin_x, origin_y = self.x, self.y
         placed = (self.map, self.x, self.y)
+        # A forced move (a push or a pull) keeps the unit's facing: only a
+        # unit moving itself turns with its steps (user call, L115). A
+        # formula that wants the pushed unit turned calls set_facing.
+        turns = MOVE_KIND.get() not in FORCED_MOVE_KINDS
         for nx, ny, step_facing in step_path:
             # A hook on an earlier step (a lethal tile/zone, a passive) may
             # have removed the mover: stop. Walking on would move a detached
@@ -14351,7 +14367,8 @@ class Entity:
                 # zones it fully leaves.
                 log.extend(m.fire_footprint_tile_exit(self.id, old_cells, new_cells))
                 log.extend(m.fire_footprint_zone_exit(self.id, old_cells, new_cells))
-            self.facing = step_facing
+            if turns:
+                self.facing = step_facing
             self.move_to(nx, ny)
             placed = (self.map, nx, ny)
             if fire_hooks:
@@ -20104,6 +20121,27 @@ class Match:
         return mp, renamed
 
     # ---- nested maps (map vehicles, `!map attach`) ------------------------
+    def cone_source_cells(self, mp: Optional["Map"], x: int, y: int
+                          ) -> Tuple[set, set]:
+        """(cells, ids) of the body standing on (x, y) of `mp`: the unit
+        covering the cell (cell_occupant), its body root and every part
+        of that body on the map. A cone from the cell leaves these out
+        (L114, user call); ((), ()) on a free cell."""
+        mp = mp or self.get_map()
+        occ = self.cell_occupant(x, y, mp=mp)
+        if occ is None:
+            return set(), set()
+        root = self.body_root(self.entities[occ])
+        units = [root] + self.entity_part_subtree(root.id)
+        cells: set = set()
+        ids: set = set()
+        for u in units:
+            if u.map != mp.name:
+                continue
+            ids.add(u.id)
+            cells.update((int(c[0]), int(c[1])) for c in self.entity_cells(u))
+        return cells, ids
+
     def body_root(self, e: "Entity") -> "Entity":
         """The root body `e` belongs to (itself when not a part); a walk
         that remembers the units it passed, so a part loop ends."""

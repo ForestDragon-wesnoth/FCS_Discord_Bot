@@ -4706,12 +4706,20 @@ def _private_text(m: Match) -> str:
     return str(m.rules.get("private_var_text", "?"))
 
 
-def _visible_actions(m: Match, e: Entity,
-                     pov: Optional[str]) -> Dict[str, List[Any]]:
+def _private_action_name(m: Match) -> str:
+    return str(m.rules.get("private_action_name_text", "???"))
+
+
+def _visible_actions(m: Match, e: Entity, pov: Optional[str], *,
+                     private_too: bool = False) -> Dict[str, List[Any]]:
     """The actions of `e` (its own, without a seat's) a viewer on `pov`
     may see, as discover_actions gives them: under a disguise the decoy
     actions in its `vars`, else those entity_description_action_visibility
-    lets the view see (every one without a team view)."""
+    lets the view see (every one without a team view). The actions whose
+    path the command's reader may not read (#648) only with `private_too`
+    (the listings, which show them as private_action_name_text) and never
+    under private_container_effects hide: a lookup by name, `!find
+    action:` and Tab answer them as missing."""
     from types import SimpleNamespace
     from action import discover_actions
     dis = m._effective_disguise(e, pov) if pov is not None else None
@@ -4726,7 +4734,8 @@ def _visible_actions(m: Match, e: Entity,
     droot = src.vars if dis is not None else None
     for name, acts in discover_actions(src, m.rules).items():
         keep = [a for a in acts if m.action_visible(e, a.full_path, pov)
-                and not (hide and _path_private(m, e, a.full_path, droot))]
+                and not ((hide or not private_too)
+                         and _path_private(m, e, a.full_path, droot))]
         if keep:
             out[name] = keep
     return out
@@ -4740,7 +4749,7 @@ def _description_actions(m: Match, e: Entity, pov: Optional[str],
     from action import discover_mount_actions
     fmt = _description_rule(m, "entity_description_action_format")
     rows: List[Tuple[Any, Optional[Entity], str]] = []
-    found = _visible_actions(m, e, pov)
+    found = _visible_actions(m, e, pov, private_too=True)
     for name in sorted(found):
         for act in found[name]:
             rows.append((act, None if dis is not None else e, ""))
@@ -4752,6 +4761,7 @@ def _description_actions(m: Match, e: Entity, pov: Optional[str],
                 for act in acts:
                     rows.append((act, veh, e.mounted_on or ""))
     lines = []
+    hidden_lines = []
     droot = (dis.get("vars") if dis is not None
              and isinstance(dis.get("vars"), dict) else None)
     for act, holder, via in rows:
@@ -4761,6 +4771,15 @@ def _description_actions(m: Match, e: Entity, pov: Optional[str],
                                 None if via else droot)
         if private and via and _effects_hidden(m):
             continue
+        if private:
+            # A private action (#648): listed, everything about it hidden,
+            # after the others (its place in name order would tell its name).
+            q = _private_text(m)
+            hidden_lines.append(_render_template(fmt, {
+                "name": _private_action_name(m), "target": q,
+                "description": "", "tags": q, "path": q, "forbidden": "",
+                "via": via}))
+            continue
         forbid = (_action_forbid_note(m, e.id, act, via or None)
                   if holder is not None else "")
         actx = {
@@ -4768,12 +4787,12 @@ def _description_actions(m: Match, e: Entity, pov: Optional[str],
             "target": "" if act.target_type == "none" else act.target_type,
             "description": act.description,
             "tags": ", ".join(act.tags),
-            "path": _private_text(m) if private else act.full_path,
+            "path": act.full_path,
             "forbidden": forbid,
             "via": via,
         }
         lines.append(_render_template(fmt, actx))
-    return lines
+    return lines + hidden_lines
 
 
 def _description_statuses(m: Match, status: Dict[str, Any]) -> List[str]:
@@ -20600,8 +20619,11 @@ def _preview_cells(ctx, m, toks: List[str],
         length = _preview_num(toks, i + 1, "the length")
         half = _preview_num(toks, i + 2, "the half-angle") if i + 2 < len(toks) else 45
         done(i, i + 3)
+        # The unit on the origin and its body stay out, as cells_in_cone
+        # leaves them (L114).
         cells = _cells_in_cone(x, y, direction, length, half, limit=limit,
-                               bounds=bounds)
+                               bounds=bounds,
+                               body=m.cone_source_cells(mp, x, y)[0])
         desc = f"cone {toks[i]} length {length} from ({x},{y})"
     elif shape == "line":
         x1, y1, i = _preview_point(ctx, m, toks, 1, "the start", mp)
@@ -38268,7 +38290,7 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
         pov is not None and m.body_team(actor) != str(pov)
         and str(m.rules.get("entity_description_action_visibility",
                             "all")) != "all")
-    actions = _visible_actions(m, actor, pov)
+    actions = _visible_actions(m, actor, pov, private_too=True)
     mount_actions: Dict[str, List[Any]] = {}
     if actor.is_mounted and not disguised:
         veh = m.entities.get(actor.mounted_on or "")
@@ -38303,11 +38325,18 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
     # The list notes (W23): never on a disguised unit, to other teams'
     # views per action_list_note_visibility.
     notes_shown = not disguised and _action_note_shown(m, actor, pov)
+    # A private action (#648): its name private_action_name_text, every
+    # detail private_var_text, no 🚫 and no note (its condition isn't run
+    # for this reader), listed after the rest.
+    q = _private_text(m)
+    hidden_row = f"- `{_private_action_name(m)}` (target: `{q}`, at `{q}`, tags: {q})"
+    hidden_rows: List[str] = []
     for name in sorted(actions.keys()):
         for act in actions[name]:
             container = act.container_path or "(entity root)"
             if _path_private(m, actor, act.full_path, dvars):
-                container = _private_text(m)
+                hidden_rows.append(hidden_row)
+                continue
             desc = f" — {act.description}" if act.description else ""
             tags = f", tags: {', '.join(act.tags)}" if act.tags else ""
             forbid = "" if disguised else _action_forbid_note(m, actor_id,
@@ -38334,9 +38363,11 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                     _action_forbid_note(m, actor_id, act, actor.mounted_on),
                     _action_condition_note(m, actor_id, act,
                                            actor.mounted_on)) if x)
-                where = (_private_text(m) if _path_private(
-                    m, m.entities.get(actor.mounted_on or ""),
-                    act.full_path) else act.full_path)
+                if _path_private(m, m.entities.get(actor.mounted_on or ""),
+                                 act.full_path):
+                    hidden_rows.append(hidden_row)
+                    continue
+                where = act.full_path
                 note = (_action_list_note(m, actor_id, act, actor.mounted_on)
                         if notes_shown else "")
                 lines.append(
@@ -38345,7 +38376,7 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                     + (f" {note}" if note else "")
                     + (f" 🚫 {forbid}" if forbid else "")
                 )
-    await ctx.send("\n".join(lines + notes))
+    await ctx.send("\n".join(lines + hidden_rows + notes))
 
 
 def _textless_bodies(vars_: Any, at: str = "") -> List[Tuple[str, Any]]:
@@ -39049,12 +39080,35 @@ def _action_condition_note(m: Match, actor_id: str, act: Any,
         return ""
     from action import action_condition_ok, action_condition_text
     eff, act, extra = _action_eval_actor(m, actor_id, act, vehicle)
-    ok, err = action_condition_ok(act, eff, m, extra=extra)
+    ok, err = _condition_in_view(m, act, eff, extra)
     if ok:
         return ""
     if err:
-        return "its condition failed"
+        # Under a reader on a match holding something private, a failure
+        # may be a var the view can't read: no mark (#648; `!action info`
+        # says "unknown to this view").
+        return "" if _condition_unknown(m) else "its condition failed"
     return action_condition_text(act, eff, m)
+
+
+def _condition_unknown(m: Match) -> bool:
+    """Whether a condition that failed in the reader's view reads as
+    unknown (#648): a reader, on a match holding something private."""
+    return VAR_READER.get() is not None and _match_has_private(m)
+
+
+def _condition_in_view(m: Match, act: Any, eff: str,
+                       extra: Optional[Dict[str, Any]] = None
+                       ) -> Tuple[bool, Optional[str]]:
+    """action_condition_ok read as the command's reader may (#648): in its
+    private_view, so a condition reading a private var fails instead of
+    answering from what the view hides."""
+    from action import action_condition_ok
+    reader = VAR_READER.get()
+    view = (m.private_view(reader) if reader is not None
+            else contextlib.nullcontext())
+    with view:
+        return action_condition_ok(act, eff, m, extra=extra)
 
 
 def _action_note_shown(m: Match, e: Entity, pov: Optional[str]) -> bool:
@@ -39175,11 +39229,12 @@ async def _action_info(
             if act.condition_message:
                 lines.append(f"Refusal:     {act.condition_message}")
         else:
-            ok, err = action_condition_ok(act, actor_id, m)
+            ok, err = _condition_in_view(m, act, actor_id)
             lines.append("Refusal:     "
                          + action_condition_text(act, actor_id, m))
             lines.append("Met now:     " + (
                 "yes" if ok else "no" if not err
+                else "unknown to this view" if _condition_unknown(m)
                 else "its condition failed" + (
                     f" ({formula_text(err)})"
                     if VAR_READER.get() is None else "")))
@@ -39309,6 +39364,18 @@ async def _run_action_dispatch_impl(
             for act in acts:
                 actions.setdefault(name, []).append(act)
                 mount_paths[act.full_path] = actor.mounted_on
+    # A player can't name an action whose path it may not read (#648): it
+    # answers as a missing one, as `!action info` and Tab do.
+    reader = VAR_READER.get()
+    if reader is not None and not reader.host:
+        for name in list(actions):
+            keep = [a for a in actions[name] if not _path_private(
+                m, m.entities.get(mount_paths.get(a.full_path, actor_id))
+                or actor, a.full_path)]
+            if keep:
+                actions[name] = keep
+            else:
+                del actions[name]
     # First: full-path match. The disambiguation menu directs users
     # to type the full path (e.g. `inventory.sword.actions.slice`),
     # so we resolve that BEFORE falling through to the bare-name

@@ -2555,17 +2555,23 @@ _DIRECTION_ANGLES: Dict[str, float] = {
 
 
 def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
-                   half_angle: Any = 45, *,
+                   half_angle: Any = 45, include_origin: Any = False, *,
                    limit: int = _DEFAULT_CELL_LIMIT,
-                   bounds: Optional[Tuple[int, int]] = None) -> list:
-    """cells_in_cone(x, y, direction, length, half_angle=45): the cells
-    inside a cone emanating from (x, y).
+                   bounds: Optional[Tuple[int, int]] = None,
+                   body: Optional[set] = None) -> list:
+    """cells_in_cone(x, y, direction, length, half_angle=45,
+    include_origin=False): the cells inside a cone emanating from (x, y).
+    The unit standing on (x, y) is the cone's source: every cell of its
+    body (parts included) is left out, so a multi-tile caster's cone from
+    aoe_origin never lists the caster. include_origin=True lists the
+    origin cell and the source's cells too (a breath that also burns the
+    tile it is breathed from).
 
     direction   a named direction ("up", "up_right", ...) OR a compass
                 angle in degrees (0=up, clockwise) giving the cone's
                 centerline.
     length      the cone's reach in cells (euclidean). The origin (x,y)
-                itself is NOT included.
+                itself is included only with include_origin=True.
     half_angle  half the cone's angular width in degrees (default 45, so
                 a 90°-wide cone). A cell is in the cone if its angular
                 offset from the centerline is <= half_angle.
@@ -2618,6 +2624,17 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
                 diff = 360.0 - diff
             if diff <= half_angle + 1e-9:
                 out.append((cx, cy))
+    if not isinstance(include_origin, bool):
+        raise FormulaError(
+            "cells_in_cone(...): include_origin must be True or False.")
+    src = set(body or ()) | {(cx0, cy0)}
+    if include_origin:
+        if bounds is not None:
+            w, h = bounds[0], bounds[1]
+            src = {(a, b) for a, b in src if 1 <= a <= w and 1 <= b <= h}
+        out = sorted(set(out) | src)
+    elif body:
+        out = [c for c in out if c not in src]
     return _drop_voids(out, bounds)
 
 
@@ -6394,6 +6411,18 @@ class FormulaEngine:
                 return None
             gm = _cur_map()
             return (gm.grid_width, gm.grid_height, gm.voids)
+
+        def _cone_body(a: tuple) -> Optional[set]:
+            """The cells of the body standing on a cone's origin (L114),
+            read from the call's first two arguments; None when they
+            aren't a cell (cells_in_cone refuses them)."""
+            if self._match is None or len(a) < 2:
+                return None
+            try:
+                ox, oy = int(a[0]), int(a[1])
+            except (TypeError, ValueError):
+                return None
+            return self._match.cone_source_cells(_cur_map(), ox, oy)[0]
         # The namespace is the formula's globals AND locals: one dict, so
         # a lambda body (#174) resolves names (`__read`, locals, a !func's
         # parameters) where its formula does; with separate globals a nested
@@ -6470,7 +6499,7 @@ class FormulaEngine:
             # y slots and !help function shows its parameters.)
             "cells_in_burst": _wrapping(_cells_in_burst, lambda *a, **k: _cells_in_burst(*a, limit=cell_limit, bounds=_grid(), **k)),
             "cells_in_line": _wrapping(_cells_in_line, lambda *a, **k: _cells_in_line(*a, limit=cell_limit, bounds=_grid(), **k)),
-            "cells_in_cone": _wrapping(_cells_in_cone, lambda *a, **k: _cells_in_cone(*a, limit=cell_limit, bounds=_grid(), **k)),
+            "cells_in_cone": _wrapping(_cells_in_cone, lambda *a, **k: _cells_in_cone(*a, limit=cell_limit, bounds=_grid(), body=_cone_body(a), **k)),
             "cells_in_rect": _wrapping(_cells_in_rect, lambda *a, **k: _cells_in_rect(*a, limit=cell_limit, bounds=_grid(), **k)),
             "range": lambda *a: _charge(_range(*a, limit=size_limit),
                                         "range"),
@@ -8649,6 +8678,31 @@ class FormulaEngine:
                 raise FormulaError(f"{fname}: unknown entity id '{eid}'.")
             return eid, e
 
+        def _other_end(token: Any, fname: str):
+            """(id, end) when `token` names a store (`team:<t>`,
+            `zone:<name>`, `map:<name>`, `match`) or a corpse, for the
+            single-value readers (var_get, var_has, var_count, ...); None
+            for a living unit (their own path). The read goes through
+            _end_read, so a zone store hides what the view's reader may
+            not read."""
+            if parse_store_ref(token) is None:
+                eid = _eid(token)
+                if eid in match.entities or match.find_corpse(eid) is None:
+                    return None
+            return _var_end(token, fname)
+
+        def _other_read(token: Any, path: str, fname: str):
+            """(handled, found, value) for _other_end's ends."""
+            end = _other_end(token, fname)
+            if end is None:
+                return False, False, None
+            found, cur = _end_read(end[0], end[1], path)
+            if _is_store(end[1]) and not path and isinstance(cur, dict) \
+                    and STORE_CLAMPS_KEY in cur:
+                # A store's own clamps are no var of it (as var_keys).
+                cur = {k: v for k, v in cur.items() if k != STORE_CLAMPS_KEY}
+            return True, found, cur
+
         def _walk_vars(e, path: str, *, must_exist: bool):
             """Walk a dotted path into e.vars. Returns the value at the
             leaf when must_exist is True (raises on missing), or
@@ -8700,9 +8754,13 @@ class FormulaEngine:
         def _var_has(eid_t: Any, path: Any) -> bool:
             """var_has(eid, path): True iff the dotted vars path resolves
             on this entity. Off-grid / nested-into-scalar / missing all
-            return False (no raise)."""
+            return False (no raise). `eid` may be a corpse or a store
+            (`team:<t>`, `zone:<name>`, `map:<name>`, `match`)."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_has(eid, path): path must be a non-empty string.")
+            handled, found, _v = _other_read(eid_t, path, "var_has")
+            if handled:
+                return found
             _, e = _resolve_entity(eid_t, "var_has")
             if path.split(".", 1)[0] in RESERVED_VAR_PATHS:
                 # A reserved path always exists at the top and never nests.
@@ -8721,9 +8779,17 @@ class FormulaEngine:
             entity[eid].path. Raises on a missing path UNLESS a `default` is
             supplied, in which case it's returned instead (mirrors corpse_var,
             so `var_get('hero','alarms',0)+1` works — the obvious create-or-read
-            idiom without a var_has guard)."""
+            idiom without a var_has guard). `eid` may be a corpse or a
+            store (`team:<t>`, `zone:<name>`, `map:<name>`, `match`)."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_get(eid, path): path must be a non-empty string.")
+            handled, found, v = _other_read(eid_t, path, "var_get")
+            if handled:
+                if found:
+                    return v
+                if default is not _VAR_GET_MISSING:
+                    return default
+                raise FormulaError(f"`{eid_t}` has no var at '{path}'.")
             _, e = _resolve_entity(eid_t, "var_get")
             if default is not _VAR_GET_MISSING and not _var_has(eid_t, path):
                 return default
@@ -9301,8 +9367,11 @@ class FormulaEngine:
                     "var_has_key(eid, path, key): key must be a "
                     "non-empty string."
                 )
+            handled, found, cur = _other_read(eid_t, path, "var_has_key")
+            if handled:
+                return found and isinstance(cur, dict) and key in cur
             _, e = _resolve_entity(eid_t, "var_has_key")
-            cur: Any = e.vars
+            cur = e.vars
             if path:
                 for seg in path.split("."):
                     if not isinstance(cur, dict) or seg not in cur:
@@ -9318,13 +9387,17 @@ class FormulaEngine:
             shape valid")."""
             if not isinstance(path, str):
                 raise FormulaError("var_count(eid, path): path must be a string.")
-            _, e = _resolve_entity(eid_t, "var_count")
-            cur: Any = e.vars
-            if path:
-                for seg in path.split("."):
-                    if not isinstance(cur, dict) or seg not in cur:
-                        return 0
-                    cur = cur[seg]
+            handled, found, cur = _other_read(eid_t, path, "var_count")
+            if not handled:
+                _, e = _resolve_entity(eid_t, "var_count")
+                cur = e.vars
+                if path:
+                    for seg in path.split("."):
+                        if not isinstance(cur, dict) or seg not in cur:
+                            return 0
+                        cur = cur[seg]
+            elif not found:
+                return 0
             if not isinstance(cur, dict):
                 return 0
             return len(cur)
@@ -9364,13 +9437,17 @@ class FormulaEngine:
             missing path / non-dict / no numeric children."""
             if not isinstance(path, str):
                 raise FormulaError(f"{fname}(eid, path): path must be a string.")
-            _, e = _resolve_entity(eid_t, fname)
-            cur: Any = e.vars
-            if path:
-                for seg in path.split("."):
-                    if not isinstance(cur, dict) or seg not in cur:
-                        return None
-                    cur = cur[seg]
+            handled, found, cur = _other_read(eid_t, path, fname)
+            if not handled:
+                _, e = _resolve_entity(eid_t, fname)
+                cur = e.vars
+                if path:
+                    for seg in path.split("."):
+                        if not isinstance(cur, dict) or seg not in cur:
+                            return None
+                        cur = cur[seg]
+            elif not found:
+                return None
             if not isinstance(cur, dict):
                 return None
             best_key: Any = None
@@ -9407,13 +9484,17 @@ class FormulaEngine:
             a session is reproducible."""
             if not isinstance(path, str):
                 raise FormulaError("var_pick_random(eid, path): path must be a string.")
-            _, e = _resolve_entity(eid_t, "var_pick_random")
-            cur: Any = e.vars
-            if path:
-                for seg in path.split("."):
-                    if not isinstance(cur, dict) or seg not in cur:
-                        return None
-                    cur = cur[seg]
+            handled, found, cur = _other_read(eid_t, path, "var_pick_random")
+            if not handled:
+                _, e = _resolve_entity(eid_t, "var_pick_random")
+                cur = e.vars
+                if path:
+                    for seg in path.split("."):
+                        if not isinstance(cur, dict) or seg not in cur:
+                            return None
+                        cur = cur[seg]
+            elif not found:
+                return None
             if not isinstance(cur, dict) or not cur:
                 return None
             keys = list(cur.keys())
@@ -13389,12 +13470,17 @@ class FormulaEngine:
             return match.raycast(vid, cx1, cy1, cx2, cy2, _view_map(vid))
 
         def _entities_in_cone(x: Any, y: Any, direction: Any, length: Any,
-                              half_angle: Any = 45) -> list:
-            """entities_in_cone(x, y, direction, length, half_angle=45):
-            alive entity ids inside the cone (see cells_in_cone), sorted
-            by (distance from origin, id)."""
+                              half_angle: Any = 45,
+                              include_origin: Any = False) -> list:
+            """entities_in_cone(x, y, direction, length, half_angle=45,
+            include_origin=False): alive entity ids inside the cone (see
+            cells_in_cone), sorted by (distance from origin, id). The unit
+            standing on (x, y) and its body are left out unless
+            include_origin=True."""
             cells = set(_cells_in_cone(x, y, direction, length, half_angle,
-                                       limit=cell_limit, bounds=_grid()))
+                                       include_origin, limit=cell_limit,
+                                       bounds=_grid(),
+                                       body=_cone_body((x, y))))
             cx0 = _coord_int(x, "entities_in_cone", "x")
             cy0 = _coord_int(y, "entities_in_cone", "y")
             # Order by NEAREST covered cell to the origin (so a large entity

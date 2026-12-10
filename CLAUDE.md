@@ -1525,8 +1525,12 @@ hardcodes**.
 - **Stores** (#436, user design, 1404): a store name stands where a unit
   id goes in the container helpers (`var_add`, `var_move`, `var_copy`,
   `item_add` / `item_consume`, `var_sum_field`, `var_keys`, `var_sum`,
-  `var_clear`; `!ent var_add|var_move|var_copy|clear_var`, either end of
-  a move or copy): `team:<t>` (team data), `zone:<name>` (a zone's data),
+  `var_clear`, and the single-value readers `var_get`, `var_has`,
+  `var_count`, `var_has_key`, `var_max_key` / `var_min_key`,
+  `var_pick_random` through `formula._other_end`, a corpse's id too, a
+  store's `__clamps` not counted, 1446; `!ent
+  var_add|var_move|var_copy|clear_var`, either end of a move or copy):
+  `team:<t>` (team data), `zone:<name>` (a zone's data),
   `map:<name>` (map vars), `match` (match vars; `match` is a RESERVED_IDS
   entry). Tiles aren't stores. `logic.parse_store_ref`,
   `Match.store_root / store_read / store_write / store_delete` (the
@@ -3580,7 +3584,10 @@ hardcodes**.
   passenger is refused; a glued or region part can't move by itself, the
   refusal names its root, `Match.body_root`). `!ent swap` checks the two
   new footprints against each other. The raw `move_to` and spawns are
-  never gated.
+  never gated. A forced move (push, pull: `logic.FORCED_MOVE_KINDS`, read
+  from MOVE_KIND in `move_dirs`) keeps the unit's facing; a walk turns it
+  each step; a formula turns a pushed unit with set_facing (user call,
+  L115, 1445).
 - **Group teleport** (#604, user design, 1360-1363): `!ent tp group:NAME
   <x> <y> [<map>] [near=<r>]` / `group_tp(group, x, y, map=None,
   near=None)` (mutating; returns [id, x, y(, map)] per member) through
@@ -3677,6 +3684,12 @@ hardcodes**.
   the map, free and not blocking `mode`; on another map the located parts
   at their offsets too, as `move_to_map` carries them; a same-map move
   leaves them standing; #540) (1181, 1184-1185).
+  Cones (L114, user call, 1447): the body standing on the origin cell
+  (`Match.cone_source_cells`: the occupant's body root and its parts on
+  the map) is left out of `cells_in_cone`, `entities_in_cone` and `!map
+  preview cone`, so a multi-tile caster's cone from aoe_origin never lists
+  it; `include_origin=True` lists the origin cell and those cells and
+  units. Bursts and lines keep their source.
   Membership in an area = ANY covered cell. Every area search (burst,
   rect, cone, line, zone, `!find near:` / `within:`) leaves out glued
   parts and riders hidden in a vehicle (`formula._alive_at` /
@@ -5979,8 +5992,17 @@ dump` is the raw data for the GM.
   Both rules are SECRET_RULES: their entries name what is hidden.
   What a private container gives the unit follows
   `private_container_effects` (user call, V17, 1022): `show` (default)
-  lists its actions, modifiers and granted tags with private_var_text in
-  place of the path (and of an action's body), `hide` leaves them out of
+  lists its modifiers and granted tags with private_var_text in place of
+  the path, and its actions as PRIVATE ACTIONS (#648, user call, 1448):
+  an action whose path the reader may not read lists as
+  `private_action_name_text` (`???`) with target, path and tags
+  private_var_text, no description, 🚫 or note, after the readable ones
+  (`_visible_actions(private_too=True)` in `!action list` and the
+  description); named (`!action info`, a player's `!action`, `!find
+  action:`, Tab) it answers as a missing action. A readable action's
+  condition runs in the reader's `private_view` (`_condition_in_view`):
+  failing there on a match holding something private reads "Met now:
+  unknown to this view" and no 🚫. `hide` leaves them out of
   the description, `!action list` / `info`, `!find action:` / `tag:`,
   the tag placeholders, Tab and `!mod show` (gathered and folded in the
   reader's view); helpers `_path_private`, `_effects_hidden`,

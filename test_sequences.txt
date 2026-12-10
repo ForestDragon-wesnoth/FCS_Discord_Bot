@@ -35141,12 +35141,13 @@ SCENARIO 1022 — private_container_effects: a private container's actions, modi
 !as player bob
 !ent info boss
 ?? Tags: armed
-?? - **zap**: A spark.
+?? - **???** (target: ?)
+?! zap
 !action list boss
-?? - `zap` (target: `none`, at `?`) — A spark.
+?? - `???` (target: `?`, at `?`, tags: ?)
+?! zap
 !action info boss zap
-?? Path:        `?`
-?! entity[self].z
+?? no action `zap` on `boss`.
 !mod show boss atk 0
 ?? add 7 (pri 0) [?]
 ?? → base 0 becomes 7
@@ -35180,8 +35181,9 @@ SCENARIO 1022 — private_container_effects: a private container's actions, modi
 Expected: with `inventory` and `equipped` private, the boss's wand gives it
 `zap`, its ring the tag `armed` and an attack modifier. Under the default
 `show` a player in red's view reads what they do: the description lists
-`armed` and `zap`, `!action list` and `!action info` show the action with
-`?` in place of its path (and of its body), `!mod show` the record with
+`armed` and one action shown as `???` with every detail `?` (a private
+action, #648), `!action list` lists it the same way and `!action info boss
+zap` answers as for a missing action, `!mod show` the record with
 `?` as its source, and `!find tag:armed` finds the boss. Under `hide` all of
 it is left out, as if the containers weren't there: no tag, no action (the
 refusals read like a view that sees none), no modifier, and the fold reads
@@ -56247,3 +56249,175 @@ Expected: during blue's turn an extra turn granted to the 2×2 ogre interrupts i
 (`end_turn(self)`), and side_auto_end ends the extra turn ("Ogre is done with its extra turn."), so blue's turn resumes.
 An extra side turn for red ends the same way once its only unit is done. With side_auto_end off the extra turn waits for
 `!turn next`.
+
+SCENARIO 1445 — Forced moves keep facing: push and pull (command and formula) leave a 2×2 body's facing, a walk turns it, set_facing turns a pushed unit on purpose (L115)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new fm Forced 10 10
+!match use fm
+!ent add ogre Ogre 30 3 3 5
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!ent add gob Gob 5 7 3 4
+!ent face ogre down
+!ent push ogre right 1
+?? to (4,3)
+!assert "facing_of('ogre') == 'down' and entity[ogre].x == 4"
+!ent pull ogre 4 8 1
+!assert "facing_of('ogre') == 'down' and entity[ogre].y == 4"
+!ent face gob left
+!eval "push_entity('gob', 'up', 1)"
+!assert "facing_of('gob') == 'left' and entity[gob].y == 2"
+!eval "pull_entity('gob', 7, 8, 1)"
+!assert "facing_of('gob') == 'left' and entity[gob].y == 3"
+!ent move ogre 1 up
+!assert "facing_of('ogre') == 'up'"
+!eval "push_entity('gob', 'down', 1)\nset_facing('gob', 'down')"
+!assert "facing_of('gob') == 'down' and entity[gob].y == 4"
+
+Expected: a push or a pull (the commands and push_entity / pull_entity) moves
+the 2×2 ogre and the goblin without turning them: the ogre still faces down
+after being pushed right and pulled down, the goblin left after being pushed
+up and pulled back. A walk turns the walker (the ogre faces up after `!ent
+move ogre 1 up`), and a formula that wants a pushed unit turned calls
+set_facing.
+
+SCENARIO 1446 — Store names in the single-value var readers: var_get / var_has / var_count / var_has_key / var_max_key / var_pick_random on team, zone, map and match stores and a corpse
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new sv Stores 8 8
+!match use sv
+!ent add hero Hero 10 1 1 5
+!ent set_vars hero footprint_w=2 footprint_h=2 bag.knife=1 bag.rope=4
+!team set red gold 7
+!team set red loot.gem 3
+!team set red loot.coin 9
+!clamp add team:red gold min=0
+!match var set pot.a 1
+!map var set depth 4 map=main
+!zone new trap
+!zone add trap 5 5
+!zone set trap charges 4
+!assert "var_get('team:red', 'gold') == 7 and var_get('team:red', 'nope', 42) == 42"
+!assert "var_has('match', 'pot.a') and var_has('zone:trap', 'charges') and var_has('map:main', 'depth')"
+!assert "not var_has('zone:trap', 'nope')"
+!assert "var_count('team:red', '') == 2 and var_count('team:red', 'loot') == 2"
+!assert "var_has_key('team:red', 'loot', 'gem') and not var_has_key('team:red', 'loot', 'axe')"
+!assert "var_max_key('team:red', 'loot') == 'coin'"
+!assert "var_pick_random('team:red', 'loot') in ['gem', 'coin']"
+!eval "var_get('team:red', 'nope')"
+?? `team:red` has no var at 'nope'.
+!eval "var_get('zone:gone', 'x')"
+?? var_get: Zone 'gone' not found.
+!ent kill hero
+!assert "var_get('hero', 'hp') == 0 and var_has('hero', 'bag.rope')"
+!assert "var_max_key('hero', 'bag') == 'rope' and var_count('hero', 'bag') == 2"
+HARNESS-ALLOWS-ERRORS
+
+Expected: the single-value readers take the store names var_keys and var_sum
+take (`team:<t>`, `zone:<name>`, `map:<name>`, `match`) and a corpse's id.
+A team's own clamps (`__clamps`) aren't counted among its vars, so red's data
+counts 2 (gold, loot); a missing path takes the default or is refused naming
+the store, and a missing zone is refused. The 2×2 hero's corpse reads its
+bag.
+
+SCENARIO 1447 — Cones leave out their source's body: a 2×2 caster's cone from aoe_origin lists none of its cells or itself; include_origin lists them; a body part's cells too; !map preview cone (L114)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new cn Cones 9 9
+!match use cn
+!ent add ogre Ogre 20 3 3 5
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!part add ogre ogre_tail tail 5 5
+!part locate ogre_tail 2 4
+!ent add gob Gob 5 6 4 3
+!ent add imp Imp 5 1 4 3
+!assert "cells_in_cone(4, 4, 'right', 3) == [[5, 3], [5, 4], [5, 5], [6, 2], [6, 3], [6, 4], [6, 5], [6, 6], [7, 4]]"
+!assert "[4, 4] not in cells_in_cone(4, 4, 'left', 3) and [3, 4] not in cells_in_cone(4, 4, 'left', 3) and [2, 4] not in cells_in_cone(4, 4, 'left', 3)"
+!assert "[1, 4] in cells_in_cone(4, 4, 'left', 3)"
+!assert "entities_in_cone(4, 4, 'left', 3) == ['imp']"
+!assert "entities_in_cone(4, 4, 'right', 3) == ['gob']"
+!assert "take(cells_in_cone(4, 4, 'right', 3, 45, True), 5) == [[2, 4], [3, 3], [3, 4], [4, 3], [4, 4]]"
+!assert "entities_in_cone(4, 4, 'right', 3, include_origin=True) == ['ogre', 'gob', 'ogre_tail']"
+!assert "cells_in_cone(8, 8, 'up', 1) == [[8, 7]] and cells_in_cone(8, 8, 'up', 1, include_origin=True) == [[8, 7], [8, 8]]"
+!eval "cells_in_cone(4, 4, 'up', 2, include_origin=1)"
+?? include_origin must be True or False
+!map preview cone 4 4 left 3
+?? cone left length 3 from (4,4)
+?? In area: Imp (`imp`)
+?! Ogre
+HARNESS-ALLOWS-ERRORS
+
+Expected: the 2×2 ogre at (3,3) with a located tail at (2,4) casts from
+(4,4), a cell of its body: no cone lists any cell of the ogre or its tail,
+nor either unit, so `entities_in_cone` finds only the imp to the left and the
+goblin to the right. `include_origin=True` lists the source's cells (body and
+tail) and the units on them; from a free cell it adds just the origin cell. A
+non-bool include_origin is refused. `!map preview cone` shows the same cells.
+
+SCENARIO 1448 — Private actions (#648): a 2×2 boss's hidden hand lists as `???` with every detail `?`; named, it answers as missing (info, use, !find, Tab); a readable action's condition reading a private var is "unknown to this view"; the host reads all
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new pa Hands 10 10
+!match use pa
+!ent add hero Hero 20 2 2 5
+!ent set_var hero team red
+!ent add boss Boss 50 6 6 5
+!ent set_vars boss team=blue footprint_w=2 footprint_h=2 rage=5
+!ent set_var boss hand.__private_container true
+!ent set_var boss hand.actions.fireball.body "entity[self].z = 1"
+!ent set_var boss hand.actions.fireball.target entity
+!ent set_var boss hand.actions.fireball.tags fire
+!ent set_var boss hand.actions.fireball.description "A ball of fire."
+!ent set_var boss actions.swing.body "entity[self].z = 2"
+!ent set_var boss actions.swing.condition "entity[self].rage > 2"
+!ent set_var hero kit.__private_container team
+!ent set_var hero kit.actions.peek.body "entity[self].z = 3"
+!ent set_var hero kit.actions.peek.condition "entity[self].rage > 1"
+!ent set_var hero rage 0
+!system set default private_vars rage
+!host access set action all
+!match bind pov=red
+!as player bob
+!action list boss
+?? - `swing` (target: `none`, at `(entity root)`)
+?? - `???` (target: `?`, at `?`, tags: ?)
+?! fire
+?! 🚫
+!ent info boss
+?? - **???** (target: ?)
+?! fireball
+!action info boss fireball
+?? no action `fireball` on `boss`. Available: `swing`
+!action info boss hand.actions.fireball
+?? no action `hand.actions.fireball` on `boss`. Available: `swing`
+!action info boss swing
+?? Met now:     unknown to this view
+!action boss fireball hero
+?? no action `fireball` on `boss`
+!find action:fireball
+?? No entities match.
+?tab "!action info boss "
+?! fireball
+!action list hero
+?? - `peek` (target: `none`, at `kit`)
+!action info hero peek
+?? Met now:     unknown to this view
+!as host
+!match unbind
+!match use pa
+!assert "not var_has('boss', 'z')"
+!action list boss
+?? - `fireball` (target: `entity`, at `hand`, tags: fire) — A ball of fire.
+!action info boss swing
+?? Met now:     yes
+!action info hero peek
+?? Met now:     no
+!system unset default private_vars
+!host access clear action
+
+Expected: the boss's `hand` is a private container, so `fireball` is a
+private action to a player in red's view: `!action list` and the description
+list one `???` entry with target, path and tags `?`, no 🚫 and no
+description, after the readable `swing`. Named by its name or path it
+answers as a missing action does (`!action info`, using it through the
+access override that opens `!action`, `!find action:`), and Tab offers no
+private name. `swing` is readable, and its condition reads `rage`, a private
+var, in the reader's view: "Met now: unknown to this view". The hero's `kit`
+is team-private, so red reads `peek` whole; its condition also reads `rage`.
+The host in an unbound channel reads every action and every condition.
