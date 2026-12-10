@@ -23323,9 +23323,8 @@ class Match:
         return c
 
     def store_clamp_set(self, kind: str, name: str, spec: "ClampSpec") -> None:
-        derived = derived_clamp_error(spec.path, self.rules)
-        if derived:
-            raise VTTError(derived)
+        # Stores derive no size (#242 derives a unit's): `size_total` in a
+        # store is a GM's own key, clamped like any.
         d = self.store_own_clamps(kind, name, create=True)
         d[spec.path] = spec.to_dict()
 
@@ -23380,6 +23379,16 @@ class Match:
         if msg:
             raise VTTError(msg)
         check_store_path(path, "map var")
+        # L92: a setting's var takes what its own command stores, on every
+        # route (the container helpers' store ends wrote any value, and a
+        # dotted path under `fog` turned the fog on).
+        setting = {self.map_var_name(k): k for k in MAP_SETTING_RULES}.get(
+            path.split(".")[0])
+        if setting is not None:
+            if "." in path:
+                raise VTTError(f"`{path.split('.')[0]}` is the map's "
+                               f"{setting} setting: it holds one value.")
+            value = map_setting_value(setting, value)
         check_no_value_ancestor(mp.vars, path, "map var")
         value = self._store_clamped("map", mp.name, path, value)
         owned = _own_value(value)

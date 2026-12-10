@@ -27004,10 +27004,13 @@ async def clamp_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if len(args) >= 2:
             eid = _query_eid(ctx, m, args[1])
             e = m.entities[eid]
-            if not e.clamps:
+            # V44: a clamp on a path the reader can't read isn't listed.
+            shown = {p: c for p, c in e.clamps.items()
+                     if not _path_private(m, e, p)}
+            if not shown:
                 return await ctx.send(f"`{eid}` has no entity-level clamps.")
             lines = [f"**Entity clamps on `{eid}`:**"]
-            for path, c in e.clamps.items():
+            for path, c in shown.items():
                 lines.append(_format_clamp_line(path, c))
             return await ctx.send("\n".join(lines))
         # All entities
@@ -27017,12 +27020,16 @@ async def clamp_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         for eid, e in m.entities.items():
             if not e.clamps or _pov_hides(m, pov, eid):
                 continue
-            any_found = True
             for path, c in e.clamps.items():
+                if _path_private(m, e, path):
+                    continue
+                any_found = True
                 lines.append(_format_clamp_line(f"{eid}.{path}", c))
         # The stores' own clamps (#364), as each store may be read here.
         for ref in _clamp_store_refs(ctx, m):
             for path, raw in m.store_clamps(*ref).items():
+                if _store_clamp_hidden(ctx, m, ref, path):
+                    continue
                 try:
                     c = ClampSpec.from_dict(raw)
                 except (VTTError, KeyError):
@@ -27044,15 +27051,33 @@ def _store_ref_text(ref: Tuple[str, str]) -> str:
 def _clamp_store_refs(ctx: ReplyContext, m: "Match") -> List[Tuple[str, str]]:
     """The stores whose clamps `!clamp list` shows: the match, each map,
     each zone the view sees, each team whose data it may read."""
-    pov = None if _acts_as_host(ctx, m) else _query_pov(ctx, m)
-    refs: List[Tuple[str, str]] = [("match", "")]
-    refs += [("map", n) for n in m.maps]
+    host = _acts_as_host(ctx, m)
+    pov = None if host else _query_pov(ctx, m)
+    # V44: the match's and the maps' clamps name var paths whose reads a
+    # host approves, so a host alone lists them.
+    refs: List[Tuple[str, str]] = [("match", "")] if host else []
+    refs += [("map", n) for n in m.maps] if host else []
     for mp in m.maps.values():
         refs += [("zone", z) for z in mp.zones
                  if pov is None or m.zone_visible_to(z, pov, mp)]
     refs += [("team", t) for t in sorted(m.team_data)
              if _team_data_readable(ctx, m, t)]
     return refs
+
+
+def _store_clamp_hidden(ctx: ReplyContext, m: "Match",
+                        ref: Tuple[str, str], path: str) -> bool:
+    """V44: a store clamp on a path the reader may not read: a zone's
+    private data path, or a match / map var path for a non-host."""
+    kind, name = ref
+    if kind in ("match", "map"):
+        return not _acts_as_host(ctx, m)
+    if kind == "zone":
+        reader = VAR_READER.get()
+        z = m.find_zone(name) or {}
+        return m.data_path_hidden("zone", z.get("data") or {}, path, reader,
+                                  m.zone_data_team(name))
+    return False
 
 
 async def _clamp_store(ctx: ReplyContext, m: "Match", sub: str,
@@ -27067,6 +27092,8 @@ async def _clamp_store(ctx: ReplyContext, m: "Match", sub: str,
         own = m.store_own_clamps(*ref) or {}
         rows = []
         for path, raw in m.store_clamps(*ref).items():
+            if _store_clamp_hidden(ctx, m, ref, path):
+                continue
             try:
                 c = ClampSpec.from_dict(raw)
             except (VTTError, KeyError):
@@ -31186,7 +31213,8 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
                 f"zone(s): " + ", ".join(f"`{z}`" for z in used[:10])
                 + (" ..." if len(used) > 10 else "")
                 + f". Deleting it detaches them: they keep their own data "
-                f"and settings, lose the definition's hooks, look and tags, "
+                f"and settings, lose the definition's hooks, look, tags, "
+                f"clamps, grants and actions, "
                 f"and no longer name it (a later definition of that name "
                 f"won't take them over). `!undo command` after the delete "
                 f"brings the definition and the links back. To proceed: "

@@ -55727,3 +55727,55 @@ SCENARIO 1434 — A journal replay settles a `systems` entry as the edit did: a 
 Expected: renaming hp_var settles the match after the edit (the watcher's condition reads no hp now, and calm's
 suspended_while fails), and the journal records the edit as a `systems` entry. Replaying the journal on the server as
 it was before runs the same settling after that entry and compares the entry's hash: the replay matches the recording.
+
+SCENARIO 1435 — Pass 89 fixes: map settings through the store helpers, private zone paths in Tab and `!clamp list`, Tab on zone definitions, store clamps on size names (L92, V44, L93)
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pv PV 10 8
+!match use pv
+!ent add hero Hero 30 2 2 5
+!ent set_vars hero team=red word=abc num=250
+!ent set_vars hero footprint_w=2 footprint_h=2
+!ent var_copy hero word map:main border_opacity
+?? The border opacity is a number 0-100
+!eval "var_copy('hero', 'num', 'map:main', 'fog.x')"
+?? holds one value
+!assert "not map_var_has('fog.x')"
+!system set default private_zone_data secret
+!zone def new vault
+!zone def data vault gold 5
+!zone def data vault lock.code 7
+!zone new camp
+!zone cell add camp 5 5
+!zone set camp food 3
+!zone set camp secret.code 1234
+!clamp add zone:camp secret.code max=9999
+!clamp add zone:camp food max=50
+!clamp add match gm_only.x max=1
+!clamp add team:red size_total max=5
+?? Added clamp
+!match bind pov=red
+!as player pat
+?tab "!zone set camp "
+?! secret
+?tab "!zone def data vault "
+?! crate
+!clamp list zone:camp
+?! secret.code
+?? food
+!clamp list
+?! gm_only
+?! secret.code
+!as host
+!match unbind
+!match use pv
+?tab "!zone def data vault l"
+?? lock.
+!clamp list
+?? gm_only.x
+
+Expected: `!ent var_copy` into a map setting var (border_opacity) is checked as `!map border` checks it and refused, and
+a dotted path under `fog` is refused, as `!map var set` refuses them. A player in a red-view channel gets no private
+zone path from Tab (`secret`) and no zone's data under `!zone def data <definition>`; `!clamp list` leaves out the clamp
+on the private zone path and the match var clamp (a host's read), while the host's listing names them. Tab on `!zone
+def data vault` offers the definition's own data (`lock.`). A team store takes a clamp on its own `size_total` key.
