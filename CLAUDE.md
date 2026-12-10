@@ -2312,9 +2312,12 @@ hardcodes**.
   (default off): `_settle_end_turn` passes the side (`⏭ side_auto_end:`)
   once `Match.side_all_done` (skipped and marked units count; condition
   readings capped by the owner limit `done_condition_checks`, 200), only
-  after a command that changed the match (a read passes nothing, L107),
-  at most one round of sides per command, then a ⚠️ naming the side the
-  turn stays with; never during an extra turn or an interruption. A unit
+  after a command that changed the match (a read passes nothing). When
+  every side has been seen done at its start and a round has opened, it
+  stops there with a ⚠️ and records `Match.side_auto_end_stalled` (the
+  turns_elapsed, saved, undo state): later commands pass nothing until a
+  side the turn sits on has a unit that isn't done; a host's `!turn next`
+  moves one side and the stall follows (L107, user call, 1429); never during an extra turn or an interruption. A unit
   joining the acting side (`_side_joiners`) held by skips_turn is
   skipped there (L108); a side its units all left ends at the next
   settle (L100); bare `this` / `current` refuse while a side acts (L104).
@@ -4268,7 +4271,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   map=)`, `zone_def_of`, `tile_tags`, `tile_has_tag`, `tiles_with_tag`, and
   `tag=` / `definition=` filters on `zones_at`, `entity_zones`,
   `zone_names` (`def` is a Python keyword), `tag=` / `def=` on `!zone
-  list`. `zone_spawn(definition, cells, map=None, name=None)` (mutating)
+  list`; `owner=` on `zone_names`, `zones_at`, `entity_zones` and
+  `zones_with_tag`, `map=` on `zone_names` (#646, 1452). `zone_spawn(definition, cells, map=None, name=None)` (mutating)
   makes a zone of a definition (905, 907).
 - **Auras:** a zone anchored to a unit (`!zone anchor <name> <eid> [radius]
   [metric]`): cells re-stamped around every footprint cell when the anchor
@@ -5701,7 +5705,9 @@ design is `docs/zones_prefabs_design.md` §5-§9) (908-915).
   `part_of`, `mounted_on`, `__follows` and aura anchors are remapped; GM
   vars holding ids stay as written. A zone name clash mints a new name
   (`mint_zone_name`, named in the reply); groups join existing ones;
-  `team=` sets every stamped unit's team.
+  `team=` sets every stamped unit's team. `prefix=` (#646, 1452) names
+  each stamped zone `<prefix>_<saved name>` and refuses the whole stamp
+  when such a name is taken.
 - **Spawning** (`_spawn_units`): parents and vehicles first through
   `Entity.spawn` (on_entity_spawned fires; no tile enter / stop hooks);
   riders spawn mounted, their vehicle ignored for occupancy through the

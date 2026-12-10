@@ -2431,10 +2431,6 @@ def _runtime_msg(e: BaseException) -> str:
         if mt.group(1) in _ALLOWED_FUNCS:
             # A pure helper works on the values it is given (L24).
             return f"{mt.group(1)} takes no map=."
-        if mt.group(1) == "zone_names":
-            # L119: it lists every map's zones (zone names are unique).
-            return ("zone_names takes no map= (it lists the zones of every "
-                    "map); zones_with_tag(tag, map=) keeps one map's.")
         return (f"{mt.group(1)} takes no map= (it works on one map: its "
                 f"unit's, its zone's or the formula's).")
     return msg
@@ -10512,15 +10508,17 @@ class FormulaEngine:
 
         def _stamp_prefab(name: Any, x: Any, y: Any, map: Any = None,
                           mode: Any = None, rotate: Any = 0, flip: Any = None,
-                          team: Any = None, confirm: Any = False) -> list:
+                          team: Any = None, confirm: Any = False,
+                          prefix: Any = None) -> list:
             """stamp_prefab(name, x, y, map=None, mode=None, rotate=0,
-            flip=None, team=None, confirm=False): stamp the server's prefab
+            flip=None, team=None, confirm=False, prefix=None): stamp the server's prefab
             `name` (`!prefab save`) with its top-left cell at (x, y), as
             `!prefab stamp` does: mode overlay / keep / replace (default the
             prefab_stamp_mode rule; replace deletes what lies in the
             rectangle and needs confirm=True), rotate 0 / 90 / 180 / 270
-            clockwise, flip 'h' / 'v', team= for every stamped unit.
-            Returns the new top-level unit ids; refused whole when it
+            clockwise, flip 'h' / 'v', team= for every stamped unit,
+            prefix= naming each stamped zone `<prefix>_<saved name>` (a
+            name taken refuses the stamp). Returns the new top-level unit ids; refused whole when it
             can't be done."""
             from prefab import stamp_prefab as _stamp, NeedsConfirm
             ws, key_name, pf = _prefab_get("stamp_prefab", name)
@@ -10528,7 +10526,8 @@ class FormulaEngine:
                 if not isinstance(v, int) or isinstance(v, bool):
                     raise FormulaError(f"stamp_prefab: {what} must be a "
                                        f"whole number.")
-            for v, what in ((mode, "mode"), (flip, "flip"), (team, "team")):
+            for v, what in ((mode, "mode"), (flip, "flip"), (team, "team"),
+                            (prefix, "prefix")):
                 if v is not None and not isinstance(v, str):
                     raise FormulaError(f"stamp_prefab: {what}= must be text.")
             mp = _map_arg(map, "stamp_prefab") if map is not None \
@@ -10536,7 +10535,7 @@ class FormulaEngine:
             try:
                 res = _stamp(ws, match, key_name, pf, x, y, mp,
                              mode=mode, rotate=rotate, flip=flip, team=team,
-                             confirm=bool(confirm))
+                             confirm=bool(confirm), prefix=prefix)
             except NeedsConfirm as ex:
                 raise FormulaError(f"stamp_prefab: {ex} (in a formula: "
                                    f"confirm=True).")
@@ -11130,25 +11129,29 @@ class FormulaEngine:
             return match.has_zone(_zone_name(name, "zone_exists"))
 
         def _zone_filter(names: Any, tag: Any, definition: Any,
-                         fname: str) -> list:
-            """`names` kept when they carry `tag` and are of zone definition
-            `definition` (None = any), the tag= / definition= filters."""
+                         fname: str, owner: Any = None) -> list:
+            """`names` kept when they carry `tag`, are of zone definition
+            `definition` and owned by `owner` (None = any), the tag= /
+            definition= / owner= filters (#646)."""
             if definition is not None and (not isinstance(definition, str)
                                            or not definition):
                 raise FormulaError(f"{fname}(...): definition= takes a "
                                    f"name, got {definition!r}.")
             if tag is not None:
                 tag = _tag_filter_arg(tag, fname)
-            return match.zones_matching(names, tag, definition)
+            if owner is not None:
+                owner = _eid(owner)
+            return match.zones_matching(names, tag, definition, owner)
 
         def _zones_at(x: Any, y: Any, tag: Any = None,
-                      definition: Any = None) -> list:
-            """zones_at(x, y, tag=None, definition=None): list of zone names
-            covering cell (x,y) (sorted; loopable); tag= keeps the zones
-            carrying that tag, definition= those of that zone definition."""
+                      definition: Any = None, owner: Any = None) -> list:
+            """zones_at(x, y, tag=None, definition=None, owner=None): list
+            of zone names covering cell (x,y) (sorted; loopable); tag=
+            keeps the zones carrying that tag, definition= those of that
+            zone definition, owner= those the unit owns (#358)."""
             xi, yi = _zone_xy(x, y, "zones_at")
             return _zone_filter(sorted(_cur_map().zones_at(xi, yi)), tag,
-                                definition, "zones_at")
+                                definition, "zones_at", owner)
 
         def _cell_in_zone(x: Any, y: Any, name: Any) -> bool:
             """cell_in_zone(x, y, name): True iff (x,y) is in the zone."""
@@ -11166,12 +11169,12 @@ class FormulaEngine:
                 zn in match.entity_zones(eid)
 
         def _entity_zones(eid_t: Any, tag: Any = None,
-                          definition: Any = None) -> list:
-            """entity_zones(eid, tag=None, definition=None): zone names the
-            entity currently stands in (sorted; loopable); tag= /
-            definition= filter as in zones_at."""
+                          definition: Any = None, owner: Any = None) -> list:
+            """entity_zones(eid, tag=None, definition=None, owner=None):
+            zone names the entity currently stands in (sorted; loopable);
+            tag= / definition= / owner= filter as in zones_at."""
             return _zone_filter(sorted(match.entity_zones(_eid(eid_t))), tag,
-                                definition, "entity_zones")
+                                definition, "entity_zones", owner)
 
         def _entities_in_zone(name: Any) -> list:
             """entities_in_zone(name): alive entity ids standing in the
@@ -11185,11 +11188,15 @@ class FormulaEngine:
             loop with `for (cx,cy) in zone_cells(name)`)."""
             return match.zone_cell_list(_zone_name(name, "zone_cells"))
 
-        def _zone_names(tag: Any = None, definition: Any = None) -> list:
-            """zone_names(tag=None, definition=None): every zone name
-            (sorted; loopable); tag= / definition= filter as in zones_at."""
-            return _zone_filter(match.zone_names(), tag, definition,
-                                "zone_names")
+        def _zone_names(tag: Any = None, definition: Any = None,
+                        owner: Any = None, map: Any = None) -> list:
+            """zone_names(tag=None, definition=None, owner=None, map=None):
+            every zone name (sorted; loopable), or the zones of the map
+            map= names; tag= / definition= / owner= filter as in
+            zones_at."""
+            names = (match.zone_names() if map is None
+                     else sorted(_map_arg(map, "zone_names").zones))
+            return _zone_filter(names, tag, definition, "zone_names", owner)
 
         def _zone_tags(name: Any) -> list:
             """zone_tags(zone): the zone's tags, its zone definition's then
@@ -11203,14 +11210,17 @@ class FormulaEngine:
             f = _tag_filter_arg(tag, "zone_has_tag")
             return match.zone_has_tag(_zone_name(name, "zone_has_tag"), f)
 
-        def _zones_with_tag(tag: Any, map: Any = None) -> list:
-            """zones_with_tag(filter, map=None): the zones whose tags match
-            the tag filter (sorted; loopable), on every map, or on the map
-            `map=` names."""
+        def _zones_with_tag(tag: Any, map: Any = None,
+                            owner: Any = None) -> list:
+            """zones_with_tag(filter, map=None, owner=None): the zones whose
+            tags match the tag filter (sorted; loopable), on every map, or
+            on the map `map=` names; owner= keeps the zones the unit owns."""
             tag = _tag_filter_arg(tag, "zones_with_tag")
             names = (match.zone_names() if map is None
                      else sorted(_map_arg(map, "zones_with_tag").zones))
-            return match.zones_matching(names, tag)
+            return match.zones_matching(
+                names, tag, None,
+                _eid(owner) if owner is not None else None)
 
         def _zone_def_of(name: Any) -> Any:
             """zone_def_of(zone): the name of the zone definition the zone

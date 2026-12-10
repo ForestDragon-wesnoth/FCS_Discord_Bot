@@ -1021,7 +1021,8 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
                  y: int, mp: Map, mode: Optional[str] = None,
                  rotate: int = 0, flip: Optional[str] = None,
                  team: Optional[str] = None, confirm: bool = False,
-                 carve: Optional[bool] = None) -> Dict[str, Any]:
+                 carve: Optional[bool] = None,
+                 prefix: Optional[str] = None) -> Dict[str, Any]:
     """Stamp prefab `pf` (named `name`) with its top-left cell at (x, y) of
     map `mp`. All or nothing: any refusal leaves the match as it was.
     Returns {"units": new root ids, "all_units", "zones": new zone names,
@@ -1030,7 +1031,9 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
     lists what goes) unless `confirm`. The prefab's void cells carve the
     map (its rectangle takes the prefab's shape) when `carve`, by default
     in replace mode; otherwise the map's shape stays and content landing
-    on one of its voids refuses the stamp."""
+    on one of its voids refuses the stamp. `prefix` (#646) names each
+    stamped zone `<prefix>_<saved name>`, refusing the whole stamp when
+    any such name is taken (no minted `gate2`)."""
     from action import _rollback_match
     mode = mode or str(m.rules.get("prefab_stamp_mode", "overlay"))
     if mode not in STAMP_MODES:
@@ -1141,6 +1144,21 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
     m.check_unit_room(len(units) - len(
         [i for i in victim_ids if i in m.entities]), f"prefab `{name}`")
 
+    if prefix is not None:
+        taken_z = set(m.zone_names())
+        clash = []
+        for zname in sorted(pf.get("zones") or {}):
+            nz = f"{prefix}_{zname}"
+            logic.check_zone_name(nz)
+            if nz in taken_z:
+                clash.append(nz)
+        if clash:
+            raise VTTError(
+                f"Prefab `{name}` can't be stamped with prefix=`{prefix}`: "
+                f"zone(s) " + ", ".join(f"`{c}`" for c in clash)
+                + " already exist. Choose another prefix, or rename or "
+                  "remove them.")
+
     pre = m.to_dict(include_history=False)
     log: List[str] = []
     notes: List[str] = []
@@ -1165,7 +1183,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
             _stamp_corpses(m, mp, pf, turn, x, y, idmap, notes)
             roots = _spawn_units(m, mp, pf, units, idmap, x, y, team, log)
             new_zones = _stamp_zones(m, mp, pf, turn, x, y, idmap, renamed,
-                                     notes)
+                                     notes, prefix)
             for g, members in (pf.get("groups") or {}).items():
                 for oid in members:
                     if idmap.get(oid) in m.entities:
@@ -1464,7 +1482,8 @@ def _spawn_each(m: Match, mp: Map, pf: Dict[str, Any],
 
 def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
                  x: int, y: int, idmap: Dict[str, str],
-                 renamed: Dict[str, str], notes: List[str]) -> List[str]:
+                 renamed: Dict[str, str], notes: List[str],
+                 prefix: Optional[str] = None) -> List[str]:
     made: List[str] = []
     missing: Set[str] = set()
     for zname, zd in sorted((pf.get("zones") or {}).items()):
@@ -1481,8 +1500,9 @@ def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
         if z.get("def") is not None and z["def"] not in m.zone_definitions:
             missing.add(str(z["def"]))          # Z1+, as for tiles
             z.pop("def", None)
-        new = m.mint_zone_name(zname)
-        if new != zname:
+        new = (f"{prefix}_{zname}" if prefix is not None
+               else m.mint_zone_name(zname))
+        if new != zname and prefix is None:
             renamed[zname] = new
         anchor = zd.get("anchor")
         if anchor:

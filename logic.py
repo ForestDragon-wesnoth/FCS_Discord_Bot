@@ -17296,6 +17296,12 @@ class Match:
     # turns run as the old round, and the new round opens once the queue
     # drains (_open_round). Serialized, undo state.
     round_closing: bool = False
+    # L107, user call: side_auto_end found every side done at the start of
+    # its turn for a whole round and stopped at the next round's start;
+    # the turns_elapsed it stopped at. While it equals turns_elapsed the
+    # side stays (no command passes it) until a unit of it isn't done or a
+    # host moves the turn. Serialized, undo state.
+    side_auto_end_stalled: Optional[int] = None
     _reaction_opened: Optional[float] = field(default=None, repr=False)
     # Game system binding - currently NOT YET DIRECTLY CONNECTED TO A GAMESYSTEM CLASS, JUST COPYING THE DICTIONARY OF RULES FROM IT.
     rules: Dict[str, Any] = field(default_factory=dict)  # denormalized copy for fast access
@@ -18433,14 +18439,18 @@ class Match:
         return d if isinstance(d, str) and d else None
 
     def zones_matching(self, names: Any, tag: Optional[str] = None,
-                       definition: Optional[str] = None) -> List[str]:
+                       definition: Optional[str] = None,
+                       owner: Optional[str] = None) -> List[str]:
         """`names` (zone names) kept in order when their tags match the
-        tag filter `tag` and they name `definition` (None = any)."""
+        tag filter `tag`, they name `definition` and their owner (#358) is
+        `owner` (None = any; #646)."""
         out = []
         for n in names:
             if tag is not None and not self.zone_has_tag(n, tag):
                 continue
             if definition is not None and self.zone_def_name(n) != definition:
+                continue
+            if owner is not None and self.zone_owner(n) != owner:
                 continue
             out.append(n)
         return out
@@ -38172,6 +38182,7 @@ class Match:
             "action_log": jcopy(self.action_log),
             "end_turn_pending": bool(self.end_turn_pending),
             "round_closing": bool(self.round_closing),
+            "side_auto_end_stalled": self.side_auto_end_stalled,
             "own_turn_at": dict(self.own_turn_at),
             "own_turn_counts": {k: list(v) for k, v in
                                 self.own_turn_counts.items()},
@@ -38424,6 +38435,9 @@ class Match:
                         if isinstance(al, list) else [])
         m.end_turn_pending = d.get("end_turn_pending") is True
         m.round_closing = d.get("round_closing") is True
+        st = d.get("side_auto_end_stalled")
+        m.side_auto_end_stalled = (st if isinstance(st, int)
+                                   and not isinstance(st, bool) else None)
         ot = d.get("own_turn_at")
         m.own_turn_at = ({str(k): v for k, v in ot.items()
                           if isinstance(v, int) and not isinstance(v, bool)}

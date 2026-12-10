@@ -2365,25 +2365,48 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager,
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
     auto = changed and _side_auto_end_due(m)
+    if m is not None and m.side_auto_end_stalled is not None and changed:
+        # L107: stalled, side_auto_end passes nothing until a side the
+        # turn sits on has a unit that isn't done; a host's `!turn next`
+        # moves one side and the stall follows it.
+        if auto:
+            m.side_auto_end_stalled = m.turns_elapsed
+            auto = False
+        elif not m.end_turn_pending:
+            m.side_auto_end_stalled = None
     if m is None or not (m.end_turn_pending or auto) \
             or getattr(m, "_action_depth", 0) > 0 \
             or m.reaction_stack or m.reaction_queue:
         await _settle_extra_turns(ctx, m)
         return
     bound = len(m.turn_order) + 1
-    side_bound = max(1, len(m._side_order()))
+    sides_all = set(m._side_order())
+    # L107: sides seen done at the start of their turn by this command's
+    # passes; once every side is and a round has opened, it stops there.
+    seen: Set[str] = set()
+    start_round = m.round_number
+    auto_cap = 2 * max(1, len(sides_all)) + 2
     passes = 0
     auto_passes = 0
     while m.end_turn_pending or auto:
         if auto and not m.end_turn_pending:
             # side_auto_end: every unit taking the side's turn is done.
-            if auto_passes >= side_bound or passes >= bound:
+            if m.extra_turn is None and not m.extra_side and m.side_key:
+                seen.add(m.side_key)
+            if ((sides_all <= seen and m.round_number > start_round
+                    and not m.round_closing and m.extra_turn is None
+                    and not m.extra_side)
+                    or auto_passes >= auto_cap or passes >= bound):
                 # L107: a whole round of sides done at their start; the
-                # turn stays with this side until a command changes it.
+                # turn stays with this side until a unit of it isn't done
+                # or a host moves the turn.
+                m.side_auto_end_stalled = m.turns_elapsed
                 await ctx.send(
                     f"⚠️ side_auto_end: every side was done at the start "
                     f"of its turn for a whole round; the turn stays with "
-                    f"`{m.side_label(m.side_key)}`.")
+                    f"`{m.side_label(m.side_key)}`, and side_auto_end passes "
+                    f"nothing until a side the turn reaches has a unit that "
+                    f"isn't done (`!turn next` moves it by hand).")
                 break
             passes += 1
             auto_passes += 1
@@ -11494,7 +11517,8 @@ _PREFAB_USAGE = {
     "save": ("!prefab save <name> [<x1> <y1> <x2> <y2>] [map=<map>] "
              "[only=<kinds>] [definitions=all] [folder=<folder>]"),
     "stamp": ("!prefab stamp <name> <x> <y> [map=<map>] [mode=<mode>] "
-              "[rotate=<deg>] [flip=<h|v>] [team=<team>] [confirm]"),
+              "[rotate=<deg>] [flip=<h|v>] [team=<team>] [prefix=<word>] "
+              "[confirm]"),
     "show": "!prefab show <name> [text|image]",
     "list": "!prefab list [tag=<filter>] [folder=<folder>] [prefix]",
     "tags": "!prefab tags <name> [<tag ...> | -]",
@@ -11743,8 +11767,8 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if words not in ([], ["confirm"]):
             raise VTTError(f"Unexpected `{' '.join(words)}` — usage: "
                            f"`{usage}`.")
-        _check_options(args[4:], {"map", "mode", "rotate", "flip", "team"},
-                       "prefab stamp")
+        _check_options(args[4:], {"map", "mode", "rotate", "flip", "team",
+                                  "prefix"}, "prefab stamp")
         m = active_match(mgr, ctx)
         smp = _one_map(ctx, m, opts.get("map"), strict=True)
         name, pf = _get_prefab(mgr, args[1], read=True)
@@ -11757,7 +11781,7 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         res = stamp_prefab(mgr, m, name, pf, x, y, smp,
                            mode=opts.get("mode", "").lower() or None,
                            rotate=rotate, flip=flip, team=opts.get("team"),
-                           confirm=bool(words))
+                           confirm=bool(words), prefix=opts.get("prefix"))
         lines = [f"🧱 Stamped prefab `{name}` at ({x},{y})"
                  + _on_map(m, smp)
                  + (f", turned {rotate}°" if rotate else "")

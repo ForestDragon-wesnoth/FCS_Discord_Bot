@@ -55390,7 +55390,7 @@ SCENARIO 1429 — Team turns: side_auto_end after reads, a whole round of sides 
 !system set default side_auto_end true
 ?? side_auto_end: every unit of `blue` is done.
 ?? side_auto_end: every unit of `red` is done.
-?? ⚠️ side_auto_end: every side was done at the start of its turn for a whole round; the turn stays with `blue`.
+?? ⚠️ side_auto_end: every side was done at the start of its turn for a whole round; the turn stays with `blue`, and side_auto_end passes nothing until a side the turn reaches has a unit that isn't done
 !assert "round_number() == 2 and current_team() == 'blue'"
 !as player pat
 ?! side_auto_end
@@ -55404,17 +55404,38 @@ SCENARIO 1429 — Team turns: side_auto_end after reads, a whole round of sides 
 ?! side_auto_end:
 !assert "round_number() == 2 and current_team() == 'blue'"
 !ent set_var ogre note 1
+?! side_auto_end
+!assert "round_number() == 2 and current_team() == 'blue'"
+!turn next
+?? It is now **red**'s turn
+?! side_auto_end
+!ent set_var ogre note 2
+?! side_auto_end
+!assert "round_number() == 2 and current_team() == 'red'"
+!system set default unit_done_condition "entity[self].team == 'blue'"
+?! side_auto_end
+!assert "round_number() == 2 and current_team() == 'red'"
+!turn next
 ?? side_auto_end: every unit of `blue` is done.
+!assert "round_number() == 3 and current_team() == 'red'"
+!system set default unit_done_condition "True"
+?? side_auto_end: every unit of `red` is done.
+?? — Round 4 —
 ?? the turn stays with `blue`
-!assert "round_number() == 3 and current_team() == 'blue'"
+?! — Round 5 —
+!assert "round_number() == 4 and current_team() == 'blue'"
 
 Expected: `__done_condition` is a var the engine reads (no data warning). A done mark is an undo step of its own:
 `!history list command` lists `!turn done mage`, the undo preview names "done marks: mage removed", and `!undo command`
 takes back the mark alone (the damage before it stays; hero's mark stays). `!dry turn done mage` lists the mark. With
 every unit done and side_auto_end on, the edit passes blue and red, then stops with a ⚠️ once a whole round of sides was
-done at the start of its turn: the turn stays with blue in round 2. Reads and `!as` (a player's `!map`, `!turn why`, a
-host's `!history list`) pass nothing; the next command that changes the match (a var write) passes one more round, and
-stops again on blue in round 3.
+done at the start of its turn and round 2 has opened: the turn stays with blue in round 2 (L107, user call). Reads and
+`!as` (a player's `!map`, `!turn why`, a host's `!history list`) pass nothing, and once stalled neither does a command
+that changes the match (a var write): side_auto_end passes nothing until a side the turn reaches has a unit that isn't
+done. A host's `!turn next` moves one side (red) and the stall follows it. With red never done the stall clears; the
+next `!turn next` opens round 3, blue passes at once and red keeps the turn. Every unit done again, from red mid-round:
+red passes, round 4 opens on blue, every side has been seen done, and it stops there (one round wrap, not a full count
+of sides from red).
 
 SCENARIO 1430 — Team turns: a stunned unit joining the acting side is skipped, a side emptied by team switches ends its turn, a joiner during an extra side turn, a death chain on the acting side (L108, L100, L101, L112; a 2x2 troll)
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -56571,3 +56592,46 @@ while round-end extra turns run opens the new round (round 3, C) and keeps
 the queue. Under team turns the round-end grants (B, then an extra side turn
 for blue) run as round 1 before round 2, whose on_round_start deal puts
 green first (answer 13 under team turns).
+
+SCENARIO 1452 — Zone name clashes: owner= / map= filters on the zone listings, prefab stamps naming their zones with prefix= (#646 ways 2 and 3, user picks)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new zn Zn 12 10
+!match use zn
+!ent add hero Hero 20 1 1 10
+!ent set_vars hero footprint_w=2 footprint_h=2 team=blue
+!ent add gob Gob 10 8 1 5
+!zone def new fire
+!zone def tags fire hazard
+!zone place fire 4 4 owner=hero
+!zone place fire 9 4 owner=gob
+!zone place fire 2 2
+!assert "zone_names(owner='hero') == ['fire'] and zone_names(definition='fire', owner='gob') == ['fire2']"
+!assert "zones_at(2, 2, owner='hero') == [] and zones_at(2, 2) == ['fire3']"
+!assert "entity_zones('hero') == ['fire3'] and entity_zones('hero', owner='gob') == []"
+!assert "zones_with_tag('hazard', owner='gob') == ['fire2'] and len(zones_with_tag('hazard')) == 3"
+!map new deck 4 4
+!zone new hatch map=deck
+!zone add hatch 1 1
+!assert "zone_names(map='deck') == ['hatch'] and len(zone_names()) == 4 and zone_names(map='main', owner='hero') == ['fire']"
+!ent add ogre Ogre 30 6 7 3 map=main
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!zone new gate map=main
+!zone add gate 6 9
+!zone add gate 7 9
+!prefab save camp 6 7 8 9 map=main
+!prefab stamp camp 1 7 map=main prefix=north
+?? `north_gate`
+!assert "zone_exists('north_gate') and zone_cells('north_gate') == [[1, 9], [2, 9]] and len(entities_at(1, 7, map='main')) == 1"
+!prefab stamp camp 9 7 map=main prefix=north
+?? zone(s) `north_gate` already exist
+!assert "not exists('ogre3') and len(zone_names(map='main')) == 5"
+!prefab stamp camp 9 7 map=main prefix="no way"
+?? can't be one
+!eval "stamp_prefab('camp', 9, 7, map='main', prefix='south')"
+!assert "zone_exists('south_gate') and exists('ogre3') and not zone_exists('gate2')"
+!prefab stamp camp 4 1 map=main
+?? `gate2`
+!assert "zone_names(definition='fire', owner='nobody') == []"
+
+Expected: owner= keeps the zones a unit owns on zone_names, zones_at, entity_zones and zones_with_tag (with tag= / definition= alongside); zone_names(map=) lists one map's zones (`hatch` on the deck). A prefab stamp with prefix=north names its zone `north_gate` (no minted number); a second stamp under the same prefix is refused whole, naming the clash, and stamps nothing (no ogre3, still five zones on main); a prefix that can't start a zone name is refused; stamp_prefab(..., prefix='south') makes `south_gate`; a stamp without prefix= still mints `gate2`. HARNESS-ALLOWS-ERRORS
