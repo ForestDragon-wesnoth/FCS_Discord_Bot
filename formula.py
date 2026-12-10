@@ -397,6 +397,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import random
 
 from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
+from logic import segment_pieces as _segment_pieces
 
 
 class FormulaError(VTTError):
@@ -1580,6 +1581,8 @@ _DISTANCE_MODES: Tuple[str, ...] = (
     "euclidean_distance",      # pythag:    sqrt(dx^2 + dy^2), float
     # short aliases
     "square_radius", "manhattan", "euclidean",
+    # 5-10-5 (#641): every second diagonal costs 2
+    "alternating", "alternating_distance", "5-10-5",
 )
 
 
@@ -1600,7 +1603,11 @@ def _distance(x1: Any, y1: Any, x2: Any, y2: Any,
                               diagonal movement entirely. Returns int.
       euclidean_distance      Straight-line — sqrt(dx^2 + dy^2),
                               assuming each cell is 1x1. Returns float.
+      alternating             5-10-5 (#641): every second diagonal step
+                              costs 2, max + min // 2. Returns int.
+                              Alias "5-10-5".
       Short aliases: "square_radius", "manhattan", "euclidean".
+      Without a mode, the default_distance_metric rule.
 
     Entity collisions are NOT considered — this is geometric distance
     between two points, not pathfinding cost. A wall, another entity,
@@ -1633,6 +1640,8 @@ def _distance(x1: Any, y1: Any, x2: Any, y2: Any,
         )
     dx = abs(x2 - x1)
     dy = abs(y2 - y1)
+    if mode in ("alternating", "alternating_distance", "5-10-5"):
+        return int(max(dx, dy) + min(dx, dy) // 2)
     if mode in ("square_radius_distance", "square_radius"):
         return int(max(dx, dy))
     if mode in ("manhattan_distance", "manhattan"):
@@ -2488,17 +2497,37 @@ def _drop_voids(cells: list, bounds: Optional[tuple]) -> list:
     return [c for c in cells if c not in voids]
 
 
+def _half_coord(v: Any, fname: str, what: str) -> float:
+    """A coordinate that may sit on a grid line (#641): a whole number (a
+    cell's centre) or one ending in .5 (a corner or an edge between
+    cells)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise FormulaError(f"{fname}(...): {what} must be a number, got "
+                           f"{type(v).__name__}.")
+    if isinstance(v, float) and not (v * 2).is_integer():
+        raise FormulaError(f"{fname}(...): {what} is a whole cell or a "
+                           f"half one (a grid line between cells: 3.5), "
+                           f"not {v}.")
+    if abs(v) > 10 ** 9:
+        raise FormulaError(f"{fname}(...): {what} is out of range.")
+    return float(v) if isinstance(v, float) and not v.is_integer() else int(v)
+
+
 def _cells_in_burst(x: Any, y: Any, r: Any,
                     mode: Any = "square_radius_distance", *,
                     limit: int = _DEFAULT_CELL_LIMIT,
                     bounds: Optional[Tuple[int, int]] = None) -> list:
-    """cells_in_burst(x, y, r, mode="square_radius_distance"): every cell
-    within distance r of (x, y) under the given distance metric, INCLUDING
-    the center. Shape depends on mode: square_radius -> filled square,
-    manhattan -> diamond, euclidean -> disc. Returns a list of (cx, cy)
-    tuples sorted in (x, y) order."""
-    cx0 = _coord_int(x, "cells_in_burst", "x")
-    cy0 = _coord_int(y, "cells_in_burst", "y")
+    """cells_in_burst(x, y, r, mode=None): every cell within distance r of
+    (x, y) under the given distance metric (the default_distance_metric
+    rule when not named), INCLUDING the center. Shape depends on mode:
+    square_radius -> filled square, manhattan -> diamond, euclidean ->
+    disc, alternating -> the 5-10-5 octagon. x / y may end in .5 (#641):
+    the burst then starts from a grid corner or edge, each cell counted
+    as the squares from that line (a PF2e 10-ft burst from a corner,
+    cells_in_burst(3.5, 3.5, 2, 'alternating'), is 12 squares). Returns a
+    list of (cx, cy) tuples sorted in (x, y) order."""
+    ox = _half_coord(x, "cells_in_burst", "x")
+    oy = _half_coord(y, "cells_in_burst", "y")
     if isinstance(r, bool) or not isinstance(r, (int, float)):
         raise FormulaError(
             f"cells_in_burst(...): r must be a number, got "
@@ -2506,15 +2535,26 @@ def _cells_in_burst(x: Any, y: Any, r: Any,
         )
     if r < 0:
         raise FormulaError(f"cells_in_burst(...): r must be >= 0, got {r}.")
-    ri = int(math.floor(r))
-    xs, ys = _clip_range(cx0 - ri, cx0 + ri, cy0 - ri, cy0 + ri, bounds)
+    if not isinstance(mode, str) or mode not in _DISTANCE_MODES:
+        allowed = ", ".join(sorted(set(_DISTANCE_MODES)))
+        raise FormulaError(f"cells_in_burst(...): unknown mode {mode!r}. "
+                           f"Allowed: {allowed}.")
+    ri = int(math.floor(r)) + 1
+    xs, ys = _clip_range(int(math.floor(ox)) - ri, int(math.ceil(ox)) + ri,
+                         int(math.floor(oy)) - ri, int(math.ceil(oy)) + ri,
+                         bounds)
     _cell_budget(len(xs) * len(ys), "cells_in_burst", limit)
+    from logic import metric_gap
+    hx = isinstance(ox, float)
+    hy = isinstance(oy, float)
     out = []
     for cx in xs:
         for cy in ys:
-            # Reuse _distance for the metric so burst shape exactly
-            # matches what distance()/entities_within consider "within r".
-            if _distance(cx0, cy0, cx, cy, mode) <= r:
+            # From a grid line a cell counts the squares to it: its
+            # centre's offset plus the half square to the line.
+            dx = abs(cx - ox) + (0.5 if hx else 0)
+            dy = abs(cy - oy) + (0.5 if hy else 0)
+            if metric_gap(dx, dy, mode) <= r:
                 out.append((cx, cy))
     return _drop_voids(out, bounds)
 
@@ -2687,6 +2727,10 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
             else:
                 if metric.startswith("square_radius"):
                     d = max(abs(dx), abs(dy))
+                elif metric in ("alternating", "alternating_distance",
+                                "5-10-5"):
+                    d = max(abs(dx), abs(dy)) + math.floor(
+                        min(abs(dx), abs(dy))) // 2
                 elif metric.startswith("manhattan"):
                     d = abs(dx) + abs(dy)
                 else:
@@ -4302,6 +4346,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     "teams", "group_names", "entities_in_cells", "own_turns", "fits_at",
     "split_units", "format_duration", "parse_duration",
     "free_cells_near", "corpse_cell", "corpses_within",
+    "segment_cells", "cell_corners", "body_corners", "corner_lines",
+    "corner_blocked", "has_los_corners",
 )
 
 # ----------------------------------------------------------------------------
@@ -4385,6 +4431,8 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "teams", "group_names", "entities_in_cells", "own_turns", "fits_at",
     "split_units", "format_duration", "parse_duration",
     "free_cells_near", "corpse_cell", "corpses_within",
+    "segment_cells", "cell_corners", "body_corners", "corner_lines",
+    "corner_blocked", "has_los_corners",
     "exists", "is_alive", "cell_behind",
     "last_damage", "last_healing", "status_source", "status_held_by",
     "is_void", "void_cells", "zone_can_move",
@@ -4549,7 +4597,7 @@ _TUPLE_FREE_FUNCS = frozenset(_MATCH_FUNC_NAMES) | frozenset(_ALLOWED_FUNCS)
 _MAP_CELL_RESULT_FUNCS: "frozenset[str]" = frozenset({
     "first_opaque", "raycast", "free_cell_near", "clip_cells",
     "cells_in_burst", "cells_in_line", "cells_in_cone", "cells_in_rect",
-    "tiles_with_tag", "void_cells", "free_cells_near",
+    "tiles_with_tag", "void_cells", "free_cells_near", "segment_cells",
 })
 # Unit searches taking `tag=` (a tag filter the units' tags must match).
 _TAG_ARG_FUNCS: "frozenset[str]" = frozenset({
@@ -4735,6 +4783,7 @@ _HOF_FUNCS: "frozenset[str]" = frozenset({"map_with", "filter_with", "sort_by"})
 # the id case, a 2-tuple of Names for the coord case.
 _LOOPABLE_FUNCS: "frozenset[str]" = frozenset({
     "side_units", "usable_actions",
+    "segment_cells", "cell_corners", "body_corners", "corner_lines",
     "maps", "map_var_keys", "inner_maps",
     "template_names", "schedules_of", "map_with", "filter_with", "sort_by",
     "prefab_names", "size_categories", "next_turns", "extra_turn_queue",
@@ -14783,6 +14832,179 @@ class FormulaEngine:
                                  _cell_arg(y2, "has_los", "y2"),
                                  _view_map(vid))
 
+        # #638: corner-to-corner lines (5e / 4e / Pathfinder cover). Points
+        # are in cell units, a half (3.5) a grid line, so a cell's corners
+        # are its centre +- 0.5; the walk is exact (doubled integers).
+        def _pt(v: Any, fname: str, what: str) -> int:
+            return int(_half_coord(v, fname, what) * 2)
+
+        def _out_pt(d: int) -> Any:
+            return d // 2 if d % 2 == 0 else d / 2
+
+        def _segment_cells(x1: Any, y1: Any, x2: Any, y2: Any,
+                           touch: Any = False) -> List[Any]:
+            """segment_cells(x1, y1, x2, y2, touch=False): the cells the
+            segment between two points crosses, near to far. A point may sit
+            on a grid line (3.5: a cell edge, both halves a corner), so
+            corner-to-corner lines are exact. With touch=True also the cells
+            it only runs along (an edge) or past (a corner), not at its two
+            endpoints. Cells off the map are left out."""
+            f = "segment_cells"
+            p0 = (_pt(x1, f, "x1"), _pt(y1, f, "y1"))
+            p1 = (_pt(x2, f, "x2"), _pt(y2, f, "y2"))
+            mp = _cur_map()
+            _cell_budget(abs(p1[0] - p0[0]) // 2 + abs(p1[1] - p0[1]) // 2
+                         + 1, f, cell_limit)
+            out: List[Any] = []
+            seen: set = set()
+            for piece in _segment_pieces(p0[0], p0[1], p1[0], p1[1]):
+                cells = [piece[1]] if piece[0] == "in" else (
+                    [piece[1], piece[2]] if touch else [])
+                for c in cells:
+                    if c not in seen and mp.in_bounds(*c):
+                        seen.add(c)
+                        out.append([c[0], c[1]])
+            return out
+
+        def _cell_corners(x: Any, y: Any) -> List[Any]:
+            """cell_corners(x, y): the four corners of a cell as points
+            ([x - 0.5, y - 0.5], [x + 0.5, y - 0.5], [x - 0.5, y + 0.5],
+            [x + 0.5, y + 0.5]), for segment_cells."""
+            cx = _cell_arg(x, "cell_corners", "x")
+            cy = _cell_arg(y, "cell_corners", "y")
+            return [[cx + ex, cy + ey] for ey in (-0.5, 0.5)
+                    for ex in (-0.5, 0.5)]
+
+        def _corner_side(v: Any, fname: str, what: str):
+            """A side of a corner query: a unit id (its body's cells, its
+            id) or a cell [x, y] (that cell, no unit)."""
+            if isinstance(v, (list, tuple)):
+                if len(v) < 2:
+                    raise FormulaError(f"{fname}(...): {what} is a unit or "
+                                       f"a cell [x, y].")
+                cx = _cell_arg(v[0], fname, f"{what}'s x")
+                cy = _cell_arg(v[1], fname, f"{what}'s y")
+                mp = (_map_arg(v[2], fname) if len(v) > 2 and v[2]
+                      else _cur_map())
+                return [(cx, cy)], None, mp
+            eid = _eid(v)
+            e = match.entities.get(eid)
+            if e is None:
+                raise FormulaError(f"{fname}(...): no unit `{eid}`.")
+            return list(match.entity_cells(e)), eid, match.map_of(e)
+
+        def _body_corners(eid_t: Any) -> List[Any]:
+            """body_corners(eid): every grid corner of the unit's body
+            (each covered cell's four corners, once), row by row."""
+            cells, _eid_, _mp = _corner_side(eid_t, "body_corners", "eid")
+            pts = sorted({(2 * x + ex, 2 * y + ey) for x, y in cells
+                          for ex in (-1, 1) for ey in (-1, 1)},
+                         key=lambda c: (c[1], c[0]))
+            return [[_out_pt(a), _out_pt(b)] for a, b in pts]
+
+        def _corner_lines(a: Any, b: Any) -> List[Any]:
+            """corner_lines(a, b): the 16 segments from each corner of
+            cell a to each corner of cell b, as [[x1, y1], [x2, y2]] pairs
+            (a and b cells [x, y] or one-cell units); a body larger than one
+            cell is refused: corner_blocked judges those."""
+            out = []
+            ends = []
+            for v, what in ((a, "a"), (b, "b")):
+                cells, _i, _m = _corner_side(v, "corner_lines", what)
+                if len(cells) != 1:
+                    raise FormulaError(
+                        f"corner_lines(...): {what} covers {len(cells)} "
+                        f"cells; give one cell [x, y] (corner_blocked judges "
+                        f"a whole body).")
+                ends.append(cells[0])
+            ca = _cell_corners(*ends[0])
+            cb = _cell_corners(*ends[1])
+            for p in ca:
+                for q in cb:
+                    out.append([p, q])
+            return out
+
+        def _corner_query(a: Any, b: Any, fname: str, field: Any,
+                          units: Any):
+            ca, aid, ma = _corner_side(a, fname, "a")
+            cb, bid, mb = _corner_side(b, fname, "b")
+            if ma is not mb:
+                raise FormulaError(f"{fname}(...): a and b are on two maps.")
+            if field is not None and (not isinstance(field, str)
+                                      or not field):
+                raise FormulaError(f"{fname}(...): field= is a tile data "
+                                   f"path (text).")
+            ignore = tuple(x for x in (aid, bid) if x)
+            if aid:
+                ignore += tuple(p.id for p in match.entity_part_subtree(aid))
+            if bid:
+                ignore += tuple(p.id for p in match.entity_part_subtree(bid))
+
+            def blocks(x: int, y: int) -> bool:
+                if match.cell_opaque(aid, x, y, ma):
+                    return True
+                if field is not None and ma.in_bounds(x, y):
+                    cell = ma.tiles.get((x, y))
+                    tpl = match.cell_template(ma, cell)
+                    for src in (cell, tpl.data if tpl is not None else None):
+                        cur: Any = src
+                        for key in field.split("."):
+                            cur = cur.get(key) if isinstance(cur, dict) \
+                                else None
+                        if cur is not None:
+                            if cur:
+                                return True
+                            break
+                if units and match.cell_occupant(x, y, ignore, ma):
+                    return True
+                return False
+
+            budget = [0]
+
+            def charge(n: int) -> None:
+                budget[0] += n
+                _cell_budget(budget[0], fname, cell_limit)
+
+            return match.corner_blocked(aid, ca, cb, ma, blocks, charge)
+
+        def _corner_blocked(a: Any, b: Any, field: Any = None,
+                            units: Any = False) -> int:
+            """corner_blocked(a, b, field=None, units=False): how many of
+            the four lines from the best corner of a's space to the corners
+            of the best square of b are blocked, 0 to 4 (the 5e cover rule:
+            0 none, 1-2 half, 3 three-quarters, 4 total). a and b are units
+            (their whole bodies) or cells [x, y]. A line is blocked by an
+            opaque cell it crosses; one it runs along or past follows
+            los_corner_mode. field= also blocks on cells whose tile data
+            holds that path truthy; units=True on cells another unit
+            stands in. The two bodies never block."""
+            return _corner_query(a, b, "corner_blocked", field, units)[0]
+
+        def _has_los_corners(a: Any, b: Any, need: Any = "any") -> bool:
+            """has_los_corners(a, b, need='any'): sight traced corner to
+            corners: 'any' = at least one of the best four lines is clear,
+            'all' = all four are, a number n = at least n are (opaque cells
+            only; see corner_blocked)."""
+            if need == "any":
+                want = 1
+            elif need == "all":
+                want = 4
+            elif isinstance(need, int) and not isinstance(need, bool) \
+                    and 0 <= need <= 4:
+                want = need
+            else:
+                raise FormulaError("has_los_corners(...): need is 'any', "
+                                   "'all' or a number 0 to 4.")
+            blocked = _corner_query(a, b, "has_los_corners", None, False)[0]
+            return 4 - blocked >= want
+
+        ns["segment_cells"] = _segment_cells
+        ns["cell_corners"] = _cell_corners
+        ns["body_corners"] = _body_corners
+        ns["corner_lines"] = _corner_lines
+        ns["corner_blocked"] = _corner_blocked
+        ns["has_los_corners"] = _has_los_corners
+
         ns["team_sees_cell"] = _team_sees_cell
         ns["team_sees_cell_rangeonly"] = _team_sees_cell_rangeonly
         ns["team_sees_cell_losonly"] = _team_sees_cell_losonly
@@ -15114,6 +15336,31 @@ class FormulaEngine:
             _call.__wrapped__ = fn
             return _call
 
+        # #641: a call naming no metric reads default_distance_metric.
+        dm = str(self._match.rules.get("default_distance_metric",
+                                       "square_radius") or "square_radius")
+
+        def _dm(fn: Any, pos: int) -> Any:
+            def w(*a: Any, **k: Any) -> Any:
+                if "mode" in k:
+                    if k["mode"] is None:
+                        k["mode"] = dm
+                elif len(a) > pos:
+                    if a[pos] is None:
+                        a = a[:pos] + (dm,) + a[pos + 1:]
+                else:
+                    k["mode"] = dm
+                return fn(*a, **k)
+            w.__name__ = getattr(fn, "__name__", "f")
+            w.__doc__ = getattr(fn, "__doc__", None)
+            w.__wrapped__ = fn
+            return w
+        for _n, _pos in (("distance", 4), ("cells_in_burst", 3),
+                         ("entities_within", 2), ("nearest_entity", 2),
+                         ("entities_in_area", 3), ("corpses_within", 3),
+                         ("entity_distance", 2), ("zone_distance", 2)):
+            if _n in ns:
+                ns[_n] = _dm(ns[_n], _pos)
         for fname, params in coord_params.items():
             xs = _coord_x_slots(params)
             ns[fname] = _coord_lists(

@@ -57234,3 +57234,92 @@ field through and adding each record's key. A formula pick returning the
 first candidate's key keeps the ring (11); one returning an index keeps
 the shield (12). A group whose tag filter doesn't parse is refused;
 removing the groups stacks everything again.
+
+SCENARIO 1464 — 5-10-5 measuring: the `alternating` metric in distance, entity_distance, entities_within and `!dist`; default_distance_metric for calls naming none; PF2e bursts from a grid corner (4 / 12 / 24 / 44 squares); an aura on alternating (#641, user picks)
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new pf PF 14 14
+!match use pf
+!ent add hero Hero 20 1 1 10
+!ent add gob Gob 10 4 4 8
+!ent set_vars hero footprint_w=2 footprint_h=2
+!assert "distance(1, 1, 3, 3, 'alternating') == 3 and distance(1, 1, 4, 4, '5-10-5') == 4 and distance(1, 1, 5, 2, 'alternating') == 4"
+!assert "entity_distance('hero', 'gob', 'alternating') == 3 and entity_distance('hero', 'gob') == 2"
+!dist hero gob alternating
+?? **3** (alternating)
+!assert "len(cells_in_burst(7.5, 7.5, 1, 'alternating')) == 4 and len(cells_in_burst(7.5, 7.5, 2, 'alternating')) == 12 and len(cells_in_burst(7.5, 7.5, 3, 'alternating')) == 24 and len(cells_in_burst(7.5, 7.5, 4, 'alternating')) == 44"
+!assert "cells_in_burst(7.5, 7.5, 1, 'alternating') == [[7, 7], [7, 8], [8, 7], [8, 8]]"
+!system set default default_distance_metric alternating
+!assert "distance(1, 1, 3, 3) == 3 and entity_distance('hero', 'gob') == 3 and len(cells_in_burst(7.5, 7.5, 2)) == 12"
+!assert "'gob' in entities_within('hero', 3) and 'gob' not in entities_within('hero', 2)"
+!dist hero gob
+?? (alternating)
+!assert "distance(1, 1, 3, 3, 'square_radius') == 2"
+!zone new halo
+!zone anchor halo hero 2 alternating
+!assert "cell_in_zone(4, 3, 'halo') and cell_in_zone(3, 4, 'halo') and not cell_in_zone(4, 4, 'halo')"
+!eval "cells_in_burst(7.4, 7, 1)"
+?? half one
+!eval "distance(1, 1, 2, 2, 'sideways')"
+?? unknown mode
+!system unset default default_distance_metric
+HARNESS-ALLOWS-ERRORS
+
+Expected: 5-10-5 counts every second diagonal as 2: (1,1) to (3,3) is 3,
+to (4,4) is 4, to (5,2) is 4; the 2×2 hero's gap to the goblin is 3 under
+it (2 as Chebyshev). Bursts from a grid corner (x.5, y.5) cover PF2e's 4,
+12, 24 and 44 squares for 5 to 20 ft. With default_distance_metric
+alternating, the calls naming no metric (distance, entity_distance,
+cells_in_burst, entities_within, `!dist`) measure 5-10-5, and a call naming
+square_radius still gets it. An aura of radius 2 on alternating around the
+2×2 hero covers 15 cells: (4,3) and (3,4) but not the corner (4,4). A coordinate that is neither whole
+nor half and an unknown metric are refused.
+
+SCENARIO 1465 — Corner-to-corner lines (#638): segment_cells on corner points (crossing, along an edge, past a corner), cell_corners / body_corners / corner_lines, corner_blocked counting 0-4 under los_corner_mode with field= and units=, a 2×2 attacker, has_los_corners
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new c C 12 9
+!match use c
+!tile set 4 2 opaque true
+!ent add a A 10 2 2 5
+!ent add b B 10 6 2 4
+!assert "segment_cells(1.5, 1.5, 4.5, 3.5) == [[2, 2], [3, 2], [3, 3], [4, 3]]"
+!assert "segment_cells(1.5, 1.5, 4.5, 1.5) == [] and segment_cells(1.5, 1.5, 4.5, 1.5, touch=True) == [[2, 1], [2, 2], [3, 1], [3, 2], [4, 1], [4, 2]]"
+!assert "segment_cells(2, 2, 4, 4) == [[2, 2], [3, 3], [4, 4]] and segment_cells(2, 2, 4, 4, touch=True) == [[2, 2], [2, 3], [3, 2], [3, 3], [3, 4], [4, 3], [4, 4]]"
+!assert "cell_corners(2, 3) == [[1.5, 2.5], [2.5, 2.5], [1.5, 3.5], [2.5, 3.5]] and len(corner_lines([1, 1], [3, 3])) == 16"
+!assert "body_corners('a') == cell_corners(2, 2)"
+!assert "corner_blocked('a', 'b') == 2 and has_los_corners('a', 'b') and not has_los_corners('a', 'b', 'all') and has_los_corners('a', 'b', 2)"
+!system set default los_corner_mode strict
+!assert "corner_blocked('a', 'b') == 4 and not has_los_corners('a', 'b')"
+!system set default los_corner_mode open
+!assert "corner_blocked('a', 'b') == 2"
+!system unset default los_corner_mode
+!ent add c C 10 6 6 3
+!ent add d D 10 9 6 2
+!tile set 7 6 cover true
+!assert "corner_blocked('c', 'd') == 0 and corner_blocked('c', 'd', field='cover') == 2"
+!ent add m M 10 8 6 1
+!assert "corner_blocked('c', 'd', units=True) == 2"
+!ent tp c 5 6
+!ent set_vars c footprint_w=2 footprint_h=2
+!assert "len(body_corners('c')) == 9 and corner_blocked('c', 'd', units=True) == 2"
+!assert "corner_blocked([2, 2], [6, 2]) == 2"
+!eval "corner_lines('c', 'd')"
+?? covers 4 cells
+!eval "segment_cells(1.2, 1, 3, 3)"
+?? half one
+!eval "has_los_corners('a', 'b', 'most')"
+?? need is
+HARNESS-ALLOWS-ERRORS
+
+Expected: a segment from corner (1.5,1.5) to (4.5,3.5) crosses four cells;
+one along the edge y=1.5 crosses none and touches the six cells beside it;
+a centre-to-centre diagonal passes the corners between (2,2)-(3,3) and
+(3,3)-(4,4), touching (2,3) / (3,2) and (3,4) / (4,3). A at (2,2) shooting
+B at (6,2) past the wall at (4,2): the lines along y=1.5 and y=2.5 only run
+past the wall, so under permissive and open two of the best corner's four
+lines are blocked (half cover) and under strict all four are. Cover from
+tile data (`field='cover'` on (7,6), between C at (6,6) and D at (9,6))
+blocks two lines, as does a unit M standing at (8,6) with units=True; the
+2×2 C (moved to (5,6)) has 9 corners and its best one still has two lines
+blocked. Cells work as sides; corner_lines refuses a
+body bigger than one cell, a point that isn't whole or half is refused,
+and so is an unknown need.

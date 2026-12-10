@@ -24651,7 +24651,8 @@ registry.annotate_sub(
 
 # ---- !dist --------------------------------------------------------------
 _DIST_METRICS = {"square_radius": "square_radius", "chebyshev": "square_radius",
-                 "manhattan": "manhattan", "euclidean": "euclidean"}
+                 "manhattan": "manhattan", "euclidean": "euclidean",
+                 "alternating": "alternating", "5-10-5": "alternating"}
 
 
 @registry.command(
@@ -24663,7 +24664,8 @@ _DIST_METRICS = {"square_radius": "square_radius", "chebyshev": "square_radius",
         "cells (footprint-aware nearest-cell gap). Forms: `!dist <a> <b>` "
         "(two entity ids), `!dist <eid> <x> <y>` (entity to a cell), `!dist "
         "<x1> <y1> <x2> <y2>` (two cells). Optional trailing `metric` "
-        "(square_radius/chebyshev [default], manhattan, euclidean) and `los` "
+        "(square_radius/chebyshev, manhattan, euclidean, alternating / 5-10-5; "
+        "default the default_distance_metric rule) and `los` "
         "(also report whether line of sight is clear between them, anchor to "
         "anchor). Between two units, `side` adds which side of the second "
         "the first strikes from (side_hit: front, back, left_side, "
@@ -24679,8 +24681,9 @@ async def dist_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     m = active_match(mgr, ctx)
     args, mapspec = _pop_map_opt(args)
     # Peel optional trailing keywords (metric + los + side + flank=) in any
-    # order.
-    mode = "square_radius"
+    # order. No metric named: the default_distance_metric rule (#641).
+    mode = str(m.rules.get("default_distance_metric", "square_radius")
+               or "square_radius")
     want_los = False
     want_side = False
     flank_tok: Optional[str] = None
@@ -24748,7 +24751,8 @@ async def dist_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             # `!dist a b manhatan`: a typo'd metric left three endpoints.
             return await ctx.send(
                 f"❌ `{last}` isn't a metric — use square_radius (or "
-                f"chebyshev), manhattan or euclidean, optionally with `los`.")
+                f"chebyshev), manhattan, euclidean or alternating (5-10-5), "
+                f"optionally with `los`.")
         note = _map_word_note(m, *toks)
         if note:
             return await ctx.send(f"❌{note}")

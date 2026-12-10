@@ -3274,6 +3274,20 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "within a tier. Ops not listed sort last (then by source order)."
         ),
     },
+    "default_distance_metric": {
+        "default": "square_radius",
+        "schema": {"type": "enum", "choices": ["square_radius", "manhattan",
+                                               "euclidean", "alternating"]},
+        "desc": (
+            "The distance metric a formula reads when a call names none "
+            "(#641): distance, entity_distance, entities_within, "
+            "nearest_entity, entities_in_area, corpses_within, "
+            "zone_distance, cells_in_burst, and `!dist`. `alternating` is "
+            "5-10-5 (every second diagonal costs 2: max + min // 2, PF2e). "
+            "Fog sight keeps fog_range_mode; cones keep their own `metric=` "
+            "(euclidean)."
+        ),
+    },
     "time_units": {
         "default": "d:1440,h:60,m:1",
         "schema": {"type": "str"},
@@ -15584,7 +15598,30 @@ def _rename_map_coords(value: Any, old: str, new: str) -> int:
 # The name of the map every new match starts with.
 DEFAULT_MAP_NAME = "main"
 # Distance metrics an aura (an entity-anchored zone) may use.
-AURA_METRICS = ("square_radius", "manhattan", "euclidean")
+AURA_METRICS = ("square_radius", "manhattan", "euclidean", "alternating")
+# The 5-10-5 metric (#641): every second diagonal costs 2, so the
+# distance is max + min // 2 between the two cells (PF2e, 3.5e). Its
+# names (the alias is the tabletop name).
+ALTERNATING_NAMES = ("alternating", "alternating_distance", "5-10-5")
+
+
+def metric_gap(dx: float, dy: float, mode: str) -> float:
+    """The distance of a gap (dx, dy) under a metric name (the formula
+    names and their aliases): square_radius (Chebyshev), manhattan,
+    euclidean, alternating (5-10-5, #641). An unknown name raises."""
+    dx, dy = abs(dx), abs(dy)
+    if mode in ("square_radius", "square_radius_distance", "chebyshev"):
+        return int(max(dx, dy))
+    if mode in ("manhattan", "manhattan_distance"):
+        return int(dx + dy)
+    if mode in ("euclidean", "euclidean_distance"):
+        return math.sqrt(dx * dx + dy * dy)
+    if mode in ALTERNATING_NAMES:
+        return int(max(dx, dy) + min(dx, dy) // 2)
+    raise VTTError(
+        f"unknown distance mode {mode!r}. Allowed: square_radius, "
+        f"manhattan, euclidean, alternating (5-10-5), each also with "
+        f"_distance.")
 
 # Status-carried auras (#439): a status definition's (or level entry's)
 # `aura` field, {definition, radius, metric}, makes one zone of that zone
@@ -15719,6 +15756,97 @@ def line_cells(x1: int, y1: int, x2: int, y2: int,
     if bounds is not None:
         cells = [c for c in cells if inside(*c)]
     return cells
+
+
+def segment_pieces(X0: int, Y0: int, X1: int, Y1: int
+                   ) -> List[Tuple[Any, ...]]:
+    """The cells a segment between two points crosses or touches, near ->
+    far (#638). The points are in DOUBLED cell units (a cell's centre is
+    (2x, 2y), its corners odd values), so a corner-to-corner line is exact
+    integer arithmetic. Each piece is ("in", cell) for a cell whose inside
+    the segment crosses, or ("pair", c1, c2) for two cells it only runs
+    between: along their shared edge, or past the grid corner they share
+    diagonally. Touches at the two endpoints themselves are left out (a
+    line from a corner of the shooter's square touches the squares beside
+    it). Cells are listed as the segment meets them, each piece once."""
+    from fractions import Fraction
+    dx, dy = X1 - X0, Y1 - Y0
+    if dx == 0 and dy == 0:
+        return []
+    ts = {Fraction(0), Fraction(1)}
+    for a0, d in ((X0, dx), (Y0, dy)):
+        if d == 0:
+            continue
+        lo, hi = min(a0, a0 + d), max(a0, a0 + d)
+        v = lo + 1 if lo % 2 == 0 else lo + 2   # the first grid line past lo
+        while v < hi:
+            ts.add(Fraction(v - a0, d))
+            v += 2
+    order = sorted(ts)
+
+    def cell_of(c: Fraction) -> int:
+        # the cell whose doubled span (2k-1, 2k+1) holds c
+        return int((c + 1) // 2)
+
+    pieces: List[Tuple[Any, ...]] = []
+    seen: set = set()
+    crossed: List[Set[Tuple[int, int]]] = []
+    for i in range(len(order) - 1):
+        t = (order[i] + order[i + 1]) / 2
+        mx, my = X0 + dx * t, Y0 + dy * t
+        on_x = mx.denominator == 1 and mx.numerator % 2 != 0
+        on_y = my.denominator == 1 and my.numerator % 2 != 0
+        here: Set[Tuple[int, int]] = set()
+        if on_x and not on_y:
+            cy = cell_of(my)
+            piece = ("pair", ((int(mx) - 1) // 2, cy),
+                     ((int(mx) + 1) // 2, cy))
+        elif on_y and not on_x:
+            cx = cell_of(mx)
+            piece = ("pair", (cx, (int(my) - 1) // 2),
+                     (cx, (int(my) + 1) // 2))
+        else:
+            cell = (cell_of(mx), cell_of(my))
+            piece = ("in", cell)
+            here.add(cell)
+        crossed.append(here)
+        if piece not in seen:
+            seen.add(piece)
+            pieces.append(piece)
+    if dx != 0 and dy != 0:
+        # grid corners passed diagonally (inside the segment): the two
+        # cells around the corner that neither side of it crosses
+        result: List[Tuple[Any, ...]] = []
+        placed = set()
+        for i in range(1, len(order) - 1):
+            t = order[i]
+            px, py = X0 + dx * t, Y0 + dy * t
+            if not (px.denominator == 1 and py.denominator == 1
+                    and px.numerator % 2 != 0 and py.numerator % 2 != 0):
+                continue
+            ix, iy = int(px), int(py)
+            around = {((ix - 1) // 2, (iy - 1) // 2),
+                      ((ix + 1) // 2, (iy - 1) // 2),
+                      ((ix - 1) // 2, (iy + 1) // 2),
+                      ((ix + 1) // 2, (iy + 1) // 2)}
+            rest = sorted(around - crossed[i - 1] - crossed[i])
+            if len(rest) == 2:
+                placed.add((i, ("pair", rest[0], rest[1])))
+        if placed:
+            # put each corner pair right after the cell before the corner
+            by_cell: Dict[Tuple[int, int], List[Tuple[Any, ...]]] = {}
+            for i, pc in sorted(placed, key=lambda q: q[0]):
+                before = next(iter(crossed[i - 1]), None)
+                by_cell.setdefault(before, []).append(pc)
+            for pc in pieces:
+                result.append(pc)
+                if pc[0] == "in":
+                    for extra in by_cell.pop(pc[1], []):
+                        if extra not in seen:
+                            seen.add(extra)
+                            result.append(extra)
+            pieces = result
+    return pieces
 
 
 def _corpse_part_ids(corpse: Any) -> List[str]:
@@ -21646,6 +21774,8 @@ class Match:
             return dx + dy <= radius
         if metric == "euclidean":
             return dx * dx + dy * dy <= radius * radius
+        if metric in ALTERNATING_NAMES:
+            return max(dx, dy) + min(dx, dy) // 2 <= radius
         return max(dx, dy) <= radius   # square_radius (Chebyshev)
 
     def _stamp_anchored_zone(self, name: str, mp: "Map") -> None:
@@ -25187,6 +25317,73 @@ class Match:
         drift on the corner rule. `mp`: the map (None: the viewer's)."""
         return not self._los_stop(viewer_id, x1, y1, x2, y2, mp)[1]
 
+    def corner_line_blocked(self, viewer_id: Optional[str],
+                            p0: Tuple[int, int], p1: Tuple[int, int],
+                            mp: "Map", skip: Set[Tuple[int, int]],
+                            blocks: Callable[[int, int], bool]) -> bool:
+        """Is the segment p0 -> p1 (doubled cell units, segment_pieces)
+        blocked (#638)? A cell it crosses blocks when `blocks` says so; two
+        cells it only runs between follow los_corner_mode: permissive, both
+        must block; strict, either does; open, a touch never blocks. Cells
+        in `skip` (the two bodies) never block, nor do cells off the
+        map."""
+        mode = str(self.rules.get("los_corner_mode", "permissive"))
+        memo: Dict[Tuple[int, int], bool] = {}
+
+        def hit(c: Tuple[int, int]) -> bool:
+            if c in skip:
+                return False
+            if c not in memo:
+                memo[c] = (mp.in_rect(*c) and bool(blocks(*c)))
+            return memo[c]
+
+        for piece in segment_pieces(p0[0], p0[1], p1[0], p1[1]):
+            if piece[0] == "in":
+                if hit(piece[1]):
+                    return True
+            elif mode == "strict":
+                if hit(piece[1]) or hit(piece[2]):
+                    return True
+            elif mode != "open":
+                if hit(piece[1]) and hit(piece[2]):
+                    return True
+        return False
+
+    def corner_blocked(self, viewer_id: Optional[str],
+                       a_cells: List[Tuple[int, int]],
+                       b_cells: List[Tuple[int, int]], mp: "Map",
+                       blocks: Callable[[int, int], bool],
+                       charge: Callable[[int], None]) -> Tuple[int, Any]:
+        """Corner-to-corner cover (#638, the 5e DMG rule): from each corner
+        of the cells `a_cells` (the attacker's space) draw a line to the
+        four corners of one square of `b_cells`; the answer is the fewest
+        blocked lines over every such corner and square (0 none, 4 total),
+        with the corner and square that give it. `charge(n)` is called with
+        the cells each line walks (the caller's budget)."""
+        skip = set(a_cells) | set(b_cells)
+        corners = sorted({(2 * x + ex, 2 * y + ey) for x, y in a_cells
+                          for ex in (-1, 1) for ey in (-1, 1)},
+                         key=lambda c: (c[1], c[0]))
+        best: Optional[int] = None
+        best_at: Any = None
+        for sq in b_cells:
+            targets = [(2 * sq[0] + ex, 2 * sq[1] + ey)
+                       for ey in (-1, 1) for ex in (-1, 1)]
+            for c in corners:
+                n = 0
+                for t in targets:
+                    charge(abs(t[0] - c[0]) // 2 + abs(t[1] - c[1]) // 2 + 1)
+                    if self.corner_line_blocked(viewer_id, c, t, mp, skip,
+                                                blocks):
+                        n += 1
+                        if best is not None and n >= best:
+                            break
+                if best is None or n < best:
+                    best, best_at = n, (c, sq)
+                    if n == 0:
+                        return 0, best_at
+        return (4 if best is None else best), best_at
+
     def _check_line_budget(self, x1: int, y1: int, x2: int, y2: int,
                            what: str = "sight line") -> None:
         """Refuse a sight/geometry line longer than the formula_cell_limit
@@ -26581,19 +26778,9 @@ class Match:
         euclidean float), so two 1×1 rects reduce to anchor distance."""
         gx = max(0, ax - (bx + bw - 1), bx - (ax + aw - 1))
         gy = max(0, ay - (by + bh - 1), by - (ay + ah - 1))
-        if mode in ("manhattan", "manhattan_distance"):
-            return int(gx + gy)
-        if mode in ("euclidean", "euclidean_distance"):
-            return math.sqrt(gx * gx + gy * gy)
-        if mode in ("square_radius", "square_radius_distance"):
-            return int(max(gx, gy))   # Chebyshev, the default
-        # Any other name used to fall through to Chebyshev, so a typo'd
-        # metric in entities_within / nearest_entity / `near:` was silently
-        # ignored.
-        raise VTTError(
-            f"unknown distance mode {mode!r}. Allowed: euclidean, "
-            f"euclidean_distance, manhattan, manhattan_distance, "
-            f"square_radius, square_radius_distance.")
+        # An unknown name is refused (a typo'd metric used to fall through
+        # to Chebyshev in entities_within / nearest_entity / `near:`).
+        return metric_gap(gx, gy, mode)
 
     def entity_gap_distance(self, e_ref: "Entity", e_other: "Entity",
                             mode: str = "square_radius") -> float:
