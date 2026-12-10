@@ -57069,3 +57069,121 @@ lost with a line and c1's extra turn runs. A dead unit (a corpse) can't
 be granted one.
 z1 and c1 on two teams, each alone, take plain extra turns. A revived
 pair's group turn ends at `!turn set`, which gives c1 its turn.
+
+SCENARIO 1460 — Defaults on zone_get, tile_get and status_get: a missing path or status answers the default, a missing zone, unit or off-map cell stays an error, a path the reader may not read answers the default (#652, user picks)
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new gd GD 8 6
+!match use gd
+!ent add hero Hero 20 1 1 10
+!ent set_vars hero footprint_w=2 footprint_h=2
+!zone new trap
+!zone add trap 4 4
+!zone set trap dmg 5
+!zone set trap secret.code 42
+!tile set 5 5 mud.depth 3
+!status def burn
+!status apply hero burn level=2
+!assert "zone_get('trap', 'dmg', 0) == 5 and zone_get('trap', 'nope', 7) == 7"
+!assert "tile_get(5, 5, 'mud.depth', 0) == 3 and tile_get(5, 5, 'mud.width', 1) == 1 and tile_get(2, 2, 'x', None) == None"
+!assert "status_get('hero', 'burn', 'level', 0) == 2 and status_get('hero', 'burn', 'nope', 'n') == 'n' and status_get('hero', 'stun', 'level', 0) == 0"
+!eval "zone_get('ghost', 'dmg', 0)"
+?? not found
+!eval "tile_get(50, 50, 'mud', 0)"
+?? outside
+!eval "status_get('nobody', 'burn', 'level', 0)"
+?? unknown entity
+!eval "zone_get('trap', 'nope')"
+?? has no value
+!system set default private_zone_data secret
+!match new gd2 GD2 4 4
+!match use gd
+!host add bob
+!as player ann
+!assert "zone_get('trap', 'secret.code', 'hidden') == 'hidden' and zone_get('trap', 'dmg', 0) == 5"
+!as host
+!assert "zone_get('trap', 'secret.code', 'hidden') == 42"
+!system unset default private_zone_data
+HARNESS-ALLOWS-ERRORS
+
+Expected: each reader takes a default as its last argument: a missing data
+path, tile field, status field or a status the unit lacks answers it (a
+cell with no data too); a missing zone, an off-map cell and an unknown
+unit stay errors, and without a default a missing path is still an error.
+Under private_zone_data a player's read of the hidden path answers the
+default, while the host reads the value.
+
+SCENARIO 1461 — Zero-die pools and `$()` inside a word: `0d10>=6` rolls nothing, 0dN in every group form, `!roll $(pool)d10>=6f1` splices the pool in, a `$()` giving spaces inside a word is refused, a player's embedded `$()` follows inline_args_access (#651, user picks)
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new zd ZD 8 6
+!match use zd
+!ent add hero Hero 20 1 1 10
+!ent set_vars hero footprint_w=2 footprint_h=2 pool=0 hunger=2
+!roll 0d10>=6
+?? 0d10>=6 [] → 0 successes
+!assert "roll('0d10>=6') == 0 and roll('0d6!') == 0 and roll('0d6kh1+2') == 2 and roll_dice('0d10') == [] and roll_odds('0d6', '>=', 0) == 1"
+!roll odds 0d6+3 >= 3
+?? 100
+!ent set_var hero pool 5
+!roll $(entity[hero].pool)d10>=6f1
+?? 5d10>=6f1
+!roll $(entity[hero].pool - entity[hero].hunger)d10>=6
+?? 3d10>=6
+!ent set_var hero tag x$(entity[hero].pool)y
+!assert "entity[hero].tag == 'x5y'"
+!roll $('a b')d6
+?? must give one word
+!match var set label "$('two words')"
+!assert "match.label == 'two words'"
+!system set default inline_args_access host
+!host add bob
+!as player ann
+!roll $(1)d6
+?? host-only
+!as host
+!system unset default inline_args_access
+HARNESS-ALLOWS-ERRORS
+
+Expected: a die count of 0 rolls no dice and adds 0, in a success test
+(`[] → 0 successes`), an explode, a keep and roll_dice / roll_odds. A
+`$()` inside a word is evaluated and its text put in its place (the pool,
+5, or 5 - 2 = 3 dice), in a `key value` word too; one giving text with
+spaces inside a word is refused naming the word, while a whole-word `$()`
+keeps its spaces. A player's embedded `$()` is refused under
+inline_args_access host like a whole-word one.
+
+SCENARIO 1462 — Time values: the time_units rule, split_units / format_duration / parse_duration, units= per call, slice on text; refusals for a bad table, an unknown unit and a negative time (#636, user picks)
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new tv TV 6 6
+!match use tv
+!ent add hero Hero 20 1 1 10
+!ent set_vars hero footprint_w=2 footprint_h=2 clock=1950
+!assert "split_units(1950) == {'d': 1, 'h': 8, 'm': 30} and format_duration(1950) == '1d 8h 30m' and format_duration(0) == '0m' and format_duration(-90) == '-1h 30m'"
+!assert "parse_duration('1d 8h 30m') == 1950 and parse_duration('8h') == 480 and parse_duration('1d8h') == 1920 and parse_duration('45') == 45 and parse_duration(12) == 12"
+!assert "format_duration(entity[hero].clock + parse_duration('45m')) == '1d 9h 15m'"
+!assert "format_duration(7, units='w:7,d:1') == '1w' and split_units(10, units={'w': 7, 'd': 1}) == {'w': 1, 'd': 3}"
+!assert "slice('Day 1 08:30', 0, 5) == 'Day 1' and slice('Day 1 08:30', -5) == '08:30' and slice([1, 2, 3], 1) == [2, 3]"
+!system set default time_units y:525600,d:1440,h:60,m:1
+!assert "format_duration(527040) == '1y 1d'"
+!system set default time_units h:60,d:1440
+?? base unit
+!system set default time_units d:1440,d:60,m:1
+?? named twice
+!eval "parse_duration('3 fortnights')"
+?? unknown unit `fortnights`
+!eval "parse_duration('-2h')"
+?? can't be negative
+!eval "format_duration(1.5)"
+?? whole number
+!ent set_var hero shown $(format_duration(entity[hero].clock))
+!assert "entity[hero].shown == '1d 8h 30m'"
+!system unset default time_units
+HARNESS-ALLOWS-ERRORS
+
+Expected: with the default table (days, hours, minutes counted in
+minutes) 1950 splits into 1d 8h 30m and formats that way; zero is `0m`, a
+negative time leads with `-`; parse_duration reads spaced, joined and bare
+forms. `units=` replaces the table for a call (text or a dict); slice
+takes text. A table with years formats a year and a day. A table without a
+base unit, or naming a unit twice, is refused; an unknown unit, a negative
+time and a fractional time are refused. format_duration works in a `$()`
+argument (it only reads).

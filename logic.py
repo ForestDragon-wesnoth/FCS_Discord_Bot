@@ -3274,6 +3274,19 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "within a tier. Ops not listed sort last (then by source order)."
         ),
     },
+    "time_units": {
+        "default": "d:1440,h:60,m:1",
+        "schema": {"type": "str"},
+        "desc": (
+            "The time units split_units / format_duration / "
+            "parse_duration use (#636): `name:size` entries, each size a "
+            "whole number of the base unit (the one of size 1, which the "
+            "list must hold), at most TIME_UNITS_MAX entries; a child "
+            "system's value replaces its parent's whole. Default: days, "
+            "hours and minutes counted in minutes. A call's `units=` (the "
+            "same text, or a dict) replaces it for that call."
+        ),
+    },
     "modifier_stat_caps": {
         "default": "",
         "schema": {"type": "str"},
@@ -8742,6 +8755,58 @@ def _check_stat_caps(key: str, raw: str) -> str:
     return ",".join(out)
 
 
+TIME_UNITS_MAX = 20
+
+
+def parse_time_units(raw: Any, what: str = "time_units") -> List[Tuple[str, int]]:
+    """A time-unit table (#636) from `name:size` text or a {name: size}
+    dict: [(name, size)] biggest first. Names are letters, sizes whole
+    numbers >= 1, one of them 1 (the base unit), each name once, at most
+    TIME_UNITS_MAX."""
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    elif isinstance(raw, str):
+        items = []
+        for tok in (t.strip() for t in raw.split(",")):
+            if not tok:
+                continue
+            name, sep, num = tok.partition(":")
+            if not sep:
+                raise VTTError(f"{what} takes `name:size` entries "
+                               f"(`d:1440,h:60,m:1`), got `{tok}`.")
+            items.append((name.strip(), num.strip()))
+    else:
+        raise VTTError(f"{what} is `name:size` text or a dict of sizes.")
+    out: List[Tuple[str, int]] = []
+    seen: Set[str] = set()
+    for name, size in items:
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z]+", name):
+            raise VTTError(f"{what}: a unit's name is letters only, not "
+                           f"`{name}`.")
+        if isinstance(size, str):
+            size = int(size) if re.fullmatch(r"\d+", size) else None
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            raise VTTError(f"{what}: unit `{name}`'s size is a whole number "
+                           f"of at least 1.")
+        if name in seen:
+            raise VTTError(f"{what}: unit `{name}` is named twice.")
+        seen.add(name)
+        out.append((name, size))
+    if not out:
+        raise VTTError(f"{what} names no unit.")
+    if len(out) > TIME_UNITS_MAX:
+        raise VTTError(f"{what} holds at most {TIME_UNITS_MAX} units.")
+    if not any(sz == 1 for _n, sz in out):
+        raise VTTError(f"{what} needs a base unit of size 1 (`m:1`).")
+    out.sort(key=lambda t: -t[1])
+    return out
+
+
+def _check_time_units(key: str, raw: str) -> str:
+    units = parse_time_units(raw, f"Setting '{key}'")
+    return ",".join(f"{n}:{sz}" for n, sz in units)
+
+
 def _check_op_priority(key: str, raw: str) -> str:
     out = []
     for tok in (t.strip() for t in raw.split(",")):
@@ -9076,6 +9141,7 @@ _FORMAT_RULE_CHECKS = {
     "private_tile_data": _check_private_paths,
     "size_categories": _check_size_scale,
     "modifier_stat_caps": _check_stat_caps,
+    "time_units": _check_time_units,
     "modifier_op_priority": _check_op_priority,
     "status_resist_op_priority": _check_resist_op_priority,
     "preview_color": _check_rgb_rule,

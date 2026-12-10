@@ -732,10 +732,10 @@ class _DiceGroup:
                     f"{where}: die sides {n} out of range "
                     f"(1..{_ROLL_MAX_SIDES}) in '{_echo(spec)}'.")
             self.lo, self.hi = 1, n
-        if self.count < 1 or self.count > _ROLL_MAX_DICE:
+        if self.count < 0 or self.count > _ROLL_MAX_DICE:
             raise FormulaError(
                 f"{where}: die count {self.count} out of range "
-                f"(1..{_ROLL_MAX_DICE}) in '{_echo(spec)}'.")
+                f"(0..{_ROLL_MAX_DICE}) in '{_echo(spec)}'.")
         self.explode = False
         self.rerolls: list = []        # (op, n)
         self.reroll_once: Optional[bool] = None
@@ -3142,10 +3142,14 @@ def _drop(v: Any, n: Any) -> list:
     return _list_arg(v, "drop")[_whole(n, "drop", "n"):]
 
 
-def _slice(v: Any, start: Any, end: Any = None) -> list:
+def _slice(v: Any, start: Any, end: Any = None) -> Any:
     """slice(list, start, end=None): the items from index `start` up to
     (not including) `end` (None = to the end); negative indexes count from
-    the end (-1 is the last item)."""
+    the end (-1 is the last item). On text, the characters (#636)."""
+    if isinstance(v, str):
+        a = _whole(start, "slice", "start")
+        b = None if end is None else _whole(end, "slice", "end")
+        return v[a:b]
     items = _list_arg(v, "slice")
     a = _whole(start, "slice", "start")
     b = None if end is None else _whole(end, "slice", "end")
@@ -4296,6 +4300,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # fits at a cell (#540) and every spot where it does (#522); a
     # corpse's cell and the corpses near a cell (#396).
     "teams", "group_names", "entities_in_cells", "own_turns", "fits_at",
+    "split_units", "format_duration", "parse_duration",
     "free_cells_near", "corpse_cell", "corpses_within",
 )
 
@@ -4378,6 +4383,7 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "passive_get",
     "reactions_used", "reactions_picked", "reactions_picked_list",
     "teams", "group_names", "entities_in_cells", "own_turns", "fits_at",
+    "split_units", "format_duration", "parse_duration",
     "free_cells_near", "corpse_cell", "corpses_within",
     "exists", "is_alive", "cell_behind",
     "last_damage", "last_healing", "status_source", "status_held_by",
@@ -6873,10 +6879,16 @@ class FormulaEngine:
         # entity-var reads); tile_has returns False instead of raising
         # so formulas can use it as a guard before tile_get. Both
         # accept integer coordinates and a dotted string path.
-        def _tile_get(x: Any, y: Any, path: Any) -> Any:
-            """tile_get(x, y, path): read a field of a cell's tile data (a
-            dotted path; the tile's template fills fields it lacks); an
-            error when missing, so test with tile_has."""
+        def _tile_get(x: Any, y: Any, path: Any,
+                      default: Any = _GET_MISSING) -> Any:
+            """tile_get(x, y, path[, default]): read a field of a cell's
+            tile data (a dotted path; the tile's template fills fields it
+            lacks); a missing field is an error unless `default` is given
+            (#652), which a field the reader may not read answers too. A
+            cell off the map stays an error."""
+            if default is not _GET_MISSING:
+                if not _tile_has(x, y, path) and _cur_map().in_bounds(x, y):
+                    return copy.deepcopy(default)
             if not isinstance(x, int) or isinstance(x, bool):
                 raise FormulaError(
                     f"tile_get(x, y, path): x must be int, got "
@@ -7941,16 +7953,32 @@ class FormulaEngine:
                 cur = cur[k]
             return True
 
-        def _status_get(eid_t: Any, name: Any, path: Any) -> Any:
-            """status_get(eid, name, path): read a field of the unit's status
-            instance (a dotted path such as 'level' or 'duration'); the unit
-            must have the status. A field the instance lacks is read from
-            the definition's level entries matching its level (#259)."""
+        def _status_get(eid_t: Any, name: Any, path: Any,
+                        default: Any = _GET_MISSING) -> Any:
+            """status_get(eid, name, path[, default]): read a field of the
+            unit's status instance (a dotted path such as 'level' or
+            'duration'). A field the instance lacks is read from the
+            definition's level entries matching its level (#259). A unit
+            without the status, or a missing field, is an error unless
+            `default` is given (#652); a missing unit stays an error."""
             eid = _eid(eid_t)
             if not isinstance(name, str):
                 raise FormulaError("status_get(eid, name, path): name must be a string.")
             if not isinstance(path, str) or not path:
                 raise FormulaError("status_get(eid, name, path): path must be a non-empty string.")
+            if default is not _GET_MISSING:
+                e0 = match.entities.get(eid)
+                if e0 is None:
+                    raise FormulaError(f"unknown entity id '{eid}'.")
+                if name not in e0.status:
+                    return copy.deepcopy(default)
+                cur0 = _status_read_view(name, _status_data(
+                    eid, name, must_exist=True)[0])
+                for k in path.split("."):
+                    if not isinstance(cur0, dict) or k not in cur0:
+                        return copy.deepcopy(default)
+                    cur0 = cur0[k]
+                return copy.deepcopy(cur0)
             data, _ = _status_data(eid, name, must_exist=True)
             cur = _status_read_view(name, data)
             keys = path.split(".")
@@ -11483,12 +11511,19 @@ class FormulaEngine:
             z = match.find_zone(zn) if _known_zone(zn, "zone_size") else None
             return len(z["cells"]) if z is not None else 0
 
-        def _zone_get(name: Any, path: Any) -> Any:
-            """zone_get(name, path): read the zone's data at a dotted
-            path. Raises on a missing zone or path."""
+        def _zone_get(name: Any, path: Any, default: Any = _GET_MISSING) -> Any:
+            """zone_get(name, path[, default]): read the zone's data at a
+            dotted path. Raises on a missing zone; a missing path raises
+            unless `default` is given (#652), which a path the reader may
+            not read answers too."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("zone_get(name, path): path must be a non-empty string.")
             zn = _zone_name(name, "zone_get")
+            if default is not _GET_MISSING:
+                if match.find_zone(zn) is None:
+                    raise FormulaError(f"zone_get: zone '{zn}' not found.")
+                if _zone_hidden(zn, path) or not match.zone_has_path(zn, path):
+                    return copy.deepcopy(default)
             if _zone_hidden(zn, path):
                 raise FormulaError(f"zone '{zn}' has no value at '{path}'.")
             try:
@@ -12344,6 +12379,105 @@ class FormulaEngine:
             c = match.own_turn_counts.get(eid) or [0, 0]
             return int(c[1] if acted else c[0])
         ns["own_turns"] = _own_turns
+
+        # ---- time values (#636): the time_units rule's table. ----
+        def _time_table(units: Any, fname: str):
+            from logic import parse_time_units
+            raw = (units if units is not None
+                   else match.rules.get("time_units", "d:1440,h:60,m:1"))
+            try:
+                return parse_time_units(raw, f"{fname}: units")
+            except VTTError as ex:
+                raise FormulaError(str(ex))
+
+        def _time_count(n: Any, fname: str) -> int:
+            if isinstance(n, bool) or not isinstance(n, (int, float)) or (
+                    isinstance(n, float) and not n.is_integer()):
+                raise FormulaError(f"{fname}: the time is a whole number "
+                                   f"of the base unit.")
+            n = int(n)
+            if abs(n) > 10 ** 15:
+                raise FormulaError(f"{fname}: the time is too large.")
+            return n
+
+        def _split_units(n: Any, units: Any = None) -> dict:
+            """split_units(n, units=None): a time of n base units (the
+            time_units rule's, or `units=`) as {unit: count}, biggest unit
+            first: split_units(1950) -> {'d': 1, 'h': 8, 'm': 30}. Every
+            unit is listed, zeros too; a negative time gives negative
+            counts."""
+            table = _time_table(units, "split_units")
+            n = _time_count(n, "split_units")
+            sign = -1 if n < 0 else 1
+            rest = abs(n)
+            out: Dict[str, int] = {}
+            for name, size in table:
+                out[name] = sign * (rest // size)
+                rest %= size
+            return out
+
+        def _format_duration(n: Any, units: Any = None) -> str:
+            """format_duration(n, units=None): a time of n base units as
+            text, biggest unit first, zero parts left out:
+            format_duration(1950) -> '1d 8h 30m'; 0 -> '0m' (the base
+            unit); a negative time leads with '-'."""
+            table = _time_table(units, "format_duration")
+            n = _time_count(n, "format_duration")
+            parts = [f"{abs(c)}{u}" for u, c in
+                     _split_units(abs(n), units).items() if c]
+            if not parts:
+                base = next(u for u, sz in table if sz == 1)
+                return f"0{base}"
+            return ("-" if n < 0 else "") + " ".join(parts)
+
+        def _parse_duration(text: Any, units: Any = None) -> int:
+            """parse_duration(text, units=None): a time written with the
+            time units ('8h', '1d 8h 30m', '1d8h') as a number of base
+            units; a bare number is base units. An unknown unit is refused
+            naming the known ones, a negative time too."""
+            table = _time_table(units, "parse_duration")
+            if isinstance(text, (int, float)) and not isinstance(text, bool):
+                n = _time_count(text, "parse_duration")
+                if n < 0:
+                    raise FormulaError("parse_duration: a time can't be "
+                                       "negative.")
+                return n
+            if not isinstance(text, str) or not text.strip():
+                raise FormulaError("parse_duration(text): text is a time "
+                                   "such as '1d 8h 30m'.")
+            if len(text) > 200:
+                raise FormulaError("parse_duration: the text is too long.")
+            src = text.strip()
+            if src.startswith("-"):
+                raise FormulaError("parse_duration: a time can't be "
+                                   "negative.")
+            if re.fullmatch(r"\d+", src):
+                return int(src)
+            sizes = dict(table)
+            total = 0
+            pos = 0
+            compact = re.sub(r"\s+", "", src)
+            for m_ in re.finditer(r"(\d+)([A-Za-z]+)", compact):
+                if m_.start() != pos:
+                    break
+                pos = m_.end()
+                u = m_.group(2)
+                if u not in sizes:
+                    raise FormulaError(
+                        f"parse_duration: unknown unit `{u}` in "
+                        f"'{_echo(text)}' (known: "
+                        f"{', '.join(n_ for n_, _sz in table)}).")
+                total += int(m_.group(1)) * sizes[u]
+            if pos != len(compact) or pos == 0:
+                raise FormulaError(
+                    f"parse_duration: '{_echo(text)}' isn't a time "
+                    f"(numbers with units: '1d 8h 30m'; known units: "
+                    f"{', '.join(n_ for n_, _sz in table)}).")
+            return total
+
+        ns["split_units"] = _split_units
+        ns["format_duration"] = _format_duration
+        ns["parse_duration"] = _parse_duration
 
         def _next_turns(n=None) -> List[str]:
             """next_turns(n=None): the ids of the next n turns as the turn
@@ -15316,14 +15450,72 @@ _QUOTED_RE = re.compile(r'^\s*\$\(\s*"(?P<body>.*)"\s*\)\s*$', flags=re.DOTALL)
 _BARE_RE   = re.compile(r'^\s*\$\((?P<body>.*)\)\s*$',           flags=re.DOTALL)
 
 
+def _dollar_spans(token: str) -> List[Tuple[int, int]]:
+    """The `$(...)` pieces of a word, as (start, end) spans: each `$(` to
+    its matching `)`, parentheses inside quotes ignored. An unclosed one
+    is malformed."""
+    spans: List[Tuple[int, int]] = []
+    i = 0
+    while True:
+        i = token.find("$(", i)
+        if i < 0:
+            return spans
+        depth, j, quote = 0, i + 1, ""
+        while j < len(token):
+            c = token[j]
+            if quote:
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == quote:
+                    quote = ""
+            elif c in "'\"":
+                quote = c
+            elif c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= len(token):
+            raise FormulaError(f"Malformed formula token: {token!r}")
+        spans.append((i, j + 1))
+        i = j + 1
+
+
 def resolve_arg_token(token: str, match, self_id: Optional[str] = None) -> str:
     """
     If `token` is a $("...") or $(...) formula, evaluate it as an expression
     against `match` (with `this` = current-turn entity, `self` = self_id) and
-    return the stringified result. Otherwise return `token` unchanged.
+    return the stringified result. A word holding `$()` pieces among other
+    text (`$(pool)d10>=6`, `key=$(n)`) gets each piece's text in its place
+    (#651); a piece giving text with spaces there is refused, naming the
+    word. Otherwise return `token` unchanged.
     """
-    if not isinstance(token, str) or not token.startswith("$("):
+    if not isinstance(token, str) or "$(" not in token:
         return token
+    spans = _dollar_spans(token)
+    if not (len(spans) == 1 and spans[0] == (0, len(token))):
+        out: List[str] = []
+        last = 0
+        for a, b in spans:
+            out.append(token[last:a])
+            piece = _resolve_whole_token(token[a:b], match, self_id)
+            if any(ch.isspace() for ch in piece):
+                raise FormulaError(
+                    f"`{_echo(token)}`: the `$()` in this word gives text "
+                    f"with spaces ({_echo(piece)!r}); a `$()` inside a word "
+                    f"must give one word.")
+            out.append(piece)
+            last = b
+        out.append(token[last:])
+        return "".join(out)
+    return _resolve_whole_token(token, match, self_id)
+
+
+def _resolve_whole_token(token: str, match, self_id: Optional[str]) -> str:
+    """One `$(...)` token, evaluated (resolve_arg_token)."""
     m = _QUOTED_RE.match(token) or _BARE_RE.match(token)
     if m is None:
         raise FormulaError(f"Malformed formula token: {token!r}")

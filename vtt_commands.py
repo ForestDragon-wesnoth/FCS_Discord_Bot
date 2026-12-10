@@ -1093,8 +1093,7 @@ class CommandRegistry:
     @staticmethod
     def _has_inline_token(args: List[str]) -> bool:
         # `key=$(...)` counts too (`!ent set_vars` evaluates it).
-        return any(isinstance(a, str) and (a.startswith("$(") or "=$(" in a)
-                   for a in args)
+        return any(isinstance(a, str) and "$(" in a for a in args)
 
     def _gate_decision(self, name: str, args: List[str],
                        ctx: ReplyContext, mgr: MatchManager) -> str:
