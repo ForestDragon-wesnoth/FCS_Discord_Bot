@@ -55946,3 +55946,94 @@ the red channel without the tile template's name. `!ent var_move` of a vital is 
 destination; moving or clearing a team's clamp table is refused; `!map var list` leaves the clamp table out. Applying
 leader to the 2x2 captain makes the banner aura, whose grant of rallied makes the morale auras, whose grant of steady
 reaches the recruit in the same command.
+
+SCENARIO 1439 — Pass 85 fixes: one selector budget for the whole command, list work counted, `me` on a hidden focus, `!match rerun undo` journaled, lifetimes in turn past the formula limit, hook marks of cleared tiles and deleted maps (X34, V40, J19, L83, L84)
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pq PQ 12 10
+!match use pq
+!ent add hero Hero 30 2 2 5
+!ent add a1 A 5 4 4 1
+!ent add a2 A 5 5 4 1
+!ent add a3 A 5 6 4 1
+!ent set_vars hero team=red fog_vision_radius=3
+!owner ceiling selector_formula_checks 6
+!find "where:1 > 0" count
+?? **4** matches
+!foreach team=red ; find "where:1 > 0" count
+!foreach "where:1 > 0" ; find "where:1 > 0" count
+?? owner limit selector_formula_checks
+!owner ceiling selector_formula_checks reset
+!system set default formula_size_limit 1000
+!find "where:len(range(900)) + len(range(900)) + len(range(900)) > 0" count
+?? list values over the query
+!system set default formula_size_limit 100000
+!ent add spy Spy 5 4 2 1
+!ent set_vars spy team=blue
+!ent add ghost Ghost 5 5 2 1
+!ent set_vars ghost team=blue __death_result=delete
+!match fog on
+!match bind pov=red
+!as player pat
+!ent focus spy
+!as player ann
+!ent focus ghost
+!dist hero me
+?? `ghost`
+!as host
+!ent tp spy 11 9
+!ent kill ghost
+!as player pat
+!dist hero me
+?? `me` names the unit you focused, and you have none
+!as player ann
+!dist hero me
+?? `me` names the unit you focused, and you have none
+!as host
+!match unbind
+!match use pq
+!tile def new plate
+!tile def hook plate on_enter "if not get(this_hook_unit, 'done', False):\n    this_hook_unit.done = True\n    say('pressed')"
+!tile place plate 3 2
+!ent move hero 1 right
+?? pressed
+!tile clear 3 2
+!tile hook 3 2 on_enter "say('new plate')"
+!ent move hero 1 left
+!ent move hero 1 right
+?? new plate
+!assert "not var_has('hero', 'passive_data')"
+!system set default lifetime_when turn_end
+!system set default lifetime_tick_formula "max(expires_in - 1, 1)"
+!owner ceiling lifetime_formula_checks 2
+!tile set 1 9 expires_in 5
+!tile set 2 9 expires_in 5
+!tile set 3 9 expires_in 5
+!tile set 4 9 expires_in 5
+!turn next
+!turn next
+!turn next
+!assert "tile_get(4, 9, 'expires_in') < 5 and tile_get(1, 9, 'expires_in') < 5"
+!owner ceiling lifetime_formula_checks reset
+!system set default lifetime_tick_formula ""
+!system set default lifetime_when round_end
+
+!match new rq RQ 6 6
+!match use rq
+!ent add hero Hero 20 2 2 5 team=red
+!ent hp hero -1
+!match rerun
+!system set default team_var side
+!match rerun undo
+!match journal 3
+?? after `!match rerun undo
+!assert "var_get('hero', 'side', '') == 'red'"
+!system set default team_var team
+Expected: with selector_formula_checks at 6, one `!find` with `where:` reads 4 units; a `!foreach` whose every line
+queries `where:` again shares that budget across the command, so the sweep is refused once 6 readings are spent. With
+formula_size_limit 1000 (10,000 list values for a query), reading `len(range(900))` for each unit runs past the
+query's allowance and is refused. Two players focus blue units while red sees them (the ghost's `me` resolves); once the spy walks out of
+sight and the ghost dies with no corpse, both players' `me` answer "no focus" alike. A cleared tile's per-unit
+mark goes with it: a new hook on the cell fires for the hero again. With lifetime_formula_checks at 2, four tiles
+counting through a custom formula all count within two countdowns (each countdown starts where the last stopped).
+`!match rerun undo` under a changed team_var records the restored match in its journal.

@@ -1252,6 +1252,9 @@ class CommandRegistry:
         # run shares the outer command's.
         odds_token = (ODDS_BUDGET.set([0]) if ODDS_BUDGET.get() is None
                       else None)
+        # The selector budget the same way (X34).
+        query_token = (_QUERY_COMMAND.set([None])
+                       if _QUERY_COMMAND.get() is None else None)
         # Lines about one unit (deaths, revives) carry a tag naming it; every
         # reply of this command drops those its channel's view can't see
         # and strips the tag from the rest.
@@ -1340,6 +1343,8 @@ class CommandRegistry:
                 PRIVATE_SCAN.reset(scan_token)
             if odds_token is not None:
                 ODDS_BUDGET.reset(odds_token)
+            if query_token is not None:
+                _QUERY_COMMAND.reset(query_token)
             CURRENT_WORKSPACE.reset(ws_token)
             COMMAND_CTX.reset(cctx_token)
             FORMULA_LOG_SINK.reset(sink_token)
@@ -5410,6 +5415,28 @@ async def _private_reminder(ctx: ReplyContext, mgr: MatchManager,
         f"or `!ent info <id> full` shows them (private_var_host_reminder).")
 
 
+def _resolve_me_seen(m: Any, token: Any) -> Any:
+    """`me` (#400) as resolve_me reads it; for a player under a team view,
+    a focused unit (or corpse) the view can't see answers as no focus at
+    all (V40: a hidden unit and a deleted one answered apart)."""
+    eid = resolve_me(m, token)
+    tv = _TYPED_UNIT_VIEW.get()
+    if eid != token and tv is not None and tv[0] == getattr(m, "id", None) \
+            and not tv[2]:
+        if eid in m.entities:
+            hidden = _pov_hides(m, tv[1], eid)
+        else:
+            loc = m.find_corpse(eid)
+            hidden = loc is None or not m.corpse_visible_to(
+                eid, loc[2], loc[0], loc[1], tv[1], loc[3])
+    else:
+        hidden = False
+    if hidden:
+        raise NotFound("`me` names the unit you focused, and you have none "
+                       "on this match: `!ent focus <unit>` sets it.")
+    return eid
+
+
 def _resolve_eid(m, token: str, view: bool = True) -> str:
     """
     Accepts an entity id token and returns a concrete entity id.
@@ -5434,7 +5461,7 @@ def _resolve_eid(m, token: str, view: bool = True) -> str:
         if not eid:
             raise NotFound("No current entity (turn order is empty).")
     elif t == "me":
-        eid = resolve_me(m, token)
+        eid = _resolve_me_seen(m, token)
     tv = _TYPED_UNIT_VIEW.get() if view else None
     if tv is not None and tv[0] == getattr(m, "id", None) and (
             eid not in m.entities or _pov_hides(m, tv[1], eid)):
@@ -12931,6 +12958,26 @@ async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
         _rerun_handover(mgr, m, old)
     mgr.matches[mid] = old
     mgr.apply_system_rules(old)
+    if old.journal is not None and old.system_name in mgr.systems:
+        # J19: the restore under today's rules (a var-name rule changed
+        # meanwhile renames vars) is journaled, chain and state, so a
+        # replay goes on from what the server holds.
+        now = chain_systems(mgr, old)
+        if now != _journal_known_systems(old.journal):
+            old.journal.add({"kind": "systems", "at": _now_iso(),
+                             "by": COMMAND_USER.get() or "",
+                             "uid": ctx_user(ctx),
+                             "cmd": ["match", "rerun", "undo", mid],
+                             "system_name": old.system_name,
+                             "systems": now})
+        post = old.to_dict(include_history=False)
+        old.journal.add_state({"kind": "state", "at": _now_iso(),
+                               "by": COMMAND_USER.get() or "",
+                               "cmd": ["match", "rerun", "undo", mid],
+                               "rng": [effective_seed(old),
+                                       old.rng_position(),
+                                       old.rng_position()],
+                               "hash": state_hash(post, old)}, post)
     handled = getattr(mgr, "_journal_handled", None)
     if handled is not None:
         handled.add(mid)
@@ -16929,7 +16976,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         args[1] = resolve_arg_token(args[1], m, self_id=None)
         if sub != "add":
             # `me` (#400): the caller's focused unit.
-            args[1] = resolve_me(m, args[1])
+            args[1] = _resolve_me_seen(m, args[1])
 
     self_id: Optional[str] = None
     if len(args) >= 2:
@@ -23013,12 +23060,29 @@ class _WhereState:
         self.first: Optional[str] = None
 
 
+# X34: the selector budget of the top-level command under way, shared by
+# every query it runs (each `!find`, a `!foreach` selector and every inner
+# line), as the dice odds budget is: a sweep of queries got a fresh budget
+# per line. [budget dict or None]; None outside a command.
+_QUERY_COMMAND: "contextvars.ContextVar[Optional[list]]" = \
+    contextvars.ContextVar("vtt_query_command", default=None)
+
+
 def _query_budget(m: Match) -> Dict[str, Any]:
-    """One selector query's budget (X32): selector_formula_checks readings
-    over all its `where:` words, and one formula_cell_limit of cells for
-    every area builder they call and every `sees:` sight line."""
-    return {"left": owner_limit("selector_formula_checks"),
-            "cells": [int(m.rules.get("formula_cell_limit", 100000))]}
+    """The selector budget (X32, X34): selector_formula_checks readings over
+    every `where:` word of the command, one formula_cell_limit of cells for
+    every area builder they call and every `sees:` sight line, and ten
+    formula_size_limit of list values their readings build."""
+    holder = _QUERY_COMMAND.get()
+    if holder is not None and holder[0] is not None:
+        return holder[0]
+    size = int(m.rules.get("formula_size_limit", 100000) or 100000)
+    budget = {"left": owner_limit("selector_formula_checks"),
+              "cells": [int(m.rules.get("formula_cell_limit", 100000))],
+              "work": [0, size * 10]}
+    if holder is not None:
+        holder[0] = budget
+    return budget
 
 
 def _where_matches(m: Match, cid: str, st: "_WhereState") -> bool:
@@ -23030,11 +23094,13 @@ def _where_matches(m: Match, cid: str, st: "_WhereState") -> bool:
         raise VTTError(
             f"`where:` would read more units or corpses than the owner "
             f"limit selector_formula_checks "
-            f"({owner_limit('selector_formula_checks')}) allows one query: "
-            f"narrow the query with other words first (they are read "
-            f"before `where:`).")
+            f"({owner_limit('selector_formula_checks')}) allows one command "
+            f"(every query it runs together): narrow the query with other "
+            f"words first (they are read before `where:`).")
     st.shared["left"] -= 1
+    from formula import QUERY_WORK
     token = QUERY_CELL_BUDGET.set(st.shared["cells"])
+    wtoken = QUERY_WORK.set(st.shared.get("work"))
     try:
         return bool(FormulaEngine(m).eval_expression(
             st.src, EvalCtx(this=m.current_entity_id(), target=cid)))
@@ -23046,6 +23112,7 @@ def _where_matches(m: Match, cid: str, st: "_WhereState") -> bool:
             st.first = f"`{cid}`: {ex}"
         return False
     finally:
+        QUERY_WORK.reset(wtoken)
         QUERY_CELL_BUDGET.reset(token)
 
 
@@ -28658,6 +28725,11 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         gone = [c for c in cells if c in mp.tiles]
         for c in gone:
             mp.tiles.pop(c, None)
+        if gone:
+            # L84: the cleared tiles' per-unit hook marks go with them, so
+            # a new hook on the cell starts fresh (a deleted zone's do).
+            dead = {f"tile:{mp.name}:{x},{y}" for x, y in gone}
+            m.rekey_hook_unit_data(lambda k: None if k in dead else k)
         if not gone:
             return await ctx.send("No tile data there to clear"
                                   f"{_on_map(m, mp)}.")

@@ -12891,11 +12891,12 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
     },
     "selector_formula_checks": {
         "default": 2000, "min": 1, "max": 1000000,
-        "desc": "How many units (or corpses) one selector's `where:` "
-                "formula (#552) may read through the formula engine (~1 ms "
-                "each; read only after every other word of the selector "
-                "matched). Past it the query is refused, naming this limit: "
-                "narrow it with other words first.",
+        "desc": "How many units (or corpses) the `where:` formulas (#552) "
+                "of one command may read through the formula engine, every "
+                "query of it together (a `!foreach` and its lines share it, "
+                "X34; ~2 ms each, read only after every other word of the "
+                "selector matched). Past it the query is refused, naming "
+                "this limit: narrow it with other words first.",
     },
     "suppression_checks": {
         "default": 200, "min": 0, "max": 1000000,
@@ -17542,6 +17543,9 @@ class Match:
     # window after the last one's. Serialized and undone with
     # the watcher state.
     watcher_cursor: int = 0
+    # L83: where the next lifetime countdown starts reading formulas past
+    # lifetime_formula_checks (saved, undone, as watcher_cursor).
+    lifetime_cursor: int = 0
 
     # Coordinate rulers: None = the map_coords rule, else this match's
     # override (`!map coords on|off|clear`). Serialized.
@@ -19933,9 +19937,15 @@ class Match:
                        f"every other map, and a match needs one.")
             return log
         gone_corpses = list(mp.corpses)
+        gone_zones = {f"zone:{z}" for z in mp.zones}
         del self.maps[mp.name]
         self._forget_map(mp.name)
         self.corpses_gone(gone_corpses)
+        # L84: the map's tiles' and zones' per-unit hook marks go too.
+        tile_pre = f"tile:{name}:"
+        self.rekey_hook_unit_data(
+            lambda k: None if k.startswith(tile_pre) or k in gone_zones
+            else k)
         # A wreck's corpse no longer names it (a later map under the name
         # isn't the wreck).
         for _mp, _x, _y, _cid, corpse in self.every_corpse():
@@ -30029,6 +30039,9 @@ class Match:
             budget["left"] -= 1
             return self._lifetime_step(src, left, extras, what, log)
 
+        # Every zone and tile counting, in a fixed order (zones by name,
+        # then each map's tiles by cell, maps in order).
+        cands: List[Tuple[str, str, Any]] = []
         for mname in list(self.maps):
             mp = self.maps.get(mname)
             if mp is None:
@@ -30036,38 +30049,61 @@ class Match:
             for name in sorted(mp.zones):
                 z = mp.zones.get(name)
                 data = z.get("data") if isinstance(z, dict) else None
+                if _lifetime_number(data) is not None:
+                    cands.append(("zone", mname, name))
+            for c in sorted(c for c, rec in mp.hook_cells().items()
+                            if rec[3]):
+                if _lifetime_number(mp.tiles.get(c)) is not None:
+                    cands.append(("tile", mname, c))
+        if step is None and cands:
+            # L83: past the limit each countdown starts where the last one
+            # stopped, so every zone and tile counts in its turn.
+            k = self.lifetime_cursor % len(cands)
+            cands = cands[k:] + cands[:k]
+            self.lifetime_cursor = (k + min(
+                len(cands), owner_limit("lifetime_formula_checks"))) \
+                % len(cands)
+        for kind, mname, key in cands:
+            mp = self.maps.get(mname)
+            if mp is None:
+                continue
+            if kind == "zone":
+                z = mp.zones.get(key)
+                data = z.get("data") if isinstance(z, dict) else None
                 left = _lifetime_number(data)
                 if left is None:
                     continue
-                new = _next(left, {"zone_name": name, "zone_map": mp.name},
-                            f"zone `{name}`")
+                new = _next(left, {"zone_name": key, "zone_map": mp.name},
+                            f"zone `{key}`")
                 if new is None:
                     continue
                 data[LIFETIME_KEY] = new
-                mp.zone_changed(name)
+                mp.zone_changed(key)
                 if new <= 0:
-                    due.append(("zone", mname, name))
-            cells = sorted(c for c, rec in mp.hook_cells().items() if rec[3])
-            for (x, y) in cells:
-                d = mp.tiles.get((x, y))
-                left = _lifetime_number(d)
-                if left is None:
-                    continue
-                new = _next(left, {"tile_x": x, "tile_y": y,
-                                   "tile_map": mp.name}, f"tile ({x},{y})")
-                if new is None:
-                    continue
-                d[LIFETIME_KEY] = new
-                mp.tile_touch(x, y)
-                if new <= 0:
-                    due.append(("tile", mname, (x, y)))
+                    due.append(("zone", mname, key))
+                continue
+            x, y = key
+            d = mp.tiles.get((x, y))
+            left = _lifetime_number(d)
+            if left is None:
+                continue
+            new = _next(left, {"tile_x": x, "tile_y": y,
+                               "tile_map": mp.name}, f"tile ({x},{y})")
+            if new is None:
+                continue
+            d[LIFETIME_KEY] = new
+            mp.tile_touch(x, y)
+            if new <= 0:
+                due.append(("tile", mname, (x, y)))
         if budget["skipped"]:
             log.append(f"⚠️ lifetime_tick_formula read "
                        f"{owner_limit('lifetime_formula_checks')} zones and "
                        f"tiles (the owner limit lifetime_formula_checks); "
-                       f"{budget['skipped']} more keep their count until "
-                       f"the next countdown. The default `expires_in - 1` "
-                       f"has no such limit.")
+                       f"{budget['skipped']} more keep their count this "
+                       f"time (each countdown starts where the last one "
+                       f"stopped). The default `expires_in - 1` has no "
+                       f"such limit.")
+        due.sort(key=lambda t: 0 if t[0] == "zone" else 1)
         for kind, mname, key in due:
             mp = self.maps.get(mname)
             if mp is None:
@@ -38000,6 +38036,7 @@ class Match:
             "watchers": copy.deepcopy(self.watchers),
             "watcher_state": copy.deepcopy(self.watcher_state),
             "watcher_cursor": self.watcher_cursor,
+            "lifetime_cursor": self.lifetime_cursor,
             "outcome": copy.deepcopy(self.outcome),
             "team_data": copy.deepcopy(self.team_data),
             "team_passives": {
@@ -38316,6 +38353,9 @@ class Match:
             str(k): copy.deepcopy(v) for k, v in raw_ws.items()
             if isinstance(k, str) and isinstance(v, dict)
         } if isinstance(raw_ws, dict) else {}
+        lc = d.get("lifetime_cursor", 0)
+        m.lifetime_cursor = (lc if isinstance(lc, int)
+                             and not isinstance(lc, bool) and lc >= 0 else 0)
         wc = d.get("watcher_cursor", 0)
         m.watcher_cursor = (wc if isinstance(wc, int)
                             and not isinstance(wc, bool) and wc >= 0 else 0)

@@ -1865,6 +1865,13 @@ def _cell_budget(n: int, fname: str, limit: int) -> None:
                 f"query.")
 
 
+# X34: the list values a selector query's `where:` readings may build
+# together ([built, cap]); a reading past it stops the query. None outside
+# a query's reading.
+QUERY_WORK: "contextvars.ContextVar[Optional[List[int]]]" = \
+    contextvars.ContextVar("vtt_query_work", default=None)
+
+
 class QueryBudgetSpent(FormulaError):
     """A selector query spent its shared cell budget: refuses the whole
     query (a `where:` reading's other errors are only a non-match)."""
@@ -6341,9 +6348,22 @@ class FormulaEngine:
         built = [0]
         value_cap = size_limit * 10
 
+        qwork = QUERY_WORK.get()
+
+        def _work(n: int) -> None:
+            # X34: a query's readings share one allowance of list values.
+            if qwork is not None:
+                qwork[0] += n
+                if qwork[0] > qwork[1]:
+                    raise QueryBudgetSpent(
+                        f"built more than {qwork[1]} list values over the "
+                        f"query (10 x formula_size_limit for all its "
+                        f"readings together): narrow the query.")
+
         def _charge(v: Any, what: str) -> Any:
             if isinstance(v, list):
                 built[0] += len(v)
+                _work(len(v))
                 if built[0] > value_cap:
                     raise FormulaError(
                         f"{what}(...): this formula built more than "
@@ -6361,6 +6381,7 @@ class FormulaEngine:
                 added = len(b) if isinstance(b, list) else len(r)
                 kept = len(a) if isinstance(a, list) else 0
                 built[0] += added + kept // 100
+                _work(added + kept // 100)
                 if built[0] > value_cap:
                     raise FormulaError(
                         f"+(...): this formula built more than {value_cap} "
