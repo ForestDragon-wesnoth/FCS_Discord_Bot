@@ -840,6 +840,13 @@ def write_sum_layers(inst: Dict[str, Any], layers: List[List[Any]],
     sum held by `cap` (max_level), its duration the longest; the list kept
     while it holds two or more, or one whose level `cap` lowers."""
     inst.pop(STATUS_LAYERS_KEY, None)
+    try:
+        keep = int(owner_limit("status_layer_limit"))
+    except Exception:
+        keep = 500
+    if len(layers) > keep:
+        # X37: the oldest layers go past the owner limit.
+        layers = layers[-keep:]
     total = sum(lv for lv, _du in layers)
     if total == int(total):
         total = int(total)
@@ -1095,6 +1102,26 @@ def _move_kind(kind: str):
                 MOVE_KIND.reset(tok)
         return wrapper
     return deco
+
+
+def _located_part_offsets(parts_spec: Any) -> Tuple[Any, ...]:
+    """The located parts of a body spec (a template's or a statblock's
+    `parts`: a list of part dicts, or {role: part}) as (dx, dy, dict)
+    offsets from the anchor, for spawn_block_mode (L96)."""
+    items = (list(parts_spec.values()) if isinstance(parts_spec, dict)
+             else list(parts_spec) if isinstance(parts_spec, (list, tuple))
+             else [])
+    out = []
+    for d in items:
+        if not isinstance(d, dict) or not (d.get("vars") or {}).get(
+                "__part_located"):
+            continue
+        try:
+            out.append((int(d.get("x", 0)), int(d.get("y", 0)),
+                        {k: v for k, v in d.items() if k != "parts"}))
+        except (TypeError, ValueError):
+            continue
+    return tuple(out)
 
 
 @contextmanager
@@ -1476,6 +1503,12 @@ PLACEMENT_IGNORE: "contextvars.ContextVar[Tuple[str, ...]]" = (
 # and a blocked unit refuses the stamp instead.
 SPAWN_NO_RELOCATE: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
     "vtt_spawn_no_relocate", default=False)
+
+# L96: the located parts (and segments) a spawning body brings, as
+# (dx, dy, part entity dict) offsets from its anchor, so spawn_block_mode
+# judges and searches with the whole body; empty outside a body spawn.
+SPAWN_BODY_PARTS: "contextvars.ContextVar[Tuple[Any, ...]]" = (
+    contextvars.ContextVar("vtt_spawn_body_parts", default=()))
 
 # Units whose arrival hooks (#557) wait until the body they belong to
 # stands: a list of (match, unit id) while a body-building call (a summon,
@@ -12835,10 +12868,19 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
                 "past it are left out with a warning.",
     },
     "done_condition_checks": {
-        "default": 2000, "min": 1, "max": 1000000,
-        "desc": "How many unit_done_condition readings side_auto_end may "
-                "make after one command (~1 ms each); past it the side's "
-                "turn doesn't pass that command.",
+        "default": 200, "min": 1, "max": 1000000,
+        "desc": "How many unit_done_condition readings side_auto_end (after "
+                "a command that changed the match) and `!turn`'s done tags "
+                "may make (~3 ms each, a usable_actions() condition 25-60 "
+                "ms; X39); past it the side's turn doesn't pass that "
+                "command, and `!turn` shows no tag for the rest.",
+    },
+    "status_layer_limit": {
+        "default": 500, "min": 1, "max": 100000,
+        "desc": "How many layers a `layered_sum` status (#625) keeps on "
+                "one unit; past it the oldest layer goes (X37: each "
+                "application walks the list, so 10,000 applications in one "
+                "formula held the bot minutes).",
     },
     "watcher_unit_checks": {
         "default": 2000, "min": 1, "max": 1000000,
@@ -12856,10 +12898,10 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
                 "narrow it with other words first.",
     },
     "suppression_checks": {
-        "default": 2000, "min": 0, "max": 1000000,
+        "default": 200, "min": 0, "max": 1000000,
         "desc": "How many statuses one suppression judgement (#340, after "
                 "each command and at status changes) may read through a "
-                "`suspended_while` formula (about 1 ms each; a formula of "
+                "`suspended_while` formula (about 3 ms each, X35; a formula of "
                 "the shape `entity[self].<var> <op> <number>` isn't "
                 "counted). Past it the rest stay as they were until the "
                 "next judgement, with a warning.",
@@ -13870,15 +13912,24 @@ class Entity:
             smp = match.get_map(self.map)
             near = None
             with match.arriving(self):
+                body = () if self.part_of else SPAWN_BODY_PARTS.get()
                 bad = match.arrival_blocked_cell(self, x, y, smp)
+                if bad is None and body:
+                    # L96: the body's located parts at their offsets.
+                    bad = match._body_parts_blocked(body, x, y, smp)
                 # A located part or a segment keeps its place in its body.
                 moves = (match.spawn_block_mode() == "nearest"
                          and not SPAWN_NO_RELOCATE.get()
                          and not REVIVING.get() and not self.part_of)
                 if bad is not None and moves:
                     w, h = match.entity_footprint(self)
+                    fits = None
+                    if body:
+                        def fits(ax: int, ay: int, _b=body) -> bool:
+                            return match._body_parts_fit(_b, ax, ay, smp)
                     near = match._nearest_fit_cell(
-                        self, x + (w - 1) / 2, y + (h - 1) / 2, smp)
+                        self, x + (w - 1) / 2, y + (h - 1) / 2, smp,
+                        fits=fits)
             if bad is not None:
                 if near is None:
                     why = (f"({bad[0]},{bad[1]}) blocks `{self.id}`"
@@ -22397,6 +22448,45 @@ class Match:
             self.surface_log(log)
             return []
         return log
+
+    def _body_parts_blocked(self, body: Any, ax: int, ay: int, mp: "Map"
+                            ) -> Optional[Tuple[int, int]]:
+        """spawn_block_mode (L96): the first cell blocking one of a
+        spawning body's located parts placed from anchor (ax, ay)."""
+        for dx, dy, pd in body:
+            try:
+                pe = Entity.from_dict(dict(pd, x=ax + dx, y=ay + dy,
+                                           id="spawn_probe", part_of=None))
+            except Exception:
+                continue
+            pe.map = mp.name
+            with self.arriving(pe):
+                bad = self.arrival_blocked_cell(pe, ax + dx, ay + dy, mp)
+            if bad is not None:
+                return bad
+        return None
+
+    def _body_parts_fit(self, body: Any, ax: int, ay: int, mp: "Map"
+                        ) -> bool:
+        """Whether every located part of a spawning body fits from anchor
+        (ax, ay): on the map, on no unit, on no cell blocking it."""
+        for dx, dy, pd in body:
+            try:
+                pe = Entity.from_dict(dict(pd, x=ax + dx, y=ay + dy,
+                                           id="spawn_probe", part_of=None))
+            except Exception:
+                return False
+            pe.map = mp.name
+            px, py = ax + dx, ay + dy
+            if not self.footprint_in_bounds(pe, px, py, mp):
+                return False
+            if any(self.cell_occupant(cx, cy, mp=mp) is not None
+                   for cx, cy in self.entity_cells(pe, px, py)):
+                return False
+            with self.arriving(pe):
+                if self.arrival_blocked_cell(pe, px, py, mp) is not None:
+                    return False
+        return True
 
     def _nearest_fit_cell(self, e: "Entity", ox: float, oy: float,
                           mp: "Map", avoid: Optional[Set[Tuple[int, int]]] = None,
@@ -32922,10 +33012,15 @@ class Match:
                 if k not in ("parts",) + _TEMPLATE_LIBRARY_KEYS}
         if not root.get("name"):
             root["name"] = name
+        body_tok = SPAWN_BODY_PARTS.set(
+            _located_part_offsets(template.get("parts")))
         try:
-            new_id, log = self.summon_entity(root, x, y, id_prefix=name,
-                                             near_radius=near_radius, mp=mp,
-                                             exact_id=exact_id)
+            try:
+                new_id, log = self.summon_entity(
+                    root, x, y, id_prefix=name, near_radius=near_radius,
+                    mp=mp, exact_id=exact_id)
+            finally:
+                SPAWN_BODY_PARTS.reset(body_tok)
             e = self.entities.get(new_id)
             if e is not None and template.get("facing") \
                     and template.get("facing") != e.facing:
@@ -33814,7 +33909,13 @@ class Match:
         # fires on_entity_spawned. We pre-validated for a clean error
         # message; spawn's checks are the authoritative gate.
         self._summon_count += 1
-        _, log = e.spawn(self, place_x, place_y, map_name=mp.name)
+        offs = _located_part_offsets(template.get("parts"))
+        body_tok = SPAWN_BODY_PARTS.set(offs) if offs else None
+        try:
+            _, log = e.spawn(self, place_x, place_y, map_name=mp.name)
+        finally:
+            if body_tok is not None:
+                SPAWN_BODY_PARTS.reset(body_tok)
         # Consume a `parts` body spec (locational damage): a dict
         # {role: part-template} or a list of part-template dicts. Each is
         # auto-spawned at the parent's cell and linked via part_of. A dict
@@ -36091,8 +36192,9 @@ class Match:
                 except VTTError as ex:
                     # A located part (a snake segment, a turret on its own
                     # cell) whose stored cell is now taken or off-grid goes
-                    # to the nearest free cell instead.
-                    if not located:
+                    # to the nearest free cell instead; one blocked under
+                    # spawn_block_mode refuses the body (L96, as a clone).
+                    if not located or isinstance(ex, Blocked):
                         raise
                     if not relocate:
                         return False
@@ -36115,6 +36217,10 @@ class Match:
                     pe.facing = spec["facing"]
                 log.extend(slog)
             except VTTError as ex:
+                if isinstance(ex, Blocked):
+                    # L96: a located part on a cell that blocks it under
+                    # spawn_block_mode refuses the body (as a clone does).
+                    raise
                 # Malformed, or a located part with no free cell left: skip
                 # it rather than abort the swap, but say so (it used to
                 # vanish silently).

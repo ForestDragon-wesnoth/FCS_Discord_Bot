@@ -55629,3 +55629,101 @@ channel bound to blue's view with fog on (hero sees 4 cells: orc, not spy, gob o
 sides and turn slots blue sees, and red's side line counts the one red unit blue sees. With every side stunned for good,
 one `!turn next` stops after a round in which no status changed. Tab after `!turn set` offers teams, after `!turn grant
 team:` the team entries.
+
+SCENARIO 1433 — Pass 90 fixes: a zone action's cooldown after its user dies, `count=` spawns onto a killing tile, located parts under spawn_block_mode, dotted action names, clone ids, the layer limit (L94, L95, L96, L98, L99, X37)
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pz PZ 12 10
+!match use pz
+!ent add hero Hero 30 2 2 5 team=red
+!ent set_vars hero footprint_w=2 footprint_h=2
+!ent add elf Elf 20 3 5 3 team=red
+!zone def new chest
+!zone def action chest open target none
+!zone def action chest open body "say(f'{self} opens')"
+!zone def action chest open cooldown 2
+!zone place chest 4 4 name=box
+!action hero open
+?? hero opens
+!action elf open
+?? on cooldown
+!ent kill hero
+!turn next
+!turn next
+!turn next
+!action elf open
+?? elf opens
+!zone action box a.b body "say('x')"
+?? can't name an action: no dots
+!status def glow
+!status action glow c.d body "say('x')"
+?? can't name an action: no dots
+!ent clone elf at=6,3
+?? can't be a unit id
+!ent clone elf "a b"
+?? can't be a unit id
+!system set default arrival_fires_enter_hooks true
+!tile def new lava
+!tile def hook lava on_enter "kill(self)"
+!tile place lava 9 2
+!ent add imp Imp 5 11 9 1
+!template save imp imp_t
+!template spawn imp_t 9 2 count=3
+?? `imp_t` (died on arrival)
+!assert "exists('imp_t2') and exists('imp_t3') and not exists('imp_t')"
+!system set default arrival_fires_enter_hooks false
+!tile def new wall
+!tile def data wall block true
+!tile place wall 6 9
+!tile place wall 6 6
+!ent add ogre Ogre 20 4 8 1
+!part add ogre ogre_arm arm 5 5
+!part locate ogre_arm 5 8
+!template save ogre ogre_t
+!system set default spawn_block_mode nearest
+!template spawn ogre_t 5 9
+?! couldn't return
+!assert "entity[ogre_t_arm].x == entity[ogre_t].x + 1 and not (entity[ogre_t_arm].x == 6 and entity[ogre_t_arm].y == 9)"
+!system set default spawn_block_mode refuse
+!template spawn ogre_t 5 6
+?? (6,6) blocks
+!status def rage
+!status stack rage layered_sum
+!owner ceiling status_layer_limit 3
+!eval "for i in range(5):\n    status_apply('elf', 'rage', 1)"
+!assert "status_level('elf', 'rage') == 3 and len(status_layers('elf', 'rage')) == 3"
+!owner ceiling status_layer_limit reset
+
+Expected: hero opens the chest (cooldown 2), then dies: the action's cooldown counts down at every turn's end with no
+user, so elf opens it three turns later. Action names with a dot are refused by the zone and status action editors,
+and `!ent clone` refuses an id `ID_RE` doesn't take. With arrival hooks on, three template copies spawned onto lava stand
+on three cells before any arrival fires, so each copy that lands on lava dies there and the reply names it "died on
+arrival"; the copy off the lava lives. Under spawn_block_mode nearest a template whose located arm would land on a wall
+moves the whole body to (4,9), where the arm fits (no "couldn't return" line); under refuse the spawn is refused,
+naming the blocked cell (6,6). With the layer
+limit at 3, five layered_sum applications keep the newest three layers.
+
+SCENARIO 1434 — A journal replay settles a `systems` entry as the edit did: a watcher's edge and a suppression judgement, then the hash check (J20)
+---------------------------------------------------------------------------------------------------------------------------------------------------
+
+!store save blank1434
+!match new jw JW 8 6
+!match use jw
+!ent add hero Hero 40 2 2 5
+!status def calm
+!status suspended_while calm "entity[self].hp < 30"
+!ent status hero add calm
+!watch add alive "entity[hero].hp > 0" "match_var_set('w', 1)"
+!ent set_var hero n 1
+!system set default hp_var health
+!ent set_var hero n 2
+!match journal export jw1434.json
+?? 📼 Wrote the journal of `jw`
+!store load blank1434
+!match replay jw1434.json
+?? ✅ The state matched the recording after every command.
+!system set default hp_var hp
+
+Expected: renaming hp_var settles the match after the edit (the watcher's condition reads no hp now, and calm's
+suspended_while fails), and the journal records the edit as a `systems` entry. Replaying the journal on the server as
+it was before runs the same settling after that entry and compares the entry's hash: the replay matches the recording.

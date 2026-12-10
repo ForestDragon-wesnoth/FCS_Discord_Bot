@@ -3,6 +3,7 @@
 from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
 from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec
+from logic import held_arrivals as logic_held_arrivals, ID_RE
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
@@ -3198,6 +3199,16 @@ _ACTION_FORMULA_FIELDS = frozenset({
     "condition_message", "target_condition_message", "list_note"})
 
 
+def _check_action_name(aname: str) -> None:
+    """An action a status or a zone holds is named by a dict key, which
+    the action's data readers join to a field path with dots (L98): a
+    name holding a dot is refused, as an action in a unit's vars can't
+    have one."""
+    if "." in aname or not aname.strip():
+        raise VTTError(f"`{aname}` can't name an action: no dots (an "
+                       f"action's data is read at `<name>.<field>`).")
+
+
 ZONE_ACTION_USAGE = ("list | remove <action> | reach <n|-> | tags "
                      "<tag ...|-> | <action> <field> <value ...>")
 
@@ -3278,6 +3289,7 @@ def _zone_action_edit(holder: Dict[str, Any], words: List[str], what: str,
     if len(words) < 3:
         raise VTTError(f"Usage: `{usage}`.")
     aname, field = words[0], words[1]
+    _check_action_name(aname)
     if aname.lower() in ("list", "remove", "reach", "tags"):
         raise VTTError(f"`{aname}` is a word of `{usage}`, not an action "
                        f"name.")
@@ -9858,11 +9870,16 @@ def _spawn_many(m: Match, name: str, tpl: Dict[str, Any], x: int, y: int,
     ids: List[str] = []
     log: List[str] = []
     try:
-        for _ in range(count):
-            new_id, more = m.spawn_template(name, tpl, x, y,
-                                            near_radius=radius, mp=mp)
-            ids.append(new_id)
-            log += [str(v) for v in more]
+        # L95: every copy stands before any copy's arrival hooks fire (as
+        # `!ent clone ... count=` does), so a killing cell takes one copy.
+        arrived: List[str] = []
+        with logic_held_arrivals(arrived):
+            for _ in range(count):
+                new_id, more = m.spawn_template(name, tpl, x, y,
+                                                near_radius=radius, mp=mp)
+                ids.append(new_id)
+                log += [str(v) for v in more]
+        log += [str(v) for v in arrived]
     except VTTError as ex:
         _rollback_match(m, None, pre)
         raise VTTError(f"Only {len(ids)} of {count} `{name}` fit"
@@ -10828,8 +10845,13 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         ran = (" (its on_spawn ran" + (" for each" if count > 1 else "")
                + ")") if tpl.get(TEMPLATE_ON_SPAWN_KEY) else ""
         if count > 1:
-            spots = ", ".join(f"`{i}` ({m.entities[i].x},{m.entities[i].y})"
-                              for i in ids if i in m.entities)
+            def spot(i: str) -> str:
+                if i in m.entities:
+                    return f"`{i}` ({m.entities[i].x},{m.entities[i].y})"
+                # L95: a copy its arrival killed or removed is named so.
+                return (f"`{i}` (died on arrival)" if m.find_corpse(i)
+                        else f"`{i}` (gone on arrival)")
+            spots = ", ".join(spot(i) for i in ids)
             return await ctx.send("\n".join(
                 [f"✨ Spawned {count} from template `{name}`"
                  f"{_on_map(m, smp)}: {spots}{ran}."] + log))
@@ -13013,6 +13035,21 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                 # checked unchanged before the replay began.
                 if m.system_name in mgr.systems:
                     mgr.apply_system_rules(m, sync_defaults=True)
+                # J20: the edit's command settled the match after it (the
+                # suppression judgement, the watcher poll) before the entry
+                # took its hash; the replay settles the same way and checks.
+                try:
+                    if m.suppress_trigger_names():
+                        m.judge_suppression()
+                    if m.has_watchers():
+                        m.fire_watchers()
+                except VTTError:
+                    pass
+                _take_formula_log()
+                if (first_off is None and e.get("hash")
+                        and state_hash(m.to_dict(include_history=False))
+                        != e["hash"]):
+                    first_off = f"at #{n} (systems `{m.system_name}` changed)"
                 if verbose:
                     out.append(journal_entry_text(e))
             elif kind == "template":
@@ -17832,6 +17869,11 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return
         src_id = _resolve_eid(m, args[1])
         new_id_base = args[2]
+        if not ID_RE.fullmatch(new_id_base):
+            # L99: the copy's id passes the check `!ent add` makes.
+            return await ctx.send(
+                f"❌ `{new_id_base}` can't be a unit id: letters, digits, "
+                f"`_` and `-`, at most 40.")
         coord_tokens, map_spec = _pop_map_opt(args[3:])
         clone_count: Optional[int] = None
         clone_near: Optional[int] = None
@@ -18921,13 +18963,15 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             else:
                 mark, note = "  ", ""
             lines.append(f"{mark} **{m.side_label(key)}**{note}")
+            if key == m.side_key:
+                done_budget = [owner_limit("done_condition_checks")]
             for u in members:
                 e = m.entities[u]
                 tag = ""
                 if key == m.side_key and u in m.side_skipped:
                     tag = " — skipped"
                 elif key == m.side_key and u in m.side_units \
-                        and m.unit_done(u):
+                        and _done_tag(m, u, done_budget):
                     tag = " — done"
                 elif key == m.side_key and u not in m.side_units:
                     tag = " — sits this turn out"
@@ -22116,6 +22160,20 @@ for _sub, _usage, _desc in (
          "`!foreach dead ; ent remove $id` in one command."),
 ):
     registry.annotate_sub("corpse", _sub, usage=_usage, desc=_desc)
+
+
+def _done_tag(m: "Match", u: str, budget: List[int]) -> bool:
+    """`!turn`'s "— done" tag: a done mark, else the unit's done condition
+    read within the done_condition_checks budget (X39: past it no tag)."""
+    if m.done_marked(u):
+        return True
+    e = m.entities.get(u)
+    if e is None or not m._done_condition(e):
+        return False
+    if budget[0] <= 0:
+        return False
+    budget[0] -= 1
+    return m.unit_done(u)
 
 
 def _side_now_line(m: "Match", pov: Optional[str]) -> str:
@@ -32005,6 +32063,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         if len(words) < 3:
             raise VTTError(f"Usage: `{usage}`.")
         aname, field = words[0], words[1]
+        _check_action_name(aname)
         check_store_path(field, "action field")
         raw = " ".join(words[2:])
         if field in _ACTION_FORMULA_FIELDS:

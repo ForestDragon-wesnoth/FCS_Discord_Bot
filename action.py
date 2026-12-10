@@ -1186,11 +1186,13 @@ def zone_action_list(match: "Match", zname: str) -> Dict[str, List[Action]]:
     return out
 
 
-def zone_reach_distance(match: "Match", e: "Entity",
-                        zname: str) -> Optional[int]:
+def zone_reach_distance(match: "Match", e: "Entity", zname: str,
+                        within: Optional[int] = None) -> Optional[int]:
     """The fewest cells between any cell of `e`'s body and any cell of
     zone `zname` (Chebyshev, 0 = inside it); None on another map or for a
-    zone without cells."""
+    zone without cells. With `within`, only distances up to it are looked
+    for (None past it), through the zone's cell index around the body:
+    the cost follows the body and the reach, never the zone's size (X36)."""
     mp = match.zone_map(zname)
     if mp is None or mp.name != e.map:
         return None
@@ -1198,6 +1200,21 @@ def zone_reach_distance(match: "Match", e: "Entity",
     if not cells:
         return None
     body = match.entity_cells(e)
+    if within is not None and (2 * within + 1) ** 3 * len(body) \
+            < len(cells):
+        bset = set(body)
+        for r in range(0, within + 1):
+            for bx, by in body:
+                for zx in range(bx - r, bx + r + 1):
+                    for zy in range(by - r, by + r + 1):
+                        if max(abs(zx - bx), abs(zy - by)) != r:
+                            continue
+                        if r and (zx, zy) in bset:
+                            continue
+                        if zname in mp.zones_at(zx, zy):
+                            return r
+        return None
+    # A small zone (or a long reach): the scan costs less than the rings.
     best: Optional[int] = None
     for bx, by in body:
         for zx, zy in cells:
@@ -1237,10 +1254,13 @@ def zone_actions_offered(match: "Match", e: "Entity"
         if team not in (None, "") and not match.zone_visible_to(
                 zn, str(team), mp):
             continue
-        dist = zone_reach_distance(match, e, zn)
+        listed = zone_action_list(match, zn)
+        reach = max((zone_action_reach(match, zn, a)
+                     for acts in listed.values() for a in acts), default=0)
+        dist = zone_reach_distance(match, e, zn, within=reach)
         if dist is None:
             continue
-        for n, acts in zone_action_list(match, zn).items():
+        for n, acts in listed.items():
             for a in acts:
                 if dist <= zone_action_reach(match, zn, a):
                     out.setdefault(n, []).append(a)
@@ -1902,7 +1922,36 @@ def tick_cooldowns(match: "Match", unit_ids: List[str],
                     if user in holders:
                         act.holder = user
                         zone_acts.append((user, act))
+                    elif user is not None and not (
+                            user in match.entities
+                            and match.entities[user].is_alive):
+                        # L94: its user died or left; the action counts at
+                        # every turn's phase, as an action held by no one.
+                        act.holder = None
+                        zone_acts.append(("", act))
+    if any(u == "" for u, _a in zone_acts):
+        holders.append("")
     for hid in holders:
+        if hid == "":
+            for _u, act in [x for x in zone_acts if x[0] == ""]:
+                left = cooldown_left(match, act)
+                started = action_value(match, act, COOLDOWN_STARTED_KEY,
+                                       None)
+                if not left or (when != "turn_start"
+                                and started == match.turns_elapsed):
+                    continue
+                if when == "turn_start" and started is not None:
+                    log += action_write(match, act, COOLDOWN_STARTED_KEY,
+                                        None)
+                    continue
+                try:
+                    new = _cooldown_eval(match, src, None, act,
+                                         {"cooldown_left": left},
+                                         "action_cooldown_tick_formula")
+                    log += action_write(match, act, COOLDOWN_LEFT_KEY, new)
+                except VTTError as ex:
+                    log.append(f"⚠️ {ex}")
+            continue
         e = match.entities.get(hid)
         if e is None:
             continue
