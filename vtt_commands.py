@@ -9859,6 +9859,19 @@ def _no_turn_order_text(ctx: ReplyContext, m: Match) -> str:
             f"add {init_var} <n>`) starts every new unit with one.")
 
 
+def _carried_maps_note(m: Match, eid: str, what: str) -> Optional[str]:
+    """W31: until #509 a template save or clone leaves the maps a body
+    carries out; say so, naming them, as `!prefab save` does."""
+    names: List[str] = []
+    for uid in [eid] + [u.id for u in m.entity_part_subtree(eid)]:
+        names += [mp.name for mp in m.maps_carried_by(uid)]
+    if not names:
+        return None
+    return (f"{what} leaves out the map(s) `{eid}` carries ("
+            + ", ".join(f"`{n}`" for n in names)
+            + "): carried maps aren't copied yet.")
+
+
 def _clone_spot(m: Match, src: Entity, mp: "Map",
                 near: Optional[int]) -> Optional[Tuple[int, int]]:
     """Where `!ent clone` without coordinates puts a copy of `src` (#590):
@@ -10215,6 +10228,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         else:
             name = check_template_name(words[1] if len(words) > 1 else e.id)
             data = m.capture_template(e, notes=notes)
+            carried = _carried_maps_note(m, e.id, "The template")
+            if carried:
+                notes.append(carried)
             old = mgr.templates.get(name)
             if isinstance(old, dict) and not _is_partial(old):
                 # A re-save keeps what a spawn of it takes and runs (#627).
@@ -18127,6 +18143,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             placed = ", ".join(f"`{cid}`@({x},{y})" for cid, x, y in plan)
             msg = (f"Cloned `{src_id}` → {len(plan)} copies"
                    f"{_on_map(m, cmap)}: {placed}.")
+        carried = _carried_maps_note(m, src_id, "The clone")
+        if carried:
+            msg += "\n⚠️ " + carried
         if logs:
             msg += "\n" + "\n".join(logs)
         return await ctx.send(msg)

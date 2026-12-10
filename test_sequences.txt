@@ -56100,3 +56100,24 @@ named `def` is stored with a ⚠️; a syntax error names the failing line and t
 choice with no answer lists its options; with random_seed set, the same command repeated shows the same options and a
 `fail()` after a roll rolls the same number on each try. `from=` naming no unit, or a dead one, is refused.
 HARNESS-ALLOWS-SYNTAX-ERRORS
+
+SCENARIO 1441 — A template save or clone of a map carrier says the carried maps are left out (W31)
+-----------------------------------------------------------------------------------------------------
+!match new w31 W31 10 8
+!match use w31
+!ent add ship Ship 20 2 2 1 map=main
+!ent set_var ship footprint_width 2
+!ent set_var ship footprint_height 2
+!map new deck 4 3
+!map attach deck ship
+!template save ship galleon
+?? leaves out the map(s) `ship` carries (`deck`)
+!ent clone ship ship_b
+?? The clone leaves out the map(s) `ship` carries (`deck`)
+!assert "len(inner_maps('ship_b')) == 0"
+!assert "len(inner_maps('ship')) == 1"
+!ent add rat Rat 5 6 6 1 map=main
+!template save rat rat_t
+?! leaves out
+Expected: a 2×2 ship carrying `deck`: `!template save` stores the ship with a ⚠️ naming `deck` as left out, `!ent clone`
+says the same and the copy carries nothing; a unit carrying no map saves with no such line.

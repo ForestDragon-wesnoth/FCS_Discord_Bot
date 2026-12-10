@@ -226,7 +226,9 @@ code. How the harness works (`run_scenarios.py`, scenarios in
   `HARNESS-ALLOWS-ERRORS`; a false `!assert "<formula>"` (`❌ Assertion
   failed`) and a missed `?? <text>` / `?! <text>` reply check (`❌ Expectation
   failed`) ALWAYS (only `HARNESS-ALLOWS-ASSERT-FAIL` opts out, for a scenario
-  demonstrating a failing assert).
+  demonstrating a failing assert); a "Syntax error" line unless the prose
+  carries `HARNESS-ALLOWS-SYNTAX-ERRORS` (a scenario showing a syntax
+  error's wording, 1440).
 - **What it doesn't.** Anything else. A scenario "passes" with a `❌` reply
   that means the opposite of what it should, so new scenarios check their end
   state with `!assert` (see 597-608) and their reply wording with `??` / `?!`
@@ -931,6 +933,11 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
   line n: ...)" for a function), the deepest line of that body in the traceback
   (`_line_note`, `_noted`: added once, so the innermost body's line
   wins); only `(line n)` while formula text is hidden from the caller.
+  A syntax error names its line too, and when a reserved word caused it
+  the word and the way around it (`formula.keyword_hint`,
+  `_syntax_error_text`); `!func` refuses a keyword parameter, and a var
+  path segment that is a keyword (`def`) is stored with a ⚠️ naming
+  `var_get` (L118, 1440).
 
 **One namespace dict.** A formula runs with its namespace as globals AND
 locals (`exec(code, ns)`, `ns["__builtins__"] = {}`), so a lambda body
@@ -2207,8 +2214,10 @@ hardcodes**.
   turn), `round_end_message_format` at each wrap before the on_round_end
   hooks (`logic.round_message_line`; both empty by default).
   `initiative_roll_formula` (expression, self = the unit) gives `!turn roll
-  [selector ...]` (the `!find` grammar, default the turn order; an undo
-  step) its numbers through `Match.roll_initiative`: a result that isn't a
+  [<id> ...] [selector ...]` (unit ids, a unit outside the order
+  included, and the `!find` grammar; default the turn order; an undo
+  step; `!ent add` names `!turn roll <id>` for a unit added without
+  initiative, L117) its numbers through `Match.roll_initiative`: a result that isn't a
   whole number keeps the old value with a ⚠️ tagged as about the unit.
   `initiative_reroll_each_round` rolls every unit in the order before
   round 1 and after each wrap, then re-sorts (`_round_initiative_reroll`).
@@ -2277,9 +2286,14 @@ hardcodes**.
   own-turn check, condition, forbids, actor tags). `side_auto_end`
   (default off): `_settle_end_turn` passes the side (`⏭ side_auto_end:`)
   once `Match.side_all_done` (skipped and marked units count; condition
-  readings capped by the owner limit `done_condition_checks`), chained up
-  to the order's length per command; never during an extra turn or an
-  interruption.
+  readings capped by the owner limit `done_condition_checks`, 200), only
+  after a command that changed the match (a read passes nothing, L107),
+  at most one round of sides per command, then a ⚠️ naming the side the
+  turn stays with; never during an extra turn or an interruption. A unit
+  joining the acting side (`_side_joiners`) held by skips_turn is
+  skipped there (L108); a side its units all left ends at the next
+  settle (L100); bare `this` / `current` refuse while a side acts (L104).
+  Team audit fixes: 1429-1432.
 - **`Match.turns_elapsed`**: serialized count of turn boundaries in both
   models (`_begin_turn`); `turns_elapsed()`; the clock for ATB-safe expiry
   (reveals record which clock they used) (566-567).
@@ -2392,7 +2406,8 @@ hardcodes**.
   `STATUS_SUM_LAYERS_KEY` (`__sum_layers`, kept while two or more, or one
   whose level max_level caps; `write_sum_layers`); the instance shows the
   sum of the levels held to max_level (the layers stay whole) and the
-  longest duration. An application without a level adds one at the
+  longest duration; at most the owner limit `status_layer_limit` (500)
+  layers are kept, the oldest dropped (X37). An application without a level adds one at the
   definition's `level` data, else 1 (`_layer_default_level`), without a
   duration as long as the status lasts now; resistance per application
   (`_resistance_applies` answers yes), max_duration per layer at its own
@@ -2955,7 +2970,11 @@ hardcodes**.
   `prompt_choice`; the harness must pre-supply; answers the body never asks
   for are named in a ⚠️, user call). Per attempt the RNG, output
   buffer and summon budget are reset, so side effects before a choice apply
-  once. `cancel` aborts; `action_choice_limit` (394-395).
+  once. `cancel` aborts; `action_choice_limit` (394-395). A top-level
+  action refused (a choice left unanswered, a fail(), an error) puts the
+  RNG back where it stood before (`action._restore_rng`, L121), so the
+  retry sees the same options and rolls; the needs_choice refusal lists
+  the options (1440).
 - **Dice line** (#520, 1231): `roll()` / `roll_dice()` take `label=`
   and note (label, spec, total) in `formula.DICE_LOG`, which `run_action`
   sets to a fresh list per attempt (a choose() replay or a failed attempt
@@ -3123,7 +3142,10 @@ hardcodes**.
   `_query_budget`): the readings of all its `where:` words together, and
   one formula_cell_limit of cells shared by every area builder they call
   (`formula.QUERY_CELL_BUDGET`, charged by `_cell_budget`) and every
-  `sees:` sight line; a runtime error is no match,
+  `sees:` sight line; since X34 the budget covers the whole COMMAND
+  (`_QUERY_COMMAND`, set in `_run_top`: a sweep's or batch's queries
+  share it) plus a work counter `formula.QUERY_WORK` charged by the list
+  budget (1439); a runtime error is no match,
   counted in one ⚠️, and a comparison whose value names a var the units
   hold (`hp<max_hp`) ends with a ⚠️ naming `where:` (`_selector_notes`).
   A `|` inside a `where:` formula is formula text.
@@ -3600,7 +3622,12 @@ hardcodes**.
   part it couldn't make, a clone or copy refuses whole). A clone or copy whose
   root moved lays its located parts (and a copy its snake trail) from
   where the root landed. Replies print where the unit stands (`e.x` /
-  `e.y`), never the typed cell.
+  `e.y`), never the typed cell. A body's located parts are judged with
+  it (`logic.SPAWN_BODY_PARTS`, set by summon_entity / spawn_template:
+  `_body_parts_blocked` / `_body_parts_fit`, so `nearest` finds a spot
+  where the whole body fits, and a Blocked part re-raises from
+  `_apply_statblock_parts`, L96, 1433). A template or clone of a map
+  carrier names the carried maps as left out until #509 (1441).
 - **Facing:** `!ent face <id> <dir|cw|ccw|toward ...>`, `set_facing`,
   `face_toward` all via `set_entity_facing` (`allow_diagonal_facing`;
   re-seats region-slot riders). `facing_toward` is angle-based from the body
@@ -4115,7 +4142,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   default) is worked out without the formula engine (`_LIFETIME_FAST`);
   any other reads at most the owner limit `lifetime_formula_checks`
   (2000) zones and tiles per countdown, the rest keeping their count with
-  a ⚠️ (X29: 40,000 tiles took 75 s a round end).
+  a ⚠️ (X29: 40,000 tiles took 75 s a round end); the next countdown
+  starts after the last one read (`Match.lifetime_cursor`, saved, L83),
+  so every lifetime comes round.
 - **Zone owners** (#358, 1352): a zone's `owner` (`ZONE_OWNER_KEY`, a
   unit id, saved; `!zone owner <name> [<unit> | -]`, `owner=` on `!zone
   place` / `zone_place` / `zone_spawn`, `zone_set_owner` mutating,
