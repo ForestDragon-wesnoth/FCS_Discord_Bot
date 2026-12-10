@@ -11361,12 +11361,22 @@ class FormulaEngine:
             match.create_zone(zn)
             return True
 
+        def _aura_zone(zn: str, verb: str) -> str:
+            """L87: a status aura's zone follows its status; refuse."""
+            why = match.status_aura_refusal(zn, verb)
+            if why:
+                raise FormulaError(why)
+            return zn
+
         def _delete_zone(name: Any) -> bool:
             """delete_zone(name): remove a zone entirely. Returns True iff
             it existed."""
             zn = _zone_name(name, "delete_zone")
             if not match.has_zone(zn):
                 return False
+            _aura_why = match.status_aura_refusal(zn, "removed")
+            if _aura_why:
+                raise FormulaError(_aura_why)
             match.delete_zone(zn)
             return True
 
@@ -11375,7 +11385,7 @@ class FormulaEngine:
             needed). Returns True iff newly added. Off-grid raises."""
             xi, yi = _zone_xy(x, y, "zone_add_cell")
             try:
-                return match.zone_add_cell(_zone_name(name, "zone_add_cell"), xi, yi)
+                return match.zone_add_cell(_aura_zone(_zone_name(name, "zone_add_cell"), "reshaped"), xi, yi)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -11384,7 +11394,7 @@ class FormulaEngine:
             it was present."""
             xi, yi = _zone_xy(x, y, "zone_remove_cell")
             try:
-                return match.zone_remove_cell(_zone_name(name, "zone_remove_cell"), xi, yi)
+                return match.zone_remove_cell(_aura_zone(_zone_name(name, "zone_remove_cell"), "reshaped"), xi, yi)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -11395,7 +11405,7 @@ class FormulaEngine:
             ax, ay = _zone_xy(x1, y1, "zone_fill")
             bx, by = _zone_xy(x2, y2, "zone_fill")
             try:
-                return match.zone_fill_rect(_zone_name(name, "zone_fill"), ax, ay, bx, by)
+                return match.zone_fill_rect(_aura_zone(_zone_name(name, "zone_fill"), "reshaped"), ax, ay, bx, by)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -11405,7 +11415,7 @@ class FormulaEngine:
             count retained. The 'gas cloud drifts' primitive."""
             ddx, ddy = _zone_xy(dx, dy, "zone_shift")
             try:
-                return match.zone_shift(_zone_name(name, "zone_shift"), ddx, ddy)
+                return match.zone_shift(_aura_zone(_zone_name(name, "zone_shift"), "reshaped"), ddx, ddy)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -11505,7 +11515,7 @@ class FormulaEngine:
                 raise FormulaError("zone_anchor(...): radius must be a number.")
             try:
                 return match.anchor_zone(
-                    _zone_name(name, "zone_anchor"), _eid(eid),
+                    _aura_zone(_zone_name(name, "zone_anchor"), "re-anchored"), _eid(eid),
                     int(radius), str(metric))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
@@ -11515,7 +11525,7 @@ class FormulaEngine:
             current cells as a static zone. Returns True iff it was
             anchored."""
             try:
-                return match.unanchor_zone(_zone_name(name, "zone_unanchor"))
+                return match.unanchor_zone(_aura_zone(_zone_name(name, "zone_unanchor"), "unanchored"))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
 

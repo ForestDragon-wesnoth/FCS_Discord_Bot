@@ -17918,6 +17918,21 @@ class Match:
         return any(isinstance(z.get(ZONE_STATUS_AURA_KEY), dict)
                    for mp in self.maps.values() for z in mp.zones.values())
 
+    def status_aura_refusal(self, name: str, verb: str) -> Optional[str]:
+        """L87 (user call: refuse): a zone a status aura holds is rebuilt
+        by the next sync from the status, so renaming, removing,
+        re-anchoring or reshaping it would be undone by the same command.
+        The refusal names the status and its holder; None for any other
+        zone."""
+        z = self.find_zone(name)
+        mark = z.get(ZONE_STATUS_AURA_KEY) if isinstance(z, dict) else None
+        if not isinstance(mark, dict):
+            return None
+        unit, status = mark.get("unit"), mark.get("status")
+        return (f"Zone `{name}` is the aura of `{unit}`'s status `{status}`: "
+                f"it can't be {verb}; it follows the status (change the "
+                f"status's `aura`, or remove the status from `{unit}`).")
+
     def sync_status_auras(self, warn: bool = True) -> List[str]:
         """#439: every living unit holding a status whose aura field
         (status_field: instance, definition, level entries) is usable holds
@@ -19424,9 +19439,11 @@ class Match:
         None when the formula budget ran out."""
         toks = self._token_list(self.status_field(inst, sname,
                                                   "suspended_by"))
-        if toks and any(other != sname and any(
+        if toks and any(other != sname and not status_suppressed(
+                e.status.get(other)) and any(
                 self._status_token_matches(t, other) for t in toks)
                 for other in e.status):
+            # L97: only an active status suppresses another.
             return True
         cond = self.status_field(inst, sname, "suspended_while")
         if cond is True:
@@ -19531,6 +19548,11 @@ class Match:
                 if want is None or want == was:
                     continue
                 log += self._flip_suppression(e, sname, inst, want)
+                # L97: a flip can change what suspended_by reads for the
+                # unit's other statuses; judge it again (the pass bound
+                # stops a cycle).
+                if self._supp_dirty != "all":
+                    self._supp_dirty = set(self._supp_dirty or ()) | {eid}
                 if eid not in self.entities:
                     break
         return log
@@ -21314,7 +21336,15 @@ class Match:
         r = max(0, int(z.get("anchor_radius", 0) or 0))
         metric = str(z.get("anchor_metric", "square_radius"))
         new: Set[Tuple[int, int]] = set()
-        for (fx, fy) in self.entity_cells(e):
+        # A glued part has no cell of its own (it mirrors its parent's
+        # anchor): its aura rings the body it sits on, the nearest
+        # ancestor that isn't glued (user call).
+        body, seen = e, {e.id}
+        while body.is_glued_part and body.part_of in self.entities \
+                and body.part_of not in seen:
+            body = self.entities[body.part_of]
+            seen.add(body.id)
+        for (fx, fy) in self.entity_cells(body):
             for yy in range(max(1, fy - r), min(mp.grid_height, fy + r) + 1):
                 for xx in range(max(1, fx - r), min(mp.grid_width, fx + r) + 1):
                     if (xx, yy) in new or (xx, yy) in mp.voids:
@@ -21344,6 +21374,11 @@ class Match:
             if p.is_region_part and p.id in self.entities:
                 self._restamp_anchors_for(p.id)
                 self._restamp_riders_for(p.id)
+            elif p.is_glued_part and p.id in self.entities:
+                # A glued part's aura rings the body it sits on (user
+                # call), and its own glued parts' auras with it.
+                self._restamp_anchors_for(p.id)
+                self._restamp_region_parts(p.id)
 
     def restamp_all_anchors(self, mp: "Map") -> None:
         """Every anchored zone on map `mp` re-stamps around its anchor (a
@@ -30814,11 +30849,16 @@ class Match:
                      f"{hit['error']})")
         return text
 
-    def _statuses_matching_tokens(self, e: "Entity",
-                                  tokens: List[str]) -> List[str]:
-        """Names of statuses currently on `e` that match ANY of `tokens`."""
+    def _statuses_matching_tokens(self, e: "Entity", tokens: List[str],
+                                  active: bool = False) -> List[str]:
+        """Names of statuses currently on `e` that match ANY of `tokens`;
+        with `active`, only those not suppressed (#340, L97: blocked_by
+        and suspended_by read what a status gives, and a suppressed one
+        gives nothing)."""
         out = []
         for sname in e.status:
+            if active and status_suppressed(e.status.get(sname)):
+                continue
             if any(self._status_token_matches(tok, sname) for tok in tokens):
                 out.append(sname)
         return out
@@ -31589,7 +31629,7 @@ class Match:
             return tag_block
         sdef = self.status_definitions.get(name) or {}
         blockers = self._statuses_matching_tokens(
-            e, self._token_list(sdef.get("blocked_by")))
+            e, self._token_list(sdef.get("blocked_by")), active=True)
         if blockers:
             if not self.presents_status(e, blockers[0]):
                 return f"`{name}` blocked by a status on `{eid}`"
@@ -31701,7 +31741,7 @@ class Match:
         # Cross-status blocking is ALWAYS honored (a different status the
         # target already has prevents this one — independent of resistance).
         blockers = self._statuses_matching_tokens(
-            e, self._token_list(sdef.get("blocked_by")))
+            e, self._token_list(sdef.get("blocked_by")), active=True)
         if blockers:
             return blocked("blocked_by")
         # Resistance / immunity gating — skipped entirely when force=True.
@@ -31881,8 +31921,12 @@ class Match:
         # cancels (burn removes freeze). Fires even on a no-change refresh
         # so re-applying still purges the opposite. Tokens are names or
         # `tag:<x>`; the status itself is never self-removed.
-        for other in self._statuses_matching_tokens(
-                e, self._token_list(sdef.get("removes"))):
+        # L97 (user call): a status that arrives suppressed (judged at the
+        # end of its status change above) gives nothing, its `removes`
+        # included; a later resume doesn't run it either.
+        arrived_off = name in e.status and status_suppressed(e.status[name])
+        for other in ([] if arrived_off else self._statuses_matching_tokens(
+                e, self._token_list(sdef.get("removes")))):
             if other == name or other not in e.status:
                 continue
             ob = copy.deepcopy(e.status[other])

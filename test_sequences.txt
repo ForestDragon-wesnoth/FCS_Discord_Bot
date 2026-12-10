@@ -55804,11 +55804,11 @@ SCENARIO 1436 — Pass 88 fixes: a zone definition rename keeps the status auras
 ?? The aura of status(es) `glow` names it
 !assert "zone_exists(get(zone_names(definition='halo'), 0))"
 !zone shift $(get(zone_names(definition='halo'), 0)) 3 0
-?? its cells follow its anchor
+?? it follows the status
 !zone cell add $(get(zone_names(definition='halo'), 0)) 1 1
-?? its cells follow its anchor
+?? it follows the status
 !zone fill $(get(zone_names(definition='halo'), 0)) 1 1 2 2
-?? its cells follow its anchor
+?? it follows the status
 !zone def new trap
 !ent add wiz Wiz 10 9 8 2
 !zone place trap 10 2 name=t1 owner=wiz
@@ -55820,8 +55820,8 @@ SCENARIO 1436 — Pass 88 fixes: a zone definition rename keeps the status auras
 
 Expected: orb (2x2) holds glow, whose aura is zone definition ring granting blessed: the elf beside it is blessed.
 Renaming the definition to halo rewrites glow's aura field, so the aura zone stays and nobody loses blessed. The delete
-warning of halo names glow's aura. The aura zone refuses `!zone shift`, `!zone cell add` and `!zone fill` (its cells
-follow its anchor). A zone owned by wiz keeps naming it while its corpse lies there (zone_owner_lost keep); once `!corpse
+warning of halo names glow's aura. The aura zone refuses `!zone shift`, `!zone cell add` and `!zone fill`, naming glow on orb
+(it follows the status, L87). A zone owned by wiz keeps naming it while its corpse lies there (zone_owner_lost keep); once `!corpse
 remove` takes the corpse away, the zone names no owner.
 
 SCENARIO 1437 — Pass 87 fixes: an aura on a region part follows its parent's turns and region changes, a ring clipped by a shrink grows back, `!zone list` hides a hidden aura holder (L88, V43; a 2x2 boss)
@@ -56121,3 +56121,129 @@ SCENARIO 1441 — A template save or clone of a map carrier says the carried map
 ?! leaves out
 Expected: a 2×2 ship carrying `deck`: `!template save` stores the ship with a ⚠️ naming `deck` as left out, `!ent clone`
 says the same and the copy carries nothing; a unit carrying no map saves with no such line.
+
+SCENARIO 1442 — Status aura zones refuse edits, `aura -` on a level entry, a glued part's aura rings its body (L87, user answers 6, 8, 9)
+---------------------------------------------------------------------------------------------------------------------------------------
+!match new ax AX 14 10
+!match use ax
+!ent add ogre Ogre 30 3 3 9
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!status def holy
+!zone def new holy_ring
+!status aura holy holy_ring radius=1
+!status apply ogre holy 1
+!zone rename holy_ring myring
+?? Zone `holy_ring` is the aura of `ogre`'s status `holy`: it can't be renamed
+!zone remove holy_ring
+?? it can't be removed
+!zone unanchor holy_ring
+?? it can't be unanchored
+!zone anchor holy_ring ogre 3
+?? it can't be re-anchored
+!zone shift holy_ring 1 0
+?? it can't be reshaped
+!eval "delete_zone('holy_ring')"
+?? it can't be removed
+!eval "zone_add_cell('holy_ring', 9, 9)"
+?? it can't be reshaped
+!assert "zone_names() == ['holy_ring'] and len(zone_cells('holy_ring')) == 16"
+!status level holy 2 aura -
+?? At level `2`: `holy` has no aura
+!status apply ogre holy 2
+!assert "status_level('ogre', 'holy') == 2 and zone_names() == []"
+!status level holy 2 unset aura
+!status apply ogre holy 2
+!assert "zone_names() == ['holy_ring'] and len(zone_cells('holy_ring')) == 16"
+!part add ogre crown Crown 5 5
+!zone new crownring
+!zone anchor crownring crown 1
+!assert "len(zone_cells('crownring')) == 16 and [5, 5] in zone_cells('crownring') and [2, 2] in zone_cells('crownring')"
+!ent tp ogre 7 3
+!assert "len(zone_cells('crownring')) == 16 and [9, 5] in zone_cells('crownring') and not [5, 5] in zone_cells('crownring')"
+!ent set_var ogre footprint_w 3
+!assert "len(zone_cells('crownring')) == 20 and [10, 5] in zone_cells('crownring')"
+Expected: a 2×2 ogre holding `holy` carries the 16-cell `holy_ring`; `!zone rename`, `remove`, `unanchor`, `anchor`,
+`shift`, `delete_zone()` and `zone_add_cell()` on it are refused naming the status and its holder, and the zone keeps its
+16 cells. A level 2 entry with `aura -` means no aura at level 2 (the zone goes when the ogre reaches level 2);
+`unset aura` deletes the entry's field, so the definition's aura comes back. An aura anchored to the ogre's glued part
+`crown` rings the whole 2×2 body (16 cells, (2,2) to (5,5)), follows it to (7,3) and grows with the body to 3×2 (20 cells).
+
+SCENARIO 1443 — A suppressed status gives nothing to suspended_by, blocked_by or removes (L97, user answer 7; a 2x2 hero)
+-------------------------------------------------------------------------------------------------------------------------
+!match new sq SQ 10 10
+!match use sq
+!ent add hero Hero 50 1 1 10
+!ent set_vars hero footprint_w=2 footprint_h=2
+!status def haste
+!status def antimagic
+!status def nullfield
+!status def ward
+!status def curse
+!status def cleanse
+!status def poison
+!status suspended_by haste antimagic
+!status suspended_by antimagic nullfield
+!status suspended_by ward nullfield
+!status suspended_by cleanse nullfield
+!status blockedby curse ward
+!status removes cleanse poison
+!status apply hero haste 1
+!status apply hero antimagic 1
+!assert "status_has('hero', 'haste') and not status_active('hero', 'haste')"
+!status apply hero nullfield 1
+!assert "not status_active('hero', 'antimagic') and status_active('hero', 'haste')"
+!status apply hero ward 1
+!status apply hero curse 1
+!assert "status_has('hero', 'curse') and not status_active('hero', 'ward')"
+!status apply hero poison 1
+!status apply hero cleanse 1
+!assert "status_has('hero', 'cleanse') and not status_active('hero', 'cleanse') and status_has('hero', 'poison')"
+!ent status hero remove nullfield
+!assert "status_active('hero', 'antimagic') and not status_active('hero', 'haste') and status_active('hero', 'ward')"
+!assert "status_has('hero', 'poison')"
+!ent status hero remove curse
+!status apply hero curse 1
+?? blocked
+!assert "not status_has('hero', 'curse')"
+Expected: antimagic suppresses haste; once nullfield suppresses antimagic, haste resumes (an inactive antimagic suppresses
+nothing). A suppressed ward doesn't block curse. cleanse arrives suppressed (nullfield held), so its `removes` doesn't run
+and poison stays; removing nullfield brings antimagic, haste's suppression and ward back, poison stays (removes runs at
+application only), and a new curse is blocked by the active ward.
+
+SCENARIO 1444 — side_auto_end: a done mark ends an extra turn and an extra side turn (user answer 5; a 2x2 ogre)
+------------------------------------------------------------------------------------------------------------------
+!match new tx TX 10 8
+!match use tx
+!system set default turn_mode team
+!system set default side_auto_end true
+!ent add hero Hero 20 1 1 15
+!ent add mage Mage 12 2 1 9
+!ent add ogre Ogre 40 5 5 12
+!ent set_vars hero team=blue
+!ent set_vars mage team=blue
+!ent set_vars ogre team=red footprint_w=2 footprint_h=2
+!ent set_var ogre kit.actions.rest.target none
+!ent set_var ogre kit.actions.rest.body "end_turn(self)"
+!turn next
+?? It is now **blue**'s turn
+!turn grant ogre
+?? extra turn interrupts
+!assert "current_id() == 'ogre'"
+!action ogre rest
+?? side_auto_end: Ogre is done with its extra turn.
+!assert "current_team() == 'blue' and sorted(side_units()) == ['hero', 'mage']"
+!turn grant team:red
+?? extra turn interrupts
+!assert "current_team() == 'red'"
+!action ogre rest
+?? side_auto_end: every unit of `red` is done with its extra turn.
+!assert "current_team() == 'blue'"
+!system set default side_auto_end false
+!turn grant ogre
+!action ogre rest
+?! side_auto_end
+!assert "current_id() == 'ogre'"
+Expected: during blue's turn an extra turn granted to the 2×2 ogre interrupts it; the ogre's `rest` marks it done
+(`end_turn(self)`), and side_auto_end ends the extra turn ("Ogre is done with its extra turn."), so blue's turn resumes.
+An extra side turn for red ends the same way once its only unit is done. With side_auto_end off the extra turn waits for
+`!turn next`.

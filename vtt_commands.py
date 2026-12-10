@@ -2387,8 +2387,7 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager,
                 break
             passes += 1
             auto_passes += 1
-            await ctx.send(f"⏭ side_auto_end: every unit of "
-                           f"`{m.side_label(m.side_key)}` is done.\n"
+            await ctx.send(_side_auto_end_line(m) + "\n"
                            + _turn_next_text(ctx, m))
             m = mgr.matches.get(mid)
             if m is None or m.reaction_stack or m.reaction_queue:
@@ -2412,12 +2411,30 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager,
 
 
 def _side_auto_end_due(m: Optional[Match]) -> bool:
-    """side_auto_end (team turns): every unit taking the side's regular
-    turn is done; never during an extra turn or an interruption."""
-    return bool(m is not None and m._team_turns()
-                and m.rules.get("side_auto_end") and m.side_key
-                and m.extra_turn is None and not m.extra_side
-                and not m.suspended_side and m.side_all_done())
+    """side_auto_end (team turns): every unit taking the side's turn is
+    done; also an extra turn under way once its unit is done, or an extra
+    side turn once its side is (user call: a done mark there ended
+    nothing, and the turn waited with nobody able to act)."""
+    if not (m is not None and m._team_turns()
+            and m.rules.get("side_auto_end")):
+        return False
+    if m.extra_turn is not None:
+        return bool(m.extra_turn) and m.unit_done(m.extra_turn)
+    if m.extra_side:
+        return bool(m.side_key) and m.side_all_done()
+    return bool(m.side_key and not m.suspended_side and m.side_all_done())
+
+
+def _side_auto_end_line(m: Match) -> str:
+    """The line side_auto_end passes the turn under."""
+    if m.extra_turn:
+        return (f"⏭ side_auto_end: {m.say_name(m.extra_turn)} is done "
+                f"with its extra turn.")
+    if m.extra_side:
+        return (f"⏭ side_auto_end: every unit of "
+                f"`{m.side_label(m.side_key)}` is done with its extra turn.")
+    return (f"⏭ side_auto_end: every unit of "
+            f"`{m.side_label(m.side_key)}` is done.")
 
 
 async def _settle_extra_turns(ctx: ReplyContext, m: Optional[Match]) -> None:
@@ -3208,6 +3225,9 @@ def _refuse_anchored_edit(m: "Match", name: str) -> None:
     """L90: an anchored zone (an aura) takes its cells from its anchor:
     `!zone shift`, `!zone cell add|remove` and `!zone fill` are refused,
     as zone_move refuses it (they reshaped it until the next move)."""
+    why = m.status_aura_refusal(name, "reshaped")
+    if why:
+        raise VTTError(why)
     z = m.find_zone(name)
     if isinstance(z, dict) and z.get("anchor"):
         raise VTTError(f"Zone `{name}` is an aura of `{z['anchor']}`: its "
@@ -29982,6 +30002,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 3, "zone", "rename"):
             return
         _check_tail(args, 3, (), "!zone rename <name> <new_name>")
+        why = m.status_aura_refusal(args[1], "renamed")
+        if why:
+            raise VTTError(why)
         if m.has_zone(args[2]):
             raise DuplicateId(f"A zone `{args[2]}` already exists.")
         zmp = m.zone_map(args[1])
@@ -30063,6 +30086,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         z = m.find_zone(name)
         if z is None:
             return await ctx.send(f"❌ Zone '{name}' not found.")
+        why = m.status_aura_refusal(name, "removed")
+        if why:
+            raise VTTError(why)
         n = len(z.get("cells") or ())
         m.delete_zone(name)
         return await ctx.send(f"Removed zone `{name}` ({n} cell(s)).")
@@ -30157,6 +30183,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 3, "zone", "anchor"):
             return
         name = args[1]
+        why = m.status_aura_refusal(name, "re-anchored")
+        if why:
+            raise VTTError(why)
         # Through the view, like every unit a typed command names: a
         # player the command was opened to anchored a zone to a unit their
         # view hides, and learned it exists.
@@ -30184,6 +30213,9 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "zone", "unanchor"):
             return
         name = args[1]
+        why = m.status_aura_refusal(name, "unanchored")
+        if why:
+            raise VTTError(why)
         try:
             was = m.unanchor_zone(name)
         except NotFound as ex:
@@ -31465,7 +31497,9 @@ registry.annotate_sub(
           "(applied, a spawn or revive holding it), re-stamped when a "
           "level entry changes the radius, deleted when the status ends "
           "or the holder dies. `-` removes the field. A level entry may "
-          "set its own (`!status level <name> <n> aura ...`)."),
+          "set its own (`!status level <name> <n> aura ...`); there `-` "
+          "means no aura at that level, and `unset aura` removes the "
+          "entry's field so the definition's applies."),
 )
 registry.annotate_sub(
     "status", "if_source_lost",
@@ -31873,6 +31907,15 @@ async def _status_level_sub(ctx: ReplyContext, args: List[str], m: Any,
             f"removes, blocked_by, hooks and data decide how a status "
             f"arrives or what kind it is, and stay on the definition.")
     entry = copy.deepcopy(levels.get(spec) or {})
+    if (root == STATUS_AURA_FIELD and field == root and len(args) == 5
+            and args[4].lower() in ("-", "none", "clear", "default")):
+        # User call: on a level entry `-` means no aura at that level (the
+        # entry holds None, which hides the definition's); `unset aura`
+        # deletes the entry's field, so the definition's applies again.
+        entry[root] = None
+        levels[spec] = entry
+        return (f"At level `{spec}`: `{name}` has no aura (`!status level "
+                f"{name} {spec} unset aura` lets the definition's apply).")
     if root in _LEVEL_FIELD_SUBS:
         if field != root:
             raise VTTError(f"`{root}` is one value; set it whole.")

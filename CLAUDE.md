@@ -2293,6 +2293,11 @@ hardcodes**.
   joining the acting side (`_side_joiners`) held by skips_turn is
   skipped there (L108); a side its units all left ends at the next
   settle (L100); bare `this` / `current` refuse while a side acts (L104).
+  A done mark refuses typed actions only: a done unit still reacts (user
+  call; a system limits reactions with a condition such as `not
+  unit_done(self)`). Under side_auto_end a done mark also ends an extra
+  turn (its unit done, `_side_auto_end_due`) and an extra side turn (its
+  side all done), passing as `!turn next` would (user call, 1444).
   Team audit fixes: 1429-1432.
 - **`Match.turns_elapsed`**: serialized count of turn boundaries in both
   models (`_begin_turn`); `turns_elapsed()`; the clock for ATB-safe expiry
@@ -2471,7 +2476,12 @@ hardcodes**.
   resistance / immunity records, held passives (listed with the reason as
   their problem) and watchers, its actions (`discover_actions`), its aura
   zone, skips_turn, its tick and its look (glyph, colour, overlays,
-  sprite effects). Its duration: `suppressed_countdown` counts / pauses
+  sprite effects), and it counts for no other status (L97, user call,
+  1443): `suspended_by` and `blocked_by` match active statuses only
+  (`_statuses_matching_tokens(active=True)`; a flip re-judges the unit,
+  so chains settle in passes, ZONE_GRANT_PASSES bounding a cycle), and a
+  status that arrives suppressed runs no `removes` (nor later, when it
+  resumes). Its duration: `suppressed_countdown` counts / pauses
   (`status_field`, else `status_default_suppressed_countdown`, counts):
   under counts an automatic duration goes on and a manual one loses 1
   where its tick would have run; under pauses neither moves.
@@ -4233,7 +4243,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   its unit through `_resolve_eid` (tokens, and the channel's view for a
   non-host an override opened it to, 1166). On anchor loss
   `anchored_zone_on_anchor_loss`: delete / freeze / suspend (cells cleared,
-  binding kept, resumes on revive or a part heal). The binding is by id, so
+  binding kept, resumes on revive or a part heal). An aura anchored to a
+  glued part rings the body it sits on, the nearest ancestor that isn't
+  glued (user call, 1442; `_stamp_anchored_zone`), and re-stamps when
+  that body reshapes (`_restamp_region_parts`). The binding is by id, so
   a suspended aura also resumes around a LATER unit that reuses the id
   (left as-is) (388-389, 519-520).
 - **Status auras** (#439, user design, 1408-1409): a status's `aura`
@@ -4257,7 +4270,12 @@ and carried maps' handling; L71). Message and log conditionals nest
   templates and prefabs strip `__aura` (`without_zone_grants`); a prefab
   leaves the aura zones out and carries the zone definitions a carried
   status's aura names (`prefab._aura_definitions`); `!zone copy` drops
-  the mark.
+  the mark. The zone follows its status, so `!zone rename | remove |
+  anchor | unanchor | shift | cell | fill` and the formula twins
+  (`delete_zone`, `zone_add_cell`, ...) refuse it naming the status and
+  its holder (`Match.status_aura_refusal`, L87, user call). On a level
+  entry `aura -` stores None: no aura at that level; `unset aura`
+  deletes the entry's field so the definition's applies (1442).
 - **Status-granting zones** (#136, 961-964): a zone's / definition's
   `grants` (status -> {level, data, linger}; `!zone grant | ungrant |
   grant_condition | grant_bodies`, the same under `!zone def` and `!system
