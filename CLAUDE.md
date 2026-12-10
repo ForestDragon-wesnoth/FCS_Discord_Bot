@@ -2336,6 +2336,36 @@ hardcodes**.
   turn (its unit done, `_side_auto_end_due`) and an extra side turn (its
   side all done), passing as `!turn next` would (user call, 1444).
   Team audit fixes: 1429-1432.
+- **Group extra turns** (#653, user design, 1457-1459): `!turn grant
+  a,b,c [n]` / `!turn grant group:<name>` / `grant_turn(['a', 'b'])` /
+  `grant_turn('group:<name>')` queue ONE extra turn the units share, in
+  every turn mode, run as an extra side turn (`Match.extra_group`, saved,
+  undo state; `_start_side(units=, extra=True)` without moving the
+  regular pointer, `_end_side` clears it). Queue entries
+  `units:<a>,<b>` (`GROUP_TURN_PREFIX`) and `group:<name>`
+  (`GROUP_NAME_PREFIX`, its members when it starts). A group turn holds
+  one team (user call: no mixing): `_group_pieces` splits a grant per
+  team in the order of each team's first unit (`red1,blue1,red2` ->
+  red1 + red2, then blue1); a teamless unit, or a team's only unit at
+  grant, takes a plain extra turn; separate grants stay separate
+  entries. At its start the units still alive are split again (a team
+  changed meanwhile); a unit removed or killed leaves its entries
+  (`_queue_without`, also `clear_extra_turns(eid)`), and an entry left
+  with none is lost with a line (`_leave_turns`); a member leaving mid-
+  turn leaves `side_units`, the last one ends it (end_turn_pending).
+  While one runs, `current_entity_id()` is None, `this` /
+  `current_id()` refuse (`formula._team_side_acts`), `turn_units()` /
+  side_units() name the units, `current_team()` their team,
+  `acts_on_turn` admits any of them, done marks and side_auto_end work
+  (`_side_auto_end_due`), extra-turn rules decide what fires;
+  on_side_start / on_side_end fire per `group_turn_side_hooks` (off) or
+  a passive's `group_turns` (`group_turns=on|off` on every passive add,
+  `!passive / !gpassive / !team passive / !defpassive group_turns`,
+  held records). In team mode it interrupts the side like any extra turn;
+  `_side_joiners` never adds to it. Lines: `group_turn_message_format`;
+  `!turn`, `!turn grant list`, the forecast and `!match info` name the
+  units through the view (`_extra_entry_label`); next_turns /
+  extra_turn_queue() show the raw entries.
 - **Turn reset** (#632, user design, 1454): `!turn reset [quiet]` (an
   undo step, `_SNAPSHOT_SUBS`) / `turn_reset(quiet=False)` (mutating)
   through `Match.reset_turns`: the turn under way ends (turn-end effects

@@ -36599,7 +36599,7 @@ SCENARIO 1046 — Extra turns (#224): !turn grant runs a unit's extra turn right
 !turn next
 ?? It is now **Beta**'s extra turn (id `b`).
 !turn grant clear b
-?? Dropped 2 queued extra turn(s) of `b`.
+?? Took `b` out of 2 queued extra turn(s).
 !undo command
 !turn grant list
 ?? `b` **Beta**, `b` **Beta**
@@ -55008,7 +55008,7 @@ SCENARIO 1423 — Team turns: sides take their turns, their units' turn effects 
 !assert "entity[hero].hp == 18 and entity[mage].hp == 10"
 !assert "current_team() == 'blue' and sorted(side_units()) == ['hero', 'mage']"
 !eval "current_id()"
-?? names no unit under turn_mode team
+?? names no unit while a side or a group extra turn acts
 !turn forecast
 !turn next
 ?? It is now **wisp**'s turn
@@ -55535,9 +55535,9 @@ SCENARIO 1431 — Team turns: `!turn set` opening round 1, bare `this` refused, 
 ?? regen orc
 ?? It is now **red**'s turn
 !eval "this"
-?? names no unit under turn_mode team
+?? names no unit while a side or a group extra turn acts
 !eval "str(current) + '!'"
-?? names no unit under turn_mode team
+?? names no unit while a side or a group extra turn acts
 !system set default team_turn_order "red,blue"
 !turn next
 ?? It is now **blue**'s turn
@@ -56876,3 +56876,196 @@ own_turns, fires the global counter and `j`, and ticks burn but not chill
 definition, and the ogre's instance, which took a copy of the definition's
 data when applied) reverse those two: the next join ticks chill (+10) and burn (+1) and leaves `j` silent.
 A bad `joiners=` word is refused, as is a non-bool in passive_add.
+
+SCENARIO 1457 — Group extra turns in unit mode: `!turn grant red1,blue1,red2` splits by team (red1 + red2 together, then blue1), the group acts in any order with no single unit holding the turn, on a 2×2 unit; the regular order goes on after (#653, user design)
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new gx GX 12 8
+!match use gx
+!system set default actions_need_own_turn true
+!defvar add starts 0
+!ent add red1 Red1 20 1 1 15
+!ent add red2 Red2 20 4 1 10
+!ent add blue1 Blue1 20 8 1 12
+!ent add lone Lone 20 1 6 5
+!ent set_vars red1 team=red
+!ent set_vars red2 team=red footprint_w=2 footprint_h=2
+!ent set_vars blue1 team=blue
+!gpassive add cnt on_turn_start "entity[self].starts = entity[self].starts + 1"
+!ent set_var red1 actions.poke.body "say('poke')"
+!ent set_var red2 actions.poke.body "say('poke')"
+!ent set_var blue1 actions.poke.body "say('poke')"
+!turn next
+?? `red1`
+!turn grant red1,blue1,red2
+?? red1
+!assert "extra_turn_queue() == ['units:red1,red2', 'blue1']"
+!turn grant list
+?? together
+!turn forecast 3
+?? (extra)
+!turn next
+?? An extra turn for
+!assert "side_units() == ['red1', 'red2'] and extra_turn and current_team() == 'red'"
+!eval "current_id()"
+?? names no unit while a side or a group extra turn acts
+!action red2 poke
+?? used action `poke`
+!action red1 poke
+?? used action `poke`
+!action blue1 poke
+?? only on its own turn
+!assert "entity[red1].starts == 2 and entity[red2].starts == 1"
+!turn
+?? now taking an extra turn together
+!turn next
+!assert "current_id() == 'blue1' and extra_turn"
+!turn next
+!assert "current_id() == 'blue1' and not extra_turn"
+!turn next
+!assert "current_id() == 'red2'"
+!turn grant lone,red1
+!assert "extra_turn_queue() == ['lone', 'red1']"
+!turn grant clear
+!turn grant red1,red2 2
+!assert "extra_turn_queue() == ['units:red1,red2', 'units:red1,red2']"
+!turn grant clear red2
+!assert "extra_turn_queue() == ['units:red1', 'units:red1']"
+!turn grant clear
+!system unset default actions_need_own_turn
+HARNESS-ALLOWS-ERRORS
+
+Expected: red1's turn; the grant of red1, blue1, red2 queues one red group
+turn (red1 + red2) and then blue1's own extra turn, in the order of each
+team's first unit. The red group turn: both act, in any order, while
+current_id() refuses and blue1 can't; on_turn_start fires for each red
+unit. Then blue1's extra turn, then the order goes on (blue1's regular
+turn, then red2's). A teamless unit and a lone red unit each get a unit's
+extra turn; `n` repeats the group turn; clearing a unit takes it out of
+the group entries.
+
+SCENARIO 1458 — Group extra turns in team mode: a group grant interrupts the side under way, on_side_start fires for it only where a passive's `group_turns` or group_turn_side_hooks says so, done marks and side_auto_end end it, the side resumes; `group:<name>` leaves out a dead member and passes with none left (#653, user design)
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new gt GT 12 8
+!match use gt
+!system set default turn_mode team
+!defvar add sides 0
+!ent add r1 R1 20 1 1 15
+!ent add r2 R2 20 4 1 10
+!ent add b1 B1 20 8 1 12
+!ent add b2 B2 20 8 4 11
+!ent set_vars r1 team=red footprint_w=2 footprint_h=2
+!ent set_vars r2 team=red
+!ent set_vars b1 team=blue
+!ent set_vars b2 team=blue
+!match var set side_starts 0
+!match var set marked 0
+!gpassive add ss on_side_start "match.side_starts = match.side_starts + 1"
+!gpassive add mk on_side_start group_turns=on "match.marked = match.marked + 1"
+!gpassive list
+?? group_turns on
+!turn next
+!turn next
+?? **blue**
+!assert "match.side_starts == 2 and match.marked == 2"
+!eval "grant_turn(['r1', 'b2', 'r2'])"
+!assert "extra_turn_queue() == ['b2']"
+!assert "side_units() == ['r1', 'r2'] and current_team() == 'red' and extra_turn"
+!assert "match.side_starts == 2 and match.marked == 3"
+!turn
+?? now taking an extra turn together
+!system set default side_auto_end true
+!turn done r1
+!turn done r2
+!assert "side_units() == ['b2'] and extra_turn"
+!turn next
+!assert "current_team() == 'blue' and not extra_turn and side_units() == ['b1', 'b2']"
+!system set default group_turn_side_hooks true
+!ent group add trio r1 r2 b1
+!ent kill r2
+!turn grant group:trio
+!assert "side_units() == ['r1'] and extra_turn and match.side_starts == 3"
+!turn next
+!assert "side_units() == ['b1'] and extra_turn"
+!turn grant group:nobody
+?? not found
+!system unset default group_turn_side_hooks
+!system unset default side_auto_end
+!system unset default turn_mode
+HARNESS-ALLOWS-ERRORS
+
+Expected: blue's side turn is under way when an action-style grant_turn
+gives r1, b2 and r2 extra turns: split by team (r1 + r2, then b2), they
+interrupt blue's side at once. The red group turn fires the global
+on_side_start counter only where the passive opts in (`mk`,
+group_turns=on), not `ss`. Both red units marked done end the group turn
+under side_auto_end; b2's own extra turn follows, then blue's side
+resumes. With group_turn_side_hooks on, a grant of the named group `trio`
+(r1, r2 dead, b1) runs r1's group turn (r2 left out) with on_side_start
+firing, then b1's. An unknown group is refused.
+
+SCENARIO 1459 — Group extra turns under ATB and their edges: no charge bar moves for a group turn, a member removed mid-turn leaves it and the last one leaving ends it, a group whose units all died by its start passes with a line, `!turn set` ends one, and a team's lone unit takes a plain extra turn (#653, user design)
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new ga GA 12 8
+!match use ga
+!system set default turn_mode atb
+!ent add a1 A1 20 1 1 10
+!ent add a2 A2 20 4 1 10
+!ent add a3 A3 20 7 1 10
+!ent add z1 Z1 20 10 1 10
+!ent set_vars a1 team=red atb_charge=0 footprint_w=2 footprint_h=2
+!ent set_vars a2 team=red atb_charge=0
+!ent set_vars a3 team=red atb_charge=0
+!ent set_vars z1 team=blue atb_charge=0
+!turn next
+!turn grant a1,a2,a3
+!assert "extra_turn_queue() == ['units:a1,a2,a3']"
+!match var set bars $(entity[a1].atb_charge + entity[a2].atb_charge + entity[z1].atb_charge)
+!turn next
+?? An extra turn for
+!assert "side_units() == ['a1', 'a2', 'a3'] and extra_turn"
+!assert "entity[a1].atb_charge + entity[a2].atb_charge + entity[z1].atb_charge == match.bars"
+!ent remove a3
+!assert "side_units() == ['a1', 'a2']"
+!ent remove a2
+!ent remove a1
+?? end_turn()
+!assert "not extra_turn"
+!system unset default turn_mode
+!ent add b1 B1 20 1 1 12
+!ent add b2 B2 20 4 1 11
+!ent add c1 C1 20 7 1 9
+!ent set_vars b1 team=gold
+!ent set_vars b2 team=gold
+!ent set_vars c1 team=green
+!turn grant b1,b2,c1
+!assert "extra_turn_queue() == ['units:b1,b2', 'c1']"
+!ent kill b1
+!ent kill b2
+?? none of its units is left
+!turn next
+!assert "current_id() == 'c1' and extra_turn"
+!turn grant b2
+?? not found
+!turn grant z1,c1
+!turn next
+!assert "side_units() == ['z1'] or current_id() == 'z1'"
+!assert "current_id() == 'z1' and extra_turn"
+!turn grant clear
+!ent revive b1
+!ent revive b2
+!turn grant b1,b2
+!turn next
+!assert "side_units() == ['b1', 'b2'] and extra_turn"
+!turn set c1
+!assert "current_id() == 'c1' and not extra_turn"
+HARNESS-ALLOWS-ERRORS
+
+Expected: under ATB a group extra turn of the three red units leaves every
+charge bar where it was. A member removed mid-turn leaves the group; the
+last one removed ends the turn (end_turn() passes it). Back in unit mode,
+a grant of b1, b2 (gold) and c1 (green) queues the gold pair together and
+c1 alone; both gold units killed before it starts, their queued turn is
+lost with a line and c1's extra turn runs. A dead unit (a corpse) can't
+be granted one.
+z1 and c1 on two teams, each alone, take plain extra turns. A revived
+pair's group turn ends at `!turn set`, which gives c1 its turn.

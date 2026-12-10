@@ -5042,9 +5042,10 @@ _ENTITY_TOKEN_NAMES: Tuple[str, ...] = ("self", "this", "current", "parent")
 # Under turn_mode team a whole side acts, so no unit is "the one whose turn
 # it is" (docs/team_turns_design.md §6), as rounds are no concept under ATB.
 _TEAM_THIS_TEXT = (
-    "`{token}` names no unit under turn_mode team: a whole side acts. "
-    "Read side_units() (the units taking the side's turn) or "
-    "current_team(); a unit taking an extra turn is `this` again.")
+    "`{token}` names no unit while a side or a group extra turn acts "
+    "(turn_mode team, #653): several units hold the turn. Read "
+    "side_units() (the units taking it) or current_team(); a unit taking "
+    "an extra turn of its own is `this` again.")
 
 
 class _TeamSideToken:
@@ -5070,7 +5071,8 @@ class _TeamSideToken:
 def _team_side_acts(match: Any) -> bool:
     """Whether a side holds the turn under turn_mode team (no extra turn)."""
     return (match is not None
-            and getattr(match, "rules", {}).get("turn_mode") == "team"
+            and (getattr(match, "rules", {}).get("turn_mode") == "team"
+                 or bool(getattr(match, "extra_group", False)))
             and getattr(match, "extra_turn", None) is None)
 
 
@@ -11940,7 +11942,8 @@ class FormulaEngine:
         def _new_passive(fname: str, pid: Any, when: Any, formula: Any,
                          priority: Any, target: Any, scope: Any,
                          extra_turns: Any, condition: Any = "",
-                         joiners: Any = None) -> Any:
+                         joiners: Any = None,
+                         group_turns: Any = None) -> Any:
             from logic import Passive, VTTError as _VE
             if not isinstance(pid, str) or not pid.strip():
                 raise FormulaError(f"{fname}: the passive id is a text.")
@@ -11975,11 +11978,16 @@ class FormulaEngine:
             if joiners is not None and not isinstance(joiners, bool):
                 raise FormulaError(f"{fname}: joiners is True, False or "
                                    f"None.")
+            if group_turns is not None and not isinstance(group_turns,
+                                                          bool):
+                raise FormulaError(f"{fname}: group_turns is True, False "
+                                   f"or None.")
             try:
                 return Passive(id=pid, when=when.lower(), formula=formula,
                                target="" if target is None else str(target),
                                scope=str(scope), priority=priority,
                                extra_turns=extra_turns, joiners=joiners,
+                               group_turns=group_turns,
                                condition=condition.strip())
             except _VE as ex:
                 raise FormulaError(f"{fname}: {ex}")
@@ -11993,10 +12001,11 @@ class FormulaEngine:
         def _passive_add(eid_t: Any, pid: Any, when: Any, formula: Any,
                          priority: Any = 0, target: Any = "",
                          scope: Any = "deep", extra_turns: Any = None,
-                         condition: Any = "", joiners: Any = None
+                         condition: Any = "", joiners: Any = None,
+                         group_turns: Any = None
                          ) -> bool:
             """passive_add(eid, id, when, formula, priority=0, target='',
-            scope='deep', extra_turns=None, condition='', joiners=None): give the unit its own passive,
+            scope='deep', extra_turns=None, condition='', joiners=None, group_turns=None): give the unit its own passive,
             as `!passive add` (an ability learned mid-fight). `when` is a
             hook or several joined by commas; `condition` an expression
             read before the formula (false skips the run, #461). Refused
@@ -12004,7 +12013,8 @@ class FormulaEngine:
             True."""
             e = _passive_owner("passive_add", eid_t)
             p = _new_passive("passive_add", pid, when, formula, priority,
-                             target, scope, extra_turns, condition, joiners)
+                             target, scope, extra_turns, condition, joiners,
+                             group_turns)
             if p.id in e.passives:
                 raise FormulaError(f"passive_add: `{e.id}` already has a "
                                    f"passive `{p.id}`.")
@@ -12025,14 +12035,16 @@ class FormulaEngine:
         def _gpassive_add(pid: Any, when: Any, formula: Any,
                           priority: Any = 0, target: Any = "",
                           scope: Any = "deep", extra_turns: Any = None,
-                         condition: Any = "", joiners: Any = None
+                         condition: Any = "", joiners: Any = None,
+                         group_turns: Any = None
                           ) -> bool:
             """gpassive_add(id, when, formula, priority=0, target='',
-            scope='deep', extra_turns=None, condition='', joiners=None): a global passive, as
+            scope='deep', extra_turns=None, condition='', joiners=None, group_turns=None): a global passive, as
             `!gpassive add` (it fires for every unit). Refused when the
             match has one of that id. Returns True."""
             p = _new_passive("gpassive_add", pid, when, formula, priority,
-                             target, scope, extra_turns, condition, joiners)
+                             target, scope, extra_turns, condition, joiners,
+                             group_turns)
             if p.id in match.global_passives:
                 raise FormulaError(f"gpassive_add: the match already has a "
                                    f"global passive `{p.id}`.")
@@ -12057,17 +12069,18 @@ class FormulaEngine:
         def _team_passive_add(team: Any, pid: Any, when: Any, formula: Any,
                               priority: Any = 0, target: Any = "",
                               scope: Any = "deep", extra_turns: Any = None,
-                         condition: Any = "", joiners: Any = None
+                         condition: Any = "", joiners: Any = None,
+                         group_turns: Any = None
                               ) -> bool:
             """team_passive_add(team, id, when, formula, priority=0,
-            target='', scope='deep', extra_turns=None, condition='', joiners=None): a passive on every
+            target='', scope='deep', extra_turns=None, condition='', joiners=None, group_turns=None): a passive on every
             unit of `team`, as `!team passive add` (an aura spell buffing a
             side). Refused when the team has one of that id. Returns
             True."""
             t = _team_key("team_passive_add", team)
             p = _new_passive("team_passive_add", pid, when, formula,
                              priority, target, scope, extra_turns, condition,
-                             joiners)
+                             joiners, group_turns)
             bucket = match.team_passives.setdefault(t, {})
             if p.id in bucket:
                 raise FormulaError(f"team_passive_add: team `{t}` already "
@@ -12363,9 +12376,18 @@ class FormulaEngine:
             Example, an action granting its target another turn:
             `grant_turn(target)`. Under turn_mode team the extra turn
             interrupts the side turn under way (at the end of the command),
-            and `grant_turn('team:<t>')` gives team t an extra side turn."""
-            if isinstance(eid_t, str) and eid_t.startswith("team:"):
+            and `grant_turn('team:<t>')` gives team t an extra side turn.
+            A list of units, `grant_turn(['a', 'b'])`, or
+            `grant_turn('group:<name>')` gives them ONE extra turn they
+            share, acting in any order (#653), split into one per team.
+            The queue (extra_turn_queue()) names such a turn
+            `units:a,b`."""
+            from logic import GROUP_NAME_PREFIX as _GNP
+            if isinstance(eid_t, str) and eid_t.startswith(("team:", _GNP)):
                 eid = eid_t
+            elif isinstance(eid_t, (list, tuple)):
+                # #653: one extra turn the units share (split by team).
+                eid = [_resolve_entity(u, "grant_turn")[0] for u in eid_t]
             else:
                 eid, _e = _resolve_entity(eid_t, "grant_turn")
             if isinstance(n, bool) or not isinstance(n, int):

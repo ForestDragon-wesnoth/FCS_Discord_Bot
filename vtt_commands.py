@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
 from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec
 from logic import held_arrivals as logic_held_arrivals, ID_RE
+from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
@@ -2317,7 +2318,7 @@ def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
     # Output of the changes the turn's hooks made through formulas goes
     # with the hook lines, ahead of whose turn it now is.
     fire_log = list(fire_log) + _take_formula_log()
-    if m._team_turns() and m.extra_turn is None:
+    if (m._team_turns() or m.extra_group) and m.extra_turn is None:
         if not m.side_key:
             if not fire_log:
                 return _no_turn_order_text(ctx, m)
@@ -2439,7 +2440,7 @@ def _side_auto_end_due(m: Optional[Match]) -> bool:
     done; also an extra turn under way once its unit is done, or an extra
     side turn once its side is (user call: a done mark there ended
     nothing, and the turn waited with nobody able to act)."""
-    if not (m is not None and m._team_turns()
+    if not (m is not None and (m._team_turns() or m.extra_group)
             and m.rules.get("side_auto_end")):
         return False
     if m.extra_turn is not None:
@@ -2454,6 +2455,10 @@ def _side_auto_end_line(m: Match) -> str:
     if m.extra_turn:
         return (f"⏭ side_auto_end: {m.say_name(m.extra_turn)} is done "
                 f"with its extra turn.")
+    if m.extra_group:
+        return ("⏭ side_auto_end: "
+                + ", ".join(m.say_name(u) for u in m.side_units)
+                + " are done with their extra turn.")
     if m.extra_side:
         return (f"⏭ side_auto_end: every unit of "
                 f"`{m.side_label(m.side_key)}` is done with its extra turn.")
@@ -3160,7 +3165,7 @@ _UNCHANGED = object()
 
 HELD_PASSIVE_USAGE = ('add <passive_id> <when> [target=PATH] '
                       '[scope=exact|children|deep] [priority=<n>] '
-                      '[extra_turns=on|off] [joiners=on|off] [condition=<expr>] "<formula>" '
+                      '[extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>" '
                       '| remove <passive_id> '
                       '| list | clear')
 
@@ -3212,7 +3217,7 @@ def edit_held_passives(words: List[str], bundle: Any, what: str,
     if len(words) < 4:
         raise VTTError(f"Usage: `{usage}`.")
     pid, when = words[1], ",".join(passive_hooks(words[2].lower()))
-    target, scope, prio, xturns, joiners, cond, rest = _passive_opts(words[3:])
+    target, scope, prio, xturns, joiners, gturns, cond, rest = _passive_opts(words[3:])
     formula = normalize_body_source(" ".join(rest).strip())
     if not formula:
         raise VTTError("Passive formula cannot be empty.")
@@ -3230,6 +3235,8 @@ def edit_held_passives(words: List[str], bundle: Any, what: str,
         rec["extra_turns"] = xturns
     if joiners is not None:
         rec["joiners"] = joiners
+    if gturns is not None:
+        rec["group_turns"] = gturns
     _p, problem = held_passive_spec(pid, rec)
     if problem:
         raise VTTError(f"Passive `{pid}`: {problem}")
@@ -5645,7 +5652,7 @@ def _passive_opts(tokens: List[str]):
     one is the formula (`x=1`), and a mistyped option is refused, since it
     would otherwise start the formula and fail as a bare "Syntax error"."""
     opts: Dict[str, Any] = {"target": "", "scope": "deep", "priority": 0,
-                            "extra_turns": None, "joiners": None,
+                            "extra_turns": None, "joiners": None, "group_turns": None,
                             "condition": ""}
     rest = list(tokens)
 
@@ -5665,10 +5672,12 @@ def _passive_opts(tokens: List[str]):
             opts["extra_turns"] = _extra_turns_word(val, "extra_turns=")
         elif key == "joiners":
             opts["joiners"] = _joiners_word(val, "joiners=")
+        elif key == "group_turns":
+            opts["group_turns"] = _group_turns_word(val, "group_turns=")
         else:
             raise VTTError(f"Unknown option `{key}=` (it takes: `target=`, "
                            f"`scope=`, `priority=`, `extra_turns=`, "
-                           f"`joiners=`, `condition=`).")
+                           f"`joiners=`, `group_turns=`, `condition=`).")
 
     while len(rest) > 1 and (re.fullmatch(r"[A-Za-z_]\w*=\S*", rest[0])
                              or rest[0].startswith("condition=")):
@@ -5676,11 +5685,13 @@ def _passive_opts(tokens: List[str]):
     # #584: the options may also follow the formula (only the option
     # words: a formula's last word `x=1` stays the formula's).
     while len(rest) > 1 and re.match(
-            r"(target|scope|priority|extra_turns|joiners|condition)=",
+            r"(target|scope|priority|extra_turns|joiners|group_turns|"
+            r"condition)=",
             rest[-1]):
         take(rest.pop())
     return (opts["target"], opts["scope"], opts["priority"],
-            opts["extra_turns"], opts["joiners"], opts["condition"], rest)
+            opts["extra_turns"], opts["joiners"], opts["group_turns"],
+            opts["condition"], rest)
 
 
 def _check_passive_formulas(formula: str, condition: str,
@@ -5795,6 +5806,24 @@ def _joiners_word(word: str, what: str) -> Optional[bool]:
                        f"side_joiner_turn_start rule), not `{word}`.")
 
 
+def _group_turns_word(word: str, what: str) -> Optional[bool]:
+    """A passive's group-turn setting (#653): on / off, or `default` (the
+    group_turn_side_hooks rule decides)."""
+    w = str(word).strip().lower()
+    if w in ("default", "rule", "-"):
+        return None
+    try:
+        return _parse_bool(w)
+    except VTTError:
+        raise VTTError(f"`{what}` takes on, off or default (the "
+                       f"group_turn_side_hooks rule), not `{word}`.")
+
+
+def _group_turns_text(v: Optional[bool]) -> str:
+    return ("default (group_turn_side_hooks)" if v is None
+            else ("on" if v else "off"))
+
+
 def _joiners_text(v: Optional[bool]) -> str:
     return ("default (side_joiner_turn_start)" if v is None
             else ("on" if v else "off"))
@@ -5810,6 +5839,9 @@ def _priority_text(p) -> str:
     jn = getattr(p, "joiners", None)
     if jn is not None:
         out += f" joiners {'on' if jn else 'off'}"
+    gt = getattr(p, "group_turns", None)
+    if gt is not None:
+        out += f" group_turns {'on' if gt else 'off'}"
     fx = getattr(p, "sprite_effects", None)
     if fx is not None:
         names = [k or "1" for k, _r in sprite_effect_items(fx)]
@@ -6134,7 +6166,13 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         cur = (m.current_entity_id() if m.round_started and (
             m.extra_turn is not None
             or 0 <= m.active_index < len(m.turn_order)) else None)
-        if cur is None and m._team_turns() and m.side_key:
+        if cur is None and m.extra_group and m.side_key:
+            members = [u for u in m.side_units if u in m.entities
+                       and not _pov_hides(m, pov, u)]
+            turn = ("an extra turn for "
+                    + ", ".join(f"`{u}`" for u in members)
+                    if members else "an unseen extra turn")
+        elif cur is None and m._team_turns() and m.side_key:
             members = [u for u in m.side_units if u in m.entities]
             turn = (f"side **{m.side_label(m.side_key)}**"
                     if pov is None or not members or not all(
@@ -16374,8 +16412,8 @@ registry.annotate_sub(
     "system", "defpassive",
     usage=("!system defpassive <add <system> <id> <when> [target=PATH] "
            "[scope=exact|children|deep] [priority=<n>] "
-           "[extra_turns=on|off] [joiners=on|off] [condition=<expr>] <formula ...> | remove <system> <id> | "
-           "extra_turns <system> <id> <on|off|default> | joiners <system> <id> <on|off|default> | "
+           "[extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] <formula ...> | remove <system> <id> | "
+           "extra_turns <system> <id> <on|off|default> | joiners <system> <id> <on|off|default> | group_turns <system> <id> <on|off|default> | "
            "enable <system> <id|all> | disable <system> <id|all> | "
            "priority <system> <id> <n> | list <system> | hooks <system>>"),
     desc=(
@@ -19353,11 +19391,60 @@ def _extra_turn_lines(m: Match, pov: Optional[str]) -> List[str]:
         shown = name(m.extra_turn)
         if shown:
             out.append(f"⏩ now taking an extra turn: {shown}")
-    queued = [x for x in (name(eid) for eid in m.extra_turns) if x]
+    if m.extra_group and m.side_key:
+        shown = [x for x in (name(u) for u in m.side_units) if x]
+        if shown:
+            out.append("⏩ now taking an extra turn together: "
+                       + ", ".join(shown))
+
+    def entry(x: str) -> Optional[str]:
+        return _extra_entry_label(m, pov, x)
+    queued = [x for x in (entry(eid) for eid in m.extra_turns) if x]
     if queued:
         out.append("Extra turns queued (after the turn under way): "
                    + ", ".join(queued))
     return out
+
+
+def _extra_entry_label(m: Match, pov: Optional[str], x: str) -> Optional[str]:
+    """A queued extra-turn entry as the view `pov` sees it (None: it sees
+    none of its units): a unit, `team:<t>`, a group turn's units
+    (#653) or a named group."""
+    def name(eid: str) -> Optional[str]:
+        e = m.entities.get(eid)
+        if e is None or _pov_hides(m, pov, eid):
+            return None
+        return f"`{eid}` **{m.entity_display_name(e, pov)}**"
+    if x.startswith("team:"):
+        units = m.side_members("t:" + x[5:])
+        if pov is not None and units and all(_pov_hides(m, pov, u)
+                                             for u in units):
+            return None
+        return f"team **{x[5:]}**"
+    if x.startswith(GROUP_NAME_PREFIX):
+        units = m.extra_turn_units(x)
+        if pov is not None and units and all(_pov_hides(m, pov, u)
+                                             for u in units):
+            return None
+        return f"group **{x[len(GROUP_NAME_PREFIX):]}** (together)"
+    if x.startswith(GROUP_TURN_PREFIX):
+        shown = [n for n in (name(u) for u in m.extra_turn_units(x)) if n]
+        return ("(" + " + ".join(shown) + ", together)") if shown else None
+    return name(x)
+
+
+def _grant_target(m: Match, word: str) -> Any:
+    """What `!turn grant` names: a unit, `team:<t>`, `group:<name>`, or
+    units joined by commas (a group extra turn, #653)."""
+    if word.startswith(("team:", GROUP_NAME_PREFIX)):
+        return word
+    if "," in word:
+        parts = [w for w in word.split(",") if w]
+        if not parts:
+            raise VTTError("Name the units of a group extra turn "
+                           "(`!turn grant a,b`).")
+        return [_resolve_eid(m, w) for w in parts]
+    return _resolve_eid(m, word)
 
 
 def _turn_grant(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
@@ -19372,20 +19459,27 @@ def _turn_grant(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
     if word == "clear":
         eid = _resolve_eid(m, rest[1]) if len(rest) > 1 else None
         n = m.clear_extra_turns(eid)
-        whose = f" of `{eid}`" if eid else ""
-        return (f"Dropped {n} queued extra turn(s){whose}." if n else
-                f"No extra turns{whose} were queued.")
-    if rest[0].startswith("team:"):
-        eid = rest[0]
-    else:
-        eid = _resolve_eid(m, rest[0])
+        if eid:
+            return (f"Took `{eid}` out of {n} queued extra turn(s)." if n
+                    else f"No extra turns of `{eid}` were queued.")
+        return (f"Dropped {n} queued extra turn(s)." if n else
+                "No extra turns were queued.")
+    eid = _grant_target(m, rest[0])
     n = 1
     if len(rest) > 1:
         try:
             n = int(rest[1])
         except ValueError:
             raise VTTError(f"`{rest[1]}` isn't a number of turns.")
-    m.grant_extra_turns(eid, n)
+    added = m.grant_extra_turns(eid, n)
+    if isinstance(eid, list):
+        # #653: the grant as queued, split by team.
+        pov = _query_pov(ctx, m)
+        labels = [x for x in (_extra_entry_label(m, pov, a)
+                              for a in added[:len(added) // n]) if x]
+        return (f"⏩ Extra turns queued ({n} each): "
+                + "; then ".join(labels or ["(units this view can't see)"])
+                + f" ({len(m.extra_turns)} queued in all).")
     if m._team_turns() and m.round_started and m.in_extra_turn():
         when = "after the extra turn under way"
     elif m._team_turns() and m.round_started:
@@ -19422,9 +19516,15 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         for ent in entries:
             if ent.get("extra") and not ent.get("side_turn"):
                 eid = ent["eid"]
-                if eid not in m.entities or _pov_hides(m, pov, eid):
+                if eid.startswith((GROUP_TURN_PREFIX, GROUP_NAME_PREFIX)):
+                    label = _extra_entry_label(m, pov, eid)
+                    if label is None:
+                        continue
+                    label += " (extra)"
+                elif eid not in m.entities or _pov_hides(m, pov, eid):
                     continue
-                label = f"`{eid}` (extra)"
+                else:
+                    label = f"`{eid}` (extra)"
             else:
                 members = [u for u in m.side_members(ent["side"])
                            if u in m.entities]
@@ -19456,6 +19556,21 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
     k = 0
     for ent in entries:
         eid = ent["eid"]
+        if eid.startswith((GROUP_TURN_PREFIX, GROUP_NAME_PREFIX)):
+            # A group extra turn (#653): its units together.
+            label = _extra_entry_label(m, pov, eid)
+            if label is None:
+                continue
+            if not ent["now"]:
+                if want is not None and k >= want:
+                    break
+                k += 1
+            if ent["round"] is not None and ent["round"] != last_round:
+                last_round = ent["round"]
+                lines.append(f"— Round {last_round} —")
+            mark = "➡️ now:" if ent["now"] else f"{k}."
+            lines.append(f"{mark} {label} (extra)")
+            continue
         e = m.entities.get(eid)
         if e is None:
             continue
@@ -19583,7 +19698,20 @@ registry.annotate_sub(
           "the turn's line is extra_turn_message_format. A unit that dies "
           "or leaves loses its turns; `!turn set` keeps the queue. `list` "
           "shows the queue, `clear [id]` empties it (of <id> only). The "
-          "formula grant_turn(eid, n=1) grants from an action.")
+          "formula grant_turn(eid, n=1) grants from an action. Group "
+          "extra turns (#653): `!turn grant a,b,c` (or `group:<name>`, "
+          "its members when the turn starts) gives the units ONE extra "
+          "turn they share, run as a side's turn: any of them acts, in "
+          "any order, and `!turn next` ends it. A group turn holds one "
+          "team: a grant naming several is split into one group turn per "
+          "team, in the order of each team's first unit (`red1,blue1,red2` "
+          "-> red1 + red2, then blue1); a teamless unit, or a team's only "
+          "unit, takes a unit's extra turn. While one runs no single unit "
+          "holds the turn (current_id() / `this` refuse, side_units() "
+          "names them); a unit gone or dead by then is left out. "
+          "on_side_start / on_side_end fire per group_turn_side_hooks (a "
+          "passive's `group_turns`); the line is "
+          "group_turn_message_format.")
 )
 registry.annotate_sub(
     "turn", "set",
@@ -22470,6 +22598,17 @@ def _side_now_line(m: "Match", pov: Optional[str]) -> str:
     if pov is not None and units and all(_pov_hides(m, pov, u)
                                          for u in units):
         return str(m.rules.get("turn_start_hidden_message_format", "") or "")
+    if m.extra_group:
+        # A group extra turn (#653): its units by name, as the view sees
+        # each (a hidden one reads as someone).
+        fmt = str(m.rules.get("group_turn_message_format", "") or "")
+        if not fmt:
+            return ""
+        shown = [u for u in units if pov is None or not _pov_hides(m, pov, u)]
+        return _render_template(fmt, {
+            "units": ", ".join(m.say_name(u) for u in shown),
+            "count": len(shown), "team": m.side_label(m.side_key),
+            "round": m.round_number})
     fmt = str(m.rules.get("side_start_message_format", "") or "")
     if not fmt:
         return ""
@@ -26672,7 +26811,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
     if sub == "add":
         # Syntax:
-        #   !passive add <eid> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [condition=<expr>] "<formula>"
+        #   !passive add <eid> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>"
         #
         # target/scope are optional and only meaningful for var hooks
         # (on_var_*). For other hooks they're stored but ignored at fire time.
@@ -26690,7 +26829,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # the formula. Named args may appear in any order but must all
         # come before any formula content so simple cases stay terse
         # (`!pas add ... <formula>` without typing target=/scope=).
-        target_val, scope_val, prio, xturns, joiners, cond, formula_parts = _passive_opts(args[4:])
+        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[4:])
         # Translate `\n`/`\t` so a multi-line body typed at the CLI
         # (where shlex preserves literal backslash-n) compiles. See
         # formula.normalize_body_source.
@@ -26708,7 +26847,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         e.passives[pid] = Passive(
             id=pid, when=when, formula=formula,
             target=target_val, scope=scope_val, priority=prio,
-            extra_turns=xturns, joiners=joiners, condition=cond,
+            extra_turns=xturns, joiners=joiners, group_turns=gturns, condition=cond,
         )
         e.mark_changed()
         # Mention target/scope in the ack only for var hooks where they apply
@@ -26825,6 +26964,22 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Passive `{eid}.{p.id}` for joiners: "
                               f"{_joiners_text(p.joiners)}.")
 
+    if sub == "group_turns":
+        if await return_help_if_not_enough_args(ctx, args, 4, "passive", "group_turns"):
+            return
+        _check_tail(args, 4, (),
+                    "!passive group_turns <entity_id> <passive_id> <on|off|default>")
+        eid = _resolve_eid(m, args[1])
+        if eid not in m.entities:
+            raise NotFound(f"Entity '{eid}' not found.")
+        p = m.entities[eid].passives.get(args[2])
+        if p is None:
+            raise NotFound(f"Passive '{args[2]}' not found on entity '{eid}'.")
+        p.group_turns = _group_turns_word(args[3], "group_turns")
+        m.entities[eid].mark_changed()
+        return await ctx.send(f"Passive `{eid}.{p.id}` for group turns: "
+                              f"{_group_turns_text(p.group_turns)}.")
+
     if sub in ("remove", "del", "rm"):
         if await return_help_if_not_enough_args(ctx, args, 3, "passive", "remove"):
             return
@@ -26919,6 +27074,8 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                if p.extra_turns is not None else "") +
             (f"For joiners: {_joiners_text(p.joiners)}\n"
              if p.joiners is not None else "") +
+            (f"For group turns: {_group_turns_text(p.group_turns)}\n"
+             if p.group_turns is not None else "") +
             f""
             f"{scope_block}"
             f"{_passive_info_extra(p)}"
@@ -26929,7 +27086,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 registry.annotate_sub(
     "passive", "add",
-    usage='!passive add <entity_id> <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [condition=<expr>] "<formula>"',
+    usage='!passive add <entity_id> <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>"',
     desc=(
         "Attach a passive to an entity. <when> must be one of the hook names "
         "(see `!passive hooks`), or several joined by commas "
@@ -26967,6 +27124,12 @@ registry.annotate_sub(
     "passive", "joiners",
     usage="!passive joiners <entity_id> <passive_id> <on|off|default>",
     desc=("Whether this passive's on_turn_start fires for a unit joining the acting side mid-turn (team turns): on, off, or default (the side_joiner_turn_start rule decides)."
+          + (" Reaches entities created from now on." if "passive" == "defpassive" else "")),
+)
+registry.annotate_sub(
+    "passive", "group_turns",
+    usage="!passive group_turns <entity_id> <passive_id> <on|off|default>",
+    desc=("Whether this passive's on_side_start / on_side_end fire for a group extra turn (#653): on, off, or default (the group_turn_side_hooks rule decides)."
           + (" Reaches entities created from now on." if "passive" == "defpassive" else "")),
 )
 registry.annotate_sub(
@@ -27046,7 +27209,7 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
     if sub == "add":
         # Syntax:
-        #   !gpassive add <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [condition=<expr>] "<formula>"
+        #   !gpassive add <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>"
         #
         # See passive_cmd `add` for the rationale on the named-arg parsing.
         # Globals follow the same per-entity iteration model — for var hooks,
@@ -27057,7 +27220,7 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         pid = args[1]
         when = args[2].lower()
 
-        target_val, scope_val, prio, xturns, joiners, cond, formula_parts = _passive_opts(args[3:])
+        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[3:])
         # Same `\n`/`\t` normalization as entity-scoped !passive add.
         formula = normalize_body_source(" ".join(formula_parts).strip())
 
@@ -27070,7 +27233,7 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         m.global_passives[pid] = Passive(
             id=pid, when=when, formula=formula,
             target=target_val, scope=scope_val, priority=prio,
-            extra_turns=xturns, joiners=joiners, condition=cond,
+            extra_turns=xturns, joiners=joiners, group_turns=gturns, condition=cond,
         )
         scope_note = ""
         if any(h in PATH_HOOKS for h in when.split(",")):
@@ -27145,6 +27308,18 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Global passive `{p.id}` for joiners: "
                               f"{_joiners_text(p.joiners)}.")
 
+    if sub == "group_turns":
+        if await return_help_if_not_enough_args(ctx, args, 3, "gpassive", "group_turns"):
+            return
+        _check_tail(args, 3, (),
+                    "!gpassive group_turns <passive_id> <on|off|default>")
+        p = m.global_passives.get(args[1])
+        if p is None:
+            raise NotFound(f"Global passive '{args[1]}' not found.")
+        p.group_turns = _group_turns_word(args[2], "group_turns")
+        return await ctx.send(f"Global passive `{p.id}` for group turns: "
+                              f"{_group_turns_text(p.group_turns)}.")
+
     if sub in ("remove", "del", "rm"):
         if await return_help_if_not_enough_args(ctx, args, 2, "gpassive", "remove"):
             return
@@ -27183,6 +27358,8 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                if p.extra_turns is not None else "") +
             (f"For joiners: {_joiners_text(p.joiners)}\n"
              if p.joiners is not None else "") +
+            (f"For group turns: {_group_turns_text(p.group_turns)}\n"
+             if p.group_turns is not None else "") +
             f""
             f"{scope_block}"
             f"{_passive_info_extra(p)}"
@@ -27193,7 +27370,7 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 registry.annotate_sub(
     "gpassive", "add",
-    usage='!gpassive add <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [condition=<expr>] "<formula>"',
+    usage='!gpassive add <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>"',
     desc=(
         "Add a global passive. Fires once per entity in turn order on the given "
         "hook (or hooks, joined by commas: `on_turn_start,on_revive`). Inside the formula: `self` = the entity being iterated, "
@@ -27225,6 +27402,12 @@ registry.annotate_sub(
     "gpassive", "joiners",
     usage="!gpassive joiners <passive_id> <on|off|default>",
     desc=("Whether this passive's on_turn_start fires for a unit joining the acting side mid-turn (team turns): on, off, or default (the side_joiner_turn_start rule decides)."
+          + (" Reaches entities created from now on." if "gpassive" == "defpassive" else "")),
+)
+registry.annotate_sub(
+    "gpassive", "group_turns",
+    usage="!gpassive group_turns <passive_id> <on|off|default>",
+    desc=("Whether this passive's on_side_start / on_side_end fire for a group extra turn (#653): on, off, or default (the group_turn_side_hooks rule decides)."
           + (" Reaches entities created from now on." if "gpassive" == "defpassive" else "")),
 )
 registry.annotate_sub(
@@ -27762,7 +27945,7 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
             return
         pid = args[1]
         when = args[2].lower()
-        target_val, scope_val, prio, xturns, joiners, cond, formula_parts = _passive_opts(args[3:])
+        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[3:])
         formula = normalize_body_source(" ".join(formula_parts).strip())
         if not formula:
             raise VTTError("Passive formula cannot be empty.")
@@ -27773,7 +27956,7 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
         spec = Passive(
             id=pid, when=when, formula=formula,
             target=target_val, scope=scope_val, priority=prio,
-            extra_turns=xturns, joiners=joiners, condition=cond,
+            extra_turns=xturns, joiners=joiners, group_turns=gturns, condition=cond,
         )
         existing = _read_specs()
         if any(isinstance(s, dict) and s.get("id") == pid for s in existing):
@@ -27957,6 +28140,32 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
             f"{_joiners_text(xt)} [refreshed {refreshed} live "
             f"match{'es' if refreshed != 1 else ''}]." + _reach())
 
+    if sub == "group_turns":
+        if await return_help_if_not_enough_args(ctx, args, 3, "defpassive", "group_turns"):
+            return
+        _check_tail(args, 3, (), "!defpassive group_turns <id> <on|off|default>")
+        pid = args[1]
+        xt = _group_turns_word(args[2], "group_turns")
+        existing = _read_specs()
+        if not any(isinstance(sp, dict) and sp.get("id") == pid
+                   for sp in existing):
+            raise NotFound(
+                f"No default passive '{pid}' in system '{sys_name}'.")
+        new_list = []
+        for spec in existing:
+            if isinstance(spec, dict) and spec.get("id") == pid:
+                spec = dict(spec)
+                if xt is None:
+                    spec.pop("group_turns", None)
+                else:
+                    spec["group_turns"] = xt
+            new_list.append(spec)
+        refreshed = _write_specs(new_list)
+        return await ctx.send(
+            f"Default passive `{pid}` of system `{sys_name}` for group turns: "
+            f"{_group_turns_text(xt)} [refreshed {refreshed} live "
+            f"match{'es' if refreshed != 1 else ''}]." + _reach())
+
     if sub in ("remove", "del", "rm"):
         if await return_help_if_not_enough_args(ctx, args, 2, "defpassive", "remove"):
             return
@@ -27997,7 +28206,7 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
 
 registry.annotate_sub(
     "defpassive", "add",
-    usage='!defpassive add <id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [condition=<expr>] "<formula>"',
+    usage='!defpassive add <id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>"',
     desc=(
         "Add a default passive to the game system: it is copied onto every "
         "entity at creation (add / summon / revive), applied before "
@@ -28030,6 +28239,12 @@ registry.annotate_sub(
     "defpassive", "joiners",
     usage="!defpassive joiners <id> <on|off|default>",
     desc=("Whether this passive's on_turn_start fires for a unit joining the acting side mid-turn (team turns): on, off, or default (the side_joiner_turn_start rule decides)."
+          + " Reaches the copies already on units that still equal the default (default_passives_existing_units), and units created from now on."),
+)
+registry.annotate_sub(
+    "defpassive", "group_turns",
+    usage="!defpassive group_turns <id> <on|off|default>",
+    desc=("Whether this passive's on_side_start / on_side_end fire for a group extra turn (#653): on, off, or default (the group_turn_side_hooks rule decides)."
           + " Reaches the copies already on units that still equal the default (default_passives_existing_units), and units created from now on."),
 )
 registry.annotate_sub(
@@ -36888,7 +37103,7 @@ for _subs, _usage in (
         (('get',), '!team get <team> <path>'),
         (('list',), '!team list [team]'),
         (('clear',), '!team clear <team> [path]'),
-        (('passive',), '!team passive <add <team> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [condition=<expr>] <formula ...> | remove <team> <pid> | list <team> | priority <team> <pid> <n> | extra_turns <team> <pid> <on|off|default> | joiners <team> <pid> <on|off|default> | condition <team> <pid> [<expr ...> | -] | data <team> <pid> [<path> [<value ...> | -]] | enable <team> <pid|all> | disable <team> <pid|all> | effect <team> <pid> <add <name> <effect> [<field>=<value> ...] | remove <name> | list | clear>>')):
+        (('passive',), '!team passive <add <team> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] <formula ...> | remove <team> <pid> | list <team> | priority <team> <pid> <n> | extra_turns <team> <pid> <on|off|default> | joiners <team> <pid> <on|off|default> | group_turns <team> <pid> <on|off|default> | condition <team> <pid> [<expr ...> | -] | data <team> <pid> [<path> [<value ...> | -]] | enable <team> <pid|all> | disable <team> <pid|all> | effect <team> <pid> <add <name> <effect> [<field>=<value> ...] | remove <name> | list | clear>>')):
     registry.annotate_sub('team', *_subs, usage=_usage)
 
 
@@ -37002,7 +37217,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if await return_help_if_not_enough_args(ctx, args, 6, "team", "passive"):
                 return
             team, pid, when = args[2], args[3], args[4]
-            target_val, scope_val, prio, xturns, joiners, cond, words = _passive_opts(args[5:])
+            target_val, scope_val, prio, xturns, joiners, gturns, cond, words = _passive_opts(args[5:])
             formula = normalize_body_source(" ".join(words).strip())
             try:
                 when = ",".join(passive_hooks(when.lower()))
@@ -37020,7 +37235,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 return await ctx.send(f"❌ team `{team}` already has passive `{pid}`.")
             bucket[pid] = Passive(id=pid, when=when, formula=formula,
                                   target=target_val, scope=scope_val,
-                                  priority=prio, extra_turns=xturns, joiners=joiners,
+                                  priority=prio, extra_turns=xturns, joiners=joiners, group_turns=gturns,
                                   condition=cond)
             return await ctx.send(f"Added team passive `{pid}` ({when}) to `{team}`.")
         if psub == "priority":
@@ -37095,6 +37310,18 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             p.joiners = _joiners_word(args[4], "joiners")
             return await ctx.send(f"Team passive `{team}.{pid}` for "
                                   f"joiners: {_joiners_text(p.joiners)}.")
+        if psub == "group_turns":
+            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
+                return
+            _check_tail(args, 5, (), "!team passive group_turns <team> "
+                                     "<passive_id> <on|off|default>")
+            team, pid = args[2], args[3]
+            p = m.team_passives.get(team, {}).get(pid)
+            if p is None:
+                return await ctx.send(f"❌ team `{team}` has no passive `{pid}`.")
+            p.group_turns = _group_turns_word(args[4], "group_turns")
+            return await ctx.send(f"Team passive `{team}.{pid}` for "
+                                  f"group_turns: {_group_turns_text(p.group_turns)}.")
         if psub in ("remove", "del", "rm"):
             if await return_help_if_not_enough_args(ctx, args, 4, "team", "passive"):
                 return
