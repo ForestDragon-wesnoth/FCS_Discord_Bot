@@ -6649,6 +6649,13 @@ rejected already. Update this section in the PR that resolves an item.
   rename`, `!system table|macro rename`) the hide keeps the old name and
   hides nothing; the renamed entry shows through in the child. Known
   limitation, left as is (user: note it); idea #555 proposes the fix.
+- **Modifier tags doing two jobs (#640)** (user: not sure yet, decide
+  later): a modifier record's `tags` both gate it against the query's
+  tags (a record with tags applies only to queries carrying a matching
+  tag) and pick its `modifier_stack_groups` group, so a typed bonus
+  (`tags: deflection`) applies only to queries that pass `deflection`.
+  Proposed: a separate field (`stack_tags`) that picks the group and
+  never gates.
 - **Corpse targets and immunity:** `corpse` / `corpse_list` action
   targets skip the immune_to_actions_* check (a corpse's statuses are a
   snapshot; a dead flyer can be looted in melee). Kept for now, a known
