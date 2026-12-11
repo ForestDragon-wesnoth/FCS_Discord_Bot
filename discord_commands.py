@@ -603,6 +603,42 @@ class DiscordCtxWrapper:
         except Exception:
             await self._post(question)
 
+    async def offer_choice(self, m, prompt: str, options, lo, hi,
+                           name: str, args: list, private: bool) -> None:
+        """#633: a choose() / choose_number() the action asked without an
+        answer: its options as a select menu (a number range as a button
+        opening a form), with Cancel; a pick by the person who used the
+        action or a host runs the command again with the answer added, as
+        a typed command. A private_choice action posts only a button its
+        user opens (Discord shows the menu to them alone). The menu lives
+        as long as an approval request (pending_request_expiry_seconds)."""
+        limit = m.request_expiry() if hasattr(m, "request_expiry") else None
+        timeout = float(limit) if limit else None
+        try:
+            view = _ChoiceView(m.id, self.user_id, prompt, options, lo, hi,
+                               name, args, self._mgr, timeout=timeout)
+            if private:
+                opener = _PrivateChoiceView(view, self.user_id,
+                                            timeout=timeout)
+                opener.message = await self._ctx.send(
+                    f"🔒 {prompt}: the choice is for the person who used "
+                    f"the action.", view=opener)
+                return
+            view.message = await self._ctx.send(f"🔽 {prompt}", view=view)
+        except Exception:
+            await self._post(f"🔽 {prompt}: type the command again with "
+                             f"`answer=<choice>`.")
+
+    async def offer_actions(self, m, eid: str, names: list) -> None:
+        """#633: a button per action of `eid` that takes no target and can
+        be used now (`!action list`); a click runs `!action <eid> <name>`
+        as the clicker, through the gate like a typed command."""
+        try:
+            view = _ActionButtonsView(m.id, eid, names, self._mgr)
+            view.message = await self._ctx.send("▶", view=view)
+        except Exception:
+            pass
+
     async def offer_resume(self, m, entry: dict):
         """A host's command held on a paused match (pause_affects_hosts):
         ask to unpause, with Resume & run / Cancel buttons. Called by the
@@ -1041,6 +1077,235 @@ class _SuggestView(discord.ui.View):
         except Exception:
             pass
         self.stop()
+
+
+async def _run_as_click(interaction, mgr, mid: str, name: str,
+                        args: list) -> None:
+    """Run `!<name> <args>` from a click as a typed command by the clicker
+    in the interaction's channel (the gate, lock, undo and journal see it
+    as typed), then refresh the boards."""
+    ictx = _InteractionCtx(interaction, mgr)
+    depth = vtt_commands._RUN_DEPTH.set(0)
+    try:
+        await registry.run(name, list(args), ictx, mgr)
+    finally:
+        vtt_commands._RUN_DEPTH.reset(depth)
+        await ictx.flush_dropped()
+    if _boards or _roster_boards:
+        await _refresh_boards_for_match(mgr, mid)
+
+
+class _ChoiceView(discord.ui.View):
+    """#633: a choice menu under a refusal asking for one: a select of the
+    options, 25 at a time with ◀ / ▶ past that, or a button opening a
+    number form; Cancel. The person who used the action or a host of the
+    match picks; anyone else gets a refusal only they see. A pick runs the
+    command again with the answer added (a late pick runs against the
+    board as it is then)."""
+
+    PAGE = 25
+
+    def __init__(self, mid: str, asker: str, prompt: str, options, lo, hi,
+                 name: str, args: list, mgr, timeout=None):
+        super().__init__(timeout=timeout)
+        self._mid, self._asker, self._prompt = mid, asker, prompt
+        self._options = [str(o) for o in options] if options is not None \
+            else None
+        self._lo, self._hi = lo, hi
+        self._name, self._args, self._mgr = name, list(args), mgr
+        self._page = 0
+        self.message = None
+        self._build()
+
+    def _build(self) -> None:
+        self.clear_items()
+        if self._options is not None:
+            start = self._page * self.PAGE
+            chunk = self._options[start:start + self.PAGE]
+            sel = discord.ui.Select(
+                placeholder=self._prompt[:150] or "Choose",
+                options=[discord.SelectOption(label=o[:100] or "-",
+                                              value=str(start + i))
+                         for i, o in enumerate(chunk)])
+            sel.callback = self._picked
+            self.add_item(sel)
+            if len(self._options) > self.PAGE:
+                prev = discord.ui.Button(label="◀", disabled=self._page == 0)
+                prev.callback = self._prev
+                nxt = discord.ui.Button(
+                    label="▶", disabled=start + self.PAGE >= len(self._options))
+                nxt.callback = self._next
+                self.add_item(prev)
+                self.add_item(nxt)
+        else:
+            num = discord.ui.Button(
+                label=f"Enter a number ({self._lo}-{self._hi})",
+                style=discord.ButtonStyle.primary)
+            num.callback = self._number
+            self.add_item(num)
+        cancel = discord.ui.Button(label="Cancel",
+                                   style=discord.ButtonStyle.secondary)
+        cancel.callback = self._cancel
+        self.add_item(cancel)
+
+    async def _allowed(self, interaction) -> bool:
+        if str(getattr(interaction.user, "id", "")) == self._asker:
+            return True
+        m = self._mgr.matches.get(self._mid)
+        ictx = _InteractionCtx(interaction, self._mgr)
+        if m is not None and vtt_commands.caller_hosts(ictx, m):
+            return True
+        await _click_reply(interaction, "❌ This choice is for the person "
+                           "who used the action (or a host).",
+                           ephemeral=True)
+        return False
+
+    async def _page_to(self, interaction, page: int) -> None:
+        if not await self._allowed(interaction):
+            return
+        self._page = page
+        self._build()
+        try:
+            await interaction.response.edit_message(view=self)
+        except Exception:
+            pass
+
+    async def _prev(self, interaction):
+        await self._page_to(interaction, max(0, self._page - 1))
+
+    async def _next(self, interaction):
+        await self._page_to(interaction, self._page + 1)
+
+    async def _picked(self, interaction):
+        if not await _ack_click(interaction, "choice"):
+            return
+        if not await self._allowed(interaction):
+            return
+        vals = (interaction.data or {}).get("values") or []
+        try:
+            answer = self._options[int(vals[0])]
+        except (IndexError, ValueError, TypeError):
+            return
+        await self._run(interaction, answer)
+
+    async def _number(self, interaction):
+        if str(getattr(interaction.user, "id", "")) != self._asker:
+            m = self._mgr.matches.get(self._mid)
+            ictx = _InteractionCtx(interaction, self._mgr)
+            if m is None or not vtt_commands.caller_hosts(ictx, m):
+                await _click_reply(interaction, "❌ This choice is for the "
+                                   "person who used the action (or a "
+                                   "host).", ephemeral=True)
+                return
+        view = self
+
+        class _NumberForm(discord.ui.Modal, title="Choose a number"):
+            value = discord.ui.TextInput(
+                label=f"{view._prompt[:30]} ({view._lo}-{view._hi})",
+                max_length=20)
+
+            async def on_submit(self, inter):
+                try:
+                    n = int(str(self.value).strip())
+                except ValueError:
+                    n = None
+                if n is None or not (view._lo <= n <= view._hi):
+                    await _click_reply(inter, f"❌ A whole number from "
+                                       f"{view._lo} to {view._hi}.",
+                                       ephemeral=True)
+                    return
+                if not await _ack_click(inter, "number"):
+                    return
+                await view._run(inter, str(n))
+
+        try:
+            await interaction.response.send_modal(_NumberForm())
+        except Exception:
+            pass
+
+    async def _run(self, interaction, answer: str) -> None:
+        await self._disable()
+        await _run_as_click(interaction, self._mgr, self._mid, self._name,
+                            self._args + [f"answer={answer}"])
+
+    async def _cancel(self, interaction):
+        if not await _ack_click(interaction, "Cancel"):
+            return
+        if not await self._allowed(interaction):
+            return
+        await _click_reply(interaction, "Choice cancelled.", ephemeral=True)
+        await self._disable()
+
+    async def _disable(self) -> None:
+        for child in self.children:
+            child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+        self.stop()
+
+    async def on_timeout(self):
+        await self._disable()
+
+
+class _PrivateChoiceView(discord.ui.View):
+    """#633: a private_choice action's menu: one button its user presses
+    to see the menu (Discord shows a click's reply to the clicker alone)."""
+
+    def __init__(self, inner: "_ChoiceView", asker: str, timeout=None):
+        super().__init__(timeout=timeout)
+        self._inner, self._asker = inner, asker
+        self.message = None
+
+    @discord.ui.button(label="Choose", style=discord.ButtonStyle.primary)
+    async def open(self, interaction, button):
+        if str(getattr(interaction.user, "id", "")) != self._asker:
+            await _click_reply(interaction, "❌ This choice is for the "
+                               "person who used the action.",
+                               ephemeral=True)
+            return
+        try:
+            await interaction.response.send_message(
+                f"🔽 {self._inner._prompt}", view=self._inner,
+                ephemeral=True)
+        except Exception:
+            pass
+
+
+class _ActionButtonsView(discord.ui.View):
+    """#633: `!action list`'s buttons, one per action that takes no
+    target; a click runs `!action <eid> <name>` as the clicker (a player's
+    goes to the approval queue like a typed one)."""
+
+    def __init__(self, mid: str, eid: str, names: list, mgr,
+                 timeout: float = 600.0):
+        super().__init__(timeout=timeout)
+        self._mid, self._eid, self._mgr = mid, eid, mgr
+        self.message = None
+        for n in names[:25]:
+            btn = discord.ui.Button(label=str(n)[:80],
+                                    style=discord.ButtonStyle.primary)
+            btn.callback = self._press(str(n))
+            self.add_item(btn)
+
+    def _press(self, name: str):
+        async def press(interaction):
+            if not await _ack_click(interaction, "action"):
+                return
+            await _run_as_click(interaction, self._mgr, self._mid, "action",
+                                [self._eid, name])
+        return press
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
 
 
 class _ConfirmView(discord.ui.View):

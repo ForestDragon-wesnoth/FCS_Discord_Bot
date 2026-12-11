@@ -382,6 +382,8 @@ class SceneRenderer:
         entries = list(scene.get("legend") or [])
         if scene.get("legend") is not None and scene.get("highlights"):
             for hl in scene["highlights"]:
+                if hl.get("legend") is False:
+                    continue       # a cover preview's fainter groups (#647)
                 entries.append({"kind": "highlight", "rgb": hl.get("rgb"),
                                 "opacity": hl.get("opacity"),
                                 "labels": ["preview area"]})

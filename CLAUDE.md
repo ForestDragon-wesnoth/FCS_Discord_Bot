@@ -252,6 +252,10 @@ code. How the harness works (`run_scenarios.py`, scenarios in
 - **"Did you mean" offers** (W20): `?pick <name>` answers the last offer
   as a click would (runs the corrected command), `?pick no` drops it
   (1275).
+- **Choice menus and action buttons** (#633): `?choose <option>` answers
+  the last menu a choose() refusal offered (the command runs again with
+  `answer=<option>` added), or presses an `!action list` button;
+  `?choose cancel` drops it (1470).
 - **Roster boards** (Discord-only in play): `?board list|state
   [reserve=<n>]` prints the messages a `!list` / `!state` autoupdate board
   in the scenario's channel would show now, `[message i/n, <chars>]`
@@ -514,6 +518,7 @@ back, load the schema with `ToolSearch` before calling
   the fallback: `supports_color`, `viewport_capable`, `message_limit`,
   `auto_approve`, `post_scene_image`, `show_scene_view`, `set_autoupdate`,
   `set_roster_autoupdate`, `offer_resume`, `offer_confirm`, `prompt_choice`,
+  `offer_choice` / `offer_actions` (#633),
   `retire_server_boards`, `post_to_channel` (a post to another channel of
   the server: a reaction window, §7.23). The Discord adapter also routes `!<alias>`
   through `on_command_error`, never pings (`AllowedMentions.none()`),
@@ -2841,6 +2846,16 @@ hardcodes**.
   `applies_to`). A record's value / condition binds `record_holder` (the
   holding unit; None for match / map / team data) beside `self` (the unit
   whose stat folds). A dead holder's records stop.
+- **Stack groups** (#640, 1463): the MERGE rule `modifier_stack_groups`
+  (`!system modgroup list|set|remove <system> ...`: name -> {tags,
+  not_tags, pick}) folds the records whose tags match a group to one
+  record (pick highest / lowest, judged by the folded result, or an
+  expression over `stack_candidates` / `stack_base` naming the kept
+  record); groups pick in the rule's order (`Match.stack_group_picks`,
+  `_fold_modifier_list`), and `!mod show` lists what each group left
+  out. `list_mods` passes every field a record holds plus its `key`. A
+  record's `tags` also gate it against the query (open question at the
+  end of the #640 PR).
 - Pure query: the engine never applies modifiers; the GM threads
   `apply_mods(...)` / `list_mods(...)` through their own formulas. `!mod show
   <eid> <stat> [base] [tag ...]` (399-400, 406-408, 480) also lists records
@@ -3065,6 +3080,18 @@ hardcodes**.
   RNG back where it stood before (`action._restore_rng`, L121), so the
   retry sees the same options and rolls; the needs_choice refusal lists
   the options (1440).
+- **Choice menus** (#633, 1470): a typed `!action` refused for a choice
+  (`needs_choice`; `_obtain_answer` leaves the ChoiceNeeded on the ctx as
+  `choice_needed`) is offered through the surface's `offer_choice`:
+  Discord posts a select menu of the options (25 a page, ◀ ▶), a number
+  form for choose_number, and Cancel (`_ChoiceView`, living
+  pending_request_expiry_seconds); the user of the action or a host
+  picks, and the pick runs the command again with `answer=<pick>` added
+  as a typed command (`_run_as_click`). An action's `private_choice:
+  true` posts a button only its user opens (`_PrivateChoiceView`: the
+  menu is the click's reply, shown to the clicker alone). `!action list`
+  offers a button per usable action that takes no target
+  (`offer_actions`, `_ActionButtonsView`).
 - **Dice line** (#520, 1231): `roll()` / `roll_dice()` take `label=`
   and note (label, spec, total) in `formula.DICE_LOG`, which `run_action`
   sets to a fresh list per attempt (a choose() replay or a failed attempt
@@ -3135,7 +3162,9 @@ hardcodes**.
 
 ### 7.7 Command scripting
 
-- **Inline `$()` args:** any command arg `$(...)` is evaluated as a READ-ONLY
+- **Inline `$()` args** (#651: also inside a word, `$(pool)d10>=6f1`, each
+  piece one word, a result with spaces refused naming the word; `_dollar_spans`):
+  any command arg `$(...)` is evaluated as a READ-ONLY
   expression after the access gate (`raw_args=True` commands — eval, batch,
   run, foreach, macro, ent — resolve their own). `validate_arg_safe` allows
   only `ARG_SAFE_FUNC_NAMES` (no mutators, no `!func`s); a result with spaces
@@ -3742,6 +3771,42 @@ hardcodes**.
   `flanking_min_angle` apart, box-scaled), `flanking_line` (the segment
   between the two flankers crosses opposite sides / corners of the target's
   body, exact arithmetic), `flanking` per `flanking_mode` (687-688).
+- **5-10-5 measuring** (#641, 1464): metric `alternating` (aliases
+  `alternating_distance`, `5-10-5`: max + min // 2, `logic.metric_gap`
+  behind `_rect_gap`) in distance, the body gap, auras, cone round ends
+  and `!dist`; the rule `default_distance_metric` (square_radius) is the
+  metric of calls naming none (the namespace's `_dm` wrappers: distance,
+  cells_in_burst, entities_within, nearest_entity, entities_in_area,
+  corpses_within, entity_distance, zone_distance; `!dist`); fog keeps
+  fog_range_mode. `cells_in_burst` takes an origin on a grid line (x.5,
+  `_half_coord`): each cell counts the squares to that line (PF2e
+  bursts from a corner: 4 / 12 / 24 / 44 squares).
+- **Corner-to-corner lines** (#638, 1465): `logic.segment_pieces` walks a
+  segment between two points in doubled cell units (exact), listing the
+  cells it crosses and the pairs it only runs along or past;
+  `Match.corner_line_blocked` judges one line under los_corner_mode (the
+  two bodies and off-map cells never block); `Match.corner_blocked` takes
+  the best corner of a's space against the best square of b (0-4 lines
+  blocked, charged to formula_cell_limit). Formulas `segment_cells`
+  (`touch=`, `map=`), `cell_corners`, `body_corners`, `corner_lines`
+  (one cell a side), `corner_blocked(a, b, field=, units=)`,
+  `has_los_corners(a, b, need=any|all|n)`.
+- **Coverage shares** (#647, 1466-1467): exact clipping of each square
+  (formula.py `_poly_clip`, `_poly_disc_area`: a tangent edge counts as
+  outside). `cover=` (True for the rule `area_cover_unit`, 'percent' to 2
+  decimals, 'fraction' to 4) on cells_in_burst / cone / rect / line gives
+  [cell, share] in the plain order, `min_cover=` (that unit, or 'any')
+  filters either form. Bursts are euclidean discs, radius r + 0.5 from a
+  cell's centre, r from a grid line; cones reach length + 0.5 from a cell
+  origin, length from an edge, a round end a disc / square / diamond
+  (alternating refused); lines take `width=` (a strip from the start
+  cell's edge to the end cell's far edge; the centre test without
+  cover). entities_in_area / cone / rect take cover= / min_cover= /
+  cover_body= (rule `area_cover_body`: body / max / sum). `!map preview
+  ... cover` marks each cell with its tenths digit (the preview glyph when
+  whole) and draws one image highlight group per opacity
+  (`preview_share_glyph` / `_opacity`; only the most opaque group in the
+  legend); a probe over 300 random shapes matched text and image.
 - **Distance and areas:** distance to a body = NEAREST footprint cell
   (`entity_gap_distance`, `cell_entity_distance`, `_rect_gap`); metrics
   square_radius (Chebyshev, default) / manhattan / euclidean — an unknown
@@ -4021,6 +4086,19 @@ and carried maps' handling; L71). Message and log conditionals nest
   corpse_cell (None without a corpse), corpses_within(x, y, n, mode)
   (nearest body cell, #396, 1186), all_corpses, corpse_var / corpse_has,
   corpse_status_has / _get / _names; corpse / corpse_list action targets.
+- **Deaths held to the end of an action** (#649, 1468): an action's
+  `deaths: end` (else `now`) holds every automatic death check its
+  programs cause (`Match._death_hold_all`), and `deal_damage(...,
+  hold=True)` holds its target to the end of the top-level action, or of
+  the command (`_death_hold_targets`, released in run_action's top-level
+  exit and `vtt_commands._settle_after`). `check_death` records a unit
+  that reaches its condition under a hold (`_hold_death`, the first kill
+  credit) in `_death_hold_queue`; `settle_held_deaths` runs the free ones
+  in that order with their credit, before the used line, re-reading the
+  condition (a unit healed past it lives). A held unit still deals
+  damage, can be hit and healed (damage.py lets a packet reach it).
+  Runtime, kept across a rollback; body parts and explicit kills aren't
+  held.
 - **Working with corpses** (#535, #268, #329, #454; user calls; 1195-1199):
   `!ent info` / `info short` / `get` take a corpse's id
   (`_query_unit_or_corpse`; a corpse the view can't see reads like a
@@ -5153,6 +5231,16 @@ and carried maps' handling; L71). Message and log conditionals nest
   was made to (`link_stamps`, `MatchManager.link_trusts`), so an undo or a
   replay can't extend trust to a later match under a freed id; `!match
   links` marks a stale link (854).
+- **Bindings that follow their team** (#634, 1469): `!match bind
+  pov=<team> follow=team|off|default` (the binding's `follow`) or the rule
+  `binding_follows_team` (read on the binding's match). After each
+  top-level command (`_follow_team_bindings`, before the journal's after
+  state), a following binding whose team (body teams) has no living unit
+  left in its match, and living units in exactly one other match that
+  links this one (`link_trusts`: its hosts' consent), is bound there with
+  the same view and label, the channel's active match moves with it, and
+  one line goes to the channel (posted there from another channel, R5).
+  A team split across two matches stays; undo leaves it where it is.
 - **Saves files** (`!store save`, `!history export`, `!match journal
   export`) refuse to replace an existing file unless `overwrite` is given
   (`_check_overwrite`; `overwrite` in the file name's place is refused)
@@ -5248,7 +5336,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   (`team_add` refuses a non-number; `!team clear <team> [path]` takes a
   dotted path and refuses a team with nothing to clear);
   a `modifiers` bundle applies to every member.
-- **Dice and tables:** one parser (`formula._parse_dice`: `_dice_terms`
+- **Dice and tables:** (#651: `0dN` rolls nothing, worth 0, in every form)
+  one parser (`formula._parse_dice`: `_dice_terms`
   splits on + / - except after a comparison, `_DiceGroup` per group) behind
   rolling (`roll_detail`) and odds (`dice_distribution`). A group is `NdM`
   (`dF` Fate dice -1 / 0 / +1, `d%` a d100) with suffixes in any order:
@@ -5419,6 +5508,14 @@ and carried maps' handling; L71). Message and log conditionals nest
   errors [n] | show <ref> | clear`
   (every server), `!server errors [n] | show <ref>` (admin, own server). `!as
   crash [text]` (CLI / harness) raises one on purpose (890).
+- **Time values** (#636, 1462): the rule `time_units` (`d:1440,h:60,m:1`,
+  `logic.parse_time_units`: letters, whole sizes, a size-1 base) behind
+  `split_units(n)`, `format_duration(n)` (a negative with a leading `-`)
+  and `parse_duration(text)` (`'1d 8h 30m'`, negatives refused); `slice`
+  takes text.
+- **Defaults on reads** (#652, 1460): `zone_get` / `tile_get` /
+  `status_get` take a default for a missing path (and a missing status);
+  a missing zone or unit is still refused.
 - **Other:** `!help find <words>` (commands, subcommands, rules and formula functions),
   `!whoami`, `!log` (event log rules), `!state`, `!list`, `!dist`, string
   helpers (`upper` ... `fmt`, a safe field parser; `plural(n, word,

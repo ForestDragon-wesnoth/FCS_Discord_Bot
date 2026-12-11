@@ -548,7 +548,7 @@ def _systems_capability(name: str, sub: str, args: List[str]) -> bool:
             return len(args) < 3 or args[2].lower() != "list"
         if sub in ("alias", "tile", "func", "status", "table", "macro",
                    "zone", "tags", "labels", "defpassive", "defvar",
-                   "clamp"):
+                   "clamp", "modgroup"):
             # !system alias <action> <sys> ...
             return len(args) < 2 or args[1].lower() not in ("list", "info",
                                                             "show")
@@ -1093,8 +1093,7 @@ class CommandRegistry:
     @staticmethod
     def _has_inline_token(args: List[str]) -> bool:
         # `key=$(...)` counts too (`!ent set_vars` evaluates it).
-        return any(isinstance(a, str) and (a.startswith("$(") or "=$(" in a)
-                   for a in args)
+        return any(isinstance(a, str) and "$(" in a for a in args)
 
     def _gate_decision(self, name: str, args: List[str],
                        ctx: ReplyContext, mgr: MatchManager) -> str:
@@ -1313,6 +1312,8 @@ class CommandRegistry:
                 _remember_command(mgr, ctx, name, args)
             try:
                 result = await self._run(name, args, ctx, mgr)
+                if outer and not _DRY_ACTIVE.get():
+                    await _follow_team_bindings(ctx, mgr)
             finally:
                 if outer:
                     _record_server_changes(mgr, ctx, name, args, pre_text,
@@ -1863,6 +1864,14 @@ async def _settle_after(ctx: ReplyContext, mgr: MatchManager, name: str,
                 om.surface_log(om.sync_touched_sizes())
             except VTTError as e:
                 await ctx.send(f"❌ settling sizes in `{other}`: {e}")
+    for hm in [mgr.matches[i] for i in sorted(set(touched) | (
+            {mid} if mid else set())) if i in mgr.matches]:
+        # #649: a deal_damage(hold=True) outside an action holds to the
+        # end of the command.
+        if (hm._death_hold_targets or hm._death_hold_queue) \
+                and getattr(hm, "_action_depth", 0) == 0 \
+                and hm._death_hold_all == 0:
+            hm.surface_log(hm.release_death_holds())
     if mid not in mgr.matches:
         return None
     pre_active_mid = mid
@@ -3680,7 +3689,7 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
 ] + [("system", (_lib,), 1, {**_REMOVE_ALIAS_MAP, **_DEF_DATA_ALIAS_MAP})
      for _lib in ("alias", "tile", "func", "zone", "status", "watch",
                   "table", "macro", "damage", "healing", "defpassive",
-                  "defvar", "clamp", "labels", "tags")]
+                  "defvar", "clamp", "labels", "tags", "modgroup")]
 
 
 def _canonical_sub(name: str, args: List[str]) -> List[str]:
@@ -6326,10 +6335,20 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # upcoming per-team / fog-of-war views.
         label = None
         pov = None
+        follow = None
         positional = []
         for a in args[1:]:
             if a.startswith("label="):
                 label = a[len("label="):]
+            elif a.startswith("follow="):
+                # #634: follow=team moves the binding with its team's
+                # units to another match; follow=off keeps it here
+                follow = a[len("follow="):].lower()
+                if follow not in ("team", "off", "default"):
+                    return await ctx.send(
+                        "❌ `follow=` takes `team` (follow the view's team "
+                        "to another match), `off` (stay) or `default` (the "
+                        "binding_follows_team rule).")
             elif a.startswith("pov="):
                 # pov=<team> restricts this channel to a team's view;
                 # pov=omniscient (or pov=, or pov=none, the word that
@@ -6350,8 +6369,16 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             raise NotFound(f"Match '{target_mid}' not found.")
         require_target_host(ctx, m, "bind a channel to it")
         newly = m.bind_channel(ctx.channel_key, label=label, pov=pov)
+        if follow is not None:
+            meta = m.bound_channels[ctx.channel_key]
+            if follow == "default":
+                meta.pop("follow", None)
+            else:
+                meta["follow"] = follow
         mgr.set_active_for_channel(ctx.channel_key, target_mid)
         bits = []
+        if follow is not None:
+            bits.append(f"follow {follow}")
         if label is not None:
             bits.append(f"label '{label}'")
         if pov is not None:
@@ -6398,7 +6425,9 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             here = " ← here" if ch == ctx.channel_key else ""
             lab = f" — '{label}'" if label else ""
             povtag = f" [POV: {pov}]" if (pov and pov != "omniscient") else " [POV: omniscient]"
-            lines.append(f"- `{ch}`{lab}{povtag}{here}")
+            fol = (" (follows its team)" if _binding_follows(m, meta)
+                   else "")
+            lines.append(f"- `{ch}`{lab}{povtag}{fol}{here}")
         return await ctx.send("\n".join(lines))
     if sub == "hosts":
         # !match hosts [<match_id>] — show owner + co-hosts.
@@ -6890,8 +6919,13 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "match", "bind",
-    usage="!match bind [<id>] [label=<text>] [pov=<team|omniscient>]",
+    usage="!match bind [<id>] [label=<text>] [pov=<team|omniscient>] [follow=team|off|default]",
     desc=(
+        "`follow=team` (#634) moves the binding with its view's team: "
+        "once the team has no living unit left in this match and living "
+        "units in exactly one other match that links this one, the "
+        "channel is bound there with the same view (`off` stays, "
+        "`default` reads the binding_follows_team rule). "
         "Bind THIS channel to a match (defaults to the active one) and "
         "make it active here. Multiple channels can bind one match, "
         "uncapped — e.g. a host channel plus a players channel, or one "
@@ -14362,6 +14396,8 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await _system_tags(ctx, args, mgr)
     if sub == "labels":
         return await _system_labels(ctx, args, mgr)
+    if sub == "modgroup":
+        return await _system_modgroup(ctx, args, mgr)
     if sub in ("table", "macro"):
         return await _system_text_lib(ctx, args, mgr, sub)
     if sub == "watch":
@@ -15908,6 +15944,94 @@ async def _system_labels(ctx: ReplyContext, args: List[str],
         _system_deleted_line(mgr, s, kind, "label", k) for k in gone))
 
 
+_SYSTEM_MODGROUP_USAGE = (
+    "!system modgroup <list <system> | set <system> <name> "
+    "[pick=<highest|lowest|expr>] [tags=<filter>] [not_tags=<filter>] | "
+    + " | ".join(f"{d} <system> <name ...>" for d in _SYSTEM_LIB_DELETES)
+    + ">")
+
+
+async def _system_modgroup(ctx: ReplyContext, args: List[str],
+                           mgr: MatchManager):
+    """`!system modgroup <list|set|remove> <system> ...` (#640): the
+    modifier_stack_groups rule, entry by entry (a child system's own entries
+    over its parent's)."""
+    from logic import stack_group_problem
+    if await return_help_if_not_enough_args(ctx, args, 3, "system", "modgroup"):
+        return
+    action, sys_name = args[1].lower(), args[2]
+    s = mgr.get_system(sys_name)
+    rule = "modifier_stack_groups"
+    cur = dict(mgr.system_value(s, rule) or {})
+    if action == "list":
+        _check_tail(args, 3, (), "!system modgroup list <system>")
+        if not cur:
+            return await ctx.send(f"System `{sys_name}` has no modifier "
+                                  f"stack groups: every record stacks.")
+        lines = [f"**Modifier stack groups of `{sys_name}`** (picked in "
+                 f"this order):"]
+        for name, spec in cur.items():
+            bits = [f"pick {formula_text(str(spec.get('pick', 'highest')))}"]
+            if spec.get("tags") not in (None, "", []):
+                bits.append(f"tags {spec['tags']}")
+            if spec.get("not_tags") not in (None, "", []):
+                bits.append(f"not_tags {spec['not_tags']}")
+            bad = stack_group_problem(spec)
+            lines.append(f"- `{name}`: " + "; ".join(bits)
+                         + (f" ⚠️ {bad}" if bad else ""))
+        return await ctx.send("\n".join(lines))
+    if await return_help_if_not_enough_args(ctx, args, 4, "system", "modgroup"):
+        return
+    if action == "set":
+        name = args[3]
+        if not re.fullmatch(r"[A-Za-z0-9_\-]+", name):
+            raise VTTError(f"A stack group's name is a word (letters, "
+                           f"digits, `_`, `-`), not `{name}`.")
+        spec = dict(cur.get(name) or {})
+        for tok in args[4:]:
+            key, sep, val = tok.partition("=")
+            if not sep or key not in ("pick", "tags", "not_tags"):
+                raise VTTError(f"`{tok}`: `!system modgroup set` takes "
+                               f"pick=, tags= and not_tags=.")
+            val = normalize_body_source(val).strip() if key == "pick" else val
+            if val in ("", "-"):
+                spec.pop(key, None)
+            else:
+                spec[key] = val
+        spec.setdefault("pick", "highest")
+        bad = stack_group_problem(spec)
+        if bad:
+            raise VTTError(f"Stack group `{name}` {bad}.")
+        cur[name] = spec
+        mgr.system_rule_write(s, rule, cur)
+        refreshed = mgr.refresh_match_rules(sys_name)
+        return await ctx.send(
+            f"Stack group `{name}` on `{sys_name}`: pick "
+            f"{formula_text(spec['pick'])}"
+            + (f", tags {spec['tags']}" if spec.get("tags") else "")
+            + (f", not_tags {spec['not_tags']}" if spec.get("not_tags")
+               else "")
+            + f" [refreshed {refreshed} live "
+            f"match{'es' if refreshed != 1 else ''}].")
+    if action in _SYSTEM_LIB_DELETES:
+        gone = []
+        for raw in args[3:]:
+            if raw not in cur:
+                raise VTTError(f"No stack group `{raw}` on system "
+                               f"`{sys_name}` (`!system modgroup list "
+                               f"{sys_name}`).")
+            gone.append(raw)
+        for k in gone:
+            del cur[k]
+        mgr.system_rule_write(s, rule, cur)
+        refreshed = mgr.refresh_match_rules(sys_name)
+        return await ctx.send(
+            "Removed stack group(s) " + ", ".join(f"`{k}`" for k in gone)
+            + f" from `{sys_name}` [refreshed {refreshed} live "
+            f"match{'es' if refreshed != 1 else ''}].")
+    return await _help_fallback(ctx, ["system", "modgroup"], args[1])
+
+
 async def _system_text_lib(ctx: ReplyContext, args: List[str],
                            mgr: MatchManager, sub: str):
     """`!system table|macro <action> <system> ...` — the tables (`!table`
@@ -16454,6 +16578,22 @@ registry.annotate_sub(
           "active_unit_highlight on) or `corpse` (corpse_sprite_effects: a "
           "corpse drawn with its living sprite). The rule's JSON is "
           "rewritten and the system's matches refresh. `!help effects`."),
+)
+registry.annotate_sub(
+    "system", "modgroup",
+    usage=_SYSTEM_MODGROUP_USAGE,
+    desc=("Typed modifier stacking (#640): the modifier_stack_groups rule. "
+          "`set <sys> <name> pick=highest|lowest|<expr> tags=<filter> "
+          "[not_tags=<filter>]` makes the modifier records whose tags match "
+          "one group, of which apply_mods keeps one: the highest or lowest "
+          "by the result it gives (folded with the base and the records "
+          "in no group), or the one an expression returns (a record, its "
+          "key or its index; `stack_candidates` holds the records, each "
+          "with its `result`, `stack_base` the base). Groups pick in the "
+          "order they were made; a record one leaves out is gone for the "
+          "next. `!mod show <unit> <stat> <base>` lists what each group "
+          "left out. A child system inherits its parent's groups entry by "
+          "entry."),
 )
 registry.annotate_sub(
     "system", "labels",
@@ -19883,6 +20023,65 @@ class _ChannelCtx:
         return getattr(self._inner, name)
 
 
+def _binding_follows(m: "Match", meta: Dict[str, Any]) -> bool:
+    """#634: whether a channel binding follows its view's team: its own
+    `follow` (team / off), else the binding_follows_team rule."""
+    if not meta.get("pov") or meta.get("pov") == "omniscient":
+        return False
+    f = meta.get("follow")
+    if f == "team":
+        return True
+    if f == "off":
+        return False
+    return bool(m.rules.get("binding_follows_team", False))
+
+
+def _team_alive_in(m: "Match", team: str) -> bool:
+    return any(e.is_alive and m.body_team(e) == team
+               for e in m.entities.values())
+
+
+async def _follow_team_bindings(ctx: ReplyContext,
+                                mgr: MatchManager) -> None:
+    """#634: after a top-level command, move each following binding whose
+    team has no living unit left in its match, and living units in exactly
+    one other match that links this one, to that match (same view and
+    label); the channel gets one line (posted there when it isn't this
+    one, as reaction windows are, R5)."""
+    moves = []
+    for m in list(mgr.matches.values()):
+        for ck, meta in list(m.bound_channels.items()):
+            if not isinstance(meta, dict) or not _binding_follows(m, meta):
+                continue
+            team = str(meta["pov"])
+            if _team_alive_in(m, team):
+                continue
+            dests = [o for o in mgr.matches.values()
+                     if o is not m and _team_alive_in(o, team)]
+            if len(dests) != 1 or not mgr.link_trusts(dests[0], m):
+                continue
+            moves.append((m, dests[0], ck, dict(meta), team))
+    for m, dest, ck, meta, team in moves:
+        if ck not in m.bound_channels:
+            continue
+        m.unbind_channel(ck)
+        dest.bind_channel(ck, label=meta.get("label"), pov=team)
+        if "follow" in meta:
+            dest.bound_channels[ck]["follow"] = meta["follow"]
+        if mgr.active_by_channel.get(ck) in (m.id, None):
+            mgr.set_active_for_channel(ck, dest.id)
+        line = (f"🧭 Team `{team}` left **{m.name}** (`{m.id}`): this "
+                f"channel now follows it in **{dest.name}** (`{dest.id}`), "
+                f"with the same view.")
+        if ck == ctx.channel_key:
+            await ctx.send(line)
+        else:
+            posts = getattr(mgr, "_window_posts", None)
+            if posts is None:
+                posts = mgr._window_posts = []
+            posts.append((ck, dest.id, line))
+
+
 async def _post_window_elsewhere(ctx: ReplyContext, mgr: MatchManager
                                  ) -> None:
     """Post the reaction windows this command opened to the team channels
@@ -20680,8 +20879,11 @@ _PREVIEW_USAGE = (
     "`burst from=<eid> <r> [metric]` | "
     "`cone <x> <y>|<eid> <dir> <length> [half_angle] [end=round|flat] "
     "[origin=cell|edge] [metric=<m>] [from=<eid>]` | "
-    "`line <x1> <y1>|<eid> <x2> <y2>|<eid>` | `rect <x1> <y1> <x2> <y2>` "
-    "[color=<r,g,b|#rrggbb>] [opacity=<0-100>]")
+    "`line <x1> <y1>|<eid> <x2> <y2>|<eid> [width=<n>]` | "
+    "`rect <x1> <y1> <x2> <y2>` [cover] "
+    "[color=<r,g,b|#rrggbb>] [opacity=<0-100>] (`cover`, #647: each "
+    "cell's covered share, as tenths digits in text and opacity in "
+    "images)")
 
 
 def _preview_rgb(value: str) -> List[int]:
@@ -20766,13 +20968,27 @@ def _body_burst_cells(ctx, m, token: str, r: Any, metric: str,
 
 def _preview_cells(ctx, m, toks: List[str],
                    mp: "Map", origin: Optional[str] = None,
-                   cone_kv: Optional[Dict[str, str]] = None
+                   cone_kv: Optional[Dict[str, str]] = None,
+                   shares: Optional[Dict[Tuple[int, int], float]] = None,
+                   width: Optional[float] = None
                    ) -> Tuple[str, List[Tuple[int, int]]]:
     """(description, cells) for a `!map preview` shape. Same geometry as the
     cells_in_* formula functions, bounded by formula_cell_limit, clipped to
-    the grid."""
+    the grid. With `shares` (a dict, #647) the cells are the ones the shape
+    covers any of, and the dict is filled with each one's share (0-1);
+    `width` makes a line that many cells wide."""
     from formula import (_cells_in_burst, _cells_in_cone, _cells_in_line,
-                         _cells_in_rect)
+                         _cells_in_rect, _RAW_COVER)
+    cov = {"cover": _RAW_COVER} if shares is not None else {}
+
+    def take(res: list) -> list:
+        if shares is None:
+            return res
+        out = []
+        for c, f in res:
+            shares[tuple(c)] = f
+            out.append(tuple(c))
+        return out
     if not toks:
         raise VTTError(f"Usage: {_PREVIEW_USAGE}")
     limit = int(m.rules.get("formula_cell_limit", 100000))
@@ -20802,6 +21018,10 @@ def _preview_cells(ctx, m, toks: List[str],
         raise VTTError("`end=` / `origin=` / `metric=` shape a cone (#639); "
                        "a burst takes its metric as a word.")
     if shape == "burst" and origin is not None:
+        if shares is not None:
+            raise VTTError("`cover` measures a burst from a point (a cell, "
+                           "a grid line x.5 or a unit's id), not from a "
+                           "whole body.")
         r = _preview_num(toks, 1, "the radius")
         metric = "square_radius"
         if len(toks) > 2:
@@ -20825,8 +21045,10 @@ def _preview_cells(ctx, m, toks: List[str],
                                + _map_word_note(m, toks[i + 1]))
             metric = _DIST_METRICS[low]
         done(i, i + 2)
-        cells = _cells_in_burst(x, y, r, metric, limit=limit, bounds=bounds)
-        desc = f"burst r{r} at ({x},{y}) [{metric}]"
+        cells = take(_cells_in_burst(x, y, r, metric, limit=limit,
+                                     bounds=bounds, **cov))
+        desc = (f"burst r{r} at ({x},{y}) [{metric}]" if shares is None
+                else f"burst r{r} at ({x},{y}) [cover]")
     elif shape == "cone":
         from logic import normalize_direction as _nd
         if origin is not None and 1 < len(toks) <= 4 and (
@@ -20854,20 +21076,24 @@ def _preview_cells(ctx, m, toks: List[str],
         # The cone's source body (the unit on the origin, or from=) stays
         # out, as cells_in_cone leaves it (L114); its shape follows the
         # cone rules unless end= / origin= / metric= say (#639).
-        cells = _cone_cells_cmd(ctx, m, mp, x, y, direction, length, half,
-                                cone_kv or {}, origin, limit, bounds)
+        cells = take(_cone_cells_cmd(ctx, m, mp, x, y, direction, length,
+                                     half, cone_kv or {}, origin, limit,
+                                     bounds, cov))
         desc = f"cone {toks[i]} length {length} from ({x},{y})"
     elif shape == "line":
         x1, y1, i = _preview_point(ctx, m, toks, 1, "the start", mp)
         x2, y2, i = _preview_point(ctx, m, toks, i, "the end", mp)
         done(i, i)
-        cells = _cells_in_line(x1, y1, x2, y2, limit=limit, bounds=bounds)
-        desc = f"line ({x1},{y1}) to ({x2},{y2})"
+        cells = take(_cells_in_line(x1, y1, x2, y2, width=width,
+                                    limit=limit, bounds=bounds, **cov))
+        desc = f"line ({x1},{y1}) to ({x2},{y2})" + (
+            f" width {width:g}" if width is not None else "")
     elif shape == "rect":
         x1, y1, i = _preview_point(ctx, m, toks, 1, "the first corner", mp)
         x2, y2, i = _preview_point(ctx, m, toks, i, "the second corner", mp)
         done(i, i)
-        cells = _cells_in_rect(x1, y1, x2, y2, limit=limit, bounds=bounds)
+        cells = take(_cells_in_rect(x1, y1, x2, y2, limit=limit,
+                                    bounds=bounds, **cov))
         desc = f"rect ({x1},{y1}) to ({x2},{y2})"
     else:
         raise VTTError(f"Unknown preview shape `{toks[0]}`. Usage: {_PREVIEW_USAGE}")
@@ -20889,7 +21115,8 @@ def _is_number_word(w: str) -> bool:
 
 def _cone_cells_cmd(ctx, m, mp: "Map", x: int, y: int, direction: Any,
                     length: Any, half: Any, kv: Dict[str, str],
-                    caster: Optional[str], limit: int, bounds: Any) -> list:
+                    caster: Optional[str], limit: int, bounds: Any,
+                    cov: Optional[Dict[str, Any]] = None) -> list:
     """The cells of a cone a command draws (`!map preview cone`,
     `!reveal_fog cone`): the cells_in_cone geometry with the cone rules'
     defaults and end= / origin= / metric= / from= (#639)."""
@@ -20906,7 +21133,8 @@ def _cone_cells_cmd(ctx, m, mp: "Map", x: int, y: int, direction: Any,
     try:
         return _cells_in_cone(x, y, direction, length, half, end=end,
                               origin=org, metric=metric, limit=limit,
-                              bounds=bounds, body=cells, body_rect=rect)
+                              bounds=bounds, body=cells, body_rect=rect,
+                              **(cov or {}))
     except FormulaError as ex:
         raise VTTError(str(ex).replace("cells_in_cone(...): ", ""))
 
@@ -20922,13 +21150,29 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
     opts = [a for a in args if "=" in a]
     toks = [a for a in args if "=" not in a]
     _check_options(opts, {"color", "opacity", "from", "end", "origin",
-                          "metric"}, "map preview")
+                          "metric", "width"}, "map preview")
     kv = {a.split("=", 1)[0].lower(): a.split("=", 1)[1] for a in opts}
     origin = kv.pop("from", None)
     cone_kv = {k: kv.pop(k) for k in ("end", "origin", "metric") if k in kv}
+    width = None
+    if "width" in kv:
+        try:
+            width = float(kv.pop("width"))
+        except ValueError:
+            raise VTTError("`width=` is a number of cells above 0.")
+        if not (width > 0 and math.isfinite(width)):
+            raise VTTError("`width=` is a number of cells above 0.")
+        if not toks or toks[0].lower() != "line":
+            raise VTTError("`width=` makes a line wider (#647); the other "
+                           "shapes take no width.")
+    # #647: `cover` shows each cell's share of the shape
+    covering = any(t.lower() == "cover" for t in toks[1:])
+    toks = [t for i, t in enumerate(toks) if i == 0 or t.lower() != "cover"]
     rgb, opacity = _mark_style(m, kv)
+    shares: Optional[Dict[Tuple[int, int], float]] = {} if covering else None
     desc, cells = _preview_cells(ctx, m, toks, mp, origin=origin,
-                                 cone_kv=cone_kv)
+                                 cone_kv=cone_kv, shares=shares,
+                                 width=width)
     pov = _view_pov(ctx, m, [])
     area = set(cells)
     inside = []
@@ -20945,9 +21189,13 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
             inside.append(f"{m.entity_display_name(e, pov)} (`{e.id}`)")
     head = (f"🎯 Preview: {desc} — {len(cells)} cell(s) on the map"
             + (f" `{mp.name}`." if len(m.maps) > 1 else "."))
+    if shares is not None:
+        head += (" Each cell shows the tenths of it covered (0-9; a full "
+                 "cell shows the preview glyph); images draw a part-"
+                 "covered cell fainter.")
     who = ("In area: " + ", ".join(inside)) if inside else "In area: no visible units."
     return await _show_marked_map(ctx, m, pov, cells, head, who, rgb, opacity,
-                                  mp)
+                                  mp, shares=shares)
 
 
 def _mark_style(m, kv: Dict[str, str]) -> Tuple[List[int], int]:
@@ -20964,16 +21212,44 @@ def _mark_style(m, kv: Dict[str, str]) -> Tuple[List[int], int]:
     return rgb, opacity
 
 
+def preview_share_glyph(f: float, full: str) -> str:
+    """#647: the text map's mark for a cell a shape covers the share `f`
+    (0-1) of: its tenths digit, the preview glyph when it is whole."""
+    if f >= 0.995:
+        return full
+    return str(min(9, max(0, int(f * 10 + 1e-9))))
+
+
+def preview_share_opacity(f: float, opacity: int) -> int:
+    """#647: an image highlight's opacity for a cell covered `f` (0-1)."""
+    return max(1, int(round(opacity * min(f, 1.0))))
+
+
 async def _show_marked_map(ctx, m, pov, cells, head: str, who: str,
-                           rgb: List[int], opacity: int, mp: "Map"):
+                           rgb: List[int], opacity: int, mp: "Map",
+                           shares: Optional[Dict[Tuple[int, int], float]]
+                           = None):
     """Show the map with `cells` marked, under `pov`: gui.py draws
     translucent squares on its canvas, Discord in image mode posts a PNG
     with them, and text surfaces mark the cells not showing a unit with the
     preview_glyph rule's character. `head` goes above the map, `who`
     below it."""
     area = set(cells)
-    highlights = [{"cells": [[x, y] for (x, y) in sorted(area)], "rgb": rgb,
-                   "opacity": opacity}]
+    if shares is None:
+        highlights = [{"cells": [[x, y] for (x, y) in sorted(area)],
+                       "rgb": rgb, "opacity": opacity}]
+    else:
+        # #647: one highlight per opacity, each cell drawn by its share
+        by_op: Dict[int, list] = {}
+        for c in sorted(area):
+            by_op.setdefault(preview_share_opacity(shares.get(c, 1.0),
+                                                   opacity), []).append(
+                [c[0], c[1]])
+        # the image legend names the area once, on its most opaque group
+        top = max(by_op) if by_op else opacity
+        highlights = [dict({"cells": cs, "rgb": rgb, "opacity": op},
+                           **({} if op == top else {"legend": False}))
+                      for op, cs in sorted(by_op.items())]
     show = getattr(ctx, "show_preview", None)
     if show is not None:                       # gui.py draws it on its canvas
         show(highlights, mp)
@@ -20988,10 +21264,14 @@ async def _show_marked_map(ctx, m, pov, cells, head: str, who: str,
                                   enabled=_viewport_enabled(ctx, m), mp=mp)
     colorize = (bool(getattr(ctx, "supports_color", False))
                 and getattr(m, "color_enabled", True))
+    mglyph = str(m.rules.get("preview_glyph", "*") or "*")
+    marks: Any = area
+    if shares is not None:
+        marks = {c: preview_share_glyph(shares.get(c, 1.0), mglyph[0])
+                 for c in area}
     body = m.render_ascii(pov, colorize=colorize, viewport=viewport,
-                          legend=_legend_flag(m, []), marks=area,
-                          mark_glyph=str(m.rules.get("preview_glyph", "*") or "*"),
-                          mp=mp)
+                          legend=_legend_flag(m, []), marks=marks,
+                          mark_glyph=mglyph, mp=mp)
     fence = "ansi" if colorize else ""
     return await ctx.send(f"{head}\n```{fence}\n{body}\n```\n{who}")
 
@@ -24546,7 +24826,8 @@ registry.annotate_sub(
 
 # ---- !dist --------------------------------------------------------------
 _DIST_METRICS = {"square_radius": "square_radius", "chebyshev": "square_radius",
-                 "manhattan": "manhattan", "euclidean": "euclidean"}
+                 "manhattan": "manhattan", "euclidean": "euclidean",
+                 "alternating": "alternating", "5-10-5": "alternating"}
 
 
 @registry.command(
@@ -24558,7 +24839,8 @@ _DIST_METRICS = {"square_radius": "square_radius", "chebyshev": "square_radius",
         "cells (footprint-aware nearest-cell gap). Forms: `!dist <a> <b>` "
         "(two entity ids), `!dist <eid> <x> <y>` (entity to a cell), `!dist "
         "<x1> <y1> <x2> <y2>` (two cells). Optional trailing `metric` "
-        "(square_radius/chebyshev [default], manhattan, euclidean) and `los` "
+        "(square_radius/chebyshev, manhattan, euclidean, alternating / 5-10-5; "
+        "default the default_distance_metric rule) and `los` "
         "(also report whether line of sight is clear between them, anchor to "
         "anchor). Between two units, `side` adds which side of the second "
         "the first strikes from (side_hit: front, back, left_side, "
@@ -24574,8 +24856,9 @@ async def dist_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     m = active_match(mgr, ctx)
     args, mapspec = _pop_map_opt(args)
     # Peel optional trailing keywords (metric + los + side + flank=) in any
-    # order.
-    mode = "square_radius"
+    # order. No metric named: the default_distance_metric rule (#641).
+    mode = str(m.rules.get("default_distance_metric", "square_radius")
+               or "square_radius")
     want_los = False
     want_side = False
     flank_tok: Optional[str] = None
@@ -24643,7 +24926,8 @@ async def dist_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             # `!dist a b manhatan`: a typo'd metric left three endpoints.
             return await ctx.send(
                 f"❌ `{last}` isn't a metric — use square_radius (or "
-                f"chebyshev), manhattan or euclidean, optionally with `los`.")
+                f"chebyshev), manhattan, euclidean or alternating (5-10-5), "
+                f"optionally with `los`.")
         note = _map_word_note(m, *toks)
         if note:
             return await ctx.send(f"❌{note}")
@@ -34110,6 +34394,21 @@ async def mod_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 lines.append(f"  → base {base:g} becomes {result:g}")
             except VTTError as ex:
                 lines.append(str(ex))
+        if mods and m.modifier_stack_groups():
+            # #640: what each stack group left out of the fold.
+            try:
+                with (m.private_view(VAR_READER.get()) if _effects_hidden(m)
+                      else contextlib.nullcontext()):
+                    _kept, left = m.stack_group_picks(
+                        eid, stat, base if base is not None else 0.0, mods,
+                        {})
+            except VTTError as ex:
+                left = []
+                lines.append(f"⚠️ {ex}")
+            for rec, grp, pick in left:
+                lines.append(f"  left out: {rec['op']} {rec['value']:g} "
+                             f"[{rec.get('source')}] (group `{grp}`, "
+                             f"{pick})")
         unknown = m.unknown_modifier_ops(mods)
         if unknown:
             lines.append(
@@ -38847,6 +39146,16 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                     + (f" 🚫 {forbid}" if forbid else "")
                 )
     await ctx.send("\n".join(lines + hidden_rows + notes))
+    offer = getattr(ctx, "offer_actions", None)
+    if callable(offer) and not disguised:
+        # #633: a button per usable action that takes no target.
+        from action import usable_actions
+        usable = set(usable_actions(m, actor_id))
+        names = sorted({a.name for acts in actions.values() for a in acts
+                        if a.target_type == "none" and a.name in usable
+                        and not _path_private(m, actor, a.full_path)})
+        if names:
+            await offer(m, actor_id, names[:25])
 
 
 def _textless_bodies(vars_: Any, at: str = "") -> List[Tuple[str, Any]]:
@@ -40025,6 +40334,10 @@ async def _run_action_dispatch_impl(
     # for the action_used_message_format line.
     tout: Dict[str, Any] = {}
     try:
+        ctx.choice_needed = None
+    except Exception:
+        pass
+    try:
         ok, fail_info = await run_action(
             action, actor_id=eff_actor_id, target=target_value,
             args=args_dict, match=m, mgr=mgr, ctx=ctx,
@@ -40053,9 +40366,17 @@ async def _run_action_dispatch_impl(
         # fail("msg") form leaves it empty).
         reason, message = fail_info
         tag = f"[{reason}] " if reason else ""
-        return await ctx.send(
-            f"❌ action `{action.name}`: {tag}{message}"
-        )
+        await ctx.send(f"❌ action `{action.name}`: {tag}{message}")
+        nc = getattr(ctx, "choice_needed", None)
+        offer = getattr(ctx, "offer_choice", None)
+        if reason == "needs_choice" and nc is not None \
+                and callable(offer) and _RUN_DEPTH.get() <= 1:
+            # #633: a menu of the options; a pick runs the command again
+            # with the answer added, as a typed command.
+            await offer(m, nc.prompt, nc.options, nc.lo, nc.hi, "action",
+                        [actor_id, requested_name] + list(tail_tokens),
+                        bool(getattr(action, "private_choice", False)))
+        return None
     m = mgr.matches.get(m.id, m)
     from action import zone_targets
     line = m.action_used_line(actor_id, action.name, zone_targets(

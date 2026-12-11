@@ -593,7 +593,10 @@ def _packet(m: Any, kind: str, target: str, damage: Any, *,
                               "log": [], "skipped": None}
     # A dead unit takes nothing; a destroyed body part still passes hits on
     # to a living body (a broken limb).
-    if not (e.is_alive or (e.is_part and m.body_root(e).is_alive)):
+    # #649: a unit whose death is held (it reached its death condition
+    # inside a hold) is still in play: it can be hit and healed.
+    if not (e.is_alive or (e.is_part and m.body_root(e).is_alive)
+            or target in m._death_hold_queue):
         result["skipped"] = "dead"
         result["notes"].append(f"ℹ️ `{target}` is dead: the {info['noun']} "
                                f"isn't dealt.")

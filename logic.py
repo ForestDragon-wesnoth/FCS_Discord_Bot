@@ -3274,6 +3274,98 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "within a tier. Ops not listed sort last (then by source order)."
         ),
     },
+    "default_distance_metric": {
+        "default": "square_radius",
+        "schema": {"type": "enum", "choices": ["square_radius", "manhattan",
+                                               "euclidean", "alternating"]},
+        "desc": (
+            "The distance metric a formula reads when a call names none "
+            "(#641): distance, entity_distance, entities_within, "
+            "nearest_entity, entities_in_area, corpses_within, "
+            "zone_distance, cells_in_burst, and `!dist`. `alternating` is "
+            "5-10-5 (every second diagonal costs 2: max + min // 2, PF2e). "
+            "Fog sight keeps fog_range_mode; cones keep their own `metric=` "
+            "(euclidean)."
+        ),
+    },
+    "binding_follows_team": {
+        "default": False,
+        "schema": {"type": "bool"},
+        "desc": (
+            "#634: whether a channel bound to a team's view (`!match bind "
+            "pov=<team>`) follows its team to another match. On, after each "
+            "command, a binding whose team has no living unit left in its "
+            "match, and living units in exactly one other match of the "
+            "server that links this one (`!match link`, its hosts' "
+            "consent), moves there with the same view, with one line in "
+            "the channel. Off (default), only bindings made with "
+            "`follow=team` follow; `follow=off` on a binding keeps it "
+            "where it is under the rule. A team split across two matches "
+            "stays (the host decides). Read on the match the binding is "
+            "on."
+        ),
+    },
+    "area_cover_unit": {
+        "default": "percent",
+        "schema": {"type": "enum", "choices": ["percent", "fraction"]},
+        "desc": (
+            "#647: the unit area builders give cover shares in when a call "
+            "passes cover=True (cells_in_burst / cone / rect / line, "
+            "entities_in_area / cone / rect), and the unit min_cover= is "
+            "read in when the call names none. 'percent' (default): 0 to "
+            "100, rounded to 2 decimals; 'fraction': 0 to 1, rounded to 4. "
+            "A call's cover='percent' or 'fraction' wins."
+        ),
+    },
+    "area_cover_body": {
+        "default": "body",
+        "schema": {"type": "enum", "choices": ["body", "max", "sum"]},
+        "desc": (
+            "#647: how entities_in_area / cone / rect with cover= (or "
+            "min_cover=) judge a multi-tile unit's share of an area. "
+            "'body' (default): the covered share of its whole body; 'max': "
+            "its most covered cell; 'sum': its cells' shares added (past "
+            "100 for a big body). A region part counts its region, a "
+            "located part or a segment its own cell; glued parts and "
+            "riders hidden in a vehicle are left out. A call's cover_body= "
+            "wins."
+        ),
+    },
+    "time_units": {
+        "default": "d:1440,h:60,m:1",
+        "schema": {"type": "str"},
+        "desc": (
+            "The time units split_units / format_duration / "
+            "parse_duration use (#636): `name:size` entries, each size a "
+            "whole number of the base unit (the one of size 1, which the "
+            "list must hold), at most TIME_UNITS_MAX entries; a child "
+            "system's value replaces its parent's whole. Default: days, "
+            "hours and minutes counted in minutes. A call's `units=` (the "
+            "same text, or a dict) replaces it for that call."
+        ),
+    },
+    "modifier_stack_groups": {
+        "default": {},
+        "schema": {"type": "dict"},
+        "desc": (
+            "Typed modifier stacking (#640): group name -> {tags, not_tags, "
+            "pick}. A modifier record joins a group when its tags match "
+            "the group's `tags` filter and none of `not_tags`; among a "
+            "group's records apply_mods keeps one: `highest` / `lowest` "
+            "(judged by the result: each folded with the base and the "
+            "records in no group), or an expression returning one of them "
+            "(a record, its key or its index; self = the unit, "
+            "`stack_candidates` the records each with its `result`, "
+            "`stack_base` the base, the call's target / attacker / "
+            "defender / other). Records in no "
+            "group fold as before; groups pick in this rule's order, and a "
+            "record one leaves out is gone for the next. `!mod show` names "
+            "what each group left out. Merged entry by entry down a system "
+            "chain. Edit with `!system modgroup`. 4e: one group per bonus "
+            "type, highest; PF2e: a bonus tag keeping the highest and a "
+            "penalty tag the lowest per type."
+        ),
+    },
     "modifier_stat_caps": {
         "default": "",
         "schema": {"type": "str"},
@@ -8742,6 +8834,88 @@ def _check_stat_caps(key: str, raw: str) -> str:
     return ",".join(out)
 
 
+def stack_group_problem(spec: Any) -> Optional[str]:
+    """Why a modifier_stack_groups entry (#640) can't be used (None = it
+    can): a dict with `pick` (highest, lowest or an expression) and
+    optional `tags` / `not_tags` tag filters."""
+    if not isinstance(spec, dict):
+        return "isn't a {tags, not_tags, pick} dict"
+    bad = [k for k in spec if k not in ("tags", "not_tags", "pick")]
+    if bad:
+        return f"has unknown field(s) {', '.join(map(str, bad))}"
+    pick = spec.get("pick", "highest")
+    if not isinstance(pick, str) or not pick.strip():
+        return "needs a `pick`: highest, lowest or an expression"
+    for k in ("tags", "not_tags"):
+        v = spec.get(k)
+        if v in (None, "", []):
+            continue
+        try:
+            check_tag_filter(v)
+        except VTTError as ex:
+            return f"`{k}`: {str(ex).rstrip('.')}"
+    if pick not in ("highest", "lowest"):
+        from formula import validate_formula, FormulaError
+        try:
+            validate_formula(pick, mode="eval",
+                             known_params=frozenset({"stack_candidates", "stack_base"}))
+        except FormulaError as ex:
+            return f"its pick formula doesn't parse ({ex})"
+    return None
+
+
+TIME_UNITS_MAX = 20
+
+
+def parse_time_units(raw: Any, what: str = "time_units") -> List[Tuple[str, int]]:
+    """A time-unit table (#636) from `name:size` text or a {name: size}
+    dict: [(name, size)] biggest first. Names are letters, sizes whole
+    numbers >= 1, one of them 1 (the base unit), each name once, at most
+    TIME_UNITS_MAX."""
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    elif isinstance(raw, str):
+        items = []
+        for tok in (t.strip() for t in raw.split(",")):
+            if not tok:
+                continue
+            name, sep, num = tok.partition(":")
+            if not sep:
+                raise VTTError(f"{what} takes `name:size` entries "
+                               f"(`d:1440,h:60,m:1`), got `{tok}`.")
+            items.append((name.strip(), num.strip()))
+    else:
+        raise VTTError(f"{what} is `name:size` text or a dict of sizes.")
+    out: List[Tuple[str, int]] = []
+    seen: Set[str] = set()
+    for name, size in items:
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z]+", name):
+            raise VTTError(f"{what}: a unit's name is letters only, not "
+                           f"`{name}`.")
+        if isinstance(size, str):
+            size = int(size) if re.fullmatch(r"\d+", size) else None
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            raise VTTError(f"{what}: unit `{name}`'s size is a whole number "
+                           f"of at least 1.")
+        if name in seen:
+            raise VTTError(f"{what}: unit `{name}` is named twice.")
+        seen.add(name)
+        out.append((name, size))
+    if not out:
+        raise VTTError(f"{what} names no unit.")
+    if len(out) > TIME_UNITS_MAX:
+        raise VTTError(f"{what} holds at most {TIME_UNITS_MAX} units.")
+    if not any(sz == 1 for _n, sz in out):
+        raise VTTError(f"{what} needs a base unit of size 1 (`m:1`).")
+    out.sort(key=lambda t: -t[1])
+    return out
+
+
+def _check_time_units(key: str, raw: str) -> str:
+    units = parse_time_units(raw, f"Setting '{key}'")
+    return ",".join(f"{n}:{sz}" for n, sz in units)
+
+
 def _check_op_priority(key: str, raw: str) -> str:
     out = []
     for tok in (t.strip() for t in raw.split(",")):
@@ -9076,6 +9250,7 @@ _FORMAT_RULE_CHECKS = {
     "private_tile_data": _check_private_paths,
     "size_categories": _check_size_scale,
     "modifier_stat_caps": _check_stat_caps,
+    "time_units": _check_time_units,
     "modifier_op_priority": _check_op_priority,
     "status_resist_op_priority": _check_resist_op_priority,
     "preview_color": _check_rgb_rule,
@@ -12958,6 +13133,7 @@ MERGE_RULES: Dict[str, Optional[str]] = {
     "command_access": None, "default_entity_vars": None,
     "default_map_vars": None, "default_match_vars": None,
     "event_log_format": None, "default_clamps": "path",
+    "modifier_stack_groups": None,
     "default_entity_passives": "id",
 }
 SYSTEM_LIBRARIES: Tuple[str, ...] = ("aliases", "tile_templates",
@@ -15465,7 +15641,30 @@ def _rename_map_coords(value: Any, old: str, new: str) -> int:
 # The name of the map every new match starts with.
 DEFAULT_MAP_NAME = "main"
 # Distance metrics an aura (an entity-anchored zone) may use.
-AURA_METRICS = ("square_radius", "manhattan", "euclidean")
+AURA_METRICS = ("square_radius", "manhattan", "euclidean", "alternating")
+# The 5-10-5 metric (#641): every second diagonal costs 2, so the
+# distance is max + min // 2 between the two cells (PF2e, 3.5e). Its
+# names (the alias is the tabletop name).
+ALTERNATING_NAMES = ("alternating", "alternating_distance", "5-10-5")
+
+
+def metric_gap(dx: float, dy: float, mode: str) -> float:
+    """The distance of a gap (dx, dy) under a metric name (the formula
+    names and their aliases): square_radius (Chebyshev), manhattan,
+    euclidean, alternating (5-10-5, #641). An unknown name raises."""
+    dx, dy = abs(dx), abs(dy)
+    if mode in ("square_radius", "square_radius_distance", "chebyshev"):
+        return int(max(dx, dy))
+    if mode in ("manhattan", "manhattan_distance"):
+        return int(dx + dy)
+    if mode in ("euclidean", "euclidean_distance"):
+        return math.sqrt(dx * dx + dy * dy)
+    if mode in ALTERNATING_NAMES:
+        return int(max(dx, dy) + min(dx, dy) // 2)
+    raise VTTError(
+        f"unknown distance mode {mode!r}. Allowed: square_radius, "
+        f"manhattan, euclidean, alternating (5-10-5), each also with "
+        f"_distance.")
 
 # Status-carried auras (#439): a status definition's (or level entry's)
 # `aura` field, {definition, radius, metric}, makes one zone of that zone
@@ -15600,6 +15799,97 @@ def line_cells(x1: int, y1: int, x2: int, y2: int,
     if bounds is not None:
         cells = [c for c in cells if inside(*c)]
     return cells
+
+
+def segment_pieces(X0: int, Y0: int, X1: int, Y1: int
+                   ) -> List[Tuple[Any, ...]]:
+    """The cells a segment between two points crosses or touches, near ->
+    far (#638). The points are in DOUBLED cell units (a cell's centre is
+    (2x, 2y), its corners odd values), so a corner-to-corner line is exact
+    integer arithmetic. Each piece is ("in", cell) for a cell whose inside
+    the segment crosses, or ("pair", c1, c2) for two cells it only runs
+    between: along their shared edge, or past the grid corner they share
+    diagonally. Touches at the two endpoints themselves are left out (a
+    line from a corner of the shooter's square touches the squares beside
+    it). Cells are listed as the segment meets them, each piece once."""
+    from fractions import Fraction
+    dx, dy = X1 - X0, Y1 - Y0
+    if dx == 0 and dy == 0:
+        return []
+    ts = {Fraction(0), Fraction(1)}
+    for a0, d in ((X0, dx), (Y0, dy)):
+        if d == 0:
+            continue
+        lo, hi = min(a0, a0 + d), max(a0, a0 + d)
+        v = lo + 1 if lo % 2 == 0 else lo + 2   # the first grid line past lo
+        while v < hi:
+            ts.add(Fraction(v - a0, d))
+            v += 2
+    order = sorted(ts)
+
+    def cell_of(c: Fraction) -> int:
+        # the cell whose doubled span (2k-1, 2k+1) holds c
+        return int((c + 1) // 2)
+
+    pieces: List[Tuple[Any, ...]] = []
+    seen: set = set()
+    crossed: List[Set[Tuple[int, int]]] = []
+    for i in range(len(order) - 1):
+        t = (order[i] + order[i + 1]) / 2
+        mx, my = X0 + dx * t, Y0 + dy * t
+        on_x = mx.denominator == 1 and mx.numerator % 2 != 0
+        on_y = my.denominator == 1 and my.numerator % 2 != 0
+        here: Set[Tuple[int, int]] = set()
+        if on_x and not on_y:
+            cy = cell_of(my)
+            piece = ("pair", ((int(mx) - 1) // 2, cy),
+                     ((int(mx) + 1) // 2, cy))
+        elif on_y and not on_x:
+            cx = cell_of(mx)
+            piece = ("pair", (cx, (int(my) - 1) // 2),
+                     (cx, (int(my) + 1) // 2))
+        else:
+            cell = (cell_of(mx), cell_of(my))
+            piece = ("in", cell)
+            here.add(cell)
+        crossed.append(here)
+        if piece not in seen:
+            seen.add(piece)
+            pieces.append(piece)
+    if dx != 0 and dy != 0:
+        # grid corners passed diagonally (inside the segment): the two
+        # cells around the corner that neither side of it crosses
+        result: List[Tuple[Any, ...]] = []
+        placed = set()
+        for i in range(1, len(order) - 1):
+            t = order[i]
+            px, py = X0 + dx * t, Y0 + dy * t
+            if not (px.denominator == 1 and py.denominator == 1
+                    and px.numerator % 2 != 0 and py.numerator % 2 != 0):
+                continue
+            ix, iy = int(px), int(py)
+            around = {((ix - 1) // 2, (iy - 1) // 2),
+                      ((ix + 1) // 2, (iy - 1) // 2),
+                      ((ix - 1) // 2, (iy + 1) // 2),
+                      ((ix + 1) // 2, (iy + 1) // 2)}
+            rest = sorted(around - crossed[i - 1] - crossed[i])
+            if len(rest) == 2:
+                placed.add((i, ("pair", rest[0], rest[1])))
+        if placed:
+            # put each corner pair right after the cell before the corner
+            by_cell: Dict[Tuple[int, int], List[Tuple[Any, ...]]] = {}
+            for i, pc in sorted(placed, key=lambda q: q[0]):
+                before = next(iter(crossed[i - 1]), None)
+                by_cell.setdefault(before, []).append(pc)
+            for pc in pieces:
+                result.append(pc)
+                if pc[0] == "in":
+                    for extra in by_cell.pop(pc[1], []):
+                        if extra not in seen:
+                            seen.add(extra)
+                            result.append(extra)
+            pieces = result
+    return pieces
 
 
 def _corpse_part_ids(corpse: Any) -> List[str]:
@@ -17987,6 +18277,16 @@ class Match:
     _death_check_deferred_ids: Set[str] = field(
         default_factory=set, repr=False, compare=False
     )
+    # #649: deaths held to the end of an action (`deaths: end` opens a
+    # scope over every unit, deal_damage(hold=True) holds its target to the
+    # end of the top-level action or the command). The queue keeps each
+    # unit that reached its death condition meanwhile, in that order, with
+    # its kill credit. Runtime; kept across a rollback.
+    _death_hold_all: int = field(default=0, repr=False, compare=False)
+    _death_hold_targets: Set[str] = field(
+        default_factory=set, repr=False, compare=False)
+    _death_hold_queue: Dict[str, Any] = field(
+        default_factory=dict, repr=False, compare=False)
     # Maps `delete_map` is deleting right now: a map vehicle dying on one
     # doesn't eject its occupants onto it. Not serialized.
     _deleting_maps: Set[str] = field(
@@ -21527,6 +21827,8 @@ class Match:
             return dx + dy <= radius
         if metric == "euclidean":
             return dx * dx + dy * dy <= radius * radius
+        if metric in ALTERNATING_NAMES:
+            return max(dx, dy) + min(dx, dy) // 2 <= radius
         return max(dx, dy) <= radius   # square_radius (Chebyshev)
 
     def _stamp_anchored_zone(self, name: str, mp: "Map") -> None:
@@ -23325,15 +23627,144 @@ class Match:
             if not math.isfinite(pri):
                 _note(src, f"priority {pri} isn't a finite number (read as 0)")
                 pri = 0.0
-            out.append({
+            # #640: every field the stored record holds passes through
+            # (a GM's own fold reads `type`), the known ones resolved, plus
+            # the record's key in its bundle.
+            rec_out = {k: jcopy(v) for k, v in m.items()
+                       if isinstance(k, str)}
+            rec_out.update({
                 "op": str(m.get("op", "add")),
                 "value": val,
                 "priority": pri,
                 "tags": self._record_tags_shown(m.get("tags")),
                 "not_tags": sorted(notg),
                 "source": src,
+                "key": str(src).rsplit(".", 1)[-1],
             })
+            rec_out["_raw_tags"] = sorted(self._modifier_tagset(m.get("tags")))
+            out.append(rec_out)
         return out
+
+    def modifier_stack_groups(self) -> List[Tuple[str, Dict[str, Any]]]:
+        """The modifier_stack_groups rule (#640) as [(name, spec)] in the
+        rule's order; a spec that can't be read is left out."""
+        raw = self.rules.get("modifier_stack_groups") or {}
+        out: List[Tuple[str, Dict[str, Any]]] = []
+        if isinstance(raw, dict):
+            for name, spec in raw.items():
+                if isinstance(spec, dict) and not stack_group_problem(spec):
+                    out.append((str(name), spec))
+        return out
+
+    def stack_group_picks(self, eid: str, stat: str, base: float,
+                          mods: List[dict],
+                          context: Optional[Dict[str, Any]] = None
+                          ) -> Tuple[List[dict], List[Tuple[dict, str, str]]]:
+        """Typed stacking (#640): (the records kept, [(record left out,
+        group, pick)]). A record joins a group when its tags match the
+        group's `tags` filter (and none of `not_tags`); groups pick in the
+        rule's order, each keeping one of its records: `highest` /
+        `lowest` judged by the result (each candidate folded with the base
+        and the records in no group), or an expression returning one of
+        them (self = the owner, `stack_candidates` the records with their
+        `result`, `stack_base`, the call's roles bound). A record one group
+        leaves out is gone for the next."""
+        groups = self.modifier_stack_groups()
+        if not groups or len(mods) < 2:
+            return list(mods), []
+
+        def joins(m: dict, spec: Dict[str, Any]) -> bool:
+            tags = m.get("_raw_tags") or []
+            try:
+                if spec.get("tags") not in (None, "", []) and \
+                        not tag_filter_matches(tags, spec.get("tags")):
+                    return False
+                if spec.get("not_tags") not in (None, "", []) and \
+                        tag_filter_matches(tags, spec.get("not_tags")):
+                    return False
+            except VTTError:
+                return False
+            return True
+
+        in_any = {id(m) for m in mods for _n, sp in groups if joins(m, sp)}
+        ungrouped = [m for m in mods if id(m) not in in_any]
+        remaining = list(mods)
+        left: List[Tuple[dict, str, str]] = []
+        for name, spec in groups:
+            members = [m for m in remaining if joins(m, spec)]
+            if len(members) < 2:
+                continue
+            pick = str(spec.get("pick", "highest"))
+            results = [self._fold_modifier_list(base, ungrouped + [m])
+                       for m in members]
+            if pick in ("highest", "lowest"):
+                best = (max if pick == "highest" else min)(range(len(members)),
+                                                            key=lambda i: results[i])
+                keep = members[best]
+            else:
+                keep = self._stack_pick_formula(eid, pick, members, results,
+                                                base, context, name)
+            for m in members:
+                if m is not keep:
+                    left.append((m, name, pick if pick in ("highest", "lowest")
+                                 else "formula"))
+            gone = {id(m) for m in members if m is not keep}
+            remaining = [m for m in remaining if id(m) not in gone]
+        return remaining, left
+
+    def _stack_pick_formula(self, eid: str, pick: str, members: List[dict],
+                            results: List[float], base: float,
+                            context: Optional[Dict[str, Any]],
+                            group: str) -> dict:
+        from formula import FormulaEngine, EvalCtx, FormulaError
+        cands = []
+        for m, r in zip(members, results):
+            c = {k: v for k, v in m.items() if not k.startswith("_")}
+            c["result"] = r
+            cands.append(c)
+        extras = dict(context or {})
+        extras.update({"stack_candidates": cands, "stack_base": base})
+        try:
+            got = FormulaEngine(self).eval_expression(
+                pick, EvalCtx(this=self.current_entity_id(), target=eid,
+                              extras=extras))
+        except FormulaError as ex:
+            raise VTTError(f"modifier_stack_groups `{group}`: the pick "
+                           f"formula failed ({formula_text(str(ex))}).")
+        if isinstance(got, int) and not isinstance(got, bool) \
+                and 0 <= got < len(members):
+            return members[got]
+        for m, c in zip(members, cands):
+            if isinstance(got, dict) and got.get("source") == c["source"] \
+                    and got.get("key") == c["key"]:
+                return m
+            if isinstance(got, str) and got in (c["key"], c["source"]):
+                return m
+        raise VTTError(f"modifier_stack_groups `{group}`: the pick formula "
+                       f"gave {got!r}, not one of the candidates (a record, "
+                       f"its key or its index).")
+
+    def _fold_modifier_list(self, base: float, mods: List[dict]) -> float:
+        """The fold of apply_modifiers over `mods`, without the stat cap."""
+        running = float(base)
+        if not mods:
+            return running
+        offsets = self._modifier_op_offsets()
+        order = [t.strip() for t in
+                 str(self.rules.get("modifier_op_order", "")).split(",")
+                 if t.strip()]
+
+        def order_key(op: str) -> int:
+            return order.index(op) if op in order else len(order)
+
+        effs = [(m, m["priority"] + offsets.get(m["op"], 0.0)) for m in mods]
+        for tier in sorted({e_ for _m, e_ in effs}, reverse=True):
+            tier_mods = [m for m, e_ in effs if e_ == tier]
+            for op in sorted(dict.fromkeys(m["op"] for m in tier_mods),
+                             key=order_key):
+                vals = [m["value"] for m in tier_mods if m["op"] == op]
+                running = self._apply_modifier_op(running, op, vals)
+        return running
 
     def _modifier_op_offsets(self) -> Dict[str, float]:
         offsets: Dict[str, float] = {}
@@ -23396,24 +23827,12 @@ class Match:
         mods = self.gather_modifiers(eid, stat, tags, context)
         if not mods:
             return self._apply_stat_cap(stat, running)
-        offsets = self._modifier_op_offsets()
-        order = [t.strip() for t in
-                 str(self.rules.get("modifier_op_order", "")).split(",") if t.strip()]
-
-        def order_key(op: str) -> int:
-            return order.index(op) if op in order else len(order)
-
-        for m in mods:
-            m["_eff"] = m["priority"] + offsets.get(m["op"], 0.0)
-        # Higher priority folds first (the engine-wide priority rule).
-        for tier in sorted({m["_eff"] for m in mods}, reverse=True):
-            tier_mods = [m for m in mods if m["_eff"] == tier]
-            # Unlisted ops go last in source order (the rule's promise); a
-            # set here folded them in the process's hash order.
-            for op in sorted(dict.fromkeys(m["op"] for m in tier_mods),
-                             key=order_key):
-                vals = [m["value"] for m in tier_mods if m["op"] == op]
-                running = self._apply_modifier_op(running, op, vals)
+        # Typed stacking (#640): each group keeps one of its records.
+        mods, _left = self.stack_group_picks(eid, stat, running, mods,
+                                             context)
+        # Higher priority folds first (the engine-wide priority rule);
+        # unlisted ops go last in source order.
+        running = self._fold_modifier_list(running, mods)
         result = self._apply_stat_cap(stat, running)
         if not math.isfinite(result):
             # Stacked more% / huge values overflow a float: refused, since
@@ -24951,6 +25370,73 @@ class Match:
         drift on the corner rule. `mp`: the map (None: the viewer's)."""
         return not self._los_stop(viewer_id, x1, y1, x2, y2, mp)[1]
 
+    def corner_line_blocked(self, viewer_id: Optional[str],
+                            p0: Tuple[int, int], p1: Tuple[int, int],
+                            mp: "Map", skip: Set[Tuple[int, int]],
+                            blocks: Callable[[int, int], bool]) -> bool:
+        """Is the segment p0 -> p1 (doubled cell units, segment_pieces)
+        blocked (#638)? A cell it crosses blocks when `blocks` says so; two
+        cells it only runs between follow los_corner_mode: permissive, both
+        must block; strict, either does; open, a touch never blocks. Cells
+        in `skip` (the two bodies) never block, nor do cells off the
+        map."""
+        mode = str(self.rules.get("los_corner_mode", "permissive"))
+        memo: Dict[Tuple[int, int], bool] = {}
+
+        def hit(c: Tuple[int, int]) -> bool:
+            if c in skip:
+                return False
+            if c not in memo:
+                memo[c] = (mp.in_rect(*c) and bool(blocks(*c)))
+            return memo[c]
+
+        for piece in segment_pieces(p0[0], p0[1], p1[0], p1[1]):
+            if piece[0] == "in":
+                if hit(piece[1]):
+                    return True
+            elif mode == "strict":
+                if hit(piece[1]) or hit(piece[2]):
+                    return True
+            elif mode != "open":
+                if hit(piece[1]) and hit(piece[2]):
+                    return True
+        return False
+
+    def corner_blocked(self, viewer_id: Optional[str],
+                       a_cells: List[Tuple[int, int]],
+                       b_cells: List[Tuple[int, int]], mp: "Map",
+                       blocks: Callable[[int, int], bool],
+                       charge: Callable[[int], None]) -> Tuple[int, Any]:
+        """Corner-to-corner cover (#638, the 5e DMG rule): from each corner
+        of the cells `a_cells` (the attacker's space) draw a line to the
+        four corners of one square of `b_cells`; the answer is the fewest
+        blocked lines over every such corner and square (0 none, 4 total),
+        with the corner and square that give it. `charge(n)` is called with
+        the cells each line walks (the caller's budget)."""
+        skip = set(a_cells) | set(b_cells)
+        corners = sorted({(2 * x + ex, 2 * y + ey) for x, y in a_cells
+                          for ex in (-1, 1) for ey in (-1, 1)},
+                         key=lambda c: (c[1], c[0]))
+        best: Optional[int] = None
+        best_at: Any = None
+        for sq in b_cells:
+            targets = [(2 * sq[0] + ex, 2 * sq[1] + ey)
+                       for ey in (-1, 1) for ex in (-1, 1)]
+            for c in corners:
+                n = 0
+                for t in targets:
+                    charge(abs(t[0] - c[0]) // 2 + abs(t[1] - c[1]) // 2 + 1)
+                    if self.corner_line_blocked(viewer_id, c, t, mp, skip,
+                                                blocks):
+                        n += 1
+                        if best is not None and n >= best:
+                            break
+                if best is None or n < best:
+                    best, best_at = n, (c, sq)
+                    if n == 0:
+                        return 0, best_at
+        return (4 if best is None else best), best_at
+
     def _check_line_budget(self, x1: int, y1: int, x2: int, y2: int,
                            what: str = "sight line") -> None:
         """Refuse a sight/geometry line longer than the formula_cell_limit
@@ -26345,19 +26831,9 @@ class Match:
         euclidean float), so two 1×1 rects reduce to anchor distance."""
         gx = max(0, ax - (bx + bw - 1), bx - (ax + aw - 1))
         gy = max(0, ay - (by + bh - 1), by - (ay + ah - 1))
-        if mode in ("manhattan", "manhattan_distance"):
-            return int(gx + gy)
-        if mode in ("euclidean", "euclidean_distance"):
-            return math.sqrt(gx * gx + gy * gy)
-        if mode in ("square_radius", "square_radius_distance"):
-            return int(max(gx, gy))   # Chebyshev, the default
-        # Any other name used to fall through to Chebyshev, so a typo'd
-        # metric in entities_within / nearest_entity / `near:` was silently
-        # ignored.
-        raise VTTError(
-            f"unknown distance mode {mode!r}. Allowed: euclidean, "
-            f"euclidean_distance, manhattan, manhattan_distance, "
-            f"square_radius, square_radius_distance.")
+        # An unknown name is refused (a typo'd metric used to fall through
+        # to Chebyshev in entities_within / nearest_entity / `near:`).
+        return metric_gap(gx, gy, mode)
 
     def entity_gap_distance(self, e_ref: "Entity", e_other: "Entity",
                             mode: str = "square_radius") -> float:
@@ -35120,6 +35596,8 @@ class Match:
         if fast is not None:
             if not fast:
                 return []
+            if self.death_held(entity_id):
+                return self._hold_death(entity_id)
             return self._process_death(entity_id)
         from formula import FormulaEngine, EvalCtx, FormulaError
         engine = FormulaEngine(self)
@@ -35134,7 +35612,49 @@ class Match:
             return []
         if not verdict:
             return []
+        if self.death_held(entity_id):
+            return self._hold_death(entity_id)
         return self._process_death(entity_id)
+
+    # ---- #649: deaths held to the end of an action -------------------
+    def death_held(self, eid: str) -> bool:
+        """Whether a death of `eid` waits now: inside an action with
+        `deaths: end`, or after a deal_damage(hold=True) on it."""
+        return self._death_hold_all > 0 or eid in self._death_hold_targets
+
+    def _hold_death(self, eid: str) -> List[str]:
+        """Record that `eid` reached its death condition while held, with
+        the credit of what brought it there (the first time only)."""
+        if eid not in self._death_hold_queue:
+            killer, source = self.kill_credit(eid)
+            self._death_hold_queue[eid] = (
+                (self.id, eid, killer, source) if killer or source else None)
+        return []
+
+    def settle_held_deaths(self) -> List[str]:
+        """Run the held death checks no scope holds any more, in the order
+        the units reached their death condition, each with its kill credit;
+        a unit healed past it since lives (the check reads it again)."""
+        log: List[str] = []
+        for eid in list(self._death_hold_queue):
+            if self.death_held(eid) or eid not in self._death_hold_queue:
+                continue
+            credit = self._death_hold_queue.pop(eid)
+            if eid not in self.entities:
+                continue
+            token = PACKET_KILLER.set(credit) if credit is not None else None
+            try:
+                log.extend(self.check_death(eid))
+            finally:
+                if token is not None:
+                    PACKET_KILLER.reset(token)
+        return log
+
+    def release_death_holds(self) -> List[str]:
+        """End the holds deal_damage(hold=True) set (at the end of the
+        top-level action or of the command) and settle what they held."""
+        self._death_hold_targets.clear()
+        return self.settle_held_deaths()
 
     def statuses_sourced_by(self, src: str) -> List[Tuple[str, str]]:
         """(unit, status) of every status a unit of the match holds that
@@ -35820,6 +36340,10 @@ class Match:
         elif eid in self._death_check_deferred_ids:
             out.append("Its death check is deferred to the end of the write "
                        "under way.")
+        elif eid in self._death_hold_queue:
+            out.append("It reached its death condition while its death was "
+                       "held (#649: `deaths: end` or deal_damage(hold=True)); "
+                       "it dies when the hold ends, unless healed past it.")
         out.append(f"On death it leaves: {self._effective_death_result(e)} "
                    f"(death_result / `__death_result`).")
         return out
@@ -41145,7 +41669,10 @@ class Match:
                     and not self._fog_terrain_visible(pov_team, mx, my, mp))
                 if (mp.in_bounds(mx, my) or hidden_void) \
                         and (mx, my) not in unit_shown:
-                    grid[my][mx] = mg
+                    # #647: a dict of marks gives each cell its own glyph
+                    # (a cover preview's share digit)
+                    grid[my][mx] = (str(marks[(mx, my)])[:1] or mg
+                                    if isinstance(marks, dict) else mg)
                     colors[my][mx] = None
                     if meanings is not None:
                         meanings[my][mx] = "preview area"

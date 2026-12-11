@@ -324,6 +324,12 @@ async def _obtain_answer(ctx: Any, nc: "ChoiceNeeded") -> Any:
     accept on replay."""
     prompter = getattr(ctx, "prompt_choice", None)
     if not callable(prompter):
+        # #633: the command layer offers a menu for it where the surface
+        # can (Discord), re-running the command with the pick.
+        try:
+            ctx.choice_needed = nc
+        except Exception:
+            pass
         # L121: the options are listed, so the first try names them.
         if nc.options is not None:
             what = (f"'{nc.prompt}': "
@@ -624,6 +630,12 @@ class Action:
     actor_refuses_tags: Any = None
     # #308: True / False overrides actions_need_own_turn; None = the rule.
     own_turn: Optional[bool] = None
+    # #649: `deaths: end` holds every death the action's programs cause
+    # to the end of its body (before its used line).
+    deaths_end: bool = False
+    # #633: a Discord choice menu for this action shows only to the person
+    # who used it (`private_choice: true`).
+    private_choice: bool = False
     # The unit whose vars hold the action (set by discover_actions; a
     # vehicle for a rider's seat action). run_action records a successful
     # use on it, per team that saw it (Entity.actions_seen).
@@ -817,6 +829,22 @@ class Action:
             problems.append(f"`{full_path}.faces_target` is true or false, "
                             f"not {ft!r}; the action_faces_target rule "
                             f"applies.")
+        deaths_end = False
+        dv = raw.get("deaths")
+        if isinstance(dv, str) and dv.strip().lower() in ("end", "now"):
+            deaths_end = dv.strip().lower() == "end"
+        elif dv is not None:
+            problems.append(f"`{full_path}.deaths` is `end` (deaths wait "
+                            f"for the body's end) or `now`, not {dv!r}; "
+                            f"deaths happen at once.")
+        pc = raw.get("private_choice")
+        private_choice = (pc is True or (isinstance(pc, str)
+                          and pc.strip().lower() == "true"))
+        if pc is not None and not isinstance(pc, bool) and not (
+                isinstance(pc, str)
+                and pc.strip().lower() in ("true", "false")):
+            problems.append(f"`{full_path}.private_choice` is true or "
+                            f"false, not {pc!r}.")
         own_turn: Optional[bool] = None
         ot = raw.get("own_turn")
         if isinstance(ot, bool):
@@ -829,7 +857,8 @@ class Action:
                             f"applies.")
         return Action(
             name=name, body=body, description=description,
-            own_turn=own_turn,
+            own_turn=own_turn, deaths_end=deaths_end,
+            private_choice=private_choice,
             target_type=target_type,
             direction_target=direction_target,
             default_arg=default_arg,
@@ -3486,6 +3515,10 @@ async def _run_action_impl(
                 dice_rolls = []
                 dice_token = DICE_LOG.set(dice_rolls)
                 use_token = ACTION_USE_STATE.set(use_state)
+                # #649: `deaths: end` holds the deaths the programs cause.
+                death_scope = bool(getattr(action, "deaths_end", False))
+                if death_scope:
+                    match._death_hold_all += 1
                 try:
                     if faces:
                         face_action_targets(match, actor_id, target)
@@ -3511,7 +3544,15 @@ async def _run_action_impl(
                             if body_out is not None:
                                 body_out.clear()
                                 body_out.update(out_locals)
+                    if death_scope:
+                        # the body ended: its held deaths happen now,
+                        # before its used line
+                        death_scope = False
+                        match._death_hold_all -= 1
+                        match.surface_log(match.settle_held_deaths())
                 finally:
+                    if death_scope:
+                        match._death_hold_all -= 1
                     _damage_mod.GROUP_FRAME.reset(group_token)
                     _damage_mod.group_end(match, group)
                     ACTION_USE_STATE.reset(use_token)
@@ -3623,6 +3664,10 @@ async def _run_action_impl(
         if is_top_level:
             match._choice_answers = []
             match._choice_cursor = 0
+            # #649: deal_damage(hold=True) holds to the end of the
+            # top-level action.
+            if match._death_hold_targets and match._death_hold_all == 0:
+                match.surface_log(match.release_death_holds())
 
     if target_out is not None:
         target_out["target"] = target
@@ -4448,6 +4493,7 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
         "_summon_count", "_death_processing", "_death_check_suppressed_ids",
         "_dying_ids", "_death_recheck", "_death_depth", "_death_draining",
         "_death_check_deferred_ids", "_deleting_maps",
+        "_death_hold_all", "_death_hold_targets", "_death_hold_queue",
         "_alive_eval_depth", "_vision_memo", "_looks_memo", "_spatial", "_uflags", "_size_touch",
         "_gone_units", "_kill_hook_depth", "_kill_hook_warned",
         "_request_seq", "pending_requests", "held_commands",
