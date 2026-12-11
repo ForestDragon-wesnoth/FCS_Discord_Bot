@@ -20785,8 +20785,11 @@ _PREVIEW_USAGE = (
     "`burst from=<eid> <r> [metric]` | "
     "`cone <x> <y>|<eid> <dir> <length> [half_angle] [end=round|flat] "
     "[origin=cell|edge] [metric=<m>] [from=<eid>]` | "
-    "`line <x1> <y1>|<eid> <x2> <y2>|<eid>` | `rect <x1> <y1> <x2> <y2>` "
-    "[color=<r,g,b|#rrggbb>] [opacity=<0-100>]")
+    "`line <x1> <y1>|<eid> <x2> <y2>|<eid> [width=<n>]` | "
+    "`rect <x1> <y1> <x2> <y2>` [cover] "
+    "[color=<r,g,b|#rrggbb>] [opacity=<0-100>] (`cover`, #647: each "
+    "cell's covered share, as tenths digits in text and opacity in "
+    "images)")
 
 
 def _preview_rgb(value: str) -> List[int]:
@@ -20871,13 +20874,27 @@ def _body_burst_cells(ctx, m, token: str, r: Any, metric: str,
 
 def _preview_cells(ctx, m, toks: List[str],
                    mp: "Map", origin: Optional[str] = None,
-                   cone_kv: Optional[Dict[str, str]] = None
+                   cone_kv: Optional[Dict[str, str]] = None,
+                   shares: Optional[Dict[Tuple[int, int], float]] = None,
+                   width: Optional[float] = None
                    ) -> Tuple[str, List[Tuple[int, int]]]:
     """(description, cells) for a `!map preview` shape. Same geometry as the
     cells_in_* formula functions, bounded by formula_cell_limit, clipped to
-    the grid."""
+    the grid. With `shares` (a dict, #647) the cells are the ones the shape
+    covers any of, and the dict is filled with each one's share (0-1);
+    `width` makes a line that many cells wide."""
     from formula import (_cells_in_burst, _cells_in_cone, _cells_in_line,
-                         _cells_in_rect)
+                         _cells_in_rect, _RAW_COVER)
+    cov = {"cover": _RAW_COVER} if shares is not None else {}
+
+    def take(res: list) -> list:
+        if shares is None:
+            return res
+        out = []
+        for c, f in res:
+            shares[tuple(c)] = f
+            out.append(tuple(c))
+        return out
     if not toks:
         raise VTTError(f"Usage: {_PREVIEW_USAGE}")
     limit = int(m.rules.get("formula_cell_limit", 100000))
@@ -20907,6 +20924,10 @@ def _preview_cells(ctx, m, toks: List[str],
         raise VTTError("`end=` / `origin=` / `metric=` shape a cone (#639); "
                        "a burst takes its metric as a word.")
     if shape == "burst" and origin is not None:
+        if shares is not None:
+            raise VTTError("`cover` measures a burst from a point (a cell, "
+                           "a grid line x.5 or a unit's id), not from a "
+                           "whole body.")
         r = _preview_num(toks, 1, "the radius")
         metric = "square_radius"
         if len(toks) > 2:
@@ -20930,8 +20951,10 @@ def _preview_cells(ctx, m, toks: List[str],
                                + _map_word_note(m, toks[i + 1]))
             metric = _DIST_METRICS[low]
         done(i, i + 2)
-        cells = _cells_in_burst(x, y, r, metric, limit=limit, bounds=bounds)
-        desc = f"burst r{r} at ({x},{y}) [{metric}]"
+        cells = take(_cells_in_burst(x, y, r, metric, limit=limit,
+                                     bounds=bounds, **cov))
+        desc = (f"burst r{r} at ({x},{y}) [{metric}]" if shares is None
+                else f"burst r{r} at ({x},{y}) [cover]")
     elif shape == "cone":
         from logic import normalize_direction as _nd
         if origin is not None and 1 < len(toks) <= 4 and (
@@ -20959,20 +20982,24 @@ def _preview_cells(ctx, m, toks: List[str],
         # The cone's source body (the unit on the origin, or from=) stays
         # out, as cells_in_cone leaves it (L114); its shape follows the
         # cone rules unless end= / origin= / metric= say (#639).
-        cells = _cone_cells_cmd(ctx, m, mp, x, y, direction, length, half,
-                                cone_kv or {}, origin, limit, bounds)
+        cells = take(_cone_cells_cmd(ctx, m, mp, x, y, direction, length,
+                                     half, cone_kv or {}, origin, limit,
+                                     bounds, cov))
         desc = f"cone {toks[i]} length {length} from ({x},{y})"
     elif shape == "line":
         x1, y1, i = _preview_point(ctx, m, toks, 1, "the start", mp)
         x2, y2, i = _preview_point(ctx, m, toks, i, "the end", mp)
         done(i, i)
-        cells = _cells_in_line(x1, y1, x2, y2, limit=limit, bounds=bounds)
-        desc = f"line ({x1},{y1}) to ({x2},{y2})"
+        cells = take(_cells_in_line(x1, y1, x2, y2, width=width,
+                                    limit=limit, bounds=bounds, **cov))
+        desc = f"line ({x1},{y1}) to ({x2},{y2})" + (
+            f" width {width:g}" if width is not None else "")
     elif shape == "rect":
         x1, y1, i = _preview_point(ctx, m, toks, 1, "the first corner", mp)
         x2, y2, i = _preview_point(ctx, m, toks, i, "the second corner", mp)
         done(i, i)
-        cells = _cells_in_rect(x1, y1, x2, y2, limit=limit, bounds=bounds)
+        cells = take(_cells_in_rect(x1, y1, x2, y2, limit=limit,
+                                    bounds=bounds, **cov))
         desc = f"rect ({x1},{y1}) to ({x2},{y2})"
     else:
         raise VTTError(f"Unknown preview shape `{toks[0]}`. Usage: {_PREVIEW_USAGE}")
@@ -20994,7 +21021,8 @@ def _is_number_word(w: str) -> bool:
 
 def _cone_cells_cmd(ctx, m, mp: "Map", x: int, y: int, direction: Any,
                     length: Any, half: Any, kv: Dict[str, str],
-                    caster: Optional[str], limit: int, bounds: Any) -> list:
+                    caster: Optional[str], limit: int, bounds: Any,
+                    cov: Optional[Dict[str, Any]] = None) -> list:
     """The cells of a cone a command draws (`!map preview cone`,
     `!reveal_fog cone`): the cells_in_cone geometry with the cone rules'
     defaults and end= / origin= / metric= / from= (#639)."""
@@ -21011,7 +21039,8 @@ def _cone_cells_cmd(ctx, m, mp: "Map", x: int, y: int, direction: Any,
     try:
         return _cells_in_cone(x, y, direction, length, half, end=end,
                               origin=org, metric=metric, limit=limit,
-                              bounds=bounds, body=cells, body_rect=rect)
+                              bounds=bounds, body=cells, body_rect=rect,
+                              **(cov or {}))
     except FormulaError as ex:
         raise VTTError(str(ex).replace("cells_in_cone(...): ", ""))
 
@@ -21027,13 +21056,29 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
     opts = [a for a in args if "=" in a]
     toks = [a for a in args if "=" not in a]
     _check_options(opts, {"color", "opacity", "from", "end", "origin",
-                          "metric"}, "map preview")
+                          "metric", "width"}, "map preview")
     kv = {a.split("=", 1)[0].lower(): a.split("=", 1)[1] for a in opts}
     origin = kv.pop("from", None)
     cone_kv = {k: kv.pop(k) for k in ("end", "origin", "metric") if k in kv}
+    width = None
+    if "width" in kv:
+        try:
+            width = float(kv.pop("width"))
+        except ValueError:
+            raise VTTError("`width=` is a number of cells above 0.")
+        if not (width > 0 and math.isfinite(width)):
+            raise VTTError("`width=` is a number of cells above 0.")
+        if not toks or toks[0].lower() != "line":
+            raise VTTError("`width=` makes a line wider (#647); the other "
+                           "shapes take no width.")
+    # #647: `cover` shows each cell's share of the shape
+    covering = any(t.lower() == "cover" for t in toks[1:])
+    toks = [t for i, t in enumerate(toks) if i == 0 or t.lower() != "cover"]
     rgb, opacity = _mark_style(m, kv)
+    shares: Optional[Dict[Tuple[int, int], float]] = {} if covering else None
     desc, cells = _preview_cells(ctx, m, toks, mp, origin=origin,
-                                 cone_kv=cone_kv)
+                                 cone_kv=cone_kv, shares=shares,
+                                 width=width)
     pov = _view_pov(ctx, m, [])
     area = set(cells)
     inside = []
@@ -21050,9 +21095,13 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
             inside.append(f"{m.entity_display_name(e, pov)} (`{e.id}`)")
     head = (f"🎯 Preview: {desc} — {len(cells)} cell(s) on the map"
             + (f" `{mp.name}`." if len(m.maps) > 1 else "."))
+    if shares is not None:
+        head += (" Each cell shows the tenths of it covered (0-9; a full "
+                 "cell shows the preview glyph); images draw a part-"
+                 "covered cell fainter.")
     who = ("In area: " + ", ".join(inside)) if inside else "In area: no visible units."
     return await _show_marked_map(ctx, m, pov, cells, head, who, rgb, opacity,
-                                  mp)
+                                  mp, shares=shares)
 
 
 def _mark_style(m, kv: Dict[str, str]) -> Tuple[List[int], int]:
@@ -21069,16 +21118,44 @@ def _mark_style(m, kv: Dict[str, str]) -> Tuple[List[int], int]:
     return rgb, opacity
 
 
+def preview_share_glyph(f: float, full: str) -> str:
+    """#647: the text map's mark for a cell a shape covers the share `f`
+    (0-1) of: its tenths digit, the preview glyph when it is whole."""
+    if f >= 0.995:
+        return full
+    return str(min(9, max(0, int(f * 10 + 1e-9))))
+
+
+def preview_share_opacity(f: float, opacity: int) -> int:
+    """#647: an image highlight's opacity for a cell covered `f` (0-1)."""
+    return max(1, int(round(opacity * min(f, 1.0))))
+
+
 async def _show_marked_map(ctx, m, pov, cells, head: str, who: str,
-                           rgb: List[int], opacity: int, mp: "Map"):
+                           rgb: List[int], opacity: int, mp: "Map",
+                           shares: Optional[Dict[Tuple[int, int], float]]
+                           = None):
     """Show the map with `cells` marked, under `pov`: gui.py draws
     translucent squares on its canvas, Discord in image mode posts a PNG
     with them, and text surfaces mark the cells not showing a unit with the
     preview_glyph rule's character. `head` goes above the map, `who`
     below it."""
     area = set(cells)
-    highlights = [{"cells": [[x, y] for (x, y) in sorted(area)], "rgb": rgb,
-                   "opacity": opacity}]
+    if shares is None:
+        highlights = [{"cells": [[x, y] for (x, y) in sorted(area)],
+                       "rgb": rgb, "opacity": opacity}]
+    else:
+        # #647: one highlight per opacity, each cell drawn by its share
+        by_op: Dict[int, list] = {}
+        for c in sorted(area):
+            by_op.setdefault(preview_share_opacity(shares.get(c, 1.0),
+                                                   opacity), []).append(
+                [c[0], c[1]])
+        # the image legend names the area once, on its most opaque group
+        top = max(by_op) if by_op else opacity
+        highlights = [dict({"cells": cs, "rgb": rgb, "opacity": op},
+                           **({} if op == top else {"legend": False}))
+                      for op, cs in sorted(by_op.items())]
     show = getattr(ctx, "show_preview", None)
     if show is not None:                       # gui.py draws it on its canvas
         show(highlights, mp)
@@ -21093,10 +21170,14 @@ async def _show_marked_map(ctx, m, pov, cells, head: str, who: str,
                                   enabled=_viewport_enabled(ctx, m), mp=mp)
     colorize = (bool(getattr(ctx, "supports_color", False))
                 and getattr(m, "color_enabled", True))
+    mglyph = str(m.rules.get("preview_glyph", "*") or "*")
+    marks: Any = area
+    if shares is not None:
+        marks = {c: preview_share_glyph(shares.get(c, 1.0), mglyph[0])
+                 for c in area}
     body = m.render_ascii(pov, colorize=colorize, viewport=viewport,
-                          legend=_legend_flag(m, []), marks=area,
-                          mark_glyph=str(m.rules.get("preview_glyph", "*") or "*"),
-                          mp=mp)
+                          legend=_legend_flag(m, []), marks=marks,
+                          mark_glyph=mglyph, mp=mp)
     fence = "ansi" if colorize else ""
     return await ctx.send(f"{head}\n```{fence}\n{body}\n```\n{who}")
 

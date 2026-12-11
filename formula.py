@@ -2513,10 +2513,222 @@ def _half_coord(v: Any, fname: str, what: str) -> float:
     return float(v) if isinstance(v, float) and not v.is_integer() else int(v)
 
 
+# ---- #647 area coverage shares ------------------------------------------
+# Exact clipping of a cell's square against an area: polygons clipped by
+# half-planes (Sutherland-Hodgman), a disc by the triangle-circle sum. The
+# coordinates are relative to the area's origin, y down, compass bearings
+# (0 = up, clockwise), as the plain builders use.
+
+COVER_UNITS = ("percent", "fraction")
+# The engine's own request for unrounded fractions (the unit searches
+# judge a body from them); an object no formula can pass.
+_RAW_COVER = object()
+COVER_BODIES = ("body", "max", "sum")
+
+
+def _poly_clip(poly: List[Tuple[float, float]], a: float, b: float,
+               c: float) -> List[Tuple[float, float]]:
+    """The part of a convex polygon where a*x + b*y <= c."""
+    out: List[Tuple[float, float]] = []
+    n = len(poly)
+    for i in range(n):
+        p, q = poly[i], poly[(i + 1) % n]
+        fp = a * p[0] + b * p[1] - c
+        fq = a * q[0] + b * q[1] - c
+        if fp <= 0:
+            out.append(p)
+        if (fp < 0 < fq) or (fq < 0 < fp):
+            t = fp / (fp - fq)
+            out.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
+    return out
+
+
+def _poly_area(poly: List[Tuple[float, float]]) -> float:
+    n = len(poly)
+    if n < 3:
+        return 0.0
+    return abs(sum(poly[i][0] * poly[(i + 1) % n][1]
+                   - poly[(i + 1) % n][0] * poly[i][1]
+                   for i in range(n))) / 2.0
+
+
+def _seg_disc(p: Tuple[float, float], q: Tuple[float, float],
+              r: float) -> float:
+    """Signed area of (disc of radius r at the origin) ∩ triangle (origin,
+    p, q)."""
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    A = dx * dx + dy * dy
+    ts = [0.0, 1.0]
+    if A > 0:
+        B = 2 * (p[0] * dx + p[1] * dy)
+        C = p[0] * p[0] + p[1] * p[1] - r * r
+        disc = B * B - 4 * A * C
+        if disc > 0:
+            sq = math.sqrt(disc)
+            for t in ((-B - sq) / (2 * A), (-B + sq) / (2 * A)):
+                if 0 < t < 1:
+                    ts.append(t)
+    ts.sort()
+    total = 0.0
+    for i in range(len(ts) - 1):
+        a = (p[0] + dx * ts[i], p[1] + dy * ts[i])
+        b = (p[0] + dx * ts[i + 1], p[1] + dy * ts[i + 1])
+        cr = a[0] * b[1] - a[1] * b[0]
+        mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+        # strictly inside (a tangent edge touches the circle at one point
+        # and lies outside it)
+        if mx * mx + my * my < r * r * (1 - 1e-12):
+            total += cr / 2.0
+        else:
+            total += r * r * math.atan2(cr, a[0] * b[0] + a[1] * b[1]) / 2.0
+    return total
+
+
+def _poly_disc_area(poly: List[Tuple[float, float]], r: float) -> float:
+    """Area of a convex polygon ∩ the disc of radius r at the origin."""
+    n = len(poly)
+    if n < 3 or r <= 0:
+        return 0.0
+    return abs(sum(_seg_disc(poly[i], poly[(i + 1) % n], r)
+                   for i in range(n)))
+
+
+def _cell_poly(dx: float, dy: float) -> List[Tuple[float, float]]:
+    return [(dx - .5, dy - .5), (dx + .5, dy - .5), (dx + .5, dy + .5),
+            (dx - .5, dy + .5)]
+
+
+def _bearing_vec(deg: float) -> Tuple[float, float]:
+    rad = math.radians(deg)
+    return (math.sin(rad), -math.cos(rad))
+
+
+def _wedge_clip(poly: List[Tuple[float, float]], center: float,
+                half: float) -> List[Tuple[float, float]]:
+    """A polygon clipped to the wedge within `half` (< 90) degrees of the
+    bearing `center` (from the origin)."""
+    if half >= 90:
+        ux, uy = _bearing_vec(center)
+        return _poly_clip(poly, -ux, -uy, 0.0)
+    b1 = _bearing_vec(center - half)
+    b2 = _bearing_vec(center + half)
+    sgn = 1.0 if b1[0] * b2[1] - b1[1] * b2[0] > 0 else -1.0
+    poly = _poly_clip(poly, sgn * b1[1], -sgn * b1[0], 0.0)
+    return _poly_clip(poly, -sgn * b2[1], sgn * b2[0], 0.0)
+
+
+def _cone_reach_area(poly: List[Tuple[float, float]], length: float,
+                     end: str, center: float, metric: str) -> float:
+    """Area of a polygon (already cut to the cone's bearings) within the
+    cone's reach: up to `length` along the centreline (flat) or within
+    `length` of the apex by `metric` (round)."""
+    if end == "flat":
+        ux, uy = _bearing_vec(center)
+        return _poly_area(_poly_clip(poly, ux, uy, length))
+    if metric.startswith("square_radius"):
+        for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            poly = _poly_clip(poly, a, b, length)
+        return _poly_area(poly)
+    if metric.startswith("manhattan"):
+        for a, b in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            poly = _poly_clip(poly, a, b, length)
+        return _poly_area(poly)
+    return _poly_disc_area(poly, length)
+
+
+def _cone_cell_share(dx: float, dy: float, center: float, half: float,
+                     length: float, end: str, metric: str) -> float:
+    """The share of the cell at offset (dx, dy) from the cone's apex that
+    the cone covers (#647). A cone wider than 180 degrees is the whole
+    reach less the narrower wedge behind it."""
+    sq = _cell_poly(dx, dy)
+    if half >= 180:
+        return _cone_reach_area(sq, length, end, center, metric)
+    if half <= 90:
+        return _cone_reach_area(_wedge_clip(sq, center, half), length, end,
+                                center, metric)
+    whole = _cone_reach_area(sq, length, end, center, metric)
+    behind = _cone_reach_area(_wedge_clip(sq, center + 180, 180 - half),
+                              length, end, center, metric)
+    return max(whole - behind, 0.0)
+
+
+def _cover_value(frac: float, unit: str) -> float:
+    """A share as the call's unit: a percent to 2 decimals, a fraction to
+    4 (#647: 2 decimals of a percent)."""
+    frac = min(max(frac, 0.0), 1.0) if frac <= 1.0 + 1e-9 else frac
+    if unit == "fraction":
+        v = round(frac, 4)
+    else:
+        v = round(frac * 100.0, 2)
+    return int(v) if float(v).is_integer() else v
+
+
+def _cover_opts(fname: str, cover: Any, min_cover: Any,
+                default_unit: str) -> Tuple[Optional[str], Any]:
+    """(the unit shares are given in, or None for a plain list; the
+    min_cover threshold as a fraction, 'any', or None)."""
+    unit: Optional[str]
+    if cover is _RAW_COVER:
+        unit = "raw"
+    elif cover is None or cover is False:
+        unit = None
+    elif cover is True:
+        unit = default_unit
+    elif cover in COVER_UNITS:
+        unit = cover
+    else:
+        raise FormulaError(f"{fname}(...): cover= takes True, 'percent' or "
+                           f"'fraction', got {cover!r}.")
+    thr: Any = None
+    if min_cover is not None:
+        if min_cover == "any":
+            thr = "any"
+        elif isinstance(min_cover, bool) or not isinstance(
+                min_cover, (int, float)) or not math.isfinite(min_cover) \
+                or min_cover < 0:
+            raise FormulaError(f"{fname}(...): min_cover= takes a number "
+                               f"(in the call's unit) or 'any', got "
+                               f"{min_cover!r}.")
+        else:
+            u = unit or default_unit
+            thr = float(min_cover) / (100.0 if u == "percent" else 1.0)
+    return unit, thr
+
+
+def _cover_keep(frac: float, thr: Any) -> bool:
+    if thr == "any":
+        return frac > 1e-9
+    return frac + 1e-9 >= thr
+
+
+def _cover_result(order: List[Tuple[int, int]],
+                  shares: Dict[Tuple[int, int], float], unit: Optional[str],
+                  thr: Any, plain: List[Tuple[int, int]]) -> list:
+    """The cells as the call asked: [cell, share] pairs (cover=), the cells
+    whose share passes min_cover, else the plain list."""
+    if unit is None and thr is None:
+        return plain
+    out: list = []
+    for c in order:
+        f = shares.get(c, 0.0)
+        if f <= 1e-9:
+            continue
+        if thr is not None and not _cover_keep(f, thr):
+            continue
+        if unit == "raw":
+            out.append([c, f])
+        else:
+            out.append([c, _cover_value(f, unit)] if unit else c)
+    return out
+
+
 def _cells_in_burst(x: Any, y: Any, r: Any,
-                    mode: Any = "square_radius_distance", *,
+                    mode: Any = "square_radius_distance",
+                    cover: Any = None, min_cover: Any = None, *,
                     limit: int = _DEFAULT_CELL_LIMIT,
-                    bounds: Optional[Tuple[int, int]] = None) -> list:
+                    bounds: Optional[Tuple[int, int]] = None,
+                    cover_default: str = "percent") -> list:
     """cells_in_burst(x, y, r, mode=None): every cell within distance r of
     (x, y) under the given distance metric (the default_distance_metric
     rule when not named), INCLUDING the center. Shape depends on mode:
@@ -2525,7 +2737,14 @@ def _cells_in_burst(x: Any, y: Any, r: Any,
     the burst then starts from a grid corner or edge, each cell counted
     as the squares from that line (a PF2e 10-ft burst from a corner,
     cells_in_burst(3.5, 3.5, 2, 'alternating'), is 12 squares). Returns a
-    list of (cx, cy) tuples sorted in (x, y) order."""
+    list of (cx, cy) tuples sorted in (x, y) order.
+
+    cover= (#647: True for the area_cover_unit rule, 'percent' or
+    'fraction') gives [cell, share] pairs instead, the share of each
+    square a euclidean disc covers (the metric is ignored): radius r + 0.5
+    from a cell's centre (the burst counted from its edge), r from a grid
+    line. min_cover= (in that unit, or 'any') keeps the cells covered at
+    least that much, with or without cover=."""
     ox = _half_coord(x, "cells_in_burst", "x")
     oy = _half_coord(y, "cells_in_burst", "y")
     if isinstance(r, bool) or not isinstance(r, (int, float)):
@@ -2539,14 +2758,29 @@ def _cells_in_burst(x: Any, y: Any, r: Any,
         allowed = ", ".join(sorted(set(_DISTANCE_MODES)))
         raise FormulaError(f"cells_in_burst(...): unknown mode {mode!r}. "
                            f"Allowed: {allowed}.")
+    unit, thr = _cover_opts("cells_in_burst", cover, min_cover,
+                            cover_default)
+    hx = isinstance(ox, float)
+    hy = isinstance(oy, float)
+    if unit is not None or thr is not None:
+        rad = float(r) if (hx or hy) else float(r) + 0.5
+        ri = int(math.ceil(rad)) + 1
+        xs, ys = _clip_range(int(math.floor(ox)) - ri,
+                             int(math.ceil(ox)) + ri,
+                             int(math.floor(oy)) - ri,
+                             int(math.ceil(oy)) + ri, bounds)
+        _cell_budget(len(xs) * len(ys), "cells_in_burst", limit)
+        order = [(cx, cy) for cx in xs for cy in ys]
+        shares = {c: _poly_disc_area(_cell_poly(c[0] - ox, c[1] - oy), rad)
+                  for c in order}
+        order = [c for c in _drop_voids(order, bounds)]
+        return _cover_result(order, shares, unit, thr, [])
     ri = int(math.floor(r)) + 1
     xs, ys = _clip_range(int(math.floor(ox)) - ri, int(math.ceil(ox)) + ri,
                          int(math.floor(oy)) - ri, int(math.ceil(oy)) + ri,
                          bounds)
     _cell_budget(len(xs) * len(ys), "cells_in_burst", limit)
     from logic import metric_gap
-    hx = isinstance(ox, float)
-    hy = isinstance(oy, float)
     out = []
     for cx in xs:
         for cy in ys:
@@ -2559,21 +2793,87 @@ def _cells_in_burst(x: Any, y: Any, r: Any,
     return _drop_voids(out, bounds)
 
 
-def _cells_in_line(x1: Any, y1: Any, x2: Any, y2: Any, *,
+def _strip_cells(ax: int, ay: int, bx: int, by: int, width: float,
+                 unit: Optional[str], thr: Any, limit: int,
+                 bounds: Any) -> list:
+    """#647: a line `width` cells wide from the start cell's edge to the
+    far edge of the end cell (a rotated rectangle), its cells ordered along
+    the line, then across it. With cover= / min_cover= the exact share of
+    each square; without, the cells whose centre it holds."""
+    dx, dy = bx - ax, by - ay
+    ln = math.hypot(dx, dy)
+    ux, uy = (dx / ln, dy / ln) if ln > 0 else (1.0, 0.0)
+    nx, ny = -uy, ux
+    hw = width / 2.0
+    # the strip, relative to the start cell's centre
+    lo_t, hi_t = -0.5, ln + 0.5
+    span = int(math.ceil(ln + 0.5 + hw)) + 1
+    xs, ys = _clip_range(min(ax, bx) - span, max(ax, bx) + span,
+                         min(ay, by) - span, max(ay, by) + span, bounds)
+    _cell_budget(len(xs) * len(ys), "cells_in_line", limit)
+    keyed = []
+    shares: Dict[Tuple[int, int], float] = {}
+    covering = unit is not None or thr is not None
+    for cx in xs:
+        for cy in ys:
+            px, py = cx - ax, cy - ay
+            t = px * ux + py * uy
+            off = px * nx + py * ny
+            if covering:
+                poly = _cell_poly(px, py)
+                for a_, b_, c_ in ((ux, uy, hi_t), (-ux, -uy, -lo_t),
+                                   (nx, ny, hw), (-nx, -ny, hw)):
+                    poly = _poly_clip(poly, a_, b_, c_)
+                f = _poly_area(poly)
+                if f <= 1e-9:
+                    continue
+                shares[(cx, cy)] = f
+            elif not (lo_t - 1e-9 <= t <= hi_t + 1e-9
+                      and abs(off) <= hw + 1e-9):
+                continue
+            keyed.append((round(t, 9), round(off, 9), cx, cy))
+    keyed.sort()
+    order = _drop_voids([(k[2], k[3]) for k in keyed], bounds)
+    if covering:
+        return _cover_result(order, shares, unit, thr, [])
+    return order
+
+
+def _cells_in_line(x1: Any, y1: Any, x2: Any, y2: Any,
+                   width: Any = None, cover: Any = None,
+                   min_cover: Any = None, *,
                    limit: int = _DEFAULT_CELL_LIMIT,
-                   bounds: Optional[Tuple[int, int]] = None) -> list:
+                   bounds: Optional[Tuple[int, int]] = None,
+                   cover_default: str = "percent") -> list:
     """cells_in_line(x1, y1, x2, y2): the cells the straight line from the
     centre of (x1,y1) to the centre of (x2,y2) crosses, both ends included,
     ordered from start to end — the line has_los, entities_on_los,
     entities_in_line_ignorelos and !tile line walk (a diagonal step where
     it passes exactly through a corner). With `bounds` (width, height;
     formulas always pass the map's) only the cells on the map are listed,
-    and only those are computed."""
+    and only those are computed.
+
+    width= (#647) makes it a strip that many cells wide, from the start
+    cell's edge to the end cell's far edge: the cells whose centre it
+    holds, ordered along the line. cover= (True for the area_cover_unit
+    rule, 'percent', 'fraction') gives [cell, share] pairs, each square's
+    exact share of the strip (width 1 when not given); min_cover= (that
+    unit, or 'any') keeps the cells covered at least that much."""
     from logic import line_cells
     ax = _coord_int(x1, "cells_in_line", "x1")
     ay = _coord_int(y1, "cells_in_line", "y1")
     bx = _coord_int(x2, "cells_in_line", "x2")
     by = _coord_int(y2, "cells_in_line", "y2")
+    unit, thr = _cover_opts("cells_in_line", cover, min_cover,
+                            cover_default)
+    if width is not None or unit is not None or thr is not None:
+        w = 1.0 if width is None else width
+        if isinstance(w, bool) or not isinstance(w, (int, float)) \
+                or not math.isfinite(w) or w <= 0:
+            raise FormulaError(f"cells_in_line(...): width= is a number of "
+                               f"cells above 0, got {width!r}.")
+        return _strip_cells(ax, ay, bx, by, float(w), unit, thr, limit,
+                            bounds)
     if bounds is None:
         _cell_budget(abs(bx - ax) + abs(by - ay) + 1, "cells_in_line", limit)
         return line_cells(ax, ay, bx, by)
@@ -2618,11 +2918,13 @@ def cone_edge_origin(rect: Tuple[int, int, int, int],
 def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
                    half_angle: Any = None, include_origin: Any = False,
                    end: Any = None, origin: Any = None, metric: Any = None,
+                   cover: Any = None, min_cover: Any = None,
                    *, limit: int = _DEFAULT_CELL_LIMIT,
                    bounds: Optional[Tuple[int, int]] = None,
                    body: Optional[set] = None,
                    body_rect: Optional[Tuple[int, int, int, int]] = None,
-                   caster: Any = None) -> list:
+                   caster: Any = None,
+                   cover_default: str = "percent") -> list:
     """cells_in_cone(x, y, direction, length, half_angle=None,
     include_origin=False, end=None, origin=None, metric=None, caster=None):
     the cells inside a cone emanating from (x, y). The unit standing on
@@ -2653,6 +2955,15 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
     caster      a unit whose body is the cone's source (left out, and the
                 body an edge origin is measured on) in place of the unit
                 standing on (x, y).
+    cover       (#647) True (the area_cover_unit rule), 'percent' or
+                'fraction': [cell, share] pairs, the share of each square
+                the cone covers, clipped exactly. Its reach is `length`
+                from an edge origin and length + 0.5 from a cell's centre
+                (counted from the cell's edge); a round end is a disc
+                (euclidean), a square (square_radius) or a diamond
+                (manhattan); alternating is refused.
+    min_cover   keep the cells covered at least this much (the call's
+                unit, or 'any'), with or without cover=.
 
     Returns a list of [cx, cy] cells sorted in (x, y) order."""
     cx0 = _coord_int(x, "cells_in_cone", "x")
@@ -2702,6 +3013,13 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
     if not isinstance(include_origin, bool):
         raise FormulaError(
             "cells_in_cone(...): include_origin must be True or False.")
+    unit, thr = _cover_opts("cells_in_cone", cover, min_cover,
+                            cover_default)
+    if (unit is not None or thr is not None) and metric in (
+            "alternating", "alternating_distance", "5-10-5"):
+        raise FormulaError("cells_in_cone(...): cover= and min_cover= clip "
+                           "a round end by euclidean, square_radius or "
+                           "manhattan; alternating has no exact shape.")
     if origin == "edge":
         ox, oy = cone_edge_origin(body_rect or (cx0, cy0, 1, 1), center)
     else:
@@ -2709,12 +3027,37 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
     rad = math.radians(center)
     ux, uy = math.sin(rad), -math.cos(rad)
     reach = int(math.floor(length)) + 1
+    if end == "flat" and 0 < half_angle < 89:
+        # a flat end's corners lie length / cos(half_angle) out
+        reach = int(math.ceil(length / math.cos(math.radians(half_angle)))) + 1
+    covering = unit is not None or thr is not None
+    span_len = float(length)
+    if covering:
+        span_len = float(length) + (0.5 if origin != "edge" else 0.0)
+        reach = max(reach, int(math.ceil(span_len / (
+            math.cos(math.radians(half_angle)) if end == "flat"
+            and 0 < half_angle < 89 else 1.0))) + 1)
     xs, ys = _clip_range(int(math.floor(ox)) - reach,
                          int(math.ceil(ox)) + reach,
                          int(math.floor(oy)) - reach,
                          int(math.ceil(oy)) + reach, bounds)
     _cell_budget(len(xs) * len(ys), "cells_in_cone", limit)
     eps = 1e-9
+    if covering:
+        src = set(body or ()) | {(cx0, cy0)}
+        order = [(cx, cy) for cx in xs for cy in ys]
+        shares = {c: _cone_cell_share(c[0] - ox, c[1] - oy, center,
+                                      float(half_angle), span_len, end,
+                                      metric) for c in order}
+        if include_origin:
+            for c in src:
+                shares[c] = 1.0
+        else:
+            order = [c for c in order if c not in src]
+            for c in src:
+                shares.pop(c, None)
+        order = _drop_voids(order, bounds)
+        return _cover_result(order, shares, unit, thr, [])
     out = []
     for cx in xs:
         for cy in ys:
@@ -2756,15 +3099,20 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
     return _drop_voids(out, bounds)
 
 
-def _cells_in_rect(x1: Any, y1: Any, x2: Any, y2: Any, *,
+def _cells_in_rect(x1: Any, y1: Any, x2: Any, y2: Any,
+                   cover: Any = None, min_cover: Any = None, *,
                    limit: int = _DEFAULT_CELL_LIMIT,
-                   bounds: Optional[Tuple[int, int]] = None) -> list:
+                   bounds: Optional[Tuple[int, int]] = None,
+                   cover_default: str = "percent") -> list:
     """cells_in_rect(x1, y1, x2, y2): every cell in the axis-aligned
     rectangle whose opposite corners are (x1,y1) and (x2,y2), inclusive.
     Corner order doesn't matter (the bounds are normalized), so
     cells_in_rect(4,4,2,2) == cells_in_rect(2,2,4,4). Returns a list of
     (cx, cy) tuples sorted in (x, y) order — the rectangular twin of
-    cells_in_burst's filled-area shape."""
+    cells_in_burst's filled-area shape. cover= (#647) gives [cell, share]
+    pairs: a rectangle of whole cells covers each fully."""
+    unit, thr = _cover_opts("cells_in_rect", cover, min_cover,
+                            cover_default)
     ax = _coord_int(x1, "cells_in_rect", "x1")
     ay = _coord_int(y1, "cells_in_rect", "y1")
     bx = _coord_int(x2, "cells_in_rect", "x2")
@@ -2777,7 +3125,10 @@ def _cells_in_rect(x1: Any, y1: Any, x2: Any, y2: Any, *,
     for cx in xs:
         for cy in ys:
             out.append((cx, cy))
-    return _drop_voids(out, bounds)
+    out = _drop_voids(out, bounds)
+    if unit is not None or thr is not None:
+        return _cover_result(out, {c: 1.0 for c in out}, unit, thr, out)
+    return out
 
 
 # ---- directional / facing-relative geometry -------------------------------
@@ -6503,8 +6854,12 @@ class FormulaEngine:
                 from logic import tag_filter_matches
                 f = _tag_filter_arg(tv, fname)
                 ents = self._match.entities
-                return [i for i in res if i in ents and tag_filter_matches(
-                    self._match.unit_tags(ents[i]), f)]
+                def uid(i: Any) -> Any:
+                    # a cover= result pairs each id with its share (#647)
+                    return i[0] if isinstance(i, list) and i else i
+                return [i for i in res if uid(i) in ents
+                        and tag_filter_matches(
+                            self._match.unit_tags(ents[uid(i)]), f)]
             _call.__doc__ = getattr(fn, "__doc__", None)
             _call.__wrapped__ = fn
             return _call
@@ -6544,6 +6899,21 @@ class FormulaEngine:
         # The area builders only list (and only visit) cells on the map.
         # Resolved when a builder runs, so a formula that builds no area
         # needs no map on a match with several.
+        def _cover_unit() -> str:
+            """#647: the unit area shares are given in by default."""
+            m_ = self._match
+            u = m_.rules.get("area_cover_unit", "percent") if m_ else "percent"
+            return u if u in COVER_UNITS else "percent"
+
+        def _cover_body_mode(v: Any, fname: str) -> str:
+            if v is None:
+                m_ = self._match
+                v = m_.rules.get("area_cover_body", "body") if m_ else "body"
+            if v not in COVER_BODIES:
+                raise FormulaError(f"{fname}(...): cover_body= takes "
+                                   f"{', '.join(COVER_BODIES)}, got {v!r}.")
+            return v
+
         def _grid():
             if self._match is None:
                 return None
@@ -6566,6 +6936,7 @@ class FormulaEngine:
                     raise FormulaError(f"{fname}(...): {n} given twice.")
                 kw[n] = v
             caster = kw.pop("caster", None)
+            kw["cover_default"] = _cover_unit()
             m_ = self._match
             if m_ is not None:
                 rules = m_.rules
@@ -6665,10 +7036,10 @@ class FormulaEngine:
             "__safe_mod": _safe_mod,
             # (__wrapped__ = the builder, so a coordinate list fills its x /
             # y slots and !help function shows its parameters.)
-            "cells_in_burst": _wrapping(_cells_in_burst, lambda *a, **k: _cells_in_burst(*a, limit=cell_limit, bounds=_grid(), **k)),
-            "cells_in_line": _wrapping(_cells_in_line, lambda *a, **k: _cells_in_line(*a, limit=cell_limit, bounds=_grid(), **k)),
+            "cells_in_burst": _wrapping(_cells_in_burst, lambda *a, **k: _cells_in_burst(*a, limit=cell_limit, bounds=_grid(), cover_default=_cover_unit(), **k)),
+            "cells_in_line": _wrapping(_cells_in_line, lambda *a, **k: _cells_in_line(*a, limit=cell_limit, bounds=_grid(), cover_default=_cover_unit(), **k)),
             "cells_in_cone": _wrapping(_cells_in_cone, lambda *a, **k: _cone_call(lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(), **k2), "cells_in_cone", a, k)),
-            "cells_in_rect": _wrapping(_cells_in_rect, lambda *a, **k: _cells_in_rect(*a, limit=cell_limit, bounds=_grid(), **k)),
+            "cells_in_rect": _wrapping(_cells_in_rect, lambda *a, **k: _cells_in_rect(*a, limit=cell_limit, bounds=_grid(), cover_default=_cover_unit(), **k)),
             "range": lambda *a: _charge(_range(*a, limit=size_limit),
                                         "range"),
             "each": lambda v: _charge(_each(v, limit=size_limit), "each"),
@@ -13590,14 +13961,70 @@ class FormulaEngine:
             return out
         ns["entities_with_var"] = _entities_with_var
 
+        def _unit_cover(fname: str, shares: Dict[Tuple[int, int], float],
+                        unit: Optional[str], thr: Any, body_mode: Any,
+                        key: Callable[[Any], Any]) -> list:
+            """#647: the alive units an area's cell shares reach, ordered
+            by `key`, each with its body's share (area_cover_body): [eid,
+            share] with cover=, the ids passing min_cover= without."""
+            bm = _cover_body_mode(body_mode, fname)
+            here = _cur_map().name
+            scored = []
+            for eid, e in match.entities.items():
+                if not e.is_alive or e.is_glued_part or e.is_hidden_rider \
+                        or e.map != here:
+                    continue
+                cells = match.entity_cells(e)
+                if not cells:
+                    continue
+                fs = [shares.get((cx, cy), 0.0) for cx, cy in cells]
+                if not any(f > 1e-9 for f in fs):
+                    continue
+                if bm == "max":
+                    f = max(fs)
+                elif bm == "sum":
+                    f = sum(fs)
+                else:
+                    f = sum(fs) / len(fs)
+                if thr is not None and not _cover_keep(f, thr):
+                    continue
+                if thr is None and f <= 1e-9:
+                    continue
+                scored.append((key(e), eid, f))
+            scored.sort(key=lambda t: (t[0], t[1]))
+            if unit is None:
+                return [eid for _k, eid, _f in scored]
+            return [[eid, _cover_value(f, unit)] for _k, eid, f in scored]
+
+        def _shares_of(pairs: list) -> Dict[Tuple[int, int], float]:
+            return {tuple(c): f for c, f in pairs}
+
         def _entities_in_area(x: Any, y: Any, n: Any,
-                              mode: Any = "square_radius_distance") -> list:
+                              mode: Any = "square_radius_distance",
+                              cover: Any = None, min_cover: Any = None,
+                              cover_body: Any = None) -> list:
             """entities_in_area(x, y, n, mode): coord-rooted version of
             entities_within. Returns alive entity ids whose FOOTPRINT
             comes within distance n of the POINT (x, y) (nearest covered
             cell, like entities_within measures the nearest-cell gap),
             sorted by (distance, id). Use when the area is centered on a
-            tile (e.g. AOE spell impact) instead of on an entity."""
+            tile (e.g. AOE spell impact) instead of on an entity.
+
+            cover= (#647: True for the area_cover_unit rule, 'percent',
+            'fraction') gives [eid, share] pairs: each unit's share of the
+            euclidean disc cells_in_burst(x, y, n, cover=...) covers (the
+            mode is ignored), its body judged by area_cover_body or
+            cover_body= (body, max, sum); min_cover= (that unit, or 'any')
+            keeps the units covered at least that much."""
+            unit, thr = _cover_opts("entities_in_area", cover, min_cover,
+                                    _cover_unit())
+            if unit is not None or thr is not None:
+                pairs = _cells_in_burst(x, y, n, cover=_RAW_COVER,
+                                        limit=cell_limit, bounds=_grid())
+                return _unit_cover(
+                    "entities_in_area", _shares_of(pairs), unit, thr,
+                    cover_body, lambda e: match.cell_entity_distance(
+                        x, y, e, "euclidean"))
             # Validate x, y, mode the same way distance() does (raises on
             # bad input); then measure the footprint-aware nearest-cell gap
             # per entity so a large body partly inside the radius counts.
@@ -13837,13 +14264,36 @@ class FormulaEngine:
                               half_angle: Any = None,
                               include_origin: Any = False, end: Any = None,
                               origin: Any = None, metric: Any = None,
-                              caster: Any = None) -> list:
+                              caster: Any = None, cover: Any = None,
+                              min_cover: Any = None,
+                              cover_body: Any = None) -> list:
             """entities_in_cone(x, y, direction, length, half_angle=None,
             include_origin=False, end=None, origin=None, metric=None,
             caster=None): alive entity ids inside the cone (see
             cells_in_cone, whose options it takes), sorted by (distance
             from origin, id). The cone's source body (the unit standing on
-            (x, y), or caster=) is left out unless include_origin=True."""
+            (x, y), or caster=) is left out unless include_origin=True.
+            cover= / min_cover= / cover_body= (#647) as entities_in_area,
+            over the cone's exact cell shares (cells_in_cone's cover=)."""
+            unit, thr = _cover_opts("entities_in_cone", cover, min_cover,
+                                    _cover_unit())
+            if unit is not None or thr is not None:
+                kc = {"cover": _RAW_COVER}
+                if caster is not None:
+                    kc["caster"] = caster
+                pairs = _cone_call(
+                    lambda **k2: _cells_in_cone(limit=cell_limit,
+                                                bounds=_grid(), **k2),
+                    "entities_in_cone",
+                    (x, y, direction, length, half_angle, include_origin,
+                     end, origin, metric), kc)
+                ox = _coord_int(x, "entities_in_cone", "x")
+                oy = _coord_int(y, "entities_in_cone", "y")
+                return _unit_cover(
+                    "entities_in_cone", _shares_of(pairs), unit, thr,
+                    cover_body, lambda e: min(
+                        math.hypot(fx - ox, fy - oy)
+                        for fx, fy in match.entity_cells(e)))
             cells = set(_cone_call(
                 lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(),
                                             **k2),
@@ -13864,10 +14314,21 @@ class FormulaEngine:
             scored.sort(key=lambda t: (t[0], t[1]))
             return [eid for _, eid in scored]
 
-        def _entities_in_rect(x1: Any, y1: Any, x2: Any, y2: Any) -> list:
+        def _entities_in_rect(x1: Any, y1: Any, x2: Any, y2: Any,
+                              cover: Any = None, min_cover: Any = None,
+                              cover_body: Any = None) -> list:
             """entities_in_rect(x1, y1, x2, y2): alive entity ids inside the
             axis-aligned rectangle (see cells_in_rect), sorted by
-            (x, y, id)."""
+            (x, y, id). cover= / min_cover= / cover_body= (#647) as
+            entities_in_area: a body partly inside covers that share."""
+            unit, thr = _cover_opts("entities_in_rect", cover, min_cover,
+                                    _cover_unit())
+            if unit is not None or thr is not None:
+                pairs = _cells_in_rect(x1, y1, x2, y2, cover=_RAW_COVER,
+                                       limit=cell_limit, bounds=_grid())
+                return _unit_cover("entities_in_rect", _shares_of(pairs),
+                                   unit, thr, cover_body,
+                                   lambda e: (e.x, e.y))
             cells = set(_cells_in_rect(x1, y1, x2, y2, limit=cell_limit,
                                        bounds=_grid()))
             return [eid for (_x, _y, eid) in sorted(_alive_at(cells))]

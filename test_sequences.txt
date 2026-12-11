@@ -57323,3 +57323,111 @@ blocks two lines, as does a unit M standing at (8,6) with units=True; the
 blocked. Cells work as sides; corner_lines refuses a
 body bigger than one cell, a point that isn't whole or half is refused,
 and so is an unknown need.
+
+SCENARIO 1466 — Area coverage shares (#647): cover= on cells_in_burst / cone / rect / line ([cell, share], exact clipping), min_cover= on the plain lists ('any' too), area_cover_unit and cover='fraction', lines with width=, entities_in_area / cone / rect with [eid, share] and area_cover_body (body / max / sum) on a 2×2 unit, a tag filter on a cover result
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new cv CV 20 20
+!match use cv
+!ent add hero Hero 20 3 10 9
+!ent add ogre Ogre 30 10 4 5
+!ent set_vars ogre footprint_w=2 footprint_h=2 tags=big
+!ent add imp Imp 5 12 10 4
+!assert "cells_in_burst(10, 10, 0, cover=True) == [[[10, 10], 78.54]]"
+!assert "cells_in_burst(10.5, 10.5, 1, cover=True) == [[[10, 10], 78.54], [[10, 11], 78.54], [[11, 10], 78.54], [[11, 11], 78.54]]"
+!eval "sum(map_with(cells_in_burst(10, 10, 3, cover='fraction'), lambda p: get(p, 1)))"
+?? = `38.48
+!assert "len(cells_in_burst(10, 10, 2, min_cover=50)) == 21 and len(cells_in_burst(10, 10, 2, min_cover='any')) == 25 and len(cells_in_burst(10, 10, 2, 'euclidean')) == 13"
+!assert "cells_in_rect(2, 2, 3, 2, cover=True) == [[[2, 2], 100], [[3, 2], 100]]"
+!eval "cells_in_cone(10, 10, 'up', 2, 26.565051177, end='flat', origin='edge', cover=True)"
+?? [[[9, 8], 25], [[10, 8], 100], [[10, 9], 50], [[11, 8], 25]]
+!eval "sum(map_with(cells_in_cone(10, 10, 'up', 4, 26.565051177, end='flat', origin='edge', cover='fraction'), lambda p: get(p, 1)))"
+?? = `8.0`
+!assert "cells_in_line(2, 2, 6, 2, width=1) == [[2, 2], [3, 2], [4, 2], [5, 2], [6, 2]] and len(cells_in_line(2, 2, 6, 2, width=3)) == 15"
+!assert "cells_in_line(2, 2, 2, 4, cover=True) == [[[2, 2], 100], [[2, 3], 100], [[2, 4], 100]]"
+!eval "cells_in_line(2, 2, 5, 3, width=1, cover=True)"
+?? [[2, 2], 
+!assert "entities_in_area(10, 5, 1) == ['ogre'] and entities_in_area(10, 6, 1, cover=True) == [['ogre', 37.93]]"
+!assert "entities_in_area(10, 6, 1, cover=True, cover_body='max') == [['ogre', 97.17]] and entities_in_area(10, 6, 1, cover=True, cover_body='sum') == [['ogre', 151.71]]"
+!system set default area_cover_unit fraction
+!system set default area_cover_body max
+!assert "entities_in_area(10, 6, 1, cover=True) == [['ogre', 0.9717]] and entities_in_area(10, 6, 1, min_cover=0.5) == ['ogre'] and entities_in_area(10, 6, 1, min_cover=0.98) == []"
+!system unset default area_cover_unit
+!system unset default area_cover_body
+!assert "entities_in_rect(10, 4, 10, 5, cover=True) == [['ogre', 50]] and entities_in_rect(10, 4, 10, 5, cover=True, tag='big') == [['ogre', 50]] and entities_in_rect(10, 4, 10, 5, cover=True, tag='small') == []"
+!assert "entities_in_cone(10, 10, 'right', 2, cover=True) == [['imp', 98.32]] and entities_in_cone(3, 10, 'right', 9, cover=True, min_cover=99) == [['imp', 99.56]]"
+!eval "cells_in_burst(10, 10, 1, cover='most')"
+?? cover= takes
+!eval "cells_in_burst(10, 10, 1, min_cover=-5)"
+?? min_cover= takes
+!eval "cells_in_cone(10, 10, 'up', 2, metric='alternating', cover=True)"
+?? no exact shape
+!eval "cells_in_line(2, 2, 5, 2, width=0)"
+?? width=
+!eval "entities_in_area(10, 6, 1, cover=True, cover_body='most')"
+?? cover_body= takes
+HARNESS-ALLOWS-ERRORS
+
+Expected: a burst of radius 0 from a cell's centre is a disc of radius 0.5,
+78.54% of its square; from a grid corner (10.5, 10.5) radius 1 is a disc
+of radius 1 over the four squares around the corner, 78.54% of each. The shares
+of a radius-3 burst add up to the disc's area, π·3.5² = 38.48 squares.
+min_cover=50 keeps 21 cells of a radius-2 burst, 'any' 25 (the plain
+euclidean burst is 13). A rect covers its cells fully. A 5e flat cone
+(half angle 26.57°) from a cell's top edge, 2 long: half the square in
+front, all of the one past it and a quarter of each square beside that;
+a 4-long one covers 8 squares in all (4·4/2). A width-1 line covers its own cells; width 3 is
+three rows. The 2×2 ogre at (10,4) against a radius-1 burst from (10,6)
+(a disc of radius 1.5): body 37.93%, its best cell 97.17%, the sum
+151.71%; under area_cover_unit fraction and area_cover_body max it reads
+0.9717, min_cover=0.5 keeps it and 0.98 doesn't. A rect over half the ogre covers 50%,
+and tag= filters a cover result. A cone right from (10,10), 2 long (a
+disc of radius 2.5), covers 98.32% of the imp at (12,10); the cone's
+source (hero at (3,10)) is never listed. Bad cover=, min_cover=, width=, cover_body= and an
+alternating round end with cover= are refused.
+
+SCENARIO 1467 — `!map preview ... cover` (#647): the text map marks each covered cell with the tenths of it covered (the preview glyph when whole), images draw part-covered cells fainter (one highlight per opacity), a line with width=, the refusals
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new pv PV 9 7
+!match use pv
+!ent add ogre Ogre 30 6 2 5
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!map preview burst 4 4 1 cover
+?? 9 cell(s)
+?? Each cell shows the tenths
+?? 3 . . 5 9 5 v v
+?? 4 . . 9 * 9 . .
+!map preview rect 2 2 3 3 cover
+?? 4 cell(s)
+!map preview line 1 1 7 1 width=2 cover
+?? line (1,1) to (7,1) width 2
+?? 1 * * * * * * * . .
+?? 2 5 5 5 5 5 v v
+!map preview line 1 1 7 1 width=3
+?? 14 cell(s)
+!map preview cone 4 4 up 2 26.565051177 end=flat origin=edge cover
+?? 4 cell(s)
+?? 2 . . 2 * 2 v v
+?? 3 . . . 5 . v v
+?? 5
+!map mode image
+!map preview burst 4 4 1 cover
+!map mode text
+!map preview burst from=ogre 1 cover
+?? not from a whole body
+!map preview burst 4 4 1 width=2
+?? the other shapes take no width
+!map preview line 1 1 5 1 width=-1
+?? above 0
+HARNESS-ALLOWS-ERRORS
+
+Expected: a radius-1 burst from (4,4) with cover is a disc of radius 1.5:
+the centre cell shows `*` (whole), the four beside it `9` (97%), the
+diagonal ones `5` (55%); the cells the disc only touches are left out (9
+cells). A rect's cells are whole. A width-2 line along row 1 covers row 1
+and half of rows 0 and 2: row 0 is off the map, row 2 shows `5`s where the
+2×2 ogre doesn't stand (the unit keeps its glyph, `v`; it is listed in the
+area). Without cover a width-3 line holds the centres of rows 0-2, 14 cells
+on the map. A 5e flat cone from the top edge of (4,4), 2 long: `2 * 2` in
+its far row and a `5` in front. The harness has no image surface, so image
+mode falls back to the same text marks. A body burst with cover, width= on
+another shape and a width that isn't above 0 are refused.

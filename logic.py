@@ -3288,6 +3288,32 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "(euclidean)."
         ),
     },
+    "area_cover_unit": {
+        "default": "percent",
+        "schema": {"type": "enum", "choices": ["percent", "fraction"]},
+        "desc": (
+            "#647: the unit area builders give cover shares in when a call "
+            "passes cover=True (cells_in_burst / cone / rect / line, "
+            "entities_in_area / cone / rect), and the unit min_cover= is "
+            "read in when the call names none. 'percent' (default): 0 to "
+            "100, rounded to 2 decimals; 'fraction': 0 to 1, rounded to 4. "
+            "A call's cover='percent' or 'fraction' wins."
+        ),
+    },
+    "area_cover_body": {
+        "default": "body",
+        "schema": {"type": "enum", "choices": ["body", "max", "sum"]},
+        "desc": (
+            "#647: how entities_in_area / cone / rect with cover= (or "
+            "min_cover=) judge a multi-tile unit's share of an area. "
+            "'body' (default): the covered share of its whole body; 'max': "
+            "its most covered cell; 'sum': its cells' shares added (past "
+            "100 for a big body). A region part counts its region, a "
+            "located part or a segment its own cell; glued parts and "
+            "riders hidden in a vehicle are left out. A call's cover_body= "
+            "wins."
+        ),
+    },
     "time_units": {
         "default": "d:1440,h:60,m:1",
         "schema": {"type": "str"},
@@ -41568,7 +41594,10 @@ class Match:
                     and not self._fog_terrain_visible(pov_team, mx, my, mp))
                 if (mp.in_bounds(mx, my) or hidden_void) \
                         and (mx, my) not in unit_shown:
-                    grid[my][mx] = mg
+                    # #647: a dict of marks gives each cell its own glyph
+                    # (a cover preview's share digit)
+                    grid[my][mx] = (str(marks[(mx, my)])[:1] or mg
+                                    if isinstance(marks, dict) else mg)
                     colors[my][mx] = None
                     if meanings is not None:
                         meanings[my][mx] = "preview area"
