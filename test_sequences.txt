@@ -57683,3 +57683,221 @@ names them. With
 max_maps_per_match 4 (four maps held) a fifth map, made or copied, is
 refused naming the limit; at 5 it is made. The rule takes no value below
 1.
+
+SCENARIO 1472 — Prefabs carry the maps their units carry (#509): a 2×1 ship with a deck and two crew saved and stamped twice (maps `<new id>_<role>`, numbered ids, zones named after the carrier, stored [x, y, map] values following the new names), a rotated stamp turning only the outer rectangle, `!prefab show` listing the maps
+----------------------------------------------------------------------
+
+!match new pm PM 14 10
+!match use pm
+!map new galleon_deck 4 3
+!ent add galleon Galleon 50 2 2 map=main
+!ent set_vars galleon footprint_w=2 footprint_h=1
+!ent add mate Mate 10 1 1 map=galleon_deck
+!ent add cook Cook 10 3 2 map=galleon_deck
+!ent set_var cook footprint_w 2
+!map attach galleon_deck galleon
+!zone new galleon_helm map=galleon_deck
+!zone cell add galleon_helm 2 1
+!zone new hatch map=galleon_deck
+!zone cell add hatch 4 3
+!zone owner hatch mate
+!tile set 4 1 lantern true map=galleon_deck
+!map void add 1 3 map=galleon_deck
+!eval "map_var_set('exit', [4, 3, 'galleon_deck'], map='galleon_deck')"
+!eval "entity[galleon].deckspot = [1, 1, 'galleon_deck']"
+!ent group add sailors galleon mate
+!prefab save ship 1 1 4 3
+?? 1 unit, 1 carried map
+!prefab show ship
+?? Carried maps (rebuilt as `<carrier id>_<role>` when stamped):
+?? - `deck` of `galleon`: 4x3, 2 units, 2 zones, 1 tile
+!prefab stamp ship 6 1 map=main
+?? Stamped prefab `ship` at (6,1) on `main`: `galleon2`; zones `galleon2_helm`, `galleon2_hatch`.
+?? Carried maps rebuilt: `galleon2_deck` (`deck` of `galleon2`).
+!assert "inner_map('galleon2', 'deck') == 'galleon2_deck' and map_role('galleon2_deck') == 'deck'"
+!assert "entity[mate2].map == 'galleon2_deck' and entity[mate2].x == 1 and entity[cook2].x == 3 and entity[cook2].y == 2"
+!assert "zone_cells('galleon2_helm') == [[2, 1]] and 'galleon2_helm' in zone_names(map='galleon2_deck') and zone_owner('galleon2_hatch') == 'mate2'"
+!assert "tile_get(4, 1, 'lantern', map='galleon2_deck') == True and is_void(1, 3, map='galleon2_deck')"
+!assert "entity[galleon2].deckspot == [1, 1, 'galleon2_deck'] and map_var_get('exit', map='galleon2_deck') == [4, 3, 'galleon2_deck']"
+!assert "entity[galleon].deckspot == [1, 1, 'galleon_deck'] and map_var_get('exit', map='galleon_deck') == [4, 3, 'galleon_deck']"
+!find group:sailors ids
+?? galleon2
+?? mate2
+!prefab stamp ship 6 5 map=main rotate=90
+?? Carried maps rebuilt: `galleon3_deck` (`deck` of `galleon3`).
+!assert "footprint_width('galleon3') == 1 and footprint_height('galleon3') == 2"
+!assert "grid_width(map='galleon3_deck') == 4 and grid_height(map='galleon3_deck') == 3 and entity[cook3].x == 3 and entity[cook3].y == 2"
+!assert "zone_names(map='galleon3_deck') == ['galleon3_hatch', 'galleon3_helm']"
+!ent tp galleon3 11 5
+!assert "entity[mate3].map == 'galleon3_deck' and entity[mate3].x == 1"
+!map list
+?? - `galleon2_deck`: 4x3, 2 units, carried by `galleon2` as `deck`
+?? - `galleon3_deck`: 4x3, 2 units, carried by `galleon3` as `deck`
+
+Expected: the 2x1 galleon carries `galleon_deck` (role `deck`) with a 2x1
+cook, a mate, a helm zone named after it, a hatch the mate owns, a tile,
+a void and stored coordinates naming the deck. Saved as a prefab, the
+summary counts 1 carried map and `!prefab show` lists it. Stamped at
+(6,1) the galleon arrives as `galleon2` carrying `galleon2_deck` (the
+name `<new id>_<role>`), its crew `mate2` / `cook2` at their own cells,
+`galleon_helm` rebuilt as `galleon2_helm` and `hatch` as
+`galleon2_hatch`, owned by `mate2`; the tile, the void and the map vars
+come along, and every stored [x, y, map] naming the saved deck now names
+the new one while the original's stay. The groups take the new units.
+Stamped again turned 90°, the galleon stands 1x2, and its deck keeps its
+4x3 orientation with the cook at (3,2). Moving the new galleon moves
+nothing on its deck.
+
+SCENARIO 1473 — Nested carried maps in a prefab (#509): a ship's deck holds a boat carrying its own hold; the stamp rebuilds both levels; limits refused whole before anything changes (map_nesting_depth, match_cell_limit, max_maps_per_match, a rebuilt name past 40 characters); a stamp that replaces a carrier
+----------------------------------------------------------------------
+
+!match new nm NM 12 8
+!match use nm
+!map new galleon_deck 4 3
+!map new boat_hold 2 2
+!ent add galleon Galleon 50 2 2 map=main
+!ent set_vars galleon footprint_w=2 footprint_h=2
+!ent add boat Boat 20 4 3 map=galleon_deck
+!ent add rat Rat 2 1 1 map=boat_hold
+!map attach galleon_deck galleon
+!map attach boat_hold boat as=hold
+!zone new nest map=boat_hold
+!zone cell add nest 2 2
+!eval "entity[rat].home = [2, 2, 'boat_hold']"
+!prefab save fleet 1 1 4 4
+?? 2 carried maps
+!prefab show fleet
+?? - `deck` of `galleon`: 4x3, 1 unit
+?? - `hold` of `boat`: 2x2, 1 unit, 1 zone
+!prefab stamp fleet 6 1 map=main
+?? Carried maps rebuilt: `galleon2_deck` (`deck` of `galleon2`), `boat2_hold` (`hold` of `boat2`).
+!assert "inner_map('boat2', 'hold') == 'boat2_hold' and map_carrier('boat2_hold') == 'boat2' and outer_map('boat2_hold') == 'galleon2_deck'"
+!assert "entity[rat2].map == 'boat2_hold' and entity[rat2].home == [2, 2, 'boat2_hold'] and zone_names(map='boat2_hold') == ['boat2_nest']"
+!owner ceiling map_nesting_depth 1
+!prefab stamp fleet 6 5 map=main
+?? ❌ Prefab `fleet`: its carried maps would nest 2 deep on map `main`, past the map_nesting_depth limit of 1
+!owner ceiling map_nesting_depth 4
+!system set default match_cell_limit 140
+!prefab stamp fleet 6 5 map=main
+?? ❌ prefab `fleet`: the match's maps would cover 144 cells, over the match_cell_limit of 140
+!system set default match_cell_limit 1000000
+!system set default max_maps_per_match 6
+!prefab stamp fleet 6 5 map=main
+?? ❌ prefab `fleet`: the match would hold 7 maps, past the max_maps_per_match limit of 6
+!system set default max_maps_per_match 100
+!assert "len(maps()) == 5 and not 'galleon3' in all_entities()"
+!ent add rowboat_with_a_rather_long_id_123456 Rowboat 5 1 8 map=main
+!map new cabin 2 2
+!map attach cabin rowboat_with_a_rather_long_id_123456 as=captains_cabin
+!prefab save longboat 1 8 1 8
+!prefab stamp longboat 12 8 map=main
+?? ❌ Prefab `longboat`: map `cabin`, which `rowboat_with_a_rather_long_id_123456` carries as `captains_cabin`, would be rebuilt as `rowboat_with_a_rather_long_id__captains_cabin` (45 characters)
+?? past the 40 a map name may hold
+!assert "len(maps()) == 6"
+!prefab stamp fleet 6 1 map=main
+?? ❌ Prefab `fleet` can't be stamped at (6,1): `galleon2` stand(s) where its units go.
+!prefab stamp fleet 6 1 map=main mode=replace confirm
+?? Cleared first: `galleon2`.
+?? Carried maps rebuilt: `galleon2_deck2` (`deck` of `galleon2`), `boat3_hold` (`hold` of `boat3`).
+!assert "inner_map('galleon2', 'deck') == 'galleon2_deck2' and inner_map('boat3', 'hold') == 'boat3_hold'"
+!assert "map_carrier('galleon2_deck') == None and 'galleon2_deck' in maps() and entity[boat2].map == 'main'"
+
+Expected: HARNESS-ALLOWS-ERRORS. The galleon's deck holds a boat whose
+hold holds a rat; the prefab counts 2 carried maps and lists them
+nested. The stamp rebuilds both: `galleon2_deck` carried by `galleon2`,
+`boat2_hold` carried by `boat2` standing on that deck, the rat's stored
+home and the hold's `nest` zone (`boat2_nest`) following them. With
+map_nesting_depth 1 the two-level tree is refused; past
+match_cell_limit (144 > 140 cells) or max_maps_per_match (7 > 6) the
+stamp is refused before anything changes. A carrier whose id and role
+make a map name past 40 characters is refused naming the name and what to
+shorten (the stamp minted the carrier's id from its saved one without
+its trailing digits). An overlay stamp onto `galleon2` is refused; a
+replace stamp despawns it (its deck stays, a map of its own, its boat
+ejected onto `main`, as a despawn leaves them) and stamps a new
+`galleon2` (the id the replace freed) whose deck is numbered
+`galleon2_deck2`, since the old deck keeps its name; the new boat is
+`boat3`.
+
+SCENARIO 1474 — Templates and clones carry the maps their unit carries (#509): a 2×2 ship template spawned twice and with count=, save_entities_inside off and the template_save_entities_inside rule, summon_template, `!ent clone`, `!template show`'s map lines, an import refusing a broken record, `!ent copy` of a carrier refused, an on_spawn that spawns the ship on its own deck stopped by map_nesting_depth
+----------------------------------------------------------------------
+
+!match new tm TM 16 12
+!match use tm
+!map new galleon_deck 4 3
+!ent add galleon Galleon 50 2 2 map=main
+!ent set_vars galleon footprint_w=2 footprint_h=2
+!ent add mate Mate 10 1 1 map=galleon_deck
+!ent add cook Cook 10 3 2 map=galleon_deck
+!map attach galleon_deck galleon
+!zone new galleon_helm map=galleon_deck
+!zone cell add galleon_helm 2 1
+!zone owner galleon_helm galleon
+!eval "entity[galleon].deckspot = [1, 1, 'galleon_deck']"
+!template save galleon ship
+?? Carried maps saved with it (rebuilt at each spawn as `<new id>_<role>`):
+?? - `deck` of the unit: 4x3, 2 units, 1 zone
+!template show ship
+?? Carried maps (rebuilt as `<new id>_<role>`):
+?? "role": "deck"
+?? "vehicle": "@root"
+?? "@root_helm"
+!template spawn ship 6 1 map=main
+?? ✨ Spawned `ship` from template `ship` at (6,1) on `main`.
+?? Carried maps rebuilt: `ship_deck` (`deck` of `ship`).
+!assert "entity[mate2].map == 'ship_deck' and entity[cook2].map == 'ship_deck' and entity[ship].deckspot == [1, 1, 'ship_deck']"
+!assert "zone_names(map='ship_deck') == ['ship_helm'] and zone_owner('ship_helm') == 'ship'"
+!template spawn ship 1 6 count=2 map=main
+?? Carried maps rebuilt: `ship2_deck` (`deck` of `ship2`), `ship3_deck` (`deck` of `ship3`).
+!assert "entity[mate3].map == 'ship2_deck' and entity[mate4].map == 'ship3_deck'"
+!template save galleon hull save_entities_inside=off
+?? - `deck` of the unit: 4x3, 1 zone
+!eval "summon_template('hull', 9, 6, map='main')"
+!assert "inner_map('hull', 'deck') == 'hull_deck' and zone_names(map='hull_deck') == ['hull_helm']"
+!find map:hull_deck count
+?? **0** matches.
+!system set default template_save_entities_inside off
+!ent clone galleon raft 13 1
+?? Carried maps rebuilt: `raft_deck` (`deck` of `raft`).
+!find map:raft_deck count
+?? **0** matches.
+!system set default template_save_entities_inside on
+!ent clone galleon barge 13 4
+!find map:barge_deck count
+?? **2** matches.
+!template save galleon helmless path=deckspot save_entities_inside=on
+?? ❌ save_entities_inside= is for an entity template
+!template import broken {"name": "B", "vars": {"hp": 5}, "maps": [{"name": "d", "role": "deck", "vehicle": "nobody", "width": 2, "height": 2}]}
+?? ❌ Template `broken`, carried map `d`: its vehicle `nobody` isn't a unit of the template.
+!template import broken {"name": "B", "vars": {"hp": 5}, "maps": [{"name": "d", "role": "deck", "vehicle": "@root", "width": 2, "height": 2}, {"name": "e", "role": "deck", "vehicle": "@root", "width": 2, "height": 2}]}
+?? ❌ Template `broken`, carried map `e`: `@root` carries two maps as `deck`.
+!match new other Other 8 8
+!match use tm
+!ent copy galleon other 2 2
+?? ❌ `galleon` carries map(s) `galleon_deck`; a unit carrying a map can't be copied to another match yet
+!template on_spawn ship "summon_template('ship', 1, 2, map=inner_map(self, 'deck'))"
+!owner ceiling map_nesting_depth 2
+!template spawn ship 6 8 map=main
+?? ❌
+?? map_nesting_depth
+!assert "not 'ship4' in all_entities() and len(maps()) == 8"
+!as restart
+!match use tm
+!template spawn hull 9 9 map=main
+?? Carried maps rebuilt: `hull2_deck` (`deck` of `hull2`).
+
+Expected: HARNESS-ALLOWS-ERRORS. `!template save` keeps the galleon's
+deck with its crew and helm and lists it; `!template show` lists it above
+the JSON, where the deck's vehicle is `@root` and the helm, named after
+the galleon, is stored as `@root_helm`. A spawn rebuilds the deck as
+`ship_deck` carried by `ship`, the crew as `mate2` / `cook2`, the helm as
+`ship_helm` owned by the new ship, and the stored deck coordinate follows;
+count=2 builds `ship2_deck` and `ship3_deck`. A template saved with
+save_entities_inside=off keeps the terrain alone: summon_template
+rebuilds an empty deck. With template_save_entities_inside off a clone's
+deck is empty, on it holds the crew. save_entities_inside= on a partial,
+an imported record whose vehicle isn't a unit of the template and two
+records of one role are refused; `!ent copy` of a carrier to another
+match is refused. An on_spawn that spawns the ship on its own deck nests
+until map_nesting_depth 2 refuses, and the whole spawn (every level) is
+undone. After a restart the template still rebuilds its deck.

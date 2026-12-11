@@ -3619,10 +3619,40 @@ hardcodes**.
   (`maps`, a revive re-attaches it) and runs the wreck formula
   (`map_vehicle_wreck_var` / `_formula`) with the wreck as its map. A
   despawn ejects and detaches (`_release_inner_maps`, from
-  `Entity.remove`); transfers of a carrier are refused. The map var
+  `Entity.remove`); transfers and copies of a carrier to another match
+  are refused (carried maps don't cross matches yet). The map var
   `__delete_when_empty` deletes a map of its own once no unit is on it
   (swept after each top-level command, `sweep_empty_maps`). A walk ends
   where a hook put the walker (`move_dirs`, `move_group_dirs`).
+- **Map roles and carried maps in libraries** (#509, 1471-1474): a
+  carried map has a role on its carrier (`Map.role`, saved; a wreck keeps
+  it for the revive), set by `!map attach <map> <unit> [as=<role>]`
+  (default the name less the unit's `<id>_` prefix, `map_role_for`; one
+  map per role and carrier), read by `inner_map(eid, role)` and
+  `map_role(map)`. Prefabs, entity templates and `!ent clone` carry the
+  maps their units carry as RECORDS (prefab.py `capture_map_record`: the
+  saved name, role, vehicle id, size, map vars with `map_var_names`
+  differing from the defaults, and the whole map's contents in the
+  prefab level shape, `capture_area`, the maps its units carry nested);
+  fog memory and reveals stay out. A template's outermost records name
+  `@root` as vehicle and a zone named `<unit>_<x>` as `@root_<x>`
+  (`Match.carried_map_records`); the rule `template_save_entities_inside`
+  (on; `!template save ... save_entities_inside=`) decides whether units,
+  corpses and nested maps go too, for clones as well. A stamp, spawn or
+  clone plans first (`plan_records`: the inner units' ids from one id
+  map, each map named `<new vehicle id>_<role>` (numbered when taken), a
+  refusal past 40 characters (user call: refuse, never shorten), and
+  `max_maps_per_match`, `match_cell_limit`, `map_nesting_depth` over
+  the whole tree), follows stored `[x, y, map]` values to the new names
+  (`remap_map_coords`, all at once), and rebuilds each map once its
+  vehicle stands (`build_record`: voids, vars moved to the match's setting
+  names by `Match.settle_map_vars`, tiles, corpses, units, zones named
+  after the carrier by `inner_zone_base`), outermost first, inside the
+  operation's rollback. Inner maps keep their orientation under
+  `rotate=` / `flip=`. `max_maps_per_match` (100, ceiling) also bounds
+  `!map new` / `!map copy`. Transform stashes, `entity_snapshot` /
+  `summon_from` and a wreck corpse's maps in a prefab carry no maps (user
+  call, for now).
 - **Roster on several maps:** `!list` / `!state` group units by map then
   team, or team then map (`roster_map_grouping`; teams in order of first
   turn, the team a disguise shows), corpses by map (`_roster_groups`); a
@@ -3749,7 +3779,7 @@ hardcodes**.
   `_body_parts_blocked` / `_body_parts_fit`, so `nearest` finds a spot
   where the whole body fits, and a Blocked part re-raises from
   `_apply_statblock_parts`, L96, 1433). A template or clone of a map
-  carrier names the carried maps as left out until #509 (1441).
+  carrier keeps its carried maps (#509, 1441, §7.8).
 - **Facing:** `!ent face <id> <dir|cw|ccw|toward ...>`, `set_facing`,
   `face_toward` all via `set_entity_facing` (`allow_diagonal_facing`;
   re-seats region-slot riders). `facing_toward` is angle-based from the body
@@ -5545,7 +5575,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   unit or a corpse; refused beside `count=`); its parts' ids follow it.
 - **Spawn** (`Match.spawn_template`): summon_entity, saved facing restored,
   parts through `_apply_statblock_parts` (which also keeps each part's
-  stored facing); all-or-nothing.
+  stored facing), then the carried maps (`maps`, #509: the unit's id is
+  picked first so their names and limits are settled before anything
+  spawns, §7.8); all-or-nothing.
 - **Commands:** `!template save <unit> [name]` (host of the channel's match
   or admin; needs an identity), `spawn <name> <x> <y> [near=]`, `list`,
   `show <name> [path] [compact] [part=]`, `import <name> <json>` (create or
@@ -5837,9 +5869,10 @@ design is `docs/zones_prefabs_design.md` §5-§9) (908-915).
 - **Saving** (`capture_prefab`, `!prefab save <name> <x1> <y1> <x2> <y2>
   [map=] [only=units,tiles,zones,corpses] [definitions=all]`, a host of
   the channel's match or an admin): a body (parts, riders, segments) is
-  saved whole or left out with a ⚠️; a unit carrying a map is left out
-  (unsupported); a zone is clipped to the rectangle; an aura goes only
-  with its anchor; a corpse holding a wrecked map loses the map.
+  saved whole or left out with a ⚠️; a unit carrying a map is saved with
+  it (a `maps` record, §7.8 "Map roles and carried maps"); a zone is
+  clipped to the rectangle; an aura goes only with its anchor; a corpse
+  holding a wrecked map loses the map.
   Definitions (`_collect_definitions`): the tile templates, zone and status
   definitions and `!func`s (called anywhere in the saved strings) its
   contents use that the system lacks or holds differently; all of them
