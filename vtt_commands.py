@@ -1312,6 +1312,8 @@ class CommandRegistry:
                 _remember_command(mgr, ctx, name, args)
             try:
                 result = await self._run(name, args, ctx, mgr)
+                if outer and not _DRY_ACTIVE.get():
+                    await _follow_team_bindings(ctx, mgr)
             finally:
                 if outer:
                     _record_server_changes(mgr, ctx, name, args, pre_text,
@@ -1862,6 +1864,14 @@ async def _settle_after(ctx: ReplyContext, mgr: MatchManager, name: str,
                 om.surface_log(om.sync_touched_sizes())
             except VTTError as e:
                 await ctx.send(f"❌ settling sizes in `{other}`: {e}")
+    for hm in [mgr.matches[i] for i in sorted(set(touched) | (
+            {mid} if mid else set())) if i in mgr.matches]:
+        # #649: a deal_damage(hold=True) outside an action holds to the
+        # end of the command.
+        if (hm._death_hold_targets or hm._death_hold_queue) \
+                and getattr(hm, "_action_depth", 0) == 0 \
+                and hm._death_hold_all == 0:
+            hm.surface_log(hm.release_death_holds())
     if mid not in mgr.matches:
         return None
     pre_active_mid = mid
@@ -6325,10 +6335,20 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # upcoming per-team / fog-of-war views.
         label = None
         pov = None
+        follow = None
         positional = []
         for a in args[1:]:
             if a.startswith("label="):
                 label = a[len("label="):]
+            elif a.startswith("follow="):
+                # #634: follow=team moves the binding with its team's
+                # units to another match; follow=off keeps it here
+                follow = a[len("follow="):].lower()
+                if follow not in ("team", "off", "default"):
+                    return await ctx.send(
+                        "❌ `follow=` takes `team` (follow the view's team "
+                        "to another match), `off` (stay) or `default` (the "
+                        "binding_follows_team rule).")
             elif a.startswith("pov="):
                 # pov=<team> restricts this channel to a team's view;
                 # pov=omniscient (or pov=, or pov=none, the word that
@@ -6349,8 +6369,16 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             raise NotFound(f"Match '{target_mid}' not found.")
         require_target_host(ctx, m, "bind a channel to it")
         newly = m.bind_channel(ctx.channel_key, label=label, pov=pov)
+        if follow is not None:
+            meta = m.bound_channels[ctx.channel_key]
+            if follow == "default":
+                meta.pop("follow", None)
+            else:
+                meta["follow"] = follow
         mgr.set_active_for_channel(ctx.channel_key, target_mid)
         bits = []
+        if follow is not None:
+            bits.append(f"follow {follow}")
         if label is not None:
             bits.append(f"label '{label}'")
         if pov is not None:
@@ -6397,7 +6425,9 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             here = " ← here" if ch == ctx.channel_key else ""
             lab = f" — '{label}'" if label else ""
             povtag = f" [POV: {pov}]" if (pov and pov != "omniscient") else " [POV: omniscient]"
-            lines.append(f"- `{ch}`{lab}{povtag}{here}")
+            fol = (" (follows its team)" if _binding_follows(m, meta)
+                   else "")
+            lines.append(f"- `{ch}`{lab}{povtag}{fol}{here}")
         return await ctx.send("\n".join(lines))
     if sub == "hosts":
         # !match hosts [<match_id>] — show owner + co-hosts.
@@ -6889,8 +6919,13 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "match", "bind",
-    usage="!match bind [<id>] [label=<text>] [pov=<team|omniscient>]",
+    usage="!match bind [<id>] [label=<text>] [pov=<team|omniscient>] [follow=team|off|default]",
     desc=(
+        "`follow=team` (#634) moves the binding with its view's team: "
+        "once the team has no living unit left in this match and living "
+        "units in exactly one other match that links this one, the "
+        "channel is bound there with the same view (`off` stays, "
+        "`default` reads the binding_follows_team rule). "
         "Bind THIS channel to a match (defaults to the active one) and "
         "make it active here. Multiple channels can bind one match, "
         "uncapped — e.g. a host channel plus a players channel, or one "
@@ -19986,6 +20021,65 @@ class _ChannelCtx:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
+
+
+def _binding_follows(m: "Match", meta: Dict[str, Any]) -> bool:
+    """#634: whether a channel binding follows its view's team: its own
+    `follow` (team / off), else the binding_follows_team rule."""
+    if not meta.get("pov") or meta.get("pov") == "omniscient":
+        return False
+    f = meta.get("follow")
+    if f == "team":
+        return True
+    if f == "off":
+        return False
+    return bool(m.rules.get("binding_follows_team", False))
+
+
+def _team_alive_in(m: "Match", team: str) -> bool:
+    return any(e.is_alive and m.body_team(e) == team
+               for e in m.entities.values())
+
+
+async def _follow_team_bindings(ctx: ReplyContext,
+                                mgr: MatchManager) -> None:
+    """#634: after a top-level command, move each following binding whose
+    team has no living unit left in its match, and living units in exactly
+    one other match that links this one, to that match (same view and
+    label); the channel gets one line (posted there when it isn't this
+    one, as reaction windows are, R5)."""
+    moves = []
+    for m in list(mgr.matches.values()):
+        for ck, meta in list(m.bound_channels.items()):
+            if not isinstance(meta, dict) or not _binding_follows(m, meta):
+                continue
+            team = str(meta["pov"])
+            if _team_alive_in(m, team):
+                continue
+            dests = [o for o in mgr.matches.values()
+                     if o is not m and _team_alive_in(o, team)]
+            if len(dests) != 1 or not mgr.link_trusts(dests[0], m):
+                continue
+            moves.append((m, dests[0], ck, dict(meta), team))
+    for m, dest, ck, meta, team in moves:
+        if ck not in m.bound_channels:
+            continue
+        m.unbind_channel(ck)
+        dest.bind_channel(ck, label=meta.get("label"), pov=team)
+        if "follow" in meta:
+            dest.bound_channels[ck]["follow"] = meta["follow"]
+        if mgr.active_by_channel.get(ck) in (m.id, None):
+            mgr.set_active_for_channel(ck, dest.id)
+        line = (f"🧭 Team `{team}` left **{m.name}** (`{m.id}`): this "
+                f"channel now follows it in **{dest.name}** (`{dest.id}`), "
+                f"with the same view.")
+        if ck == ctx.channel_key:
+            await ctx.send(line)
+        else:
+            posts = getattr(mgr, "_window_posts", None)
+            if posts is None:
+                posts = mgr._window_posts = []
+            posts.append((ck, dest.id, line))
 
 
 async def _post_window_elsewhere(ctx: ReplyContext, mgr: MatchManager
@@ -39052,6 +39146,16 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                     + (f" 🚫 {forbid}" if forbid else "")
                 )
     await ctx.send("\n".join(lines + hidden_rows + notes))
+    offer = getattr(ctx, "offer_actions", None)
+    if callable(offer) and not disguised:
+        # #633: a button per usable action that takes no target.
+        from action import usable_actions
+        usable = set(usable_actions(m, actor_id))
+        names = sorted({a.name for acts in actions.values() for a in acts
+                        if a.target_type == "none" and a.name in usable
+                        and not _path_private(m, actor, a.full_path)})
+        if names:
+            await offer(m, actor_id, names[:25])
 
 
 def _textless_bodies(vars_: Any, at: str = "") -> List[Tuple[str, Any]]:
@@ -40230,6 +40334,10 @@ async def _run_action_dispatch_impl(
     # for the action_used_message_format line.
     tout: Dict[str, Any] = {}
     try:
+        ctx.choice_needed = None
+    except Exception:
+        pass
+    try:
         ok, fail_info = await run_action(
             action, actor_id=eff_actor_id, target=target_value,
             args=args_dict, match=m, mgr=mgr, ctx=ctx,
@@ -40258,9 +40366,17 @@ async def _run_action_dispatch_impl(
         # fail("msg") form leaves it empty).
         reason, message = fail_info
         tag = f"[{reason}] " if reason else ""
-        return await ctx.send(
-            f"❌ action `{action.name}`: {tag}{message}"
-        )
+        await ctx.send(f"❌ action `{action.name}`: {tag}{message}")
+        nc = getattr(ctx, "choice_needed", None)
+        offer = getattr(ctx, "offer_choice", None)
+        if reason == "needs_choice" and nc is not None \
+                and callable(offer) and _RUN_DEPTH.get() <= 1:
+            # #633: a menu of the options; a pick runs the command again
+            # with the answer added, as a typed command.
+            await offer(m, nc.prompt, nc.options, nc.lo, nc.hi, "action",
+                        [actor_id, requested_name] + list(tail_tokens),
+                        bool(getattr(action, "private_choice", False)))
+        return None
     m = mgr.matches.get(m.id, m)
     from action import zone_targets
     line = m.action_used_line(actor_id, action.name, zone_targets(

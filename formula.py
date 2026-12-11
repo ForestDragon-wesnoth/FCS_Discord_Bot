@@ -13366,10 +13366,17 @@ class FormulaEngine:
                     pool: Any, tags: Any, packet_tags: Any, dealer: Any,
                     source: Any, forecast: bool,
                     quiet: Any = False,
-                    message: Any = None) -> Dict[str, Any]:
+                    message: Any = None,
+                    hold: Any = False) -> Dict[str, Any]:
             import damage as _damage
             tid, _te = _resolve_entity(target, fname)
             who, src = _packet_defaults(dealer, source)
+            if not isinstance(hold, bool):
+                raise FormulaError(f"{fname}: hold= is True or False.")
+            if hold and not forecast:
+                # #649: the target's death waits for the end of the
+                # top-level action, or of the command
+                match._death_hold_targets.add(tid)
             try:
                 res = _damage.run_packet(
                     match, kind, tid, amount, pool=pool, tags=tags,
@@ -13384,10 +13391,11 @@ class FormulaEngine:
                          tags: Any = None, packet_tags: Any = None,
                          attacker: Any = _UNSET, source: Any = _UNSET,
                          quiet: Any = False,
-                         message: Any = None) -> Dict[str, Any]:
+                         message: Any = None,
+                         hold: Any = False) -> Dict[str, Any]:
             """deal_damage(target, damage, pool=None, tags=None,
             packet_tags=None, attacker=..., source=..., quiet=False,
-            message=None): run a
+            message=None, hold=False): run a
             damage packet through the match's damage steps (attacker steps,
             then defender steps) and lower each pool once. `damage` is a
             number (one component) or a list of {amount, pool, tags};
@@ -13399,10 +13407,15 @@ class FormulaEngine:
             place of the damage_message_format rule (its placeholders;
             "" = none), printed after the writes and before the hooks and
             a death, so a lethal hit reads its own line first.
+            hold=True (#649) holds the target's death to the end of the
+            top-level action (or of the command): a unit at 0 meanwhile
+            still acts and can be hit, then dies with this packet's kill
+            credit unless healed past its death condition first (an
+            action's `deaths: end` holds every death its body causes).
             Returns the damage taken per pool ({'hp': 18})."""
             return dict(_packet("damage", "deal_damage", target, damage,
                                 pool, tags, packet_tags, attacker, source,
-                                False, quiet, message)["taken"])
+                                False, quiet, message, hold)["taken"])
 
         def _heal(target: Any, healing: Any, pool: Any = None,
                   tags: Any = None, packet_tags: Any = None,

@@ -57431,3 +57431,194 @@ on the map. A 5e flat cone from the top edge of (4,4), 2 long: `2 * 2` in
 its far row and a `5` in front. The harness has no image surface, so image
 mode falls back to the same text marks. A body burst with cover, width= on
 another shape and a width that isn't above 0 are refused.
+
+SCENARIO 1468 — Deaths at the end of an action (#649): `deaths: end` holds every death the body causes until it ends (a unit at 0 still strikes back and can be hit; deaths settle in order with their kill credit, before the used line; a unit healed past its death condition lives), deal_damage(hold=True) in an action and in a command, a 2×2 target, a bad `deaths` value
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new dh DH 12 8
+!match use dh
+!ent add a Alpha 5 2 2 9
+!ent add b Beta 5 4 2 8
+!ent add c Gamma 5 6 2 7
+!ent add ogre Ogre 8 8 2 6
+!ent set_vars ogre footprint_w=2 footprint_h=2
+!ent set_var a actions.trade.target entity
+!ent set_var a actions.trade.body "deal_damage(target, 10); say(f'{target} at {entity[target].hp}, alive {exists(target)}'); deal_damage(self, 10, attacker=target)"
+!ent set_var a actions.trade.deaths end
+!action a trade b
+?? b at -5, alive True
+?? 💀 **Beta** (`b`) died (Alpha
+?? 💀 **Alpha** (`a`) died (Beta
+!assert "not exists('a') and not exists('b') and has_corpse('a') and has_corpse('b')"
+!ent revive a
+!ent revive b
+!ent hp a 5
+!ent hp b 5
+!ent set_var a actions.trade.body "deal_damage(target, 10); heal(target, 8)"
+!action a trade b
+?! died
+!assert "exists('b') and entity[b].hp == 3"
+!ent set_var a actions.trade.deaths now
+!ent set_var a actions.slam.target entity
+!ent set_var a actions.slam.body "deal_damage(target, 20, hold=True); say(f'held: {exists(target)}'); deal_damage(target, 1)"
+!action a slam ogre
+?? held: True
+?? 💀 **Ogre** (`ogre`) died (Alpha
+!assert "not exists('ogre')"
+!eval "deal_damage('c', 9, hold=True); exists('c')"
+?? = `True`
+?? 💀 **Gamma** (`c`) died
+!assert "not exists('c')"
+!ent set_var a actions.trade.deaths later
+!action info a trade
+?? deaths` is `end`
+HARNESS-ALLOWS-ERRORS
+
+Expected: Alpha's trade (deaths: end) takes Beta to -5, says Beta is still
+there, and Beta strikes back from below 0; when the body ends both die,
+Beta first (it reached 0 first) credited to Alpha, Alpha credited to
+Beta, both leaving corpses. A body that heals its target back past 0
+(-5 + 8) before it ends leaves it alive at 3 hp: a held unit can be
+healed. Without the field, deal_damage(hold=True) on the 2×2 ogre keeps
+it in play to be hit again and it dies when the
+action ends, credited to Alpha; in an `!eval` it holds to the end of the
+command. An unknown `deaths` value is named in `!action info`.
+
+SCENARIO 1469 — Bindings that follow their team (#634): `!match bind pov=<team> follow=team` moves with the team once it has no living unit left in its match and units in exactly one other match that links it (one line in the channel, posted there from another channel), a team split across two matches stays, no link stays, the binding_follows_team rule and follow=off
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new town Town 8 6
+!match new keep Keep 8 6
+!match new cave Cave 8 6
+!match use keep
+!match link town
+!match use town
+!ent add hero Hero 20 2 2 9
+!ent add elf Elf 10 5 2 8
+!ent set_vars hero footprint_w=2 footprint_h=2 team=party
+!ent set_var elf team party
+!ent add orc Orc 10 7 5 3
+!ent set_var orc team foes
+!as channel partyc
+!match use town
+!match bind pov=party follow=team
+?? follow team
+!as channel foesc
+!match use town
+!match bind pov=foes
+!as channel CLI
+!match use town
+!match channels
+?? `partyc` [POV: party] (follows its team)
+!eval "transfer_entity('hero', 'keep', 2, 2)"
+?! 🧭
+!match channels town
+?? `partyc`
+!eval "transfer_entity('elf', 'keep', 5, 2)"
+?? 📨 to `partyc`:
+?? 🧭 Team `party` left **Town** (`town`): this channel now follows it in **Keep** (`keep`), with the same view.
+!match channels keep
+?? `partyc` [POV: party] (follows its team)
+!match channels town
+?! partyc
+!as channel partyc
+!list
+?? Hero
+!as channel CLI
+!match use keep
+!eval "transfer_entity('hero', 'cave', 2, 2)"
+?? ❌ transfer_entity: `cave` doesn't accept units
+!match use cave
+!match link keep
+!match use keep
+!eval "transfer_entity('hero', 'cave', 2, 2)"
+?! 🧭
+!match channels keep
+?? `partyc`
+!eval "transfer_entity('elf', 'cave', 5, 2)"
+?? 📨 to `partyc`:
+?? now follows it in **Cave**
+!match use town
+!system set default binding_follows_team true
+!match use keep
+!match link town
+!match use town
+!eval "transfer_entity('orc', 'keep', 6, 5)"
+?? 📨 to `foesc`:
+?? now follows it in **Keep**
+!as channel foesc
+!match use keep
+!match bind pov=foes follow=off
+?? follow off
+!as channel CLI
+!match use cave
+!match link keep
+!match use keep
+!eval "transfer_entity('orc', 'cave', 6, 5)"
+?! 📨 to `foesc`
+!match channels keep
+?? `foesc` [POV: foes]
+!system unset default binding_follows_team
+!as channel partyc
+!match bind cave follow=sideways
+?? `follow=` takes
+HARNESS-ALLOWS-ERRORS
+
+Expected: the `partyc` binding (pov=party, follow=team) stays on Town
+while the elf is still there (a team split across two matches stays),
+then follows the party to Keep once the 2×2 hero and the elf have both
+gone there, with one line posted to the channel; `!list` there shows the
+party. Keep → Cave needs Cave to link Keep first. Under
+binding_follows_team the plain `foesc` binding follows the orc to Keep;
+bound again with follow=off it stays when the orc goes on to Cave. An
+unknown follow= word is refused.
+
+SCENARIO 1470 — Choice menus and action buttons (#633): a choose() with no answer refuses and offers a menu of its options (`?choose` plays a pick: the command runs again with the answer added, a two-level dialogue takes two picks), choose_number's range, `cancel`, private_choice, and `!action list` buttons for the usable actions that take no target
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new ch CH 8 6
+!match use ch
+!ent add hero Hero 20 2 2 9
+!ent add elder Elder 10 4 2 5
+!ent set_vars hero footprint_w=2 footprint_h=2
+!ent set_var hero actions.talk.target entity
+!ent set_var hero actions.talk.body "q = choose('Ask about', ['the cave', 'the war']); a = choose('Agree?', ['yes', 'no']); say(f'{q} / {a}')"
+!action hero talk elder
+?? [needs_choice]
+?? 🔽 menu: Ask about: `the cave` / `the war`
+?choose the cave
+?? 🔽 menu: Agree?: `yes` / `no`
+?choose yes
+?? the cave / yes
+?? `Hero` used action `talk` on `Elder`.
+!ent set_var hero actions.bet.target none
+!ent set_var hero actions.bet.body "n = choose_number('Stake', 1, 5); entity[self].stake = n"
+!ent set_var hero actions.bet.private_choice true
+!action hero bet
+?? 🔽 menu (private): Stake: a number from 1 to 5
+?choose 3
+!assert "entity[hero].stake == 3"
+!action hero bet
+?choose cancel
+?? (menu dropped)
+!ent set_var hero actions.wave.target none
+!ent set_var hero actions.wave.body "say('wave')"
+!ent set_var hero actions.rest.target none
+!ent set_var hero actions.rest.body "say('rest')"
+!ent set_var hero actions.rest.cooldown 2
+!action hero rest
+!action list hero
+?? ▶ buttons: `bet` / `wave`
+?choose wave
+?? wave
+?? `Hero` used action `wave`.
+!action hero talk elder "answer=the war" answer=no
+?! 🔽 menu
+?? the war / no
+
+Expected: the dialogue asks twice: the first `!action hero talk elder`
+refuses with the first question's options in a menu; the pick re-runs the
+command with `answer=the cave`, which reaches the second question and
+offers its menu; the second pick finishes it. choose_number offers its
+range; an action with private_choice true marks its menu private (on
+Discord a button only its user opens). `?choose cancel` drops a menu.
+`!action list` offers buttons for the actions that take no target and can
+be used now (talk takes a target; rest is on cooldown), and pressing one
+runs it. With the answers typed no menu is offered.

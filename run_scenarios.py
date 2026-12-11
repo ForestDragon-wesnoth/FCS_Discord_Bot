@@ -75,7 +75,7 @@ _FAILURE_MARKERS = ("Syntax error",)
 # lines. Game text may hold 💥 ("💥 Critical hit!"), so the emoji alone
 # isn't one (Y9).
 _CRASH_RE = re.compile(
-    r"💥 (?:Unexpected error|Uncaught|shlex parse error|\?file|\?pick|Usage: \?file)"
+    r"💥 (?:Unexpected error|Uncaught|shlex parse error|\?file|\?pick|\?choose|Usage: \?file)"
     r"|💥[^\n]*CRASHED")
 
 # Substrings that mark a top-level command error (a caught VTTError/FormulaError
@@ -153,6 +153,24 @@ class _Ctx:
         self.out.append(question + " (" + " / ".join(
             f"`?pick {label}`" for label, _a in choices) + " / `?pick no`)")
 
+    async def offer_choice(self, m, prompt: str, options, lo, hi,
+                           name: str, args, private: bool) -> None:
+        """#633: the choice menu Discord posts under a refusal asking for a
+        choice; `?choose <option>` on a later line runs the command again
+        with it as an answer (`?choose cancel` drops the menu)."""
+        self.choice_offer = ("choice", name, list(args), options, lo, hi)
+        what = (" / ".join(f"`{o}`" for o in options) if options is not None
+                else f"a number from {lo} to {hi}")
+        self.out.append(f"🔽 menu{' (private)' if private else ''}: "
+                        f"{prompt}: {what} (`?choose <option>` / "
+                        f"`?choose cancel`)")
+
+    async def offer_actions(self, m, eid: str, names) -> None:
+        """#633: `!action list`'s buttons for the actions that take no
+        target; `?choose <name>` presses one."""
+        self.choice_offer = ("actions", eid, list(names))
+        self.out.append("▶ buttons: " + " / ".join(f"`{n}`" for n in names))
+
 
 def _interpret_escapes(raw: str) -> str:
     """Convert the documentation escapes `\\n` and `\\t` into the real
@@ -187,7 +205,8 @@ def parse_scenarios(path: str) -> List[Tuple[int, str, List[str], "frozenset[str
         for ln in body.splitlines():
             if ln.strip().lower().startswith("expected:"):
                 break
-            if ln.startswith(("!", _TAB_PREFIX, _FILE_PREFIX, _BOARD_PREFIX, "?pick ")) \
+            if ln.startswith(("!", _TAB_PREFIX, _FILE_PREFIX, _BOARD_PREFIX, "?pick ",
+                              "?choose ")) \
                     or ln.startswith(_EXPECT_PREFIXES):
                 cmds.append(ln)
         out.append((num, title, cmds, allows))
@@ -419,6 +438,39 @@ async def _run_cmds(cmds: List[str], workspaces) -> List[Tuple[str, List[str]]]:
                 out = [f"💥 Uncaught: {type(e).__name__}: {e}"]
             transcript.append((line, out))
             previous = out
+            continue
+        if line.startswith("?choose "):
+            # #633: answer the last choice menu or press an action button,
+            # as a click would (the command runs again as typed).
+            pick = line[len("?choose "):].strip()
+            offer = getattr(ctx, "choice_offer", None)
+            ctx.choice_offer = None
+            run = None
+            if offer is None:
+                out = ["💥 ?choose: nothing was offered"]
+            elif pick.lower() == "cancel":
+                out = ["(menu dropped)"]
+            elif offer[0] == "actions":
+                if pick in offer[2]:
+                    run = ("action", [offer[1], pick])
+                    out = None
+                else:
+                    out = [f"(no such button: `{pick}`)"]
+            else:
+                run = (offer[1], list(offer[2]) + [f"answer={pick}"])
+                out = None
+            if run is None:
+                transcript.append((line, out))
+                previous = out
+                continue
+            ctx.out = []
+            try:
+                await registry.run(run[0], run[1], ctx,
+                                   workspaces.get(ctx.guild_key))
+            except Exception as e:  # noqa: BLE001
+                ctx.out.append(f"💥 Uncaught: {type(e).__name__}: {e}")
+            transcript.append((line, list(ctx.out)))
+            previous = list(ctx.out)
             continue
         if line.startswith("?pick "):
             # W20: answer the last "did you mean" offer, as a click would.

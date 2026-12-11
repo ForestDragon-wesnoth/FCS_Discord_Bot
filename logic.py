@@ -3288,6 +3288,23 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "(euclidean)."
         ),
     },
+    "binding_follows_team": {
+        "default": False,
+        "schema": {"type": "bool"},
+        "desc": (
+            "#634: whether a channel bound to a team's view (`!match bind "
+            "pov=<team>`) follows its team to another match. On, after each "
+            "command, a binding whose team has no living unit left in its "
+            "match, and living units in exactly one other match of the "
+            "server that links this one (`!match link`, its hosts' "
+            "consent), moves there with the same view, with one line in "
+            "the channel. Off (default), only bindings made with "
+            "`follow=team` follow; `follow=off` on a binding keeps it "
+            "where it is under the rule. A team split across two matches "
+            "stays (the host decides). Read on the match the binding is "
+            "on."
+        ),
+    },
     "area_cover_unit": {
         "default": "percent",
         "schema": {"type": "enum", "choices": ["percent", "fraction"]},
@@ -18260,6 +18277,16 @@ class Match:
     _death_check_deferred_ids: Set[str] = field(
         default_factory=set, repr=False, compare=False
     )
+    # #649: deaths held to the end of an action (`deaths: end` opens a
+    # scope over every unit, deal_damage(hold=True) holds its target to the
+    # end of the top-level action or the command). The queue keeps each
+    # unit that reached its death condition meanwhile, in that order, with
+    # its kill credit. Runtime; kept across a rollback.
+    _death_hold_all: int = field(default=0, repr=False, compare=False)
+    _death_hold_targets: Set[str] = field(
+        default_factory=set, repr=False, compare=False)
+    _death_hold_queue: Dict[str, Any] = field(
+        default_factory=dict, repr=False, compare=False)
     # Maps `delete_map` is deleting right now: a map vehicle dying on one
     # doesn't eject its occupants onto it. Not serialized.
     _deleting_maps: Set[str] = field(
@@ -35569,6 +35596,8 @@ class Match:
         if fast is not None:
             if not fast:
                 return []
+            if self.death_held(entity_id):
+                return self._hold_death(entity_id)
             return self._process_death(entity_id)
         from formula import FormulaEngine, EvalCtx, FormulaError
         engine = FormulaEngine(self)
@@ -35583,7 +35612,49 @@ class Match:
             return []
         if not verdict:
             return []
+        if self.death_held(entity_id):
+            return self._hold_death(entity_id)
         return self._process_death(entity_id)
+
+    # ---- #649: deaths held to the end of an action -------------------
+    def death_held(self, eid: str) -> bool:
+        """Whether a death of `eid` waits now: inside an action with
+        `deaths: end`, or after a deal_damage(hold=True) on it."""
+        return self._death_hold_all > 0 or eid in self._death_hold_targets
+
+    def _hold_death(self, eid: str) -> List[str]:
+        """Record that `eid` reached its death condition while held, with
+        the credit of what brought it there (the first time only)."""
+        if eid not in self._death_hold_queue:
+            killer, source = self.kill_credit(eid)
+            self._death_hold_queue[eid] = (
+                (self.id, eid, killer, source) if killer or source else None)
+        return []
+
+    def settle_held_deaths(self) -> List[str]:
+        """Run the held death checks no scope holds any more, in the order
+        the units reached their death condition, each with its kill credit;
+        a unit healed past it since lives (the check reads it again)."""
+        log: List[str] = []
+        for eid in list(self._death_hold_queue):
+            if self.death_held(eid) or eid not in self._death_hold_queue:
+                continue
+            credit = self._death_hold_queue.pop(eid)
+            if eid not in self.entities:
+                continue
+            token = PACKET_KILLER.set(credit) if credit is not None else None
+            try:
+                log.extend(self.check_death(eid))
+            finally:
+                if token is not None:
+                    PACKET_KILLER.reset(token)
+        return log
+
+    def release_death_holds(self) -> List[str]:
+        """End the holds deal_damage(hold=True) set (at the end of the
+        top-level action or of the command) and settle what they held."""
+        self._death_hold_targets.clear()
+        return self.settle_held_deaths()
 
     def statuses_sourced_by(self, src: str) -> List[Tuple[str, str]]:
         """(unit, status) of every status a unit of the match holds that
@@ -36269,6 +36340,10 @@ class Match:
         elif eid in self._death_check_deferred_ids:
             out.append("Its death check is deferred to the end of the write "
                        "under way.")
+        elif eid in self._death_hold_queue:
+            out.append("It reached its death condition while its death was "
+                       "held (#649: `deaths: end` or deal_damage(hold=True)); "
+                       "it dies when the hold ends, unless healed past it.")
         out.append(f"On death it leaves: {self._effective_death_result(e)} "
                    f"(death_result / `__death_result`).")
         return out
