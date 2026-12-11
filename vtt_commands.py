@@ -4,12 +4,12 @@ from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
 from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec
 from logic import held_arrivals as logic_held_arrivals, ID_RE
-from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX
+from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
 from storage import storage_of, valid_id, fmt_bytes, server_label_file
-from prefab import capture_prefab, check_prefab, check_prefab_name, stamp_prefab, system_allows, Turn, PREFAB_KINDS
+from prefab import capture_prefab, check_prefab, check_prefab_name, stamp_prefab, system_allows, Turn, PREFAB_KINDS, map_levels, carried_maps_lines
 
 #used for Gamesystem-related commands
 from logic import (
@@ -9579,7 +9579,8 @@ def _prefab_ref_note(mgr: MatchManager, name: str) -> List[str]:
     (after it is renamed or deleted, their stamps fail until it's back)."""
     refs = sorted(n for n, pf in (getattr(mgr, "prefabs", {}) or {}).items()
                   if any(name in template_refs_of({"vars": u.get("vars")})
-                         for u in pf.get("units") or []))
+                         for lv in map_levels(pf)
+                         for u in lv.get("units") or []))
     if not refs:
         return []
     return [f"⚠️ Prefab(s) {', '.join(f'`{r}`' for r in refs)} hold units "
@@ -9666,6 +9667,11 @@ def _rewrite_template_refs(tpl: Dict[str, Any], fn) -> Dict[str, Any]:
     for p in (parts.values() if isinstance(parts, dict) else parts or []):
         if isinstance(p, dict) and "vars" in p:
             p["vars"] = _rewrite_refs(p["vars"], fn)
+    # The units on the maps it carries (#509).
+    for lv in map_levels(out)[1:]:
+        for u in lv.get("units") or []:
+            if isinstance(u, dict) and "vars" in u:
+                u["vars"] = _rewrite_refs(u["vars"], fn)
     return out
 
 
@@ -10021,19 +10027,6 @@ def _no_turn_order_text(ctx: ReplyContext, m: Match) -> str:
             f"add {init_var} <n>`) starts every new unit with one.")
 
 
-def _carried_maps_note(m: Match, eid: str, what: str) -> Optional[str]:
-    """W31: until #509 a template save or clone leaves the maps a body
-    carries out; say so, naming them, as `!prefab save` does."""
-    names: List[str] = []
-    for uid in [eid] + [u.id for u in m.entity_part_subtree(eid)]:
-        names += [mp.name for mp in m.maps_carried_by(uid)]
-    if not names:
-        return None
-    return (f"{what} leaves out the map(s) `{eid}` carries ("
-            + ", ".join(f"`{n}`" for n in names)
-            + "): carried maps aren't copied yet.")
-
-
 def _clone_spot(m: Match, src: Entity, mp: "Map",
                 near: Optional[int]) -> Optional[Tuple[int, int]]:
     """Where `!ent clone` without coordinates puts a copy of `src` (#590):
@@ -10344,6 +10337,10 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if tpl.get(TEMPLATE_NOTES_KEY):
                 label += "\n📝 " + str(tpl[TEMPLATE_NOTES_KEY]).replace(
                     "\n", "\n   ")
+            if isinstance(tpl.get("maps"), list) and tpl["maps"]:
+                # Its carried maps (#509), one line each, nested indented.
+                label += "\nCarried maps (rebuilt as `<new id>_<role>`):\n" \
+                    + "\n".join(carried_maps_lines(tpl["maps"]))
         return await ctx.send("\n".join(_template_read_note(reader)
                                         + [label] + out))
 
@@ -10351,9 +10348,16 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "template", "save"):
             return
         usage = ("!template save <unit> [name] [path=<var.path>] "
-                 "[folder=<folder>]")
-        words, opts = _template_options(args, 1, usage,
-                                        allowed=("path", "folder"))
+                 "[folder=<folder>] [save_entities_inside=<on|off>]")
+        words, opts = _template_options(
+            args, 1, usage,
+            allowed=("path", "folder", "save_entities_inside"))
+        inside: Optional[bool] = None
+        if "save_entities_inside" in opts:
+            v = opts["save_entities_inside"].lower()
+            if v not in ("on", "off", "true", "false", "yes", "no"):
+                raise VTTError("save_entities_inside= takes on or off.")
+            inside = v in ("on", "true", "yes")
         folder = _folder_opt(opts)
         if not words:
             raise VTTError(f"Which unit? Usage: `{usage}`.")
@@ -10368,7 +10372,12 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if e is None:
             raise NotFound(f"Entity '{words[0]}' not found.")
         notes: List[str] = []
+        carried_lines: List[str] = []
         path = opts.get("path")
+        if path is not None and inside is not None:
+            raise VTTError("save_entities_inside= is for an entity template "
+                           "(the maps a unit carries); a partial (path=) "
+                           "holds vars only.")
         if path is not None:
             default = e.id if path in ("", ".") else path.split(".")[-1]
             name = check_template_name(words[1] if len(words) > 1 else default)
@@ -10389,10 +10398,11 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                         data[k] = copy.deepcopy(old[k])
         else:
             name = check_template_name(words[1] if len(words) > 1 else e.id)
-            data = m.capture_template(e, notes=notes)
-            carried = _carried_maps_note(m, e.id, "The template")
-            if carried:
-                notes.append(carried)
+            data = m.capture_template(e, notes=notes, entities_inside=inside)
+            if data.get("maps"):
+                carried_lines = (["Carried maps saved with it (rebuilt at "
+                                  "each spawn as `<new id>_<role>`):"]
+                                 + carried_maps_lines(data["maps"]))
             old = mgr.templates.get(name)
             if isinstance(old, dict) and not _is_partial(old):
                 # A re-save keeps what a spawn of it takes and runs (#627).
@@ -10432,7 +10442,8 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                    + (f" with {len(parts)} body part(s)" if parts else "")
                    + f". `!template spawn {name} <x> <y>` makes `{name}`, "
                      f"`{name}2`, ...")
-        return await ctx.send("\n".join([msg] + [f"⚠️ {n}" for n in notes]
+        return await ctx.send("\n".join([msg] + carried_lines
+                                        + [f"⚠️ {n}" for n in notes]
                                         + more))
 
     if sub == "import":
@@ -11068,9 +11079,11 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 return (f"`{i}` (died on arrival)" if m.find_corpse(i)
                         else f"`{i}` (gone on arrival)")
             spots = ", ".join(spot(i) for i in ids)
+            built = [mp.name for i in ids for mp in m.maps_inside(i)]
             return await ctx.send("\n".join(
                 [f"✨ Spawned {count} from template `{name}`"
-                 f"{_on_map(m, smp)}: {spots}{ran}."] + log))
+                 f"{_on_map(m, smp)}: {spots}{ran}."]
+                + ([_built_maps_line(m, built)] if built else []) + log))
         new_id = ids[0]
         e = m.entities.get(new_id)
         where = (f" at ({e.x},{e.y}){_on_map(m, smp)}" if e is not None
@@ -11079,6 +11092,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         lines = [f"✨ Spawned `{new_id}` from template `{name}`{where}"
                  + (f" with {len(parts)} body part(s)" if parts else "")
                  + f"{ran}."]
+        built = [mp.name for mp in m.maps_inside(new_id)]
+        if built:
+            lines.append(_built_maps_line(m, built))
         lines += [str(x) for x in log]
         return await ctx.send("\n".join(lines))
 
@@ -11339,9 +11355,13 @@ def _outermost_marked(m: Match, e: Entity) -> List[Tuple[str, Dict[str, Any]]]:
 
 
 for _subs, _usage, _desc in (
-        (("save",), "!template save <unit> [name] [path=<var.path>] [folder=<folder>]",
+        (("save",), "!template save <unit> [name] [path=<var.path>] [folder=<folder>] [save_entities_inside=<on|off>]",
          "Save a unit (and its body parts) as an entity template; the name "
-         "defaults to the unit's id. With path=, save that container "
+         "defaults to the unit's id. The maps it carries (#509) are saved "
+         "with it and rebuilt at each spawn as `<new id>_<role>`; "
+         "save_entities_inside= (default the template_save_entities_inside "
+         "rule, on) says whether the units, corpses and maps on them go "
+         "too. With path=, save that container "
          "(`inventory.axe`, or `.` for all its vars) as a PARTIAL template, "
          "named after its last key by default. Needs a host of this channel's "
          "match. Saving over an existing template replaces it (its saver or "
@@ -11574,13 +11594,25 @@ def _store_prefab(ctx: ReplyContext, mgr: MatchManager, name: str,
     return ("Replaced" if old is not None else "Saved"), notes
 
 
+def _built_maps_line(m: Match, names: List[str]) -> str:
+    """The reply line naming the carried maps a stamp or spawn rebuilt
+    (#509), each with its role and carrier."""
+    bits = []
+    for n in names:
+        mp = m.maps.get(n)
+        if mp is not None:
+            bits.append(f"`{n}` (`{mp.role}` of `{mp.vehicle}`)")
+    return "Carried maps rebuilt: " + ", ".join(bits) + "."
+
+
 def _prefab_summary(name: str, pf: Dict[str, Any]) -> str:
     roots = [u for u in pf.get("units") or []
              if not u.get("part_of") and not u.get("mounted_on")]
     bits = [f"{pf.get('width')}x{pf.get('height')}"]
     for n, word in ((len(roots), "unit"), (len(pf.get("tiles") or []), "tile"),
                     (len(pf.get("zones") or {}), "zone"),
-                    (len(pf.get("corpses") or []), "corpse")):
+                    (len(pf.get("corpses") or []), "corpse"),
+                    (len(map_levels(pf)) - 1, "carried map")):
         if n:
             bits.append(f"{n} {word}{'s' if n != 1 else ''}")
     bits.append(f"system `{pf.get('system')}`"
@@ -11781,6 +11813,9 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                   for n in sorted(defs[lib])]
         if dnames:
             lines.append("Carries: " + ", ".join(dnames))
+        if pf.get("maps"):
+            lines += ["Carried maps (rebuilt as `<carrier id>_<role>` "
+                      "when stamped):"] + carried_maps_lines(pf["maps"])
         if res["notes"]:
             lines += res["notes"]
         mid = mgr.get_active_for_channel(ctx.channel_key)
@@ -11790,11 +11825,13 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         hook = getattr(ctx, "post_scene_image", None)
         if image and hook is not None:
             await ctx.send("\n".join(lines))
-            reply = await hook(sc, None, legend=True, mp=sc.get_map())
+            reply = await hook(sc, None, legend=True,
+                               mp=next(iter(sc.maps.values())))
             return await ctx.send(reply) if reply else None
         # A surface that windows maps (Discord) shows a large prefab's text
         # through the viewport too: a 500x500 one posted 9 messages.
-        smp = sc.get_map()
+        # The rectangle: carried maps (#509) come after it.
+        smp = next(iter(sc.maps.values()))
         viewport = sc.resolve_viewport(
             ctx.channel_key, enabled=_viewport_enabled(ctx, sc), mp=smp)
         if viewport:
@@ -11895,6 +11932,8 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if res["renamed"]:
             lines.append("Zone names taken here, so renamed: " + ", ".join(
                 f"`{a}` → `{b}`" for a, b in res["renamed"].items()) + ".")
+        if res.get("maps"):
+            lines.append(_built_maps_line(m, res["maps"]))
         return await ctx.send("\n".join(lines + res["notes"] + res["log"]))
 
     if sub == "import":
@@ -18324,6 +18363,15 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # midway. Roll the match back then, or the clones (and parts) made
         # so far stayed on the board beside the ❌.
         from action import _rollback_match
+        # The maps the source carries (#509), saved once and rebuilt for
+        # every copy (`<copy id>_<role>`), with the units on them per
+        # template_save_entities_inside.
+        carried_notes: List[str] = []
+        tok = _SAVING_TO_LIBRARY.set(True)
+        try:
+            carried_recs = m.carried_map_records(src, None, carried_notes)
+        finally:
+            _SAVING_TO_LIBRARY.reset(tok)
         pre_clone = m.to_dict(include_history=False)
         placed_plan: List[Tuple[str, int, int]] = []
         try:
@@ -18366,10 +18414,30 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                             nid = f"{nid}_{j}"
                         idmap[oid] = nid
                         taken.add(nid)
+                    form: Dict[str, Any] = {}
+                    map_plan: List[Any] = []
+                    map_ids: Dict[str, str] = {}
+                    if carried_recs:
+                        form = {"maps": copy.deepcopy(carried_recs)}
+                        map_plan, map_ids = m._plan_carried_maps(
+                            form, cid, cmap, f"Clone `{cid}`",
+                            f"clone `{cid}`", "the copy a shorter id",
+                            reserved_ids=set(idmap.values()))
+                        m.check_unit_room(
+                            len(order) + sum(len(r.get("units") or [])
+                                             for r, _n in map_plan),
+                            f"clone `{cid}`")
+                    map_names = {r.get("name"): n for r, n in map_plan}
                     for oid in order:
                         oe = m.entities[oid]
                         payload = oe.to_dict()
                         payload["id"] = idmap[oid]
+                        if map_names:
+                            # Stored [x, y, map] values naming a carried
+                            # map follow its copy (#509).
+                            remap_map_coords(payload.get("vars"), map_names)
+                            remap_map_coords(payload.get("status"),
+                                             map_names)
                         # Strip / remap relational fields.
                         payload.pop("mounted_on", None)
                         payload.pop("mount_slot", None)
@@ -18397,6 +18465,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                             # (#556): its located parts follow it.
                             x, y = clone.x, clone.y
                     m._restamp_parts_for(idmap[src_id])
+                    if map_plan and cid in m.entities:
+                        logs.extend(m._build_carried_maps(form, map_plan,
+                                                          map_ids))
         except VTTError as ex:
             _rollback_match(m, mgr, pre_clone)
             return await ctx.send(f"❌ {ex} — nothing was cloned.")
@@ -18412,9 +18483,12 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             placed = ", ".join(f"`{cid}`@({x},{y})" for cid, x, y in plan)
             msg = (f"Cloned `{src_id}` → {len(plan)} copies"
                    f"{_on_map(m, cmap)}: {placed}.")
-        carried = _carried_maps_note(m, src_id, "The clone")
-        if carried:
-            msg += "\n⚠️ " + carried
+        built = [mp.name for c, _x, _y in plan
+                 for mp in m.maps_inside(c)]
+        if built:
+            msg += "\n" + _built_maps_line(m, built)
+        if carried_notes:
+            msg += "\n" + "\n".join(carried_notes)
         if logs:
             msg += "\n" + "\n".join(logs)
         return await ctx.send(msg)
@@ -21716,16 +21790,20 @@ for _sub, _usage in (
         ("copy", "!map copy <map> <new_map>"),
         ("use", "!map use [<map> | clear]"),
         ("var", "!map var <set <path> <value> | get <path> | unset <path> | list> [map=<map>]"),
-        ("attach", "!map attach <map> <eid>"),
+        ("attach", "!map attach <map> <eid> [as=<role>]"),
         ("detach", "!map detach <map>"),
         ("void", _VOID_USAGE),
         ("shape", "!map shape <map> <mask ...>")):
     registry.annotate_sub("map", _sub, usage=_usage)
 # Nested maps: the help a host reads, with the composed boarding pattern.
 registry.annotate_sub(
-    "map", "attach", usage="!map attach <map> <eid>",
+    "map", "attach", usage="!map attach <map> <eid> [as=<role>]",
     desc="Make a unit carry a map (a map vehicle: a ship's decks, a "
-         "building's interior; a unit may carry several). The map moves "
+         "building's interior; a unit may carry several). `as=<role>` "
+         "(#509) names the map's role on the unit (`deck`, `hold`), default "
+         "the map's name less the unit's `<id>_` prefix; a template or "
+         "prefab rebuilds the map as `<new unit id>_<role>`, and "
+         "`inner_map(eid, role)` finds it on any copy. The map moves "
          "with it (on_map_vehicle_moved fires for its units), its units are "
          "ejected beside it when it leaves, and its death follows "
          "map_vehicle_death_map. Boarding is yours to compose: give units a "
@@ -21862,7 +21940,8 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
             # note never reveals a hidden unit.
             if mp.vehicle and mp.vehicle in m.entities \
                     and not _pov_hides(m, pov, mp.vehicle):
-                bits.append(f"carried by `{mp.vehicle}`")
+                bits.append(f"carried by `{mp.vehicle}`"
+                            + (f" as `{mp.role}`" if mp.role else ""))
             if m.fog_on(mp):
                 bits.append("fog")
                 if view is None and m.map_unseen_mode(mp) != "show":
@@ -21903,14 +21982,21 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
                 + ", ".join(f"`{a}` → `{b}`" for a, b in renamed.items()) + "."
         return await ctx.send(msg)
     if sub == "attach":
-        _check_tail(args, 3, (), "!map attach <map> <eid>")
-        if len(args) < 3:
-            raise VTTError("Usage: `!map attach <map> <eid>`.")
-        mp = m.attach_map(args[1], _resolve_eid(m, args[2]))
+        role = None
+        rest = []
+        for a in args:
+            if a.lower().startswith("as="):
+                role = a[3:]
+            else:
+                rest.append(a)
+        _check_tail(rest, 3, (), "!map attach <map> <eid> [as=<role>]")
+        if len(rest) < 3:
+            raise VTTError("Usage: `!map attach <map> <eid> [as=<role>]`.")
+        mp = m.attach_map(rest[1], _resolve_eid(m, rest[2]), role=role)
         return await ctx.send(
-            f"Map `{mp.name}` is now carried by `{args[2]}` (a map vehicle): "
-            f"it moves with it, and its units are ejected when it dies or "
-            f"leaves (map_vehicle_death_map).")
+            f"Map `{mp.name}` is now carried by `{rest[2]}` as `{mp.role}` "
+            f"(a map vehicle): it moves with it, and its units are ejected "
+            f"when it dies or leaves (map_vehicle_death_map).")
     if sub == "detach":
         _check_tail(args, 2, (), "!map detach <map>")
         if len(args) < 2:

@@ -4357,6 +4357,19 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "owner's ceiling (`!owner ceiling`, default 4000000)."
         ),
     },
+    "max_maps_per_match": {
+        "default": 100,
+        "schema": {"type": "int", "min": 1, "max": 1000, "ceiling": True},
+        "desc": (
+            "#509 / #615: the most maps a match may hold. `!map new` (and "
+            "`from=<prefab>`), `!map copy`, a template spawn or clone that "
+            "rebuilds carried maps and a prefab stamp carrying maps are "
+            "refused past it, a spawn or stamp counting every map it would "
+            "add before it adds any. Lowering it keeps the maps a match "
+            "already has. Capped by the bot owner's ceiling (`!owner "
+            "ceiling`, default 1000)."
+        ),
+    },
     "map_vehicle_death_map": {
         "default": "destroy",
         "schema": {"type": "enum", "choices": ["destroy", "wreck"]},
@@ -5561,6 +5574,20 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "`delete` removes the entity outright (no corpse left). "
             "Per-entity override: set `__death_result` in the "
             "entity's vars."
+        ),
+    },
+    "template_save_entities_inside": {
+        "default": True,
+        "schema": {"type": "bool"},
+        "desc": (
+            "#509: whether `!template save` of a unit carrying maps (and "
+            "`!ent clone` of one) keeps the units standing on those maps, "
+            "the corpses lying there and the maps those units carry in "
+            "turn. On (default): the whole ship, crew and all; off: the "
+            "maps' terrain alone (size, voids, tiles, zones, map vars). "
+            "`!template save ... save_entities_inside=on|off` decides for "
+            "one save. Either way a spawn rebuilds each map as `<new unit "
+            "id>_<role>`, with the units' ids kept when free, else numbered."
         ),
     },
     "template_pinning": {
@@ -9573,6 +9600,16 @@ MAP_RESERVED_NAMES = frozenset({
     "remove", "del", "drop", "rm",
     "copy", "use", "var", "fog", "unseen", "attach", "detach", "void",
     "shape", "raycast", "random", "ground"})
+
+
+def map_role_for(map_name: str, eid: str) -> str:
+    """#509: the role a map carried by unit `eid` gets by default: its name
+    less the unit's `<id>_` prefix (`galleon_deck` on `galleon` -> `deck`),
+    else its whole name."""
+    pre = f"{eid}_"
+    if map_name.startswith(pre) and len(map_name) > len(pre):
+        return map_name[len(pre):]
+    return map_name
 
 
 def check_map_name(name: Any) -> None:
@@ -15635,6 +15672,28 @@ def _rename_map_coords(value: Any, old: str, new: str) -> int:
     return n
 
 
+def remap_map_coords(value: Any, names: Dict[str, str]) -> int:
+    """Rewrite every stored [x, y, map] coordinate inside `value` whose map
+    is a key of `names` to [x, y, names[map]], in place, all at once (a
+    rebuilt carried map, #509: `ship_deck` -> `ship2_deck` while
+    `ship2_deck` -> `ship3_deck` in the same stamp). Returns how many it
+    rewrote."""
+    n = 0
+    if isinstance(value, dict):
+        for v in value.values():
+            n += remap_map_coords(v, names)
+    elif isinstance(value, list):
+        if (len(value) == 3 and isinstance(value[2], str)
+                and value[2] in names
+                and all(isinstance(c, int) and not isinstance(c, bool)
+                        for c in value[:2])):
+            value[2] = names[value[2]]
+            return 1
+        for v in value:
+            n += remap_map_coords(v, names)
+    return n
+
+
 # -------------------------
 # Map
 # -------------------------
@@ -16030,6 +16089,10 @@ class Map:
     # The unit carrying this map (nested maps, `!map attach`): its map
     # vehicle. None for a map of its own.
     vehicle: Optional[str] = None
+    # Its role on that vehicle (#509: `deck`, `hold`), set at attach; a map
+    # rebuilt from a template or prefab is named `<vehicle id>_<role>`, and
+    # inner_map(eid, role) finds it on any copy. None while uncarried.
+    role: Optional[str] = None
     # Void cells: cells of the width x height rectangle that don't exist
     # (`!map void`, `!map shape`), so a map can take any shape. in_bounds
     # answers False for them, so placement, moves, footprints, tile and
@@ -16971,6 +17034,7 @@ class Map:
             "vars": jcopy(self.vars),
             "var_names": dict(self.var_names),
             "vehicle": self.vehicle,
+            **({"role": self.role} if self.role else {}),
             "tiles": self.ser_tiles(),
             "zones": self.ser_zones(),
             "corpses": self.ser_corpses(),
@@ -16993,6 +17057,11 @@ class Map:
         mp.vars = jcopy(raw_vars) if isinstance(raw_vars, dict) else {}
         veh = d.get("vehicle")
         mp.vehicle = veh if isinstance(veh, str) and veh else None
+        role = d.get("role")
+        # A wreck (map_vehicle_death_map wreck) keeps its role for the
+        # revive that re-attaches it.
+        mp.role = (role if isinstance(role, str) and ID_RE.fullmatch(role)
+                   else None)
         raw_vn = d.get("var_names")
         mp.var_names = {str(k): str(v) for k, v in raw_vn.items()
                         if k in MAP_VAR_NAME_RULES and isinstance(v, str)
@@ -20359,6 +20428,28 @@ class Match:
                     rule, RULES_REGISTRY[rule]["default"]))
         return notes
 
+    def settle_map_vars(self, mp: "Map") -> List[str]:
+        """A map rebuilt from saved data (#509: a carried map of a prefab or
+        template): its setting vars move from the names it was saved under
+        (`mp.var_names`) to the names this match's rules give, as
+        sync_map_var_names moves them, then the default_map_vars it lacks
+        are filled."""
+        notes: List[str] = []
+        keep_existing = str(self.rules.get("var_name_collision",
+                                           "tracked")) == "existing"
+        for old, new in self._map_var_moves(mp, self.rules):
+            val = mp.vars.pop(old)
+            if new in mp.vars and keep_existing:
+                notes.append(f"map `{mp.name}`: kept `{new}`, dropped "
+                             f"`{old}`.")
+                continue
+            mp.vars[new] = val
+        for rule in MAP_VAR_NAME_RULES:
+            mp.var_names[rule] = str(self.rules.get(
+                rule, RULES_REGISTRY[rule]["default"]))
+        fill_default_vars(mp.vars, self.rules.get("default_map_vars"))
+        return notes
+
     # ---- map lifecycle -----------------------------------------------------
     def cells_total(self, skip: Optional[str] = None) -> int:
         """Summed area of every map (bar `skip`)."""
@@ -20380,7 +20471,20 @@ class Match:
                 f"over the match_cell_limit of {cap} (now "
                 f"{self.cells_total()}).")
 
-    def add_map(self, name: str, width: int, height: int) -> "Map":
+    def check_map_count(self, extra: int, where: str) -> None:
+        """Refuse when `extra` more maps would pass max_maps_per_match."""
+        try:
+            cap = int(self.rules.get("max_maps_per_match", 100))
+        except (TypeError, ValueError):
+            cap = 100
+        if len(self.maps) + extra > cap:
+            raise VTTError(
+                f"{where}: the match would hold {len(self.maps) + extra} "
+                f"maps, past the max_maps_per_match limit of {cap} (now "
+                f"{len(self.maps)}).")
+
+    def add_map(self, name: str, width: int, height: int,
+                where: str = "!map new") -> "Map":
         """A new empty map, after every existing one."""
         check_map_name(name)
         if name in self.maps:
@@ -20389,8 +20493,9 @@ class Match:
             if not isinstance(v, int) or isinstance(v, bool) or v < 1:
                 raise VTTError("A map's width and height must be whole "
                                "numbers of at least 1.")
-        check_grid_dimensions(width, height, self.rules, "!map new")
-        self.check_cell_limit(width * height, "!map new")
+        check_grid_dimensions(width, height, self.rules, where)
+        self.check_map_count(1, where)
+        self.check_cell_limit(width * height, where)
         mp = Map(name, width, height)
         self.fill_default_map_vars(mp)
         self.maps[name] = mp
@@ -20560,10 +20665,12 @@ class Match:
         check_map_name(new)
         if new in self.maps:
             raise DuplicateId(f"This match already has a map `{new}`.")
+        self.check_map_count(1, "!map copy")
         self.check_cell_limit(src.grid_width * src.grid_height, "!map copy")
         mp = Map.from_dict(new, src.to_dict())
         mp.explored, mp.fog_reveals = {}, {}
         mp.vehicle = None
+        mp.role = None
         mp.corpses = {}
         renamed: Dict[str, str] = {}
         zones: Dict[str, Dict[str, Any]] = {}
@@ -21166,11 +21273,19 @@ class Match:
                     f"`{dest.name}`, past the map_nesting_depth limit of "
                     f"{cap} (`!owner ceiling`).")
 
-    def attach_map(self, name: str, eid: str) -> "Map":
+    def attach_map(self, name: str, eid: str,
+                   role: Optional[str] = None) -> "Map":
         """Make unit `eid` carry map `name` (its map vehicle). Refuses a
         body part, a map another unit carries, a unit standing on the map
-        or inside it, and nesting past the map_nesting_depth owner limit."""
+        or inside it, and nesting past the map_nesting_depth owner limit.
+        `role` (#509) names the map on its vehicle; default the map's name
+        less the unit's `<id>_` prefix. Two maps of one vehicle can't share
+        a role."""
         mp = self.get_map(name)
+        role = map_role_for(name, eid) if role is None else role
+        if not isinstance(role, str) or not ID_RE.fullmatch(role):
+            raise VTTError(f"A map role uses letters, digits, `_` and `-` "
+                           f"only; `{role}` can't be one.")
         e = self.entities.get(eid)
         if e is None:
             raise NotFound(f"Entity '{eid}' not found.")
@@ -21197,16 +21312,30 @@ class Match:
                 f"Attaching map `{name}` to `{eid}` would nest maps {depth} "
                 f"deep, past the map_nesting_depth limit of {cap} "
                 f"(`!owner ceiling`).")
+        for other in self.maps_carried_by(eid):
+            if other is not mp and other.role == role:
+                raise VTTError(
+                    f"`{eid}` already carries map `{other.name}` as "
+                    f"`{role}`; give this one another role (`as=<role>`).")
         mp.vehicle = eid
+        mp.role = role
         return mp
 
     def detach_map(self, name: str) -> "Map":
-        """Make map `name` a map of its own again."""
+        """Make map `name` a map of its own again (its role goes too)."""
         mp = self.get_map(name)
         if not mp.vehicle:
             raise VTTError(f"Map `{name}` isn't carried by any unit.")
         mp.vehicle = None
+        mp.role = None
         return mp
+
+    def inner_map(self, eid: str, role: str) -> Optional["Map"]:
+        """The map unit `eid` carries as `role` (#509), or None."""
+        for mp in self.maps_carried_by(eid):
+            if mp.role == role:
+                return mp
+        return None
 
     def _turn_sorted(self, units: List["Entity"]) -> List["Entity"]:
         """`units` in turn order, then the rest by id."""
@@ -21271,6 +21400,7 @@ class Match:
                                         (e.x, e.y, w, h), e.id)
         for mp in maps:
             mp.vehicle = None
+            mp.role = None
         return log
 
     def _run_map_vehicle_program(self, src: str, target: Optional[str],
@@ -34253,7 +34383,9 @@ class Match:
     # ---- saved entity templates (the server's library; see MatchManager) ----
     def capture_template(self, e: "Entity", saved_by: Optional[str] = None,
                          saved_by_name: Optional[str] = None,
-                         notes: Optional[List[str]] = None) -> Dict[str, Any]:
+                         notes: Optional[List[str]] = None,
+                         entities_inside: Optional[bool] = None
+                         ) -> Dict[str, Any]:
         """A unit as a server template: its JSON (Entity.to_dict) minus its
         identity — no id, position or mount link — with its whole body-part
         subtree under `parts`. Part positions are stored relative to the
@@ -34262,14 +34394,61 @@ class Match:
         template holds no unit id. Part ids are stored as TEMPLATE_ROOT +
         their own name (`dragon_head` of `dragon` -> `@root_head`, `torso` ->
         `@root_torso`), so a spawned `dragon2` gets `dragon2_head` and
-        `dragon2_torso`."""
+        `dragon2_torso`. The maps the unit carries (#509) go under `maps`
+        (carried_map_records), with the units on them per
+        `entities_inside` (default the template_save_entities_inside
+        rule)."""
         if e.part_of:
             raise VTTError(f"`{e.id}` is a body part — save its parent instead.")
         token = _SAVING_TO_LIBRARY.set(True)
         try:
-            return self._capture_template(e, saved_by, saved_by_name, notes)
+            d = self._capture_template(e, saved_by, saved_by_name, notes)
+            recs = self.carried_map_records(e, entities_inside, notes)
+            if recs:
+                d["maps"] = recs
+            return d
         finally:
             _SAVING_TO_LIBRARY.reset(token)
+
+    def carried_map_records(self, e: "Entity",
+                            entities_inside: Optional[bool] = None,
+                            notes: Optional[List[str]] = None
+                            ) -> List[Dict[str, Any]]:
+        """The maps unit `e` carries as prefab-shaped records (#509), its
+        own id read as TEMPLATE_ROOT (the vehicle of each, the owner of a
+        zone on them): the units, corpses and nested maps on them when
+        `entities_inside` (default the template_save_entities_inside
+        rule), else the terrain alone. Run under _SAVING_TO_LIBRARY."""
+        from prefab import capture_map_record, map_levels, PREFAB_KINDS
+        carried = self.maps_carried_by(e.id)
+        if not carried:
+            return []
+        if entities_inside is None:
+            entities_inside = bool(self.rules.get(
+                "template_save_entities_inside", True))
+        kinds = set(PREFAB_KINDS) if entities_inside else {"tiles", "zones"}
+        notes = [] if notes is None else notes
+        saved_ids: Set[str] = {e.id}
+        seen = {mp.name for mp in carried}
+        recs = [capture_map_record(self, cm, kinds, notes, saved_ids, seen)
+                for cm in carried]
+        pre = e.id + "_"
+        for rec in recs:
+            rec["vehicle"] = TEMPLATE_ROOT
+            # A zone named after the carrier (`galleon_helm`) keeps that
+            # shape on a copy (`galleon2_helm`): the id it names is read
+            # as TEMPLATE_ROOT too.
+            if rec.get("zones"):
+                rec["zones"] = {
+                    (TEMPLATE_ROOT + zn[len(e.id):]
+                     if zn.startswith(pre) and len(zn) > len(pre) else zn): z
+                    for zn, z in rec["zones"].items()}
+        for lv in map_levels({"maps": recs})[1:]:
+            for z in (lv.get("zones") or {}).values():
+                for k in ("owner", "anchor"):
+                    if z.get(k) == e.id:
+                        z[k] = TEMPLATE_ROOT
+        return recs
 
     def _capture_template(self, e: "Entity", saved_by: Optional[str],
                           saved_by_name: Optional[str],
@@ -34335,10 +34514,29 @@ class Match:
         from action import _rollback_match
         if not isinstance(template, dict):
             raise VTTError(f"Template `{name}` is not an entity dict.")
-        self.check_unit_room(self._body_count(template), f"`{name}`")
+        recs = template.get("maps") if isinstance(
+            template.get("maps"), list) else []
+        if recs:
+            # Carried maps (#509): the unit's id is chosen now, so the
+            # maps' names (`<id>_<role>`), the ids of the units on them and
+            # the limits are settled before anything spawns.
+            from prefab import map_levels
+            exact_id = exact_id if exact_id is not None \
+                else self.mint_entity_id(name)
+            template = copy.deepcopy(template)
+            plan, idmap = self._plan_carried_maps(
+                template, exact_id, mp, f"Template `{name}`",
+                f"template `{name}`",
+                "the template a shorter name (its units' ids follow it)")
+            inner = sum(len(r.get("units") or [])
+                        for r in map_levels(template)[1:])
+        else:
+            plan, idmap, inner = [], {}, 0
+        self.check_unit_room(self._body_count(template) + inner,
+                             f"`{name}`")
         pre = self.to_dict(include_history=False)
         root = {k: copy.deepcopy(v) for k, v in template.items()
-                if k not in ("parts",) + _TEMPLATE_LIBRARY_KEYS}
+                if k not in ("parts", "maps") + _TEMPLATE_LIBRARY_KEYS}
         if not root.get("name"):
             root["name"] = name
         body_tok = SPAWN_BODY_PARTS.set(
@@ -34366,10 +34564,62 @@ class Match:
                     log += self._apply_statblock_parts(e, parts)
                     if new_id in self.entities:
                         self._restamp_parts_for(new_id)
+            if plan and new_id in self.entities:
+                log += self._build_carried_maps(template, plan, idmap)
         except Exception:
             _rollback_match(self, None, pre)
             raise
         return new_id, log
+
+    def _plan_carried_maps(self, form: Dict[str, Any], new_id: str,
+                           mp: Optional["Map"], who: str, where: str,
+                           shorten: str,
+                           reserved_ids: Optional[Set[str]] = None
+                           ) -> Tuple[List[Tuple[Dict[str, Any], str]],
+                                      Dict[str, str]]:
+        """A template's (or clone's) carried map records (#509) planned for
+        a unit spawning as `new_id` on map `mp` (None = the match's only
+        map): (plan, id map), from prefab.plan_records, the records'
+        TEMPLATE_ROOT read as `new_id`. Stored [x, y, map] values in `form`
+        naming a saved map follow its new name (in place)."""
+        from prefab import plan_records, map_levels
+        tmp = mp or self.get_map()
+        idmap: Dict[str, str] = {TEMPLATE_ROOT: new_id}
+        # The ids the unit's parts will take (`@root_head` -> `<id>_head`)
+        # stay free for them.
+        reserved = {new_id} | set(reserved_ids or ())
+        parts = form.get("parts")
+        for p in (parts.values() if isinstance(parts, dict) else parts or []):
+            pid = p.get("id") if isinstance(p, dict) else None
+            if isinstance(pid, str) and pid.startswith(TEMPLATE_ROOT):
+                reserved.add(new_id + pid[len(TEMPLATE_ROOT):])
+        plan = plan_records(self, tmp, form, idmap,
+                            self._taken_entity_ids() | reserved, set(),
+                            who, where, shorten)
+        names = {r.get("name"): n for r, n in plan}
+        remap_map_coords({k: v for k, v in form.items()
+                          if k not in _TEMPLATE_LIBRARY_KEYS}, names)
+        plan = list(zip(map_levels(form)[1:], [n for _r, n in plan]))
+        return plan, idmap
+
+    def _build_carried_maps(self, form: Dict[str, Any],
+                            plan: List[Tuple[Dict[str, Any], str]],
+                            idmap: Dict[str, str]) -> List[str]:
+        """Rebuild planned carried map records (#509) once their outermost
+        vehicle stands: each map with its contents (prefab.build_record),
+        then the arrival of its zones. Returns the log, the ⚠️ notes and a
+        line naming the maps."""
+        from prefab import build_record
+        log: List[str] = []
+        notes: List[str] = []
+        zones: List[str] = []
+        lvl = {"var_names": form.get("var_names") or {}}
+        for rec, new in plan:
+            zones += build_record(self, lvl, rec, new, idmap, None, log,
+                                  notes)
+        for zn in zones:
+            log += self.zone_made(zn, surface=False)
+        return notes + log
 
     # ---- partial templates (see TEMPLATE_MARKER for the two forms) ----------
     def _template_library(self) -> Dict[str, Any]:
@@ -37309,7 +37559,7 @@ class Match:
                     or name not in self.maps:
                 continue
             try:
-                self.attach_map(name, e.id)
+                self.attach_map(name, e.id, role=self.maps[name].role)
             except VTTError as ex:
                 death_log.append(f"⚠️ `{e.id}` doesn't carry map `{name}` "
                                  f"again: {ex}")
@@ -39390,6 +39640,7 @@ class Match:
             if mp.vehicle and (mp.vehicle not in m.entities
                                or m.entities[mp.vehicle].part_of):
                 mp.vehicle = None
+                mp.role = None
         # A team an older build stored as a number reads as the text every
         # write now stores (so `1` and "1" are one team in formulas too), and
         # a var under a name now reserved (`map`) moves to `<name>_old` with
@@ -43474,7 +43725,7 @@ _TEMPLATE_IDENTITY_KEYS = ("id", "x", "y", "map", "part_of", "mounted_on",
 # and the library metadata. Any other key is dropped with a note (Y3: a
 # misspelled `statuses` stored, shown and ignored at spawn).
 _ENTITY_TEMPLATE_KEYS = ("name", "vars", "status", "passives", "clamps",
-                         "facing", "parts", "segments", "var_names")
+                         "facing", "parts", "segments", "var_names", "maps")
 
 
 def check_template_name(name: Any, legacy: bool = False) -> str:
@@ -43752,6 +44003,24 @@ def reader_template(tpl: Dict[str, Any], rules: Dict[str, Any],
         out["parts"] = {k: (dict(p, vars=view(p.get("vars")))
                             if isinstance(p, dict) and "vars" in p else p)
                         for k, p in parts.items()}
+    if isinstance(tpl.get("maps"), list):
+        # The units on the maps it carries (#509), read the same way.
+        def recs_view(recs: Any) -> Any:
+            out_r = []
+            for r in recs if isinstance(recs, list) else []:
+                if not isinstance(r, dict):
+                    out_r.append(r)
+                    continue
+                r2 = dict(r)
+                if isinstance(r.get("units"), list):
+                    r2["units"] = [dict(u, vars=view(u.get("vars")))
+                                   if isinstance(u, dict) and "vars" in u
+                                   else u for u in r["units"]]
+                if isinstance(r.get("maps"), list):
+                    r2["maps"] = recs_view(r["maps"])
+                out_r.append(r2)
+            return out_r
+        out["maps"] = recs_view(tpl["maps"])
     return out
 
 
@@ -44137,6 +44406,21 @@ def check_template(data: Any, name: str,
         else:
             raise VTTError(f"Template `{name}`: `parts` must be a list or an "
                            f"object.")
+    if "maps" in d:
+        # The maps the unit carries (#509), as a prefab holds them; the
+        # vehicle of each outermost map is the unit itself (TEMPLATE_ROOT).
+        from prefab import check_map_records, check_record_refs, map_levels
+        ids: Set[str] = {TEMPLATE_ROOT}
+        check_map_records(d["maps"], name, f"Template `{name}`",
+                          "the template", {TEMPLATE_ROOT: d}, ids, 0,
+                          f"Template `{name}`")
+        check_record_refs(d, f"Template `{name}`", ids, "the template")
+        for lv in map_levels(d)[1:]:
+            for u in lv.get("units") or []:
+                _check_file_markers(u.get("vars"),
+                                    f"Template `{name}` unit `{u['id']}`")
+        if not d["maps"]:
+            del d["maps"]
     _check_file_markers(d.get("vars"), f"Template `{name}`")
     for pt in (parts.values() if isinstance(parts, dict) else parts or []):
         if isinstance(pt, dict):
@@ -44343,6 +44627,16 @@ def template_refs_of(tpl: Dict[str, Any]) -> List[str]:
     for p in (parts.values() if isinstance(parts, dict) else parts or []):
         if isinstance(p, dict):
             names += file_refs(p.get("vars"))
+    # The units on the maps it carries (#509).
+    todo = list(tpl.get("maps") or []) if isinstance(tpl.get("maps"),
+                                                     list) else []
+    while todo:
+        rec = todo.pop()
+        if isinstance(rec, dict):
+            for u in rec.get("units") or []:
+                if isinstance(u, dict):
+                    names += file_refs(u.get("vars"))
+            todo += [r for r in rec.get("maps") or [] if isinstance(r, dict)]
     return sorted(set(names))
 
 
@@ -45433,12 +45727,16 @@ class MatchManager:
             raise VTTError(
                 f"'{eid}' is a body part — transfer its parent instead.")
         carried = src.maps_carried_by(eid)
-        if move and carried:
+        if carried:
+            # Carried maps don't cross matches yet (#509 left copy and
+            # transfer out): a copy would arrive without them.
             raise VTTError(
                 f"`{eid}` carries map(s) "
                 f"{', '.join(f'`{mp.name}`' for mp in carried)}; a unit "
-                f"carrying a map can't move to another match (`!map detach` "
-                f"them first).")
+                f"carrying a map can't be "
+                f"{'moved' if move else 'copied'} to another match yet "
+                f"(`!map detach` them first, or save it as a template and "
+                f"spawn it there).")
         # BFS the part subtree so parents are spawned before their children.
         order = [eid]
         i = 0

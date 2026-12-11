@@ -4199,7 +4199,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     "map_var_keys", "map_var_has",
     # Nested maps: the unit carrying a map, the maps a unit carries, the map
     # a carried map's vehicle stands on.
-    "map_carrier", "inner_maps", "outer_map",
+    "map_carrier", "inner_maps", "outer_map", "inner_map", "map_role",
     # Cross-match moves into a match that accepts this one (`!match link`).
     "transfer_entity",
     "group_has", "group_size", "group_add", "group_remove",
@@ -4791,7 +4791,7 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "status_layers",
     'watch_exists', 'watchers_of',
     'map_of', 'maps', 'map_var_get', 'map_var_keys', 'map_var_has',
-    'map_carrier', 'inner_maps', 'outer_map',
+    'map_carrier', 'inner_maps', 'outer_map', 'inner_map', 'map_role',
     'has_template', 'template_names', 'template_of', 'template_data',
     'prefab_names', 'prefab_size',
     'action_tags_of', 'action_forbidden_by', 'immune_to_action',
@@ -9856,7 +9856,26 @@ class FormulaEngine:
             out = match.outer_map_of(_var_map("outer_map", mv))
             return out.name if out is not None else None
 
+        def _inner_map(eid_t: Any, role: Any) -> Any:
+            """inner_map(eid, role): the name of the map the unit carries as
+            `role` (#509: `!map attach ... as=<role>`), or None. A template
+            or prefab rebuilds a carried map as `<new id>_<role>`, so
+            `inner_map(self, 'deck')` names the deck on every copy."""
+            _, e = _resolve_entity(eid_t, "inner_map")
+            if not isinstance(role, str):
+                raise FormulaError("inner_map(eid, role): role is text.")
+            mp = match.inner_map(e.id, role)
+            return mp.name if mp is not None else None
+
+        def _map_role(mv: Any = None) -> Any:
+            """map_role(map=None): the map's role on the unit carrying it
+            (#509), or None for a map of its own (a name, 'view' or
+            '@<unit>'; none = the formula's map)."""
+            return _var_map("map_role", mv).role
+
         ns["map_carrier"] = _map_carrier
+        ns["inner_map"] = _inner_map
+        ns["map_role"] = _map_role
         ns["inner_maps"] = _inner_maps
         ns["outer_map"] = _outer_map
         ns["map_of"] = _map_of
