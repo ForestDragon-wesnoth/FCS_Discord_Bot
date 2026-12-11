@@ -29426,7 +29426,7 @@ SCENARIO 909 — Prefabs: what a rectangle's edge leaves out, only=, corpses wit
 !map new deck 3 3
 !map attach deck n
 !prefab save boat 1 1 5 8
-?? `n` carries a map, and units carrying maps can't go into a prefab (not supported).
+?? 1 carried map
 !map detach deck
 !map delete deck
 !match new dst Dst 10 8
@@ -29446,7 +29446,8 @@ rectangle and is left out with a ⚠️, and so is its aura `far_aura`; the
 knight with its located shield and the shield's aura are saved; the pond
 zone is clipped to the rectangle; the dead mech's corpse goes along with
 its arm. `only=zones` keeps the zones alone; an unknown kind is refused;
-a unit carrying a map is left out with the unsupported ⚠️. Stamped at
+a unit carrying a map is saved with it (#509, the summary counts 1
+carried map). Stamped at
 (2,1): the corpse revives with its arm at the same offset, and the aura
 follows the shield when it moves.
 

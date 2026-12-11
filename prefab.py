@@ -50,7 +50,8 @@ PREFAB_LIBRARIES: Tuple[str, ...] = ("tile_templates", "status_definitions",
 _FOOTPRINT_RULES = ("footprint_width_var", "footprint_height_var")
 _PREFAB_KEYS = ("kind", "width", "height", "system", "definitions_all",
                 "var_names", "tiles", "corpses", "zones", "units", "groups",
-                "definitions", "saved_by", "saved_by_name", "tags", "voids")
+                "definitions", "saved_by", "saved_by_name", "tags", "voids",
+                "maps")
 
 
 def check_prefab_name(name: Any) -> str:
@@ -125,8 +126,11 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
                    ) -> Tuple[Dict[str, Any], List[str]]:
     """The rectangle (x1, y1)-(x2, y2) of map `mp` as a prefab, with notes
     (⚠️ lines: bodies left out, definitions). `only` picks the kinds kept
-    (PREFAB_KINDS); `definitions_all` also stores the system-level
-    definitions the contents use (§8)."""
+    (PREFAB_KINDS), on the rectangle and on the maps its units carry;
+    `definitions_all` also stores the system-level definitions the
+    contents use (§8). A unit carrying maps (#509) is saved with them: a
+    `maps` record per carried map, holding the units on it and their own
+    carried maps."""
     xa, xb = sorted((int(x1), int(x2)))
     ya, yb = sorted((int(y1), int(y2)))
     for cx, cy in ((xa, ya), (xb, yb)):
@@ -135,25 +139,52 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
                            f"`{mp.name}`.")
     kinds = set(PREFAB_KINDS) if not only else set(only)
     notes: List[str] = []
-
-    def inside(x: int, y: int) -> bool:
-        return xa <= x <= xb and ya <= y <= yb
-
     data: Dict[str, Any] = {
         "kind": "prefab", "width": xb - xa + 1, "height": yb - ya + 1,
         "system": m.system_name, "definitions_all": bool(definitions_all),
         "var_names": {r: str(m.rules.get(r)) for r in
                       ("footprint_width_var", "footprint_height_var",
                        "team_var")},
-        "tiles": [], "corpses": [], "zones": {}, "units": [], "groups": {},
-        "definitions": {},
+        "groups": {}, "definitions": {},
     }
-    # The map's shape inside the rectangle goes whatever `only` says.
+    saved_ids: Set[str] = set()
+    data.update(capture_area(m, mp, xa, ya, xb, yb, kinds, notes,
+                             saved_ids))
+    for g, members in m.groups.items():
+        kept = [i for i in members if i in saved_ids]
+        if kept:
+            data["groups"][g] = kept
+    data["definitions"] = _collect_definitions(mgr, m, data, definitions_all)
+    for lib in list(data["definitions"]):
+        if not data["definitions"][lib]:
+            del data["definitions"][lib]
+    return data, notes
+
+
+def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
+                 kinds: Set[str], notes: List[str], saved_ids: Set[str],
+                 inner_kinds: Optional[Set[str]] = None,
+                 seen_maps: Optional[Set[str]] = None) -> Dict[str, Any]:
+    """The contents of the rectangle (xa, ya)-(xb, yb) of `mp` (corners
+    included) in prefab form: tiles, corpses, zones, units (each body
+    whole or left out with a ⚠️), voids, and a `maps` record per map a
+    saved unit carries (capture_map_record, with `inner_kinds`, default
+    `kinds`). `saved_ids` collects the ids of every unit saved, inner
+    ones included."""
+    inner_kinds = kinds if inner_kinds is None else inner_kinds
+    seen_maps = set() if seen_maps is None else seen_maps
+
+    def inside(x: int, y: int) -> bool:
+        return xa <= x <= xb and ya <= y <= yb
+
+    data: Dict[str, Any] = {"tiles": [], "corpses": [], "zones": {},
+                            "units": []}
+    # The map's shape inside the rectangle goes whatever `kinds` says.
     voids = sorted(([vx - xa, vy - ya] for vx, vy in mp.voids
                     if inside(vx, vy)), key=lambda c: (c[1], c[0]))
     if voids:
         data["voids"] = voids
-    saved_ids: Set[str] = set()
+    carriers: List[str] = []
     if "units" in kinds:
         tops = [e for e in m.entities.values()
                 if e.map == mp.name and not e.part_of and not e.mounted_on]
@@ -168,39 +199,16 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
                              f"and riders included) reaches past the "
                              f"rectangle; widen it to take the unit.")
                 continue
-            carriers = [u.id for u in tree if m.maps_carried_by(u.id)]
-            if carriers:
-                notes.append(f"⚠️ `{top.id}` was left out: "
-                             + ", ".join(f"`{c}`" for c in carriers)
-                             + " carries a map, and units carrying maps "
-                               "can't go into a prefab (not supported).")
-                continue
             tok = logic._SAVING_TO_LIBRARY.set(True)
             try:
                 for u in tree:
-                    d = u.to_dict()
-                    d.pop("map", None)
-                    for k in logic.UNIT_HISTORY_KEYS:
-                        d.pop(k, None)
-                    logic.strip_cooldown_stamps(d.get("vars"))
-                    logic.strip_cooldown_stamps(d.get("status"))
-                    # A zone's grants come back from the zone (#136).
-                    d["status"] = logic.without_zone_grants(d.get("status"))
-                    d["x"] = int(d.get("x", u.x)) - xa
-                    d["y"] = int(d.get("y", u.y)) - ya
-                    dv = d.get("vars")
-                    if isinstance(dv, dict):
-                        Match._shift_snake_path_vars(dv, -xa, -ya)
-                        d["vars"] = m.template_file_form(dv, notes,
-                                                         unit_vars=True)
-                    data["units"].append(d)
+                    data["units"].append(saved_unit_dict(m, u, xa, ya,
+                                                         notes))
                     saved_ids.add(u.id)
+                    if m.maps_carried_by(u.id):
+                        carriers.append(u.id)
             finally:
                 logic._SAVING_TO_LIBRARY.reset(tok)
-        for g, members in m.groups.items():
-            kept = [i for i in members if i in saved_ids]
-            if kept:
-                data["groups"][g] = kept
     if "tiles" in kinds:
         for (tx, ty), cell in sorted(mp.tiles.items(),
                                      key=lambda kv: (kv[0][1], kv[0][0])):
@@ -222,6 +230,18 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
                              f"wrecked map; the prefab keeps the "
                              f"corpse without it.")
             data["corpses"].append([tx - xa, ty - ya, cid, c])
+    # The maps the saved units carry (#509), before the zones: an aura
+    # goes only with a saved anchor, and that may be a unit inside.
+    records: List[Dict[str, Any]] = []
+    for cid in carriers:
+        for cm in m.maps_carried_by(cid):
+            if cm.name in seen_maps:
+                continue
+            seen_maps.add(cm.name)
+            records.append(capture_map_record(m, cm, inner_kinds, notes,
+                                              saved_ids, seen_maps))
+    if records:
+        data["maps"] = records
     if "zones" in kinds:
         for zname, z in sorted(mp.zones.items()):
             if not isinstance(z, dict):
@@ -240,11 +260,98 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
             if zd.get("owner") not in saved_ids:
                 zd.pop("owner", None)
             data["zones"][zname] = zd
-    data["definitions"] = _collect_definitions(mgr, m, data, definitions_all)
-    for lib in list(data["definitions"]):
-        if not data["definitions"][lib]:
-            del data["definitions"][lib]
-    return data, notes
+    return data
+
+
+def saved_unit_dict(m: Match, u: Entity, ox: int, oy: int,
+                    notes: List[str]) -> Dict[str, Any]:
+    """Unit `u` as a prefab / template stores it: no map, history or
+    cooldown stamps, no zone-held statuses, at its offset from (ox, oy),
+    vars in the partial-template FILE form. Run under
+    _SAVING_TO_LIBRARY."""
+    d = u.to_dict()
+    d.pop("map", None)
+    for k in logic.UNIT_HISTORY_KEYS:
+        d.pop(k, None)
+    logic.strip_cooldown_stamps(d.get("vars"))
+    logic.strip_cooldown_stamps(d.get("status"))
+    # A zone's grants come back from the zone (#136).
+    d["status"] = logic.without_zone_grants(d.get("status"))
+    d["x"] = int(d.get("x", u.x)) - ox
+    d["y"] = int(d.get("y", u.y)) - oy
+    dv = d.get("vars")
+    if isinstance(dv, dict):
+        Match._shift_snake_path_vars(dv, -ox, -oy)
+        d["vars"] = m.template_file_form(dv, notes, unit_vars=True)
+    return d
+
+
+def capture_map_record(m: Match, cm: Map, kinds: Set[str],
+                       notes: List[str], saved_ids: Set[str],
+                       seen_maps: Optional[Set[str]] = None
+                       ) -> Dict[str, Any]:
+    """Carried map `cm` as a `maps` record (#509): its saved name, role and
+    vehicle (a saved id), size, map vars with the setting names they were
+    saved under (`map_var_names`), and its whole rectangle's contents
+    (capture_area over `kinds`, the maps its saved units carry nested).
+    Fog memory and reveals stay out."""
+    rec: Dict[str, Any] = {
+        "name": cm.name,
+        "role": cm.role or logic.map_role_for(cm.name, str(cm.vehicle)),
+        "vehicle": cm.vehicle,
+        "width": cm.grid_width, "height": cm.grid_height,
+        "vars": logic.jcopy(cm.vars),
+        "map_var_names": dict(cm.var_names),
+    }
+    rec.update(capture_area(m, cm, 1, 1, cm.grid_width, cm.grid_height,
+                            kinds, notes, saved_ids, kinds, seen_maps))
+    for k in ("tiles", "corpses", "units"):
+        if not rec.get(k):
+            rec.pop(k, None)
+    if not rec.get("zones"):
+        rec.pop("zones", None)
+    if not rec["vars"]:
+        del rec["vars"]
+    return rec
+
+
+def carried_maps_lines(recs: Any, indent: str = "") -> List[str]:
+    """One line per carried map record (#509), nested ones indented: its
+    role, the saved vehicle, size and contents (`deck` of `galleon`:
+    10x6, 2 units, 3 zones)."""
+    out: List[str] = []
+    for r in recs or []:
+        if not isinstance(r, dict):
+            continue
+        roots = [u for u in r.get("units") or [] if isinstance(u, dict)
+                 and not u.get("part_of") and not u.get("mounted_on")]
+        bits = [f"{r.get('width')}x{r.get('height')}"]
+        for n, word in ((len(roots), "unit"),
+                        (len(r.get("zones") or {}), "zone"),
+                        (len(r.get("tiles") or []), "tile"),
+                        (len(r.get("corpses") or []), "corpse")):
+            if n:
+                bits.append(f"{n} {word}{'s' if n != 1 else ''}")
+        out.append(f"{indent}- `{r.get('role')}` of `{r.get('vehicle')}`: "
+                   + ", ".join(bits))
+        out += carried_maps_lines(r.get("maps"), indent + "  ")
+    return out
+
+
+def map_levels(pf: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """`pf` and every carried map record inside it, outermost first."""
+    out = [pf]
+    i = 0
+    while i < len(out):
+        out += [r for r in out[i].get("maps") or [] if isinstance(r, dict)]
+        i += 1
+    return out
+
+
+def record_height(rec: Dict[str, Any]) -> int:
+    """How many levels of maps a record stands for (1 = no nested maps)."""
+    return 1 + max((record_height(r) for r in rec.get("maps") or []
+                    if isinstance(r, dict)), default=0)
 
 
 def _relative_corpse(corpse: Dict[str, Any], ox: int, oy: int
@@ -276,7 +383,10 @@ def _collect_definitions(mgr: Any, m: Match, data: Dict[str, Any],
         return mgr.system_library(sysobj, kind) if sysobj is not None else {}
 
     out: Dict[str, Dict[str, Any]] = {k: {} for k in PREFAB_LIBRARIES}
-    tnames = {t.get("_template") for _x, _y, t in data["tiles"]
+    # Every level: the rectangle and the carried maps inside it (#509).
+    levels = map_levels(data)
+    tnames = {t.get("_template") for lv in levels
+              for _x, _y, t in lv.get("tiles") or []
               if isinstance(t.get("_template"), str)}
     for tn in sorted(tnames):
         tpl = m.tile_templates.get(tn)
@@ -285,7 +395,8 @@ def _collect_definitions(mgr: Any, m: Match, data: Dict[str, Any],
         mine = tpl.to_dict()
         if every or sys_lib("tile_templates").get(tn) != mine:
             out["tile_templates"][tn] = mine
-    znames = {z.get("def") for z in data["zones"].values()
+    all_zones = [z for lv in levels for z in (lv.get("zones") or {}).values()]
+    znames = {z.get("def") for z in all_zones
               if isinstance(z.get("def"), str)}
     for zn in sorted(znames):
         zd = m.zone_definitions.get(zn)
@@ -297,15 +408,16 @@ def _collect_definitions(mgr: Any, m: Match, data: Dict[str, Any],
                 or zn not in sys_lib("zone_definitions"):
             out["zone_definitions"][zn] = mine
     snames: Set[str] = set()
-    bodies = list(data["units"])
-    for _x, _y, _cid, c in data["corpses"]:
-        bodies += [c.get("entity")] + list(c.get("parts") or [])
+    bodies = [u for lv in levels for u in lv.get("units") or []]
+    for lv in levels:
+        for _x, _y, _cid, c in lv.get("corpses") or []:
+            bodies += [c.get("entity")] + list(c.get("parts") or [])
     for b in bodies:
         if isinstance(b, dict) and isinstance(b.get("status"), dict):
             snames |= set(b["status"])
     # The statuses its zones grant (#136): their own grants and those of
     # the zone definitions carried.
-    for z in list(data["zones"].values()) + [
+    for z in all_zones + [
             m.zone_definitions.get(zn) or {} for zn in znames]:
         if isinstance(z, dict) and isinstance(z.get("grants"), dict):
             snames |= set(z["grants"])
@@ -387,6 +499,15 @@ def _names_status(text: str, sname: str) -> bool:
 
 # ---- validation (import / load) ----------------------------------------------
 
+# The keys of a carried map record (#509).
+MAP_RECORD_KEYS = ("name", "role", "vehicle", "width", "height", "vars",
+                   "map_var_names", "tiles", "corpses", "zones", "units",
+                   "voids", "maps")
+# How deep carried map records may nest in a file (a stamp or spawn checks
+# the map_nesting_depth owner limit against the match itself).
+_RECORD_DEPTH_MAX = 64
+
+
 def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
     """`raw` as a prefab, or a VTTError naming what is wrong. The shape is
     checked here; what a unit holds is checked when a stamp spawns it."""
@@ -398,47 +519,116 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
         raise VTTError(f"Prefab `{name}`: unknown key(s) "
                        + ", ".join(f"`{k}`" for k in extra) + ".")
     d = copy.deepcopy(raw)
+    who = f"Prefab `{name}`"
+    w, h = _checked_size(d, who)
+    for key, typ in (("groups", dict), ("definitions", dict),
+                     ("var_names", dict)):
+        d.setdefault(key, typ())
+        if not isinstance(d[key], typ):
+            raise VTTError(f"{who}: `{key}` must be a "
+                           f"{'list' if typ is list else 'object'}.")
+    if not isinstance(d.get("system"), str) or not d["system"]:
+        raise VTTError(f"{who}: `system` must name the game "
+                       f"system it was made for.")
+    d["definitions_all"] = bool(d.get("definitions_all"))
+    if "tags" in d:
+        d["tags"] = logic.checked_tag_list(d["tags"], f"{who} tags",
+                                           engine_ok=True)
+        if not d["tags"]:
+            del d["tags"]
+    ids: Set[str] = set()
+    check_level(d, name, who, "the prefab", w, h, ids, 0)
+    # Each carried map record names the map it was saved from once (a
+    # stamp follows stored coordinates naming it to its new name).
+    rnames = [r["name"] for r in map_levels(d)[1:]]
+    dup = sorted({n for n in rnames if rnames.count(n) > 1})
+    if dup:
+        raise VTTError(f"{who}: carried map name(s) "
+                       + ", ".join(f"`{n}`" for n in dup)
+                       + " are used twice.")
+    # Zone anchors and owners, and groups, may name a unit of any level.
+    for lv in map_levels(d):
+        for zname, z in (lv.get("zones") or {}).items():
+            if z.get("anchor") and z["anchor"] not in ids:
+                raise VTTError(f"{who}: zone `{zname}` is anchored to "
+                               f"`{z['anchor']}`, which isn't a unit of the "
+                               f"prefab.")
+            if z.get("owner") is not None and z["owner"] not in ids:
+                raise VTTError(f"{who}: zone `{zname}` is owned by "
+                               f"`{z['owner']}`, which isn't a unit of the "
+                               f"prefab.")
+    for g, members in d["groups"].items():
+        if not isinstance(members, list) or any(i not in ids
+                                                for i in members):
+            raise VTTError(f"{who}: group `{g}` must list units "
+                           f"of the prefab.")
+    for lib, entries in d["definitions"].items():
+        if lib not in PREFAB_LIBRARIES or not isinstance(entries, dict):
+            raise VTTError(f"{who}: `definitions` holds "
+                           + ", ".join(PREFAB_LIBRARIES) + " only.")
+        for ename, entry in entries.items():
+            if not isinstance(entry, dict):
+                raise VTTError(f"{who}: definition "
+                               f"`{lib}:{ename}` must be an object.")
+            if lib == "tile_templates":
+                entries[ename] = _check_tile_template(entry, name, ename)
+            elif lib == "formula_functions":
+                entries[ename] = _check_formula_function(entry, name, ename)
+            elif lib == "status_definitions":
+                _check_status_definition(entry, name, ename)
+            elif lib == "zone_definitions":
+                logic.check_zone_def_name(ename)
+                _check_grant_condition(
+                    entry, f"{who}: zone definition `{ename}`")
+                logic.check_sprite_effects(
+                    entry.get(logic.SPRITE_EFFECTS_KEY),
+                    f"{who}: zone definition `{ename}`: "
+                    f"`{logic.SPRITE_EFFECTS_KEY}`")
+                entries[ename] = logic.normalize_zone_def(entry)
+    return d
+
+
+def _checked_size(d: Dict[str, Any], who: str) -> Tuple[int, int]:
     w, h = d.get("width"), d.get("height")
     lim = int(logic.rule_max("max_grid_dimension") or 500)
     for k, v in (("width", w), ("height", h)):
         if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= lim:
-            raise VTTError(f"Prefab `{name}`: {k} must be a whole number "
+            raise VTTError(f"{who}: {k} must be a whole number "
                            f"from 1 to {lim}.")
+    return int(w), int(h)
 
+
+def check_level(d: Dict[str, Any], name: str, who: str, where: str,
+                w: int, h: int, ids: Set[str], depth: int) -> None:
+    """One level of a prefab, in place: the rectangle (`who` the prefab) or
+    a carried map record (#509): its tiles, corpses, voids, units (ids
+    unique across every level, collected in `ids`; part and mount links
+    within the level, no link loops), zone cells, and its own carried map
+    records, recursively. `where` names the level in unit errors."""
     def cell(dx: Any, dy: Any, what: str) -> None:
         if any(isinstance(v, bool) or not isinstance(v, int)
                for v in (dx, dy)) or not (0 <= dx < w and 0 <= dy < h):
-            raise VTTError(f"Prefab `{name}`: {what} at ({dx},{dy}) is "
+            raise VTTError(f"{who}: {what} at ({dx},{dy}) is "
                            f"outside its {w}x{h} rectangle.")
 
     for key, typ in (("tiles", list), ("corpses", list), ("zones", dict),
-                     ("units", list), ("groups", dict),
-                     ("definitions", dict), ("var_names", dict)):
+                     ("units", list)):
         d.setdefault(key, typ())
         if not isinstance(d[key], typ):
-            raise VTTError(f"Prefab `{name}`: `{key}` must be a "
+            raise VTTError(f"{who}: `{key}` must be a "
                            f"{'list' if typ is list else 'object'}.")
-    if not isinstance(d.get("system"), str) or not d["system"]:
-        raise VTTError(f"Prefab `{name}`: `system` must name the game "
-                       f"system it was made for.")
-    d["definitions_all"] = bool(d.get("definitions_all"))
-    if "tags" in d:
-        d["tags"] = logic.checked_tag_list(d["tags"], f"Prefab `{name}` tags",
-                                           engine_ok=True)
-        if not d["tags"]:
-            del d["tags"]
     voids: Set[Tuple[int, int]] = set()
     if "voids" in d:
         if not isinstance(d["voids"], list):
-            raise VTTError(f"Prefab `{name}`: `voids` must be a list of "
+            raise VTTError(f"{who}: `voids` must be a list of "
                            f"[dx, dy] cells.")
         for c in d["voids"]:
             if not (isinstance(c, list) and len(c) == 2):
-                raise VTTError(f"Prefab `{name}`: a void entry is [dx, dy].")
+                raise VTTError(f"{who}: a void entry is [dx, dy].")
             cell(c[0], c[1], "a void cell")
             voids.add((c[0], c[1]))
         if len(voids) >= w * h:
-            raise VTTError(f"Prefab `{name}`: its voids leave no cell.")
+            raise VTTError(f"{who}: its voids leave no cell.")
         d["voids"] = sorted(([vx, vy] for vx, vy in voids),
                             key=lambda c: (c[1], c[0]))
         if not d["voids"]:
@@ -446,12 +636,12 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
 
     def not_void(dx: Any, dy: Any, what: str) -> None:
         if (dx, dy) in voids:
-            raise VTTError(f"Prefab `{name}`: {what} at ({dx},{dy}) is on "
+            raise VTTError(f"{who}: {what} at ({dx},{dy}) is on "
                            f"one of its void cells.")
 
     for t in d["tiles"]:
         if not (isinstance(t, list) and len(t) == 3 and isinstance(t[2], dict)):
-            raise VTTError(f"Prefab `{name}`: a tile entry is [dx, dy, "
+            raise VTTError(f"{who}: a tile entry is [dx, dy, "
                            f"{{data}}].")
         cell(t[0], t[1], "a tile")
         not_void(t[0], t[1], "a tile")
@@ -463,13 +653,13 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
                 t[2][logic.FACING_FIELD] = logic.checked_facing_data(
                     logic.FACING_FIELD, t[2][logic.FACING_FIELD])
         except VTTError as ex:
-            raise VTTError(f"Prefab `{name}`: the tile at ({t[0]},{t[1]}): "
+            raise VTTError(f"{who}: the tile at ({t[0]},{t[1]}): "
                            f"{ex}")
     for c in d["corpses"]:
         if not (isinstance(c, list) and len(c) == 4 and isinstance(c[2], str)
                 and isinstance(c[3], dict)
                 and isinstance(c[3].get("entity"), dict)):
-            raise VTTError(f"Prefab `{name}`: a corpse entry is [dx, dy, "
+            raise VTTError(f"{who}: a corpse entry is [dx, dy, "
                            f"id, {{\"entity\": ...}}].")
         cell(c[0], c[1], f"corpse `{c[2]}`")
         not_void(c[0], c[1], f"corpse `{c[2]}`")
@@ -477,29 +667,30 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
         # and parts must be units (a malformed one crashed `!list`).
         parts = c[3].get("parts", [])
         if not isinstance(parts, list):
-            raise VTTError(f"Prefab `{name}`: corpse `{c[2]}`'s `parts` "
+            raise VTTError(f"{who}: corpse `{c[2]}`'s `parts` "
                            f"must be a list of units.")
         for u in [c[3]["entity"]] + parts:
             _check_unit_dict(u, name, f"corpse `{c[2]}`")
-    ids: Set[str] = set()
+    level_ids: Set[str] = set()
     for u in d["units"]:
         if not isinstance(u, dict) or not isinstance(u.get("id"), str) \
                 or not u["id"]:
-            raise VTTError(f"Prefab `{name}`: every unit is an entity "
+            raise VTTError(f"{who}: every unit is an entity "
                            f"object with an `id`.")
         if u["id"] in ids:
-            raise VTTError(f"Prefab `{name}`: unit id `{u['id']}` is used "
+            raise VTTError(f"{who}: unit id `{u['id']}` is used "
                            f"twice.")
         ids.add(u["id"])
+        level_ids.add(u["id"])
         cell(u.get("x"), u.get("y"), f"unit `{u['id']}`")
-        _check_unit_dict(u, name, "the prefab")
+        _check_unit_dict(u, name, where)
     by_id = {u["id"]: u for u in d["units"]}
     for u in d["units"]:
         for link in ("part_of", "mounted_on"):
-            if u.get(link) and u[link] not in ids:
-                raise VTTError(f"Prefab `{name}`: unit `{u['id']}`'s "
-                               f"{link} `{u[link]}` isn't a unit of the "
-                               f"prefab.")
+            if u.get(link) and u[link] not in level_ids:
+                raise VTTError(f"{who}: unit `{u['id']}`'s "
+                               f"{link} `{u[link]}` isn't a unit of "
+                               f"{where}.")
     # A part, mount or snake link that leads back to its unit (a unit that
     # is its own part, two riding each other) stamps a body nothing can
     # move or take apart.
@@ -514,62 +705,86 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
                     break
                 if nxt in seen:
                     raise VTTError(
-                        f"Prefab `{name}`: the `{link}` links of "
+                        f"{who}: the `{link}` links of "
                         + " -> ".join(f"`{i}`" for i in seen + [nxt])
                         + " form a loop.")
                 seen.append(nxt)
                 cur = by_id[nxt]
     for zname, z in d["zones"].items():
         if not isinstance(z, dict):
-            raise VTTError(f"Prefab `{name}`: zone `{zname}` must be an "
+            raise VTTError(f"{who}: zone `{zname}` must be an "
                            f"object.")
         if not isinstance(z.get("cells", []), list):
-            raise VTTError(f"Prefab `{name}`: zone `{zname}` cells are a "
+            raise VTTError(f"{who}: zone `{zname}` cells are a "
                            f"list of [dx, dy] pairs.")
         for c in z.get("cells") or []:
             if not (isinstance(c, list) and len(c) == 2):
-                raise VTTError(f"Prefab `{name}`: zone `{zname}` cells are "
+                raise VTTError(f"{who}: zone `{zname}` cells are "
                                f"[dx, dy] pairs.")
             cell(c[0], c[1], f"a cell of zone `{zname}`")
             not_void(c[0], c[1], f"a cell of zone `{zname}`")
-        _check_grant_condition(z, f"Prefab `{name}`: zone `{zname}`")
-        if z.get("anchor") and z["anchor"] not in ids:
-            raise VTTError(f"Prefab `{name}`: zone `{zname}` is anchored to "
-                           f"`{z['anchor']}`, which isn't a unit of the "
-                           f"prefab.")
-        if z.get("owner") is not None and z["owner"] not in ids:
-            raise VTTError(f"Prefab `{name}`: zone `{zname}` is owned by "
-                           f"`{z['owner']}`, which isn't a unit of the "
-                           f"prefab.")
-    for g, members in d["groups"].items():
-        if not isinstance(members, list) or any(i not in ids
-                                                for i in members):
-            raise VTTError(f"Prefab `{name}`: group `{g}` must list units "
-                           f"of the prefab.")
-    for lib, entries in d["definitions"].items():
-        if lib not in PREFAB_LIBRARIES or not isinstance(entries, dict):
-            raise VTTError(f"Prefab `{name}`: `definitions` holds "
-                           + ", ".join(PREFAB_LIBRARIES) + " only.")
-        for ename, entry in entries.items():
-            if not isinstance(entry, dict):
-                raise VTTError(f"Prefab `{name}`: definition "
-                               f"`{lib}:{ename}` must be an object.")
-            if lib == "tile_templates":
-                entries[ename] = _check_tile_template(entry, name, ename)
-            elif lib == "formula_functions":
-                entries[ename] = _check_formula_function(entry, name, ename)
-            elif lib == "status_definitions":
-                _check_status_definition(entry, name, ename)
-            elif lib == "zone_definitions":
-                logic.check_zone_def_name(ename)
-                _check_grant_condition(
-                    entry, f"Prefab `{name}`: zone definition `{ename}`")
-                logic.check_sprite_effects(
-                    entry.get(logic.SPRITE_EFFECTS_KEY),
-                    f"Prefab `{name}`: zone definition `{ename}`: "
-                    f"`{logic.SPRITE_EFFECTS_KEY}`")
-                entries[ename] = logic.normalize_zone_def(entry)
-    return d
+        _check_grant_condition(z, f"{who}: zone `{zname}`")
+    if d.get("maps") is not None:
+        check_map_records(d["maps"], name, who, where, by_id, ids, depth)
+
+
+def check_map_records(recs: Any, name: str, who: str, where: str,
+                      vehicles: Dict[str, Dict[str, Any]], ids: Set[str],
+                      depth: int) -> None:
+    """Carried map records (#509), in place: each names its saved map, a
+    role (an id word, once per vehicle) and a vehicle among `vehicles`
+    (saved id -> unit dict of the level holding it, never a body part),
+    has a size, vars and map var names, and holds a level (check_level,
+    its own records nested)."""
+    if not isinstance(recs, list):
+        raise VTTError(f"{who}: `maps` must be a list of carried map "
+                       f"records.")
+    if depth >= _RECORD_DEPTH_MAX:
+        raise VTTError(f"{who}: its carried maps nest more than "
+                       f"{_RECORD_DEPTH_MAX} deep.")
+    roles: Set[Tuple[str, str]] = set()
+    for rec in recs:
+        if not isinstance(rec, dict):
+            raise VTTError(f"{who}: a carried map record must be an "
+                           f"object.")
+        extra = sorted(set(rec) - set(MAP_RECORD_KEYS))
+        rn = rec.get("name")
+        if not isinstance(rn, str) or not rn:
+            raise VTTError(f"{who}: every carried map record names the map "
+                           f"it was saved from (`name`).")
+        rwho = f"{who}, carried map `{rn}`"
+        if extra:
+            raise VTTError(f"{rwho}: unknown key(s) "
+                           + ", ".join(f"`{k}`" for k in extra) + ".")
+        role = rec.get("role")
+        if not isinstance(role, str) or not logic.ID_RE.fullmatch(role):
+            raise VTTError(f"{rwho}: `role` must be an id word (letters, "
+                           f"digits, `_` and `-`).")
+        veh = rec.get("vehicle")
+        if not isinstance(veh, str) or veh not in vehicles:
+            raise VTTError(f"{rwho}: its vehicle `{veh}` isn't a unit of "
+                           f"{where}.")
+        if vehicles[veh].get("part_of"):
+            raise VTTError(f"{rwho}: its vehicle `{veh}` is a body part; a "
+                           f"map is carried by the unit a part belongs to.")
+        if (veh, role) in roles:
+            raise VTTError(f"{rwho}: `{veh}` carries two maps as `{role}`.")
+        roles.add((veh, role))
+        rw, rh = _checked_size(rec, rwho)
+        if not isinstance(rec.get("vars", {}), dict):
+            raise VTTError(f"{rwho}: `vars` must be an object.")
+        try:
+            rec["vars"] = logic._own_value(rec.get("vars") or {})
+        except VTTError as ex:
+            raise VTTError(f"{rwho}: its vars: {ex}")
+        mvn = rec.get("map_var_names", {})
+        if not isinstance(mvn, dict) or any(
+                k not in logic.MAP_VAR_NAME_RULES or not isinstance(v, str)
+                for k, v in mvn.items()):
+            raise VTTError(f"{rwho}: `map_var_names` maps map-var-name "
+                           f"rules to var names.")
+        check_level(rec, name, rwho, f"carried map `{rn}`", rw, rh, ids,
+                    depth + 1)
 
 
 def _check_grant_condition(z: Dict[str, Any], who: str) -> None:
@@ -1075,7 +1290,6 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
     units = [copy.deepcopy(u) for u in pf.get("units") or []]
     for u in units:
         _turn_body(u, pf, m, turn)
-    by_old = {u["id"]: u for u in units}
 
     # New ids: a unit keeps its saved id while that is free; a part named
     # after its root takes the root's new id as its prefix (`orc_head` of
@@ -1089,22 +1303,20 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
     # Ids the units a replace removes hold are free for the stamp's own.
     free_taken = m._taken_entity_ids() - victim_ids
 
-    def root_of(oid: str) -> str:
-        seen = set()
-        while by_old[oid].get("part_of") in by_old and oid not in seen:
-            seen.add(oid)
-            oid = by_old[oid]["part_of"]
-        return oid
-
-    for u in units:
-        oid = u["id"]
-        r = root_of(oid)
-        if r != oid and r in idmap and oid.startswith(r + "_"):
-            nid = _keep_or_mint(idmap[r] + oid[len(r):], free_taken | minted)
-        else:
-            nid = _keep_or_mint(oid, free_taken | minted)
-        idmap[oid] = nid
-        minted.add(nid)
+    assign_ids(units, idmap, free_taken, minted)
+    # Carried maps (#509): new ids for the units on them, each map's new
+    # name, and the limits, before anything changes.
+    plan = plan_records(m, mp, pf, idmap, free_taken, minted,
+                        f"Prefab `{name}`", f"prefab `{name}`")
+    if plan:
+        pf = copy.deepcopy(pf)
+        names = {rec_name: new for rec_name, new in
+                 ((r.get("name"), n) for r, n in plan)}
+        logic.remap_map_coords({k: v for k, v in pf.items()
+                                if k != "definitions"}, names)
+        logic.remap_map_coords(units, names)
+        plan = list(zip([r for r in map_levels(pf)[1:]],
+                        [n for _r, n in plan]))
 
     # Placement pre-check: every unit standing on its own cells must fit
     # on the map and on cells no unit outside the replaced ones holds.
@@ -1141,7 +1353,8 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
                        + ", ".join(f"`{b}`" for b in blockers)
                        + " stand(s) where its units go. Move them, stamp "
                          "elsewhere, or use `mode=replace`.")
-    m.check_unit_room(len(units) - len(
+    inner_units = sum(len(r.get("units") or []) for r, _n in plan)
+    m.check_unit_room(len(units) + inner_units - len(
         [i for i in victim_ids if i in m.entities]), f"prefab `{name}`")
 
     if prefix is not None:
@@ -1164,6 +1377,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
     notes: List[str] = []
     renamed: Dict[str, str] = {}
     new_zones: List[str] = []
+    made_maps: List[str] = []
     try:
         if mode == "replace":
             _clear_rect(m, mp, x, y, W, H, victims, log)
@@ -1184,23 +1398,152 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
             roots = _spawn_units(m, mp, pf, units, idmap, x, y, team, log)
             new_zones = _stamp_zones(m, mp, pf, turn, x, y, idmap, renamed,
                                      notes, prefix)
+            for rec, new in plan:
+                made_maps.append(new)
+                new_zones += build_record(m, pf, rec, new, idmap, team, log,
+                                          notes)
             for g, members in (pf.get("groups") or {}).items():
                 for oid in members:
                     if idmap.get(oid) in m.entities:
                         m.add_to_group(g, idmap[oid])
             for zn in new_zones:
                 log += m.zone_made(zn, surface=False)
-        all_units = [idmap[u["id"]] for u in units
+        all_units = [idmap[u["id"]] for lv in [{"units": units}]
+                     + [r for r, _n in plan] for u in lv.get("units") or []
                      if idmap.get(u["id"]) in m.entities]
         log += m.emit_event("prefab_stamped", {
             "prefab": name, "x": x, "y": y, "map": mp.name,
-            "units": list(all_units), "zones": list(new_zones)})
+            "units": list(all_units), "zones": list(new_zones),
+            "maps": list(made_maps)})
     except Exception:
         _rollback_match(m, None, pre)
         raise
     return {"units": roots, "all_units": all_units, "zones": new_zones,
             "renamed": renamed, "log": log, "notes": notes,
-            "removed": victims, "size": (W, H)}
+            "removed": victims, "size": (W, H), "maps": made_maps}
+
+
+def assign_ids(units: List[Dict[str, Any]], idmap: Dict[str, str],
+               free_taken: Set[str], minted: Set[str]) -> None:
+    """New ids for saved unit dicts, into `idmap`: a unit keeps its saved
+    id while that is free; a part named after its root takes the root's
+    new id as its prefix (`orc_head` of `orc` -> `orc2_head`); anything
+    else mints from its saved id without trailing digits (`orc3` -> `orc`,
+    `orc2`, ...). `minted` collects the ids given."""
+    by_old = {u["id"]: u for u in units}
+
+    def root_of(oid: str) -> str:
+        seen = set()
+        while by_old[oid].get("part_of") in by_old and oid not in seen:
+            seen.add(oid)
+            oid = by_old[oid]["part_of"]
+        return oid
+
+    for u in units:
+        oid = u["id"]
+        r = root_of(oid)
+        if r != oid and r in idmap and oid.startswith(r + "_"):
+            nid = _keep_or_mint(idmap[r] + oid[len(r):], free_taken | minted)
+        else:
+            nid = _keep_or_mint(oid, free_taken | minted)
+        idmap[oid] = nid
+        minted.add(nid)
+
+
+def inner_zone_base(zname: str, old_vehicle: str, new_vehicle: str) -> str:
+    """The name a zone of a rebuilt carried map takes (#509, W47): the
+    carrier's new id as its prefix (`galleon_helm` of `galleon` ->
+    `galleon2_helm`, `helm` -> `galleon2_helm`), numbered on a clash when
+    it is made."""
+    pre = old_vehicle + "_"
+    if zname.startswith(pre) and len(zname) > len(pre):
+        return new_vehicle + zname[len(old_vehicle):]
+    return f"{new_vehicle}_{zname}"
+
+
+def plan_records(m: Match, mp: Map, pf: Dict[str, Any],
+                 idmap: Dict[str, str], free_taken: Set[str],
+                 minted: Set[str], who: str, where: str,
+                 shorten: str = "the carrier a shorter id"
+                 ) -> List[Tuple[Dict[str, Any], str]]:
+    """The carried map records of `pf` (#509), outermost first, each with
+    the name it is rebuilt under: `<new vehicle id>_<role>`, numbered when
+    a map holds that name. The ids of the units on them go into `idmap`
+    (one id map for the whole stamp or spawn). Refuses, before anything
+    changes, a name past the 40 characters a map or zone name holds
+    (`shorten` says what to shorten), and maps past max_maps_per_match,
+    match_cell_limit or the map_nesting_depth owner limit counted from
+    map `mp`, where the outermost carriers stand."""
+    recs = map_levels(pf)[1:]
+    if not recs:
+        return []
+    m.check_map_count(len(recs), where)
+    m.check_cell_limit(sum(int(r["width"]) * int(r["height"])
+                           for r in recs), where)
+    cap = logic.owner_limit("map_nesting_depth")
+    deep = m.map_depth(mp) + max(record_height(r)
+                                 for r in pf.get("maps") or [])
+    if deep > cap:
+        raise VTTError(
+            f"{who}: its carried maps would nest {deep} deep on map "
+            f"`{mp.name}`, past the map_nesting_depth limit of {cap} "
+            f"(`!owner ceiling`).")
+    taken = set(m.maps)
+    plan: List[Tuple[Dict[str, Any], str]] = []
+    for rec in recs:
+        assign_ids(list(rec.get("units") or []), idmap, free_taken, minted)
+        nv = idmap.get(rec["vehicle"], rec["vehicle"])
+        base = f"{nv}_{rec['role']}"
+        cand, i = base, 2
+        while cand in taken or cand.lower() in logic.MAP_RESERVED_NAMES:
+            cand, i = f"{base}{i}", i + 1
+        if not logic.ID_RE.fullmatch(cand):
+            raise VTTError(
+                f"{who}: map `{rec['name']}`, which `{rec['vehicle']}` "
+                f"carries as `{rec['role']}`, would be rebuilt as `{cand}` "
+                f"({len(cand)} characters), past the 40 a map name may "
+                f"hold. Give {shorten}, or the map a shorter role (`!map "
+                f"attach <map> <unit> as=<role>` before saving).")
+        for zname in rec.get("zones") or {}:
+            zn = inner_zone_base(zname, rec["vehicle"], nv)
+            if not logic.ID_RE.fullmatch(zn):
+                raise VTTError(
+                    f"{who}: zone `{zname}` on carried map `{rec['name']}` "
+                    f"would be rebuilt as `{zn}` ({len(zn)} characters), "
+                    f"past the 40 a zone name may hold. Give {shorten}, or "
+                    f"the zone a shorter name.")
+        taken.add(cand)
+        plan.append((rec, cand))
+    return plan
+
+
+def build_record(m: Match, pf: Dict[str, Any], rec: Dict[str, Any],
+                 new: str, idmap: Dict[str, str], team: Optional[str],
+                 log: List[str], notes: List[str]) -> List[str]:
+    """Rebuild carried map record `rec` (#509) as map `new`, attached to its
+    vehicle's new id under its role: its voids, map vars (moved to this
+    match's setting names), tiles, corpses, units (ids from `idmap`) and
+    zones (named after the carrier, inner_zone_base). Its limits were
+    checked by plan_records. Returns the zones made."""
+    w, h = int(rec["width"]), int(rec["height"])
+    nmp = Map(new, w, h)
+    nmp.voids = {(int(c[0]) + 1, int(c[1]) + 1)
+                 for c in rec.get("voids") or []}
+    nmp.vars = logic.jcopy(rec.get("vars") or {})
+    nmp.var_names = dict(rec.get("map_var_names") or {})
+    notes += m.settle_map_vars(nmp)
+    m.maps[new] = nmp
+    veh_old, veh_new = rec["vehicle"], idmap[rec["vehicle"]]
+    m.attach_map(new, veh_new, role=rec["role"])
+    lvl = dict(rec, var_names=pf.get("var_names") or {})
+    turn = Turn(w, h)
+    _stamp_tiles(m, nmp, lvl, turn, 1, 1, "overlay", notes)
+    _stamp_corpses(m, nmp, lvl, turn, 1, 1, idmap, notes)
+    units = [copy.deepcopy(u) for u in rec.get("units") or []]
+    _spawn_units(m, nmp, lvl, units, idmap, 1, 1, team, log)
+    return _stamp_zones(m, nmp, lvl, turn, 1, 1, idmap, {}, notes,
+                        namer=lambda z: m.mint_zone_name(
+                            inner_zone_base(z, veh_old, veh_new)))
 
 
 def _check_void_landing(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
@@ -1483,7 +1826,8 @@ def _spawn_each(m: Match, mp: Map, pf: Dict[str, Any],
 def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
                  x: int, y: int, idmap: Dict[str, str],
                  renamed: Dict[str, str], notes: List[str],
-                 prefix: Optional[str] = None) -> List[str]:
+                 prefix: Optional[str] = None,
+                 namer: Optional[Any] = None) -> List[str]:
     made: List[str] = []
     missing: Set[str] = set()
     for zname, zd in sorted((pf.get("zones") or {}).items()):
@@ -1500,9 +1844,10 @@ def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
         if z.get("def") is not None and z["def"] not in m.zone_definitions:
             missing.add(str(z["def"]))          # Z1+, as for tiles
             z.pop("def", None)
-        new = (f"{prefix}_{zname}" if prefix is not None
+        new = (namer(zname) if namer is not None
+               else f"{prefix}_{zname}" if prefix is not None
                else m.mint_zone_name(zname))
-        if new != zname and prefix is None:
+        if new != zname and prefix is None and namer is None:
             renamed[zname] = new
         anchor = zd.get("anchor")
         if anchor:

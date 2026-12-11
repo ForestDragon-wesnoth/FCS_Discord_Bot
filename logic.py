@@ -15658,6 +15658,28 @@ def _rename_map_coords(value: Any, old: str, new: str) -> int:
     return n
 
 
+def remap_map_coords(value: Any, names: Dict[str, str]) -> int:
+    """Rewrite every stored [x, y, map] coordinate inside `value` whose map
+    is a key of `names` to [x, y, names[map]], in place, all at once (a
+    rebuilt carried map, #509: `ship_deck` -> `ship2_deck` while
+    `ship2_deck` -> `ship3_deck` in the same stamp). Returns how many it
+    rewrote."""
+    n = 0
+    if isinstance(value, dict):
+        for v in value.values():
+            n += remap_map_coords(v, names)
+    elif isinstance(value, list):
+        if (len(value) == 3 and isinstance(value[2], str)
+                and value[2] in names
+                and all(isinstance(c, int) and not isinstance(c, bool)
+                        for c in value[:2])):
+            value[2] = names[value[2]]
+            return 1
+        for v in value:
+            n += remap_map_coords(v, names)
+    return n
+
+
 # -------------------------
 # Map
 # -------------------------
@@ -20390,6 +20412,28 @@ class Match:
             for rule in MAP_VAR_NAME_RULES:
                 mp.var_names[rule] = str(self.rules.get(
                     rule, RULES_REGISTRY[rule]["default"]))
+        return notes
+
+    def settle_map_vars(self, mp: "Map") -> List[str]:
+        """A map rebuilt from saved data (#509: a carried map of a prefab or
+        template): its setting vars move from the names it was saved under
+        (`mp.var_names`) to the names this match's rules give, as
+        sync_map_var_names moves them, then the default_map_vars it lacks
+        are filled."""
+        notes: List[str] = []
+        keep_existing = str(self.rules.get("var_name_collision",
+                                           "tracked")) == "existing"
+        for old, new in self._map_var_moves(mp, self.rules):
+            val = mp.vars.pop(old)
+            if new in mp.vars and keep_existing:
+                notes.append(f"map `{mp.name}`: kept `{new}`, dropped "
+                             f"`{old}`.")
+                continue
+            mp.vars[new] = val
+        for rule in MAP_VAR_NAME_RULES:
+            mp.var_names[rule] = str(self.rules.get(
+                rule, RULES_REGISTRY[rule]["default"]))
+        fill_default_vars(mp.vars, self.rules.get("default_map_vars"))
         return notes
 
     # ---- map lifecycle -----------------------------------------------------

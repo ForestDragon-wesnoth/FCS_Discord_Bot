@@ -9,7 +9,7 @@ from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, spri
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
 from storage import storage_of, valid_id, fmt_bytes, server_label_file
-from prefab import capture_prefab, check_prefab, check_prefab_name, stamp_prefab, system_allows, Turn, PREFAB_KINDS
+from prefab import capture_prefab, check_prefab, check_prefab_name, stamp_prefab, system_allows, Turn, PREFAB_KINDS, map_levels, carried_maps_lines
 
 #used for Gamesystem-related commands
 from logic import (
@@ -11574,13 +11574,25 @@ def _store_prefab(ctx: ReplyContext, mgr: MatchManager, name: str,
     return ("Replaced" if old is not None else "Saved"), notes
 
 
+def _built_maps_line(m: Match, names: List[str]) -> str:
+    """The reply line naming the carried maps a stamp or spawn rebuilt
+    (#509), each with its role and carrier."""
+    bits = []
+    for n in names:
+        mp = m.maps.get(n)
+        if mp is not None:
+            bits.append(f"`{n}` (`{mp.role}` of `{mp.vehicle}`)")
+    return "Carried maps rebuilt: " + ", ".join(bits) + "."
+
+
 def _prefab_summary(name: str, pf: Dict[str, Any]) -> str:
     roots = [u for u in pf.get("units") or []
              if not u.get("part_of") and not u.get("mounted_on")]
     bits = [f"{pf.get('width')}x{pf.get('height')}"]
     for n, word in ((len(roots), "unit"), (len(pf.get("tiles") or []), "tile"),
                     (len(pf.get("zones") or {}), "zone"),
-                    (len(pf.get("corpses") or []), "corpse")):
+                    (len(pf.get("corpses") or []), "corpse"),
+                    (len(map_levels(pf)) - 1, "carried map")):
         if n:
             bits.append(f"{n} {word}{'s' if n != 1 else ''}")
     bits.append(f"system `{pf.get('system')}`"
@@ -11781,6 +11793,9 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                   for n in sorted(defs[lib])]
         if dnames:
             lines.append("Carries: " + ", ".join(dnames))
+        if pf.get("maps"):
+            lines += ["Carried maps (rebuilt as `<carrier id>_<role>` "
+                      "when stamped):"] + carried_maps_lines(pf["maps"])
         if res["notes"]:
             lines += res["notes"]
         mid = mgr.get_active_for_channel(ctx.channel_key)
@@ -11790,11 +11805,13 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         hook = getattr(ctx, "post_scene_image", None)
         if image and hook is not None:
             await ctx.send("\n".join(lines))
-            reply = await hook(sc, None, legend=True, mp=sc.get_map())
+            reply = await hook(sc, None, legend=True,
+                               mp=next(iter(sc.maps.values())))
             return await ctx.send(reply) if reply else None
         # A surface that windows maps (Discord) shows a large prefab's text
         # through the viewport too: a 500x500 one posted 9 messages.
-        smp = sc.get_map()
+        # The rectangle: carried maps (#509) come after it.
+        smp = next(iter(sc.maps.values()))
         viewport = sc.resolve_viewport(
             ctx.channel_key, enabled=_viewport_enabled(ctx, sc), mp=smp)
         if viewport:
@@ -11895,6 +11912,8 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if res["renamed"]:
             lines.append("Zone names taken here, so renamed: " + ", ".join(
                 f"`{a}` → `{b}`" for a, b in res["renamed"].items()) + ".")
+        if res.get("maps"):
+            lines.append(_built_maps_line(m, res["maps"]))
         return await ctx.send("\n".join(lines + res["notes"] + res["log"]))
 
     if sub == "import":
