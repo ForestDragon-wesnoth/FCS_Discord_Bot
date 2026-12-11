@@ -21716,16 +21716,20 @@ for _sub, _usage in (
         ("copy", "!map copy <map> <new_map>"),
         ("use", "!map use [<map> | clear]"),
         ("var", "!map var <set <path> <value> | get <path> | unset <path> | list> [map=<map>]"),
-        ("attach", "!map attach <map> <eid>"),
+        ("attach", "!map attach <map> <eid> [as=<role>]"),
         ("detach", "!map detach <map>"),
         ("void", _VOID_USAGE),
         ("shape", "!map shape <map> <mask ...>")):
     registry.annotate_sub("map", _sub, usage=_usage)
 # Nested maps: the help a host reads, with the composed boarding pattern.
 registry.annotate_sub(
-    "map", "attach", usage="!map attach <map> <eid>",
+    "map", "attach", usage="!map attach <map> <eid> [as=<role>]",
     desc="Make a unit carry a map (a map vehicle: a ship's decks, a "
-         "building's interior; a unit may carry several). The map moves "
+         "building's interior; a unit may carry several). `as=<role>` "
+         "(#509) names the map's role on the unit (`deck`, `hold`), default "
+         "the map's name less the unit's `<id>_` prefix; a template or "
+         "prefab rebuilds the map as `<new unit id>_<role>`, and "
+         "`inner_map(eid, role)` finds it on any copy. The map moves "
          "with it (on_map_vehicle_moved fires for its units), its units are "
          "ejected beside it when it leaves, and its death follows "
          "map_vehicle_death_map. Boarding is yours to compose: give units a "
@@ -21862,7 +21866,8 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
             # note never reveals a hidden unit.
             if mp.vehicle and mp.vehicle in m.entities \
                     and not _pov_hides(m, pov, mp.vehicle):
-                bits.append(f"carried by `{mp.vehicle}`")
+                bits.append(f"carried by `{mp.vehicle}`"
+                            + (f" as `{mp.role}`" if mp.role else ""))
             if m.fog_on(mp):
                 bits.append("fog")
                 if view is None and m.map_unseen_mode(mp) != "show":
@@ -21903,14 +21908,21 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
                 + ", ".join(f"`{a}` → `{b}`" for a, b in renamed.items()) + "."
         return await ctx.send(msg)
     if sub == "attach":
-        _check_tail(args, 3, (), "!map attach <map> <eid>")
-        if len(args) < 3:
-            raise VTTError("Usage: `!map attach <map> <eid>`.")
-        mp = m.attach_map(args[1], _resolve_eid(m, args[2]))
+        role = None
+        rest = []
+        for a in args:
+            if a.lower().startswith("as="):
+                role = a[3:]
+            else:
+                rest.append(a)
+        _check_tail(rest, 3, (), "!map attach <map> <eid> [as=<role>]")
+        if len(rest) < 3:
+            raise VTTError("Usage: `!map attach <map> <eid> [as=<role>]`.")
+        mp = m.attach_map(rest[1], _resolve_eid(m, rest[2]), role=role)
         return await ctx.send(
-            f"Map `{mp.name}` is now carried by `{args[2]}` (a map vehicle): "
-            f"it moves with it, and its units are ejected when it dies or "
-            f"leaves (map_vehicle_death_map).")
+            f"Map `{mp.name}` is now carried by `{rest[2]}` as `{mp.role}` "
+            f"(a map vehicle): it moves with it, and its units are ejected "
+            f"when it dies or leaves (map_vehicle_death_map).")
     if sub == "detach":
         _check_tail(args, 2, (), "!map detach <map>")
         if len(args) < 2:

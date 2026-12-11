@@ -4357,6 +4357,19 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "owner's ceiling (`!owner ceiling`, default 4000000)."
         ),
     },
+    "max_maps_per_match": {
+        "default": 100,
+        "schema": {"type": "int", "min": 1, "max": 1000, "ceiling": True},
+        "desc": (
+            "#509 / #615: the most maps a match may hold. `!map new` (and "
+            "`from=<prefab>`), `!map copy`, a template spawn or clone that "
+            "rebuilds carried maps and a prefab stamp carrying maps are "
+            "refused past it, a spawn or stamp counting every map it would "
+            "add before it adds any. Lowering it keeps the maps a match "
+            "already has. Capped by the bot owner's ceiling (`!owner "
+            "ceiling`, default 1000)."
+        ),
+    },
     "map_vehicle_death_map": {
         "default": "destroy",
         "schema": {"type": "enum", "choices": ["destroy", "wreck"]},
@@ -9573,6 +9586,16 @@ MAP_RESERVED_NAMES = frozenset({
     "remove", "del", "drop", "rm",
     "copy", "use", "var", "fog", "unseen", "attach", "detach", "void",
     "shape", "raycast", "random", "ground"})
+
+
+def map_role_for(map_name: str, eid: str) -> str:
+    """#509: the role a map carried by unit `eid` gets by default: its name
+    less the unit's `<id>_` prefix (`galleon_deck` on `galleon` -> `deck`),
+    else its whole name."""
+    pre = f"{eid}_"
+    if map_name.startswith(pre) and len(map_name) > len(pre):
+        return map_name[len(pre):]
+    return map_name
 
 
 def check_map_name(name: Any) -> None:
@@ -16030,6 +16053,10 @@ class Map:
     # The unit carrying this map (nested maps, `!map attach`): its map
     # vehicle. None for a map of its own.
     vehicle: Optional[str] = None
+    # Its role on that vehicle (#509: `deck`, `hold`), set at attach; a map
+    # rebuilt from a template or prefab is named `<vehicle id>_<role>`, and
+    # inner_map(eid, role) finds it on any copy. None while uncarried.
+    role: Optional[str] = None
     # Void cells: cells of the width x height rectangle that don't exist
     # (`!map void`, `!map shape`), so a map can take any shape. in_bounds
     # answers False for them, so placement, moves, footprints, tile and
@@ -16971,6 +16998,7 @@ class Map:
             "vars": jcopy(self.vars),
             "var_names": dict(self.var_names),
             "vehicle": self.vehicle,
+            **({"role": self.role} if self.role else {}),
             "tiles": self.ser_tiles(),
             "zones": self.ser_zones(),
             "corpses": self.ser_corpses(),
@@ -16993,6 +17021,11 @@ class Map:
         mp.vars = jcopy(raw_vars) if isinstance(raw_vars, dict) else {}
         veh = d.get("vehicle")
         mp.vehicle = veh if isinstance(veh, str) and veh else None
+        role = d.get("role")
+        # A wreck (map_vehicle_death_map wreck) keeps its role for the
+        # revive that re-attaches it.
+        mp.role = (role if isinstance(role, str) and ID_RE.fullmatch(role)
+                   else None)
         raw_vn = d.get("var_names")
         mp.var_names = {str(k): str(v) for k, v in raw_vn.items()
                         if k in MAP_VAR_NAME_RULES and isinstance(v, str)
@@ -20380,7 +20413,20 @@ class Match:
                 f"over the match_cell_limit of {cap} (now "
                 f"{self.cells_total()}).")
 
-    def add_map(self, name: str, width: int, height: int) -> "Map":
+    def check_map_count(self, extra: int, where: str) -> None:
+        """Refuse when `extra` more maps would pass max_maps_per_match."""
+        try:
+            cap = int(self.rules.get("max_maps_per_match", 100))
+        except (TypeError, ValueError):
+            cap = 100
+        if len(self.maps) + extra > cap:
+            raise VTTError(
+                f"{where}: the match would hold {len(self.maps) + extra} "
+                f"maps, past the max_maps_per_match limit of {cap} (now "
+                f"{len(self.maps)}).")
+
+    def add_map(self, name: str, width: int, height: int,
+                where: str = "!map new") -> "Map":
         """A new empty map, after every existing one."""
         check_map_name(name)
         if name in self.maps:
@@ -20389,8 +20435,9 @@ class Match:
             if not isinstance(v, int) or isinstance(v, bool) or v < 1:
                 raise VTTError("A map's width and height must be whole "
                                "numbers of at least 1.")
-        check_grid_dimensions(width, height, self.rules, "!map new")
-        self.check_cell_limit(width * height, "!map new")
+        check_grid_dimensions(width, height, self.rules, where)
+        self.check_map_count(1, where)
+        self.check_cell_limit(width * height, where)
         mp = Map(name, width, height)
         self.fill_default_map_vars(mp)
         self.maps[name] = mp
@@ -20560,10 +20607,12 @@ class Match:
         check_map_name(new)
         if new in self.maps:
             raise DuplicateId(f"This match already has a map `{new}`.")
+        self.check_map_count(1, "!map copy")
         self.check_cell_limit(src.grid_width * src.grid_height, "!map copy")
         mp = Map.from_dict(new, src.to_dict())
         mp.explored, mp.fog_reveals = {}, {}
         mp.vehicle = None
+        mp.role = None
         mp.corpses = {}
         renamed: Dict[str, str] = {}
         zones: Dict[str, Dict[str, Any]] = {}
@@ -21166,11 +21215,19 @@ class Match:
                     f"`{dest.name}`, past the map_nesting_depth limit of "
                     f"{cap} (`!owner ceiling`).")
 
-    def attach_map(self, name: str, eid: str) -> "Map":
+    def attach_map(self, name: str, eid: str,
+                   role: Optional[str] = None) -> "Map":
         """Make unit `eid` carry map `name` (its map vehicle). Refuses a
         body part, a map another unit carries, a unit standing on the map
-        or inside it, and nesting past the map_nesting_depth owner limit."""
+        or inside it, and nesting past the map_nesting_depth owner limit.
+        `role` (#509) names the map on its vehicle; default the map's name
+        less the unit's `<id>_` prefix. Two maps of one vehicle can't share
+        a role."""
         mp = self.get_map(name)
+        role = map_role_for(name, eid) if role is None else role
+        if not isinstance(role, str) or not ID_RE.fullmatch(role):
+            raise VTTError(f"A map role uses letters, digits, `_` and `-` "
+                           f"only; `{role}` can't be one.")
         e = self.entities.get(eid)
         if e is None:
             raise NotFound(f"Entity '{eid}' not found.")
@@ -21197,16 +21254,30 @@ class Match:
                 f"Attaching map `{name}` to `{eid}` would nest maps {depth} "
                 f"deep, past the map_nesting_depth limit of {cap} "
                 f"(`!owner ceiling`).")
+        for other in self.maps_carried_by(eid):
+            if other is not mp and other.role == role:
+                raise VTTError(
+                    f"`{eid}` already carries map `{other.name}` as "
+                    f"`{role}`; give this one another role (`as=<role>`).")
         mp.vehicle = eid
+        mp.role = role
         return mp
 
     def detach_map(self, name: str) -> "Map":
-        """Make map `name` a map of its own again."""
+        """Make map `name` a map of its own again (its role goes too)."""
         mp = self.get_map(name)
         if not mp.vehicle:
             raise VTTError(f"Map `{name}` isn't carried by any unit.")
         mp.vehicle = None
+        mp.role = None
         return mp
+
+    def inner_map(self, eid: str, role: str) -> Optional["Map"]:
+        """The map unit `eid` carries as `role` (#509), or None."""
+        for mp in self.maps_carried_by(eid):
+            if mp.role == role:
+                return mp
+        return None
 
     def _turn_sorted(self, units: List["Entity"]) -> List["Entity"]:
         """`units` in turn order, then the rest by id."""
@@ -21271,6 +21342,7 @@ class Match:
                                         (e.x, e.y, w, h), e.id)
         for mp in maps:
             mp.vehicle = None
+            mp.role = None
         return log
 
     def _run_map_vehicle_program(self, src: str, target: Optional[str],
@@ -37309,7 +37381,7 @@ class Match:
                     or name not in self.maps:
                 continue
             try:
-                self.attach_map(name, e.id)
+                self.attach_map(name, e.id, role=self.maps[name].role)
             except VTTError as ex:
                 death_log.append(f"⚠️ `{e.id}` doesn't carry map `{name}` "
                                  f"again: {ex}")
@@ -39390,6 +39462,7 @@ class Match:
             if mp.vehicle and (mp.vehicle not in m.entities
                                or m.entities[mp.vehicle].part_of):
                 mp.vehicle = None
+                mp.role = None
         # A team an older build stored as a number reads as the text every
         # write now stores (so `1` and "1" are one team in formulas too), and
         # a var under a name now reserved (`map`) moves to `<name>_old` with

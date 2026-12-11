@@ -57622,3 +57622,60 @@ Discord a button only its user opens). `?choose cancel` drops a menu.
 `!action list` offers buttons for the actions that take no target and can
 be used now (talk takes a target; rest is on cooldown), and pressing one
 runs it. With the answers typed no menu is offered.
+
+SCENARIO 1471 — Map roles (#509): `!map attach <map> <unit> [as=<role>]` names the map's role on its carrier (default: the map name less the unit's `<id>_` prefix), a second map of one role on a carrier refused, inner_map() / map_role() read it on a 2×2 carrier, detach clears it, and max_maps_per_match bounds `!map new` / `!map copy`
+----------------------------------------------------------------------
+
+!match new mr MR 8 8
+!match use mr
+!map new galleon_deck 4 4
+!map new hold 3 3
+!map new spare 2 2
+!ent add galleon Galleon 50 2 2 map=main
+!ent set_var galleon footprint_w 2
+!ent set_var galleon footprint_h 2
+!map attach galleon_deck galleon
+?? Map `galleon_deck` is now carried by `galleon` as `deck`
+!map attach hold galleon as=cargo
+?? as `cargo`
+!map attach spare galleon as=deck
+?? ❌ `galleon` already carries map `galleon_deck` as `deck`; give this one another role (`as=<role>`).
+!map attach spare galleon as=bad.role
+?? ❌ A map role uses letters, digits
+!assert "inner_map('galleon', 'deck') == 'galleon_deck'"
+!assert "inner_map('galleon', 'cargo') == 'hold'"
+!assert "inner_map('galleon', 'nope') == None"
+!assert "map_role('hold') == 'cargo'"
+!assert "map_role('spare') == None"
+!ent set_var galleon deckname "$(inner_map('galleon', 'deck'))"
+!assert "entity[galleon].deckname == 'galleon_deck'"
+!map detach hold
+!assert "map_role('hold') == None"
+!map attach spare galleon as=cargo
+?? as `cargo`
+!as restart
+!match use mr
+!assert "map_role('spare') == 'cargo' and inner_map('galleon', 'deck') == 'galleon_deck'"
+!map list
+?? - `spare`: 2x2, 0 units, carried by `galleon` as `cargo`
+!system set default max_maps_per_match 4
+!map new extra 2 2
+?? ❌ !map new: the match would hold 5 maps
+!map copy hold extra
+?? ❌ !map copy: the match would hold 5 maps
+!system set default max_maps_per_match 5
+!map new extra 2 2
+?? Created map `extra`
+!system set default max_maps_per_match 0
+?? ❌
+
+Expected: attaching `galleon_deck` to `galleon` gives it the role `deck`
+(the name less `galleon_`); `as=cargo` names `hold`'s role; a second
+`deck` on the galleon and a role that isn't an id word are refused.
+inner_map() finds a carried map by its role, map_role() reads a map's role
+(None for an uncarried map), and a `$()` argument reads them too. A
+detached map loses its role; roles survive a restart and `!map list`
+names them. With
+max_maps_per_match 4 (four maps held) a fifth map, made or copied, is
+refused naming the limit; at 5 it is made. The rule takes no value below
+1.
