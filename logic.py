@@ -5576,6 +5576,20 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "entity's vars."
         ),
     },
+    "template_save_entities_inside": {
+        "default": True,
+        "schema": {"type": "bool"},
+        "desc": (
+            "#509: whether `!template save` of a unit carrying maps (and "
+            "`!ent clone` of one) keeps the units standing on those maps, "
+            "the corpses lying there and the maps those units carry in "
+            "turn. On (default): the whole ship, crew and all; off: the "
+            "maps' terrain alone (size, voids, tiles, zones, map vars). "
+            "`!template save ... save_entities_inside=on|off` decides for "
+            "one save. Either way a spawn rebuilds each map as `<new unit "
+            "id>_<role>`, with the units' ids kept when free, else numbered."
+        ),
+    },
     "template_pinning": {
         "default": False,
         "schema": {"type": "bool"},
@@ -34369,7 +34383,9 @@ class Match:
     # ---- saved entity templates (the server's library; see MatchManager) ----
     def capture_template(self, e: "Entity", saved_by: Optional[str] = None,
                          saved_by_name: Optional[str] = None,
-                         notes: Optional[List[str]] = None) -> Dict[str, Any]:
+                         notes: Optional[List[str]] = None,
+                         entities_inside: Optional[bool] = None
+                         ) -> Dict[str, Any]:
         """A unit as a server template: its JSON (Entity.to_dict) minus its
         identity — no id, position or mount link — with its whole body-part
         subtree under `parts`. Part positions are stored relative to the
@@ -34378,14 +34394,61 @@ class Match:
         template holds no unit id. Part ids are stored as TEMPLATE_ROOT +
         their own name (`dragon_head` of `dragon` -> `@root_head`, `torso` ->
         `@root_torso`), so a spawned `dragon2` gets `dragon2_head` and
-        `dragon2_torso`."""
+        `dragon2_torso`. The maps the unit carries (#509) go under `maps`
+        (carried_map_records), with the units on them per
+        `entities_inside` (default the template_save_entities_inside
+        rule)."""
         if e.part_of:
             raise VTTError(f"`{e.id}` is a body part — save its parent instead.")
         token = _SAVING_TO_LIBRARY.set(True)
         try:
-            return self._capture_template(e, saved_by, saved_by_name, notes)
+            d = self._capture_template(e, saved_by, saved_by_name, notes)
+            recs = self.carried_map_records(e, entities_inside, notes)
+            if recs:
+                d["maps"] = recs
+            return d
         finally:
             _SAVING_TO_LIBRARY.reset(token)
+
+    def carried_map_records(self, e: "Entity",
+                            entities_inside: Optional[bool] = None,
+                            notes: Optional[List[str]] = None
+                            ) -> List[Dict[str, Any]]:
+        """The maps unit `e` carries as prefab-shaped records (#509), its
+        own id read as TEMPLATE_ROOT (the vehicle of each, the owner of a
+        zone on them): the units, corpses and nested maps on them when
+        `entities_inside` (default the template_save_entities_inside
+        rule), else the terrain alone. Run under _SAVING_TO_LIBRARY."""
+        from prefab import capture_map_record, map_levels, PREFAB_KINDS
+        carried = self.maps_carried_by(e.id)
+        if not carried:
+            return []
+        if entities_inside is None:
+            entities_inside = bool(self.rules.get(
+                "template_save_entities_inside", True))
+        kinds = set(PREFAB_KINDS) if entities_inside else {"tiles", "zones"}
+        notes = [] if notes is None else notes
+        saved_ids: Set[str] = {e.id}
+        seen = {mp.name for mp in carried}
+        recs = [capture_map_record(self, cm, kinds, notes, saved_ids, seen)
+                for cm in carried]
+        pre = e.id + "_"
+        for rec in recs:
+            rec["vehicle"] = TEMPLATE_ROOT
+            # A zone named after the carrier (`galleon_helm`) keeps that
+            # shape on a copy (`galleon2_helm`): the id it names is read
+            # as TEMPLATE_ROOT too.
+            if rec.get("zones"):
+                rec["zones"] = {
+                    (TEMPLATE_ROOT + zn[len(e.id):]
+                     if zn.startswith(pre) and len(zn) > len(pre) else zn): z
+                    for zn, z in rec["zones"].items()}
+        for lv in map_levels({"maps": recs})[1:]:
+            for z in (lv.get("zones") or {}).values():
+                for k in ("owner", "anchor"):
+                    if z.get(k) == e.id:
+                        z[k] = TEMPLATE_ROOT
+        return recs
 
     def _capture_template(self, e: "Entity", saved_by: Optional[str],
                           saved_by_name: Optional[str],
@@ -34451,10 +34514,29 @@ class Match:
         from action import _rollback_match
         if not isinstance(template, dict):
             raise VTTError(f"Template `{name}` is not an entity dict.")
-        self.check_unit_room(self._body_count(template), f"`{name}`")
+        recs = template.get("maps") if isinstance(
+            template.get("maps"), list) else []
+        if recs:
+            # Carried maps (#509): the unit's id is chosen now, so the
+            # maps' names (`<id>_<role>`), the ids of the units on them and
+            # the limits are settled before anything spawns.
+            from prefab import map_levels
+            exact_id = exact_id if exact_id is not None \
+                else self.mint_entity_id(name)
+            template = copy.deepcopy(template)
+            plan, idmap = self._plan_carried_maps(
+                template, exact_id, mp, f"Template `{name}`",
+                f"template `{name}`",
+                "the template a shorter name (its units' ids follow it)")
+            inner = sum(len(r.get("units") or [])
+                        for r in map_levels(template)[1:])
+        else:
+            plan, idmap, inner = [], {}, 0
+        self.check_unit_room(self._body_count(template) + inner,
+                             f"`{name}`")
         pre = self.to_dict(include_history=False)
         root = {k: copy.deepcopy(v) for k, v in template.items()
-                if k not in ("parts",) + _TEMPLATE_LIBRARY_KEYS}
+                if k not in ("parts", "maps") + _TEMPLATE_LIBRARY_KEYS}
         if not root.get("name"):
             root["name"] = name
         body_tok = SPAWN_BODY_PARTS.set(
@@ -34482,10 +34564,62 @@ class Match:
                     log += self._apply_statblock_parts(e, parts)
                     if new_id in self.entities:
                         self._restamp_parts_for(new_id)
+            if plan and new_id in self.entities:
+                log += self._build_carried_maps(template, plan, idmap)
         except Exception:
             _rollback_match(self, None, pre)
             raise
         return new_id, log
+
+    def _plan_carried_maps(self, form: Dict[str, Any], new_id: str,
+                           mp: Optional["Map"], who: str, where: str,
+                           shorten: str,
+                           reserved_ids: Optional[Set[str]] = None
+                           ) -> Tuple[List[Tuple[Dict[str, Any], str]],
+                                      Dict[str, str]]:
+        """A template's (or clone's) carried map records (#509) planned for
+        a unit spawning as `new_id` on map `mp` (None = the match's only
+        map): (plan, id map), from prefab.plan_records, the records'
+        TEMPLATE_ROOT read as `new_id`. Stored [x, y, map] values in `form`
+        naming a saved map follow its new name (in place)."""
+        from prefab import plan_records, map_levels
+        tmp = mp or self.get_map()
+        idmap: Dict[str, str] = {TEMPLATE_ROOT: new_id}
+        # The ids the unit's parts will take (`@root_head` -> `<id>_head`)
+        # stay free for them.
+        reserved = {new_id} | set(reserved_ids or ())
+        parts = form.get("parts")
+        for p in (parts.values() if isinstance(parts, dict) else parts or []):
+            pid = p.get("id") if isinstance(p, dict) else None
+            if isinstance(pid, str) and pid.startswith(TEMPLATE_ROOT):
+                reserved.add(new_id + pid[len(TEMPLATE_ROOT):])
+        plan = plan_records(self, tmp, form, idmap,
+                            self._taken_entity_ids() | reserved, set(),
+                            who, where, shorten)
+        names = {r.get("name"): n for r, n in plan}
+        remap_map_coords({k: v for k, v in form.items()
+                          if k not in _TEMPLATE_LIBRARY_KEYS}, names)
+        plan = list(zip(map_levels(form)[1:], [n for _r, n in plan]))
+        return plan, idmap
+
+    def _build_carried_maps(self, form: Dict[str, Any],
+                            plan: List[Tuple[Dict[str, Any], str]],
+                            idmap: Dict[str, str]) -> List[str]:
+        """Rebuild planned carried map records (#509) once their outermost
+        vehicle stands: each map with its contents (prefab.build_record),
+        then the arrival of its zones. Returns the log, the ⚠️ notes and a
+        line naming the maps."""
+        from prefab import build_record
+        log: List[str] = []
+        notes: List[str] = []
+        zones: List[str] = []
+        lvl = {"var_names": form.get("var_names") or {}}
+        for rec, new in plan:
+            zones += build_record(self, lvl, rec, new, idmap, None, log,
+                                  notes)
+        for zn in zones:
+            log += self.zone_made(zn, surface=False)
+        return notes + log
 
     # ---- partial templates (see TEMPLATE_MARKER for the two forms) ----------
     def _template_library(self) -> Dict[str, Any]:
@@ -43591,7 +43725,7 @@ _TEMPLATE_IDENTITY_KEYS = ("id", "x", "y", "map", "part_of", "mounted_on",
 # and the library metadata. Any other key is dropped with a note (Y3: a
 # misspelled `statuses` stored, shown and ignored at spawn).
 _ENTITY_TEMPLATE_KEYS = ("name", "vars", "status", "passives", "clamps",
-                         "facing", "parts", "segments", "var_names")
+                         "facing", "parts", "segments", "var_names", "maps")
 
 
 def check_template_name(name: Any, legacy: bool = False) -> str:
@@ -43869,6 +44003,24 @@ def reader_template(tpl: Dict[str, Any], rules: Dict[str, Any],
         out["parts"] = {k: (dict(p, vars=view(p.get("vars")))
                             if isinstance(p, dict) and "vars" in p else p)
                         for k, p in parts.items()}
+    if isinstance(tpl.get("maps"), list):
+        # The units on the maps it carries (#509), read the same way.
+        def recs_view(recs: Any) -> Any:
+            out_r = []
+            for r in recs if isinstance(recs, list) else []:
+                if not isinstance(r, dict):
+                    out_r.append(r)
+                    continue
+                r2 = dict(r)
+                if isinstance(r.get("units"), list):
+                    r2["units"] = [dict(u, vars=view(u.get("vars")))
+                                   if isinstance(u, dict) and "vars" in u
+                                   else u for u in r["units"]]
+                if isinstance(r.get("maps"), list):
+                    r2["maps"] = recs_view(r["maps"])
+                out_r.append(r2)
+            return out_r
+        out["maps"] = recs_view(tpl["maps"])
     return out
 
 
@@ -44254,6 +44406,21 @@ def check_template(data: Any, name: str,
         else:
             raise VTTError(f"Template `{name}`: `parts` must be a list or an "
                            f"object.")
+    if "maps" in d:
+        # The maps the unit carries (#509), as a prefab holds them; the
+        # vehicle of each outermost map is the unit itself (TEMPLATE_ROOT).
+        from prefab import check_map_records, check_record_refs, map_levels
+        ids: Set[str] = {TEMPLATE_ROOT}
+        check_map_records(d["maps"], name, f"Template `{name}`",
+                          "the template", {TEMPLATE_ROOT: d}, ids, 0,
+                          f"Template `{name}`")
+        check_record_refs(d, f"Template `{name}`", ids, "the template")
+        for lv in map_levels(d)[1:]:
+            for u in lv.get("units") or []:
+                _check_file_markers(u.get("vars"),
+                                    f"Template `{name}` unit `{u['id']}`")
+        if not d["maps"]:
+            del d["maps"]
     _check_file_markers(d.get("vars"), f"Template `{name}`")
     for pt in (parts.values() if isinstance(parts, dict) else parts or []):
         if isinstance(pt, dict):
@@ -44460,6 +44627,16 @@ def template_refs_of(tpl: Dict[str, Any]) -> List[str]:
     for p in (parts.values() if isinstance(parts, dict) else parts or []):
         if isinstance(p, dict):
             names += file_refs(p.get("vars"))
+    # The units on the maps it carries (#509).
+    todo = list(tpl.get("maps") or []) if isinstance(tpl.get("maps"),
+                                                     list) else []
+    while todo:
+        rec = todo.pop()
+        if isinstance(rec, dict):
+            for u in rec.get("units") or []:
+                if isinstance(u, dict):
+                    names += file_refs(u.get("vars"))
+            todo += [r for r in rec.get("maps") or [] if isinstance(r, dict)]
     return sorted(set(names))
 
 
@@ -45550,12 +45727,16 @@ class MatchManager:
             raise VTTError(
                 f"'{eid}' is a body part — transfer its parent instead.")
         carried = src.maps_carried_by(eid)
-        if move and carried:
+        if carried:
+            # Carried maps don't cross matches yet (#509 left copy and
+            # transfer out): a copy would arrive without them.
             raise VTTError(
                 f"`{eid}` carries map(s) "
                 f"{', '.join(f'`{mp.name}`' for mp in carried)}; a unit "
-                f"carrying a map can't move to another match (`!map detach` "
-                f"them first).")
+                f"carrying a map can't be "
+                f"{'moved' if move else 'copied'} to another match yet "
+                f"(`!map detach` them first, or save it as a template and "
+                f"spawn it there).")
         # BFS the part subtree so parents are spawned before their children.
         order = [eid]
         i = 0

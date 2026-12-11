@@ -26456,7 +26456,7 @@ SCENARIO 848 — Map vehicles: hidden carriers, transfers refused, undo, restart
 !map list
 ?? - `hold`: 3x3, 1 unit, carried by `sub`
 !ent transfer sub other 2 2
-?? ❌ `sub` carries map(s) `hold`; a unit carrying a map can't move to another match (`!map detach` them first).
+?? ❌ `sub` carries map(s) `hold`; a unit carrying a map can't be moved to another match yet
 !match use other
 !match link nh
 !match use nh
@@ -56128,8 +56128,8 @@ choice with no answer lists its options; with random_seed set, the same command 
 `fail()` after a roll rolls the same number on each try. `from=` naming no unit, or a dead one, is refused.
 HARNESS-ALLOWS-SYNTAX-ERRORS
 
-SCENARIO 1441 — A template save or clone of a map carrier says the carried maps are left out (W31)
------------------------------------------------------------------------------------------------------
+SCENARIO 1441 — A template save or clone of a map carrier keeps its carried maps (W31, #509)
+------------------------------------------------------------------------------------------
 !match new w31 W31 10 8
 !match use w31
 !ent add ship Ship 20 2 2 1 map=main
@@ -56138,16 +56138,19 @@ SCENARIO 1441 — A template save or clone of a map carrier says the carried map
 !map new deck 4 3
 !map attach deck ship
 !template save ship galleon
-?? leaves out the map(s) `ship` carries (`deck`)
+?? Carried maps saved with it
+?? - `deck` of the unit: 4x3
 !ent clone ship ship_b
-?? The clone leaves out the map(s) `ship` carries (`deck`)
-!assert "len(inner_maps('ship_b')) == 0"
+?? Carried maps rebuilt: `ship_b_deck` (`deck` of `ship_b`).
+!assert "inner_maps('ship_b') == ['ship_b_deck'] and inner_map('ship_b', 'deck') == 'ship_b_deck'"
 !assert "len(inner_maps('ship')) == 1"
 !ent add rat Rat 5 6 6 1 map=main
 !template save rat rat_t
-?! leaves out
-Expected: a 2×2 ship carrying `deck`: `!template save` stores the ship with a ⚠️ naming `deck` as left out, `!ent clone`
-says the same and the copy carries nothing; a unit carrying no map saves with no such line.
+?! Carried maps
+Expected: a 2×2 ship carrying `deck` (role `deck`, its name): `!template
+save` stores the ship with its map and lists it; `!ent clone` rebuilds the
+map for the copy as `ship_b_deck`, attached under the same role. A unit
+carrying no map saves with no such line.
 
 SCENARIO 1442 — Status aura zones refuse edits, `aura -` on a level entry, a glued part's aura rings its body (L87, user answers 6, 8, 9)
 ---------------------------------------------------------------------------------------------------------------------------------------
