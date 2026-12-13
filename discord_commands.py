@@ -614,6 +614,10 @@ class DiscordCtxWrapper:
         as long as an approval request (pending_request_expiry_seconds)."""
         limit = m.request_expiry() if hasattr(m, "request_expiry") else None
         timeout = float(limit) if limit else None
+        # The post holds the prompt cut to fit one message (a prompt near
+        # 2000 characters lost its menu and the fallback alike).
+        if len(prompt) > 1500:
+            prompt = prompt[:1499] + "…"
         try:
             view = _ChoiceView(m.id, self.user_id, prompt, options, lo, hi,
                                name, args, self._mgr, timeout=timeout)
@@ -1114,6 +1118,10 @@ class _ChoiceView(discord.ui.View):
         self._lo, self._hi = lo, hi
         self._name, self._args, self._mgr = name, list(args), mgr
         self._page = 0
+        # Set before the first await of a pick, a number sent or Cancel
+        # (L147: two picks, or a Cancel racing a pick, each went through
+        # in the two round trips before the menu was disabled).
+        self._answered = False
         self.message = None
         self._build()
 
@@ -1139,7 +1147,7 @@ class _ChoiceView(discord.ui.View):
                 self.add_item(nxt)
         else:
             num = discord.ui.Button(
-                label=f"Enter a number ({self._lo}-{self._hi})",
+                label=f"Enter a number ({self._lo}-{self._hi})"[:80],
                 style=discord.ButtonStyle.primary)
             num.callback = self._number
             self.add_item(num)
@@ -1148,17 +1156,38 @@ class _ChoiceView(discord.ui.View):
         cancel.callback = self._cancel
         self.add_item(cancel)
 
-    async def _allowed(self, interaction) -> bool:
+    def _may(self, interaction) -> bool:
+        """Whether the clicker may answer: the person who used the action
+        or a host of the match."""
         if str(getattr(interaction.user, "id", "")) == self._asker:
             return True
         m = self._mgr.matches.get(self._mid)
         ictx = _InteractionCtx(interaction, self._mgr)
-        if m is not None and vtt_commands.caller_hosts(ictx, m):
+        return m is not None and bool(vtt_commands.caller_hosts(ictx, m))
+
+    async def _allowed(self, interaction) -> bool:
+        if self._may(interaction):
             return True
         await _click_reply(interaction, "❌ This choice is for the person "
                            "who used the action (or a host).",
                            ephemeral=True)
         return False
+
+    async def _claim(self, interaction) -> bool:
+        """Take the menu's one answer for this click, before any await:
+        False (with a reply only the clicker sees) when it may not answer
+        or the choice was already made."""
+        if not self._may(interaction):
+            await _click_reply(interaction, "❌ This choice is for the "
+                               "person who used the action (or a host).",
+                               ephemeral=True)
+            return False
+        if self._answered:
+            await _click_reply(interaction, "This choice was already made.",
+                               ephemeral=True)
+            return False
+        self._answered = True
+        return True
 
     async def _page_to(self, interaction, page: int) -> None:
         if not await self._allowed(interaction):
@@ -1177,9 +1206,9 @@ class _ChoiceView(discord.ui.View):
         await self._page_to(interaction, self._page + 1)
 
     async def _picked(self, interaction):
-        if not await _ack_click(interaction, "choice"):
+        if not await self._claim(interaction):
             return
-        if not await self._allowed(interaction):
+        if not await _ack_click(interaction, "choice"):
             return
         vals = (interaction.data or {}).get("values") or []
         try:
@@ -1197,12 +1226,20 @@ class _ChoiceView(discord.ui.View):
                                    "person who used the action (or a "
                                    "host).", ephemeral=True)
                 return
+        if self._answered:
+            await _click_reply(interaction, "This choice was already made.",
+                               ephemeral=True)
+            return
         view = self
+        # Discord's text input label holds 45 characters (L148: a long
+        # prompt with a wide range broke it and the click did nothing):
+        # the range first, the prompt in what is left.
+        rng = f" ({view._lo}-{view._hi})"
+        label = (view._prompt[:max(0, 45 - len(rng))] + rng)[:45].strip() \
+            or "Number"
 
         class _NumberForm(discord.ui.Modal, title="Choose a number"):
-            value = discord.ui.TextInput(
-                label=f"{view._prompt[:30]} ({view._lo}-{view._hi})",
-                max_length=20)
+            value = discord.ui.TextInput(label=label, max_length=20)
 
             async def on_submit(self, inter):
                 try:
@@ -1214,6 +1251,9 @@ class _ChoiceView(discord.ui.View):
                                        f"{view._lo} to {view._hi}.",
                                        ephemeral=True)
                     return
+                # A form opened before another answer came in (L147).
+                if not await view._claim(inter):
+                    return
                 if not await _ack_click(inter, "number"):
                     return
                 await view._run(inter, str(n))
@@ -1221,7 +1261,10 @@ class _ChoiceView(discord.ui.View):
         try:
             await interaction.response.send_modal(_NumberForm())
         except Exception:
-            pass
+            await _click_reply(
+                interaction, f"❌ The number form couldn't open. Type the "
+                f"command again with `answer=<n>`, a whole number from "
+                f"{view._lo} to {view._hi}.", ephemeral=True)
 
     async def _run(self, interaction, answer: str) -> None:
         await self._disable()
@@ -1229,9 +1272,9 @@ class _ChoiceView(discord.ui.View):
                             self._args + [f"answer={answer}"])
 
     async def _cancel(self, interaction):
-        if not await _ack_click(interaction, "Cancel"):
+        if not await self._claim(interaction):
             return
-        if not await self._allowed(interaction):
+        if not await _ack_click(interaction, "Cancel"):
             return
         await _click_reply(interaction, "Choice cancelled.", ephemeral=True)
         await self._disable()

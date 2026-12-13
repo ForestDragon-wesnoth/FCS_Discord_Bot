@@ -56101,7 +56101,7 @@ SCENARIO 1440 — Fit-check fixes: unrounded cone bearings, `!turn roll <id>`, s
 !ent set_var solo kit.actions.reward.target none
 !ent set_var solo kit.actions.reward.body "opts = take(shuffle(['a', 'b', 'c', 'd', 'e', 'f']), 3)\nc = choose('Pick one', opts)\nsay('got ' + c)"
 !action solo reward
-?? ('Pick one': b, a, f)
+?? Pick one: `b` / `a` / `f`
 !action solo reward answer=zz
 ?? options: ['b', 'a', 'f']
 !action solo reward answer=a
@@ -57102,8 +57102,10 @@ SCENARIO 1460 — Defaults on zone_get, tile_get and status_get: a missing path 
 !match new gd2 GD2 4 4
 !match use gd
 !host add bob
+!host access set assert all
 !as player ann
 !assert "zone_get('trap', 'secret.code', 'hidden') == 'hidden' and zone_get('trap', 'dmg', 0) == 5"
+?? ✅ Assertion passed
 !as host
 !assert "zone_get('trap', 'secret.code', 'hidden') == 42"
 !system unset default private_zone_data
@@ -57585,7 +57587,7 @@ SCENARIO 1470 — Choice menus and action buttons (#633): a choose() with no ans
 !ent set_var hero actions.talk.target entity
 !ent set_var hero actions.talk.body "q = choose('Ask about', ['the cave', 'the war']); a = choose('Agree?', ['yes', 'no']); say(f'{q} / {a}')"
 !action hero talk elder
-?? [needs_choice]
+?! [needs_choice]
 ?? 🔽 menu: Ask about: `the cave` / `the war`
 ?choose the cave
 ?? 🔽 menu: Agree?: `yes` / `no`
@@ -57618,7 +57620,8 @@ SCENARIO 1470 — Choice menus and action buttons (#633): a choose() with no ans
 ?? the war / no
 
 Expected: the dialogue asks twice: the first `!action hero talk elder`
-refuses with the first question's options in a menu; the pick re-runs the
+offers the first question's options in a menu, with no ❌ refusal above it
+(L146: a question isn't a failed action); the pick re-runs the
 command with `answer=the cave`, which reaches the second question and
 offers its menu; the second pick finishes it. choose_number offers its
 range; an action with private_choice true marks its menu private (on
@@ -57901,3 +57904,500 @@ records of one role are refused; `!ent copy` of a carrier to another
 match is refused. An on_spawn that spawns the ship on its own deck nests
 until map_nesting_depth 2 refuses, and the whole spawn (every level) is
 undone. After a restart the template still rebuilds its deck.
+
+SCENARIO 1475 — Turn fixes (pass 93, 95, 99): a group extra turn in unit mode kept across a rules refresh, an undo and a restart (L125); a done mark ending with its extra turn (L126); a removed unit's done mark (L153); the last unit leaving its side's turn (L137); a death line before the end_turn() header
+----------------------------------------------------------------------
+!match new gt GT 12 8
+!match use gt
+!system set default actions_need_own_turn true
+!ent add r1 R1 10 1 1 5
+!ent add r2 R2 10 3 1 4
+!ent add b1 B1 10 6 1 3
+!ent set_vars r1 team=red footprint_w=2 footprint_h=2
+!ent set_var r2 team red
+!ent set_var b1 team blue
+!ent set_var r1 actions.poke.target none
+!ent set_var r1 actions.poke.body "log('poke')"
+!ent set_var b1 actions.poke.target none
+!ent set_var b1 actions.poke.body "log('poke')"
+!turn next
+!turn grant r1,r2
+!turn next
+?? An extra turn for R1, R2, together
+!system set default death_message_format "💀 {name} fell."
+!assert "side_units() == ['r1', 'r2']"
+!action r1 poke
+?? `R1` used action `poke`.
+!undo command
+!assert "side_units() == ['r1', 'r2']"
+!as restart
+!match use gt
+!assert "side_units() == ['r1', 'r2']"
+!action r1 poke
+?? `R1` used action `poke`.
+!system set default turn_mode team
+!assert "side_units() == []"
+!turn next
+?? It is now **red**'s turn
+!turn grant b1 2
+?? It is now **B1**'s extra turn
+!turn done b1
+!turn next
+?? It is now **B1**'s extra turn
+!action b1 poke
+?? `B1` used action `poke`.
+!match new tt TT 10 8
+!match use tt
+!ent add ga GA 10 1 1 5
+!ent add gb GB 10 3 1 4
+!ent add hb HB 10 6 6 3
+!ent set_var ga team red
+!ent set_var gb team red
+!ent set_var hb team blue
+!turn next
+?? It is now **red**'s turn
+!turn done gb
+!ent remove gb
+!ent add gb GB2 10 3 3 4
+!ent set_var gb team red
+!ent set_var gb actions.poke.target none
+!ent set_var gb actions.poke.body "log('poke')"
+!turn
+?! — done
+!action gb poke
+?? `GB2` used action `poke`.
+!ent remove ga
+!ent remove gb
+?? ⏭ end_turn():
+?? It is now **blue**'s turn
+!ent remove hb
+?? ⏭ end_turn():
+?? No turn order yet: the match has no units that take turns.
+!turn next
+?? No turn order yet: the match has no units that take turns.
+!match new km KM 10 8
+!match use km
+!system set default turn_mode unit
+!system set default death_result corpse
+!ent add k1 K1 10 1 1 5
+!ent add k2 K2 10 3 1 4
+!ent add k3 K3 10 6 1 3
+!ent set_var k1 team red
+!ent set_var k2 team red
+!turn next
+!turn grant k1,k2
+!turn next
+!ent remove k1
+!ent kill k2
+?? 💀 K2 fell.
+?? ⏭ end_turn():
+!assert "current_id() == 'k3'"
+
+Expected: in unit mode a group extra turn for r1 (2×2) and r2 runs as a
+side: `side_units()` names both after an unrelated `!system set`, after
+`!undo command` and after `!as restart`, and r1 still acts under
+actions_need_own_turn (the refresh used to clear the side and leave no
+unit holding the turn). Switching to team mode ends the group turn. In
+team mode b1's done mark in its first extra turn doesn't carry into its
+second, so its action runs. A unit marked done and then removed leaves
+the side's done list, so a new unit under its id isn't listed as done and
+acts. When the last unit taking turns leaves during its side's turn, no
+side holds the turn any more: `!turn next` answers that no unit takes
+turns (it named the gone side forever). In unit mode, the death
+that empties a group extra turn prints before the `⏭ end_turn():` header
+that passes the turn on to k3.
+
+SCENARIO 1476 — A zone owned by a body part counts its owner_turn clock on its body's turns (L127), and an undo back to a group extra turn names its units (pass 93)
+----------------------------------------------------------------------
+!match new zc ZC 12 10
+!match use zc
+!ent add boss Boss 30 2 2 5
+!ent set_vars boss footprint_w=2 footprint_h=2
+!part add boss arm Arm 5 5
+!part locate arm 4 2
+!ent add x X 10 8 8 3
+!zone def new wall
+!zone place wall 6 3 name=wa owner=arm
+!zone set wa expires_in 2
+!zone set wa expires_when owner_turn_end
+!zone place wall 6 5 name=wb owner=boss
+!zone set wb expires_in 2
+!zone set wb expires_when owner_turn_end
+!turn next
+!turn next
+!assert "zone_get('wa', 'expires_in') == 1"
+!turn next
+!turn next
+!assert "not zone_exists('wa') and not zone_exists('wb')"
+!ent set_var x team blue
+!ent set_var boss team red
+!turn grant boss,arm
+!turn next
+?? An extra turn for
+!ent set_var x note 1
+!turn next
+!undo turn
+?? the group of `boss`, `arm`
+
+Expected: the arm, a located part with no initiative of its own, rides
+its body's turns, so its wall `wa` counts down at the end of the boss's
+turns and goes with the boss's `wb` after two of them (it never counted
+before). An undo back to the start of the boss and arm's group extra turn
+in unit mode names the group's units, not a side.
+
+SCENARIO 1477 — Held deaths end with their command and rewind with a rollback (L128, L138): a watcher's `deal_damage(hold=True)`, `!dry`, a failed nested `deaths: end` hit, a strict batch, a removed held unit, a held death at a unit's own turn start
+----------------------------------------------------------------------
+!match new hd HD 12 12
+!match use hd
+!system set default death_result corpse
+!ent add g Gun 50 2 2 9
+!ent add b Bow 50 2 4 8
+!ent set_vars g footprint_w=2 footprint_h=2
+!gpassive add kk on_kill "say(f'on_kill: {killer} killed {victim}')"
+!ent add bb Beta 10 6 6 1
+!watch add wh "match_var_get('alarm', 0) == 1" "deal_damage('bb', 30, hold=True)"
+!match var set alarm 1
+?? 💀 **Beta** (`bb`) died.
+!assert "has_corpse('bb')"
+!dry eval "deal_damage('b', 300, hold=True)"
+?? 💀 **Bow** (`b`) died.
+!assert "is_alive('b')"
+!ent add q Q 10 10 2 1
+!ent set_var b actions.miss.target entity
+!ent set_var b actions.miss.deaths end
+!ent set_var b actions.miss.body "deal_damage(target, 30)\nfail('the bolt never flew')"
+!ent set_var g actions.volley.target entity
+!ent set_var g actions.volley.deaths end
+!ent set_var g actions.volley.body "use_action('b', 'miss', target)\nsay(f'after miss: q hp {entity[target].hp}')\ndeal_damage(target, 30)"
+!action g volley q
+?? 💀 **Q** (`q`) died (Gun's volley).
+?? on_kill: g killed q
+?! Bow's miss
+!ent add q2 Q2 10 10 4 1
+!ent set_var g actions.fizzle.target entity
+!ent set_var g actions.fizzle.deaths end
+!ent set_var g actions.fizzle.body "deal_damage(target, 30)\nfail('fizzled')"
+!ent set_var b actions.shot.target entity
+!ent set_var b actions.shot.body "deal_damage(target, 30)"
+!batch !action g fizzle q2 ; !action b shot q2
+?? 💀 **Q2** (`q2`) died (Bow's shot).
+?? on_kill: b killed q2
+!ent add q4 Q4 10 10 8 1
+!ent set_var b actions.plain.target entity
+!ent set_var b actions.plain.body "deal_damage(target, 30)"
+!ent set_var g actions.mark.body "deal_damage('q4', 1, hold=True)\nremove_entity('q4')\nsummon({'name': 'Q4', 'vars': {'hp': 10, 'max_hp': 10}}, 10, 8)\nuse_action('b', 'plain', 'q4')\nsay(f'new q4 after a lethal plain hit: exists {exists(\"q4\")}')"
+!action g mark
+?? new q4 after a lethal plain hit: exists False
+!ent add t1 T1 10 6 9 20
+!ent add t2 T2 10 8 9 19
+!passive add t1 sl on_turn_start "deal_damage('t1', 99, hold=True)"
+!turn next
+?? 💀 **T1** (`t1`) died.
+!assert "current_id() == 't2'"
+
+Expected: a watcher's held hit on Beta dies in the command that set it off
+(it waited for the next command, and a restart or a copy taken between
+kept Beta at −20 with no hold), and `!dry` of a held hit shows the death
+it would bring. Gun's volley first has Bow's nested `miss` hit q and fail;
+the rollback takes back its queued death with its credit, so Gun's own hit
+kills q and on_kill names g. In a strict batch the failed `fizzle` leaves
+no credit for Bow's shot. A held unit removed and a new q4 summoned under
+its id starts unheld: the plain hit kills it at once. T1's own
+turn-start hit, held, kills it before the turn passes, so its death line
+comes before the pass line and t2's turn line.
+
+SCENARIO 1478 — default_distance_metric reaches `near:` / `within:`, chain_targets, `!zone anchor` and `!map preview` (L131)
+----------------------------------------------------------------------
+!match new dm DM 12 12
+!match use dm
+!system set default default_distance_metric alternating
+!ent add a A 10 2 2 1
+!ent add b B 10 4 4 1
+!ent add c C 10 5 4 1
+!ent add big Big 10 8 8 1
+!ent set_vars big footprint_w=2 footprint_h=2
+!assert "entity_distance('a', 'b') == 3"
+!find near:a:2
+?! (b)
+!find near:a:3
+?? B (b)
+!find within:2:2:2 count
+?? **1** match
+!assert "chain_targets('a', 2, 2) == []"
+!assert "chain_targets('a', 2, 3) == ['b', 'c']"
+!assert "chain_targets('a', 2, 2, '', 'square_radius') == ['b', 'c']"
+!find near:big:1
+?! (c)
+!zone new aura1
+!zone anchor aura1 a 2
+?? (radius 2, alternating): 15 cell(s)
+!map preview burst 2 2 2
+?? [alternating] — 15 cell(s)
+!map preview burst 2 2 2 square_radius
+?? [square_radius] — 16 cell(s)
+!system set default default_distance_metric square_radius
+!find near:a:2
+?? B (b)
+!zone new aura2
+!zone anchor aura2 a 2
+?? (radius 2, square_radius): 16 cell(s)
+
+Expected: under alternating (5-10-5) b is 3 squares from a (two
+diagonals), so `near:a:2` leaves it out and `near:a:3` finds it;
+`within:` reads the same metric. A chain with a jump of 2 can't reach b,
+one of 3 reaches b then c, and `mode=` names another metric for a call.
+The 2×2 `big` at (8,8) is 3 squares from c by its nearest cell, past
+`near:big:1`. An anchored aura and `!map preview burst` without a metric
+take the rule's shape (15 cells for radius 2, as cells_in_burst builds;
+naming square_radius gives 16). Back on square_radius, b is 2 squares
+from a and the aura is the square again.
+
+SCENARIO 1479 — Carrier copies (pass 94, 95, 99): a summon in an on_entity_spawned hook no longer takes an id the stamp planned (L132), carried maps held to max_grid_dimension and `!map copy` too (L135), an empty zone and a dead crew unit's zone owner kept (L150, pass 99), a hidden rider on the map's edge saved with its vehicle (L152)
+----------------------------------------------------------------------
+!match new cp CP 16 12
+!match use cp
+!system set default death_result corpse
+!ent add mate Mate 5 1 1
+!template save mate mate
+!ent remove mate
+!ent add car Car 20 2 2
+!ent set_vars car footprint_w=2 footprint_h=2
+!map new m0 3 5
+!map attach m0 car as=r0
+!ent add c1 Crew1 2 2 5 map=m0
+!ent add c2 Crew2 5 2 2 map=m0
+!ent set_vars c2 footprint_w=2 footprint_h=2
+!ent set_var c1 slots.seat.capacity 1
+!mount c2 c1 seat
+!ent add c3 Crew3 5 3 1 map=m0
+!ent add mate Mate 5 1 2 map=m0
+!zone new trap map=m0
+!zone set trap dmg 5
+!zone def new wall
+!zone place wall 1 1 name=c3_aura owner=c3 map=m0
+!ent kill c3
+!template save car t1
+?? `r0` of the unit: 3x5, 2 units, 2 zones, 1 corpse
+?! left out
+!gpassive add spawner on_entity_spawned "if self == 't1': summon_template('mate', 12, 10, map='main')"
+!template spawn t1 12 6 map=main
+?? Carried maps rebuilt: `t1_r0`
+!assert "sorted(zone_names(map='t1_r0')) == ['t1_c3_aura', 't1_trap']"
+!assert "zone_get('t1_trap', 'dmg') == 5"
+!assert "has_corpse(zone_owner('t1_c3_aura'))"
+!find map:t1_r0 count
+?? **3** matches
+!ent clone car cc 12 1 map=main
+?? Carried maps rebuilt: `cc_r0`
+?! left out
+!assert "sorted(zone_names(map='cc_r0')) == ['cc_c3_aura', 'cc_trap']"
+!prefab save shipyard 2 2 3 3 map=main
+!prefab stamp shipyard 6 8 map=main
+?? Stamped prefab `shipyard`
+!system set default max_grid_dimension 4
+!template spawn t1 6 2 map=main
+?? ❌
+?? carried map `m0`: height 5 is over the max_grid_dimension of 4
+!map copy m0 m0b
+?? ❌ !map copy: height 5 is over the max_grid_dimension of 4
+
+Expected: the crew's 2×2 rider c2 rides hidden inside c1 on the deck's
+bottom row; measured by its vehicle, it no longer leaves c1 and itself out
+of the save (two units, one ⚠️ line at most). The empty `trap` zone, with
+its data, and the zone owned by the dead c3 come through a template spawn
+and a clone, the owner naming c3's corpse in the copy. The global passive
+summons a `mate` when the carrier `t1` spawns; the deck's own crew `mate`
+was planned an id first and the summon takes another, so the spawn, the
+clone and a stamp of the carrier all go through. With max_grid_dimension
+4 the 3×5 deck is refused at a spawn and by `!map copy`, as `!map new`
+refuses it.
+
+SCENARIO 1480 — Maps a team view can't name (pass 96): an empty zone on an unseen map stays out of `!zone list` / `info` (L139), map edits opened to players name only the units the view sees (L140), and the management forms refuse an unnameable map like a missing one (L142)
+----------------------------------------------------------------------
+!match new mv MV 10 10
+!match use mv
+!ent add hero Hero 10 1 1
+!ent set_vars hero team=red fog_vision_radius=2 footprint_w=2 footprint_h=2
+!ent add spy Spy 10 9 9
+!ent set_var spy team blue
+!map new vault 5 5
+!ent add guard Guard 10 2 2 map=vault
+!ent set_var guard team blue
+!zone new trapdoor map=vault
+!zone set trapdoor note under_the_rug
+!zone new gold_room map=vault
+!zone add gold_room 1 1
+!match fog on map=all
+!match bind pov=red
+!host access set map all
+!host access set zone all
+!as player alice
+!zone list
+?! trapdoor
+?! vault
+!zone info trapdoor
+?? ❌
+?! under_the_rug
+!map resize 5 5 map=main
+?? (1 unit this channel's view can't see)
+?! spy
+!map remove main
+?? (`hero`, 1 unit this channel's view can't see)
+!map void add 9 9 map=main
+?? 1 unit this channel's view can't see
+?! spy
+!map remove vault
+?? ❌ Could not find a map named `vault`. Either this map does not exist, or this channel currently does not have permission to view it.
+!map rename vault cellar
+?? ❌ Could not find a map named `vault`.
+!map copy vault v2
+?? ❌ Could not find a map named `vault`.
+!map detach vault
+?? ❌ Could not find a map named `vault`.
+!map attach vault hero
+?? ❌ Could not find a map named `vault`.
+!map shape vault "#####/#####/#####/#####/#### "
+?? ❌ Could not find a map named `vault`.
+!as host
+!zone list
+?! trapdoor
+!map rename vault cellar
+?? Renamed map `vault` to `cellar`.
+!as view omniscient
+!zone list
+?? trapdoor
+
+Expected: a red player's view hasn't seen `vault` (blank_unnamed), so
+its empty `trapdoor` zone is no longer listed or read (it named the map
+and printed its data). The host opened `!map` to players: a resize, a
+remove and a void edit refused for units in the way name the 2×2 hero the
+view sees and count the hidden spy without naming it. Remove, rename,
+copy, detach, attach and shape of `vault` answer as for a missing map,
+the wording `!map use` gives. A host's read in the red channel shows
+the red view too, while a host's edit states the facts and renames the
+map; an omniscient view lists the zone.
+
+SCENARIO 1481 — Small refusals (pass 94-99): `!zone add` on a void or off the map makes no zone (L149), time unit sizes and parse_duration's words (L136), a negative cone half angle, infinity where a whole number goes, tile_get's own name, a nested summon_template refusal named once, `!mod show` printing a tag expression whole, min_cover passing a share shown as 1
+----------------------------------------------------------------------
+!match new sr SR 8 8
+!match use sr
+!map void add 6 3
+!zone add zz00 6 3
+?? ❌ (6,3) is a void cell
+!zone add zz01 9 9
+?? ❌ (9,9) outside 8x8
+!assert "not zone_exists('zz00') and not zone_exists('zz01')"
+!history list command
+?! zz00
+!system set default time_units "d:99999999999999999,m:1"
+?? ❌
+?? size is at most 1000000000000000
+!system set default time_units "d:1440,h:60,m:1"
+!assert "parse_duration('1d 8h 30m') == 1950 and parse_duration('3 d') == 4320"
+!eval "parse_duration('2 1d')"
+?? isn't a time
+!eval "parse_duration('99999999999999999d')"
+?? too large
+!eval "cells_in_cone(4, 4, 'up', 3, -5)"
+?? half_angle can't be negative
+!eval "cells_in_burst(5, 5, 1e309)"
+?? a number is infinite or NaN where a whole number goes
+!eval "tile_get(1e9, 1, 'q', 9)"
+?? tile_get(x, y, path): x must be int
+!ent add imp Imp 5 2 2
+!template save imp imp
+!template on_spawn imp "summon_template('nope', 5, 5)"
+!eval "summon_template('imp', 6, 6)"
+?! summon_template: summon_template:
+!ent add w W 10 4 6
+!ent set_vars w footprint_w=2 footprint_h=2
+!ent set_vars w modifiers.one.stat=ac modifiers.one.op=add modifiers.one.value=3 "modifiers.one.tags=fire or cold"
+!mod show w ac 10 fire
+?? tags=fire or cold
+!match new cv CV 30 30
+!match use cv
+!assert "[[21, 3], 1] in cells_in_cone(20, 4, 48.503, 5.5, 30, end='flat', cover='fraction')"
+!assert "[21, 3] in cells_in_cone(20, 4, 48.503, 5.5, 30, end='flat', min_cover=1)"
+
+Expected: a zone add on a void or off the map refuses and leaves no
+empty zone and no undo step. A time unit size past 10^15 is refused
+before it is read (5000 digits crashed `!system set`); parse_duration
+takes a space between a number and its unit, never joins two numbers
+('2 1d' was 21 days), and refuses a time past 10^15. A negative cone
+half angle is refused (the plain and cover forms read it differently),
+1e309 where a whole number goes answers in words, and tile_get with a
+default names itself. The imp's on_spawn summons a template the server
+lacks: the refusal names summon_template once. A modifier tag expression
+prints whole in `!mod show` (it printed letter by letter). The flat
+cone's edge cuts a sliver off cell (21,3), whose share shows as 1:
+`min_cover=1` keeps it (it compared the unrounded share).
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1482 — Choices and Tab (pass 96, 98, 99): a question left for a menu isn't a failed action (L146), a private choice's refusal keeps its options to itself (L145), an option named Cancel and options of mixed types pick themselves, Tab on the system library forms (L141), on slots that name one kind (L151), on fixed option values, and on a very long line
+----------------------------------------------------------------------
+!match new cq CQ 10 8
+!match use cq
+!ent add imp Imp 10 2 2 5
+!ent set_vars imp mana=10 footprint_w=2 footprint_h=2
+!gpassive add fz on_action_failed "entity[actor].mana = entity[actor].mana - 1"
+!ent set_var imp actions.go.target none
+!ent set_var imp actions.go.body "x = choose('Where', ['n', 's'])\nmatch_var_set('went', x)"
+!action imp go
+?! [needs_choice]
+?? 🔽 menu: Where: `n` / `s`
+!assert "entity[imp].mana == 10"
+!log 3
+?! failed
+!history list command
+?! !action imp go
+?choose s
+!assert "match_var_get('went') == 's' and entity[imp].mana == 10"
+!ent set_var imp actions.ok.target none
+!ent set_var imp actions.ok.body "x = choose('Proceed?', ['Confirm', 'Cancel'])\nmatch_var_set('said', x)"
+!action imp ok answer=Cancel
+!assert "match_var_get('said') == 'Cancel'"
+!ent set_var imp actions.num.target none
+!ent set_var imp actions.num.body "x = choose('Which', [1, '1', True, 'True'])\nmatch_var_set('picked', x)"
+!action imp num answer=1
+!assert "match_var_get('picked') == '1'"
+!action imp num answer=True
+!assert "match_var_get('picked') == 'True'"
+!ent set_var imp actions.hand.target none
+!ent set_var imp actions.hand.private_choice true
+!ent set_var imp actions.hand.body "c = choose('Play which card', ['Ace of Swords', 'Secret Plan'])\nmatch_var_set('played', c)"
+!as player alice
+!action imp hand
+!as host
+!approve all
+?? ('Play which card') but no answer was supplied
+?! Secret Plan
+!system modgroup set default deflection pick=highest tags=deflection
+?tab "!system modgroup remove default "
+?? deflection
+?! del
+!system labels set default b Boss
+?tab "!system labels remove default "
+?? → '!system labels remove default b '
+!status def burn
+?tab "!zone grant pit "
+?? burn
+?! imp
+?tab "!ent damage imp "
+?? candidates: (none)
+?tab "!match bind follow="
+?? follow=team
+?tab "!find hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 hp>1 "
+?? candidates:
+
+Expected: the 2×2 imp's `go` asks a question: the menu comes alone, no
+❌ refusal, no on_action_failed (the fizzle passive takes no mana), no
+`!log` failure and no undo step; the pick runs it. An option named
+`Cancel` is picked, and `answer=1` picks the number 1 from [1, '1', True,
+'True'] by its text, `'1'` (`'True'` likewise): the option whose type
+matches the typed text wins. A player's action approved by a host gets no
+menu (L130, an open question), and a private_choice action's refusal
+there names its prompt and no option. Tab offers a system's
+stack groups and labels after their removal forms and nothing else, the
+status definitions where `!zone grant` names a status, no unit ids where
+`!ent damage` takes an amount, follow='s fixed values, and nothing for a
+line too long for the grammar walk (it raised).

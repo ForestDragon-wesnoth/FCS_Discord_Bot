@@ -87,6 +87,15 @@ def _body_tree(m: Match, top: Entity) -> List[Entity]:
     return out
 
 
+def _hidden_rider(m: Match, u: Entity) -> bool:
+    """Whether `u` rides inside its vehicle (a slot with no region): off
+    the ground, carried with its vehicle."""
+    try:
+        return bool(u.mounted_on) and bool(u.is_hidden_rider)
+    except Exception:  # noqa: BLE001 - a malformed seat reads as visible
+        return False
+
+
 def _unit_cells(m: Match, u: Entity) -> List[Tuple[int, int]]:
     try:
         return list(m.entity_cells(u))
@@ -164,15 +173,21 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
 def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
                  kinds: Set[str], notes: List[str], saved_ids: Set[str],
                  inner_kinds: Optional[Set[str]] = None,
-                 seen_maps: Optional[Set[str]] = None) -> Dict[str, Any]:
+                 seen_maps: Optional[Set[str]] = None,
+                 whole_map: bool = False,
+                 saved_corpses: Optional[Set[str]] = None
+                 ) -> Dict[str, Any]:
     """The contents of the rectangle (xa, ya)-(xb, yb) of `mp` (corners
     included) in prefab form: tiles, corpses, zones, units (each body
     whole or left out with a ⚠️), voids, and a `maps` record per map a
     saved unit carries (capture_map_record, with `inner_kinds`, default
     `kinds`). `saved_ids` collects the ids of every unit saved, inner
-    ones included."""
+    ones included, `saved_corpses` those of the corpses saved. With
+    `whole_map` (a carried map's record) a zone with no cells is kept
+    too: it lies nowhere, and the whole map is saved (L150)."""
     inner_kinds = kinds if inner_kinds is None else inner_kinds
     seen_maps = set() if seen_maps is None else seen_maps
+    saved_corpses = set() if saved_corpses is None else saved_corpses
 
     def inside(x: int, y: int) -> bool:
         return xa <= x <= xb and ya <= y <= yb
@@ -190,12 +205,16 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
                 if e.map == mp.name and not e.part_of and not e.mounted_on]
         for top in sorted(tops, key=lambda e: (e.y, e.x, e.id)):
             tree = _body_tree(m, top)
-            cells = [c for u in tree for c in _unit_cells(m, u)]
+            # A rider hidden inside its vehicle covers no ground cell: it
+            # goes with the vehicle (L152: measured at its own size from
+            # the vehicle's anchor, it left both out at a map's edge).
+            cells = [c for u in tree if not _hidden_rider(m, u)
+                     for c in _unit_cells(m, u)]
             ins = [inside(*c) for c in cells]
             if not any(ins):
                 continue
             if not all(ins):
-                notes.append(f"⚠️ `{top.id}` was left out: its body (parts "
+                notes.append(f"`{top.id}` was left out: its body (parts "
                              f"and riders included) reaches past the "
                              f"rectangle; widen it to take the unit.")
                 continue
@@ -221,15 +240,16 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
                 continue
             if not all(inside(*c)
                        for c in m.corpse_cells(tx, ty, corpse, mp)):
-                notes.append(f"⚠️ The corpse of `{cid}` was left "
+                notes.append(f"The corpse of `{cid}` was left "
                              f"out: it reaches past the rectangle.")
                 continue
             c = _relative_corpse(corpse, xa, ya)
             if c.pop("maps", None):
-                notes.append(f"⚠️ The corpse of `{cid}` holds a "
+                notes.append(f"The corpse of `{cid}` holds a "
                              f"wrecked map; the prefab keeps the "
                              f"corpse without it.")
             data["corpses"].append([tx - xa, ty - ya, cid, c])
+            saved_corpses.add(cid)
     # The maps the saved units carry (#509), before the zones: an aura
     # goes only with a saved anchor, and that may be a unit inside.
     records: List[Dict[str, Any]] = []
@@ -239,7 +259,8 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
                 continue
             seen_maps.add(cm.name)
             records.append(capture_map_record(m, cm, inner_kinds, notes,
-                                              saved_ids, seen_maps))
+                                              saved_ids, seen_maps,
+                                              saved_corpses))
     if records:
         data["maps"] = records
     if "zones" in kinds:
@@ -252,12 +273,15 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
                 continue          # an aura goes only with its anchor
             if isinstance(z.get(ZONE_STATUS_AURA_KEY), dict):
                 continue          # a status's aura: its status makes it anew
-            if not cells and not anchor:
+            if not cells and not anchor and not whole_map:
                 continue
             zd = Map._zone_to_dict(z)
             zd["cells"] = [[x - xa, y - ya] for (x, y) in sorted(cells)]
-            # An owner (#358) goes only with its unit.
-            if zd.get("owner") not in saved_ids:
+            # An owner (#358) goes only with its unit, or its corpse (a
+            # dead crew unit's zone kept naming it in every copy, while
+            # the copy's revived unit owned nothing).
+            if zd.get("owner") not in saved_ids \
+                    and zd.get("owner") not in saved_corpses:
                 zd.pop("owner", None)
             data["zones"][zname] = zd
     return data
@@ -288,7 +312,8 @@ def saved_unit_dict(m: Match, u: Entity, ox: int, oy: int,
 
 def capture_map_record(m: Match, cm: Map, kinds: Set[str],
                        notes: List[str], saved_ids: Set[str],
-                       seen_maps: Optional[Set[str]] = None
+                       seen_maps: Optional[Set[str]] = None,
+                       saved_corpses: Optional[Set[str]] = None
                        ) -> Dict[str, Any]:
     """Carried map `cm` as a `maps` record (#509): its saved name, role and
     vehicle (a saved id), size, map vars with the setting names they were
@@ -308,7 +333,8 @@ def capture_map_record(m: Match, cm: Map, kinds: Set[str],
             if v != str(logic.RULES_REGISTRY.get(r, {}).get("default"))},
     }
     rec.update(capture_area(m, cm, 1, 1, cm.grid_width, cm.grid_height,
-                            kinds, notes, saved_ids, kinds, seen_maps))
+                            kinds, notes, saved_ids, kinds, seen_maps,
+                            whole_map=True, saved_corpses=saved_corpses))
     for k in ("tiles", "corpses", "units"):
         if not rec.get(k):
             rec.pop(k, None)
@@ -584,6 +610,10 @@ def check_record_refs(d: Dict[str, Any], who: str, ids: Set[str],
     map once (a stamp follows stored coordinates naming it), and a zone's
     anchor or owner on any level is a unit saved somewhere in `d` (`ids`)."""
     rnames = [r["name"] for r in map_levels(d)[1:]]
+    corpse_ids = {c[2] for lv in map_levels(d)
+                  for c in lv.get("corpses") or []
+                  if isinstance(c, list) and len(c) >= 3
+                  and isinstance(c[2], str)}
     dup = sorted({n for n in rnames if rnames.count(n) > 1})
     if dup:
         raise VTTError(f"{who}: carried map name(s) "
@@ -597,10 +627,11 @@ def check_record_refs(d: Dict[str, Any], who: str, ids: Set[str],
                 raise VTTError(f"{who}: zone `{zname}` is anchored to "
                                f"`{z['anchor']}`, which isn't a unit of "
                                f"{what}.")
-            if z.get("owner") is not None and z["owner"] not in ids:
+            if z.get("owner") is not None and z["owner"] not in ids \
+                    and z["owner"] not in corpse_ids:
                 raise VTTError(f"{who}: zone `{zname}` is owned by "
-                               f"`{z['owner']}`, which isn't a unit of "
-                               f"{what}.")
+                               f"`{z['owner']}`, which isn't a unit or a "
+                               f"corpse of {what}.")
 
 
 def _checked_size(d: Dict[str, Any], who: str) -> Tuple[int, int]:
@@ -1321,7 +1352,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
     idmap: Dict[str, str] = {}
     minted: Set[str] = set()
     # Ids the units a replace removes hold are free for the stamp's own.
-    free_taken = m._taken_entity_ids() - victim_ids
+    free_taken = (m._taken_entity_ids() | m._planned_ids) - victim_ids
 
     assign_ids(units, idmap, free_taken, minted)
     # Carried maps (#509): new ids for the units on them, each map's new
@@ -1398,6 +1429,12 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
     renamed: Dict[str, str] = {}
     new_zones: List[str] = []
     made_maps: List[str] = []
+    # The planned ids stay free for the units they name while the stamp
+    # runs (L132: an on_entity_spawned summon took one and refused it).
+    planning = m.planned_ids(idmap.values())
+    planning.__enter__()
+    # What the stamp's hooks surface goes with a refused stamp.
+    surfaced = m._surface_mark()
     try:
         if mode == "replace":
             _clear_rect(m, mp, x, y, W, H, victims, log)
@@ -1437,7 +1474,10 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
             "maps": list(made_maps)})
     except Exception:
         _rollback_match(m, None, pre)
+        m._take_surfaced(surfaced)
         raise
+    finally:
+        planning.__exit__(None, None, None)
     return {"units": roots, "all_units": all_units, "zones": new_zones,
             "renamed": renamed, "log": log, "notes": notes,
             "removed": victims, "size": (W, H), "maps": made_maps}
@@ -1498,6 +1538,13 @@ def plan_records(m: Match, mp: Map, pf: Dict[str, Any],
     if not recs:
         return []
     m.check_map_count(len(recs), where)
+    # Each map's sides under this match's max_grid_dimension (L135: the
+    # record was checked against the rule's schema maximum when saved,
+    # and the rule can change since).
+    for r in recs:
+        logic.check_grid_dimensions(int(r["width"]), int(r["height"]),
+                                    m.rules, f"{who}: carried map "
+                                    f"`{r.get('name')}`")
     m.check_cell_limit(sum(int(r["width"]) * int(r["height"])
                            for r in recs), where)
     cap = logic.owner_limit("map_nesting_depth")
@@ -1712,9 +1759,12 @@ def _stamp_corpses(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
         ent["x"], ent["y"] = dx, dy
         # The corpse lies on its body's anchor cell after the turn.
         _turn_body(ent, pf, m, turn)
-        nid = _keep_or_mint(cid, m._taken_entity_ids() | taken)
+        nid = _keep_or_mint(cid, m._taken_entity_ids() | taken
+                            | m._planned_ids)
         taken.add(nid)
         cmap = {cid: nid}
+        # A zone owned by the dead unit follows its corpse's new id.
+        idmap.setdefault(cid, nid)
         for p in c.get("parts") or []:
             if isinstance(p, dict) and isinstance(p.get("id"), str):
                 pid = p["id"]
@@ -1879,7 +1929,7 @@ def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
         # The owner (#358) follows its stamped unit's new id.
         if zd.get("owner"):
             owner = idmap.get(zd["owner"])
-            if owner in m.entities:
+            if owner in m.entities or (owner and m.find_corpse(owner)):
                 z["owner"] = owner
             else:
                 z.pop("owner", None)

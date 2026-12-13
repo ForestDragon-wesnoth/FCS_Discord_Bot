@@ -370,9 +370,12 @@ Each of these was learned from a shipped bug.
   or moves an entity across a boundary (corpse, clone, transfer/copy,
   transform, template save/spawn, revive) must remap or strip it (§5).
 - **A command / subcommand:** an exact `annotate_sub` usage (the stray-word
-  check and Tab completion read it; a NEW placeholder name that names
-  something — a unit, a template, a rule — goes in `completion.py`'s slot
-  tables, or it completes from the general name pool); the verb table
+  check and Tab completion read it; a NEW placeholder name goes in one
+  of `completion.py`'s slot tables: `_FREE_SLOTS` for a number, text or
+  a new name, `_ENTITY_SLOTS` for a unit, else a case in `_slot_names`
+  listed in `_CASE_SLOTS`; the import-time drift guard
+  (`completion._slot_drift`) refuses a placeholder no table decides, since
+  one completed from the general name pool, L151); the verb table
   (#561: `remove` deletes a thing, `unset` a data key, `clear` empties,
   §7.7); alias spellings in `_SUB_ALIASES`, alias words deeper in the
   command in `_NESTED_ALIASES` (both applied by `_canonical_sub` before
@@ -2370,7 +2373,14 @@ hardcodes**.
   `_side_joiners` never adds to it. Lines: `group_turn_message_format`;
   `!turn`, `!turn grant list`, the forecast and `!match info` name the
   units through the view (`_extra_entry_label`); next_turns /
-  extra_turn_queue() show the raw entries.
+  extra_turn_queue() show the raw entries. Outside team mode a rules
+  refresh, an undo and a load keep a group turn's side state
+  (`apply_system_rules` clears it only without `extra_group`; L125), and
+  a turn_mode switch ends the group turn with the side state. A unit's
+  extra turn starts with no done marks (`_start_extra_turn`, L126); a
+  unit leaving a side's turn leaves `side_done` too (L153), and when the
+  last unit taking turns leaves, the side state clears and `!turn next`
+  says no unit takes turns (`_clear_side_state`, L137; 1475).
 - **Turn reset** (#632, user design, 1454): `!turn reset [quiet]` (an
   undo step, `_SNAPSHOT_SUBS`) / `turn_reset(quiet=False)` (mutating)
   through `Match.reset_turns`: the turn under way ends (turn-end effects
@@ -3091,7 +3101,17 @@ hardcodes**.
   true` posts a button only its user opens (`_PrivateChoiceView`: the
   menu is the click's reply, shown to the clicker alone). `!action list`
   offers a button per usable action that takes no target
-  (`offer_actions`, `_ActionButtonsView`).
+  (`offer_actions`, `_ActionButtonsView`; past 25 a line names the rest).
+  A choice left unanswered is a question (L146): `_finish_action_fail`
+  ends a `needs_choice` quietly (no on_action_failed, no log entry, so no
+  undo step or journal entry), and where a menu is offered it comes
+  alone; without one (an approved request's run) a private_choice
+  action's refusal names its prompt and no option (L145). A cancel word
+  cancels only when no option is named so (`action._cancels`), and an
+  option whose type matches the typed text wins (`_match_option`: `'1'`
+  picks `'1'` from [1, '1']). Discord: one answer per menu (`_claim`,
+  set before the first await, L147), the number form's label within 45
+  characters, the range first (L148), and a prompt cut to fit (1482).
 - **Dice line** (#520, 1231): `roll()` / `roll_dice()` take `label=`
   and note (label, spec, total) in `formula.DICE_LOG`, which `run_action`
   sets to a fresh list per attempt (a choose() replay or a failed attempt
@@ -3577,7 +3597,12 @@ hardcodes**.
   view (`_resolve_maps` when not strict, `!map <name>`, `!map use`,
   `!find map:`, completion) refuse a map the view may not name with the
   same two-sided wording as a missing one (`_map_for_view` /
-  `_no_such_map`); host-only strict edits state the facts. `!map list`
+  `_no_such_map`); so do `!map remove / rename / copy / attach / detach /
+  shape` for a non-host an access override opened them to (L142, 1480),
+  and a zone on such a map is hidden from the view (`zone_visible_to`,
+  L139); a refusal of a map edit naming the units in its way names those
+  the view sees and counts the rest (`Match.units_named_text`, L140);
+  host-only strict edits state the facts. `!map list`
   under a view lists what it may know of, "not seen yet" rows without
   size; the omniscient list names each map's unseen mode. Boards: a
   Discord board browses maps (◀ ▶, a select menu past 5 maps, the 25
@@ -3652,7 +3677,17 @@ hardcodes**.
   `rotate=` / `flip=`. `max_maps_per_match` (100, ceiling) also bounds
   `!map new` / `!map copy`. Transform stashes, `entity_snapshot` /
   `summon_from` and a wreck corpse's maps in a prefab carry no maps (user
-  call, for now).
+  call, for now). Copies (1479): ids a stamp, a carrier's
+  template spawn or a clone planned stay out of id minting while it runs
+  (`Match.planned_ids`, `_planned_ids`; L132: a summon in an
+  on_entity_spawned hook took one and refused the whole copy); each
+  carried map is held to the match's max_grid_dimension (`plan_records`,
+  and `!map copy` in `copy_map`; L135); a carried map's zone with no cells
+  is kept (`capture_area(whole_map=True)`, L150), as is a zone owned by
+  a saved corpse (its owner follows the corpse's new id); a rider hidden
+  inside its vehicle is measured by the vehicle (`prefab._hidden_rider`,
+  and `_validate_placement` checks only its anchor; L152); capture notes
+  carry no ⚠️ of their own, each caller adds one.
 - **Roster on several maps:** `!list` / `!state` group units by map then
   team, or team then map (`roster_map_grouping`; teams in order of first
   turn, the team a disguise shows), corpses by map (`_roster_groups`); a
@@ -3807,7 +3842,9 @@ hardcodes**.
   and `!dist`; the rule `default_distance_metric` (square_radius) is the
   metric of calls naming none (the namespace's `_dm` wrappers: distance,
   cells_in_burst, entities_within, nearest_entity, entities_in_area,
-  corpses_within, entity_distance, zone_distance; `!dist`); fog keeps
+  corpses_within, entity_distance, zone_distance, chain_targets; `!dist`,
+  `near:` / `within:`, `!zone anchor` and `!map preview burst` through
+  `vtt_commands._default_metric`, L131, 1478); fog keeps
   fog_range_mode. `cells_in_burst` takes an origin on a grid line (x.5,
   `_half_coord`): each cell counts the squares to that line (PF2e
   bursts from a corner: 4 / 12 / 24 / 44 squares).
@@ -4127,8 +4164,16 @@ and carried maps' handling; L71). Message and log conditionals nest
   in that order with their credit, before the used line, re-reading the
   condition (a unit healed past it lives). A held unit still deals
   damage, can be hit and healed (damage.py lets a packet reach it).
-  Runtime, kept across a rollback; body parts and explicit kills aren't
-  held.
+  Runtime; a rollback puts the queue and the held targets back as they
+  stood (`Match.hold_mark` / `hold_rewind`: run_action, a damage
+  forecast, a reaction step; L138: a rolled-back hit kept its kill
+  credit), `Entity.remove` drops its id, a watcher's hold ends after the
+  watcher poll with the command that ran it (`vtt_commands._release_holds`,
+  also in `!dry`, `!simulate` and a replayed `systems` entry; L128: it
+  outlived the command, and copies taken between kept the unit at 0 hp
+  with no hold), and a hold on the unit whose turn is starting settles
+  there (`_settle_turn_start_hold`), so its death line comes before the
+  pass line (1477). Body parts and explicit kills aren't held.
 - **Working with corpses** (#535, #268, #329, #454; user calls; 1195-1199):
   `!ent info` / `info short` / `get` take a corpse's id
   (`_query_unit_or_corpse`; a corpse the view can't see reads like a
@@ -4365,8 +4410,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   1455; `LIFETIME_WHEN_KEY`, copied in like other data, checked at the
   write by `checked_lifetime_when`) gives a zone or tile its own clock:
   the lifetime_when words, and on a zone `owner_turn_start` /
-  `owner_turn_end` (counted when its owner is among `turn_units()`; an
-  owner lost reads the rule's clock). `tick_lifetimes` runs at every
+  `owner_turn_end` (counted when its owner is among `turn_units()`, or
+  is a body part without initiative riding them, `_attached_tick_parts`,
+  L127; an owner lost reads the rule's clock). `tick_lifetimes` runs at every
   time-hook moment while some zone or counting tile holds the field
   (`_lifetime_clocks_held`).
 - **Zone owners** (#358, 1352): a zone's `owner` (`ZONE_OWNER_KEY`, a
