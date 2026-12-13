@@ -58703,3 +58703,53 @@ under its own long name, as unit ids aren't held to the rule). A prefab
 of the 2×2 hero carrying map `deck` as `quarterdeckandmore` would
 rebuild it as `hero2_quarterdeckandmore`, 24 characters: under 23 the
 stamp refuses whole, naming the rule; at 24 it stamps.
+
+SCENARIO 1488 — A private choice's answers in undo labels (L145): `!history list` and the undo previews show `answer=???` for a private_choice action to a player and in a team-view channel, the real answer to a host outside one, after a restart too; other actions' answers stay readable
+----------------------------------------------------------------------
+!match new pc PC 10 10
+!match use pc
+!ent add hero Hero 20 2 2 10
+!ent set_vars hero footprint_w=2 footprint_h=2
+!ent set_var hero actions.play.target none
+!ent set_var hero actions.play.private_choice true
+!ent set_var hero actions.play.body "c = choose('Play which card', ['Ace', 'Secret Plan'])\nmatch_var_set('played', c)"
+!ent set_var hero actions.pick.target none
+!ent set_var hero actions.pick.body "c = choose('Which', ['hit', 'heal'])\nmatch_var_set('picked', c)"
+!action hero play "answer=Secret Plan"
+!action hero pick answer=heal
+!history list command
+?? before '!action hero play answer=Secret Plan'
+?? before '!action hero pick answer=heal'
+!as player bob
+!history list command
+?? before '!action hero play answer=???'
+?? before '!action hero pick answer=heal'
+?! Secret Plan
+!as player alice
+!action hero play
+!as host
+!approve r1
+?choose Ace
+!assert "match_var_get('played') == 'Ace'"
+!as player bob
+!history list command
+?! answer=Ace
+!as host
+!match bind pov=red
+!history list command
+?! Secret Plan
+!match unbind
+!match use pc
+!as restart
+!history list command
+?? answer=Secret Plan
+!as player bob
+!history list command
+?? before '!action hero play answer=???'
+Expected: the 2×2 hero's `play` is a private_choice action. A host
+outside a team view reads its undo step as typed (`answer=Secret Plan`);
+player bob, and the host in the channel bound to red's view, read
+`answer=???`. alice's `play`, approved and answered from her menu with
+`Ace`, is masked the same way. The `pick` action's answer stays
+readable to everyone. The masked label is kept with the snapshot, so a
+restart reads the same.

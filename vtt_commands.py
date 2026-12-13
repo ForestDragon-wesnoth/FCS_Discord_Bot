@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
 from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec
 from logic import held_arrivals as logic_held_arrivals, ID_RE
-from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT
+from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
@@ -1617,6 +1617,12 @@ class CommandRegistry:
         ftoken = FORMULA_TEXT_HIDDEN.set(
             _formula_text_hidden(ctx, mgr, pre_active_mid))
         reader_token = VAR_READER.set(_var_reader(ctx, mgr, pre_active_mid))
+        # L145: a private choice's answers in undo labels: hidden from a
+        # reader who doesn't see everything; this command's own marks.
+        answers_token = LABEL_ANSWERS_HIDDEN.set(
+            VAR_READER.get() is not None)
+        private_answers: List[bool] = []
+        pac_token = PRIVATE_ANSWER_CMD.set(private_answers)
         viewer_token = TEMPLATE_VIEWER.set(_template_viewer(ctx, mgr))
         withheld: List[bool] = []
         withheld_token = PRIVATE_WITHHELD.set(withheld)
@@ -1667,6 +1673,8 @@ class CommandRegistry:
                 _OTHER_MATCH_PRE.reset(other_token)
             _TYPED_UNIT_VIEW.reset(vtoken)
             VAR_READER.reset(reader_token)
+            LABEL_ANSWERS_HIDDEN.reset(answers_token)
+            PRIVATE_ANSWER_CMD.reset(pac_token)
             TEMPLATE_VIEWER.reset(viewer_token)
             PRIVATE_WITHHELD.reset(withheld_token)
             # The end-of-command settling and the watcher poll print under
@@ -1747,14 +1755,21 @@ class CommandRegistry:
                 # list can be very long (multi-line passive formulas);
                 # cap it so the !history list output stays readable.
                 label = _command_label(name, args)
+                hidden_label = (_command_label(name, [
+                    "answer=???" if str(a).lower().startswith("answer=")
+                    else a for a in args]) if private_answers else "")
                 if pre_active_mid in sent:
                     # A formula sent units to another match: undoing this
                     # step changes this match only (_is_transfer_label).
                     label += _TRANSFER_OUT_MARK
-                m_post.history.record_command(
+                    if hidden_label:
+                        hidden_label += _TRANSFER_OUT_MARK
+                snap_ = m_post.history.record_command(
                     m_post, label, pre_state=pre_state,
                     by=attribution_text(COMMAND_USER.get(),
                                         APPROVED_BY.get()))
+                if hidden_label and hidden_label != label:
+                    snap_.hidden_label = hidden_label
 
         if once is not None:
             om = mgr.matches.get(once[0])
@@ -2828,6 +2843,13 @@ APPROVED_REQUEST: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = (
 # its menu with the same approval.
 MENU_APPROVAL: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = (
     contextvars.ContextVar("vtt_menu_approval", default=None))
+
+
+# L145: set per command to a list a private_choice action given answers
+# appends to; the command's undo step then keeps a label with the answers
+# as `???` for readers who don't see everything.
+PRIVATE_ANSWER_CMD: "contextvars.ContextVar[Optional[List[bool]]]" = (
+    contextvars.ContextVar("vtt_private_answer_cmd", default=None))
 
 
 _RUN_DEPTH: "contextvars.ContextVar[int]" = contextvars.ContextVar(
@@ -26377,7 +26399,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             label = (f"a command of round {snap.round_at_snapshot}"
                      if _whole_board_read_blocked(ctx, m)
                      or _host_private_read_refusal(ctx, m, "x")
-                     else f"`{snap.label}`")
+                     else f"`{snap.shown_label()}`")
             # A turn advance takes no command snapshot, so a command undo
             # after `!turn next` takes the turn back too: say so.
             te_before = int(getattr(m, "turns_elapsed", 0) or 0)
@@ -27197,7 +27219,7 @@ async def undo_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         label = (f"a command of round {snap.round_at_snapshot}"
                  if _whole_board_read_blocked(ctx, m)
                  or _host_private_read_refusal(ctx, m, "x")
-                 else f"`{snap.label}`")
+                 else f"`{snap.shown_label()}`")
         question = f"Undo the last command, {label}?"
         offer = getattr(ctx, "offer_confirm", None)
         if offer is not None:
@@ -40602,6 +40624,12 @@ async def _run_action_dispatch_impl(
             answers.append(tok.split("=", 1)[1])
         else:
             pruned.append(tok)
+    if answers and getattr(action, "private_choice", False):
+        # L145: the command's undo step label keeps its answers from
+        # readers who don't see everything (players, a team view).
+        held = PRIVATE_ANSWER_CMD.get()
+        if held is not None:
+            held.append(True)
     # A zone's action with a zone target (#338) targets its zone when
     # none is typed.
     from action import zone_of_action as _zone_of

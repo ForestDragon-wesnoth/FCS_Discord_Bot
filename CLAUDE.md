@@ -3129,7 +3129,15 @@ hardcodes**.
   approval; a replay sets MENU_APPROVAL for an entry with `approved_by`.
   A button or menu acts on the match it was posted for (`_run_as_click`
   under `_channel_pointed_at`, the harness's `?choose` too) and refuses
-  once that match is gone (L134). A cancel word
+  once that match is gone (L134). A private_choice action's answers stay
+  out of the undo labels other readers see (L145, user call, 1488): the
+  dispatch marks the command (`PRIVATE_ANSWER_CMD`), its undo step keeps
+  a second label with `answer=???` (`Snapshot.hidden_label`, saved with
+  the snapshot), and `Snapshot.shown_label` gives it while
+  `logic.LABEL_ANSWERS_HIDDEN` holds (set in `_run`: the caller's
+  VAR_READER isn't None, so a player or a host in a team view): `!history
+  list`, the undo previews, the undo reply and the bare `!undo` question.
+  Other actions' answers stay readable. A cancel word
   cancels only when no option is named so (`action._cancels`), and an
   option whose type matches the typed text wins (`_match_option`: `'1'`
   picks `'1'` from [1, '1']). Discord: one answer per menu (`_claim`,
@@ -3695,7 +3703,8 @@ hardcodes**.
   corpses and nested maps go too, for clones as well. A stamp, spawn or
   clone plans first (`plan_records`: the inner units' ids from one id
   map, each map named `<new vehicle id>_<role>` (numbered when taken), a
-  refusal past 40 characters (user call: refuse, never shorten), and
+  refusal past the `name_length_limit` rule (user call: refuse, never
+  shorten; §7.16 "Matches"), and
   `max_maps_per_match`, `match_cell_limit`, `map_nesting_depth` over
   the whole tree), follows stored `[x, y, map]` values to the new names
   (`remap_map_coords`, all at once), and rebuilds each map once its

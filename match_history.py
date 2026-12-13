@@ -54,7 +54,7 @@ import json
 # Import VTTError eagerly so HistoryError can subclass it. This works
 # because logic.py imports us AFTER its exception classes are defined
 # (see the late import comment in logic.py).
-from logic import VTTError, formula_label
+from logic import VTTError, formula_label, LABEL_ANSWERS_HIDDEN
 import logic as _logic
 
 
@@ -373,6 +373,9 @@ class Snapshot:
     by: str = ""
     # A host's note on the snapshot (`!history note`), shown in listings.
     note: str = ""
+    # The label with a private_choice action's answers as `???` (L145),
+    # shown to readers who don't see everything; "" = the label as is.
+    hidden_label: str = ""
     # A diff snapshot (see state_diff): the sequence of the autosave before
     # it, which its diff applies to; None = a full state (a keyframe).
     base: Optional[int] = None
@@ -456,6 +459,8 @@ class Snapshot:
         }
         if self.note:
             d["note"] = self.note
+        if self.hidden_label:
+            d["hidden_label"] = self.hidden_label
         if self.base is not None:
             d["base"] = self.base
             d["depth"] = self.depth
@@ -477,6 +482,7 @@ class Snapshot:
             path=path,
             by=str(d.get("by") or ""),
             note=str(d.get("note") or ""),
+            hidden_label=str(d.get("hidden_label") or ""),
             base=int(base) if isinstance(base, int)
             and not isinstance(base, bool) else None,
             depth=int(d.get("depth") or 0) if isinstance(base, int) else 0,
@@ -495,6 +501,8 @@ class Snapshot:
             "by": self.by,
             "state": self.state,
             **({"note": self.note} if self.note else {}),
+            **({"hidden_label": self.hidden_label}
+               if self.hidden_label else {}),
         }
 
     @staticmethod
@@ -511,6 +519,7 @@ class Snapshot:
             _state=d["state"],
             by=str(d.get("by") or ""),
             note=str(d.get("note") or ""),
+            hidden_label=str(d.get("hidden_label") or ""),
         )
 
     def short_summary(self) -> str:
@@ -518,6 +527,14 @@ class Snapshot:
         note (`!history note`) after it."""
         text = self.plain_summary()
         return f"{text} — 📝 {self.note}" if self.note else text
+
+    def shown_label(self) -> str:
+        """The label as the running command's caller reads it: a
+        private_choice action's answers as `???` for a reader who doesn't
+        see everything (L145)."""
+        if self.hidden_label and LABEL_ANSWERS_HIDDEN.get():
+            return self.hidden_label
+        return self.label
 
     def plain_summary(self) -> str:
         """short_summary without the note."""
@@ -527,7 +544,7 @@ class Snapshot:
         if self.kind == "turn":
             return f"turn-start of round {self.round_at_snapshot}{who}"
         if self.kind == "command":
-            return (f"before {formula_label(self.label)!r} "
+            return (f"before {formula_label(self.shown_label())!r} "
                     f"(round {self.round_at_snapshot}{who})")
         return f"manual '{self.label}' (round {self.round_at_snapshot}{who})"
 

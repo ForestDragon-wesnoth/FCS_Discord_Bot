@@ -161,6 +161,13 @@ def formula_label(label: str) -> str:
     return label
 
 
+# L145: whether the running command's caller reads a private_choice
+# action's answers in undo labels (`Snapshot.shown_label`): hidden from a
+# reader who doesn't see everything (a player, a host in a team view).
+LABEL_ANSWERS_HIDDEN: "contextvars.ContextVar[bool]" = (
+    contextvars.ContextVar("vtt_label_answers_hidden", default=False))
+
+
 # Ids of the matches the running command sent units out of with
 # transfer_entity: their undo step says it only undoes their side.
 MATCHES_SENT_UNITS: "contextvars.ContextVar[Optional[set]]" = (
