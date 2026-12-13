@@ -277,11 +277,25 @@ def _match_option(raw: Any, options: List[Any]) -> Any:
     """Match a supplied answer against an option list — exact value first,
     then string-equality (so the CLI/Discord token "3" matches the int 3,
     "fire" matches "fire"). Returns the matched OPTION (preserving its
-    original type) or _CHOICE_MISS."""
+    original type) or _CHOICE_MISS. An option equal to the answer wins
+    over one only its text matches (`'1'` picks `'1'` from [1, '1'])."""
+    for opt in options:
+        if raw == opt and type(raw) is type(opt):
+            return opt
     for opt in options:
         if raw == opt or str(raw) == str(opt):
             return opt
     return _CHOICE_MISS
+
+
+def _cancels(raw: Any, options: Optional[List[Any]]) -> bool:
+    """Whether answer `raw` cancels the choice: a cancel word that names
+    no option (`choose('Proceed?', ['Confirm', 'Cancel'])` can return
+    'Cancel')."""
+    if not (isinstance(raw, str)
+            and raw.strip().lower() in CHOICE_CANCEL_TOKENS):
+        return False
+    return options is None or _match_option(raw, options) is _CHOICE_MISS
 
 
 def _snapshot_rng(match: "Match") -> Dict[str, Any]:
@@ -346,8 +360,7 @@ async def _obtain_answer(ctx: Any, nc: "ChoiceNeeded") -> Any:
         )
     while True:
         raw = await prompter(nc.prompt, nc.options, nc.lo, nc.hi)
-        if raw is None or (isinstance(raw, str)
-                           and raw.strip().lower() in CHOICE_CANCEL_TOKENS):
+        if raw is None or _cancels(raw, nc.options):
             raise ActionFail("choice cancelled.", reason="cancelled")
         if nc.options is not None:
             if _match_option(raw, nc.options) is not _CHOICE_MISS:
@@ -3079,6 +3092,8 @@ async def _run_action_impl(
     # pre-state dict (no history-snapshot append yet — that happens
     # in the dispatcher AFTER the action completes).
     pre_state = match.to_dict(include_history=False)
+    # The death holds (#649) rewind with the state (L138).
+    holds_mark = match.hold_mark()
     hist_mark = match.history.mark()
     pre_action_depth = match._action_depth
     is_top_level = (pre_action_depth == 0)
@@ -3111,6 +3126,7 @@ async def _run_action_impl(
 
     def _rollback_all() -> None:
         _rollback_match(match, mgr, pre_state)
+        match.hold_rewind(holds_mark)
         # Autosaves the rolled-back body recorded (a turn advanced by a
         # cmd() line) go too, and the ones pruned meanwhile return.
         match.history.rewind(hist_mark)
@@ -3249,7 +3265,7 @@ async def _run_action_impl(
         if cur < len(ans):
             raw = ans[cur]
             match._choice_cursor = cur + 1
-            if isinstance(raw, str) and raw.strip().lower() in CHOICE_CANCEL_TOKENS:
+            if _cancels(raw, opts):
                 raise ActionFail("choice cancelled.", reason="cancelled")
             picked = _match_option(raw, opts)
             if picked is _CHOICE_MISS:
@@ -3334,9 +3350,14 @@ async def _run_action_impl(
         match._action_depth = pre_action_depth
         if is_top_level:
             match._runtime_buffer = None
-        if quiet_fail:
+        if quiet_fail or af.reason in ("needs_choice", "cancelled"):
             # A program that isn't an action (a template's on_give): its
             # fail() refuses with no on_action_failed and no log entry.
+            # A choice left unanswered is a question, no failure (L146:
+            # each menu step fired on_action_failed, a fizzle cost charged
+            # once per menu, and left a log line and an undo step); a
+            # choice cancelled (`answer=cancel`, a prompt's cancel) ends
+            # the same way (user call).
             return False, (af.reason, af.message)
         match.fire_action_failed(
             action_tags=action.tags,
@@ -4494,6 +4515,7 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
         "_dying_ids", "_death_recheck", "_death_depth", "_death_draining",
         "_death_check_deferred_ids", "_deleting_maps",
         "_death_hold_all", "_death_hold_targets", "_death_hold_queue",
+        "_planned_ids",
         "_alive_eval_depth", "_vision_memo", "_looks_memo", "_spatial", "_uflags", "_size_touch",
         "_gone_units", "_kill_hook_depth", "_kill_hook_warned",
         "_request_seq", "pending_requests", "held_commands",

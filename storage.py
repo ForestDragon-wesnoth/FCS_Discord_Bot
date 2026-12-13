@@ -941,7 +941,12 @@ class Storage:
         if self.persist:
             notes = self.load_server(mgr)
         else:
-            notes = self.load_templates(mgr) + self.load_prefabs(mgr)
+            from logic import NAME_LENGTH_LIMIT
+            token = NAME_LENGTH_LIMIT.set(None)
+            try:
+                notes = self.load_templates(mgr) + self.load_prefabs(mgr)
+            finally:
+                NAME_LENGTH_LIMIT.reset(token)
         self._usage[key] = _dir_size(os.path.join(self.root, key))
         for n in notes:
             print(n)
@@ -976,7 +981,18 @@ class Storage:
             return json.load(f)
 
     def load_server(self, mgr: MatchManager) -> List[str]:
-        """Load one server's folder into `mgr` (replacing what it holds)."""
+        """Load one server's folder into `mgr` (replacing what it holds).
+        Names read up to the owner's name_length_limit ceiling, whatever
+        the command that set off the load allows (a name saved under a
+        raised limit stays loadable)."""
+        from logic import NAME_LENGTH_LIMIT
+        token = NAME_LENGTH_LIMIT.set(None)
+        try:
+            return self._load_server(mgr)
+        finally:
+            NAME_LENGTH_LIMIT.reset(token)
+
+    def _load_server(self, mgr: MatchManager) -> List[str]:
         key = mgr.guild_key
         notes: List[str] = []
         sdir = self.server_dir(key)

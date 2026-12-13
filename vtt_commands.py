@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
 from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec
 from logic import held_arrivals as logic_held_arrivals, ID_RE
-from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY
+from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
@@ -1114,6 +1114,12 @@ class CommandRegistry:
         # set this, so the approval queue stays under test there.)
         if getattr(ctx, "auto_approve", False):
             return "allow"
+        ma = MENU_APPROVAL.get()
+        if ma is not None and name == ma.get("name") \
+                and list(args) == list(ma.get("args") or ()):
+            # L130: the pick of a menu an approved action offered; the host
+            # approved the action, so its answer isn't asked again.
+            return "allow"
         if m.owner is None:
             # No host system established on this match (legacy save /
             # API-created without an owner) — leave it fully open rather
@@ -1239,6 +1245,9 @@ class CommandRegistry:
         # The server whose command this is: summon_template reaches its
         # saved templates through it.
         ws_token = CURRENT_WORKSPACE.set(mgr)
+        # The longest name this command accepts (the name_length_limit
+        # rule of the channel's match, else its default system).
+        nl_token = NAME_LENGTH_LIMIT.set(_name_limit_for(ctx, mgr))
         # Partial templates resolved by this command (a nested run shares
         # the outer one's: the library only changes through a template
         # command, which clears it).
@@ -1312,7 +1321,10 @@ class CommandRegistry:
                 _remember_command(mgr, ctx, name, args)
             try:
                 result = await self._run(name, args, ctx, mgr)
-                if outer and not _DRY_ACTIVE.get():
+                # X41: only after a command that may change a match (a
+                # read moves no team).
+                if outer and not _DRY_ACTIVE.get() \
+                        and _changes_match(name, args):
                     await _follow_team_bindings(ctx, mgr)
             finally:
                 if outer:
@@ -1348,6 +1360,7 @@ class CommandRegistry:
             if query_token is not None:
                 _QUERY_COMMAND.reset(query_token)
             CURRENT_WORKSPACE.reset(ws_token)
+            NAME_LENGTH_LIMIT.reset(nl_token)
             COMMAND_CTX.reset(cctx_token)
             FORMULA_LOG_SINK.reset(sink_token)
             _RUN_DEPTH.reset(depth_token)
@@ -1604,6 +1617,12 @@ class CommandRegistry:
         ftoken = FORMULA_TEXT_HIDDEN.set(
             _formula_text_hidden(ctx, mgr, pre_active_mid))
         reader_token = VAR_READER.set(_var_reader(ctx, mgr, pre_active_mid))
+        # L145: a private choice's answers in undo labels: hidden from a
+        # reader who doesn't see everything; this command's own marks.
+        answers_token = LABEL_ANSWERS_HIDDEN.set(
+            VAR_READER.get() is not None)
+        private_answers: List[bool] = []
+        pac_token = PRIVATE_ANSWER_CMD.set(private_answers)
         viewer_token = TEMPLATE_VIEWER.set(_template_viewer(ctx, mgr))
         withheld: List[bool] = []
         withheld_token = PRIVATE_WITHHELD.set(withheld)
@@ -1654,6 +1673,8 @@ class CommandRegistry:
                 _OTHER_MATCH_PRE.reset(other_token)
             _TYPED_UNIT_VIEW.reset(vtoken)
             VAR_READER.reset(reader_token)
+            LABEL_ANSWERS_HIDDEN.reset(answers_token)
+            PRIVATE_ANSWER_CMD.reset(pac_token)
             TEMPLATE_VIEWER.reset(viewer_token)
             PRIVATE_WITHHELD.reset(withheld_token)
             # The end-of-command settling and the watcher poll print under
@@ -1734,14 +1755,21 @@ class CommandRegistry:
                 # list can be very long (multi-line passive formulas);
                 # cap it so the !history list output stays readable.
                 label = _command_label(name, args)
+                hidden_label = (_command_label(name, [
+                    "answer=???" if str(a).lower().startswith("answer=")
+                    else a for a in args]) if private_answers else "")
                 if pre_active_mid in sent:
                     # A formula sent units to another match: undoing this
                     # step changes this match only (_is_transfer_label).
                     label += _TRANSFER_OUT_MARK
-                m_post.history.record_command(
+                    if hidden_label:
+                        hidden_label += _TRANSFER_OUT_MARK
+                snap_ = m_post.history.record_command(
                     m_post, label, pre_state=pre_state,
                     by=attribution_text(COMMAND_USER.get(),
                                         APPROVED_BY.get()))
+                if hidden_label and hidden_label != label:
+                    snap_.hidden_label = hidden_label
 
         if once is not None:
             om = mgr.matches.get(once[0])
@@ -1803,6 +1831,14 @@ class CommandRegistry:
                 FORMULA_TEXT_HIDDEN.reset(hide_tok)
                 _JOURNAL_AS_STATE.reset(jstate_token)
                 PREFAB_READS.reset(preads_token)
+            # L128: a watcher's effect runs after the command's settling,
+            # so the deaths its deal_damage(hold=True) holds end here, with
+            # the command (they outlived it: the next command, a read
+            # too, printed them, and a restart, an undo step or a copy
+            # taken between kept the unit at 0 hp with no hold).
+            if _release_holds(mgr.matches.get(mid_now)):
+                post_state = None
+                await _flush_formula_log(ctx)
             # Nested maps: a wreck marked __delete_when_empty goes once its
             # last unit has left.
             m_now = mgr.matches.get(mid_now)
@@ -1831,6 +1867,7 @@ class CommandRegistry:
                         try:
                             for line in om.fire_watchers():
                                 await ctx.send(line)
+                            _release_holds(om)
                             await _flush_formula_log(ctx)
                         finally:
                             FORMULA_TEXT_HIDDEN.reset(hide_tok)
@@ -1843,6 +1880,17 @@ class CommandRegistry:
         if jparent is not None:
             jparent.update(jmine)
         return result
+
+def _release_holds(m: Optional[Match]) -> bool:
+    """End the deaths `deal_damage(hold=True)` held outside an action
+    (#649): they hold to the end of the command. Returns whether any were
+    held."""
+    if m is None or not (m._death_hold_targets or m._death_hold_queue) \
+            or getattr(m, "_action_depth", 0) or m._death_hold_all:
+        return False
+    m.surface_log(m.release_death_holds())
+    return True
+
 
 async def _settle_after(ctx: ReplyContext, mgr: MatchManager, name: str,
                         args: List[str], mid: Optional[str],
@@ -1868,10 +1916,7 @@ async def _settle_after(ctx: ReplyContext, mgr: MatchManager, name: str,
             {mid} if mid else set())) if i in mgr.matches]:
         # #649: a deal_damage(hold=True) outside an action holds to the
         # end of the command.
-        if (hm._death_hold_targets or hm._death_hold_queue) \
-                and getattr(hm, "_action_depth", 0) == 0 \
-                and hm._death_hold_all == 0:
-            hm.surface_log(hm.release_death_holds())
+        _release_holds(hm)
     if mid not in mgr.matches:
         return None
     pre_active_mid = mid
@@ -2017,7 +2062,7 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
     answers = _INTERACTIVE_ANSWERS.get()
     if answers and name == "action":
         # Answers typed at a prompt replay as `answer=` tokens.
-        entry["cmd"] += [f"answer={a}" for a in answers]
+        entry["cmd"] += [answer_token(a) for a in answers]
     if (as_state or name in _JOURNAL_STATE_ROOTS
             or (name, sub) in _JOURNAL_STATE_SUBS):
         entry["kind"] = "state"
@@ -2060,6 +2105,49 @@ _ENGINE_VAR_RULES = {
     "__segment_removal_mode": "segment_removal_mode",
     "to_main_cap": "part_to_main_cap_default",
 }
+
+
+def _keyword_lines(mgr: MatchManager, scope: Tuple[Any, ...],
+                   owner: Optional[str], path: str, value: Any = None,
+                   on: bool = True) -> List[str]:
+    """L118 / L124: the ⚠️ lines for a var a GM typed (`!ent set_var` /
+    `set_vars`, `!defvar`, `!template import` / `set`) whose path holds a
+    word a formula can't read after a dot (`class`). Said once per scope (a
+    match, a system's defaults, a template) for each path while the bot
+    runs; writes made by formulas, gives and spawns say nothing (their
+    author wrote the reads too, and a wrong read gets the syntax error's
+    hint)."""
+    if not on:
+        return []
+    from logic import keyword_var_paths
+    seen = getattr(mgr, "_kw_warned", None)
+    if seen is None:
+        seen = mgr._kw_warned = set()
+    out: List[str] = []
+    for word, p in keyword_var_paths(path, value):
+        key = tuple(scope) + (p,)
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(seen) > 5000:
+            seen.clear()
+        if owner:
+            read = (f"`entity[{owner}].{p}` won't parse; read it with "
+                    f"`var_get('{owner}', '{p}')`")
+        else:
+            read = (f"a formula can't read `{p}` after a dot; read it with "
+                    f"`var_get(<unit>, '{p}')`")
+        out.append(f"⚠️ `{word}` is a reserved word in formulas: {read}.")
+    return out
+
+
+def _unit_keyword_lines(mgr: MatchManager, m: Match, eid: str, path: str,
+                        value: Any) -> List[str]:
+    """`_keyword_lines` for a typed unit write: quiet inside an action's
+    `cmd()` line and under data_warnings off."""
+    if m._action_depth > 0 or not m.rules.get("data_warnings", True):
+        return []
+    return _keyword_lines(mgr, ("match", m.uid or m.id), eid, path, value)
 
 
 def _engine_var_warning(path: str, value: Any) -> str:
@@ -2421,6 +2509,7 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager,
                 break
             passes += 1
             auto_passes += 1
+            await _flush_formula_log(ctx)
             await ctx.send(_side_auto_end_line(m) + "\n"
                            + _turn_next_text(ctx, m))
             m = mgr.matches.get(mid)
@@ -2436,12 +2525,23 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager,
             return
         m.end_turn_pending = False
         passes += 1
+        # What the command printed through formulas (a death line that
+        # emptied the side or group) goes out before the pass's header.
+        await _flush_formula_log(ctx)
         await ctx.send("⏭ end_turn():\n" + _turn_next_text(ctx, m))
         m = mgr.matches.get(mid)
         if m is None or m.reaction_stack or m.reaction_queue:
             return
         auto = _side_auto_end_due(m)
     await _settle_extra_turns(ctx, m)
+
+
+async def _flush_formula_log(ctx: ReplyContext) -> None:
+    """Send the lines formulas surfaced so far in this command, so a turn
+    pass's header follows them."""
+    pending = _take_formula_log()
+    if pending:
+        await ctx.send("\n".join(pending))
 
 
 def _side_auto_end_due(m: Optional[Match]) -> bool:
@@ -2731,6 +2831,25 @@ async def _refuse_with_suggestions(ctx: ReplyContext, mgr: MatchManager,
         await asker(f"💡 Did you mean {quoted}?", name, choices)
         return
     await ctx.send(f"❌ {e} Did you mean {quoted}?")
+
+
+# L130: an approved request's run: its choice menu carries the approval
+# to the pick ({"by", "user", "user_name", "channel_key", "depth"}).
+APPROVED_REQUEST: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = (
+    contextvars.ContextVar("vtt_approved_request", default=None))
+# L130: set while a pick from such a menu runs: the gate lets that exact
+# command through without asking again ({"name", "args", "by", "user",
+# "user_name", "channel_key"}); a later choice in the same action offers
+# its menu with the same approval.
+MENU_APPROVAL: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = (
+    contextvars.ContextVar("vtt_menu_approval", default=None))
+
+
+# L145: set per command to a list a private_choice action given answers
+# appends to; the command's undo step then keeps a label with the answers
+# as `???` for readers who don't see everything.
+PRIVATE_ANSWER_CMD: "contextvars.ContextVar[Optional[List[bool]]]" = (
+    contextvars.ContextVar("vtt_private_answer_cmd", default=None))
 
 
 _RUN_DEPTH: "contextvars.ContextVar[int]" = contextvars.ContextVar(
@@ -7663,8 +7782,9 @@ async def as_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         key = args[1] if len(args) >= 2 else LOCAL_WORKSPACE
         if not valid_id(key):
             return await ctx.send(
-                "❌ A server key is letters, digits, `_` or `-` (up to 40), "
-                "and not a Windows device name (it names a folder).")
+                "❌ A server key is letters, digits, `_` or `-` (up to the "
+                "name_length_limit rule's length), and not a Windows device "
+                "name (it names a folder).")
         ctx.guild_key = key
         if key == LOCAL_WORKSPACE:
             return await ctx.send("Back in the local workspace.")
@@ -8774,6 +8894,35 @@ def split_command_args(root: str, tail: str) -> List[str]:
     return _split_words(tail)
 
 
+def _name_limit_for(ctx: ReplyContext, mgr: MatchManager) -> int:
+    """The name_length_limit rule a command in this channel follows: its
+    match's, else its default system's (a nested run takes its own
+    channel's)."""
+    from logic import rule_max
+    mid = mgr.active_by_channel.get(getattr(ctx, "channel_key", None))
+    m = mgr.matches.get(mid) if mid else None
+    if m is not None:
+        v = m.rules.get("name_length_limit")
+    else:
+        s_ = mgr.systems.get(mgr.effective_system_name(
+            getattr(ctx, "channel_key", None)))
+        v = mgr.system_value(s_, "name_length_limit") if s_ is not None \
+            else None
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        n = int(RULES_REGISTRY["name_length_limit"]["default"])
+    cap = rule_max("name_length_limit")
+    return max(1, min(n, int(cap))) if cap is not None else max(1, n)
+
+
+def answer_token(value: Any) -> str:
+    """The `answer=<value>` word a menu pick, a prompt's answer or a
+    journal replay adds to a command: a `$(` in the option's text is
+    escaped (`\\$(`), so the `$()` resolver keeps it as text (L129)."""
+    return "answer=" + str(value).replace("$(", "\\$(")
+
+
 def _split_words(text: str) -> List[str]:
     """shlex words of `text`, except that an inline `$(...)` outside quotes
     keeps its inner text as typed (#11: `$(len('abc'))` lost its quotes
@@ -8794,6 +8943,13 @@ def _split_words(text: str) -> List[str]:
                 quote = None
             out.append(ch)
             i += 1
+            continue
+        if ch == "\\" and text.startswith("$(", i + 1):
+            # `\$(` outside quotes: an escaped `$(`, kept with its
+            # backslash for the `$()` resolver to drop (L129).
+            kept.append("\\$(")
+            out.append(f"\x00{len(kept) - 1}\x00")
+            i += 3
             continue
         if ch == "\\" and i + 1 < n:
             out.append(text[i:i + 2])
@@ -10128,6 +10284,40 @@ def _template_diff_lines(a: Any, b: Any, la: str, lb: str) -> List[str]:
 _TEMPLATE_DIFF_ROWS = 40
 
 
+def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
+                            name: str, data: Optional[Dict[str, Any]],
+                            one: Optional[Tuple[str, Any]] = None
+                            ) -> List[str]:
+    """L124: `_keyword_lines` for a template a GM typed (`!template import`
+    walks its vars, a partial's data and each part's vars; `!template set`
+    one path), under the channel's data_warnings."""
+    mid = mgr.active_by_channel.get(ctx.channel_key)
+    m = mgr.matches.get(mid) if mid else None
+    if m is not None:
+        on = bool(m.rules.get("data_warnings", True))
+    else:
+        s_ = mgr.systems.get(mgr.effective_system_name(ctx.channel_key))
+        on = bool(mgr.system_value(s_, "data_warnings")
+                  if s_ is not None else True)
+    scope = ("template", name)
+    if one is not None:
+        return _keyword_lines(mgr, scope, None, one[0], one[1], on=on)
+    if not isinstance(data, dict):
+        return []
+    out: List[str] = []
+    if data.get("kind") == "partial":
+        out += _keyword_lines(mgr, scope, None, "", data.get("data"), on=on)
+    else:
+        out += _keyword_lines(mgr, scope, None, "", data.get("vars"), on=on)
+        parts = data.get("parts")
+        for part in (parts.values() if isinstance(parts, dict)
+                     else parts if isinstance(parts, list) else ()):
+            if isinstance(part, dict):
+                out += _keyword_lines(mgr, scope, None, "", part.get("vars"),
+                                      on=on)
+    return out[:3]
+
+
 @registry.command(
     "template", snapshot=True,
     usage="!template <save|spawn|give|list|diff|show|import|set|unset|tags|private|notes|path|arg|on_give|on_spawn|part|rename|copy|delete|trash|restore|resync|detach|refs|move|folders|folder> ...",
@@ -10480,7 +10670,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                + (" 🔒 still private" if data.get(TEMPLATE_PRIVATE_KEY)
                   and not says_private else "") + ".")
         return await ctx.send("\n".join([msg] + [f"⚠️ {n}" for n in checks]
-                                        + notes))
+                                        + notes
+                                        + _template_keyword_lines(
+                                            ctx, mgr, name, data)))
 
     if sub in ("set", "unset"):
         need = 4 if sub == "set" else 3
@@ -10520,6 +10712,12 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if sub == "set":
             shown = json.dumps(value) if not isinstance(value, str) else value
             msg = f"✏️ Template {where}: `{path}` = `{shown}`."
+            if _is_partial(tpl):
+                notes += _template_keyword_lines(ctx, mgr, name, None,
+                                                 (path, value))
+            elif path == "vars" or path.startswith("vars."):
+                notes += _template_keyword_lines(
+                    ctx, mgr, name, None, (path[5:], value))
         else:
             msg = f"✏️ Template {where}: removed `{path}`."
         return await ctx.send("\n".join([msg] + notes))
@@ -11893,7 +12091,8 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         verb, more = _store_prefab(ctx, mgr, name, data, folder=folder)
         return await ctx.send("\n".join(
             [f"💾 {verb} prefab {_prefab_summary(name, data)}."]
-            + _in_folder_note(mgr, "prefabs", name) + notes + more))
+            + _in_folder_note(mgr, "prefabs", name)
+            + [f"⚠️ {n}" for n in notes] + more))
 
     if sub == "stamp":
         opts = {}
@@ -13104,10 +13303,15 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
             cache_token = PARTIAL_CACHE.set({})
             ab_token = APPROVED_BY.set(
                 str(e["approved_by"]) if e.get("approved_by") else None)
+            # An approved menu's pick (L130) ran unasked as its picker.
+            ma_token = MENU_APPROVAL.set(
+                {"name": toks[0], "args": list(toks[1:])}
+                if e.get("approved_by") else None)
             try:
                 with _channel_pointed_at(mgr, rctx.channel_key, mid):
                     await registry.run(toks[0], toks[1:], rctx, mgr)
             finally:
+                MENU_APPROVAL.reset(ma_token)
                 APPROVED_BY.reset(ab_token)
                 PARTIAL_CACHE.reset(cache_token)
             ran += 1
@@ -13270,10 +13474,15 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                     journal_replay_prefabs(e, prefabs_seen))
                 ab_token = APPROVED_BY.set(
                     str(e["approved_by"]) if e.get("approved_by") else None)
+                # An approved menu's pick (L130) ran unasked as its picker.
+                ma_token = MENU_APPROVAL.set(
+                    {"name": toks[0], "args": list(toks[1:])}
+                    if e.get("approved_by") else None)
                 try:
                     with _channel_pointed_at(mgr, rctx.channel_key, mid):
                         await registry.run(toks[0], toks[1:], rctx, mgr)
                 finally:
+                    MENU_APPROVAL.reset(ma_token)
                     APPROVED_BY.reset(ab_token)
                     PARTIAL_CACHE.reset(cache_token)
                     PREFAB_REPLAY.reset(pf_token)
@@ -13319,6 +13528,7 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                         m.judge_suppression()
                     if m.has_watchers():
                         m.fire_watchers()
+                    _release_holds(m)
                 except VTTError:
                     pass
                 _take_formula_log()
@@ -13429,6 +13639,12 @@ async def run_approved_request(req: dict, ctx: ReplyContext,
     # at the top level, where run() would record it.
     depth = _RUN_DEPTH.set(max(_RUN_DEPTH.get(), 1))
     ab_token = APPROVED_BY.set(ctx_user_name(ctx))
+    # L130: a choice its action asks gets a menu for the requester, whose
+    # pick runs without a second approval.
+    ar_token = APPROVED_REQUEST.set({
+        "by": ctx_user_name(ctx), "user": req.get("user"),
+        "user_name": req.get("user_name"), "channel_key": ch,
+        "depth": _RUN_DEPTH.get() + 1})
     try:
         # The lock first, then the re-point: a command running in the
         # requester's channel must finish before the channel shows the
@@ -13437,6 +13653,7 @@ async def run_approved_request(req: dict, ctx: ReplyContext,
             with _channel_pointed_at(mgr, ch, req.get("match_id")):
                 await registry.run(req["name"], req["args"], run_ctx, mgr)
     finally:
+        APPROVED_REQUEST.reset(ar_token)
         APPROVED_BY.reset(ab_token)
         _RUN_DEPTH.reset(depth)
 
@@ -18263,9 +18480,10 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         new_id_base = args[2]
         if not ID_RE.fullmatch(new_id_base):
             # L99: the copy's id passes the check `!ent add` makes.
+            from logic import name_limit_text
             return await ctx.send(
                 f"❌ `{new_id_base}` can't be a unit id: letters, digits, "
-                f"`_` and `-`, at most 40.")
+                f"`_` and `-`, {name_limit_text()}.")
         coord_tokens, map_spec = _pop_map_opt(args[3:])
         clone_count: Optional[int] = None
         clone_near: Optional[int] = None
@@ -18373,6 +18591,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         finally:
             _SAVING_TO_LIBRARY.reset(tok)
         pre_clone = m.to_dict(include_history=False)
+        surfaced = m._surface_mark()
         placed_plan: List[Tuple[str, int, int]] = []
         try:
             # Arrival hooks (#557) once every copy stands.
@@ -18427,49 +18646,55 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                             len(order) + sum(len(r.get("units") or [])
                                              for r, _n in map_plan),
                             f"clone `{cid}`")
-                    map_names = {r.get("name"): n for r, n in map_plan}
-                    for oid in order:
-                        oe = m.entities[oid]
-                        payload = oe.to_dict()
-                        payload["id"] = idmap[oid]
-                        if map_names:
-                            # Stored [x, y, map] values naming a carried
-                            # map follow its copy (#509).
-                            remap_map_coords(payload.get("vars"), map_names)
-                            remap_map_coords(payload.get("status"),
-                                             map_names)
-                        # Strip / remap relational fields.
-                        payload.pop("mounted_on", None)
-                        payload.pop("mount_slot", None)
-                        payload.pop("actions_seen", None)   # a new unit
-                        if oid == src_id:
-                            payload.pop("part_of", None)  # root clone is standalone
-                        elif payload.get("part_of") in idmap:
-                            payload["part_of"] = idmap[payload["part_of"]]
-                        fol = (payload.get("vars") or {}).get("__follows")
-                        if fol in idmap:
-                            payload["vars"]["__follows"] = idmap[fol]
-                        if oid == src_id or not oe.is_located_part:
-                            px, py = x, y
-                        else:  # a located part keeps its offset from the anchor
-                            px, py = x + (oe.x - src.x), y + (oe.y - src.y)
-                        clone = Entity.from_dict(payload)
-                        with template_route("clone"):
-                            _, spawn_log = clone.spawn(
-                                m, px, py, initiative=(src.initiative if oid == src_id else None),
-                                map_name=cmap.name)
-                        clone.facing = oe.facing
-                        logs.extend(spawn_log)
-                        if oid == src_id:
-                            # spawn_block_mode nearest may have moved it
-                            # (#556): its located parts follow it.
-                            x, y = clone.x, clone.y
-                    m._restamp_parts_for(idmap[src_id])
-                    if map_plan and cid in m.entities:
-                        logs.extend(m._build_carried_maps(form, map_plan,
-                                                          map_ids))
+                    # The planned ids stay free for the copy's units while
+                    # it is made (L132).
+                    with m.planned_ids(set(idmap.values())
+                                       | set(map_ids.values())):
+                        map_names = {r.get("name"): n for r, n in map_plan}
+                        for oid in order:
+                            oe = m.entities[oid]
+                            payload = oe.to_dict()
+                            payload["id"] = idmap[oid]
+                            if map_names:
+                                # Stored [x, y, map] values naming a carried
+                                # map follow its copy (#509).
+                                remap_map_coords(payload.get("vars"), map_names)
+                                remap_map_coords(payload.get("status"),
+                                                 map_names)
+                            # Strip / remap relational fields.
+                            payload.pop("mounted_on", None)
+                            payload.pop("mount_slot", None)
+                            payload.pop("actions_seen", None)   # a new unit
+                            if oid == src_id:
+                                payload.pop("part_of", None)  # root clone is standalone
+                            elif payload.get("part_of") in idmap:
+                                payload["part_of"] = idmap[payload["part_of"]]
+                            fol = (payload.get("vars") or {}).get("__follows")
+                            if fol in idmap:
+                                payload["vars"]["__follows"] = idmap[fol]
+                            if oid == src_id or not oe.is_located_part:
+                                px, py = x, y
+                            else:  # a located part keeps its offset from the anchor
+                                px, py = x + (oe.x - src.x), y + (oe.y - src.y)
+                            clone = Entity.from_dict(payload)
+                            with template_route("clone"):
+                                _, spawn_log = clone.spawn(
+                                    m, px, py, initiative=(src.initiative if oid == src_id else None),
+                                    map_name=cmap.name)
+                            clone.facing = oe.facing
+                            logs.extend(spawn_log)
+                            if oid == src_id:
+                                # spawn_block_mode nearest may have moved it
+                                # (#556): its located parts follow it.
+                                x, y = clone.x, clone.y
+                        m._restamp_parts_for(idmap[src_id])
+                        if map_plan and cid in m.entities:
+                            logs.extend(m._build_carried_maps(form, map_plan,
+                                                              map_ids))
         except VTTError as ex:
             _rollback_match(m, mgr, pre_clone)
+            # The lines its spawn hooks surfaced go with it (L132).
+            m._take_surfaced(surfaced)
             return await ctx.send(f"❌ {ex} — nothing was cloned.")
         # Where each copy stands (spawn_block_mode nearest, #556, may
         # have moved one).
@@ -18488,7 +18713,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if built:
             msg += "\n" + _built_maps_line(m, built)
         if carried_notes:
-            msg += "\n" + "\n".join(carried_notes)
+            msg += "\n" + "\n".join(f"⚠️ {n}" for n in carried_notes)
         if logs:
             msg += "\n" + "\n".join(logs)
         return await ctx.send(msg)
@@ -18555,6 +18780,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 ack += (f"\n⚠ `{value}` isn't a text colour name, so the "
                         f"text map ignores it. " + _color_guide())
         ack += _engine_var_warning(key_path, value)
+        for line in _unit_keyword_lines(mgr, m, eid, key_path, value):
+            ack += "\n" + line
         if hook_log:
             ack += "\n" + "\n".join(hook_log)
         return await ctx.send(ack)
@@ -18617,6 +18844,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 warn = _engine_var_warning(key, value)
                 if warn:
                     notes.append(warn.strip())
+                notes += _unit_keyword_lines(mgr, m, eid, key, value)
         except VTTError as ex:
             _rollback_match(m, mgr, pre)
             if sink is not None:
@@ -20111,7 +20339,9 @@ def _binding_follows(m: "Match", meta: Dict[str, Any]) -> bool:
 
 
 def _team_alive_in(m: "Match", team: str) -> bool:
-    return any(e.is_alive and m.body_team(e) == team
+    # The team first: is_alive reads alive_condition (a formula, ~2 ms a
+    # unit), so only the team's own units are read (X41).
+    return any(m.body_team(e) == team and e.is_alive
                for e in m.entities.values())
 
 
@@ -20123,15 +20353,23 @@ async def _follow_team_bindings(ctx: ReplyContext,
     label); the channel gets one line (posted there when it isn't this
     one, as reaction windows are, R5)."""
     moves = []
+    # Which matches hold a living unit of a team, read once per team for
+    # the whole check (X41: every binding read every match again).
+    alive_in: Dict[str, List[Any]] = {}
+
+    def holders(team: str) -> List[Any]:
+        if team not in alive_in:
+            alive_in[team] = [o for o in mgr.matches.values()
+                              if _team_alive_in(o, team)]
+        return alive_in[team]
     for m in list(mgr.matches.values()):
         for ck, meta in list(m.bound_channels.items()):
             if not isinstance(meta, dict) or not _binding_follows(m, meta):
                 continue
             team = str(meta["pov"])
-            if _team_alive_in(m, team):
+            if m in holders(team):
                 continue
-            dests = [o for o in mgr.matches.values()
-                     if o is not m and _team_alive_in(o, team)]
+            dests = [o for o in holders(team) if o is not m]
             if len(dests) != 1 or not mgr.link_trusts(dests[0], m):
                 continue
             moves.append((m, dests[0], ck, dict(meta), team))
@@ -21097,12 +21335,12 @@ def _preview_cells(ctx, m, toks: List[str],
                            "a grid line x.5 or a unit's id), not from a "
                            "whole body.")
         r = _preview_num(toks, 1, "the radius")
-        metric = "square_radius"
+        metric = _default_metric(m)
         if len(toks) > 2:
             low = toks[2].lower()
             if low not in _DIST_METRICS:
                 raise VTTError(f"Unknown metric `{toks[2]}` — use "
-                               f"square_radius, manhattan or euclidean.")
+                               f"square_radius, manhattan, euclidean or alternating.")
             metric = _DIST_METRICS[low]
         done(1, 3)
         desc, cells = _body_burst_cells(ctx, m, origin, r, metric, mp,
@@ -21110,13 +21348,13 @@ def _preview_cells(ctx, m, toks: List[str],
     elif shape == "burst":
         x, y, i = _preview_point(ctx, m, toks, 1, "the centre", mp)
         r = _preview_num(toks, i, "the radius")
-        metric = "square_radius"
+        metric = _default_metric(m)
         if i + 1 < len(toks):
             low = toks[i + 1].lower()
             if low not in _DIST_METRICS:
                 raise VTTError(f"Unknown metric `{toks[i + 1]}` — use "
-                               f"square_radius, manhattan or euclidean."
-                               + _map_word_note(m, toks[i + 1]))
+                               f"square_radius, manhattan, euclidean or "
+                               f"alternating." + _map_word_note(m, toks[i + 1]))
             metric = _DIST_METRICS[low]
         done(i, i + 2)
         cells = take(_cells_in_burst(x, y, r, metric, limit=limit,
@@ -21647,7 +21885,10 @@ async def _map_shape(ctx: ReplyContext, m: "Match", args: List[str]):
     if len(args) > 4 or (len(args) == 4 and args[3].lower() != "confirm"):
         raise VTTError(f"Usage: `{usage} [confirm]`; a multi-line mask "
                        f"goes in a ``` block.")
-    mp = m.get_map(args[1])
+    # The map as the channel's view may name it (L142); a host's edit
+    # states the facts (§7.8).
+    mp = (m.get_map(args[1]) if caller_hosts(ctx, m)
+          else _map_for_view(m, args[1], _view_pov(ctx, m, [])))
     rows = _parse_shape_mask(args[2])
     W, H = max(len(r) for r in rows), len(rows)
     if W > mp.grid_width or H > mp.grid_height:
@@ -21762,7 +22003,7 @@ for _sub, _usage in (
         ("random", "!map random [free] [<x1> <y1> <x2> <y2>] [zone=<name>] [for=<eid>] [fit=<mode>] [map=<map>]"),
         ("colors", "!map colors"),
         ("cell", "!map cell <x> <y> [full] [for=<eid>] [dir=<dir>] [as=<team>] [map=<map>]"),
-        ("preview", "!map preview <burst|cone|line|rect> <shape args ...> [from=<eid>] [map=<map>]"),
+        ("preview", "!map preview <burst|cone|line|rect> <shape args ...> [cover] [from=<eid>] [width=<n>] [end=<round|flat>] [origin=<cell|edge>] [metric=<metric>] [color=<color>] [opacity=<0-100>] [map=<map>]"),
         ("ent_sight", "!map ent_sight <eid> [color=<r,g,b>] [opacity=<0-100>]"),
         ("background", "!map background <key|clear> [stretch|tile|center] [map=<map>]"),
         ("border", "!map border <on | off | clear | color <name> | opacity <0-100>> [map=<map>]"),
@@ -21852,6 +22093,15 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
                       args: List[str], mapspec: Optional[str]):
     """`!map new / list / delete / rename / copy / use / var`."""
     sub = args[0].lower()
+    if sub in ("remove", "rename", "copy", "attach", "detach") \
+            and len(args) > 1:
+        # The map named, as the channel's view may name it (L142: these
+        # forms acted on, and named the carrier and units of, a map the
+        # view can't name, which `!map use` refuses like a missing one).
+        named = next((a for a in args[1:]
+                      if not a.lower().startswith("as=")), None)
+        if named is not None and not caller_hosts(ctx, m):
+            _map_for_view(m, named, _view_pov(ctx, m, []))
     if sub == "new" and any(a.lower().startswith("from=") for a in args):
         # A map the prefab's size (turned), with the prefab stamped on it.
         usage = ("!map new <name> from=<prefab> [rotate=<deg>] [flip=<h|v>] "
@@ -24141,7 +24391,8 @@ def _find_all_preds(m: Match, e: Entity, predicates: List[Tuple[str, str, Option
             # entities_within, only units on the ground: a glued part, a
             # rider hidden in a vehicle and a destroyed part are not.
             if ref.map != e.map or not _on_ground(e) or \
-                    m.entity_gap_distance(ref, e) > radius:
+                    m.entity_gap_distance(ref, e, _default_metric(m)) \
+                    > radius:
                 return False
             continue
         if kind == "within":
@@ -24159,7 +24410,8 @@ def _find_all_preds(m: Match, e: Entity, predicates: List[Tuple[str, str, Option
                 raise VTTError("`within:` coordinates must be integers.")
             # The cell is on the map _bind_find_maps gave it.
             if (wmap and e.map != wmap) or not _on_ground(e) or \
-                    m.cell_entity_distance(cx, cy, e) > radius:
+                    m.cell_entity_distance(cx, cy, e, _default_metric(m)) \
+                    > radius:
                 return False
             continue
         # Var-comparison forms. Missing var never matches any operator
@@ -24278,7 +24530,8 @@ def _find_match_corpse(m: Match, cid: str, loc: Tuple[Any, ...],
                                    f"found.")
                 if ref.map != mp.name:
                     return False
-                gap = min(m._rect_gap(rx, ry, rw, rh, bx, by, bw, bh)
+                gap = min(m._rect_gap(rx, ry, rw, rh, bx, by, bw, bh,
+                                      _default_metric(m))
                           for rx, ry, rw, rh in m.body_rects(ref))
                 return gap <= radius
             sx, sy, wmap = (key.split(":") + [""])[:3]
@@ -24288,7 +24541,8 @@ def _find_match_corpse(m: Match, cid: str, loc: Tuple[Any, ...],
                 raise VTTError("`within:` coordinates must be integers.")
             if wmap and mp.name != wmap:
                 return False
-            return m._rect_gap(cx, cy, 1, 1, bx, by, bw, bh) <= radius
+            return m._rect_gap(cx, cy, 1, 1, bx, by, bw, bh,
+                               _default_metric(m)) <= radius
         found, lhs = _corpse_path_value(m, loc, key)
         if not found:
             return False
@@ -24911,6 +25165,14 @@ registry.annotate_sub(
 
 
 # ---- !dist --------------------------------------------------------------
+def _default_metric(m: Match) -> str:
+    """The metric a command reads when none is named: the
+    default_distance_metric rule (#641, L131)."""
+    dm = str(m.rules.get("default_distance_metric", "square_radius")
+             or "square_radius")
+    return dm if dm in AURA_METRICS else "square_radius"
+
+
 _DIST_METRICS = {"square_radius": "square_radius", "chebyshev": "square_radius",
                  "manhattan": "manhattan", "euclidean": "euclidean",
                  "alternating": "alternating", "5-10-5": "alternating"}
@@ -26137,7 +26399,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             label = (f"a command of round {snap.round_at_snapshot}"
                      if _whole_board_read_blocked(ctx, m)
                      or _host_private_read_refusal(ctx, m, "x")
-                     else f"`{snap.label}`")
+                     else f"`{snap.shown_label()}`")
             # A turn advance takes no command snapshot, so a command undo
             # after `!turn next` takes the turn back too: say so.
             te_before = int(getattr(m, "turns_elapsed", 0) or 0)
@@ -26577,9 +26839,15 @@ def _snap_turn_name(snap: Snapshot) -> str:
     if snap.active_entity_id:
         return str(snap.active_entity_id)
     try:
-        key = str((snap.state or {}).get("side_key") or "")
+        st = snap.state or {}
+        key = str(st.get("side_key") or "")
+        group = st.get("extra_group") is True
+        units = [str(u) for u in (st.get("side_units") or [])]
     except Exception:
-        key = ""
+        key, group, units = "", False, []
+    if group:
+        # A group extra turn (#653) names its units, in unit mode too.
+        return "the group of " + ", ".join(f"`{u}`" for u in units)
     if key:
         return f"side {key[2:]}"
     return "no-active"
@@ -26951,7 +27219,7 @@ async def undo_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         label = (f"a command of round {snap.round_at_snapshot}"
                  if _whole_board_read_blocked(ctx, m)
                  or _host_private_read_refusal(ctx, m, "x")
-                 else f"`{snap.label}`")
+                 else f"`{snap.shown_label()}`")
         question = f"Undo the last command, {label}?"
         offer = getattr(ctx, "offer_confirm", None)
         if offer is not None:
@@ -28745,12 +29013,15 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
         existing = _read_vars()
         existing[path] = value
         refreshed = _write_vars(existing)
-        return await ctx.send(
+        kw = _keyword_lines(
+            mgr, ("defvar", sys_name), None, path, value,
+            on=bool(mgr.system_value(sysobj, "data_warnings")))
+        return await ctx.send("\n".join([
             f"Default var `{path}` = {value!r} on system `{sys_name}` "
             f"[refreshed {refreshed} live "
             f"match{'es' if refreshed != 1 else ''}]. Applies to entities "
-            f"created from now on (fills only when the var is missing)."
-        )
+            f"created from now on (fills only when the var is missing)."]
+            + kw))
 
     if sub in ("remove", "del", "rm"):
         if await return_help_if_not_enough_args(ctx, args, 2, "defvar", "remove"):
@@ -31029,7 +31300,8 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # view hides, and learned it exists.
         eid = _resolve_eid(m, args[2])
         radius = 0
-        metric = "square_radius"
+        # No metric named: the default_distance_metric rule (L131).
+        metric = _default_metric(m)
         if len(args) >= 4:
             try:
                 radius = int(args[3])
@@ -34459,8 +34731,14 @@ async def mod_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             lines.append("  (none active)")
         from logic import MODIFIER_OPS
         for md in mods:
-            tg = (" tags=" + ",".join(md["tags"])) if md["tags"] else ""
-            ntg = (" not=" + ",".join(md["not_tags"])) if md["not_tags"] else ""
+            # A filter written as text (an expression, #640) prints as
+            # written; a list joins (it printed letter by letter).
+            def _tag_text(v: Any) -> str:
+                return (str(v) if isinstance(v, str)
+                        else ",".join(str(t) for t in v))
+            tg = (" tags=" + _tag_text(md["tags"])) if md["tags"] else ""
+            ntg = (" not=" + _tag_text(md["not_tags"])) \
+                if md["not_tags"] else ""
             src_text = str(md.get("source") or "")
             if src_text and not src_text.startswith(
                     ("status:", "team:", "map:", "match.")) \
@@ -34471,6 +34749,7 @@ async def mod_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             bad = " ⚠️" if md["op"] not in MODIFIER_OPS else ""
             lines.append(
                 f"  {md['op']} {md['value']:g} (pri {md['priority']:g}){tg}{ntg}{src}{bad}")
+        fold_error: Optional[str] = None
         if base is not None:
             try:
                 view = (m.private_view(VAR_READER.get())
@@ -34479,7 +34758,8 @@ async def mod_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     result = m.apply_modifiers(eid, stat, base, tags, {})
                 lines.append(f"  → base {base:g} becomes {result:g}")
             except VTTError as ex:
-                lines.append(str(ex))
+                fold_error = str(ex)
+                lines.append(fold_error)
         if mods and m.modifier_stack_groups():
             # #640: what each stack group left out of the fold.
             try:
@@ -34490,11 +34770,21 @@ async def mod_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                         {})
             except VTTError as ex:
                 left = []
-                lines.append(f"⚠️ {ex}")
+                # The fold above refused for the same reason: said once.
+                if str(ex) != fold_error:
+                    lines.append(f"⚠️ {ex}")
             for rec, grp, pick in left:
                 lines.append(f"  left out: {rec['op']} {rec['value']:g} "
                              f"[{rec.get('source')}] (group `{grp}`, "
                              f"{pick})")
+            for rec in mods:
+                if rec.get("_raw_tags") is None:
+                    # L144: an expression gates the record; it joins no
+                    # stack group.
+                    lines.append(f"  ℹ️ {rec['op']} {rec['value']:g} "
+                                 f"[{rec.get('source')}] is tagged by an "
+                                 f"expression, so it joins no stack group "
+                                 f"(list its tags to join one).")
         unknown = m.unknown_modifier_ops(mods)
         if unknown:
             lines.append(
@@ -35591,6 +35881,9 @@ async def dry_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # (`!simulate` polled, `!dry` didn't: a watcher's effect was
         # missing from its lines and its change list), then the grants a
         # watcher's effect moved and a wreck left empty.
+        # The deaths a hold=True hit holds to the end of the command
+        # (L128: the dry run's change list showed the unit at 0 hp, alive).
+        _release_holds(after)
         if after is not None and getattr(after, "_action_depth", 0) == 0:
             if after.has_watchers():
                 fired = getattr(after, "_watchers_fired", 0)
@@ -35598,6 +35891,7 @@ async def dry_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 if getattr(after, "_watchers_fired", 0) != fired \
                         and after._grants_present():
                     after.surface_log(after.sync_zone_grants())
+                _release_holds(after)
             if any(mp.vars.get("__delete_when_empty") is True
                    for mp in after.maps.values()):
                 watcher_lines.extend(after.sweep_empty_maps())
@@ -35989,12 +36283,14 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
                         rec["passed"] = True
                     cur = mgr.matches.get(mid)
                     if cur is not None:
+                        _release_holds(cur)
                         cur.surface_log(cur.sync_touched_sizes())
                         if cur._grants_present():
                             cur.surface_log(cur.sync_zone_grants())
                         if cur.has_watchers():
                             for line in cur.fire_watchers():
                                 sctx.replies.append(str(line))
+                            _release_holds(cur)
                 finally:
                     FORMULA_LOG_SINK.reset(sink)
                 cur = mgr.matches.get(mid)
@@ -39242,6 +39538,11 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                         and not _path_private(m, actor, a.full_path)})
         if names:
             await offer(m, actor_id, names[:25])
+            if len(names) > 25:
+                # Discord holds 25 buttons to a message.
+                await ctx.send(f"ℹ️ Buttons for the first 25 of "
+                               f"{len(names)} actions; type `!action "
+                               f"{actor_id} <name>` for the rest.")
 
 
 def _textless_bodies(vars_: Any, at: str = "") -> List[Tuple[str, Any]]:
@@ -40323,6 +40624,12 @@ async def _run_action_dispatch_impl(
             answers.append(tok.split("=", 1)[1])
         else:
             pruned.append(tok)
+    if answers and getattr(action, "private_choice", False):
+        # L145: the command's undo step label keeps its answers from
+        # readers who don't see everything (players, a team view).
+        held = PRIVATE_ANSWER_CMD.get()
+        if held is not None:
+            held.append(True)
     # A zone's action with a zone target (#338) targets its zone when
     # none is typed.
     from action import zone_of_action as _zone_of
@@ -40452,16 +40759,37 @@ async def _run_action_dispatch_impl(
         # fail("msg") form leaves it empty).
         reason, message = fail_info
         tag = f"[{reason}] " if reason else ""
-        await ctx.send(f"❌ action `{action.name}`: {tag}{message}")
         nc = getattr(ctx, "choice_needed", None)
         offer = getattr(ctx, "offer_choice", None)
+        private = bool(getattr(action, "private_choice", False))
+        areq = APPROVED_REQUEST.get()
+        approved = areq is not None and _RUN_DEPTH.get() == areq["depth"]
         if reason == "needs_choice" and nc is not None \
-                and callable(offer) and _RUN_DEPTH.get() <= 1:
+                and callable(offer) and (_RUN_DEPTH.get() <= 1 or approved):
             # #633: a menu of the options; a pick runs the command again
-            # with the answer added, as a typed command.
+            # with the answer added, as a typed command. The menu comes
+            # alone (L146: a ❌ refusal above every menu told the user to
+            # pass `answer=` next to the menu that asks; L145: it listed a
+            # private choice's options to the channel). An approved
+            # request's menu is the requester's, posted in their channel,
+            # its pick running without a second approval (L130), and so is
+            # the next menu of the same action.
+            carried = (areq if approved else MENU_APPROVAL.get()
+                       if _RUN_DEPTH.get() <= 1 else None)
+            kw: Dict[str, Any] = {}
+            if carried is not None:
+                kw["approval"] = {k: carried.get(k) for k in
+                                  ("by", "user", "user_name", "channel_key")}
             await offer(m, nc.prompt, nc.options, nc.lo, nc.hi, "action",
                         [actor_id, requested_name] + list(tail_tokens),
-                        bool(getattr(action, "private_choice", False)))
+                        private, **kw)
+            return None
+        if reason == "needs_choice" and private and nc is not None:
+            # A private choice's options stay out of what others read.
+            message = (f"this action needs a choice ('{nc.prompt}') but no "
+                       f"answer was supplied — pass it as an "
+                       f"`answer=<value>` token.")
+        await ctx.send(f"❌ action `{action.name}`: {tag}{message}")
         return None
     m = mgr.matches.get(m.id, m)
     from action import zone_targets

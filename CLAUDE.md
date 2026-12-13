@@ -370,9 +370,12 @@ Each of these was learned from a shipped bug.
   or moves an entity across a boundary (corpse, clone, transfer/copy,
   transform, template save/spawn, revive) must remap or strip it (§5).
 - **A command / subcommand:** an exact `annotate_sub` usage (the stray-word
-  check and Tab completion read it; a NEW placeholder name that names
-  something — a unit, a template, a rule — goes in `completion.py`'s slot
-  tables, or it completes from the general name pool); the verb table
+  check and Tab completion read it; a NEW placeholder name goes in one
+  of `completion.py`'s slot tables: `_FREE_SLOTS` for a number, text or
+  a new name, `_ENTITY_SLOTS` for a unit, else a case in `_slot_names`
+  listed in `_CASE_SLOTS`; the import-time drift guard
+  (`completion._slot_drift`) refuses a placeholder no table decides, since
+  one completed from the general name pool, L151); the verb table
   (#561: `remove` deletes a thing, `unset` a data key, `clear` empties,
   §7.7); alias spellings in `_SUB_ALIASES`, alias words deeper in the
   command in `_NESTED_ALIASES` (both applied by `_canonical_sub` before
@@ -942,7 +945,11 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
   the word and the way around it (`formula.keyword_hint`,
   `_syntax_error_text`); `!func` refuses a keyword parameter, and a var
   path segment that is a keyword (`def`) is stored with a ⚠️ naming
-  `var_get` (L118, 1440).
+  `var_get` (L118, 1440): only on a var a GM types (`!ent set_var` /
+  `set_vars` outside an action's `cmd()`, `!defvar`, `!template import`
+  / `set`), once per match (system, template) for each path while the
+  bot runs (`vtt_commands._keyword_lines`, `mgr._kw_warned`, user call
+  L124, 1483); formula writes, gives and spawns say nothing.
 
 **One namespace dict.** A formula runs with its namespace as globals AND
 locals (`exec(code, ns)`, `ns["__builtins__"] = {}`), so a lambda body
@@ -1485,7 +1492,11 @@ hardcodes**.
   follows `alive_condition` (1172). `!ent why <id>` (host read,
   `Match.alive_why`, #408; a corpse too) names the vitals, the aliveness
   test, the death condition with its source and value, a part's destroyed
-  latch and the death result (1335).
+  latch and the death result (1335). A unit made at its death condition
+  dies at the end of `Entity.spawn` on every route (a copy of a sized
+  unit, sizes off, a clone, snapshot or transfer of a unit a `deaths:
+  end` action just hit; a revive aside), its death held with the others
+  under a hold (L133, user call, 1486).
 - **Data warnings** (#483, #484, #371; rule `data_warnings`, default on,
   1337): `write_var` surfaces `Match.data_write_warnings`: a `__` key one
   close name away from an engine var (`ENGINE_UNIT_VAR_KEYS`, through
@@ -2370,7 +2381,14 @@ hardcodes**.
   `_side_joiners` never adds to it. Lines: `group_turn_message_format`;
   `!turn`, `!turn grant list`, the forecast and `!match info` name the
   units through the view (`_extra_entry_label`); next_turns /
-  extra_turn_queue() show the raw entries.
+  extra_turn_queue() show the raw entries. Outside team mode a rules
+  refresh, an undo and a load keep a group turn's side state
+  (`apply_system_rules` clears it only without `extra_group`; L125), and
+  a turn_mode switch ends the group turn with the side state. A unit's
+  extra turn starts with no done marks (`_start_extra_turn`, L126); a
+  unit leaving a side's turn leaves `side_done` too (L153), and when the
+  last unit taking turns leaves, the side state clears and `!turn next`
+  says no unit takes turns (`_clear_side_state`, L137; 1475).
 - **Turn reset** (#632, user design, 1454): `!turn reset [quiet]` (an
   undo step, `_SNAPSHOT_SUBS`) / `turn_reset(quiet=False)` (mutating)
   through `Match.reset_turns`: the turn under way ends (turn-end effects
@@ -2855,7 +2873,10 @@ hardcodes**.
   `_fold_modifier_list`), and `!mod show` lists what each group left
   out. `list_mods` passes every field a record holds plus its `key`. A
   record's `tags` also gate it against the query (open question at the
-  end of the #640 PR).
+  end of the #640 PR). A record joins groups by its tags read as its gate
+  reads them (`Match._stack_tags`: a list, or text split on commas and
+  spaces); a record tagged by an expression joins none, and `!mod show`
+  says so (L144, user call, 1486).
 - Pure query: the engine never applies modifiers; the GM threads
   `apply_mods(...)` / `list_mods(...)` through their own formulas. `!mod show
   <eid> <stat> [base] [tag ...]` (399-400, 406-408, 480) also lists records
@@ -3091,7 +3112,37 @@ hardcodes**.
   true` posts a button only its user opens (`_PrivateChoiceView`: the
   menu is the click's reply, shown to the clicker alone). `!action list`
   offers a button per usable action that takes no target
-  (`offer_actions`, `_ActionButtonsView`).
+  (`offer_actions`, `_ActionButtonsView`; past 25 a line names the rest).
+  A choice left unanswered is a question (L146): `_finish_action_fail`
+  ends a `needs_choice` quietly (no on_action_failed, no log entry, so no
+  undo step or journal entry), and a cancelled choice (`answer=cancel`, a
+  prompt's cancel) the same way (user call, 1485); where a menu is
+  offered it comes alone; without one a private_choice action's refusal
+  names its prompt and no option (L145). An approved request's run
+  (L130, user call, 1485) offers its menu too: `run_approved_request`
+  sets `APPROVED_REQUEST` (approver, requester, channel, the run's
+  depth), and the menu (`offer_choice(..., approval=)`) is the
+  requester's, posted in their channel (`DiscordCtxWrapper._channel_of`);
+  its pick runs under `MENU_APPROVAL` (that exact command, which
+  `_gate_decision` lets through) and `APPROVED_BY`, so the requester's
+  pick isn't queued again and the next choice of the action carries the
+  approval; a replay sets MENU_APPROVAL for an entry with `approved_by`.
+  A button or menu acts on the match it was posted for (`_run_as_click`
+  under `_channel_pointed_at`, the harness's `?choose` too) and refuses
+  once that match is gone (L134). A private_choice action's answers stay
+  out of the undo labels other readers see (L145, user call, 1488): the
+  dispatch marks the command (`PRIVATE_ANSWER_CMD`), its undo step keeps
+  a second label with `answer=???` (`Snapshot.hidden_label`, saved with
+  the snapshot), and `Snapshot.shown_label` gives it while
+  `logic.LABEL_ANSWERS_HIDDEN` holds (set in `_run`: the caller's
+  VAR_READER isn't None, so a player or a host in a team view): `!history
+  list`, the undo previews, the undo reply and the bare `!undo` question.
+  Other actions' answers stay readable. A cancel word
+  cancels only when no option is named so (`action._cancels`), and an
+  option whose type matches the typed text wins (`_match_option`: `'1'`
+  picks `'1'` from [1, '1']). Discord: one answer per menu (`_claim`,
+  set before the first await, L147), the number form's label within 45
+  characters, the range first (L148), and a prompt cut to fit (1482).
 - **Dice line** (#520, 1231): `roll()` / `roll_dice()` take `label=`
   and note (label, spec, total) in `formula.DICE_LOG`, which `run_action`
   sets to a fresh list per attempt (a choose() replay or a failed attempt
@@ -3163,7 +3214,13 @@ hardcodes**.
 ### 7.7 Command scripting
 
 - **Inline `$()` args** (#651: also inside a word, `$(pool)d10>=6f1`, each
-  piece one word, a result with spaces refused naming the word; `_dollar_spans`):
+  piece one word, a result with spaces refused naming the word; `_dollar_spans`;
+  L129, user call, 1484: an argument with whitespace OUTSIDE its `$()`
+  pieces (a quoted body, a sentence, a format rule) is kept as typed, so
+  a stored formula's `$()` runs when it runs; one that is a `$()` whole is
+  evaluated; `\$(` is an escaped `$(` (kept by the splitter, its backslash
+  dropped by `resolve_arg_token`), and `answer_token` escapes a menu
+  pick's or journal answer's text):
   any command arg `$(...)` is evaluated as a READ-ONLY
   expression after the access gate (`raw_args=True` commands — eval, batch,
   run, foreach, macro, ent — resolve their own). `validate_arg_safe` allows
@@ -3577,7 +3634,12 @@ hardcodes**.
   view (`_resolve_maps` when not strict, `!map <name>`, `!map use`,
   `!find map:`, completion) refuse a map the view may not name with the
   same two-sided wording as a missing one (`_map_for_view` /
-  `_no_such_map`); host-only strict edits state the facts. `!map list`
+  `_no_such_map`); so do `!map remove / rename / copy / attach / detach /
+  shape` for a non-host an access override opened them to (L142, 1480),
+  and a zone on such a map is hidden from the view (`zone_visible_to`,
+  L139); a refusal of a map edit naming the units in its way names those
+  the view sees and counts the rest (`Match.units_named_text`, L140);
+  host-only strict edits state the facts. `!map list`
   under a view lists what it may know of, "not seen yet" rows without
   size; the omniscient list names each map's unseen mode. Boards: a
   Discord board browses maps (◀ ▶, a select menu past 5 maps, the 25
@@ -3641,7 +3703,8 @@ hardcodes**.
   corpses and nested maps go too, for clones as well. A stamp, spawn or
   clone plans first (`plan_records`: the inner units' ids from one id
   map, each map named `<new vehicle id>_<role>` (numbered when taken), a
-  refusal past 40 characters (user call: refuse, never shorten), and
+  refusal past the `name_length_limit` rule (user call: refuse, never
+  shorten; §7.16 "Matches"), and
   `max_maps_per_match`, `match_cell_limit`, `map_nesting_depth` over
   the whole tree), follows stored `[x, y, map]` values to the new names
   (`remap_map_coords`, all at once), and rebuilds each map once its
@@ -3652,7 +3715,17 @@ hardcodes**.
   `rotate=` / `flip=`. `max_maps_per_match` (100, ceiling) also bounds
   `!map new` / `!map copy`. Transform stashes, `entity_snapshot` /
   `summon_from` and a wreck corpse's maps in a prefab carry no maps (user
-  call, for now).
+  call, for now). Copies (1479): ids a stamp, a carrier's
+  template spawn or a clone planned stay out of id minting while it runs
+  (`Match.planned_ids`, `_planned_ids`; L132: a summon in an
+  on_entity_spawned hook took one and refused the whole copy); each
+  carried map is held to the match's max_grid_dimension (`plan_records`,
+  and `!map copy` in `copy_map`; L135); a carried map's zone with no cells
+  is kept (`capture_area(whole_map=True)`, L150), as is a zone owned by
+  a saved corpse (its owner follows the corpse's new id); a rider hidden
+  inside its vehicle is measured by the vehicle (`prefab._hidden_rider`,
+  and `_validate_placement` checks only its anchor; L152); capture notes
+  carry no ⚠️ of their own, each caller adds one.
 - **Roster on several maps:** `!list` / `!state` group units by map then
   team, or team then map (`roster_map_grouping`; teams in order of first
   turn, the team a disguise shows), corpses by map (`_roster_groups`); a
@@ -3807,7 +3880,9 @@ hardcodes**.
   and `!dist`; the rule `default_distance_metric` (square_radius) is the
   metric of calls naming none (the namespace's `_dm` wrappers: distance,
   cells_in_burst, entities_within, nearest_entity, entities_in_area,
-  corpses_within, entity_distance, zone_distance; `!dist`); fog keeps
+  corpses_within, entity_distance, zone_distance, chain_targets; `!dist`,
+  `near:` / `within:`, `!zone anchor` and `!map preview burst` through
+  `vtt_commands._default_metric`, L131, 1478); fog keeps
   fog_range_mode. `cells_in_burst` takes an origin on a grid line (x.5,
   `_half_coord`): each cell counts the squares to that line (PF2e
   bursts from a corner: 4 / 12 / 24 / 44 squares).
@@ -3870,7 +3945,10 @@ hardcodes**.
   the body, snapped to half cells, user call), half_angle; unset, the
   rules `cone_end`, `cone_half_angle`, `cone_origin` (formula wrapper
   `_cone_call`, command helper `_cone_cells_cmd`). 5e's cone: flat,
-  26.57, edge. A cell centre is tested (#647 adds exact shares).
+  26.57, edge. A cell centre is tested (#647 adds exact shares). A flat
+  cone of 89 degrees or wider has no side bound a box could hold, so it
+  reaches the map's edge, the plain and cover forms alike (L143, user
+  call, 1486).
   Membership in an area = ANY covered cell. Every area search (burst,
   rect, cone, line, zone, `!find near:` / `within:`) leaves out glued
   parts and riders hidden in a vehicle (`formula._alive_at` /
@@ -4127,8 +4205,16 @@ and carried maps' handling; L71). Message and log conditionals nest
   in that order with their credit, before the used line, re-reading the
   condition (a unit healed past it lives). A held unit still deals
   damage, can be hit and healed (damage.py lets a packet reach it).
-  Runtime, kept across a rollback; body parts and explicit kills aren't
-  held.
+  Runtime; a rollback puts the queue and the held targets back as they
+  stood (`Match.hold_mark` / `hold_rewind`: run_action, a damage
+  forecast, a reaction step; L138: a rolled-back hit kept its kill
+  credit), `Entity.remove` drops its id, a watcher's hold ends after the
+  watcher poll with the command that ran it (`vtt_commands._release_holds`,
+  also in `!dry`, `!simulate` and a replayed `systems` entry; L128: it
+  outlived the command, and copies taken between kept the unit at 0 hp
+  with no hold), and a hold on the unit whose turn is starting settles
+  there (`_settle_turn_start_hold`), so its death line comes before the
+  pass line (1477). Body parts and explicit kills aren't held.
 - **Working with corpses** (#535, #268, #329, #454; user calls; 1195-1199):
   `!ent info` / `info short` / `get` take a corpse's id
   (`_query_unit_or_corpse`; a corpse the view can't see reads like a
@@ -4365,8 +4451,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   1455; `LIFETIME_WHEN_KEY`, copied in like other data, checked at the
   write by `checked_lifetime_when`) gives a zone or tile its own clock:
   the lifetime_when words, and on a zone `owner_turn_start` /
-  `owner_turn_end` (counted when its owner is among `turn_units()`; an
-  owner lost reads the rule's clock). `tick_lifetimes` runs at every
+  `owner_turn_end` (counted when its owner is among `turn_units()`, or
+  is a body part without initiative riding them, `_attached_tick_parts`,
+  L127; an owner lost reads the rule's clock). `tick_lifetimes` runs at every
   time-hook moment while some zone or counting tile holds the field
   (`_lifetime_clocks_held`).
 - **Zone owners** (#358, 1352): a zone's `owner` (`ZONE_OWNER_KEY`, a
@@ -5063,8 +5150,16 @@ and carried maps' handling; L71). Message and log conditionals nest
   clone/fog/pause/resume/var/win/outcome/hosts`. `!match clone <new_id>`
   copies everything but bindings, cameras, pending requests and history; the
   cloner owns the copy, co-hosts and access overrides carry, and when a
-  co-host clones the original owner becomes a co-host. Ids follow `ID_RE`;
-  an id that becomes a file or folder name (match, template, save, server
+  co-host clones the original owner becomes a co-host. Ids follow `ID_RE`
+  (the id characters, at most the `name_length_limit` rule's length,
+  default 40, owner ceiling 100; user call, 1487): `NAME_LENGTH_LIMIT`
+  holds the channel's value for the command (`_name_limit_for` in
+  `_run_top`), a load reads up to the ceiling (`Storage.load_server`),
+  and a name that exists (a template, prefab or folder named in a lookup,
+  `check_id(known=)`, `known_library_name`) resolves whatever the rule
+  says now; unit ids are held to it only when chosen (`id=`, a clone's
+  base); refusals name the rule (`name_limit_text`).
+  An id that becomes a file or folder name (match, template, save, server
   key) also passes `logic.is_file_id`, which refuses Windows device names
   (`CON`, `NUL`, `COM1`, ...) the bot could not write on Windows; a match
   id differing from an existing one only by case is refused

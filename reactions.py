@@ -1210,6 +1210,7 @@ async def _run_step(env: _Env, seq: int, key: str, run,
     if sus:
         m.set_rng(pos=rng0)
     pre = m.to_dict(include_history=False)
+    holds = m.hold_mark()
     mark = m.history.mark()
     step = {"seq": seq, "key": key, "records": records, "counter": [0],
             "by": by or ex.get("name", "")}
@@ -1221,6 +1222,7 @@ async def _run_step(env: _Env, seq: int, key: str, run,
         token = None
         m = env.m
         _rollback_match(m, env.mgr, pre)
+        m.hold_rewind(holds)
         m.history.rewind(mark)
         m = env.m
         child = rp.exchange
@@ -1428,7 +1430,7 @@ async def _advance(env: _Env, seq: int) -> str:
         ex = _ex(m, seq)
         if seq not in env.start:
             env.start[seq] = (m.to_dict(include_history=False),
-                              m.history.mark())
+                              m.history.mark(), m.hold_mark())
         if _incoming_action(m, ex) is None or ex["eff_actor"] not in \
                 m.entities or ex.get("actor_gone"):
             ex["outcome"], ex["phase"], ex["gone"] = "cancelled", "done", True
@@ -1626,9 +1628,11 @@ async def _body_phase(env: _Env, seq: int) -> str:
         if fout.get("refund") and seq in env.start:
             # fail(refund): the whole exchange goes back to before its
             # reactions ran; nothing is recorded as used.
-            start, mark = env.start[seq]
+            start, mark = env.start[seq][:2]
             keep_ex = jcopy(ex)
             _rollback_match(m, env.mgr, start)
+            if len(env.start[seq]) > 2:
+                m.hold_rewind(env.start[seq][2])
             m.history.rewind(mark)
             m = env.m
             for i, x in enumerate(m.reaction_stack):

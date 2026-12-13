@@ -161,6 +161,13 @@ def formula_label(label: str) -> str:
     return label
 
 
+# L145: whether the running command's caller reads a private_choice
+# action's answers in undo labels (`Snapshot.shown_label`): hidden from a
+# reader who doesn't see everything (a player, a host in a team view).
+LABEL_ANSWERS_HIDDEN: "contextvars.ContextVar[bool]" = (
+    contextvars.ContextVar("vtt_label_answers_hidden", default=False))
+
+
 # Ids of the matches the running command sent units out of with
 # transfer_entity: their undo step says it only undoes their side.
 MATCHES_SENT_UNITS: "contextvars.ContextVar[Optional[set]]" = (
@@ -3282,7 +3289,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "The distance metric a formula reads when a call names none "
             "(#641): distance, entity_distance, entities_within, "
             "nearest_entity, entities_in_area, corpses_within, "
-            "zone_distance, cells_in_burst, and `!dist`. `alternating` is "
+            "zone_distance, cells_in_burst, chain_targets, `!dist`, the "
+            "`near:` / `within:` selectors, `!zone anchor` and `!map "
+            "preview burst` (L131). `alternating` is "
             "5-10-5 (every second diagonal costs 2: max + min // 2, PF2e). "
             "Fog sight keeps fog_range_mode; cones keep their own `metric=` "
             "(euclidean)."
@@ -6837,6 +6846,23 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     # limited width, like Discord): when EITHER grid dimension exceeds its
     # cap, only a window of that size renders and the channel pans it around.
     # A grid that fits both caps renders whole (no viewport).
+    "name_length_limit": {
+        "default": 40,
+        "schema": {"type": "int", "min": 1, "max": 100, "ceiling": True},
+        "desc": (
+            "Longest an id or a name may be, in characters: match ids, "
+            "system names, template, partial and prefab names, library "
+            "folder levels, map names and roles, zone and zone definition "
+            "names, a unit id chosen with `id=` or given to `!ent clone`, "
+            "and the names a stamp, template spawn or clone gives the maps "
+            "and zones it rebuilds (`<unit>_<role>`). Read from the "
+            "channel's match, else its default system. Lowering it refuses "
+            "new names past it and leaves stored ones alone (a load reads "
+            "anything up to the bot owner's ceiling, `!owner ceiling`, "
+            "default 100: these names become file names, and a long path "
+            "can fail on Windows)."
+        ),
+    },
     "max_grid_dimension": {
         "default": 500,
         "schema": {"type": "int", "min": 1, "max": 1000, "ceiling": True},
@@ -8894,6 +8920,11 @@ def stack_group_problem(spec: Any) -> Optional[str]:
 TIME_UNITS_MAX = 20
 
 
+# The largest size a time unit takes (L136), the bound the time functions
+# hold a time to.
+TIME_UNIT_SIZE_MAX = 10 ** 15
+
+
 def parse_time_units(raw: Any, what: str = "time_units") -> List[Tuple[str, int]]:
     """A time-unit table (#636) from `name:size` text or a {name: size}
     dict: [(name, size)] biggest first. Names are letters, sizes whole
@@ -8920,10 +8951,16 @@ def parse_time_units(raw: Any, what: str = "time_units") -> List[Tuple[str, int]
             raise VTTError(f"{what}: a unit's name is letters only, not "
                            f"`{name}`.")
         if isinstance(size, str):
-            size = int(size) if re.fullmatch(r"\d+", size) else None
+            # Checked before int() (L136: past 4300 digits int() raised
+            # out of the checker and `!system set` crashed).
+            size = (int(size) if re.fullmatch(r"\d{1,16}", size)
+                    else 10 ** 16 if re.fullmatch(r"\d+", size) else None)
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:
             raise VTTError(f"{what}: unit `{name}`'s size is a whole number "
                            f"of at least 1.")
+        if size > TIME_UNIT_SIZE_MAX:
+            raise VTTError(f"{what}: unit `{name}`'s size is at most "
+                           f"{TIME_UNIT_SIZE_MAX} (10^15).")
         if name in seen:
             raise VTTError(f"{what}: unit `{name}` is named twice.")
         seen.add(name)
@@ -9557,7 +9594,7 @@ def checked_new_unit_id(match: Any, eid: Any) -> str:
     of the parts it holds are taken too)."""
     if not isinstance(eid, str) or not ID_RE.fullmatch(eid.strip()):
         raise VTTError(f"`{eid}` isn't a unit id (letters, digits, `_` and "
-                       f"`-`, at most 40).")
+                       f"`-`, {name_limit_text()}).")
     eid = eid.strip()
     if eid in RESERVED_IDS or unreachable_id(eid):
         raise ReservedId(f"`{eid}` can't be a unit id: formulas read that "
@@ -9616,8 +9653,8 @@ def check_map_name(name: Any) -> None:
     """Raise unless `name` can name a map: id characters, not reserved."""
     if not isinstance(name, str) or not ID_RE.fullmatch(name):
         raise VTTError(
-            f"A map name can use letters, digits, `_` and `-` only (1-40 "
-            f"characters); `{name}` can't be one.")
+            f"A map name can use letters, digits, `_` and `-` only "
+            f"({name_limit_text()}); `{name}` can't be one.")
     if name.lower() in MAP_RESERVED_NAMES:
         raise VTTError(f"`{name}` is a reserved word, so it can't name a map.")
 
@@ -9627,8 +9664,8 @@ def check_zone_name(name: Any) -> None:
     (a backtick or a space broke every reply quoting it)."""
     if not isinstance(name, str) or not ID_RE.fullmatch(name):
         raise VTTError(
-            f"A zone name can use letters, digits, `_` and `-` only (1-40 "
-            f"characters); `{name}` can't be one.")
+            f"A zone name can use letters, digits, `_` and `-` only "
+            f"({name_limit_text()}); `{name}` can't be one.")
 
 
 def check_grid_dimensions(width: Any, height: Any, rules: Dict[str, Any],
@@ -12032,6 +12069,32 @@ WARNED_ONCE: "contextvars.ContextVar[Optional[Set[Any]]]" = (
     contextvars.ContextVar("vtt_warned_once", default=None))
 
 
+def keyword_var_paths(path: str, value: Any = None,
+                      limit: int = 3) -> List[Tuple[str, str]]:
+    """L118 / L124: the dotted paths at or under `path` (the keys of a dict
+    `value` walked too) holding a segment a formula can't read after a dot
+    (a Python keyword such as `class`), as (word, path) pairs, at most
+    `limit`."""
+    import keyword as _kwmod
+    out: List[Tuple[str, str]] = []
+    budget = [2000]
+
+    def walk(segs: List[str], v: Any, depth: int) -> None:
+        if len(out) >= limit or budget[0] <= 0 or depth > STORE_DEPTH_LIMIT:
+            return
+        budget[0] -= 1
+        for seg in segs:
+            if _kwmod.iskeyword(seg):
+                out.append((seg, ".".join(segs)))
+                return
+        if isinstance(v, dict):
+            for k, x in v.items():
+                walk(segs + [str(k)], x, depth + 1)
+
+    walk([p for p in path.split(".") if p] if path else [], value, 0)
+    return out
+
+
 def warn_once(key: Any) -> bool:
     """Whether a warning keyed `key` is still to be given in this command
     (and mark it given). Always True outside a command."""
@@ -12679,7 +12742,7 @@ def check_zone_def_name(name: Any) -> None:
     zone name (a zone made from it takes its name)."""
     if not isinstance(name, str) or not ID_RE.fullmatch(name):
         raise VTTError(f"`{name}` can't be a zone definition name: letters, "
-                       f"digits, `_` and `-` only (1-40 characters).")
+                       f"digits, `_` and `-` only ({name_limit_text()}).")
 
 
 def normalize_zone_def(raw: Any) -> Dict[str, Any]:
@@ -14417,6 +14480,13 @@ class Entity:
                    + f"⚠️ ({relocated[0]},{relocated[1]}) blocks "
                      f"`{self.id}`; it arrived at ({x},{y}) instead "
                      f"(spawn_block_mode nearest)."] + log
+        if (self.id in match.entities and not REVIVING.get()
+                and self.id not in match._death_check_suppressed_ids):
+            # L133: a unit made at its death condition dies at its spawn on
+            # every route (a copy of a sized unit, sizes off), not only
+            # when its first size write happened to check; under a hold
+            # (`deaths: end`) its death waits with the others.
+            log += match.check_death(self.id)
         return (self.id, log)
 
     def remove(self, *, despawn: bool = True,
@@ -14474,6 +14544,10 @@ class Entity:
                 m.entities[oid].mark_changed()
         # scrub from turn order & clamp active index, drop its extra turns
         m._leave_turns(self.id)
+        # Its held death (#649) goes with it (L138: a later unit under the
+        # id started held, with the gone unit's kill credit).
+        m._death_hold_queue.pop(self.id, None)
+        m._death_hold_targets.discard(self.id)
         # The round's memory forgets a unit that leaves for good (a despawn,
         # a death without a corpse), so a later unit under its id acts this
         # round; a corpse keeps its place, since a revive is the same unit
@@ -18356,6 +18430,11 @@ class Match:
         default_factory=set, repr=False, compare=False)
     _death_hold_queue: Dict[str, Any] = field(
         default_factory=dict, repr=False, compare=False)
+    # Ids a stamp, a carrier's template spawn or a clone has planned for
+    # units it hasn't made yet (L132): id minting skips them, so a summon a
+    # hook makes meanwhile doesn't take one and refuse the whole stamp.
+    _planned_ids: Set[str] = field(default_factory=set, repr=False,
+                                   compare=False)
     # Maps `delete_map` is deleting right now: a map vehicle dying on one
     # doesn't eject its occupants onto it. Not serialized.
     _deleting_maps: Set[str] = field(
@@ -18604,6 +18683,12 @@ class Match:
 
     def zone_add_cell(self, name: str, x: int, y: int, *,
                       create: bool = True, mp: Optional["Map"] = None) -> bool:
+        # The cell is checked before a new zone is made (L149: a refused
+        # cell left an empty zone behind, and an undo step).
+        target = self.zone_map(name) or (mp or self.get_map()
+                                         if create else None)
+        if target is not None and not target.in_bounds(x, y):
+            raise OutOfBounds(f"({x},{y}) {target.off_text(x, y)}")
         owner = self._zone_for_write(name, create, mp)
         before = self.zone_cover_before(name, owner)
         added = owner.zone_add_cell(name, x, y, create=False)
@@ -20316,6 +20401,20 @@ class Match:
         fn = COMMAND_POV.get()
         return fn(self) if fn is not None else None
 
+    def units_named_text(self, ids: List[str]) -> str:
+        """`a`, `b` for a refusal listing units, naming only those the
+        running command's view sees and counting the rest (L140: a map
+        edit opened to players named the hidden units in its way)."""
+        pov = self.command_pov()
+        seen = [i for i in ids if pov is None or i not in self.entities
+                or self.entity_visible_to(i, pov)]
+        bits = [f"`{i}`" for i in seen]
+        hidden = len(ids) - len(seen)
+        if hidden:
+            bits.append(f"{hidden} unit{'' if hidden == 1 else 's'} this "
+                        f"channel's view can't see")
+        return ", ".join(bits)
+
     def occupied_text(self, occ: str) -> str:
         """"occupied by `<id>`" for a refusal, or just "occupied" when the
         running command's view can't see the occupant (V11)."""
@@ -20519,7 +20618,7 @@ class Match:
         roots = sorted(e.id for e in self.units_on_map(name) if not e.part_of)
         if roots:
             if str(self.rules.get("map_delete_mode", "refuse")) != "kill":
-                ids = ", ".join(f"`{i}`" for i in roots)
+                ids = self.units_named_text(roots)
                 raise VTTError(
                     f"Map `{name}` still has unit(s) on it ({ids}). Move them "
                     f"off first, or set map_delete_mode=kill to kill them.")
@@ -20666,6 +20765,10 @@ class Match:
         if new in self.maps:
             raise DuplicateId(f"This match already has a map `{new}`.")
         self.check_map_count(1, "!map copy")
+        # L135: the copy is a new map, held to max_grid_dimension as
+        # `!map new` is.
+        check_grid_dimensions(src.grid_width, src.grid_height, self.rules,
+                              "!map copy")
         self.check_cell_limit(src.grid_width * src.grid_height, "!map copy")
         mp = Map.from_dict(new, src.to_dict())
         mp.explored, mp.fog_reveals = {}, {}
@@ -21285,7 +21388,8 @@ class Match:
         role = map_role_for(name, eid) if role is None else role
         if not isinstance(role, str) or not ID_RE.fullmatch(role):
             raise VTTError(f"A map role uses letters, digits, `_` and `-` "
-                           f"only; `{role}` can't be one.")
+                           f"only ({name_limit_text()}); `{role}` can't be "
+                           f"one.")
         e = self.entities.get(eid)
         if e is None:
             raise NotFound(f"Entity '{eid}' not found.")
@@ -21678,7 +21782,7 @@ class Match:
         if cut:
             mode = str(self.rules.get("map_resize_shrink_mode", "block"))
             if mode != "kill":
-                ids = ", ".join(f"`{i}`" for i in cut)
+                ids = self.units_named_text(cut)
                 raise VTTError(
                     f"Resize to {new_w}x{new_h} ({key}) would cut off "
                     f"{len(cut)} entit{'y' if len(cut) == 1 else 'ies'} "
@@ -21850,7 +21954,7 @@ class Match:
         if cut and mode != "kill":
             raise VTTError(
                 f"Units stand on cells that would become void: "
-                + ", ".join(f"`{i}`" for i in roots)
+                + self.units_named_text(roots)
                 + ". Move them first, or set map_void_occupied_mode=kill "
                   "to kill them instead.")
         lost_tiles = sorted(c for c in added if mp.tiles.get(c))
@@ -23479,6 +23583,21 @@ class Match:
         return set()
 
     @staticmethod
+    def _stack_tags(raw: Any) -> Optional[List[str]]:
+        """The tags a modifier record joins stack groups by (#640), read as
+        its own gate reads them (L144): a list, or text split on commas
+        and spaces. A record whose tags are an expression (`fire and
+        magic`, `not fire`) joins no group (None): `not fire` would
+        otherwise join a fire group; `!mod show` names it."""
+        if isinstance(raw, str) and _is_tag_expression(raw):
+            return None
+        if isinstance(raw, str):
+            return sorted({t for t in raw.replace(",", " ").split() if t})
+        if isinstance(raw, (list, tuple)):
+            return sorted({str(t) for t in raw})
+        return []
+
+    @staticmethod
     def _record_tags_ok(raw: Any, tags: "set[str]",
                         strict: bool = False) -> bool:
         """Whether a modifier record's or shield pool's `tags` filter lets
@@ -23771,7 +23890,7 @@ class Match:
                 "source": src,
                 "key": str(src).rsplit(".", 1)[-1],
             })
-            rec_out["_raw_tags"] = sorted(self._modifier_tagset(m.get("tags")))
+            rec_out["_raw_tags"] = self._stack_tags(m.get("tags"))
             out.append(rec_out)
         return out
 
@@ -23804,7 +23923,10 @@ class Match:
             return list(mods), []
 
         def joins(m: dict, spec: Dict[str, Any]) -> bool:
-            tags = m.get("_raw_tags") or []
+            tags = m.get("_raw_tags")
+            if tags is None:
+                return False        # tagged by an expression (L144)
+            tags = tags or []
             try:
                 if spec.get("tags") not in (None, "", []) and \
                         not tag_filter_matches(tags, spec.get("tags")):
@@ -25503,15 +25625,19 @@ class Match:
     def corner_line_blocked(self, viewer_id: Optional[str],
                             p0: Tuple[int, int], p1: Tuple[int, int],
                             mp: "Map", skip: Set[Tuple[int, int]],
-                            blocks: Callable[[int, int], bool]) -> bool:
+                            blocks: Callable[[int, int], bool],
+                            memo: Optional[Dict[Tuple[int, int], bool]] = None
+                            ) -> bool:
         """Is the segment p0 -> p1 (doubled cell units, segment_pieces)
         blocked (#638)? A cell it crosses blocks when `blocks` says so; two
         cells it only runs between follow los_corner_mode: permissive, both
         must block; strict, either does; open, a touch never blocks. Cells
         in `skip` (the two bodies) never block, nor do cells off the
-        map."""
+        map. `memo` holds the cells already judged (one per corner_blocked
+        call: the cells don't change between its lines)."""
         mode = str(self.rules.get("los_corner_mode", "permissive"))
-        memo: Dict[Tuple[int, int], bool] = {}
+        if memo is None:
+            memo = {}
 
         def hit(c: Tuple[int, int]) -> bool:
             if c in skip:
@@ -25544,6 +25670,10 @@ class Match:
         with the corner and square that give it. `charge(n)` is called with
         the cells each line walks (the caller's budget)."""
         skip = set(a_cells) | set(b_cells)
+        # X40: one judgement per cell for the whole call (the opacity
+        # condition was read again for every cell of every line: 61 s for
+        # two 4x4 bodies behind a wall).
+        memo: Dict[Tuple[int, int], bool] = {}
         corners = sorted({(2 * x + ex, 2 * y + ey) for x, y in a_cells
                           for ex in (-1, 1) for ey in (-1, 1)},
                          key=lambda c: (c[1], c[0]))
@@ -25557,7 +25687,7 @@ class Match:
                 for t in targets:
                     charge(abs(t[0] - c[0]) // 2 + abs(t[1] - c[1]) // 2 + 1)
                     if self.corner_line_blocked(viewer_id, c, t, mp, skip,
-                                                blocks):
+                                                blocks, memo):
                         n += 1
                         if best is not None and n >= best:
                             break
@@ -26191,6 +26321,11 @@ class Match:
         shows; the fog overlay still covers its unseen cells on the map).
         `mp`: the zone's map (None = the map holding it)."""
         mp = mp or self.zone_map(name) or self.get_map()
+        if pov_team is not None and self.map_display(mp, pov_team) != "show":
+            # A zone on a map the team hasn't seen and doesn't see shown
+            # (L139: an empty zone passed the cell test below and named
+            # the map in `!zone list`).
+            return False
         if pov_team is not None and self.fog_on(mp):
             z = mp.zones.get(name)
             cells = z.get("cells", ()) if isinstance(z, dict) else ()
@@ -27121,6 +27256,16 @@ class Match:
         is vacating. Shared by tp / move_dirs / spawn / summon. `mp` is the
         map the footprint lands on (None = the unit's own)."""
         mp = mp or self.map_of(e)
+        if e.mounted_on and e.mounted_on in self.entities:
+            sd = self.slot_def(e.mounted_on, e.mount_slot)
+            if not (isinstance(sd, dict)
+                    and str(sd.get("region", "")).strip()):
+                # A rider hidden inside its vehicle (a stamp or a template
+                # spawn makes it mounted) is off the ground: only its
+                # anchor, the vehicle's cell, need be on the map (L152).
+                if not mp.in_bounds(ax, ay):
+                    raise OutOfBounds(f"({ax},{ay}) {mp.off_text(ax, ay)}")
+                return
         cells = self.entity_cells(e, ax, ay)
         for cx, cy in cells:
             if not mp.in_bounds(cx, cy):
@@ -27777,6 +27922,8 @@ class Match:
             if eid in self.side_units:
                 self.side_units = [u for u in self.side_units if u != eid]
                 self.side_skipped = [u for u in self.side_skipped if u != eid]
+                # L153: a unit added later under the id starts not done.
+                self.side_done = [u for u in self.side_done if u != eid]
                 if not self.side_units and self.side_key \
                         and self.extra_turn is None:
                     self.end_turn_pending = True
@@ -28597,15 +28744,24 @@ class Match:
         units = [u for u in self.side_units if u in self.entities]
         if not units:
             return False
+        # X39: the unit found not done last time is read first, so a
+        # settle late in a side's turn (most units done) reads one
+        # condition instead of every one.
+        last = getattr(self, "_last_not_done", None)
+        if last in units:
+            units.remove(last)
+            units.insert(0, last)
         budget = owner_limit("done_condition_checks")
         skipped = set(self.side_skipped)
         for u in units:
             if u in skipped or self.done_marked(u):
                 continue
             if not self._done_condition(self.entities[u]):
+                self._last_not_done = u
                 return False
             budget -= 1
             if budget < 0 or not self.unit_done(u):
+                self._last_not_done = u
                 return False
         return True
 
@@ -28657,6 +28813,13 @@ class Match:
             self.end_turn_pending = True
         return True
 
+    def _clear_side_state(self) -> None:
+        """No side holds the turn: the side turn's state is emptied."""
+        self.side_key = ""
+        self.side_units = []
+        self.side_skipped = []
+        self.side_done = []
+
     def _start_next_side(self, log: List[str]) -> None:
         """Start the next side's turn, wrapping the round when every side
         has had its turn. A side none of whose units can act (all held by
@@ -28678,6 +28841,9 @@ class Match:
             self._open_round(log)
         while True:
             if not self.turn_order:
+                # L137: the last unit taking turns left; no side holds the
+                # turn (its key named a gone unit or a team with nobody).
+                self._clear_side_state()
                 return
             key = self._next_side_key()
             if key is None:
@@ -28685,6 +28851,7 @@ class Match:
                 if self.round_closing:
                     return
                 if not self.turn_order:
+                    self._clear_side_state()
                     return
                 key = self._next_side_key()
                 if key is None:
@@ -29171,6 +29338,11 @@ class Match:
         """
         if not self.turn_order and self.extra_turn is None \
                 and not (self.extra_turns and self.round_started):
+            if self._team_turns() and not self.extra_group:
+                # L137: the last unit taking turns left during its side's
+                # turn; no side holds the turn any more.
+                self._clear_side_state()
+                self.end_turn_pending = False
             return (None, [])
         # Active Time Battle: rounds are disabled — selection is by charge
         # bar, not turn-order cycling. Whole separate path.
@@ -29552,6 +29724,10 @@ class Match:
                 log.append(self.unit_line(
                     eid, f"⏭ `{eid}` is dead and loses its extra turn."))
                 continue
+            # A done mark belongs to the turn it was taken in (L126): the
+            # unit's next queued extra turn starts with none, as a side's
+            # or a group's does (a suspended side keeps its own marks).
+            self.side_done = []
             self.extra_turn = eid
             skipping = (self._skipping_statuses(e)
                         if self.rules.get("extra_turn_skippable", True)
@@ -29649,6 +29825,17 @@ class Match:
             self.turn_vacated = None
         self._begin_turn()
         return log
+
+    def _settle_turn_start_hold(self, eid: str) -> None:
+        """A death `deal_damage(hold=True)` held for the unit whose turn
+        is starting, outside any action, runs now: its turn passes, and its
+        death line belongs before the pass line (it printed after the next
+        unit's turn line, at the end of the command)."""
+        if self._death_hold_all or getattr(self, "_action_depth", 0) \
+                or eid not in self._death_hold_targets:
+            return
+        self._death_hold_targets.discard(eid)
+        self.surface_log(self.settle_held_deaths())
 
     def _pass_dead_turn(self, eid: str, log: List[str], atb: bool) -> None:
         """`!turn set` gave the turn to a unit that died at its start: pass
@@ -29789,6 +29976,7 @@ class Match:
             log.extend(self.fire_scheduled_turn(cur))
             for pid in self._attached_tick_parts([cur]):
                 log.extend(self.fire_scheduled_turn(pid))
+            self._settle_turn_start_hold(cur)
             e = self.entities.get(cur)
             if e is not None and e.is_alive:
                 return cur
@@ -30250,6 +30438,7 @@ class Match:
             # ATB selects by charge bar; the vacated marker a death set is
             # not needed here.
             self.turn_vacated = None
+            self._settle_turn_start_hold(new_cur)
             e = self.entities.get(new_cur)
             if e is not None and e.is_alive:
                 break
@@ -31289,7 +31478,12 @@ class Match:
                 if phase != w[len("owner_"):]:
                     return False
                 if turn_units is None:
-                    turn_units = set(self.turn_units())
+                    base = list(self.turn_units())
+                    # L127: a body part without initiative of its own rides
+                    # its body's turns (its statuses tick there), so its
+                    # zones count there too.
+                    turn_units = set(base) | set(
+                        self._attached_tick_parts(base))
                 return owner in turn_units
             if w in LIFETIME_RULE_WORDS:
                 return w != "never" and phase == w
@@ -32724,15 +32918,6 @@ class Match:
         walk(path.split("."), value, 0)
         out: List[str] = []
         sim = self._similarity()
-        import keyword as _kwmod
-        for seg in path.split("."):
-            if _kwmod.iskeyword(seg) and warn_once(("kw", self.id, e.id,
-                                                    path)):
-                # L118: stored, with the way to read it.
-                out.append(f"⚠️ `{seg}` is a reserved word in formulas: "
-                           f"`entity[{e.id}].{path}` won't parse; read it "
-                           f"with `var_get('{e.id}', '{path}')`.")
-                break
         for k in dict.fromkeys(keys):
             if k in ENGINE_UNIT_VAR_KEYS:
                 continue
@@ -34535,6 +34720,10 @@ class Match:
         self.check_unit_room(self._body_count(template) + inner,
                              f"`{name}`")
         pre = self.to_dict(include_history=False)
+        # The carried maps' units keep their planned ids (L132).
+        planning = self.planned_ids(
+            v for k, v in idmap.items() if k != TEMPLATE_ROOT)
+        planning.__enter__()
         root = {k: copy.deepcopy(v) for k, v in template.items()
                 if k not in ("parts", "maps") + _TEMPLATE_LIBRARY_KEYS}
         if not root.get("name"):
@@ -34569,6 +34758,8 @@ class Match:
         except Exception:
             _rollback_match(self, None, pre)
             raise
+        finally:
+            planning.__exit__(None, None, None)
         return new_id, log
 
     def _plan_carried_maps(self, form: Dict[str, Any], new_id: str,
@@ -34594,7 +34785,8 @@ class Match:
             if isinstance(pid, str) and pid.startswith(TEMPLATE_ROOT):
                 reserved.add(new_id + pid[len(TEMPLATE_ROOT):])
         plan = plan_records(self, tmp, form, idmap,
-                            self._taken_entity_ids() | reserved, set(),
+                            self._taken_entity_ids() | reserved
+                            | self._planned_ids, set(),
                             who, where, shorten)
         names = {r.get("name"): n for r, n in plan}
         remap_map_coords({k: v for k, v in form.items()
@@ -35325,6 +35517,17 @@ class Match:
             raise SpatialCheckError(f"corpse index: id_taken({eid!r}) = {taken}")
         return taken
 
+    @contextmanager
+    def planned_ids(self, ids: Any):
+        """Reserve `ids` from id minting while a stamp or a spawn that
+        planned them runs (L132)."""
+        added = set(ids) - self._planned_ids
+        self._planned_ids |= added
+        try:
+            yield
+        finally:
+            self._planned_ids -= added
+
     def mint_entity_id(self, prefix: str,
                        also: Optional[Set[str]] = None) -> str:
         """Return an id not currently in use, derived from `prefix`.
@@ -35342,7 +35545,7 @@ class Match:
         also = also or ()
 
         def taken(i: str) -> bool:
-            return i in also or self.id_taken(i)
+            return i in also or i in self._planned_ids or self.id_taken(i)
         if (not taken(base) and base not in RESERVED_IDS
                 and not unreachable_id(base)):
             return base
@@ -35899,6 +36102,17 @@ class Match:
                 if token is not None:
                     PACKET_KILLER.reset(token)
         return log
+
+    def hold_mark(self) -> Tuple[Dict[str, Any], Set[str]]:
+        """The death holds as they stand (#649), for a rollback to put
+        back (L138: a rolled-back hit kept the queue entry and its kill
+        credit)."""
+        return (dict(self._death_hold_queue), set(self._death_hold_targets))
+
+    def hold_rewind(self, mark: Tuple[Dict[str, Any], Set[str]]) -> None:
+        """Put the death holds back to `mark` (hold_mark)."""
+        self._death_hold_queue = dict(mark[0])
+        self._death_hold_targets = set(mark[1])
 
     def release_death_holds(self) -> List[str]:
         """End the holds deal_damage(hold=True) set (at the end of the
@@ -43487,7 +43701,44 @@ class Match:
 # -------------------------
 # Match ids, system names and server keys become file / folder names in the
 # data folder (storage.py), so they are limited to these characters.
-ID_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+_ID_CHARS_RE = re.compile(r"[A-Za-z0-9_-]+")
+# The name_length_limit rule of the command running (set in _run_top from
+# the channel's match, else its default system); None outside a command
+# (a load), where anything up to the owner's ceiling reads.
+NAME_LENGTH_LIMIT: "contextvars.ContextVar[Optional[int]]" = (
+    contextvars.ContextVar("vtt_name_length_limit", default=None))
+
+
+def name_length_limit() -> int:
+    """The longest id or name the command running accepts (the
+    name_length_limit rule; outside a command the owner's ceiling, so
+    saved names load)."""
+    v = NAME_LENGTH_LIMIT.get()
+    if v is None:
+        cap = rule_max("name_length_limit")
+        return int(cap if cap is not None
+                   else RULES_REGISTRY["name_length_limit"]["default"])
+    return int(v)
+
+
+def name_limit_text() -> str:
+    """How refusals name the length limit."""
+    return f"1-{name_length_limit()} characters, the name_length_limit rule"
+
+
+class _IdPattern:
+    """ID_RE: the id characters (letters, digits, `_`, `-`), at most
+    name_length_limit() of them. Only `fullmatch` is offered."""
+
+    pattern = r"[A-Za-z0-9_-]{1,N}"
+
+    def fullmatch(self, text: Any) -> Any:
+        if not isinstance(text, str) or len(text) > name_length_limit():
+            return None
+        return _ID_CHARS_RE.fullmatch(text)
+
+
+ID_RE = _IdPattern()
 # Names Windows opens as DEVICES whatever the extension (`con.json` is the
 # console; a serial port can block the bot), so none can name a file.
 WINDOWS_DEVICE_NAMES = frozenset(
@@ -43502,12 +43753,28 @@ def is_file_id(name: Any) -> bool:
             and name.upper() not in WINDOWS_DEVICE_NAMES)
 
 
-def check_id(kind: str, name: Any) -> None:
-    """Raise unless `name` is a usable match id / system name."""
+def known_library_name(name: str, lib: str) -> bool:
+    """Whether `name` already names an entry of the running command's
+    server library `lib` (templates, prefabs): a lookup names it whatever
+    the name_length_limit rule allows now."""
+    ws = CURRENT_WORKSPACE.get()
+    return ws is not None and name in (getattr(ws, lib, None) or {})
+
+
+def check_id(kind: str, name: Any, known: bool = False) -> None:
+    """Raise unless `name` is a usable match id / system name. A `known`
+    name (one that exists: a lookup) is held to the owner's ceiling, not
+    the name_length_limit rule, which only refuses new names."""
+    if known:
+        token = NAME_LENGTH_LIMIT.set(None)
+        try:
+            return check_id(kind, name)
+        finally:
+            NAME_LENGTH_LIMIT.reset(token)
     if not isinstance(name, str) or not ID_RE.fullmatch(name):
         raise VTTError(
-            f"A {kind} can use letters, digits, `_` and `-` only (1-40 "
-            f"characters); `{name}` can't be one.")
+            f"A {kind} can use letters, digits, `_` and `-` only "
+            f"({name_limit_text()}); `{name}` can't be one.")
     if not is_file_id(name):
         raise VTTError(
             f"`{name}` is a reserved device name on Windows (where the bot "
@@ -43537,14 +43804,30 @@ def check_library_folder(text: Any) -> str:
     if raw in ROOT_FOLDER_WORDS or raw == "":
         return ""
     words = [w for w in raw.strip("/").lower().split("/")]
+    ws = CURRENT_WORKSPACE.get()
+    joined = "/".join(words)
+    if ws is not None and any(
+            joined in (getattr(ws, "library_dirs", {}) or {}).get(lib, ())
+            for lib in LIBRARY_KINDS):
+        # A folder that exists: a lookup names it whatever the
+        # name_length_limit rule allows now.
+        token = NAME_LENGTH_LIMIT.set(None)
+        try:
+            return _checked_folder_words(raw, words)
+        finally:
+            NAME_LENGTH_LIMIT.reset(token)
+    return _checked_folder_words(raw, words)
+
+
+def _checked_folder_words(raw: str, words: List[str]) -> str:
     if len(words) > LIBRARY_FOLDER_DEPTH:
         raise VTTError(f"A folder is at most {LIBRARY_FOLDER_DEPTH} levels "
                        f"deep; `{raw}` is {len(words)}.")
     for w in words:
         if not ID_RE.fullmatch(w):
             raise VTTError(f"A folder name uses letters, digits, `_` and `-` "
-                           f"(1-40 characters per level, levels joined by "
-                           f"`/`); `{raw}` can't be one.")
+                           f"({name_limit_text()}, per level; levels joined "
+                           f"by `/`); `{raw}` can't be one.")
         if not is_file_id(w):
             raise VTTError(f"`{w}` is a reserved device name on Windows "
                            f"(where the bot may run), so it can't name a "
@@ -43735,7 +44018,7 @@ def check_template_name(name: Any, legacy: bool = False) -> str:
     `legacy` (a file read back) lets a name that a later formula binding
     took through: spawns mint the next free id from it."""
     n = str(name).strip().lower()
-    check_id("template name", n)
+    check_id("template name", n, known=known_library_name(n, "templates"))
     if n in RESERVED_IDS or (unreachable_id(n) and not legacy):
         raise VTTError(f"`{n}` is a reserved name and can't name a template.")
     return n
@@ -45925,19 +46208,26 @@ class MatchManager:
         # yet); the round memory of units carries on (L52's rule for ATB).
         if old and not stub and (old.get("turn_mode") == "team") != (
                 m.rules.get("turn_mode") == "team"):
+            # A group extra turn under way ends with it (L125): it runs on
+            # the side state.
             m.side_key = ""
             m.side_units = []
             m.side_skipped = []
             m.suspended_side = {}
             m.extra_side = ""
+            m.extra_group = False
             m.round_side_order = (m._side_order() if m._team_turns()
                                   else [])
-        if not m._team_turns() and (m.side_key or m.side_units
-                                    or m.suspended_side or m.extra_side
-                                    or m.side_done):
+        if not m._team_turns() and not m.extra_group and (
+                m.side_key or m.side_units or m.suspended_side
+                or m.extra_side or m.side_done):
             # L105: a match restored from a team-mode state (an undo across
             # a switch: snapshots carry no rules) keeps no side state under
             # another mode; an extra side turn read as an extra turn forever.
+            # A group extra turn (#653) runs on the side state in every
+            # mode, so it keeps it (L125: a rules refresh, an undo or a
+            # restart cleared it and left extra_group set, no unit holding
+            # the turn).
             m.side_key = ""
             m.side_units = []
             m.side_skipped = []

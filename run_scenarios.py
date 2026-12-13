@@ -154,21 +154,30 @@ class _Ctx:
             f"`?pick {label}`" for label, _a in choices) + " / `?pick no`)")
 
     async def offer_choice(self, m, prompt: str, options, lo, hi,
-                           name: str, args, private: bool) -> None:
+                           name: str, args, private: bool,
+                           approval=None) -> None:
         """#633: the choice menu Discord posts under a refusal asking for a
         choice; `?choose <option>` on a later line runs the command again
-        with it as an answer (`?choose cancel` drops the menu)."""
-        self.choice_offer = ("choice", name, list(args), options, lo, hi)
+        with it as an answer (`?choose cancel` drops the menu). An approved
+        request's menu (L130) is the requester's, posted in their channel;
+        its pick runs without asking again."""
+        asker = str((approval or {}).get("user") or self.user_id)
+        self.choice_offer = ("choice", name, list(args), options, lo, hi,
+                             approval, asker, getattr(m, "id", None))
         what = (" / ".join(f"`{o}`" for o in options) if options is not None
                 else f"a number from {lo} to {hi}")
-        self.out.append(f"🔽 menu{' (private)' if private else ''}: "
+        whose = (f" for {approval.get('user_name') or approval.get('user')}"
+                 f" in `{approval.get('channel_key')}`"
+                 if approval else "")
+        self.out.append(f"🔽 menu{' (private)' if private else ''}{whose}: "
                         f"{prompt}: {what} (`?choose <option>` / "
                         f"`?choose cancel`)")
 
     async def offer_actions(self, m, eid: str, names) -> None:
         """#633: `!action list`'s buttons for the actions that take no
         target; `?choose <name>` presses one."""
-        self.choice_offer = ("actions", eid, list(names))
+        self.choice_offer = ("actions", eid, list(names),
+                             getattr(m, "id", None))
         self.out.append("▶ buttons: " + " / ".join(f"`{n}`" for n in names))
 
 
@@ -457,18 +466,48 @@ async def _run_cmds(cmds: List[str], workspaces) -> List[Tuple[str, List[str]]]:
                 else:
                     out = [f"(no such button: `{pick}`)"]
             else:
-                run = (offer[1], list(offer[2]) + [f"answer={pick}"])
+                from vtt_commands import answer_token
+                run = (offer[1], list(offer[2]) + [answer_token(pick)])
                 out = None
             if run is None:
                 transcript.append((line, out))
                 previous = out
                 continue
             ctx.out = []
+            # L134: a click acts on the match it was posted for, as the
+            # Discord adapter's _run_as_click does.
+            import vtt_commands
+            mgr_ = workspaces.get(ctx.guild_key)
+            mid = offer[-1]
+            approval = offer[6] if offer[0] == "choice" else None
+            ma_token = vtt_commands.MENU_APPROVAL.set(
+                dict(approval, name=run[0], args=list(run[1]))
+                if approval else None)
+            ab_token = (vtt_commands.APPROVED_BY.set(approval.get("by"))
+                        if approval else None)
+            asker = offer[7] if offer[0] == "choice" else None
+            m_ = mgr_.matches.get(mid) if mid else None
             try:
-                await registry.run(run[0], run[1], ctx,
-                                   workspaces.get(ctx.guild_key))
+                if asker is not None and asker != ctx.user_id and not (
+                        m_ is not None and vtt_commands.caller_hosts(ctx, m_)):
+                    # The person who used the action, or a host (as the
+                    # Discord menu's _may).
+                    ctx.out.append("❌ This choice is for the person who "
+                                   "used the action (or a host).")
+                    ctx.choice_offer = offer    # the menu stays up
+                elif mid is not None and mid not in mgr_.matches:
+                    ctx.out.append(f"❌ Match `{mid}` no longer exists; "
+                                   f"this button no longer does anything.")
+                else:
+                    with vtt_commands._channel_pointed_at(
+                            mgr_, ctx.channel_key, mid):
+                        await registry.run(run[0], run[1], ctx, mgr_)
             except Exception as e:  # noqa: BLE001
                 ctx.out.append(f"💥 Uncaught: {type(e).__name__}: {e}")
+            finally:
+                if ab_token is not None:
+                    vtt_commands.APPROVED_BY.reset(ab_token)
+                vtt_commands.MENU_APPROVAL.reset(ma_token)
             transcript.append((line, list(ctx.out)))
             previous = list(ctx.out)
             continue

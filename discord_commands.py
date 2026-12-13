@@ -314,6 +314,17 @@ class DiscordCtxWrapper:
                           "storage limit is reached (`!server storage`).")
         return discord.File(io.BytesIO(data), filename=name), ""
 
+    def _channel_of(self, channel_key: str):
+        """The channel of this server `channel_key` names, or None."""
+        try:
+            gid, cid = str(channel_key).split(":", 1)
+            return (self._guild.get_channel(int(cid))
+                    if self._guild is not None
+                    and str(getattr(self._guild, "id", "")) == gid
+                    else None)
+        except (ValueError, AttributeError):
+            return None
+
     async def post_to_channel(self, channel_key: str, text: str):
         """Post `text` to another channel of this server (R5: a reaction
         window shown to the channels bound to a team that may react). A
@@ -604,7 +615,8 @@ class DiscordCtxWrapper:
             await self._post(question)
 
     async def offer_choice(self, m, prompt: str, options, lo, hi,
-                           name: str, args: list, private: bool) -> None:
+                           name: str, args: list, private: bool,
+                           approval: Optional[dict] = None) -> None:
         """#633: a choose() / choose_number() the action asked without an
         answer: its options as a select menu (a number range as a button
         opening a form), with Cancel; a pick by the person who used the
@@ -614,17 +626,30 @@ class DiscordCtxWrapper:
         as long as an approval request (pending_request_expiry_seconds)."""
         limit = m.request_expiry() if hasattr(m, "request_expiry") else None
         timeout = float(limit) if limit else None
+        # The post holds the prompt cut to fit one message (a prompt near
+        # 2000 characters lost its menu and the fallback alike).
+        if len(prompt) > 1500:
+            prompt = prompt[:1499] + "…"
+        # L130: an approved request's menu is the requester's, posted in
+        # the channel they asked from.
+        asker = str((approval or {}).get("user") or self.user_id)
+        send = self._ctx.send
+        where = (approval or {}).get("channel_key")
+        if where and where != self.channel_key:
+            target = self._channel_of(where)
+            if target is not None:
+                send = target.send
         try:
-            view = _ChoiceView(m.id, self.user_id, prompt, options, lo, hi,
-                               name, args, self._mgr, timeout=timeout)
+            view = _ChoiceView(m.id, asker, prompt, options, lo, hi,
+                               name, args, self._mgr, timeout=timeout,
+                               approval=approval)
             if private:
-                opener = _PrivateChoiceView(view, self.user_id,
-                                            timeout=timeout)
-                opener.message = await self._ctx.send(
+                opener = _PrivateChoiceView(view, asker, timeout=timeout)
+                opener.message = await send(
                     f"🔒 {prompt}: the choice is for the person who used "
                     f"the action.", view=opener)
                 return
-            view.message = await self._ctx.send(f"🔽 {prompt}", view=view)
+            view.message = await send(f"🔽 {prompt}", view=view)
         except Exception:
             await self._post(f"🔽 {prompt}: type the command again with "
                              f"`answer=<choice>`.")
@@ -1080,15 +1105,37 @@ class _SuggestView(discord.ui.View):
 
 
 async def _run_as_click(interaction, mgr, mid: str, name: str,
-                        args: list) -> None:
+                        args: list, approval: Optional[dict] = None
+                        ) -> None:
     """Run `!<name> <args>` from a click as a typed command by the clicker
     in the interaction's channel (the gate, lock, undo and journal see it
     as typed), then refresh the boards."""
     ictx = _InteractionCtx(interaction, mgr)
+    if mid is not None and mid not in mgr.matches:
+        # L134: the match it was posted for is gone.
+        await _click_reply(interaction,
+            f"❌ Match `{mid}` no longer exists; this button no longer "
+            f"does anything.", ephemeral=True)
+        return
     depth = vtt_commands._RUN_DEPTH.set(0)
+    # L130: the pick of an approved request's menu runs without a second
+    # approval, the approver named beside it.
+    ma_token = vtt_commands.MENU_APPROVAL.set(
+        dict(approval, name=name, args=list(args)) if approval else None)
+    ab_token = (vtt_commands.APPROVED_BY.set(approval.get("by"))
+                if approval else None)
     try:
-        await registry.run(name, list(args), ictx, mgr)
+        # L134: it acts on the match it was posted for, whatever the
+        # channel shows now, as the undo and resume offers do (the lock
+        # before the re-point, see run_approved_request).
+        async with vtt_commands.holding_command_lock(mgr, ictx):
+            with vtt_commands._channel_pointed_at(
+                    mgr, ictx.channel_key, mid):
+                await registry.run(name, list(args), ictx, mgr)
     finally:
+        if ab_token is not None:
+            vtt_commands.APPROVED_BY.reset(ab_token)
+        vtt_commands.MENU_APPROVAL.reset(ma_token)
         vtt_commands._RUN_DEPTH.reset(depth)
         await ictx.flush_dropped()
     if _boards or _roster_boards:
@@ -1106,14 +1153,21 @@ class _ChoiceView(discord.ui.View):
     PAGE = 25
 
     def __init__(self, mid: str, asker: str, prompt: str, options, lo, hi,
-                 name: str, args: list, mgr, timeout=None):
+                 name: str, args: list, mgr, timeout=None,
+                 approval: Optional[dict] = None):
         super().__init__(timeout=timeout)
         self._mid, self._asker, self._prompt = mid, asker, prompt
+        # L130: an approved request's menu: its pick runs unasked.
+        self._approval = approval
         self._options = [str(o) for o in options] if options is not None \
             else None
         self._lo, self._hi = lo, hi
         self._name, self._args, self._mgr = name, list(args), mgr
         self._page = 0
+        # Set before the first await of a pick, a number sent or Cancel
+        # (L147: two picks, or a Cancel racing a pick, each went through
+        # in the two round trips before the menu was disabled).
+        self._answered = False
         self.message = None
         self._build()
 
@@ -1139,7 +1193,7 @@ class _ChoiceView(discord.ui.View):
                 self.add_item(nxt)
         else:
             num = discord.ui.Button(
-                label=f"Enter a number ({self._lo}-{self._hi})",
+                label=f"Enter a number ({self._lo}-{self._hi})"[:80],
                 style=discord.ButtonStyle.primary)
             num.callback = self._number
             self.add_item(num)
@@ -1148,17 +1202,38 @@ class _ChoiceView(discord.ui.View):
         cancel.callback = self._cancel
         self.add_item(cancel)
 
-    async def _allowed(self, interaction) -> bool:
+    def _may(self, interaction) -> bool:
+        """Whether the clicker may answer: the person who used the action
+        or a host of the match."""
         if str(getattr(interaction.user, "id", "")) == self._asker:
             return True
         m = self._mgr.matches.get(self._mid)
         ictx = _InteractionCtx(interaction, self._mgr)
-        if m is not None and vtt_commands.caller_hosts(ictx, m):
+        return m is not None and bool(vtt_commands.caller_hosts(ictx, m))
+
+    async def _allowed(self, interaction) -> bool:
+        if self._may(interaction):
             return True
         await _click_reply(interaction, "❌ This choice is for the person "
                            "who used the action (or a host).",
                            ephemeral=True)
         return False
+
+    async def _claim(self, interaction) -> bool:
+        """Take the menu's one answer for this click, before any await:
+        False (with a reply only the clicker sees) when it may not answer
+        or the choice was already made."""
+        if not self._may(interaction):
+            await _click_reply(interaction, "❌ This choice is for the "
+                               "person who used the action (or a host).",
+                               ephemeral=True)
+            return False
+        if self._answered:
+            await _click_reply(interaction, "This choice was already made.",
+                               ephemeral=True)
+            return False
+        self._answered = True
+        return True
 
     async def _page_to(self, interaction, page: int) -> None:
         if not await self._allowed(interaction):
@@ -1177,9 +1252,9 @@ class _ChoiceView(discord.ui.View):
         await self._page_to(interaction, self._page + 1)
 
     async def _picked(self, interaction):
-        if not await _ack_click(interaction, "choice"):
+        if not await self._claim(interaction):
             return
-        if not await self._allowed(interaction):
+        if not await _ack_click(interaction, "choice"):
             return
         vals = (interaction.data or {}).get("values") or []
         try:
@@ -1197,12 +1272,20 @@ class _ChoiceView(discord.ui.View):
                                    "person who used the action (or a "
                                    "host).", ephemeral=True)
                 return
+        if self._answered:
+            await _click_reply(interaction, "This choice was already made.",
+                               ephemeral=True)
+            return
         view = self
+        # Discord's text input label holds 45 characters (L148: a long
+        # prompt with a wide range broke it and the click did nothing):
+        # the range first, the prompt in what is left.
+        rng = f" ({view._lo}-{view._hi})"
+        label = (view._prompt[:max(0, 45 - len(rng))] + rng)[:45].strip() \
+            or "Number"
 
         class _NumberForm(discord.ui.Modal, title="Choose a number"):
-            value = discord.ui.TextInput(
-                label=f"{view._prompt[:30]} ({view._lo}-{view._hi})",
-                max_length=20)
+            value = discord.ui.TextInput(label=label, max_length=20)
 
             async def on_submit(self, inter):
                 try:
@@ -1214,6 +1297,9 @@ class _ChoiceView(discord.ui.View):
                                        f"{view._lo} to {view._hi}.",
                                        ephemeral=True)
                     return
+                # A form opened before another answer came in (L147).
+                if not await view._claim(inter):
+                    return
                 if not await _ack_click(inter, "number"):
                     return
                 await view._run(inter, str(n))
@@ -1221,17 +1307,21 @@ class _ChoiceView(discord.ui.View):
         try:
             await interaction.response.send_modal(_NumberForm())
         except Exception:
-            pass
+            await _click_reply(
+                interaction, f"❌ The number form couldn't open. Type the "
+                f"command again with `answer=<n>`, a whole number from "
+                f"{view._lo} to {view._hi}.", ephemeral=True)
 
     async def _run(self, interaction, answer: str) -> None:
         await self._disable()
         await _run_as_click(interaction, self._mgr, self._mid, self._name,
-                            self._args + [f"answer={answer}"])
+                            self._args + [vtt_commands.answer_token(answer)],
+                            approval=self._approval)
 
     async def _cancel(self, interaction):
-        if not await _ack_click(interaction, "Cancel"):
+        if not await self._claim(interaction):
             return
-        if not await self._allowed(interaction):
+        if not await _ack_click(interaction, "Cancel"):
             return
         await _click_reply(interaction, "Choice cancelled.", ephemeral=True)
         await self._disable()

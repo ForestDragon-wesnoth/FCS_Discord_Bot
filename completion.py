@@ -17,6 +17,7 @@
 # Nothing here changes state: completion only reads.
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -43,6 +44,10 @@ _FREE_SLOTS = {
     "passive_id", "path", "var.path", "key", "dest_path", "stash_path",
     "shape args", "cmd1", "cmd2", "file", "seed", "pos", "new_map", "ref",
     "new_folder",
+    # L151: numbers, text, formulas and new names.
+    "amount", "format", "expression", "expr", "entries", "X", "sprite",
+    "sprite:weight", "hours", "seconds", "identity", "arg", "description",
+    "dice_or_list", "length", "cells:word", "dx_or_dir",
 }
 # Placeholders that name a unit.
 _ENTITY_SLOTS = {
@@ -105,7 +110,11 @@ def _parse_seq(text: str, in_group: bool) -> tuple:
             continue
         if tok[0] in "<[" and tok[-1] in ">]":
             inner = tok[1:-1].strip()
-            variadic = _is_variadic(inner)
+            # The group repeats when its own text ends with `...`; one
+            # ending with a NESTED `<x ...>` doesn't (L141: `<list <s> |
+            # remove <s> <tag ...>>` repeated whole, so a finished form
+            # offered the subcommand words again).
+            variadic = inner.endswith(("...", "…"))
             if variadic:
                 inner = inner.rstrip(".…").strip()
             if tok[0] == "<" and "|" not in inner and not any(
@@ -397,6 +406,9 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return sorted(meta.get("subs") or {})
     ent = binds.get("eid") or binds.get("id") or binds.get("unit") \
         or binds.get("entity_id")
+    named = _named_slot(slot, root, sub, binds, mgr, ctx, m)
+    if named is not None:
+        return named
     if slot in ("name", "step") and root in ("damage", "healing") \
             and m is not None:
         # A step of the match's damage / healing steps (#25).
@@ -578,6 +590,14 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
                 return sorted(getattr(m, kind)) if m is not None else []
             s = mgr.systems.get(binds.get("system", ""))
             return sorted(mgr.system_library(s, kind)) if s else []
+        if root == "system" and sub == "modgroup":
+            # A stack group (#640) of the system: `set` names any group.
+            if binds.get(_LAST_LIT) == "set":
+                return []
+            s = mgr.systems.get(binds.get("system", ""))
+            groups = mgr.system_value(s, "modifier_stack_groups") if s \
+                else None
+            return sorted(groups) if isinstance(groups, dict) else []
         if root == "system":
             return sorted(mgr.systems)
         if m is None:
@@ -620,6 +640,63 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     return _general_pool(mgr, ctx)
 
 
+def _named_slot(slot: str, root: str, sub: Optional[str],
+                binds: Dict[str, str], mgr, ctx, m) -> Optional[List[str]]:
+    """Placeholders that name one kind of thing (L151: they completed
+    from the general name pool): their names, else None."""
+    if slot == "status":
+        if root == "system":
+            s = mgr.systems.get(binds.get("system", ""))
+            return sorted(mgr.system_library(s, "status_definitions")) \
+                if s else []
+        return sorted(m.status_definitions) if m is not None else []
+    if slot == "zone_def":
+        return sorted(m.zone_definitions) if m is not None else []
+    if slot in ("holder", "dest_eid"):
+        return _entity_ids(mgr, ctx)
+    if slot == "action" and root == "status" and m is not None:
+        d = m.status_definitions.get(binds.get("name", ""))
+        acts = d.get("actions") if isinstance(d, dict) else None
+        return sorted(acts) if isinstance(acts, dict) else []
+    if slot == "action" and root in ("zone", "system"):
+        return []                      # a new or a held action's name
+    if slot != "name":
+        return None
+    if (root, sub) in (("as", "player"), ("as", "servername"),
+                       ("match", "new"), ("match", "clone"),
+                       ("store", "save"), ("map", "border")) \
+            or sub == "effect" or (root == "team" and sub == "passive"):
+        return []                      # a new name, a colour, an effect's
+    if m is None and root != "store":
+        return None
+    if root == "schedule":
+        return sorted(str(sc.get("name")) for sc in m.scheduled
+                      if isinstance(sc, dict) and sc.get("name"))
+    if root == "store" and sub == "load":
+        from vtt_commands import server_saves_dir
+        try:
+            folder = server_saves_dir(mgr)
+            return sorted(f for f in os.listdir(folder)
+                          if f.endswith(".json"))
+        except OSError:
+            return []
+    if root == "emit":
+        # The events some passive or zone answers (`event:<name>`).
+        found: Set[str] = set()
+        pools = [m.global_passives.values()]
+        pools += [e.passives.values() for e in m.entities.values()]
+        pools += [d.values() for d in m.team_passives.values()]
+        for pool in pools:
+            for p in pool:
+                for h in getattr(p, "hooks", None) or [p.when]:
+                    if str(h).startswith("event:"):
+                        found.add(str(h)[6:])
+        return sorted(found)
+    if root == "map" and sub == "layer":
+        return sorted(_MAP_LAYERS)
+    return None
+
+
 # `!system <sub>` library editors -> the library their `<name>` names.
 _SYSTEM_LIBS = {"alias": "aliases", "tile": "tile_templates",
                 "func": "formula_functions", "status": "status_definitions",
@@ -641,6 +718,48 @@ _KIND_SLOTS = {"name", "template", "template_ref", "partial", "system", "map",
                "region", "layers", "cmd", "command", "subcommand", "token",
                "slot", "corpse_id", "key", "path", "sub", "definition",
                "prefab", "tag", "filter", "facing", "step", "folder"}
+
+
+# Placeholders _slot_names answers by an explicit case (beside the three
+# sets above). Every placeholder a usage string names is in one of the
+# four (L151): a new one completed from the general name pool (unit and
+# system names where a number or a status goes) until someone noticed.
+_CASE_SLOTS = {"action", "capability", "dest_eid", "holder", "other",
+               "reaction", "request id", "status", "var_path", "zone_def"}
+
+
+def _slot_drift() -> List[str]:
+    """The placeholders of the registered usage strings that no set above
+    decides; empty when every one is decided."""
+    def slots_of(node: tuple, out: Set[str]) -> None:
+        if node[0] == "slot":
+            out.add(node[1])
+        elif node[0] in ("seq", "alt"):
+            for n in node[1]:
+                slots_of(n, out)
+        elif node[0] in ("opt", "star"):
+            slots_of(node[1], out)
+    names: Set[str] = set()
+    for root, meta in registry._help.items():
+        tails = list(_usage_tails(meta.get("usage") or "", root))
+        for sub in (meta.get("subs") or {}).values():
+            tails += _usage_tails(sub.get("usage") or "", root)
+        for t in tails:
+            slots_of(_parse_seq(t, False), names)
+    known = _FREE_SLOTS | _ENTITY_SLOTS | _KIND_SLOTS | _CASE_SLOTS
+    # `=n`, `+n`, `key>=<value`, `sort:<var>`: values, not names
+    # (_slot_names answers nothing for a placeholder that isn't a word).
+    return sorted(n for n in names if n not in known
+                  and re.fullmatch(r"[A-Za-z_][\w.,: -]*", n))
+
+
+_DRIFT = _slot_drift()
+if _DRIFT:
+    raise RuntimeError(
+        "completion.py: usage placeholder(s) " + ", ".join(_DRIFT)
+        + " complete from no decided source: add each to _FREE_SLOTS "
+          "(numbers, text, new names), _ENTITY_SLOTS, or a case in "
+          "_slot_names listed in _CASE_SLOTS.")
 
 
 # ---- the entry point -------------------------------------------------------
@@ -727,10 +846,41 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
           and "def" in walk.keys and m is not None
           and _view(m, ctx) is None):
         out |= {f"def={n}" for n in m.zone_definitions}
+    else:
+        # An option whose values are fixed words (`follow=team|off|default`,
+        # `save_entities_inside=<on|off>`): the words its usage names.
+        key = word.split("=", 1)[0].lower()
+        if key in walk.keys:
+            out |= {f"{key}={v}" for v in _option_words(root, key)}
     return sorted(out)
 
 
+def _option_words(root: str, key: str) -> List[str]:
+    """The fixed values a `key=<a|b>` / `key=a|b` option of `root`'s
+    usage names (none for a placeholder value)."""
+    meta = registry._help.get(root) or {}
+    texts = [meta.get("usage") or ""] + [
+        (sub.get("usage") or "") for sub in (meta.get("subs") or {}).values()]
+    found: Set[str] = set()
+    for text in texts:
+        for mt in re.finditer(re.escape(key) + r"=<?([A-Za-z_|]+)>?", text):
+            vals = mt.group(1).split("|")
+            if len(vals) > 1:
+                found |= {v for v in vals if v}
+    return sorted(found)
+
+
 def complete(text: str, mgr, ctx) -> Tuple[int, List[str]]:
+    """Tab completion for one command line (see _complete). A line long
+    enough to run the grammar walk past Python's recursion limit (a `!find`
+    of 150 selector words) offers nothing (it raised)."""
+    try:
+        return _complete(text, mgr, ctx)
+    except RecursionError:
+        return len(text), []
+
+
+def _complete(text: str, mgr, ctx) -> Tuple[int, List[str]]:
     """Tab completion for one command line. `text` is the line up to the
     cursor. Returns (start, candidates): the word being completed is
     text[start:], and each candidate is a whole replacement for it that

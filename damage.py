@@ -617,6 +617,7 @@ def _packet(m: Any, kind: str, target: str, damage: Any, *,
     out_saved = sink_token = None
     if forecast:
         pre = m.to_dict(include_history=False)
+        holds = m.hold_mark()
         mark = m.history.mark()
         rng = m.rng_position()
         # The lines the steps and the hooks they set off print go with the
@@ -669,6 +670,7 @@ def _packet(m: Any, kind: str, target: str, damage: Any, *,
             from action import _rollback_match
             from logic import FORMULA_LOG_SINK
             _rollback_match(m, None, pre)
+            m.hold_rewind(holds)
             m.history.rewind(mark)
             m.set_rng(pos=rng)
             m._runtime_buffer = out_saved

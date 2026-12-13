@@ -2416,6 +2416,10 @@ def _runtime_msg(e: BaseException) -> str:
     arguments`, not the private `FormulaEngine._namespace.<locals>.
     _slot_capacity()` it is implemented as."""
     msg = _IMPL_NAME_RE.sub(r"\1()", str(e))
+    if re.search(r"cannot convert float (infinity|NaN) to integer", msg):
+        # 1e309 or float('nan') where a cell, a radius or a count goes.
+        return ("a number is infinite or NaN where a whole number goes "
+                "(a coordinate, a radius, a length or a count).")
     mu = re.search(r"cannot unpack non-iterable (\w+) object", msg)
     if mu is not None:
         kind = {"int": "a number", "float": "a number", "bool": "a bool",
@@ -2699,7 +2703,10 @@ def _cover_opts(fname: str, cover: Any, min_cover: Any,
 def _cover_keep(frac: float, thr: Any) -> bool:
     if thr == "any":
         return frac > 1e-9
-    return frac + 1e-9 >= thr
+    # Compared as the share is shown (4 decimals of a fraction, 2 of a
+    # percent): a cell listed with share 1 passes min_cover=1 (a sliver
+    # cut off its corner left it out).
+    return round(frac, 4) + 1e-9 >= thr
 
 
 def _cover_result(order: List[Tuple[int, int]],
@@ -2986,6 +2993,8 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
     if isinstance(length, bool) or not isinstance(length, (int, float)) \
             or not math.isfinite(length):
         raise FormulaError(
+            f"cells_in_cone(...): length must be a finite number, got "
+            f"{length!r}." if isinstance(length, float) else
             f"cells_in_cone(...): length must be a number, got "
             f"{type(length).__name__}."
         )
@@ -2997,6 +3006,11 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
             f"cells_in_cone(...): half_angle must be a number, got "
             f"{type(half_angle).__name__}."
         )
+    if half_angle < 0:
+        # The plain and cover forms read a negative angle differently
+        # (nothing, and a mirrored wedge).
+        raise FormulaError(f"cells_in_cone(...): half_angle can't be "
+                           f"negative, got {half_angle}.")
     end = "round" if end is None else end
     if end not in CONE_ENDS:
         raise FormulaError(f"cells_in_cone(...): end= takes "
@@ -3037,6 +3051,13 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
         reach = max(reach, int(math.ceil(span_len / (
             math.cos(math.radians(half_angle)) if end == "flat"
             and 0 < half_angle < 89 else 1.0))) + 1)
+    if end == "flat" and half_angle >= 89 and bounds is not None:
+        # L143: from 89 degrees on a flat cone has no side bound worth a
+        # box (its sides reach past any map), so it reaches the map's
+        # edge, in the plain and the cover form alike (it took its width
+        # from the search box, and the two forms' boxes differed).
+        reach = max(reach, int(bounds[0]) + int(bounds[1])
+                    + int(abs(ox)) + int(abs(oy)) + 2)
     xs, ys = _clip_range(int(math.floor(ox)) - reach,
                          int(math.ceil(ox)) + reach,
                          int(math.floor(oy)) - reach,
@@ -7309,9 +7330,6 @@ class FormulaEngine:
             lacks); a missing field is an error unless `default` is given
             (#652), which a field the reader may not read answers too. A
             cell off the map stays an error."""
-            if default is not _GET_MISSING:
-                if not _tile_has(x, y, path) and _cur_map().in_bounds(x, y):
-                    return copy.deepcopy(default)
             if not isinstance(x, int) or isinstance(x, bool):
                 raise FormulaError(
                     f"tile_get(x, y, path): x must be int, got "
@@ -7327,6 +7345,10 @@ class FormulaEngine:
                     f"tile_get(x, y, path): path must be str, got "
                     f"{type(path).__name__}."
                 )
+            # The arguments are checked first (a refusal named tile_has).
+            if default is not _GET_MISSING:
+                if not _tile_has(x, y, path) and _cur_map().in_bounds(x, y):
+                    return copy.deepcopy(default)
             try:
                 mp = _cur_map()
                 g = _ground_data(mp, x, y)
@@ -8050,8 +8072,8 @@ class FormulaEngine:
         ns["highest_var"] = _highest_var
 
         def _chain_targets(from_token: Any, count: Any, max_jump: Any = 0,
-                           relation: Any = "") -> list:
-            """chain_targets(from_eid, count, max_jump=0, relation=""): up to
+                           relation: Any = "", mode: Any = None) -> list:
+            """chain_targets(from_eid, count, max_jump=0, relation="", mode=None): up to
             `count` entity ids forming a CHAIN out of `from_eid` — each link
             the nearest alive eligible entity to the PREVIOUS link, never
             revisiting, within max_jump cells (0 / None = unlimited). The
@@ -8060,7 +8082,8 @@ class FormulaEngine:
             eligibility (any / hostile / ally / same_team / attackable)
             relative to the ORIGIN `from_eid` (so a `hostile` chain bounces
             among the origin's enemies every hop, not the prior link's);
-            distance is the square-radius (Chebyshev) gap. Near->far."""
+            distance is the body gap by `mode` (default the
+            default_distance_metric rule). Near->far."""
             start = _eid(from_token)
             if match.entities.get(start) is None:
                 raise FormulaError(f"chain_targets: unknown entity id '{start}'.")
@@ -8099,7 +8122,7 @@ class FormulaEngine:
                 best_id = ""
                 best_d = None
                 for oid, oe in near:
-                    d = _ent_dist(cur_e, oe, "square_radius_distance")
+                    d = _ent_dist(cur_e, oe, mode or "square_radius")
                     if cap is not None and d > cap:
                         continue
                     if best_d is None or d < best_d or (d == best_d and oid < best_id):
@@ -10889,7 +10912,10 @@ class FormulaEngine:
                             and getattr(buf, "out", None):
                         match.surface_log(list(buf.out))
             except (VTTError, NotFound) as ex:
-                raise FormulaError(f"{fn}: {ex}")
+                # A nested call's refusal already names the function.
+                txt = str(ex)
+                raise FormulaError(txt if txt.startswith(f"{fn}: ")
+                                   else f"{fn}: {txt}")
             if not ok:
                 msg = why[1] if isinstance(why, tuple) else why
                 match.surface_log([f"❌ spawn `{key}`: {msg}"])
@@ -12894,14 +12920,23 @@ class FormulaEngine:
                 raise FormulaError("parse_duration: a time can't be "
                                    "negative.")
             if re.fullmatch(r"\d+", src):
-                return int(src)
+                return _time_count(int(src) if len(src) <= 16
+                                   else 10 ** 16, "parse_duration")
             sizes = dict(table)
             total = 0
+
+            def _not_time() -> FormulaError:
+                return FormulaError(
+                    f"parse_duration: '{_echo(text)}' isn't a time "
+                    f"(numbers with units: '1d 8h 30m'; known units: "
+                    f"{', '.join(n_ for n_, _sz in table)}).")
+            # Each number takes the unit after it, a space between them
+            # allowed; numbers never join across a space (L136: the words
+            # were joined first, so '2 1d' read as 21 days).
             pos = 0
-            compact = re.sub(r"\s+", "", src)
-            for m_ in re.finditer(r"(\d+)([A-Za-z]+)", compact):
+            for m_ in re.finditer(r"\s*(\d+)\s*([A-Za-z]+)\s*", src):
                 if m_.start() != pos:
-                    break
+                    raise _not_time()
                 pos = m_.end()
                 u = m_.group(2)
                 if u not in sizes:
@@ -12909,13 +12944,13 @@ class FormulaEngine:
                         f"parse_duration: unknown unit `{u}` in "
                         f"'{_echo(text)}' (known: "
                         f"{', '.join(n_ for n_, _sz in table)}).")
+                if len(m_.group(1)) > 16:
+                    raise FormulaError(
+                        "parse_duration: the time is too large.")
                 total += int(m_.group(1)) * sizes[u]
-            if pos != len(compact) or pos == 0:
-                raise FormulaError(
-                    f"parse_duration: '{_echo(text)}' isn't a time "
-                    f"(numbers with units: '1d 8h 30m'; known units: "
-                    f"{', '.join(n_ for n_, _sz in table)}).")
-            return total
+            if pos != len(src) or pos == 0:
+                raise _not_time()
+            return _time_count(total, "parse_duration")
 
         ns["split_units"] = _split_units
         ns["format_duration"] = _format_duration
@@ -15851,7 +15886,8 @@ class FormulaEngine:
         for _n, _pos in (("distance", 4), ("cells_in_burst", 3),
                          ("entities_within", 2), ("nearest_entity", 2),
                          ("entities_in_area", 3), ("corpses_within", 3),
-                         ("entity_distance", 2), ("zone_distance", 2)):
+                         ("entity_distance", 2), ("zone_distance", 2),
+                         ("chain_targets", 4)):
             if _n in ns:
                 ns[_n] = _dm(ns[_n], _pos)
         for fname, params in coord_params.items():
@@ -16210,6 +16246,9 @@ def _dollar_spans(token: str) -> List[Tuple[int, int]]:
         i = token.find("$(", i)
         if i < 0:
             return spans
+        if i > 0 and token[i - 1] == "\\":
+            i += 2          # `\$(`: an escaped `$(`, kept as text (L129)
+            continue
         depth, j, quote = 0, i + 1, ""
         while j < len(token):
             c = token[j]
@@ -16238,15 +16277,33 @@ def resolve_arg_token(token: str, match, self_id: Optional[str] = None) -> str:
     """
     If `token` is a $("...") or $(...) formula, evaluate it as an expression
     against `match` (with `this` = current-turn entity, `self` = self_id) and
-    return the stringified result. A word holding `$()` pieces among other
-    text (`$(pool)d10>=6`, `key=$(n)`) gets each piece's text in its place
-    (#651); a piece giving text with spaces there is refused, naming the
-    word. Otherwise return `token` unchanged.
+    return the stringified result. A word without whitespace holding `$()`
+    pieces among other text (`$(pool)d10>=6`, `key=$(n)`) gets each piece's
+    text in its place (#651); a piece giving text with spaces there is
+    refused, naming the word. An argument holding whitespace (a quoted
+    body, a sentence) is evaluated only when it is one `$()` whole, so a
+    stored formula or text keeps its `$()` as typed (L129). `\$(` is an
+    escaped `$(`: kept, without the backslash. Otherwise return `token`
+    unchanged.
     """
     if not isinstance(token, str) or "$(" not in token:
         return token
-    spans = _dollar_spans(token)
-    if not (len(spans) == 1 and spans[0] == (0, len(token))):
+    try:
+        spans = _dollar_spans(token)
+    except FormulaError:
+        if any(ch.isspace() for ch in token):
+            return token.replace("\\$(", "$(")    # text, kept as typed
+        raise
+    if not spans:
+        return token.replace("\\$(", "$(")
+    whole = len(spans) == 1 and spans[0] == (0, len(token))
+    outside = "".join(token[b:a] for (_x, b), (a, _y) in
+                      zip([(0, 0)] + spans, spans + [(len(token), 0)]))
+    if not whole and any(ch.isspace() for ch in outside):
+        # L129: text with spaces around its `$()` (a body, a sentence) is
+        # stored as typed; spaces inside a `$()` are the formula's own.
+        return token.replace("\\$(", "$(")
+    if not whole:
         out: List[str] = []
         last = 0
         for a, b in spans:
@@ -16260,7 +16317,7 @@ def resolve_arg_token(token: str, match, self_id: Optional[str] = None) -> str:
             out.append(piece)
             last = b
         out.append(token[last:])
-        return "".join(out)
+        return "".join(o.replace("\\$(", "$(") for o in out)
     return _resolve_whole_token(token, match, self_id)
 
 
