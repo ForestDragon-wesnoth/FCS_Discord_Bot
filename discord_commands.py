@@ -314,6 +314,17 @@ class DiscordCtxWrapper:
                           "storage limit is reached (`!server storage`).")
         return discord.File(io.BytesIO(data), filename=name), ""
 
+    def _channel_of(self, channel_key: str):
+        """The channel of this server `channel_key` names, or None."""
+        try:
+            gid, cid = str(channel_key).split(":", 1)
+            return (self._guild.get_channel(int(cid))
+                    if self._guild is not None
+                    and str(getattr(self._guild, "id", "")) == gid
+                    else None)
+        except (ValueError, AttributeError):
+            return None
+
     async def post_to_channel(self, channel_key: str, text: str):
         """Post `text` to another channel of this server (R5: a reaction
         window shown to the channels bound to a team that may react). A
@@ -604,7 +615,8 @@ class DiscordCtxWrapper:
             await self._post(question)
 
     async def offer_choice(self, m, prompt: str, options, lo, hi,
-                           name: str, args: list, private: bool) -> None:
+                           name: str, args: list, private: bool,
+                           approval: Optional[dict] = None) -> None:
         """#633: a choose() / choose_number() the action asked without an
         answer: its options as a select menu (a number range as a button
         opening a form), with Cancel; a pick by the person who used the
@@ -618,17 +630,26 @@ class DiscordCtxWrapper:
         # 2000 characters lost its menu and the fallback alike).
         if len(prompt) > 1500:
             prompt = prompt[:1499] + "…"
+        # L130: an approved request's menu is the requester's, posted in
+        # the channel they asked from.
+        asker = str((approval or {}).get("user") or self.user_id)
+        send = self._ctx.send
+        where = (approval or {}).get("channel_key")
+        if where and where != self.channel_key:
+            target = self._channel_of(where)
+            if target is not None:
+                send = target.send
         try:
-            view = _ChoiceView(m.id, self.user_id, prompt, options, lo, hi,
-                               name, args, self._mgr, timeout=timeout)
+            view = _ChoiceView(m.id, asker, prompt, options, lo, hi,
+                               name, args, self._mgr, timeout=timeout,
+                               approval=approval)
             if private:
-                opener = _PrivateChoiceView(view, self.user_id,
-                                            timeout=timeout)
-                opener.message = await self._ctx.send(
+                opener = _PrivateChoiceView(view, asker, timeout=timeout)
+                opener.message = await send(
                     f"🔒 {prompt}: the choice is for the person who used "
                     f"the action.", view=opener)
                 return
-            view.message = await self._ctx.send(f"🔽 {prompt}", view=view)
+            view.message = await send(f"🔽 {prompt}", view=view)
         except Exception:
             await self._post(f"🔽 {prompt}: type the command again with "
                              f"`answer=<choice>`.")
@@ -1084,15 +1105,37 @@ class _SuggestView(discord.ui.View):
 
 
 async def _run_as_click(interaction, mgr, mid: str, name: str,
-                        args: list) -> None:
+                        args: list, approval: Optional[dict] = None
+                        ) -> None:
     """Run `!<name> <args>` from a click as a typed command by the clicker
     in the interaction's channel (the gate, lock, undo and journal see it
     as typed), then refresh the boards."""
     ictx = _InteractionCtx(interaction, mgr)
+    if mid is not None and mid not in mgr.matches:
+        # L134: the match it was posted for is gone.
+        await _click_reply(interaction,
+            f"❌ Match `{mid}` no longer exists; this button no longer "
+            f"does anything.", ephemeral=True)
+        return
     depth = vtt_commands._RUN_DEPTH.set(0)
+    # L130: the pick of an approved request's menu runs without a second
+    # approval, the approver named beside it.
+    ma_token = vtt_commands.MENU_APPROVAL.set(
+        dict(approval, name=name, args=list(args)) if approval else None)
+    ab_token = (vtt_commands.APPROVED_BY.set(approval.get("by"))
+                if approval else None)
     try:
-        await registry.run(name, list(args), ictx, mgr)
+        # L134: it acts on the match it was posted for, whatever the
+        # channel shows now, as the undo and resume offers do (the lock
+        # before the re-point, see run_approved_request).
+        async with vtt_commands.holding_command_lock(mgr, ictx):
+            with vtt_commands._channel_pointed_at(
+                    mgr, ictx.channel_key, mid):
+                await registry.run(name, list(args), ictx, mgr)
     finally:
+        if ab_token is not None:
+            vtt_commands.APPROVED_BY.reset(ab_token)
+        vtt_commands.MENU_APPROVAL.reset(ma_token)
         vtt_commands._RUN_DEPTH.reset(depth)
         await ictx.flush_dropped()
     if _boards or _roster_boards:
@@ -1110,9 +1153,12 @@ class _ChoiceView(discord.ui.View):
     PAGE = 25
 
     def __init__(self, mid: str, asker: str, prompt: str, options, lo, hi,
-                 name: str, args: list, mgr, timeout=None):
+                 name: str, args: list, mgr, timeout=None,
+                 approval: Optional[dict] = None):
         super().__init__(timeout=timeout)
         self._mid, self._asker, self._prompt = mid, asker, prompt
+        # L130: an approved request's menu: its pick runs unasked.
+        self._approval = approval
         self._options = [str(o) for o in options] if options is not None \
             else None
         self._lo, self._hi = lo, hi
@@ -1269,7 +1315,8 @@ class _ChoiceView(discord.ui.View):
     async def _run(self, interaction, answer: str) -> None:
         await self._disable()
         await _run_as_click(interaction, self._mgr, self._mid, self._name,
-                            self._args + [f"answer={answer}"])
+                            self._args + [vtt_commands.answer_token(answer)],
+                            approval=self._approval)
 
     async def _cancel(self, interaction):
         if not await self._claim(interaction):

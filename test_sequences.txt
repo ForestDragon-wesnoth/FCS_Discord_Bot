@@ -58369,8 +58369,8 @@ SCENARIO 1482 — Choices and Tab (pass 96, 98, 99): a question left for a menu 
 !action imp hand
 !as host
 !approve all
-?? ('Play which card') but no answer was supplied
-?! Secret Plan
+?? 🔽 menu (private) for alice
+?! ❌
 !system modgroup set default deflection pick=highest tags=deflection
 ?tab "!system modgroup remove default "
 ?? deflection
@@ -58394,10 +58394,312 @@ Expected: the 2×2 imp's `go` asks a question: the menu comes alone, no
 `!log` failure and no undo step; the pick runs it. An option named
 `Cancel` is picked, and `answer=1` picks the number 1 from [1, '1', True,
 'True'] by its text, `'1'` (`'True'` likewise): the option whose type
-matches the typed text wins. A player's action approved by a host gets no
-menu (L130, an open question), and a private_choice action's refusal
-there names its prompt and no option. Tab offers a system's
+matches the typed text wins. A player's private_choice action approved
+by a host gets alice's private menu with no refusal above it (L130). Tab
+offers a system's
 stack groups and labels after their removal forms and nothing else, the
 status definitions where `!zone grant` names a status, no unit ids where
 `!ent damage` takes an amount, follow='s fixed values, and nothing for a
 line too long for the grammar walk (it raised).
+
+SCENARIO 1483 — The reserved-word warning only on vars a GM types (L124): a typed `!ent set_var` / `set_vars`, `!defvar`, `!template import` / `set` warn once per match (or system, or template) for each path; a give, an action body and a spawn say nothing
+----------------------------------------------------------------------
+!match new kw KW 10 10
+!match use kw
+!ent add h Hero 20 2 2 10
+!ent set_vars h footprint_w=2 footprint_h=2
+!ent add g Gob 10 5 5 5
+!ent set_var h class.weapons.flag 1
+?? `class` is a reserved word in formulas: `entity[h].class.weapons.flag` won't parse; read it with `var_get('h', 'class.weapons.flag')`
+!ent set_var h class.weapons.flag 2
+?! reserved word
+!ent set_var g class.weapons.flag 2
+?! reserved word
+!ent set_var h actions.plant.target none
+!ent set_var h actions.plant.body "var_set(self, 'class.planted', 1)\nvar_set(self, 'def.x', 1)"
+!action h plant
+?! reserved word
+!assert "var_get('h', 'def.x') == 1"
+!template import kwp {"kind": "partial", "data": {"class": {"hit": 1}}}
+?? `class` is a reserved word in formulas: a formula can't read `class` after a dot; read it with `var_get(<unit>, 'class')`
+!template give kwp g gear
+?! reserved word
+!template import kwe {"name": "X", "vars": {"hp": 5, "max_hp": 5, "lambda": {"a": 1}}}
+?? `lambda` is a reserved word in formulas
+!template set kwe vars.def 3
+?? `def` is a reserved word in formulas
+!template spawn kwe 8 8
+?! reserved word
+!defvar add class.x 1
+?? `class` is a reserved word in formulas: a formula can't read `class.x` after a dot
+!defvar add class.x 2
+?! reserved word
+!ent set_vars g def=1 lambda.x=2
+?? `entity[g].def` won't parse
+?? `entity[g].lambda.x` won't parse
+!system set default data_warnings false
+!ent set_var g pass.y 1
+?! reserved word
+Expected: L118's warning comes once, on the first typed write of each
+path in a match (`class.weapons.flag` on `h`; the same path on `g` stays
+quiet), on a `!defvar` path once for its system, and on the keyword paths
+of an imported or edited template once for that template. The 2×2 hero's
+action body writes `class.planted` and `def.x` silently, the partial
+given at `gear` and the template spawn say nothing (their author wrote
+the reads too, and a wrong read gets the syntax error's hint). With
+data_warnings off a typed write warns nothing.
+
+SCENARIO 1484 — `$()` stays as typed in text with spaces (L129): a stored body, a zone field, a format rule and `!say` keep it; a quoted argument that is one `$()` whole and a `$()` inside a word still evaluate; `\$(` keeps a `$(` in a word; a menu option holding `$(` picks itself
+----------------------------------------------------------------------
+!match new dl DL 10 10
+!match use dl
+!ent add hero Hero 20 2 2 10
+!ent set_vars hero footprint_w=2 footprint_h=2
+!ent add gob Gob 10 6 6 5
+!ent set_var gob pool 3
+!system set default action_cmd_allowlist ent,roll
+!ent set_var hero actions.rollgob.target none
+!ent set_var hero actions.rollgob.body "cmd('roll $(entity[gob].pool)d1')"
+?? cmd('roll $(entity[gob].pool)d1')
+!ent set_var gob pool 5
+!action hero rollgob
+?? `5d1` → **5**
+!zone new z1 map=main
+!zone set z1 label "cost $(entity[gob].pool) gold"
+?? 'cost $(entity[gob].pool) gold'
+!system set default turn_start_message_format "{name} at $( "
+?? '{name} at $( '
+!say "price $(2*3) gold"
+?? price $(2*3) gold
+!roll $(entity[gob].pool)d1
+?? `5d1` → **5**
+!ent set_var hero note "$(entity[gob].pool + 1)"
+?? vars.note = 6
+!ent set_var hero note2 a\$(b)
+?? vars.note2 = 'a$(b)'
+!ent set_var hero actions.pick.target none
+!ent set_var hero actions.pick.body "c = choose('Which', ['$(1+1)', 'plain'])\nmatch_var_set('picked', c)"
+!action hero pick
+?? `$(1+1)`
+?choose $(1+1)
+!assert "match_var_get('picked') == '$(1+1)'"
+Expected: the 2×2 hero's body keeps `$(entity[gob].pool)` as typed, so
+it rolls the pool as it is when the action runs (5d1 → 5 after the pool
+went from 3 to 5). The zone's label, the format rule and `!say` keep the
+text as typed. A quoted argument that is one `$()` and nothing else is
+evaluated (note = 6), as is a `$()` inside a word (`$(…)d1`); `\$(`
+keeps the `$(` without the backslash. A menu option `$(1+1)` picks
+itself: the pick's `answer=` escapes it.
+
+SCENARIO 1485 — Menus after an approval and buttons on their own match (L130, L134, L146): an approved action's choice gets the requester's menu, picked without a second approval (a third player refused, the next choice carried, the log naming the approver, a replay matching); a typed `answer=cancel` ends quietly; a button or menu acts on the match it was posted for, and refuses once that match is gone
+----------------------------------------------------------------------
+!match new ap AP 10 10
+!match use ap
+!ent add hero Hero 20 2 2 10
+!ent set_vars hero footprint_w=2 footprint_h=2 mana=10
+!gpassive add fz on_action_failed "entity[actor].mana = entity[actor].mana - 1"
+!ent set_var hero actions.pick.target none
+!ent set_var hero actions.pick.body "c = choose('Which', ['hit', 'heal'])\nd = choose('Then', ['up', 'down'])\nmatch_var_set('picked', c + '-' + d)"
+!as player alice
+!action hero pick
+?? needs host approval (request `r1`
+!as host
+!approve r1
+?? 🔽 menu for alice
+?? Which: `hit` / `heal`
+?! ❌
+!as player bob
+?choose hit
+?? ❌ This choice is for the person who used the action (or a host).
+!as player alice
+?choose hit
+?? 🔽 menu for alice
+?? Then: `up` / `down`
+?choose down
+?? `Hero` used action `pick`.
+!as host
+!assert "match_var_get('picked') == 'hit-down'"
+!log 3
+?? used `pick`. — by alice (approved by cli)
+!match journal export apj.json
+!match replay apj.json as=ap9
+?? ✅ The state matched the recording after every command.
+!match use ap
+!action hero pick answer=cancel
+?? choice cancelled
+!assert "entity[hero].mana == 10"
+!log 3
+?! failed
+!history list command
+?! answer=cancel
+!ent set_var hero actions.pick.private_choice true
+!as player alice
+!action hero pick
+!as host
+!approve r2
+?? 🔽 menu (private) for alice
+!match new ap2 AP2 10 10
+!match use ap2
+!ent add hero Hero 20 2 2 10
+!ent set_var hero actions.ping.target none
+!ent set_var hero actions.ping.body "match_var_set('pinged', 1)"
+!match use ap
+!ent set_var hero actions.ping.target none
+!ent set_var hero actions.ping.body "match_var_set('pinged', 1)"
+!action list hero
+?? ▶ buttons: `pick` / `ping`
+!match use ap2
+?choose ping
+?? `Hero` used action `ping`.
+!assert "match_var_get('pinged', 0) == 0"
+!match use ap
+!assert "match_var_get('pinged') == 1"
+!action list hero
+!match use ap2
+!match remove ap confirm
+?choose ping
+?? ❌ Match `ap` no longer exists; this button no longer does anything.
+Expected: alice's `!action hero pick` waits for approval; approved, the
+2×2 hero's first choice is a menu for alice in her channel, with no ❌
+above it. Bob's pick is refused and the menu stays up; alice's pick runs
+without asking a host again, and the action's second choice comes as
+alice's menu too. The log credits alice, approved by cli, and a replay of
+the journal matches. A typed `answer=cancel` says the choice was
+cancelled and is no failed action: the fizzle passive takes no mana, no
+failure in the log, no undo step. An approved private_choice action
+gets a private menu for alice. `!action list`'s `ping` button, pressed
+after the channel moved to `ap2`, acts on `ap` (where it was posted);
+once `ap` is deleted the button refuses.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1486 — A unit made at its death condition dies at its spawn on every route (L133), flat cones of 89 degrees and wider reach the map's edge in both forms (L143), space-separated tags join a stack group and an expression joins none (L144)
+----------------------------------------------------------------------
+!match new he HE 10 10
+!match new sz SZ 10 10
+!match use he
+!match link sz
+!match use sz
+!system set default death_result corpse
+!ent add a Alpha 30 1 1 20
+!ent add c Gamma 10 5 5 5
+!ent set_vars c footprint_w=2 footprint_h=2
+!ent add d Delta 10 5 8 5
+!ent add b Beta 10 3 3 5
+!ent set_vars b footprint_w=2 footprint_h=2
+!ent set_var a actions.twin.deaths end
+!ent set_var a actions.twin.target entity
+!ent set_var a actions.twin.body "deal_damage(target, 30)\ncmd('ent clone ' + target + ' twin 8 1')"
+!action a twin c
+?? 💀 **Gamma** (`twin`) died (Alpha's twin).
+!ent set_var a actions.echo.deaths end
+!ent set_var a actions.echo.target entity
+!ent set_var a actions.echo.body "deal_damage(target, 30)\nsummon(entity_snapshot(target), 1, 9)"
+!action a echo d
+?? 💀 **Delta** (`delta`) died (Alpha's echo).
+!ent set_var a actions.ship.deaths end
+!ent set_var a actions.ship.target entity
+!ent set_var a actions.ship.body "deal_damage(target, 30)\ntransfer_entity(target, 'he', 2, 2)"
+!action a ship b
+?? 💀 **Beta** (`b`) died.
+!assert "len(entities_with_var('hp')) == 1"
+!ent add q Q -5 8 5 1 size_total=100 size_text=medium
+?? 💀 **Q** (`q`) died.
+!system set default size_enabled false
+!ent add z Zed -3 8 3 1
+?? 💀 **Zed** (`z`) died.
+!eval "summon({'name': 'Ghost', 'vars': {'hp': 0, 'max_hp': 5}}, 9, 9)"
+?? 💀 **Ghost** (`ghost`) died.
+!match use he
+!assert "has_corpse('b') and not exists('b')"
+!match new cv CV 30 30
+!match use cv
+!assert "len(cells_in_cone(15, 15, 'up', 3, 88.9, end='flat')) == 90"
+!assert "len(cells_in_cone(15, 15, 'up', 3, 89, end='flat')) == 90"
+!assert "len(cells_in_cone(15, 15, 'up', 3, 89.9, end='flat')) == 90"
+!assert "len(cells_in_cone(15, 15, 'up', 3, 90, end='flat')) == len(cells_in_cone(15, 15, 'up', 3, 90, end='flat', cover='fraction'))"
+!assert "len(cells_in_cone(15, 15, 'up', 1, 90, end='flat')) == 59"
+!ent add w W 5 1 14
+!ent set_vars w footprint_w=2 footprint_h=2
+!assert "entities_in_cone(15, 15, 'up', 1, 90, end='flat') == ['w']"
+!assert "entities_in_cone(15, 15, 'up', 1, 90, end='flat', cover='fraction') == [['w', 0.75]]"
+!system modgroup set default elem tags=fire,magic pick=highest
+!ent add hero Hero 20 20 20 10
+!ent set_vars hero footprint_w=2 footprint_h=2
+!ent set_vars hero modifiers.a.stat=atk modifiers.a.value=3 "modifiers.a.tags=fire magic"
+!ent set_vars hero modifiers.b.stat=atk modifiers.b.value=5 modifiers.b.tags=fire
+!ent set_vars hero modifiers.d.stat=atk modifiers.d.value=2 "modifiers.d.tags=fire and magic"
+!mod show hero atk 10 fire magic
+?? left out: add 3 [modifiers.a] (group `elem`, highest)
+?? add 2 [modifiers.d] is tagged by an expression, so it joins no stack group
+!assert "apply_mods('hero', 'atk', 10, ['fire', 'magic']) == 17"
+Expected: a `deaths: end` action that clones (a 2×2 Gamma), snapshots
+(Delta) or transfers (a 2×2 Beta, to match `he`) the unit it just hit
+makes the copy at −20, and the copy dies at its spawn (the clone and the
+summon with the action's credit, the transfer in its new match); a unit
+added holding its size vars, one added with sizes off and a summon at 0
+hp die at once. A flat cone of length 3 at 88.9, 89 and 89.9 degrees on
+a 30-wide board fills rows 12–14 (90 cells), the plain and cover forms
+list the same cells at 90 degrees, and the 2×2 W at (1,14) is in both
+forms of a 90-degree cone (its body three quarters covered: its lower
+row lies on the cone's edge line). In the stack group `elem` (fire, magic) the
+record tagged `fire magic` (space text) joins and is left out for the
+`fire` record's 5; the record tagged `fire and magic` joins no group,
+with a note, and adds its 2: 10 + 5 + 2 = 17.
+
+SCENARIO 1487 — The name_length_limit rule (#509 follow-up): new ids and names past it are refused naming the rule, names that exist still resolve after it is lowered, a restart loads names saved under a higher limit, the owner's ceiling caps it, and a carrier's rebuilt map name past it refuses the stamp
+----------------------------------------------------------------------
+!match new nl NL 10 10
+!match use nl
+!ent add hero Hero 20 2 2 10
+!ent set_vars hero footprint_w=2 footprint_h=2
+!map new abcdefghijabcdefghijabcdefghijabcdefghijabcde 4 4
+?? (1-40 characters, the name_length_limit rule)
+!system set default name_length_limit 60
+!map new abcdefghijabcdefghijabcdefghijabcdefghijabcde 4 4
+?? Created map
+!system set default name_length_limit 101
+?? between 1 and 100
+!template save hero longtemplatename
+!template folder new longfoldername
+!prefab save longprefabname 1 1 4 4 map=main
+!as restart
+!map list
+?? abcdefghijabcdefghijabcdefghijabcdefghijabcde
+!system set default name_length_limit 5
+!map new longname 4 4
+?? (1-5 characters, the name_length_limit rule)
+!match new abcdef AB 5 5
+?? (1-5 characters, the name_length_limit rule)
+!template show longtemplatename
+?! ❌
+!template spawn longtemplatename 6 6 map=main
+?? Spawned
+!prefab show longprefabname
+?! ❌
+!template folders longfoldername
+?! ❌
+!ent clone hero abcdefg map=main
+?? can't be a unit id
+!system set default name_length_limit 40
+!map new deck 3 3
+!map attach deck hero as=quarterdeckandmore
+!prefab save shipp 1 1 4 4 map=main
+!system set default name_length_limit 23
+!prefab stamp shipp 6 1 map=main
+?? would be rebuilt as `hero2_quarterdeckandmore` (24 characters), past the 23 a map name may hold (the name_length_limit rule)
+!system set default name_length_limit 24
+!prefab stamp shipp 6 1 map=main
+?? hero2
+!assert "map_carrier('hero2_quarterdeckandmore') == 'hero2'"
+!help rule name_length_limit
+?? Default: `40`
+Expected: a 45-character map name is refused under the default 40,
+naming the rule; at 60 it is made; 101 is past the bot owner's ceiling
+(100). Saved under 60, the map, template, folder and prefab load after a
+restart. Lowered to 5, a new map, match or clone id past 5 is refused,
+while the template, prefab and folder that exist still resolve (a lookup
+names them whatever the rule says now; the template spawns its unit
+under its own long name, as unit ids aren't held to the rule). A prefab
+of the 2×2 hero carrying map `deck` as `quarterdeckandmore` would
+rebuild it as `hero2_quarterdeckandmore`, 24 characters: under 23 the
+stamp refuses whole, naming the rule; at 24 it stamps.

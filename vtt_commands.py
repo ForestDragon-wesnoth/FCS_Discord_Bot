@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
 from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec
 from logic import held_arrivals as logic_held_arrivals, ID_RE
-from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY
+from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
@@ -1114,6 +1114,12 @@ class CommandRegistry:
         # set this, so the approval queue stays under test there.)
         if getattr(ctx, "auto_approve", False):
             return "allow"
+        ma = MENU_APPROVAL.get()
+        if ma is not None and name == ma.get("name") \
+                and list(args) == list(ma.get("args") or ()):
+            # L130: the pick of a menu an approved action offered; the host
+            # approved the action, so its answer isn't asked again.
+            return "allow"
         if m.owner is None:
             # No host system established on this match (legacy save /
             # API-created without an owner) — leave it fully open rather
@@ -1239,6 +1245,9 @@ class CommandRegistry:
         # The server whose command this is: summon_template reaches its
         # saved templates through it.
         ws_token = CURRENT_WORKSPACE.set(mgr)
+        # The longest name this command accepts (the name_length_limit
+        # rule of the channel's match, else its default system).
+        nl_token = NAME_LENGTH_LIMIT.set(_name_limit_for(ctx, mgr))
         # Partial templates resolved by this command (a nested run shares
         # the outer one's: the library only changes through a template
         # command, which clears it).
@@ -1351,6 +1360,7 @@ class CommandRegistry:
             if query_token is not None:
                 _QUERY_COMMAND.reset(query_token)
             CURRENT_WORKSPACE.reset(ws_token)
+            NAME_LENGTH_LIMIT.reset(nl_token)
             COMMAND_CTX.reset(cctx_token)
             FORMULA_LOG_SINK.reset(sink_token)
             _RUN_DEPTH.reset(depth_token)
@@ -2037,7 +2047,7 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
     answers = _INTERACTIVE_ANSWERS.get()
     if answers and name == "action":
         # Answers typed at a prompt replay as `answer=` tokens.
-        entry["cmd"] += [f"answer={a}" for a in answers]
+        entry["cmd"] += [answer_token(a) for a in answers]
     if (as_state or name in _JOURNAL_STATE_ROOTS
             or (name, sub) in _JOURNAL_STATE_SUBS):
         entry["kind"] = "state"
@@ -2080,6 +2090,49 @@ _ENGINE_VAR_RULES = {
     "__segment_removal_mode": "segment_removal_mode",
     "to_main_cap": "part_to_main_cap_default",
 }
+
+
+def _keyword_lines(mgr: MatchManager, scope: Tuple[Any, ...],
+                   owner: Optional[str], path: str, value: Any = None,
+                   on: bool = True) -> List[str]:
+    """L118 / L124: the ⚠️ lines for a var a GM typed (`!ent set_var` /
+    `set_vars`, `!defvar`, `!template import` / `set`) whose path holds a
+    word a formula can't read after a dot (`class`). Said once per scope (a
+    match, a system's defaults, a template) for each path while the bot
+    runs; writes made by formulas, gives and spawns say nothing (their
+    author wrote the reads too, and a wrong read gets the syntax error's
+    hint)."""
+    if not on:
+        return []
+    from logic import keyword_var_paths
+    seen = getattr(mgr, "_kw_warned", None)
+    if seen is None:
+        seen = mgr._kw_warned = set()
+    out: List[str] = []
+    for word, p in keyword_var_paths(path, value):
+        key = tuple(scope) + (p,)
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(seen) > 5000:
+            seen.clear()
+        if owner:
+            read = (f"`entity[{owner}].{p}` won't parse; read it with "
+                    f"`var_get('{owner}', '{p}')`")
+        else:
+            read = (f"a formula can't read `{p}` after a dot; read it with "
+                    f"`var_get(<unit>, '{p}')`")
+        out.append(f"⚠️ `{word}` is a reserved word in formulas: {read}.")
+    return out
+
+
+def _unit_keyword_lines(mgr: MatchManager, m: Match, eid: str, path: str,
+                        value: Any) -> List[str]:
+    """`_keyword_lines` for a typed unit write: quiet inside an action's
+    `cmd()` line and under data_warnings off."""
+    if m._action_depth > 0 or not m.rules.get("data_warnings", True):
+        return []
+    return _keyword_lines(mgr, ("match", m.uid or m.id), eid, path, value)
 
 
 def _engine_var_warning(path: str, value: Any) -> str:
@@ -2763,6 +2816,18 @@ async def _refuse_with_suggestions(ctx: ReplyContext, mgr: MatchManager,
         await asker(f"💡 Did you mean {quoted}?", name, choices)
         return
     await ctx.send(f"❌ {e} Did you mean {quoted}?")
+
+
+# L130: an approved request's run: its choice menu carries the approval
+# to the pick ({"by", "user", "user_name", "channel_key", "depth"}).
+APPROVED_REQUEST: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = (
+    contextvars.ContextVar("vtt_approved_request", default=None))
+# L130: set while a pick from such a menu runs: the gate lets that exact
+# command through without asking again ({"name", "args", "by", "user",
+# "user_name", "channel_key"}); a later choice in the same action offers
+# its menu with the same approval.
+MENU_APPROVAL: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = (
+    contextvars.ContextVar("vtt_menu_approval", default=None))
 
 
 _RUN_DEPTH: "contextvars.ContextVar[int]" = contextvars.ContextVar(
@@ -7695,8 +7760,9 @@ async def as_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         key = args[1] if len(args) >= 2 else LOCAL_WORKSPACE
         if not valid_id(key):
             return await ctx.send(
-                "❌ A server key is letters, digits, `_` or `-` (up to 40), "
-                "and not a Windows device name (it names a folder).")
+                "❌ A server key is letters, digits, `_` or `-` (up to the "
+                "name_length_limit rule's length), and not a Windows device "
+                "name (it names a folder).")
         ctx.guild_key = key
         if key == LOCAL_WORKSPACE:
             return await ctx.send("Back in the local workspace.")
@@ -8806,6 +8872,35 @@ def split_command_args(root: str, tail: str) -> List[str]:
     return _split_words(tail)
 
 
+def _name_limit_for(ctx: ReplyContext, mgr: MatchManager) -> int:
+    """The name_length_limit rule a command in this channel follows: its
+    match's, else its default system's (a nested run takes its own
+    channel's)."""
+    from logic import rule_max
+    mid = mgr.active_by_channel.get(getattr(ctx, "channel_key", None))
+    m = mgr.matches.get(mid) if mid else None
+    if m is not None:
+        v = m.rules.get("name_length_limit")
+    else:
+        s_ = mgr.systems.get(mgr.effective_system_name(
+            getattr(ctx, "channel_key", None)))
+        v = mgr.system_value(s_, "name_length_limit") if s_ is not None \
+            else None
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        n = int(RULES_REGISTRY["name_length_limit"]["default"])
+    cap = rule_max("name_length_limit")
+    return max(1, min(n, int(cap))) if cap is not None else max(1, n)
+
+
+def answer_token(value: Any) -> str:
+    """The `answer=<value>` word a menu pick, a prompt's answer or a
+    journal replay adds to a command: a `$(` in the option's text is
+    escaped (`\\$(`), so the `$()` resolver keeps it as text (L129)."""
+    return "answer=" + str(value).replace("$(", "\\$(")
+
+
 def _split_words(text: str) -> List[str]:
     """shlex words of `text`, except that an inline `$(...)` outside quotes
     keeps its inner text as typed (#11: `$(len('abc'))` lost its quotes
@@ -8826,6 +8921,13 @@ def _split_words(text: str) -> List[str]:
                 quote = None
             out.append(ch)
             i += 1
+            continue
+        if ch == "\\" and text.startswith("$(", i + 1):
+            # `\$(` outside quotes: an escaped `$(`, kept with its
+            # backslash for the `$()` resolver to drop (L129).
+            kept.append("\\$(")
+            out.append(f"\x00{len(kept) - 1}\x00")
+            i += 3
             continue
         if ch == "\\" and i + 1 < n:
             out.append(text[i:i + 2])
@@ -10160,6 +10262,40 @@ def _template_diff_lines(a: Any, b: Any, la: str, lb: str) -> List[str]:
 _TEMPLATE_DIFF_ROWS = 40
 
 
+def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
+                            name: str, data: Optional[Dict[str, Any]],
+                            one: Optional[Tuple[str, Any]] = None
+                            ) -> List[str]:
+    """L124: `_keyword_lines` for a template a GM typed (`!template import`
+    walks its vars, a partial's data and each part's vars; `!template set`
+    one path), under the channel's data_warnings."""
+    mid = mgr.active_by_channel.get(ctx.channel_key)
+    m = mgr.matches.get(mid) if mid else None
+    if m is not None:
+        on = bool(m.rules.get("data_warnings", True))
+    else:
+        s_ = mgr.systems.get(mgr.effective_system_name(ctx.channel_key))
+        on = bool(mgr.system_value(s_, "data_warnings")
+                  if s_ is not None else True)
+    scope = ("template", name)
+    if one is not None:
+        return _keyword_lines(mgr, scope, None, one[0], one[1], on=on)
+    if not isinstance(data, dict):
+        return []
+    out: List[str] = []
+    if data.get("kind") == "partial":
+        out += _keyword_lines(mgr, scope, None, "", data.get("data"), on=on)
+    else:
+        out += _keyword_lines(mgr, scope, None, "", data.get("vars"), on=on)
+        parts = data.get("parts")
+        for part in (parts.values() if isinstance(parts, dict)
+                     else parts if isinstance(parts, list) else ()):
+            if isinstance(part, dict):
+                out += _keyword_lines(mgr, scope, None, "", part.get("vars"),
+                                      on=on)
+    return out[:3]
+
+
 @registry.command(
     "template", snapshot=True,
     usage="!template <save|spawn|give|list|diff|show|import|set|unset|tags|private|notes|path|arg|on_give|on_spawn|part|rename|copy|delete|trash|restore|resync|detach|refs|move|folders|folder> ...",
@@ -10512,7 +10648,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                + (" 🔒 still private" if data.get(TEMPLATE_PRIVATE_KEY)
                   and not says_private else "") + ".")
         return await ctx.send("\n".join([msg] + [f"⚠️ {n}" for n in checks]
-                                        + notes))
+                                        + notes
+                                        + _template_keyword_lines(
+                                            ctx, mgr, name, data)))
 
     if sub in ("set", "unset"):
         need = 4 if sub == "set" else 3
@@ -10552,6 +10690,12 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if sub == "set":
             shown = json.dumps(value) if not isinstance(value, str) else value
             msg = f"✏️ Template {where}: `{path}` = `{shown}`."
+            if _is_partial(tpl):
+                notes += _template_keyword_lines(ctx, mgr, name, None,
+                                                 (path, value))
+            elif path == "vars" or path.startswith("vars."):
+                notes += _template_keyword_lines(
+                    ctx, mgr, name, None, (path[5:], value))
         else:
             msg = f"✏️ Template {where}: removed `{path}`."
         return await ctx.send("\n".join([msg] + notes))
@@ -13137,10 +13281,15 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
             cache_token = PARTIAL_CACHE.set({})
             ab_token = APPROVED_BY.set(
                 str(e["approved_by"]) if e.get("approved_by") else None)
+            # An approved menu's pick (L130) ran unasked as its picker.
+            ma_token = MENU_APPROVAL.set(
+                {"name": toks[0], "args": list(toks[1:])}
+                if e.get("approved_by") else None)
             try:
                 with _channel_pointed_at(mgr, rctx.channel_key, mid):
                     await registry.run(toks[0], toks[1:], rctx, mgr)
             finally:
+                MENU_APPROVAL.reset(ma_token)
                 APPROVED_BY.reset(ab_token)
                 PARTIAL_CACHE.reset(cache_token)
             ran += 1
@@ -13303,10 +13452,15 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                     journal_replay_prefabs(e, prefabs_seen))
                 ab_token = APPROVED_BY.set(
                     str(e["approved_by"]) if e.get("approved_by") else None)
+                # An approved menu's pick (L130) ran unasked as its picker.
+                ma_token = MENU_APPROVAL.set(
+                    {"name": toks[0], "args": list(toks[1:])}
+                    if e.get("approved_by") else None)
                 try:
                     with _channel_pointed_at(mgr, rctx.channel_key, mid):
                         await registry.run(toks[0], toks[1:], rctx, mgr)
                 finally:
+                    MENU_APPROVAL.reset(ma_token)
                     APPROVED_BY.reset(ab_token)
                     PARTIAL_CACHE.reset(cache_token)
                     PREFAB_REPLAY.reset(pf_token)
@@ -13463,6 +13617,12 @@ async def run_approved_request(req: dict, ctx: ReplyContext,
     # at the top level, where run() would record it.
     depth = _RUN_DEPTH.set(max(_RUN_DEPTH.get(), 1))
     ab_token = APPROVED_BY.set(ctx_user_name(ctx))
+    # L130: a choice its action asks gets a menu for the requester, whose
+    # pick runs without a second approval.
+    ar_token = APPROVED_REQUEST.set({
+        "by": ctx_user_name(ctx), "user": req.get("user"),
+        "user_name": req.get("user_name"), "channel_key": ch,
+        "depth": _RUN_DEPTH.get() + 1})
     try:
         # The lock first, then the re-point: a command running in the
         # requester's channel must finish before the channel shows the
@@ -13471,6 +13631,7 @@ async def run_approved_request(req: dict, ctx: ReplyContext,
             with _channel_pointed_at(mgr, ch, req.get("match_id")):
                 await registry.run(req["name"], req["args"], run_ctx, mgr)
     finally:
+        APPROVED_REQUEST.reset(ar_token)
         APPROVED_BY.reset(ab_token)
         _RUN_DEPTH.reset(depth)
 
@@ -18297,9 +18458,10 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         new_id_base = args[2]
         if not ID_RE.fullmatch(new_id_base):
             # L99: the copy's id passes the check `!ent add` makes.
+            from logic import name_limit_text
             return await ctx.send(
                 f"❌ `{new_id_base}` can't be a unit id: letters, digits, "
-                f"`_` and `-`, at most 40.")
+                f"`_` and `-`, {name_limit_text()}.")
         coord_tokens, map_spec = _pop_map_opt(args[3:])
         clone_count: Optional[int] = None
         clone_near: Optional[int] = None
@@ -18596,6 +18758,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 ack += (f"\n⚠ `{value}` isn't a text colour name, so the "
                         f"text map ignores it. " + _color_guide())
         ack += _engine_var_warning(key_path, value)
+        for line in _unit_keyword_lines(mgr, m, eid, key_path, value):
+            ack += "\n" + line
         if hook_log:
             ack += "\n" + "\n".join(hook_log)
         return await ctx.send(ack)
@@ -18658,6 +18822,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 warn = _engine_var_warning(key, value)
                 if warn:
                     notes.append(warn.strip())
+                notes += _unit_keyword_lines(mgr, m, eid, key, value)
         except VTTError as ex:
             _rollback_match(m, mgr, pre)
             if sink is not None:
@@ -28826,12 +28991,15 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
         existing = _read_vars()
         existing[path] = value
         refreshed = _write_vars(existing)
-        return await ctx.send(
+        kw = _keyword_lines(
+            mgr, ("defvar", sys_name), None, path, value,
+            on=bool(mgr.system_value(sysobj, "data_warnings")))
+        return await ctx.send("\n".join([
             f"Default var `{path}` = {value!r} on system `{sys_name}` "
             f"[refreshed {refreshed} live "
             f"match{'es' if refreshed != 1 else ''}]. Applies to entities "
-            f"created from now on (fills only when the var is missing)."
-        )
+            f"created from now on (fills only when the var is missing)."]
+            + kw))
 
     if sub in ("remove", "del", "rm"):
         if await return_help_if_not_enough_args(ctx, args, 2, "defvar", "remove"):
@@ -34587,6 +34755,14 @@ async def mod_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 lines.append(f"  left out: {rec['op']} {rec['value']:g} "
                              f"[{rec.get('source')}] (group `{grp}`, "
                              f"{pick})")
+            for rec in mods:
+                if rec.get("_raw_tags") is None:
+                    # L144: an expression gates the record; it joins no
+                    # stack group.
+                    lines.append(f"  ℹ️ {rec['op']} {rec['value']:g} "
+                                 f"[{rec.get('source')}] is tagged by an "
+                                 f"expression, so it joins no stack group "
+                                 f"(list its tags to join one).")
         unknown = m.unknown_modifier_ops(mods)
         if unknown:
             lines.append(
@@ -40558,16 +40734,27 @@ async def _run_action_dispatch_impl(
         nc = getattr(ctx, "choice_needed", None)
         offer = getattr(ctx, "offer_choice", None)
         private = bool(getattr(action, "private_choice", False))
+        areq = APPROVED_REQUEST.get()
+        approved = areq is not None and _RUN_DEPTH.get() == areq["depth"]
         if reason == "needs_choice" and nc is not None \
-                and callable(offer) and _RUN_DEPTH.get() <= 1:
+                and callable(offer) and (_RUN_DEPTH.get() <= 1 or approved):
             # #633: a menu of the options; a pick runs the command again
             # with the answer added, as a typed command. The menu comes
             # alone (L146: a ❌ refusal above every menu told the user to
             # pass `answer=` next to the menu that asks; L145: it listed a
-            # private choice's options to the channel).
+            # private choice's options to the channel). An approved
+            # request's menu is the requester's, posted in their channel,
+            # its pick running without a second approval (L130), and so is
+            # the next menu of the same action.
+            carried = (areq if approved else MENU_APPROVAL.get()
+                       if _RUN_DEPTH.get() <= 1 else None)
+            kw: Dict[str, Any] = {}
+            if carried is not None:
+                kw["approval"] = {k: carried.get(k) for k in
+                                  ("by", "user", "user_name", "channel_key")}
             await offer(m, nc.prompt, nc.options, nc.lo, nc.hi, "action",
                         [actor_id, requested_name] + list(tail_tokens),
-                        private)
+                        private, **kw)
             return None
         if reason == "needs_choice" and private and nc is not None:
             # A private choice's options stay out of what others read.

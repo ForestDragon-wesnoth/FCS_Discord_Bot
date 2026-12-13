@@ -3350,12 +3350,14 @@ async def _run_action_impl(
         match._action_depth = pre_action_depth
         if is_top_level:
             match._runtime_buffer = None
-        if quiet_fail or af.reason == "needs_choice":
+        if quiet_fail or af.reason in ("needs_choice", "cancelled"):
             # A program that isn't an action (a template's on_give): its
             # fail() refuses with no on_action_failed and no log entry.
             # A choice left unanswered is a question, no failure (L146:
             # each menu step fired on_action_failed, a fizzle cost charged
-            # once per menu, and left a log line and an undo step).
+            # once per menu, and left a log line and an undo step); a
+            # choice cancelled (`answer=cancel`, a prompt's cancel) ends
+            # the same way (user call).
             return False, (af.reason, af.message)
         match.fire_action_failed(
             action_tags=action.tags,

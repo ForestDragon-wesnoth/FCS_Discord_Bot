@@ -3051,6 +3051,13 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
         reach = max(reach, int(math.ceil(span_len / (
             math.cos(math.radians(half_angle)) if end == "flat"
             and 0 < half_angle < 89 else 1.0))) + 1)
+    if end == "flat" and half_angle >= 89 and bounds is not None:
+        # L143: from 89 degrees on a flat cone has no side bound worth a
+        # box (its sides reach past any map), so it reaches the map's
+        # edge, in the plain and the cover form alike (it took its width
+        # from the search box, and the two forms' boxes differed).
+        reach = max(reach, int(bounds[0]) + int(bounds[1])
+                    + int(abs(ox)) + int(abs(oy)) + 2)
     xs, ys = _clip_range(int(math.floor(ox)) - reach,
                          int(math.ceil(ox)) + reach,
                          int(math.floor(oy)) - reach,
@@ -16239,6 +16246,9 @@ def _dollar_spans(token: str) -> List[Tuple[int, int]]:
         i = token.find("$(", i)
         if i < 0:
             return spans
+        if i > 0 and token[i - 1] == "\\":
+            i += 2          # `\$(`: an escaped `$(`, kept as text (L129)
+            continue
         depth, j, quote = 0, i + 1, ""
         while j < len(token):
             c = token[j]
@@ -16267,15 +16277,33 @@ def resolve_arg_token(token: str, match, self_id: Optional[str] = None) -> str:
     """
     If `token` is a $("...") or $(...) formula, evaluate it as an expression
     against `match` (with `this` = current-turn entity, `self` = self_id) and
-    return the stringified result. A word holding `$()` pieces among other
-    text (`$(pool)d10>=6`, `key=$(n)`) gets each piece's text in its place
-    (#651); a piece giving text with spaces there is refused, naming the
-    word. Otherwise return `token` unchanged.
+    return the stringified result. A word without whitespace holding `$()`
+    pieces among other text (`$(pool)d10>=6`, `key=$(n)`) gets each piece's
+    text in its place (#651); a piece giving text with spaces there is
+    refused, naming the word. An argument holding whitespace (a quoted
+    body, a sentence) is evaluated only when it is one `$()` whole, so a
+    stored formula or text keeps its `$()` as typed (L129). `\$(` is an
+    escaped `$(`: kept, without the backslash. Otherwise return `token`
+    unchanged.
     """
     if not isinstance(token, str) or "$(" not in token:
         return token
-    spans = _dollar_spans(token)
-    if not (len(spans) == 1 and spans[0] == (0, len(token))):
+    try:
+        spans = _dollar_spans(token)
+    except FormulaError:
+        if any(ch.isspace() for ch in token):
+            return token.replace("\\$(", "$(")    # text, kept as typed
+        raise
+    if not spans:
+        return token.replace("\\$(", "$(")
+    whole = len(spans) == 1 and spans[0] == (0, len(token))
+    outside = "".join(token[b:a] for (_x, b), (a, _y) in
+                      zip([(0, 0)] + spans, spans + [(len(token), 0)]))
+    if not whole and any(ch.isspace() for ch in outside):
+        # L129: text with spaces around its `$()` (a body, a sentence) is
+        # stored as typed; spaces inside a `$()` are the formula's own.
+        return token.replace("\\$(", "$(")
+    if not whole:
         out: List[str] = []
         last = 0
         for a, b in spans:
@@ -16289,7 +16317,7 @@ def resolve_arg_token(token: str, match, self_id: Optional[str] = None) -> str:
             out.append(piece)
             last = b
         out.append(token[last:])
-        return "".join(out)
+        return "".join(o.replace("\\$(", "$(") for o in out)
     return _resolve_whole_token(token, match, self_id)
 
 

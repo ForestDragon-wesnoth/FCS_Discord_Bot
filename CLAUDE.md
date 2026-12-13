@@ -945,7 +945,11 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
   the word and the way around it (`formula.keyword_hint`,
   `_syntax_error_text`); `!func` refuses a keyword parameter, and a var
   path segment that is a keyword (`def`) is stored with a ⚠️ naming
-  `var_get` (L118, 1440).
+  `var_get` (L118, 1440): only on a var a GM types (`!ent set_var` /
+  `set_vars` outside an action's `cmd()`, `!defvar`, `!template import`
+  / `set`), once per match (system, template) for each path while the
+  bot runs (`vtt_commands._keyword_lines`, `mgr._kw_warned`, user call
+  L124, 1483); formula writes, gives and spawns say nothing.
 
 **One namespace dict.** A formula runs with its namespace as globals AND
 locals (`exec(code, ns)`, `ns["__builtins__"] = {}`), so a lambda body
@@ -1488,7 +1492,11 @@ hardcodes**.
   follows `alive_condition` (1172). `!ent why <id>` (host read,
   `Match.alive_why`, #408; a corpse too) names the vitals, the aliveness
   test, the death condition with its source and value, a part's destroyed
-  latch and the death result (1335).
+  latch and the death result (1335). A unit made at its death condition
+  dies at the end of `Entity.spawn` on every route (a copy of a sized
+  unit, sizes off, a clone, snapshot or transfer of a unit a `deaths:
+  end` action just hit; a revive aside), its death held with the others
+  under a hold (L133, user call, 1486).
 - **Data warnings** (#483, #484, #371; rule `data_warnings`, default on,
   1337): `write_var` surfaces `Match.data_write_warnings`: a `__` key one
   close name away from an engine var (`ENGINE_UNIT_VAR_KEYS`, through
@@ -2865,7 +2873,10 @@ hardcodes**.
   `_fold_modifier_list`), and `!mod show` lists what each group left
   out. `list_mods` passes every field a record holds plus its `key`. A
   record's `tags` also gate it against the query (open question at the
-  end of the #640 PR).
+  end of the #640 PR). A record joins groups by its tags read as its gate
+  reads them (`Match._stack_tags`: a list, or text split on commas and
+  spaces); a record tagged by an expression joins none, and `!mod show`
+  says so (L144, user call, 1486).
 - Pure query: the engine never applies modifiers; the GM threads
   `apply_mods(...)` / `list_mods(...)` through their own formulas. `!mod show
   <eid> <stat> [base] [tag ...]` (399-400, 406-408, 480) also lists records
@@ -3104,9 +3115,21 @@ hardcodes**.
   (`offer_actions`, `_ActionButtonsView`; past 25 a line names the rest).
   A choice left unanswered is a question (L146): `_finish_action_fail`
   ends a `needs_choice` quietly (no on_action_failed, no log entry, so no
-  undo step or journal entry), and where a menu is offered it comes
-  alone; without one (an approved request's run) a private_choice
-  action's refusal names its prompt and no option (L145). A cancel word
+  undo step or journal entry), and a cancelled choice (`answer=cancel`, a
+  prompt's cancel) the same way (user call, 1485); where a menu is
+  offered it comes alone; without one a private_choice action's refusal
+  names its prompt and no option (L145). An approved request's run
+  (L130, user call, 1485) offers its menu too: `run_approved_request`
+  sets `APPROVED_REQUEST` (approver, requester, channel, the run's
+  depth), and the menu (`offer_choice(..., approval=)`) is the
+  requester's, posted in their channel (`DiscordCtxWrapper._channel_of`);
+  its pick runs under `MENU_APPROVAL` (that exact command, which
+  `_gate_decision` lets through) and `APPROVED_BY`, so the requester's
+  pick isn't queued again and the next choice of the action carries the
+  approval; a replay sets MENU_APPROVAL for an entry with `approved_by`.
+  A button or menu acts on the match it was posted for (`_run_as_click`
+  under `_channel_pointed_at`, the harness's `?choose` too) and refuses
+  once that match is gone (L134). A cancel word
   cancels only when no option is named so (`action._cancels`), and an
   option whose type matches the typed text wins (`_match_option`: `'1'`
   picks `'1'` from [1, '1']). Discord: one answer per menu (`_claim`,
@@ -3183,7 +3206,13 @@ hardcodes**.
 ### 7.7 Command scripting
 
 - **Inline `$()` args** (#651: also inside a word, `$(pool)d10>=6f1`, each
-  piece one word, a result with spaces refused naming the word; `_dollar_spans`):
+  piece one word, a result with spaces refused naming the word; `_dollar_spans`;
+  L129, user call, 1484: an argument with whitespace OUTSIDE its `$()`
+  pieces (a quoted body, a sentence, a format rule) is kept as typed, so
+  a stored formula's `$()` runs when it runs; one that is a `$()` whole is
+  evaluated; `\$(` is an escaped `$(` (kept by the splitter, its backslash
+  dropped by `resolve_arg_token`), and `answer_token` escapes a menu
+  pick's or journal answer's text):
   any command arg `$(...)` is evaluated as a READ-ONLY
   expression after the access gate (`raw_args=True` commands — eval, batch,
   run, foreach, macro, ent — resolve their own). `validate_arg_safe` allows
@@ -3907,7 +3936,10 @@ hardcodes**.
   the body, snapped to half cells, user call), half_angle; unset, the
   rules `cone_end`, `cone_half_angle`, `cone_origin` (formula wrapper
   `_cone_call`, command helper `_cone_cells_cmd`). 5e's cone: flat,
-  26.57, edge. A cell centre is tested (#647 adds exact shares).
+  26.57, edge. A cell centre is tested (#647 adds exact shares). A flat
+  cone of 89 degrees or wider has no side bound a box could hold, so it
+  reaches the map's edge, the plain and cover forms alike (L143, user
+  call, 1486).
   Membership in an area = ANY covered cell. Every area search (burst,
   rect, cone, line, zone, `!find near:` / `within:`) leaves out glued
   parts and riders hidden in a vehicle (`formula._alive_at` /
@@ -5109,8 +5141,16 @@ and carried maps' handling; L71). Message and log conditionals nest
   clone/fog/pause/resume/var/win/outcome/hosts`. `!match clone <new_id>`
   copies everything but bindings, cameras, pending requests and history; the
   cloner owns the copy, co-hosts and access overrides carry, and when a
-  co-host clones the original owner becomes a co-host. Ids follow `ID_RE`;
-  an id that becomes a file or folder name (match, template, save, server
+  co-host clones the original owner becomes a co-host. Ids follow `ID_RE`
+  (the id characters, at most the `name_length_limit` rule's length,
+  default 40, owner ceiling 100; user call, 1487): `NAME_LENGTH_LIMIT`
+  holds the channel's value for the command (`_name_limit_for` in
+  `_run_top`), a load reads up to the ceiling (`Storage.load_server`),
+  and a name that exists (a template, prefab or folder named in a lookup,
+  `check_id(known=)`, `known_library_name`) resolves whatever the rule
+  says now; unit ids are held to it only when chosen (`id=`, a clone's
+  base); refusals name the rule (`name_limit_text`).
+  An id that becomes a file or folder name (match, template, save, server
   key) also passes `logic.is_file_id`, which refuses Windows device names
   (`CON`, `NUL`, `COM1`, ...) the bot could not write on Windows; a match
   id differing from an existing one only by case is refused

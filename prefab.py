@@ -57,7 +57,7 @@ _PREFAB_KEYS = ("kind", "width", "height", "system", "definitions_all",
 def check_prefab_name(name: Any) -> str:
     """A prefab name, lower-cased (it names a file)."""
     n = str(name).strip().lower()
-    check_id("prefab name", n)
+    check_id("prefab name", n, known=logic.known_library_name(n, "prefabs"))
     return n
 
 
@@ -1530,7 +1530,7 @@ def plan_records(m: Match, mp: Map, pf: Dict[str, Any],
     the name it is rebuilt under: `<new vehicle id>_<role>`, numbered when
     a map holds that name. The ids of the units on them go into `idmap`
     (one id map for the whole stamp or spawn). Refuses, before anything
-    changes, a name past the 40 characters a map or zone name holds
+    changes, a name past the name_length_limit a map or zone name holds
     (`shorten` says what to shorten), and maps past max_maps_per_match,
     match_cell_limit or the map_nesting_depth owner limit counted from
     map `mp`, where the outermost carriers stand."""
@@ -1568,17 +1568,20 @@ def plan_records(m: Match, mp: Map, pf: Dict[str, Any],
             raise VTTError(
                 f"{who}: map `{rec['name']}`, which `{rec['vehicle']}` "
                 f"carries as `{rec['role']}`, would be rebuilt as `{cand}` "
-                f"({len(cand)} characters), past the 40 a map name may "
-                f"hold. Give {shorten}, or the map a shorter role (`!map "
-                f"attach <map> <unit> as=<role>` before saving).")
+                f"({len(cand)} characters), past the "
+                f"{logic.name_length_limit()} a map name may hold (the "
+                f"name_length_limit rule). Give {shorten}, or the map a "
+                f"shorter role (`!map attach <map> <unit> as=<role>` before "
+                f"saving).")
         for zname in rec.get("zones") or {}:
             zn = inner_zone_base(zname, rec["vehicle"], nv)
             if not logic.ID_RE.fullmatch(zn):
                 raise VTTError(
                     f"{who}: zone `{zname}` on carried map `{rec['name']}` "
                     f"would be rebuilt as `{zn}` ({len(zn)} characters), "
-                    f"past the 40 a zone name may hold. Give {shorten}, or "
-                    f"the zone a shorter name.")
+                    f"past the {logic.name_length_limit()} a zone name may "
+                    f"hold (the name_length_limit rule). Give {shorten}, "
+                    f"or the zone a shorter name.")
         taken.add(cand)
         plan.append((rec, cand))
     return plan

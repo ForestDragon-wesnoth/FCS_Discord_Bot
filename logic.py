@@ -6839,6 +6839,23 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     # limited width, like Discord): when EITHER grid dimension exceeds its
     # cap, only a window of that size renders and the channel pans it around.
     # A grid that fits both caps renders whole (no viewport).
+    "name_length_limit": {
+        "default": 40,
+        "schema": {"type": "int", "min": 1, "max": 100, "ceiling": True},
+        "desc": (
+            "Longest an id or a name may be, in characters: match ids, "
+            "system names, template, partial and prefab names, library "
+            "folder levels, map names and roles, zone and zone definition "
+            "names, a unit id chosen with `id=` or given to `!ent clone`, "
+            "and the names a stamp, template spawn or clone gives the maps "
+            "and zones it rebuilds (`<unit>_<role>`). Read from the "
+            "channel's match, else its default system. Lowering it refuses "
+            "new names past it and leaves stored ones alone (a load reads "
+            "anything up to the bot owner's ceiling, `!owner ceiling`, "
+            "default 100: these names become file names, and a long path "
+            "can fail on Windows)."
+        ),
+    },
     "max_grid_dimension": {
         "default": 500,
         "schema": {"type": "int", "min": 1, "max": 1000, "ceiling": True},
@@ -9570,7 +9587,7 @@ def checked_new_unit_id(match: Any, eid: Any) -> str:
     of the parts it holds are taken too)."""
     if not isinstance(eid, str) or not ID_RE.fullmatch(eid.strip()):
         raise VTTError(f"`{eid}` isn't a unit id (letters, digits, `_` and "
-                       f"`-`, at most 40).")
+                       f"`-`, {name_limit_text()}).")
     eid = eid.strip()
     if eid in RESERVED_IDS or unreachable_id(eid):
         raise ReservedId(f"`{eid}` can't be a unit id: formulas read that "
@@ -9629,8 +9646,8 @@ def check_map_name(name: Any) -> None:
     """Raise unless `name` can name a map: id characters, not reserved."""
     if not isinstance(name, str) or not ID_RE.fullmatch(name):
         raise VTTError(
-            f"A map name can use letters, digits, `_` and `-` only (1-40 "
-            f"characters); `{name}` can't be one.")
+            f"A map name can use letters, digits, `_` and `-` only "
+            f"({name_limit_text()}); `{name}` can't be one.")
     if name.lower() in MAP_RESERVED_NAMES:
         raise VTTError(f"`{name}` is a reserved word, so it can't name a map.")
 
@@ -9640,8 +9657,8 @@ def check_zone_name(name: Any) -> None:
     (a backtick or a space broke every reply quoting it)."""
     if not isinstance(name, str) or not ID_RE.fullmatch(name):
         raise VTTError(
-            f"A zone name can use letters, digits, `_` and `-` only (1-40 "
-            f"characters); `{name}` can't be one.")
+            f"A zone name can use letters, digits, `_` and `-` only "
+            f"({name_limit_text()}); `{name}` can't be one.")
 
 
 def check_grid_dimensions(width: Any, height: Any, rules: Dict[str, Any],
@@ -12045,6 +12062,32 @@ WARNED_ONCE: "contextvars.ContextVar[Optional[Set[Any]]]" = (
     contextvars.ContextVar("vtt_warned_once", default=None))
 
 
+def keyword_var_paths(path: str, value: Any = None,
+                      limit: int = 3) -> List[Tuple[str, str]]:
+    """L118 / L124: the dotted paths at or under `path` (the keys of a dict
+    `value` walked too) holding a segment a formula can't read after a dot
+    (a Python keyword such as `class`), as (word, path) pairs, at most
+    `limit`."""
+    import keyword as _kwmod
+    out: List[Tuple[str, str]] = []
+    budget = [2000]
+
+    def walk(segs: List[str], v: Any, depth: int) -> None:
+        if len(out) >= limit or budget[0] <= 0 or depth > STORE_DEPTH_LIMIT:
+            return
+        budget[0] -= 1
+        for seg in segs:
+            if _kwmod.iskeyword(seg):
+                out.append((seg, ".".join(segs)))
+                return
+        if isinstance(v, dict):
+            for k, x in v.items():
+                walk(segs + [str(k)], x, depth + 1)
+
+    walk([p for p in path.split(".") if p] if path else [], value, 0)
+    return out
+
+
 def warn_once(key: Any) -> bool:
     """Whether a warning keyed `key` is still to be given in this command
     (and mark it given). Always True outside a command."""
@@ -12692,7 +12735,7 @@ def check_zone_def_name(name: Any) -> None:
     zone name (a zone made from it takes its name)."""
     if not isinstance(name, str) or not ID_RE.fullmatch(name):
         raise VTTError(f"`{name}` can't be a zone definition name: letters, "
-                       f"digits, `_` and `-` only (1-40 characters).")
+                       f"digits, `_` and `-` only ({name_limit_text()}).")
 
 
 def normalize_zone_def(raw: Any) -> Dict[str, Any]:
@@ -14430,6 +14473,13 @@ class Entity:
                    + f"⚠️ ({relocated[0]},{relocated[1]}) blocks "
                      f"`{self.id}`; it arrived at ({x},{y}) instead "
                      f"(spawn_block_mode nearest)."] + log
+        if (self.id in match.entities and not REVIVING.get()
+                and self.id not in match._death_check_suppressed_ids):
+            # L133: a unit made at its death condition dies at its spawn on
+            # every route (a copy of a sized unit, sizes off), not only
+            # when its first size write happened to check; under a hold
+            # (`deaths: end`) its death waits with the others.
+            log += match.check_death(self.id)
         return (self.id, log)
 
     def remove(self, *, despawn: bool = True,
@@ -21331,7 +21381,8 @@ class Match:
         role = map_role_for(name, eid) if role is None else role
         if not isinstance(role, str) or not ID_RE.fullmatch(role):
             raise VTTError(f"A map role uses letters, digits, `_` and `-` "
-                           f"only; `{role}` can't be one.")
+                           f"only ({name_limit_text()}); `{role}` can't be "
+                           f"one.")
         e = self.entities.get(eid)
         if e is None:
             raise NotFound(f"Entity '{eid}' not found.")
@@ -23525,6 +23576,21 @@ class Match:
         return set()
 
     @staticmethod
+    def _stack_tags(raw: Any) -> Optional[List[str]]:
+        """The tags a modifier record joins stack groups by (#640), read as
+        its own gate reads them (L144): a list, or text split on commas
+        and spaces. A record whose tags are an expression (`fire and
+        magic`, `not fire`) joins no group (None): `not fire` would
+        otherwise join a fire group; `!mod show` names it."""
+        if isinstance(raw, str) and _is_tag_expression(raw):
+            return None
+        if isinstance(raw, str):
+            return sorted({t for t in raw.replace(",", " ").split() if t})
+        if isinstance(raw, (list, tuple)):
+            return sorted({str(t) for t in raw})
+        return []
+
+    @staticmethod
     def _record_tags_ok(raw: Any, tags: "set[str]",
                         strict: bool = False) -> bool:
         """Whether a modifier record's or shield pool's `tags` filter lets
@@ -23817,7 +23883,7 @@ class Match:
                 "source": src,
                 "key": str(src).rsplit(".", 1)[-1],
             })
-            rec_out["_raw_tags"] = sorted(self._modifier_tagset(m.get("tags")))
+            rec_out["_raw_tags"] = self._stack_tags(m.get("tags"))
             out.append(rec_out)
         return out
 
@@ -23850,7 +23916,10 @@ class Match:
             return list(mods), []
 
         def joins(m: dict, spec: Dict[str, Any]) -> bool:
-            tags = m.get("_raw_tags") or []
+            tags = m.get("_raw_tags")
+            if tags is None:
+                return False        # tagged by an expression (L144)
+            tags = tags or []
             try:
                 if spec.get("tags") not in (None, "", []) and \
                         not tag_filter_matches(tags, spec.get("tags")):
@@ -32842,15 +32911,6 @@ class Match:
         walk(path.split("."), value, 0)
         out: List[str] = []
         sim = self._similarity()
-        import keyword as _kwmod
-        for seg in path.split("."):
-            if _kwmod.iskeyword(seg) and warn_once(("kw", self.id, e.id,
-                                                    path)):
-                # L118: stored, with the way to read it.
-                out.append(f"⚠️ `{seg}` is a reserved word in formulas: "
-                           f"`entity[{e.id}].{path}` won't parse; read it "
-                           f"with `var_get('{e.id}', '{path}')`.")
-                break
         for k in dict.fromkeys(keys):
             if k in ENGINE_UNIT_VAR_KEYS:
                 continue
@@ -43634,7 +43694,44 @@ class Match:
 # -------------------------
 # Match ids, system names and server keys become file / folder names in the
 # data folder (storage.py), so they are limited to these characters.
-ID_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+_ID_CHARS_RE = re.compile(r"[A-Za-z0-9_-]+")
+# The name_length_limit rule of the command running (set in _run_top from
+# the channel's match, else its default system); None outside a command
+# (a load), where anything up to the owner's ceiling reads.
+NAME_LENGTH_LIMIT: "contextvars.ContextVar[Optional[int]]" = (
+    contextvars.ContextVar("vtt_name_length_limit", default=None))
+
+
+def name_length_limit() -> int:
+    """The longest id or name the command running accepts (the
+    name_length_limit rule; outside a command the owner's ceiling, so
+    saved names load)."""
+    v = NAME_LENGTH_LIMIT.get()
+    if v is None:
+        cap = rule_max("name_length_limit")
+        return int(cap if cap is not None
+                   else RULES_REGISTRY["name_length_limit"]["default"])
+    return int(v)
+
+
+def name_limit_text() -> str:
+    """How refusals name the length limit."""
+    return f"1-{name_length_limit()} characters, the name_length_limit rule"
+
+
+class _IdPattern:
+    """ID_RE: the id characters (letters, digits, `_`, `-`), at most
+    name_length_limit() of them. Only `fullmatch` is offered."""
+
+    pattern = r"[A-Za-z0-9_-]{1,N}"
+
+    def fullmatch(self, text: Any) -> Any:
+        if not isinstance(text, str) or len(text) > name_length_limit():
+            return None
+        return _ID_CHARS_RE.fullmatch(text)
+
+
+ID_RE = _IdPattern()
 # Names Windows opens as DEVICES whatever the extension (`con.json` is the
 # console; a serial port can block the bot), so none can name a file.
 WINDOWS_DEVICE_NAMES = frozenset(
@@ -43649,12 +43746,28 @@ def is_file_id(name: Any) -> bool:
             and name.upper() not in WINDOWS_DEVICE_NAMES)
 
 
-def check_id(kind: str, name: Any) -> None:
-    """Raise unless `name` is a usable match id / system name."""
+def known_library_name(name: str, lib: str) -> bool:
+    """Whether `name` already names an entry of the running command's
+    server library `lib` (templates, prefabs): a lookup names it whatever
+    the name_length_limit rule allows now."""
+    ws = CURRENT_WORKSPACE.get()
+    return ws is not None and name in (getattr(ws, lib, None) or {})
+
+
+def check_id(kind: str, name: Any, known: bool = False) -> None:
+    """Raise unless `name` is a usable match id / system name. A `known`
+    name (one that exists: a lookup) is held to the owner's ceiling, not
+    the name_length_limit rule, which only refuses new names."""
+    if known:
+        token = NAME_LENGTH_LIMIT.set(None)
+        try:
+            return check_id(kind, name)
+        finally:
+            NAME_LENGTH_LIMIT.reset(token)
     if not isinstance(name, str) or not ID_RE.fullmatch(name):
         raise VTTError(
-            f"A {kind} can use letters, digits, `_` and `-` only (1-40 "
-            f"characters); `{name}` can't be one.")
+            f"A {kind} can use letters, digits, `_` and `-` only "
+            f"({name_limit_text()}); `{name}` can't be one.")
     if not is_file_id(name):
         raise VTTError(
             f"`{name}` is a reserved device name on Windows (where the bot "
@@ -43684,14 +43797,30 @@ def check_library_folder(text: Any) -> str:
     if raw in ROOT_FOLDER_WORDS or raw == "":
         return ""
     words = [w for w in raw.strip("/").lower().split("/")]
+    ws = CURRENT_WORKSPACE.get()
+    joined = "/".join(words)
+    if ws is not None and any(
+            joined in (getattr(ws, "library_dirs", {}) or {}).get(lib, ())
+            for lib in LIBRARY_KINDS):
+        # A folder that exists: a lookup names it whatever the
+        # name_length_limit rule allows now.
+        token = NAME_LENGTH_LIMIT.set(None)
+        try:
+            return _checked_folder_words(raw, words)
+        finally:
+            NAME_LENGTH_LIMIT.reset(token)
+    return _checked_folder_words(raw, words)
+
+
+def _checked_folder_words(raw: str, words: List[str]) -> str:
     if len(words) > LIBRARY_FOLDER_DEPTH:
         raise VTTError(f"A folder is at most {LIBRARY_FOLDER_DEPTH} levels "
                        f"deep; `{raw}` is {len(words)}.")
     for w in words:
         if not ID_RE.fullmatch(w):
             raise VTTError(f"A folder name uses letters, digits, `_` and `-` "
-                           f"(1-40 characters per level, levels joined by "
-                           f"`/`); `{raw}` can't be one.")
+                           f"({name_limit_text()}, per level; levels joined "
+                           f"by `/`); `{raw}` can't be one.")
         if not is_file_id(w):
             raise VTTError(f"`{w}` is a reserved device name on Windows "
                            f"(where the bot may run), so it can't name a "
@@ -43882,7 +44011,7 @@ def check_template_name(name: Any, legacy: bool = False) -> str:
     `legacy` (a file read back) lets a name that a later formula binding
     took through: spawns mint the next free id from it."""
     n = str(name).strip().lower()
-    check_id("template name", n)
+    check_id("template name", n, known=known_library_name(n, "templates"))
     if n in RESERVED_IDS or (unreachable_id(n) and not legacy):
         raise VTTError(f"`{n}` is a reserved name and can't name a template.")
     return n
