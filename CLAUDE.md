@@ -546,6 +546,10 @@ back, load the schema with `ToolSearch` before calling
   agreed in §10, built, §7.24; §10.9 the choices made while building),
   which meet at `incoming`. Read it whole before touching
   either.
+- **`docs/formula_index_design.md`**: the agreed design for the formula
+  index (#568) and what builds on it (`!search`, delete warnings,
+  rewriting renames, `!var rename`, the lints, #370 / #613 / #273), with
+  its known limitations (§11 there); in progress, three PRs.
 - **`docs/team_turns_design.md`**: the agreed design for team turns
   (#143, with #262; built, §7.3 "Team turns"); its §11 variants are idea
   #631.
