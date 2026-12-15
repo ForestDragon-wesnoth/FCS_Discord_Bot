@@ -31,6 +31,9 @@ from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LIN
 
 # Clamp system
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
+import formula_index
+from formula_index import (_watcher_slots, _status_watchers, _status_passive_slots, _passive_slots, _action_slots,
+                           _match_formula_slots, _function_or_none, _system_formula_slots, _status_level_formulas)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps
 from logic import is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
@@ -10969,11 +10972,23 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub in ("delete", "del", "rm", "remove"):
         if await return_help_if_not_enough_args(ctx, args, 2, "template", "remove"):
             return
-        usage = "!template remove <name> [force]"
-        force = len(args) > 2 and args[2].lower() == "force"
-        _check_tail(args, 3 if force else 2, (), usage)
+        usage = "!template remove <name> [force] [confirm]"
+        extra = [a.lower() for a in args[2:]]
+        if any(w not in ("force", "confirm") for w in extra) \
+                or len(set(extra)) != len(extra):
+            raise VTTError(f"Unexpected `{' '.join(args[2:])}` — usage: "
+                           f"`{usage}`.")
+        force = "force" in extra
         name, tpl = _get_template(mgr, args[1])
         _require_saver(ctx, name, tpl, "delete")
+        if "confirm" not in extra:
+            refusal = _fi_still_used(
+                ctx, mgr, None, "template", name,
+                f"!template remove {name}{' force' if force else ''} "
+                f"confirm", own=f"template `{name}`", server_wide=True,
+                limit_from=_channel_match_or_none(mgr, ctx))
+            if refusal:
+                return await ctx.send(refusal)
         deps = _template_dependents(mgr, name)
         if deps and not force:
             raise VTTError(
@@ -11688,11 +11703,13 @@ for _subs, _usage, _desc in (
          "those references."),
         (("copy",), "!template copy <name> <new_name> [folder=<folder>]",
          "Save a copy under another name; you are the copy's saver."),
-        (("remove",), "!template remove <name> [force]",
+        (("remove",), "!template remove <name> [force] [confirm]",
          "Delete a template (its saver or a server administrator); it is "
          "kept 24 hours. A partial other templates reference needs `force` "
          "(an administrator), which writes its contents into them in place "
-         "of the reference."),
+         "of the reference. While stored formulas anywhere on the server "
+         "name it (summon_template, give_template, ...), the delete is "
+         "refused naming them, and `confirm` deletes it anyway."),
         (("trash",), "!template trash [name]",
          "Replaced, edited and deleted template versions from the last 24 "
          "hours (cut first when the server nears its storage limit)."),
@@ -11855,7 +11872,7 @@ _PREFAB_USAGE = {
     "import": "!prefab import <name> [folder=<folder>] <json ...>",
     "rename": "!prefab rename <name> <new_name>",
     "copy": "!prefab copy <name> <new_name> [folder=<folder>]",
-    "remove": "!prefab remove <name>",
+    "remove": "!prefab remove <name> [confirm]",
     "trash": "!prefab trash [name]",
     "restore": "!prefab restore <name> [n]",
     "move": "!prefab move <name> <folder>",
@@ -12175,9 +12192,16 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Renamed prefab `{name}` to `{new}`.")
 
     if sub == "remove":
-        _check_tail(args, 2, (), usage)
+        sure = _confirm_word(args, 2, "!prefab remove <name> [confirm]")
         name, pf = _get_prefab(mgr, args[1])
         _require_prefab_saver(ctx, name, pf, "delete")
+        if not sure:
+            refusal = _fi_still_used(
+                ctx, mgr, None, "prefab", name,
+                f"!prefab remove {name} confirm", own=f"prefab `{name}`",
+                server_wide=True, limit_from=_channel_match_or_none(mgr, ctx))
+            if refusal:
+                return await ctx.send(refusal)
         st = storage_of(mgr)
         if st is not None:
             st.delete_template(mgr, name, lib="prefabs")
@@ -14853,14 +14877,6 @@ def _system_diff(ctx: ReplyContext, mgr: MatchManager, a: Any,
         out += libs
     return "\n".join(out)
 
-
-# Expression rules whose names are bound by attribute (formula.
-# RULE_ATTR_ROOTS) and that run as expressions, not as action programs.
-_ATTR_EXPRESSION_RULES = frozenset({"action_cooldown_start_formula",
-                                    "action_cooldown_tick_formula",
-                                    "lifetime_tick_formula"})
-
-
 def _lint_one(src: Any, mode: str, known: frozenset,
               params: frozenset = frozenset(),
               action_mode: bool = False) -> Optional[str]:
@@ -14881,213 +14897,6 @@ def _lint_one(src: Any, mode: str, known: frozenset,
     except FormulaError as ex:
         return str(ex)
     return None
-
-
-def _watcher_slots(where: str, spec: Any):
-    """Lint slots of one watcher definition (condition, effect)."""
-    if not isinstance(spec, dict):
-        return
-    yield (f"{where} condition", spec.get("condition"), "eval",
-           frozenset(), False)
-    yield (f"{where} effect", spec.get("effect"), "exec", frozenset(), False)
-
-
-def _status_watchers(sdef: Any) -> List[Tuple[str, Any]]:
-    """The watchers a status definition gives its bearers (#149): in its
-    `data` (copied into instances) and in its level entries, as
-    (where, spec)."""
-    out: List[Tuple[str, Any]] = []
-    if not isinstance(sdef, dict):
-        return out
-    data = sdef.get("data")
-    bundle = data.get("watchers") if isinstance(data, dict) else None
-    for wname, spec in sorted((bundle if isinstance(bundle, dict)
-                               else {}).items()):
-        out.append((f"watcher `{wname}`", spec))
-    levels = sdef.get(STATUS_LEVELS_FIELD)
-    for spec_key, entry in sorted((levels if isinstance(levels, dict)
-                                   else {}).items()):
-        bundle = entry.get("watchers") if isinstance(entry, dict) else None
-        for wname, spec in sorted((bundle if isinstance(bundle, dict)
-                                   else {}).items()):
-            out.append((f"level {spec_key} watcher `{wname}`", spec))
-    return out
-
-
-def _status_passive_slots(sname: str, sdef: Any):
-    """Lint slots of the passives a status definition holds (#411): its
-    own `passives`, its `data`'s (copied into instances) and its level
-    entries'."""
-    if not isinstance(sdef, dict):
-        return
-    places = [("", sdef.get(PASSIVES_KEY))]
-    data = sdef.get("data")
-    if isinstance(data, dict):
-        places.append(("data ", data.get(PASSIVES_KEY)))
-    levels = sdef.get(STATUS_LEVELS_FIELD)
-    for spec_key, entry in sorted((levels if isinstance(levels, dict)
-                                   else {}).items()):
-        if isinstance(entry, dict):
-            places.append((f"level {spec_key} ", entry.get(PASSIVES_KEY)))
-    for where, bundle in places:
-        for pid, rec in sorted((bundle if isinstance(bundle, dict)
-                                else {}).items()):
-            rec = rec if isinstance(rec, dict) else {}
-            yield from _passive_slots(f"status `{sname}` {where}passive "
-                                      f"`{pid}`", rec.get("formula"),
-                                      rec.get("condition"))
-
-
-def _passive_slots(where: str, formula: Any, condition: Any):
-    """Lint slots of one passive: its formula and its condition (#461),
-    both reading this_passive / this_passive_unit (#10)."""
-    yield where, formula, "exec", PASSIVE_DATA_ROOTS, "attr"
-    if isinstance(condition, str) and condition.strip():
-        yield (f"{where} condition", condition, "eval", PASSIVE_DATA_ROOTS,
-               "attr")
-
-
-def _action_slots(where: str, act: Any):
-    """Lint slots of one action: its programs (the body starts with its
-    `prepare`'s locals) and, for a reaction (#36), its halves and
-    expressions."""
-    from formula import program_locals
-    pre = program_locals(act.prepare) if act.prepare else frozenset()
-    yield (where, act.body, "exec", pre, True)
-    for key in ("prepare", "cost"):
-        yield (f"{where} {key}", getattr(act, key), "exec",
-               pre if key == "cost" else frozenset(), True)
-    for key in ("affects", "target_condition"):
-        yield (f"{where} {key}", getattr(act, key), "eval", frozenset(),
-               False)
-    # A precondition and a reaction's condition read `source` / `args`
-    # by attribute (Y4, Y7).
-    if act.condition:
-        yield (f"{where} condition", act.condition, "eval", frozenset(),
-               True)
-    spec = act.reaction
-    if spec is not None:
-        for key in ("before", "after"):
-            yield (f"{where} {key}", getattr(spec, key), "exec",
-                   frozenset(), True)
-        for key in ("condition", "auto_when"):
-            yield (f"{where} {key}", getattr(spec, key), "eval",
-                   frozenset(), True)
-
-
-def _match_formula_slots(m: Match):
-    """Every formula match `m` stores, as (where, source, mode, params,
-    action_mode): its functions, global / team / unit passives, unit
-    actions, watchers, status ticks, tile templates' and tiles' hooks and
-    block / opaque conditions, zones' and zone definitions' hooks and
-    conditions. Read by
-    `!system lint` and by renames looking for formulas that name a thing."""
-    from action import discover_actions
-    for fname, fn in sorted(m.formula_functions.items()):
-        yield (f"function `{fname}`", fn.body, "exec", frozenset(fn.params),
-               False)
-    for pid, p in sorted(m.global_passives.items()):
-        yield from _passive_slots(f"global passive `{pid}`", p.formula,
-                                  p.condition)
-    for team, ps in sorted(m.team_passives.items()):
-        for pid, p in sorted(ps.items()):
-            yield from _passive_slots(f"team `{team}` passive `{pid}`",
-                                      p.formula, p.condition)
-    for eid, e in sorted(m.entities.items()):
-        for pid, p in sorted(e.passives.items()):
-            yield from _passive_slots(f"`{eid}` passive `{pid}`",
-                                      p.formula, p.condition)
-        for _aname, acts in sorted(discover_actions(e, m.rules).items()):
-            for act in acts:
-                yield from _action_slots(f"`{eid}` action `{act.full_path}`",
-                                         act)
-    for lib_name, noun in (("damage_steps", "damage"),
-                           ("healing_steps", "healing")):
-        for sname, step in sorted(getattr(m, lib_name).items()):
-            yield (f"{noun} step `{sname}`", step.get("formula"), "exec",
-                   frozenset(), True)
-    for wname, w in sorted(m.watchers.items()):
-        yield (f"watcher `{wname}` condition", w.get("condition"), "eval",
-               frozenset(), False)
-        yield (f"watcher `{wname}` effect", w.get("effect"), "exec",
-               frozenset(), False)
-    # Watchers units hold (their own vars, items, statuses, team data).
-    for eid, e in sorted(m.entities.items()):
-        for src, wname, spec, problem in m.held_watchers(e):
-            if problem is None and not src.startswith(("status:", "team:")):
-                yield from _watcher_slots(f"`{eid}` watcher `{wname}` "
-                                          f"(`{src}`)", spec)
-    for team, td in sorted(m.team_data.items()):
-        bundle = td.get("watchers") if isinstance(td, dict) else None
-        for wname, spec in sorted((bundle if isinstance(bundle, dict)
-                                   else {}).items()):
-            yield from _watcher_slots(f"team `{team}` watcher `{wname}`",
-                                      spec)
-    for sname, sdef in sorted(m.status_definitions.items()):
-        for where, spec in _status_watchers(sdef):
-            yield from _watcher_slots(f"status `{sname}` {where}", spec)
-        yield from _status_passive_slots(sname, sdef)
-    # Passives units' items hold (#208).
-    for eid, e in sorted(m.entities.items()):
-        for src, pid, spec, problem, sname in m.held_passive_entries(e):
-            if sname is None and isinstance(spec, dict):
-                yield from _passive_slots(f"`{eid}` passive `{pid}` "
-                                          f"(`{src}`)", spec.get("formula"),
-                                          spec.get("condition"))
-    for sname, sdef in sorted(m.status_definitions.items()):
-        yield f"status `{sname}` tick", sdef.get("tick"), "exec", frozenset(), False
-        hooks = sdef.get("hooks")
-        for hook, src in sorted((hooks if isinstance(hooks, dict)
-                                 else {}).items()):
-            yield (f"status `{sname}` {hook} hook", src, "exec", frozenset(),
-                   False)
-        for fld in ACTION_RESTRICTION_FIELDS:
-            yield (f"status `{sname}` {fld}{UNLESS_SUFFIX}",
-                   sdef.get(fld + UNLESS_SUFFIX), "eval", frozenset(), False)
-        for where, src, mode in _status_level_formulas(sdef):
-            yield (f"status `{sname}` {where}", src, mode, frozenset(), False)
-    for tname, tpl in sorted(m.tile_templates.items()):
-        for when, src in sorted(tpl.hooks.items()):
-            yield (f"tile template `{tname}` hook `{when}`", src, "exec",
-                   frozenset(), False)
-        for key in ("block", "opaque"):
-            yield (f"tile template `{tname}` {key}", tpl.data.get(key), "eval",
-                   frozenset(), False)
-        yield (f"tile template `{tname}` grant_condition",
-               tpl.grant_settings.get("grant_condition"), "eval",
-               frozenset(), False)
-    many = len(m.maps) > 1
-    for mp in m.maps.values():
-        on = f" on `{mp.name}`" if many else ""
-        for (x, y), tile in sorted(mp.tiles.items()):
-            if not isinstance(tile, dict):
-                continue
-            for when, src in sorted((tile.get("hooks") or {}).items()):
-                yield (f"tile ({x},{y}){on} hook `{when}`", src, "exec",
-                       frozenset(), False)
-            for key in ("block", "opaque", "grant_condition"):
-                yield (f"tile ({x},{y}){on} {key}", tile.get(key), "eval",
-                       frozenset(), False)
-    for zname in m.zone_names():
-        z = m.find_zone(zname)
-        for when, src in sorted((z.get("hooks") or {}).items()):
-            yield (f"zone `{zname}` hook `{when}`", src, "exec", frozenset(),
-                   False)
-        for key in ("block", "opaque"):
-            yield (f"zone `{zname}` {key}", (z.get("data") or {}).get(key),
-                   "eval", frozenset(), False)
-        yield (f"zone `{zname}` grant_condition", z.get("grant_condition"),
-               "eval", frozenset(), False)
-    for dname, zdef in sorted(m.zone_definitions.items()):
-        for when, src in sorted((zdef.get("hooks") or {}).items()):
-            yield (f"zone definition `{dname}` hook `{when}`", src, "exec",
-                   frozenset(), False)
-        for key in ("block", "opaque"):
-            yield (f"zone definition `{dname}` {key}",
-                   (zdef.get("data") or {}).get(key), "eval", frozenset(),
-                   False)
-        yield (f"zone definition `{dname}` grant_condition",
-               zdef.get("grant_condition"), "eval", frozenset(), False)
 
 
 def _rename_entry(d: Dict[str, Any], old: str, new: str, what: str) -> Dict[str, Any]:
@@ -15113,126 +14922,37 @@ def _copy_entry(d: Dict[str, Any], src: str, new: str, what: str) -> None:
     d[new] = copy.deepcopy(d[src])
 
 
+_MENTION_KINDS = {"map": "map", "tile template": "tile_template",
+                  "zone": "zone", "zone definition": "zone_def",
+                  "status": "status", "macro": "macro", "table": "table",
+                  "function": "function", "template": "template",
+                  "prefab": "prefab"}
+
+
 def _mentions_note(m: Match, name: str, what: str) -> Optional[str]:
-    """After a rename: a ⚠️ naming the formulas and macros that still say
-    `name` as quoted text (`'old'`), which a rename can't safely rewrite."""
-    quoted = (f"'{name}'", f'"{name}"')
-    where = [w for w, src, *_ in _match_formula_slots(m)
-             if isinstance(src, str) and any(q in src for q in quoted)]
-    where += [f"macro `{mn}`" for mn, body in sorted(m.macros.items())
-              if re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", body)]
-    if not where:
+    """After a rename: a ⚠️ naming the stored formulas that still name
+    `what` `name`, found by the formula index (#568): names in known
+    argument positions (followed through locals, lists and `!func`
+    parameters), mentions in macro and alias text, and a count of the
+    references the index can't follow. They are left as written."""
+    mgr = CURRENT_WORKSPACE.get()
+    kind = _MENTION_KINDS.get(what)
+    if mgr is None or kind is None:
         return None
-    shown = ", ".join(where[:8]) + (f" (+{len(where) - 8} more)"
-                                    if len(where) > 8 else "")
-    return (f"⚠️ These still name {what} `{name}` as text and were left as "
-            f"written: {shown}.")
-
-
-def _function_or_none(fdef: Any) -> "Optional[FormulaFunction]":
-    """A stored formula function, None when the entry isn't one (a file
-    brought `{}` or a number as its params: S8)."""
-    if not isinstance(fdef, dict):
+    hits, unf = _fi_uses(None, mgr, m, kind, name)
+    if not hits and not unf:
         return None
-    try:
-        fn = FormulaFunction.from_dict(fdef)
-        list(fn.params)
-    except Exception:          # noqa: BLE001 - any wrong shape
-        return None
-    if not isinstance(fn.body, str) or not all(isinstance(p, str)
-                                               for p in fn.params):
-        return None
-    return fn
-
-
-def _system_formula_slots(rule_value: Callable[[str], Any],
-                          library: Callable[[str], Dict[str, Any]]):
-    """(where, formula, mode, params, action_mode) of every formula a
-    system stores: formula rules, default passives, tile templates'
-    hooks / block / opaque, function bodies, damage and healing steps,
-    status ticks, hooks, `_unless` and level entries, watchers (the
-    library's and those statuses give), zone definitions' hooks / block /
-    opaque / grant_condition. Shared by `!system lint` and `!system
-    import` (S8), which read rules and libraries through the two
-    callables; an entry of the wrong shape gives no slots (the import
-    refuses it first)."""
-    def _dict(x: Any) -> Dict[str, Any]:
-        return x if isinstance(x, dict) else {}
-    for k in sorted(RULES_REGISTRY):
-        mode = (RULES_REGISTRY[k].get("schema") or {}).get("formula")
-        if mode:
-            # A rule read with attribute roots (the action list note's
-            # `source`) lints as an action's program does.
-            from formula import RULE_ATTR_ROOTS
-            if k in _ATTR_EXPRESSION_RULES:
-                # Read as an expression with names bound by attribute
-                # (the cooldown rules' `cooldown`, `this_action`, #22).
-                yield (f"rule `{k}`", rule_value(k), "eval",
-                       RULE_ATTR_ROOTS[k], "attr")
-                continue
-            yield (f"rule `{k}`", rule_value(k),
-                   "exec" if mode != "expression" or k in RULE_ATTR_ROOTS
-                   else "eval", frozenset(), k in RULE_ATTR_ROOTS)
-    for spec in rule_value("default_entity_passives") or []:
-        if isinstance(spec, dict):
-            yield from _passive_slots(f"default passive `{spec.get('id')}`",
-                                      spec.get("formula"),
-                                      spec.get("condition"))
-    for tname, tdef in sorted(_dict(library("tile_templates")).items()):
-        tdef = _dict(tdef)
-        for when, src in sorted(_dict(tdef.get("hooks")).items()):
-            yield (f"tile template `{tname}` hook `{when}`", src, "exec",
-                   frozenset(), False)
-        for key in ("block", "opaque"):
-            yield (f"tile template `{tname}` {key}",
-                   _dict(tdef.get("data")).get(key), "eval", frozenset(),
-                   False)
-    for fname, fdef in sorted(_dict(library("formula_functions")).items()):
-        fn = _function_or_none(fdef)
-        if fn is not None:
-            yield (f"function `{fname}`", fn.body, "exec",
-                   frozenset(fn.params), False)
-    for lib_name, noun in (("damage_steps", "damage"),
-                           ("healing_steps", "healing")):
-        for sname, step in sorted(_dict(library(lib_name)).items()):
-            yield (f"{noun} step `{sname}`", _dict(step).get("formula"),
-                   "exec", frozenset(), True)
-    statuses = sorted(_dict(library("status_definitions")).items())
-    for sname, sdef in statuses:
-        sdef = _dict(sdef)
-        hooks = _dict(sdef.get("hooks"))
-        for where, src in ([("tick", sdef.get("tick"))]
-                           + [(f"{h} hook", hooks[h]) for h in sorted(hooks)]):
-            yield (f"status `{sname}` {where}", src, "exec", frozenset(),
-                   False)
-        for fld in ACTION_RESTRICTION_FIELDS:
-            yield (f"status `{sname}` {fld}{UNLESS_SUFFIX}",
-                   sdef.get(fld + UNLESS_SUFFIX), "eval", frozenset(), False)
-        for where, src, mode in _status_level_formulas(sdef):
-            yield (f"status `{sname}` {where}", src, mode, frozenset(),
-                   False)
-        yield from _status_passive_slots(sname, sdef)
-    watch = [(f"watcher `{wname}`", w) for wname, w in sorted(
-        _dict(library("watchers")).items())]
-    for sname, sdef in statuses:
-        watch += [(f"status `{sname}` {where}", spec)
-                  for where, spec in _status_watchers(_dict(sdef))]
-    for where, spec in watch:
-        yield from _watcher_slots(where, spec)
-    for zname, zdef in sorted(_dict(library("zone_definitions")).items()):
-        try:
-            zdef = normalize_zone_def(zdef)
-        except VTTError:
-            continue
-        for when, src in sorted(zdef["hooks"].items()):
-            yield (f"zone definition `{zname}` hook `{when}`", src, "exec",
-                   frozenset(), False)
-        for key in ("block", "opaque"):
-            yield (f"zone definition `{zname}` {key}", zdef["data"].get(key),
-                   "eval", frozenset(), False)
-        if zdef.get("grant_condition"):
-            yield (f"zone definition `{zname}` grant_condition",
-                   zdef["grant_condition"], "eval", frozenset(), False)
+    limit = int(m.rules.get("search_result_limit", 50))
+    out: List[str] = []
+    if hits:
+        out.append(f"⚠️ {len(hits)} stored formula line(s) still name "
+                   f"{what} `{name}` and were left as written:")
+        out += _fi_capped([_fi_line(h) for h in hits], limit)
+    if unf:
+        out.append(f"⚠️ {len(unf)} reference(s) the formula index can't "
+                   f"follow may name {what} `{name}` too (`!search "
+                   f"name:{kind}:{name}`).")
+    return "\n".join(out)
 
 
 def _system_lint(mgr: MatchManager, s: Any) -> str:
@@ -15590,6 +15310,11 @@ async def _system_tile(ctx: ReplyContext, args: List[str],
         return await ctx.send(f"**tile template `{name}`** on "
                               f"`{sys_name}`{src}\n```json\n{body}\n```")
     if action in ("del", "delete", "remove", "rm"):
+        refusal = _fi_system_delete(ctx, mgr, s, args, "tile",
+                                    "tile_template", name,
+                                    f"tile template `{name}`")
+        if refusal:
+            return await ctx.send(refusal)
         del lib[name]
         mgr.system_library_write(s, "tile_templates", lib)
         hid = name in (s.removed.get("tile_templates") or [])
@@ -15745,6 +15470,10 @@ async def _system_func(ctx: ReplyContext, args: List[str],
         src = "" if name in s.formula_functions else " (inherited)"
         return await ctx.send(f"**`{fn.signature()}`** on `{sys_name}`{src}"
                               f"\n```\n{formula_text(fn.body)}\n```")
+    refusal = _fi_system_delete(ctx, mgr, s, args, "func", "function",
+                                name, f"function `{name}`")
+    if refusal:
+        return await ctx.send(refusal)
     del lib[name]                                   # del / delete / ...
     mgr.system_library_write(s, "formula_functions", lib)
     hid = name in (s.removed.get("formula_functions") or [])
@@ -15814,8 +15543,11 @@ async def _system_watch(ctx: ReplyContext, args: List[str],
             f"when: `{formula_text(w.get('condition', ''))}`\n"
             f"do: ```\n{formula_text(w.get('effect', ''))}\n```")
     if action in _SYSTEM_LIB_DELETES:
-        _check_tail(args, 4, (), f"!system watch {action} <system> <name>")
         _system_lib_entry(mgr, s, "watchers", name, sys_name, "watcher")
+        refusal = _fi_system_delete(ctx, mgr, s, args, "watch", "watcher",
+                                    name, f"watcher `{name}`")
+        if refusal:
+            return await ctx.send(refusal)
         del lib[name]
         mgr.system_library_write(s, "watchers", lib)
         return await ctx.send(_system_deleted_line(mgr, s, "watchers",
@@ -15972,8 +15704,11 @@ async def _system_status(ctx: ReplyContext, args: List[str],
             f"**status def `{name}`** on `{sys_name}`{src}\n"
             f"```json\n{json.dumps(_hide_formula_fields(d), indent=2, sort_keys=True)}\n```")
     if action in _SYSTEM_LIB_DELETES:
-        _check_tail(args, 4, (), f"!system status {action} <system> <name>")
         _system_lib_entry(mgr, s, kind, name, sys_name, "status definition")
+        refusal = _fi_system_delete(ctx, mgr, s, args, "status", "status",
+                                    name, f"status `{name}`")
+        if refusal:
+            return await ctx.send(refusal)
         del lib[name]
         mgr.system_library_write(s, kind, lib)
         return await ctx.send(_system_deleted_line(
@@ -16051,8 +15786,11 @@ async def _system_zone(ctx: ReplyContext, args: List[str],
             f"**zone definition `{name}`** on `{sys_name}`{src}\n"
             f"```json\n{json.dumps(_zone_def_dict_view(d), indent=2, sort_keys=True, default=str)}\n```")
     if action in _SYSTEM_LIB_DELETES:
-        _check_tail(args, 4, (), f"!system zone {action} <system> <name>")
         _system_lib_entry(mgr, s, kind, name, sys_name, "zone definition")
+        refusal = _fi_system_delete(ctx, mgr, s, args, "zone", "zone_def",
+                                    name, f"zone definition `{name}`")
+        if refusal:
+            return await ctx.send(refusal)
         del lib[name]
         mgr.system_library_write(s, kind, lib)
         return await ctx.send(_system_deleted_line(
@@ -16375,8 +16113,11 @@ async def _system_text_lib(ctx: ReplyContext, args: List[str],
         return await ctx.send(f"**macro `{name}`** on `{sys_name}`{src}"
                               f"\n```\n{entry}\n```")
     if action in _SYSTEM_LIB_DELETES:
-        _check_tail(args, 4, (), f"!system {sub} {action} <system> <name>")
         _system_lib_entry(mgr, s, kind, name, sys_name, what)
+        refusal = _fi_system_delete(ctx, mgr, s, args, sub, what, name,
+                                    f"{what} `{name}`")
+        if refusal:
+            return await ctx.send(refusal)
         del lib[name]
         mgr.system_library_write(s, kind, lib)
         return await ctx.send(_system_deleted_line(mgr, s, kind, what, name))
@@ -16542,7 +16283,7 @@ registry.annotate_sub(
         "grant_condition <system> <name> [<formula ...> | -] | "
         "grant_bodies <system> <name> <root|all|-> | "
         "rename <system> <name> <new_name> | copy <system> <name> <new_name> | "
-        "remove <system> <name> | "
+        "remove <system> <name> [confirm] | "
         "promote <system> <name>>"
     ),
     desc=(
@@ -16562,7 +16303,7 @@ registry.annotate_sub(
     usage=(
         "!system func <list <system> | info <system> <name> | "
         "def <system> <name> <params> <body ...> | "
-        "remove <system> <name> | "
+        "remove <system> <name> [confirm] | "
         "promote <system> <name>>"
     ),
     desc=(
@@ -16608,7 +16349,7 @@ registry.annotate_sub(
         "grant_condition <system> <name> [<formula ...>] | "
         "grant_bodies <system> <name> <root|all|-> | "
         "rename <system> <name> <new_name> | copy <system> <name> <new_name> | "
-        "remove <system> <name> | "
+        "remove <system> <name> [confirm] | "
         "promote <system> <name>>"
     ),
     desc=(
@@ -16676,7 +16417,7 @@ registry.annotate_sub(
             ("passive", tuple(HELD_PASSIVE_USAGE.split(" | "))))
             for f in forms) + " | "
         "action_tags <system> <name> [<tag ...> | -] | "
-        "remove <system> <name> | "
+        "remove <system> <name> [confirm] | "
         "promote <system> <name>>"
     ),
     desc=(
@@ -16697,7 +16438,7 @@ registry.annotate_sub(
     usage=("!system watch <list <system> | show <system> <name> | "
            "info <system> <name> | add <system> <name> <condition> <effect> "
            "[once | once_each] [each] [tag=<filter>] | "
-           "remove <system> <name> | "
+           "remove <system> <name> [confirm] | "
            "promote <system> <name>>"),
     desc=("A GameSystem's watchers, with the options of `!watch add` (the "
           "system name after the action): every NEW match on the system "
@@ -16719,7 +16460,7 @@ for _sub, _write, _what, _gram in (
             f"show <system> <name> | {_write} | "
             f"rename <system> <name> <new_name> | "
             f"copy <system> <name> <new_name> | "
-            f"remove <system> <name> | "
+            f"remove <system> <name> [confirm] | "
             f"promote <system> <name>" + (" [trust]" if _sub == "macro"
                                           else " | rank <system> <name> "
                                                "[<entries> | -]") + ">"),
@@ -30172,12 +29913,20 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     f"and the links back. To proceed: "
                     f"`!tile def remove {name} confirm`."
                 )
+            if not confirmed:
+                refusal = _fi_still_used(ctx, mgr, m, "tile_template", name,
+                                         f"!tile def remove {name} confirm",
+                                         own=f"tile template `{name}`")
+                if refusal:
+                    return await ctx.send(refusal)
             detached = m.undefine_tile_template(name)
             extra = (
                 f" ({detached} placed tile(s) detached; `!undo command` "
                 f"brings it back)" if detached else ""
             )
-            return await ctx.send(f"Deleted template `{name}`{extra}.")
+            return await ctx.send(
+                f"Deleted template `{name}`{extra}."
+                + _fi_unfollowed_note(ctx, mgr, m, "tile_template", name))
 
         if dsub == "rename":
             # !tile def rename <name> <new_name>
@@ -32510,6 +32259,13 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
                    + " names it: their holders lose their aura zones."
                    if auras else "")
                 + f" To proceed: `!zone def {dsub} {name} confirm`.")
+        mgr = CURRENT_WORKSPACE.get()
+        if not extra and mgr is not None:
+            refusal = _fi_still_used(ctx, mgr, m, "zone_def", name,
+                                     f"!zone def {dsub} {name} confirm",
+                                     own=f"zone definition `{name}`")
+            if refusal:
+                return await ctx.send(refusal)
         del m.zone_definitions[name]
         # Detached: a zone still naming it would take over whatever
         # definition is next made under the name.
@@ -32518,7 +32274,10 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
         return await ctx.send(f"Deleted zone definition `{name}`"
                               + (f" ({len(used)} zone(s) detached; "
                                  f"`!undo command` brings it back)."
-                                 if used else "."))
+                                 if used else ".")
+                              + (_fi_unfollowed_note(ctx, mgr, m, "zone_def",
+                                                     name)
+                                 if mgr is not None else ""))
     reply = await _zone_def_sub(ctx, args[1:], m, "!zone def {sub}",
                                 _match_program_check(m))
     if reply is None:
@@ -32529,7 +32288,7 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
 
 for _sub, _usage in (
         ("def", "!status def <name>"),
-        ("remove", "!status remove <name>"),
+        ("remove", "!status remove <name> [confirm]"),
         ("tick", "!status tick <name> <formula ...>"),
         ("hook", "!status hook <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...>]"),
         ("display", "!status display <name> [<format ...>]"),
@@ -32912,31 +32671,6 @@ _STATUS_LEVEL_USAGE = ("!status level <name> list | "
                        "!status level <name> <level> <field> <value ...>")
 
 
-def _status_level_formulas(sdef: Any) -> List[Tuple[str, str, str]]:
-    """(where, formula, mode) of the visibility condition of a status
-    definition and of every formula its level entries hold (#259): ticks,
-    visibility conditions and `_unless` expressions."""
-    out: List[Tuple[str, str, str]] = []
-    vis = sdef.get(STATUS_VISIBILITY_FIELD) if isinstance(sdef, dict) else None
-    if isinstance(vis, str) and vis.strip():
-        out.append((STATUS_VISIBILITY_FIELD, vis, "eval"))
-    levels = sdef.get(STATUS_LEVELS_FIELD) if isinstance(sdef, dict) else None
-    for spec, ent in sorted((levels or {}).items()):
-        if not isinstance(ent, dict):
-            continue
-        if isinstance(ent.get("tick"), str) and ent["tick"].strip():
-            out.append((f"level `{spec}` tick", ent["tick"], "exec"))
-        src = ent.get(STATUS_VISIBILITY_FIELD)
-        if isinstance(src, str) and src.strip():
-            out.append((f"level `{spec}` {STATUS_VISIBILITY_FIELD}", src,
-                        "eval"))
-        for fld in ACTION_RESTRICTION_FIELDS:
-            src = ent.get(fld + UNLESS_SUFFIX)
-            if isinstance(src, str) and src.strip():
-                out.append((f"level `{spec}` {fld}{UNLESS_SUFFIX}", src,
-                            "eval"))
-    return out
-
 
 def _status_levels_view(sdef: Dict[str, Any]) -> str:
     """A definition's level entries as `list` prints them."""
@@ -33183,13 +32917,25 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
     if sub == "remove":
         if await return_help_if_not_enough_args(ctx, args, 2, "status", "remove"):
             return ""
+        mgr_ = CURRENT_WORKSPACE.get()
+        sure = _confirm_word(args, 2, "!status remove <name> [confirm]")
+        if (mgr_ is not None and args[1] in m.status_definitions
+                and not sure and prefix.startswith("!status")):
+            refusal = _fi_still_used(ctx, mgr_, m, "status", args[1],
+                                     f"!status remove {args[1]} confirm",
+                                     own=f"status `{args[1]}`")
+            if refusal:
+                return refusal
         try:
             m.remove_status_def(args[1])
         except NotFound as ex:
             return (f"❌ {ex}")
+        note = (_fi_unfollowed_note(ctx, mgr_, m, "status", args[1],
+                                    own=f"status `{args[1]}`")
+                if mgr_ is not None and prefix.startswith("!status") else "")
         return (
             f"Removed status definition `{args[1]}`. Existing instances "
-            f"keep their data but lose tick behavior."
+            f"keep their data but lose tick behavior." + note
         )
 
     if sub == "tick":
@@ -34933,13 +34679,23 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "func", "remove"):
             return
         name = args[1]
+        _confirm_word(args, 2, "!func remove <name> [confirm]")
         _check_owner(m, "func", name, ctx)
+        if name in m.formula_functions and not _confirm_word(
+                args, 2, "!func remove <name> [confirm]"):
+            refusal = _fi_still_used(ctx, mgr, m, "function", name,
+                                     f"!func remove {name} confirm",
+                                     own=f"function `{name}`")
+            if refusal:
+                return await ctx.send(refusal)
         try:
             m.undefine_formula_function(name)
         except NotFound as ex:
             return await ctx.send(f"❌ {ex}")
         m.func_authors.pop(name, None)
-        return await ctx.send(f"Deleted formula function `{name}`.")
+        return await ctx.send(
+            f"Deleted formula function `{name}`."
+            + _fi_unfollowed_note(ctx, mgr, m, "function", name))
 
     # ---- list ----
     if sub == "list":
@@ -35509,11 +35265,14 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "func", "remove",
-    usage="!func remove <name>",
+    usage="!func remove <name> [confirm]",
     desc=(
-        "Delete a formula function. Formulas or other functions that "
-        "still reference it will error at their next evaluation (the "
-        "name simply stops resolving) — no dependency scan is done."
+        "Delete a formula function. While stored formulas of the match "
+        "still call it (or hand its name to map_with / filter_with / "
+        "sort_by), the delete is refused naming them, and `confirm` "
+        "deletes it anyway (they then fail at their next run). Calls the "
+        "formula index can't follow (a name built at run time) are "
+        "counted after the delete."
     ),
 )
 registry.annotate_sub(
@@ -37016,7 +36775,7 @@ for _subs, _usage in (
         (('run',), '!macro run <name> [args ...]'),
         (('list',), '!macro list'),
         (('show',), '!macro show <name>'),
-        (('remove',), '!macro remove <name>')):
+        (('remove',), '!macro remove <name> [confirm]')):
     registry.annotate_sub('macro', *_subs, usage=_usage)
 
 
@@ -37212,11 +36971,20 @@ async def macro_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "macro", "remove"):
             return
         name = args[1]
+        sure = _confirm_word(args, 2, "!macro remove <name> [confirm]")
         _check_macro_owner(m, name, ctx)
+        if name in m.macros and not sure:
+            refusal = _fi_still_used(ctx, mgr, m, "macro", name,
+                                     f"!macro remove {name} confirm",
+                                     own=f"macro `{name}`")
+            if refusal:
+                return await ctx.send(refusal)
         if m.macros.pop(name, None) is None:
             return await ctx.send(f"❌ no macro `{name}`.")
         m.macro_authors.pop(name, None)
-        return await ctx.send(f"Removed macro `{name}`.")
+        return await ctx.send(f"Removed macro `{name}`."
+                              + _fi_unfollowed_note(ctx, mgr, m, "macro",
+                                                    name))
 
     return await _help_fallback(ctx, ["macro"], args[0] if args else None)
 
@@ -37230,7 +36998,7 @@ for _subs, _usage in (
         (('rank',), '!table rank <name> [<entries> | -]'),
         (('list',), '!table list'),
         (('show',), '!table show <name>'),
-        (('remove',), '!table remove <name>')):
+        (('remove',), '!table remove <name> [confirm]')):
     registry.annotate_sub('table', *_subs, usage=_usage)
 
 
@@ -37468,9 +37236,18 @@ async def table_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "table", "remove"):
             return
         name = args[1]
+        sure = _confirm_word(args, 2, "!table remove <name> [confirm]")
+        if name in m.tables and not sure:
+            refusal = _fi_still_used(ctx, mgr, m, "table", name,
+                                     f"!table remove {name} confirm",
+                                     own=f"table `{name}`")
+            if refusal:
+                return await ctx.send(refusal)
         if m.tables.pop(name, None) is None:
             return await ctx.send(f"❌ no table `{name}`.")
-        return await ctx.send(f"Removed table `{name}`.")
+        return await ctx.send(f"Removed table `{name}`."
+                              + _fi_unfollowed_note(ctx, mgr, m, "table",
+                                                    name))
 
     return await _help_fallback(ctx, ["table"], args[0] if args else None)
 
@@ -37481,7 +37258,7 @@ for _subs, _usage in (
         (('list',), '!watch list'),
         (('show',), '!watch show <name>'),
         (('held',), '!watch held <eid>'),
-        (('remove',), '!watch remove <name>'),
+        (('remove',), '!watch remove <name> [confirm]'),
         (('enable',), '!watch enable <name|all>'),
         (('disable',), '!watch disable <name|all>'),
         (('check',), '!watch check')):
@@ -37707,9 +37484,18 @@ async def watch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub in ("remove", "del", "rm"):
         if await return_help_if_not_enough_args(ctx, args, 2, "watch", "remove"):
             return
+        sure = _confirm_word(args, 2, "!watch remove <name> [confirm]")
+        if args[1] in m.watchers and not sure:
+            refusal = _fi_still_used(ctx, mgr, m, "watcher", args[1],
+                                     f"!watch remove {args[1]} confirm",
+                                     own=f"watcher `{args[1]}`")
+            if refusal:
+                return await ctx.send(refusal)
         if m.watchers.pop(args[1], None) is None:
             return await ctx.send(f"❌ no watcher `{args[1]}`.")
-        return await ctx.send(f"Removed watcher `{args[1]}`.")
+        return await ctx.send(f"Removed watcher `{args[1]}`."
+                              + _fi_unfollowed_note(ctx, mgr, m, "watcher",
+                                                    args[1]))
 
     if sub == "check":
         log = m.fire_watchers()
@@ -41003,6 +40789,415 @@ def _help_functions(kind: Optional[str]) -> str:
         out.append(f"**{title}** ({len(names)}): "
                    + ", ".join(f"`{n}`" for n in names))
     return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# The formula index: !search, delete warnings, rename notes
+# (docs/formula_index_design.md)
+# ---------------------------------------------------------------------------
+
+_SEARCH_SCOPE_WORDS = ("system", "templates", "prefabs", "server")
+_INDEX_LIMITS_LINE = (
+    "The index reads formulas as stored: a name built at run time, read "
+    "from data or passed in (`args`, an event payload) can't be followed; "
+    "those are listed as references it can't follow.")
+
+
+def _fi_prefixed(prefix: str, slots: Iterable[Any]) -> List[Any]:
+    return [sl._replace(where=f"{prefix}{sl.where}") for sl in slots] \
+        if prefix else list(slots)
+
+
+def _fi_funcs(m: Optional[Match], sys_lib: Optional[Dict[str, Any]]
+              ) -> Dict[str, Tuple[Tuple[str, ...], Dict[str, Any]]]:
+    """name -> (params, defaults) of the `!func`s a scope holds: the
+    system's, then the match's own winning."""
+    out: Dict[str, Tuple[Tuple[str, ...], Dict[str, Any]]] = {}
+    for fname, fdef in sorted((sys_lib or {}).items()):
+        fn = _function_or_none(fdef)
+        if fn is not None:
+            out[fname] = (tuple(fn.params), dict(fn.defaults or {}))
+    if m is not None:
+        for fname, fn in m.formula_functions.items():
+            out[fname] = (tuple(fn.params),
+                          dict(getattr(fn, "defaults", None) or {}))
+    return out
+
+
+def _fi_scope(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
+              words: Set[str], extra_match: Optional[Match] = None,
+              with_match: bool = True):
+    """(slots, data stores, funcs, scope text) of a query's scope (§5):
+    the channel's match (`with_match`), then the words `system`,
+    `templates`, `prefabs`, `server`."""
+    slots: List[Any] = []
+    stores: List[Tuple[str, Any]] = []
+    parts: List[str] = []
+    sys_lib: Dict[str, Any] = {}
+    matches: List[Match] = []
+    if with_match and m is not None:
+        matches.append(m)
+    if extra_match is not None and extra_match not in matches:
+        matches.append(extra_match)
+    if "server" in words:
+        matches += [mm for _mid, mm in sorted(mgr.matches.items())
+                    if mm not in matches]
+    for mm in matches:
+        prefix = "" if (mm is m and len(matches) == 1) else f"match `{mm.id}` "
+        slots += _fi_prefixed(prefix, formula_index.match_slots(mm))
+        stores += [(f"{prefix}{lab}", data) for lab, data in
+                   formula_index.match_data_stores(mm)]
+    if matches:
+        parts.append("match " + ", ".join(f"`{mm.id}`" for mm in matches)
+                     if len(matches) > 1 else f"match `{matches[0].id}`")
+    if "system" in words:
+        sname = m.system_name if m is not None else None
+        s = mgr.systems.get(sname) if sname else None
+        if s is not None:
+            slots += _fi_prefixed(f"system `{s.name}` ",
+                                  formula_index.system_slots(mgr, s))
+            sys_lib = mgr.system_library(s, "formula_functions")
+            parts.append(f"system `{s.name}`")
+    if "templates" in words:
+        n = 0
+        for tname, tpl in sorted(mgr.templates.items()):
+            if _template_hidden(ctx, mgr, tpl):
+                continue
+            n += 1
+            slots += list(formula_index.template_slots(tname, tpl))
+        parts.append(f"{n} template(s)")
+    if "prefabs" in words:
+        for pname, pf in sorted(mgr.prefabs.items()):
+            slots += list(formula_index.prefab_slots(pname, pf))
+        parts.append(f"{len(mgr.prefabs)} prefab(s)")
+    funcs = _fi_funcs(m if with_match else None, sys_lib)
+    for mm in matches:
+        if mm is not m:
+            for fname, fn in mm.formula_functions.items():
+                funcs.setdefault(fname, (tuple(fn.params), dict(
+                    getattr(fn, "defaults", None) or {})))
+    return slots, stores, funcs, ", ".join(parts) or "nothing"
+
+
+def _fi_line(h: Any) -> str:
+    text = str(h.text).replace("`", "'")
+    if len(text) > 110:
+        text = text[:107] + "..."
+    line = f" line {h.line}" if h.line else ""
+    tail = ""
+    if not h.certain:
+        tail = (" (uncertain: command text)" if h.via == "text"
+                else " (uncertain)")
+    elif h.via in ("local", "list", "param", "default"):
+        tail = {"local": " (through a local)", "list": " (from a list)",
+                "param": " (through a function's parameter)",
+                "default": " (a parameter default)"}[h.via]
+    elif h.via.startswith("var (writes)"):
+        tail = " (writes)"
+    return f"- {h.where}{line}: `{text}`{tail}"
+
+
+def _fi_capped(lines: List[str], limit: int) -> List[str]:
+    if len(lines) <= limit:
+        return lines
+    return lines[:limit] + [f"(+{len(lines) - limit} more)"]
+
+
+def _fi_unfollowed_lines(unf: List[Any], limit: int) -> List[str]:
+    if not unf:
+        return ["0 references the index can't follow."]
+    out = [f"**References the index can't follow ({len(unf)}):**"]
+    rows = [f"- {u.where} line {u.line}: `"
+            f"{str(u.text).replace('`', chr(39))[:110]}` — {u.via}"
+            for u in unf]
+    return out + _fi_capped(rows, limit)
+
+
+def _fi_query(word: str) -> Tuple[Any, ...]:
+    """A `!search` word as a query: `call:<fn>`, `var:<path>[@<unit>]`,
+    `name:<kind>:<name>`, else plain text."""
+    low = word.lower()
+    if low.startswith("call:") and len(word) > 5:
+        return ("call", word[5:])
+    if low.startswith("var:") and len(word) > 4:
+        path, _, unit = word[4:].partition("@")
+        if not path:
+            raise VTTError("`var:` needs a path: `var:inventory.potion`.")
+        return ("var", path, unit or None)
+    if low.startswith("name:"):
+        kind, _, name = word[5:].partition(":")
+        kind = kind.lower()
+        if kind not in formula_index.NAME_KINDS or kind in (
+                "formula", "command", "var_path"):
+            kinds = [k for k in formula_index.NAME_KINDS
+                     if k not in ("formula", "command", "var_path")]
+            raise VTTError(f"`name:` takes a kind and a name: "
+                           f"`name:status:burn`. Kinds: "
+                           f"{', '.join(kinds)}.")
+        if not name:
+            raise VTTError(f"`name:{kind}:` needs a name.")
+        return ("name", kind, name)
+    return ("text", word, False)
+
+
+_FI_KIND_NOUN = {"function": "function", "status": "status", "table": "table",
+                 "macro": "macro", "watcher": "watcher",
+                 "zone_def": "zone definition",
+                 "tile_template": "tile template", "template": "template",
+                 "prefab": "prefab", "zone": "zone", "map": "map"}
+_FI_KIND_QUERY = {"function": "call:{n}"}
+
+
+def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
+             kind: str, name: str, own: str = "",
+             system: Any = None, server_wide: bool = False,
+             system_matches: bool = True):
+    """(hits, unfollowed) of stored formulas naming `name` as a `kind`
+    (§7 of the formula index design): in match `m` (and its copies of
+    the libraries); with `system`, in that system's rules and libraries
+    and in every match on it; with `server_wide`, everywhere on the
+    server (every match, system, template and prefab). Hits inside the
+    thing's own definition (labels, past a `match` / `system` prefix,
+    starting with `own`) are left out: they go with it."""
+    slots: List[Any] = []
+    funcs: Dict[str, Tuple[Tuple[str, ...], Dict[str, Any]]] = {}
+    matches: List[Match] = []
+    systems: List[Any] = []
+    if server_wide:
+        matches = [mm for _mid, mm in sorted(mgr.matches.items())]
+        systems = [sy for _sn, sy in sorted(mgr.systems.items())]
+    else:
+        if m is not None:
+            matches.append(m)
+        if system is not None:
+            systems.append(system)
+            if system_matches:
+                matches += [mm for _mid, mm in sorted(mgr.matches.items())
+                            if mm.system_name == system.name
+                            and mm is not m]
+    many = len(matches) + len(systems) > 1
+    for mm in matches:
+        prefix = f"match `{mm.id}` " if many else ""
+        slots += _fi_prefixed(prefix, formula_index.match_slots(mm))
+        for fname, (ps, dv) in _fi_funcs(mm, None).items():
+            funcs.setdefault(fname, (ps, dv))
+    for sy in systems:
+        prefix = f"system `{sy.name}` " if many else ""
+        slots += _fi_prefixed(prefix, formula_index.system_slots(mgr, sy))
+        for fname, (ps, dv) in _fi_funcs(None, mgr.system_library(
+                sy, "formula_functions")).items():
+            funcs.setdefault(fname, (ps, dv))
+    if server_wide:
+        for tname, tpl in sorted(mgr.templates.items()):
+            slots += list(formula_index.template_slots(tname, tpl))
+        for pname, pf in sorted(mgr.prefabs.items()):
+            slots += list(formula_index.prefab_slots(pname, pf))
+    query = ("call", name) if kind == "function" else ("name", kind, name)
+    found = formula_index.find(slots, query, funcs)
+
+    def mine(where: str) -> bool:
+        bare = re.sub(r"^(?:match|system) `[^`]*` ", "", where)
+        return bool(own) and bare.startswith(own)
+    hits = [h for h in found.hits if not mine(h.where)]
+    unf = [u for u in found.unfollowed if not mine(u.where)]
+    return hits, unf
+
+
+def _channel_match_or_none(mgr: MatchManager, ctx: ReplyContext
+                           ) -> Optional[Match]:
+    mid = mgr.get_active_for_channel(ctx.channel_key)
+    return mgr.matches.get(mid) if mid else None
+
+
+def _fi_system_delete(ctx: ReplyContext, mgr: MatchManager, s: Any,
+                      args: List[str], sub: str, kind: str, name: str,
+                      own: str) -> Optional[str]:
+    """A `!system <sub> remove <system> <name> [confirm]`: the ❌ naming
+    the stored formulas of the system and of its matches that still use
+    the entry, unless `confirm` was given (#568 question 9)."""
+    usage = f"!system {sub} {args[1].lower()} <system> <name> [confirm]"
+    if _confirm_word(args, 4, usage):
+        return None
+    users = []
+    for mid, mm in sorted(mgr.matches.items()):
+        if mm.system_name != s.name:
+            continue
+        hits, _unf = _fi_uses(ctx, mgr, mm, kind, name, own)
+        if any(h.certain for h in hits):
+            users.append(f"`{mid}`")
+    tail = (f"Match(es) {', '.join(users)} use their own copy of it, which "
+            f"they keep until `!match sync`." if users else "")
+    return _fi_still_used(ctx, mgr, None, kind, name,
+                          f"!system {sub} {args[1].lower()} {args[2]} "
+                          f"{name} confirm", own=own, system=s,
+                          limit_from=_channel_match_or_none(mgr, ctx),
+                          tail=tail)
+
+
+def _confirm_word(args: List[str], n: int, usage: str) -> bool:
+    """Whether the optional `confirm` after the first `n` args is there;
+    any other word there is refused."""
+    rest = args[n:]
+    if rest and (len(rest) > 1 or rest[0].lower() != "confirm"):
+        # The dispatcher's stray-word check reads `[confirm]` as a slot
+        # any word fills, so the pointer it gives (#562) is added here.
+        words = usage.lstrip("!").split()
+        xref = _CROSS_REFS.get((words[0], words[1])) if len(words) > 1 \
+            else None
+        tip = f"\n💡 {xref[0].upper()}{xref[1:]}." if xref else ""
+        raise VTTError(f"Unexpected `{' '.join(rest)}` — usage: "
+                       f"`{usage}`.{tip}")
+    return bool(rest)
+
+
+def _fi_still_used(ctx: ReplyContext, mgr: MatchManager,
+                   m: Optional[Match], kind: str, name: str,
+                   retry: str, own: str = "", system: Any = None,
+                   server_wide: bool = False,
+                   limit_from: Optional[Match] = None,
+                   tail: str = "") -> Optional[str]:
+    """A delete of `name` while stored formulas still use it (#568
+    question 9): the ❌ naming the uses (capped by search_result_limit)
+    and `retry` (the command with `confirm`), else None. A system's
+    delete judges the system's own formulas (its matches keep their
+    copies until `!match sync`); `tail` is a line added to the
+    refusal."""
+    hits, unf = _fi_uses(ctx, mgr, m, kind, name, own, system, server_wide,
+                         system_matches=False)
+    loose = [h for h in hits if not h.certain]
+    hits = [h for h in hits if h.certain]
+    if not hits:
+        return None
+    rules_m = limit_from or m
+    limit = int(rules_m.rules.get("search_result_limit", 50)) \
+        if rules_m is not None else 50
+    noun = _FI_KIND_NOUN.get(kind, kind)
+    out = [f"❌ {noun} `{name}` is still used by {len(hits)} stored "
+           f"formula(s), which would fail or do nothing once it is gone:"]
+    out += _fi_capped([_fi_line(h) for h in hits], limit)
+    if loose:
+        out.append(f"{len(loose)} uncertain mention(s) in macro or alias "
+                   f"text too.")
+    if unf:
+        out.append(f"{len(unf)} more reference(s) the index can't follow "
+                   f"may use it too.")
+    if tail:
+        out.append(tail)
+    out.append(f"`{retry}` deletes it anyway.")
+    return "\n".join(out)
+
+
+def _fi_unfollowed_note(ctx: ReplyContext, mgr: MatchManager,
+                        m: Optional[Match], kind: str, name: str,
+                        own: str = "", system: Any = None,
+                        server_wide: bool = False) -> str:
+    """After a delete: a line counting the references the index can't
+    follow that may have used it (empty when there are none)."""
+    hits, unf = _fi_uses(ctx, mgr, m, kind, name, own, system, server_wide)
+    loose = [h for h in hits if not h.certain]
+    if not unf and not loose:
+        return ""
+    what = []
+    if loose:
+        what.append(f"{len(loose)} uncertain mention(s) in macro or alias "
+                    f"text")
+    if unf:
+        what.append(f"{len(unf)} reference(s) the formula index can't "
+                    f"follow")
+    q = f"call:{name}" if kind == "function" else f"name:{kind}:{name}"
+    return (f"\n⚠️ {' and '.join(what)} may have used it (`!search {q}`).")
+
+
+@registry.command(
+    "search", access="host_only", snapshot=False,
+    usage=("!search <query> [i] [system] [templates] [prefabs] [server] "
+           "[limit=<n>]"),
+    desc=(
+        "Where stored formulas use something (#203, the formula index). "
+        "`<query>` is `<text>`, `call:<fn>`, `var:<path>[@<unit>]` or "
+        "`name:<kind>:<name>`, searched in "
+        "every formula, macro, alias and table of the channel's match "
+        "(units, corpses, statuses, zones, tiles, items, passives, "
+        "watchers, actions, schedules, the match's copies of the "
+        "libraries). `<text>`: the text anywhere (`i` ignores case; quote "
+        "text with spaces). `call:<fn>`: calls of a function and its name "
+        "handed to map_with / filter_with / sort_by. `var:<path>`: "
+        "`entity[...]` reads and writes of a var path and the var "
+        "functions' path arguments (`@<unit>` narrows to one unit's id). "
+        "`name:<kind>:<name>`: a status, table, zone, zone_def, "
+        "tile_template, template, prefab, event, tag, macro, watcher, "
+        "schedule, map, team, group, action, rule or passive named in a "
+        "known argument position, followed through a local assigned "
+        "only literals, a list of literals and a `!func`'s parameter; "
+        "plus data values equal to the name (possible matches). "
+        "`system` adds the channel system's rules and libraries, "
+        "`templates` / `prefabs` the server libraries you may read, "
+        "`server` every match (`system` and `server` need an "
+        "administrator). Each section lists at most the "
+        "search_result_limit rule's lines. Hosts only; refused in a "
+        "channel showing a team's view. " + _INDEX_LIMITS_LINE
+        + " See docs/formula_index_design.md §11."
+    ),
+)
+async def search_cmd(ctx: ReplyContext, args: List[str],
+                     mgr: MatchManager):
+    if not args:
+        return await ctx.send(registry.help_for(["search"])[1])
+    m = active_match(mgr, ctx)
+    query = _fi_query(args[0])
+    words: Set[str] = set()
+    limit = int(m.rules.get("search_result_limit", 50))
+    for w in args[1:]:
+        low = w.lower()
+        if low in _SEARCH_SCOPE_WORDS:
+            words.add(low)
+        elif low == "i" and query[0] == "text":
+            query = ("text", query[1], True)
+        elif low.startswith("limit="):
+            try:
+                n = int(w.split("=", 1)[1])
+            except ValueError:
+                raise VTTError("`limit=` takes a whole number.")
+            if n < 1:
+                raise VTTError("`limit=` takes a number of at least 1.")
+            limit = min(limit, n)
+        else:
+            raise VTTError(f"Unexpected `{w}` — usage: `!search <query> "
+                           f"[i] [system] [templates] [prefabs] [server] "
+                           f"[limit=<n>]`.")
+    if ({"system", "server"} & words) and not _caller_may(ctx, "systems"):
+        raise VTTError("`system` and `server` searches need a server "
+                       "administrator (or the `systems` capability).")
+    try:
+        pov = _view_pov(ctx, m, [])
+    except VTTError:
+        pov = None
+    if pov is not None:
+        raise VTTError(f"`!search` prints formula text and unit ids, and "
+                       f"this channel shows team `{pov}`'s view, which "
+                       f"players read: run it in a channel without a team "
+                       f"view.")
+    slots, stores, funcs, scope = _fi_scope(ctx, mgr, m, words)
+    found = formula_index.find(slots, query, funcs)
+    shown = {"text": f"`{query[1]}`", "call": f"calls of `{query[1]}`",
+             "var": f"var `{query[1]}`" + (f" of `{query[2]}`"
+                                           if len(query) > 2 and query[2]
+                                           else ""),
+             "name": (f"{query[1]} `{query[2]}`" if query[0] == "name"
+                      else "")}[query[0]]
+    out = [f"🔎 {shown} in {scope}: {len(found.hits)} hit(s)"
+           + (f" in {len(slots)} stored text(s)" if not found.hits else "")]
+    out += _fi_capped([_fi_line(h) for h in found.hits], limit)
+    if query[0] == "name":
+        data = formula_index.data_matches(stores, query[2])
+        if data:
+            out.append(f"**Possible matches in data ({len(data)}):** "
+                       "values or keys equal to the name; it may mean "
+                       "something else there.")
+            out += _fi_capped([f"- {d}" for d in data], limit)
+    if query[0] != "text":
+        out += _fi_unfollowed_lines(found.unfollowed, limit)
+    await ctx.send("\n".join(out))
 
 
 @registry.command("help", access="all", usage="!help [command [sub]] | !help find <word> [word ...] | !help rule <rule> | !help tag [<tag>] | !help size [<unit>|<number>] | !help effects | !help function <function> | !help functions [reads|changes|pure|loopable]", desc="Show command usage. Try `!help ent` or `!help ent move`. `!help find <word> [word ...]` searches every command, subcommand, formula function and gamerule (name and description, all words must match) and shows each matching rule's current value on this match. `!help tag [tag]` shows a tag's description from the tag vocabulary of this channel's game system (`!system tags`), or lists the declared tags. `!help size` shows this match's size categories with their ranges, `!help size <unit>` a unit's own and total size and what makes up the total, `!help size <number>` the category of a number. `!help effects` lists the sprite effects (#624) and their fields. `!help rule <rule>` shows one gamerule in full: description, allowed values, default, its value on this channel's match and the system in the inheritance chain that sets it. `!help function <name>` shows a formula function's signature, description and whether it reads or changes the match, works in `$()` and can be looped over (or one of this match's `!func`s); `!help functions [kind]` lists them. (`!help find` alone is the help for the `!find` command.)")

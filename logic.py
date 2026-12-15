@@ -5417,6 +5417,17 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "`9**9**9` is refused instead of computed for hours."
         ),
     },
+    "search_result_limit": {
+        "default": 50,
+        "schema": {"type": "int", "min": 1, "max": 500, "ceiling": True},
+        "desc": (
+            "The most lines each section of a `!search` reply lists (the "
+            "hits, the possible matches in data, the references the formula "
+            "index can't follow), and of the uses a delete or rename "
+            "warning names; `limit=` lowers it for one search. The rest are "
+            "counted (`+N more`)."
+        ),
+    },
     "roll_repeat_limit": {
         "default": 20,
         "schema": {"type": "int", "min": 1, "max": 1000, "ceiling": True},

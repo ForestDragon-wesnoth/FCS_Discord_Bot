@@ -340,6 +340,15 @@ Each of these was learned from a shipped bug.
   nonexistent helper name once hid in a function body). Its docstring is its
   `!help function` entry (`formula.function_reference`: first line the call
   form, then what it does; a wrapper in the namespace sets `__wrapped__`).
+  A parameter that names a stored thing (`name`, `path`, `template`,
+  `body`, ... : `formula_index._AMBIGUOUS_PARAMS`) is classified in
+  `formula_index.NAME_ARGS` (its kind, or None); the import-time drift
+  guard refuses one left out (§7.25).
+- **A new place that stores formulas** (a field holding a condition, a
+  hook, a body): add it to the formula index's slot registry
+  (`formula_index.match_slots` / `system_slots` / `walk_data`, or a key
+  in `FIELD_MODES`) and a marker for it to scenario 1489, so `!search`,
+  lint, delete warnings and rename notes read it (§7.25).
 - **A HOOK_CONTEXT binding:** `_who_arg` handles HOOK_CONTEXT_NAMES by set
   membership, so `entity[<binding>]` works automatically; check the binding is
   actually supplied in the fire site's extras.
@@ -503,6 +512,12 @@ back, load the schema with `ToolSearch` before calling
   (steps in two phases, pool totals, writes, statuses that break, the
   line, the log entry, records, body-part shares, hooks, forecast), the
   step libraries' order helpers, `ComponentProxy`, the `step_` helpers.
+- **`formula_index.py`**: the formula index (#568, §7.25,
+  `docs/formula_index_design.md`): the slot registry (every place a
+  formula, macro, alias or table text is stored), the analysis
+  (`analyze`: calls, var references, names in known argument positions
+  through `NAME_ARGS`, names followed through locals, lists and `!func`
+  parameters), and the queries (`find`, `data_matches`).
 - **`completion.py`**: Tab completion for a typed line, shared by gui.py and
   cli.py (readline). It walks the typed words through the command's usage
   strings (`_usage_tails` / `_usage_tokens`, the stray-word check's
@@ -546,6 +561,10 @@ back, load the schema with `ToolSearch` before calling
   agreed in §10, built, §7.24; §10.9 the choices made while building),
   which meet at `incoming`. Read it whole before touching
   either.
+- **`docs/formula_index_design.md`**: the agreed design for the formula
+  index (#568) and what builds on it (`!search`, delete warnings,
+  rewriting renames, `!var rename`, the lints, #370 / #613 / #273), with
+  its known limitations (§11 there); PR 1 of 3 built (§7.25).
 - **`docs/team_turns_design.md`**: the agreed design for team turns
   (#143, with #262; built, §7.3 "Team turns"); its §11 variants are idea
   #631.
@@ -6747,6 +6766,75 @@ in full: 1123-1139).
   too), `status_source(eid, name)` (read). `!ent hp` stays a silent
   write (an `hp_change` log entry, no hooks).
 
+### 7.25 The formula index
+
+#568 (`formula_index.py`, design `docs/formula_index_design.md`; PR 1 of
+3 built: the registry, the analysis, `!search`, delete warnings, rename
+notes; 1489-1492).
+- **Slot registry:** `match_slots(m)`, `system_slots(mgr, s)`,
+  `template_slots(name, tpl)`, `prefab_slots(name, pf)` yield `Slot`s
+  (where, text, mode eval / exec / command / table, params,
+  action_mode, lint, func_params, func_name). The older lint generators
+  (`_match_formula_slots`, `_system_formula_slots`, moved here from
+  vtt_commands.py, labels unchanged) come first; `walk_data` adds what
+  they never read: actions, held passives and watchers outside the
+  scanned roots, modifier records, looks and sprite-effect conditions,
+  mount seats, hooks, `__death_condition` / `__done_condition`, colour
+  formulas, status instances, corpses, team / match / map data,
+  schedules, macros, aliases, tables. Text under a formula field key
+  (`FIELD_MODES`) outside a record is searched with `lint=False` (a GM's
+  own data may use the word). `!system lint` still reads the older
+  generators only.
+- **Analysis** (`analyze(text, mode, params, func_params)`, memoized by
+  text, `MEMO_LIMIT`): parses the stored text after
+  `normalize_body_source` and maps spans back to the stored text
+  (`_Text`: UTF-8 columns, the two-character `\n`). Records calls
+  (`Call`), names in known argument positions (`Ref`, from `NAME_ARGS`:
+  built-in -> {param: kind}, `_PARAM_DEFAULT_KIND` for map / team / tag
+  / definition, drift-guarded at import by `name_table_drift`), var
+  references (`VarRef`: `entity[X].path`, the var functions' path
+  arguments with the root the first argument names, `match.` and
+  `source.` / `this_action.` chains), user calls (`UserCall`, for
+  following names through `!func` parameters) and what it can't follow
+  (`Unfollowed`: a var read, pieces, a function's result, a payload).
+  Followed (§4.5 of the design): a local assigned only literals or a
+  conditional between them, a list of literals iterated / picked /
+  indexed, a `!func` parameter (its kinds propagate to callers and
+  through chains, `func_param_kinds`, with parameter defaults). Formula
+  arguments (`schedule` bodies, `watch_add`, `passive_add` and twins)
+  and `cmd()` texts are analysed nested; command text (macros, aliases,
+  `cmd()`) is read for `$()` pieces, `!eval` programs and quoted
+  arguments that parse, plus `macro run` / `table roll` / `prefab stamp`
+  / `template spawn|give` words; holes (`$1`, `${x}`, `$id`) make a
+  line's results uncertain. Tables: `@<table>` entries.
+- **`!search <query> [i] [system] [templates] [prefabs] [server]
+  [limit=<n>]`** (host_only, no undo step): `<text>` / `call:<fn>` /
+  `var:<path>[@<unit>]` / `name:<kind>:<name>`; sections: hits (with
+  how a name was found: through a local, a list, a function's
+  parameter, a parameter default, uncertain command text), possible
+  matches in data (values or keys equal to the name, `data_matches`),
+  references the index can't follow (always counted for call / var /
+  name). Rule `search_result_limit` (50, ceiling 500). `system` /
+  `server` need an administrator or `systems`; refused in a team-view
+  channel.
+- **Delete warnings:** `!func`, `!status`, `!table`, `!macro`, `!watch`
+  remove, `!tile def remove`, `!zone def remove`, `!template remove`,
+  `!prefab remove` and the `!system func|status|zone|tile|table|macro|
+  watch remove` forms refuse (❌) while stored formulas certainly use
+  the entry (`_fi_still_used`, hits inside the entry's own definition
+  left out), naming them; `confirm` deletes anyway (`_confirm_word`,
+  with the #562 pointer for a stray word). Templates and prefabs are
+  judged server-wide; a system delete judges the system's formulas and
+  names its matches whose own copy uses the entry (they keep it until
+  `!match sync`). After a delete, uncertain mentions and unfollowed
+  references are counted (`_fi_unfollowed_note`).
+- **Rename notes** (`_mentions_note`, every rename that had one): the
+  index's hits for the old name, then the unfollowed count; formulas are
+  left as written until PR 2's rewriting renames. A differential over
+  the suite's 23 renames found every hit the old quoted-text scan found.
+- **Prefabs:** `prefab._used_funcs` reads calls and function values
+  from the analysis (a regex for text that doesn't parse).
+
 ## 8. Open questions, planned work, deferred and rejected ideas
 
 Check here before proposing a feature: it may be planned, deferred or
@@ -6801,6 +6889,15 @@ rejected already. Update this section in the PR that resolves an item.
   them on the unit holding the var. Passives filtered with target= /
   scope= to their own containers (`class`, `equipped`) ignore it; a
   passive with no target sees it.
+
+- **What the formula index can't see** (user: document thoroughly; the
+  full list is `docs/formula_index_design.md` §11): names built at run
+  time (read from a var, joined from pieces, a function's result, a
+  payload, a loop over data), names kept as data (reported as possible
+  matches, never rewritten), computed var paths, function names held in
+  a local, macro / alias text with holes (uncertain), undo history and
+  the journal (old text), and unloaded files. #524 (unused definitions)
+  is not built for this reason.
 
 - **Dragged corpses fire no hooks** (user: a known limitation; code it
   when a game system needs it): `corpse_move` / `!ent tp <corpse>` cross

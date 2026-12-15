@@ -22222,7 +22222,9 @@ SCENARIO 761 — !system lint and !help rule
 !system lint lab
 ?? 0 problem(s), 1 warning(s)
 !func del own
-!func del dbl
+?? ❌ function `own` is still used by 1 stored formula(s)
+!func del own confirm
+!func del dbl confirm
 !system lint lab
 ?? 2 problem(s), 1 warning(s)
 ?? ❌ match `t761` `a` passive `p1`: Function 'own' is not allowed.
@@ -22250,8 +22252,10 @@ Expected: HARNESS-ALLOWS-ERRORS. `!system lint` checks every formula a
 system and its matches store in one report. The system's tile hook
 calling an undefined `helper` is a ⚠️ at system level (a match may
 define it), and a ❌ in t761's copy of the template until t761 defines
-`helper`; then only the system-level ⚠️ remains. Deleting the match's `own` and `dbl`
-breaks passive p1 and the watcher's condition. `!help rule` shows a
+`helper`; then only the system-level ⚠️ remains. Deleting the match's `own` is
+refused while passive p1 calls it (the formula index names it);
+deleting `own` and `dbl` with `confirm` breaks passive p1 and the
+watcher's condition. `!help rule` shows a
 rule's description, allowed values, its value on this channel's match
 and in the system chain with where it comes from, and suggests a near
 name for a typo.
@@ -22531,7 +22535,8 @@ SCENARIO 767 — Renames (status, zone, table, macro) and copies
 !ent kill b
 !status rename burn fire
 ?? Renamed status `burn` to `fire` (with 2 live instance(s), 1 corpse(s), 1 other definition(s)' removes / blocked_by).
-?? ⚠️ These still name status `burn` as text and were left as written: `a` passive `p1`.
+?? ⚠️ 1 stored formula line(s) still name status `burn` and were left as written:
+?? - `a` passive `p1` line 1: `status_apply(self, 'burn', 1)`
 !assert "status_has('a', 'fire') and status_has('oarm', 'fire') and not status_has('a', 'burn')"
 !assert "status_get('a', 'fire', 'level') == 2"
 !assert "corpse_status_has('b', 'fire') and not corpse_status_has('b', 'burn')"
@@ -22550,7 +22555,8 @@ SCENARIO 767 — Renames (status, zone, table, macro) and copies
 !zone set z1 dmg 3
 !zone hook add z1 on_enter "entity[self].hp = entity[self].hp - zone_get('z1', 'dmg')"
 !zone rename z1 z2
-?? ⚠️ These still name zone `z1` as text and were left as written: zone `z2` hook `on_enter`.
+?? ⚠️ 1 stored formula line(s) still name zone `z1` and were left as written:
+?? - zone `z2` hook `on_enter` line 1:
 !assert "zone_get('z2', 'dmg') == 3"
 !table def loot "a:1, b:1"
 !table rename loot spoils
@@ -22559,7 +22565,8 @@ SCENARIO 767 — Renames (status, zone, table, macro) and copies
 !macro set m "ent hp a 5"
 !macro set caller "macro run m"
 !macro rename m m2
-?? ⚠️ These still name macro `m` as text and were left as written: macro `caller`.
+?? ⚠️ 1 stored formula line(s) still name macro `m` and were left as written:
+?? - macro `caller` line 1: `macro run m`
 !macro copy m2 m3
 !macro list
 ?? `caller`, `m2`, `m3`
@@ -58753,3 +58760,326 @@ player bob, and the host in the channel bound to red's view, read
 `Ace`, is masked the same way. The `pick` action's answer stays
 readable to everyone. The masked label is kept with the snapshot, so a
 restart reads the same.
+
+SCENARIO 1489 — The formula index reads every slot kind (!search)
+----------------------------------------------------------------------
+!match new fx fx 10 10
+!match use fx
+!ent add hero Hero 20 2 2 10 team=blue
+!ent add ogre Ogre 30 5 5 5 team=red footprint_w=2 footprint_h=2
+!ent add rat Rat 3 9 9 1 team=red
+!part add ogre oarm arm 10 10
+!func def f1 who "say('mk_func')"
+!gpassive add g1 on_turn_start "say('mk_gpassive')"
+!team passive add red t1 on_turn_start "say('mk_tpassive')"
+!passive add hero p1 on_turn_start "say('mk_passive')"
+!passive add oarm pa on_turn_start "say('mk_part')"
+!ent set_var hero actions.zap.target none
+!ent set_var hero actions.zap.body "say('mk_action')"
+!ent set_var hero equipped.ring.passives.r1.when on_turn_end
+!ent set_var hero equipped.ring.passives.r1.formula "say('mk_item')"
+!ent set_var hero bag.amulet.passives.a1.when on_turn_end
+!ent set_var hero bag.amulet.passives.a1.formula "say('mk_bag')"
+!ent set_var hero modifiers.m1.stat str
+!ent set_var hero modifiers.m1.op add
+!ent set_var hero modifiers.m1.value "len('mk_modifier')"
+!ent set_var ogre slots.deck.capacity 1
+!ent set_var ogre slots.deck.condition "'mk_seat' != ''"
+!ent set_var ogre __death_condition "entity[self].hp <= 0 and 'mk_death' != ''"
+!schedule round 2 "say('mk_sched')"
+!watch add w1 "'mk_wcond' == ''" "say('mk_weffect')"
+!status def burn
+!status tick burn "say('mk_tick')"
+!status hook burn on_added "say('mk_shook')"
+!tile hook add 3 3 on_enter "say('mk_tile')"
+!zone new z1
+!zone add z1 7 7
+!zone hook add z1 on_enter "say('mk_zone')"
+!zone def new trap
+!zone def hook trap on_enter "say('mk_zdef')"
+!macro set m1 "eval \"say('mk_macro')\""
+!alias def sayit "eval say('mk_alias')"
+!table def t1 "mk_table:1, plain:1"
+!passive add rat pr on_turn_start "say('mk_corpse')"
+!ent kill rat
+!search mk_
+?? 🔎 `mk_` in match `fx`: 23 hit(s)
+?? - function `f1` line 1: `say('mk_func')`
+?? - global passive `g1` line 1:
+?? - team `red` passive `t1` line 1:
+?? - `hero` passive `p1` line 1:
+?? - `oarm` passive `pa` line 1:
+?? - `hero` action `actions.zap` line 1:
+?? - `hero` passive `r1` (`equipped.ring`) line 1:
+?? - `hero` passive `a1` (`bag.amulet`) line 1:
+?? - `hero` modifier `modifiers.m1` value line 1:
+?? - `ogre` seat `deck` condition line 1:
+?? - `ogre` `__death_condition` line 1:
+?? - schedule `
+?? - watcher `w1` condition line 1:
+?? - watcher `w1` effect line 1:
+?? - status `burn` tick line 1:
+?? - status `burn` on_added hook line 1:
+?? - tile (3,3) hook `on_enter` line 1:
+?? - zone `z1` hook `on_enter` line 1:
+?? - zone definition `trap` hook `on_enter` line 1:
+?? - macro `m1` line 1:
+?? - alias `sayit` line 1:
+?? - table `t1` line 1:
+?? - corpse `rat` passive `pr` line 1:
+!search MK_FUNC
+?? 0 hit(s)
+!search MK_FUNC i
+?? function `f1` line 1
+!template save hero herotpl
+!prefab save camp 1 1 4 4
+!system func def default sysf who "say('mk_system')"
+!search mk_system system
+?? - system `default` function `sysf` line 1: `say('mk_system')`
+!search mk_item templates
+?? - template `herotpl` passive `r1` (`equipped.ring`) line 1:
+!search mk_tile prefabs
+?? - prefab `camp` tile (2,2) hook `on_enter` line 1:
+!search mk_ limit=3
+?? (+20 more)
+Expected: one formula, command or table text in each kind of place the
+match stores one: a `!func`, a global, team, unit and body-part passive,
+a unit action, held passives in an equipped item and in a bag (outside
+the passive_sources roots), a modifier record's value, the 2×2 ogre's
+seat condition and per-unit death condition, a round schedule, a
+watcher's condition and effect, a status definition's tick and hook, a
+tile's, a zone's and a zone definition's hooks, a macro, an alias, a
+named table and a corpse's passive. `!search mk_` finds each once (23
+hits: the watcher's condition and effect and the status's tick and hook
+are separate slots), with the slot's label. A text search is case-sensitive unless
+`i` follows. `system`, `templates` and `prefabs` widen the search to the
+system's library (an administrator), the saved template and the prefab.
+`limit=` caps a section and counts the rest.
+
+SCENARIO 1490 — !search by call, var and name: followed and unfollowed references
+----------------------------------------------------------------------
+!match new fq fq 10 10
+!match use fq
+!ent add hero Hero 20 2 2 10 team=blue
+!ent add ogre Ogre 30 5 5 5 team=red footprint_w=2 footprint_h=2
+!status def burn
+!status def scorch
+!func def ignite who,which='burn' "status_apply(who, which)"
+!func def light who "ignite(who, 'scorch')"
+!func def relay who,s "ignite(who, s)"
+!passive add hero p1 on_turn_start "status_apply(self, 'burn')"
+!passive add hero p2 on_turn_start "x = 'burn' if entity[self].hp > 3 else 'scorch'\nstatus_apply(self, x)"
+!passive add hero p3 on_turn_start "for s in each(['scorch', 'burn']):\n    status_remove(self, s)"
+!passive add hero p4 on_turn_start "relay(self, 'scorch')"
+!passive add ogre p5 on_turn_start "status_apply(self, entity[self].element)"
+!ent set_var ogre element burn
+!ent set_var ogre actions.smash.target entity
+!ent set_var ogre actions.smash.body "deal_damage(target, entity[self].str)\nentity[self].rage += 1\nvar_add(target, 'bruises', 1)"
+!ent set_var hero items.tonic.amount 2
+!passive add hero p6 on_turn_end "item_consume(self, 'items.tonic')\nentity[ogre].str = entity[ogre].str + var_get(self, 'items.tonic.amount', 0)"
+!macro set m1 "ent status hero apply burn"
+!search name:status:burn
+?? 🔎 status `burn` in match `fq`: 5 hit(s)
+?? - `hero` passive `p1` line 1: `status_apply(self, 'burn')`
+?? - `hero` passive `p2` line 1: `x = 'burn' if entity[self].hp > 3 else 'scorch'` (through a local)
+?? - `hero` passive `p3` line 1: `for s in each(['scorch', 'burn']):` (through a local)
+?? - function `ignite` default of `which`: `which='burn'` (a parameter default)
+?? - macro `m1` line 1: `ent status hero apply burn` (uncertain: command text)
+?? **Possible matches in data (1):**
+?? - `ogre` var `element`
+?? **References the index can't follow (1):**
+?? - `ogre` passive `p5` line 1: `status_apply(self, entity[self].element)` — read from data
+!search name:status:scorch
+?? - function `light` line 1: `ignite(who, 'scorch')` (through a function's parameter)
+?? - `hero` passive `p4` line 1: `relay(self, 'scorch')` (through a function's parameter)
+?? - `hero` passive `p2` line 1:
+?? - `hero` passive `p3` line 1:
+!search call:ignite
+?? 🔎 calls of `ignite` in match `fq`: 2 hit(s)
+?? - function `light` line 1: `ignite(who, 'scorch')`
+?? - function `relay` line 1: `ignite(who, s)`
+?? 0 references the index can't follow.
+!search var:str
+?? 🔎 var `str` in match `fq`: 2 hit(s)
+?? - `ogre` action `actions.smash` line 1: `deal_damage(target, entity[self].str)`
+?? - `hero` passive `p6` line 2: `entity[ogre].str = entity[ogre].str + var_get(self, 'items.tonic.amount', 0)` (writes)
+!search var:str@ogre
+?? 🔎 var `str` of `ogre` in match `fq`: 2 hit(s)
+?? `deal_damage(target, entity[self].str)` (uncertain)
+!search var:items.tonic
+?? 🔎 var `items.tonic` in match `fq`: 2 hit(s)
+?? (writes)
+!search name:bogus:x
+?? ❌ `name:` takes a kind and a name
+!as player alice
+!search burn
+?? ❌
+!as host
+!host add bob
+!as player bob
+!search burn system
+?? ❌ `system` and `server` searches need a server administrator
+!search burn
+?? hit(s)
+!as host
+!match bind pov=blue
+!search burn
+?? ❌ `!search` prints formula text and unit ids, and this channel shows team `blue`'s view
+!match unbind
+!match use fq
+!search burn nope
+?? ❌ Unexpected `nope`
+Expected: HARNESS-ALLOWS-ERRORS. `name:status:burn` finds the literal,
+the name a local holds (`x`, assigned only literals), a loop over a list
+of literals, the default of `ignite`'s `which` parameter, which reaches a
+status position, and the macro's text as an uncertain mention. The 2×2
+ogre's `element` var holding `burn` is a possible match in data, and its
+passive applying `entity[self].element` is listed as a reference the
+index can't follow. `scorch` reaches status positions through `!func`
+parameters: `light` hands it to `ignite`, and `p4` hands it to `relay`,
+which hands its parameter on to `ignite`. `call:` lists the calls,
+`var:` the reads and writes of a var path (`@<unit>` narrows to one
+unit's literal id or a token), the var functions' path arguments
+included. Players are refused, a non-administrator host can't widen to
+`system`, and a channel showing a team's view refuses it.
+
+SCENARIO 1491 — Deleting a library entry stored formulas still use
+----------------------------------------------------------------------
+!match new fd fd 10 10
+!match use fd
+!ent add hero Hero 20 2 2 10 team=blue
+!ent add ogre Ogre 30 5 5 5 team=red footprint_w=2 footprint_h=2
+!status def burn
+!func def ignite who "status_apply(who, 'burn')"
+!func def light who "ignite(who)"
+!passive add ogre p1 on_turn_start "light(self)"
+!passive add hero p0 on_turn_start "status_apply(self, 'burn')"
+!table def gems "ruby:1, opal:1"
+!table def loot "gold:2, @gems"
+!macro set m2 "ent hp hero 5"
+!macro set m1 "macro run m2"
+!watch add w1 "entity[hero].hp < 5" "say('low')"
+!passive add ogre p2 on_turn_end "watcher_enable('w1', False)"
+!tile def new lava
+!zone def new trap
+!passive add ogre p3 on_turn_end "tile_place('lava', 1, 1)\nzone_place('trap', 9, 9)"
+!func remove ignite
+?? ❌ function `ignite` is still used by 1 stored formula(s)
+?? - function `light` line 1: `ignite(who)`
+?? `!func remove ignite confirm` deletes it anyway.
+!func remove ignite confirm
+?? Deleted formula function `ignite`.
+!status remove burn
+?? ❌ status `burn` is still used by 1 stored formula(s)
+?? - `hero` passive `p0` line 1: `status_apply(self, 'burn')`
+!status remove burn confirm
+?? Removed status definition `burn`.
+!table remove gems
+?? ❌ table `gems` is still used by 1 stored formula(s)
+?? - table `loot` line 1: `gold:2, @gems`
+!table remove loot
+?? Removed table `loot`.
+!table remove gems
+?? Removed table `gems`.
+!macro remove m2
+?? ❌ macro `m2` is still used by 1 stored formula(s)
+?? - macro `m1` line 1: `macro run m2`
+!macro remove m2 confirm
+?? Removed macro `m2`.
+!watch remove w1
+?? ❌ watcher `w1` is still used by 1 stored formula(s)
+?? - `ogre` passive `p2` line 1: `watcher_enable('w1', False)`
+!watch remove w1 confirm
+!tile def remove lava
+?? ❌ tile template `lava` is still used by 1 stored formula(s)
+?? - `ogre` passive `p3` line 1: `tile_place('lava', 1, 1)`
+!zone def remove trap
+?? ❌ zone definition `trap` is still used by 1 stored formula(s)
+!zone def remove trap confirm
+?? Deleted zone definition `trap`.
+!func remove light nope
+?? ❌ Unexpected `nope`
+!passive add hero p4 on_turn_start "summon_template('orcy', 1, 1)\nstamp_prefab('spot', 3, 3)"
+!ent add orc Orc 5 8 1 1
+!template save orc orcy
+!prefab save spot 1 1 2 2
+!template remove orcy
+?? ❌ template `orcy` is still used by 2 stored formula(s)
+?? - match `fd` `hero` passive `p4` line 1:
+?? - prefab `spot` unit `hero` passive `p4` line 1:
+?? `!template remove orcy confirm` deletes it anyway.
+!prefab remove spot
+?? ❌ prefab `spot` is still used by 1 stored formula(s)
+!prefab remove spot confirm
+?? Deleted prefab `spot`
+!system func def default sysf who "say('hi')"
+!system status def default sysburn
+!system status tick default sysburn "sysf(self)"
+!match new fd2 fd2 5 5
+!match use fd2
+!ent add hero2 H2 10 1 1 1
+!passive add hero2 x on_turn_start "sysf(self)"
+!system func remove default sysf
+?? ❌ function `sysf` is still used by 1 stored formula(s)
+?? - status `sysburn` tick line 1: `sysf(self)`
+?? Match(es) `fd2` use their own copy of it, which they keep until `!match sync`.
+?? `!system func remove default sysf confirm` deletes it anyway.
+!system func remove default sysf confirm
+?? Deleted formula function `sysf` from system `default`
+Expected: HARNESS-ALLOWS-ERRORS. Each library delete first asks the
+formula index who still uses the entry. `ignite` is called by `light`
+(which the 2×2 ogre's passive calls), so `!func remove ignite` is
+refused naming the caller, and `confirm` deletes it. The same holds for
+a status definition, a table another table's `@` entry rolls, a macro
+another macro runs (`macro run m2`), a watcher a formula switches, a
+tile template and a zone definition a formula places. A table no longer
+named goes without asking. A server template and a prefab are checked
+across the whole server: the hero's passive summons `orcy` and stamps
+`spot`, and the prefab saved over the hero's cell carries a copy of that
+passive, so it names `orcy` too. A system's delete judges the system's own formulas (its status
+tick calls `sysf`) and names the matches whose own copy still uses it,
+since they keep that copy until `!match sync`. ignite's own caller
+deleted, `burn` still has one direct user, the hero's passive.
+
+SCENARIO 1492 — Rename notes come from the formula index
+----------------------------------------------------------------------
+!match new fr fr 10 10
+!match use fr
+!ent add hero Hero 20 2 2 10 team=blue
+!ent add ogre Ogre 30 5 5 5 team=red footprint_w=2 footprint_h=2
+!status def burn
+!func def ignite who,which "status_apply(who, which)"
+!passive add ogre p1 on_turn_start "x = 'burn' if entity[self].hp > 9 else 'none'\nstatus_apply(self, x)"
+!passive add ogre p2 on_turn_end "ignite(self, 'burn')"
+!passive add hero p3 on_turn_start "status_apply(self, entity[self].element)"
+!passive add hero p4 on_turn_start "say('burn the ships')"
+!status rename burn fire
+?? ⚠️ 2 stored formula line(s) still name status `burn` and were left as written:
+?? - `ogre` passive `p1` line 1: `x = 'burn' if entity[self].hp > 9 else 'none'` (through a local)
+?? - `ogre` passive `p2` line 1: `ignite(self, 'burn')` (through a function's parameter)
+?? ⚠️ 1 reference(s) the formula index can't follow may name status `burn` too (`!search name:status:burn`).
+?! p4
+!table def gems "ruby:1"
+!table def loot "gold:2, @gems"
+!table rename gems jewels
+?? ⚠️ 1 stored formula line(s) still name table `gems` and were left as written:
+?? - table `loot` line 1: `gold:2, @gems`
+!zone new z1
+!zone add z1 8 8
+!passive add hero p5 on_turn_end "zone_set('z1', 'armed', True)"
+!zone rename z1 z2
+?? - `hero` passive `p5` line 1: `zone_set('z1', 'armed', True)`
+!system status def default sb
+!system func def default sysf who "status_apply(who, 'sb')"
+!system status rename default sb sb2
+?? ⚠️ 1 stored formula line(s) still name status `sb` and were left as written:
+?? - function `sysf` line 1: `status_apply(who, 'sb')`
+Expected: a rename's note lists the stored formulas that still name the
+old name, found by the formula index: the 2×2 ogre's passive through a
+local assigned `'burn'`, and its call of `ignite`, whose `which`
+parameter reaches a status position. The hero's passive applying a name
+read from a var is counted as a reference the index can't follow, and
+its `say('burn the ships')` text isn't a status position, so it isn't
+listed. A table's `@gems` entry, a zone name in a passive and a system
+function's status name in a system rename are listed the same way. The
+formulas are left as written.
