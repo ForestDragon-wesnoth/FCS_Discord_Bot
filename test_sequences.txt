@@ -22535,8 +22535,8 @@ SCENARIO 767 — Renames (status, zone, table, macro) and copies
 !ent kill b
 !status rename burn fire
 ?? Renamed status `burn` to `fire` (with 2 live instance(s), 1 corpse(s), 1 other definition(s)' removes / blocked_by).
-?? ⚠️ 1 stored formula line(s) still name status `burn` and were left as written:
-?? - `a` passive `p1` line 1: `status_apply(self, 'burn', 1)`
+?? 🔁 Rewrote 1 stored formula(s) naming status `burn`:
+?? - `a` passive `p1` line 1: `status_apply(self, 'fire', 1)`
 !assert "status_has('a', 'fire') and status_has('oarm', 'fire') and not status_has('a', 'burn')"
 !assert "status_get('a', 'fire', 'level') == 2"
 !assert "corpse_status_has('b', 'fire') and not corpse_status_has('b', 'burn')"
@@ -22555,7 +22555,7 @@ SCENARIO 767 — Renames (status, zone, table, macro) and copies
 !zone set z1 dmg 3
 !zone hook add z1 on_enter "entity[self].hp = entity[self].hp - zone_get('z1', 'dmg')"
 !zone rename z1 z2
-?? ⚠️ 1 stored formula line(s) still name zone `z1` and were left as written:
+?? 🔁 Rewrote 1 stored formula(s) naming zone `z1`:
 ?? - zone `z2` hook `on_enter` line 1:
 !assert "zone_get('z2', 'dmg') == 3"
 !table def loot "a:1, b:1"
@@ -22565,8 +22565,8 @@ SCENARIO 767 — Renames (status, zone, table, macro) and copies
 !macro set m "ent hp a 5"
 !macro set caller "macro run m"
 !macro rename m m2
-?? ⚠️ 1 stored formula line(s) still name macro `m` and were left as written:
-?? - macro `caller` line 1: `macro run m`
+?? 🔁 Rewrote 1 stored formula(s) naming macro `m`:
+?? - macro `caller` line 1: `macro run m2`
 !macro copy m2 m3
 !macro list
 ?? `caller`, `m2`, `m3`
@@ -22586,9 +22586,9 @@ Expected: HARNESS-ALLOWS-ERRORS. `!status rename` moves the definition,
 the live instances on a unit and on the 2×2 ogre's arm part, the corpse's
 status, the other definition's `removes`, and the resistance and immunity
 vars (the corpse's here, back on b after the revive). The passive that
-names `burn` in its formula is listed and left as written. Zones, tables
-and macros rename the same way, listing what still names the old one
-(the zone's own hook, the `caller` macro). `copy` makes a variant of a
+names `burn` in its formula is rewritten to `fire`. Zones, tables and
+macros rename the same way, rewriting what names the old one (the zone's
+own hook, the `caller` macro's `macro run m`). `copy` makes a variant of a
 status definition, a macro or a tile template, and `!passive copy` gives
 another unit the same passive, under a new id when the old one is taken.
 
@@ -59041,7 +59041,7 @@ tick calls `sysf`) and names the matches whose own copy still uses it,
 since they keep that copy until `!match sync`. ignite's own caller
 deleted, `burn` still has one direct user, the hero's passive.
 
-SCENARIO 1492 — Rename notes come from the formula index
+SCENARIO 1492 — Renames rewrite the formulas that name the old name
 ----------------------------------------------------------------------
 !match new fr fr 10 10
 !match use fr
@@ -59053,33 +59053,331 @@ SCENARIO 1492 — Rename notes come from the formula index
 !passive add ogre p2 on_turn_end "ignite(self, 'burn')"
 !passive add hero p3 on_turn_start "status_apply(self, entity[self].element)"
 !passive add hero p4 on_turn_start "say('burn the ships')"
+!ent set_var hero element burn
 !status rename burn fire
-?? ⚠️ 2 stored formula line(s) still name status `burn` and were left as written:
-?? - `ogre` passive `p1` line 1: `x = 'burn' if entity[self].hp > 9 else 'none'` (through a local)
-?? - `ogre` passive `p2` line 1: `ignite(self, 'burn')` (through a function's parameter)
-?? ⚠️ 1 reference(s) the formula index can't follow may name status `burn` too (`!search name:status:burn`).
+?? 🔁 Rewrote 2 stored formula(s) naming status `burn`:
+?? - `ogre` passive `p1` line 1: `x = 'fire' if entity[self].hp > 9 else 'none'`
+?? - `ogre` passive `p2` line 1: `ignite(self, 'fire')`
+?? ⚠️ Possible matches in data, left as written (1):
+?? - `hero` var `element`
+?? ⚠️ 1 reference(s) the formula index can't follow may name `burn`
 ?! p4
+!passive list ogre
+?? x = 'fire' if entity[self].hp > 9 else 'none'
+!eval "entity[hero].element"
+?? burn
 !table def gems "ruby:1"
 !table def loot "gold:2, @gems"
 !table rename gems jewels
-?? ⚠️ 1 stored formula line(s) still name table `gems` and were left as written:
-?? - table `loot` line 1: `gold:2, @gems`
+?? - table `loot` line 1: `gold:2, @jewels`
+!table show loot
+?? @jewels
 !zone new z1
 !zone add z1 8 8
 !passive add hero p5 on_turn_end "zone_set('z1', 'armed', True)"
 !zone rename z1 z2
-?? - `hero` passive `p5` line 1: `zone_set('z1', 'armed', True)`
+?? - `hero` passive `p5` line 1: `zone_set('z2', 'armed', True)`
 !system status def default sb
 !system func def default sysf who "status_apply(who, 'sb')"
 !system status rename default sb sb2
-?? ⚠️ 1 stored formula line(s) still name status `sb` and were left as written:
-?? - function `sysf` line 1: `status_apply(who, 'sb')`
-Expected: a rename's note lists the stored formulas that still name the
-old name, found by the formula index: the 2×2 ogre's passive through a
-local assigned `'burn'`, and its call of `ignite`, whose `which`
-parameter reaches a status position. The hero's passive applying a name
-read from a var is counted as a reference the index can't follow, and
-its `say('burn the ships')` text isn't a status position, so it isn't
-listed. A table's `@gems` entry, a zone name in a passive and a system
-function's status name in a system rename are listed the same way. The
-formulas are left as written.
+?? 🔁 Rewrote 1 stored formula(s) naming status `sb`:
+?? - function `sysf` line 1: `status_apply(who, 'sb2')`
+!system func info default sysf
+?? status_apply(who, 'sb2')
+Expected: a rename rewrites the stored formulas that name the old name,
+found by the formula index, and lists what it rewrote: the 2×2 ogre's
+passive through a local assigned `'burn'` (the literal itself is
+rewritten, quotes kept), and its call of `ignite`, whose `which`
+parameter reaches a status position. The hero's `element` var holding
+`burn` is data: listed as a possible match and left alone. The hero's
+passive applying a name read from that var is counted as a reference the
+index can't follow, and its `say('burn the ships')` isn't a status
+position, so it is neither rewritten nor listed. A table's `@gems` entry,
+a zone name in a passive and a system function's status name in a system
+rename are rewritten the same way.
+
+SCENARIO 1493 — `!func rename` rewrites the calls, and a rename round trip restores the text
+----------------------------------------------------------------------------------------------
+!match new fn fn 10 10
+!match use fn
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2
+!func def twice x "x * 2"
+!func def fact n "1 if n <= 1 else n * fact(n - 1)"
+!func def quad x "twice(twice(x))"
+!passive add ogre p1 on_turn_start "entity[self].tally = sum(map_with([1, 2], 'twice'))"
+!macro set dbl "eval twice(3)"
+!func rename twice double
+?? Renamed formula function `twice` to `double`.
+?? 🔁 Rewrote 3 stored formula(s) naming function `twice`:
+?? - function `quad` line 1: `double(double(x))`
+?? - `ogre` passive `p1` line 1: `entity[self].tally = sum(map_with([1, 2], 'double'))`
+?? - macro `dbl` line 1: `eval double(3)`
+!eval quad(2)
+?? = `8`
+!macro show dbl
+?? eval double(3)
+!func rename fact factorial
+?? - function `factorial` line 1: `1 if n <= 1 else n * factorial(n - 1)`
+!eval factorial(4)
+?? = `24`
+!undo command 1
+!func list
+?? `fact(n)` → 1 if n <= 1 else n * fact(n - 1)
+!eval fact(4)
+?? = `24`
+!func rename quad double
+?? ❌ A formula function `double` already exists.
+!func rename quad sum
+?? ❌ 'sum' is a built-in formula function and cannot be redefined.
+!status def burn
+!passive add ogre p6 on_turn_start "status_apply(self, \"burn\")\nsay('burn')"
+!status rename burn brûlé
+?? - `ogre` passive `p6` line 1: `status_apply(self, "brûlé")`
+?? ⚠️ Left as written (1): `burn` outside a known position, or text the rename couldn't edit:
+?? - `ogre` passive `p6` line 2: `say('burn')` (uncertain) — quoted text
+!status rename brûlé burn
+?? - `ogre` passive `p6` line 1: `status_apply(self, "burn")`
+!passive list ogre
+?? `p6` (on_turn_start): `status_apply(self, "burn")
+?? say('burn')`
+!ent set_var ogre gear.axe.actions.swing.target entity
+!ent set_var ogre gear.axe.actions.swing.body "status_apply(target, 'burn')"
+!template save ogre axe path=gear.axe
+!template give axe ogre bag.axe
+!status rename burn fire
+?? - `ogre` action `bag.axe.actions.swing` line 1: `status_apply(target, 'fire')`
+?? ⚠️ Server templates / prefabs naming `burn`, left as written (`templates=yes` rewrites those you may edit):
+?? - template `axe`: 1 formula(s)
+!template refs ogre
+?? - `bag.axe` ← `axe`: changed `actions.swing.body`
+!undo command 1
+!template refs ogre
+?? - `bag.axe` ← `axe` (unchanged)
+!status rename burn fire templates=yes
+?? 🔁 Rewrote server templates / prefabs (the old versions are in the trash):
+?? - template `axe`: 1 formula(s)
+!template show axe
+?? status_apply(target, 'fire')
+!template trash axe
+?? axe
+Expected: `!func rename twice double` renames the function and rewrites
+every stored formula calling it: `quad`'s two calls, the 2×2 ogre's
+passive handing the name to map_with as text (the quotes kept) and the
+macro's `eval` line; `quad(2)` still reads 8. A recursive function's call
+of itself follows the rename (`factorial(n - 1)`), and `!undo command 1`
+puts the function and its text back. A rename onto a function that
+exists or onto a built-in is refused. A status renamed to `brûlé` and
+back leaves the passive's text as it was: the double-quoted literal is
+rewritten both times, and the `say('burn')` text, which names no status,
+is listed as left as written. An action body inside a partial template's
+container is rewritten through the unit's var writer, so the partial's
+marker records the change, and an undo takes both back; the server
+template `axe` naming the status is listed, and `templates=yes`
+rewrites it, its old version in the trash.
+
+SCENARIO 1494 — `!var rename` moves a var on units, parts and corpses and rewrites the formulas naming it
+-----------------------------------------------------------------------------------------------------------
+!match new vr vr 10 10
+!match use vr
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2 stats.str=7
+!part add ogre oarm arm 10 10
+!ent set_var oarm stats.str 2
+!ent set_var ogre gear.axe.dmg 5
+!template save ogre gear_axe path=gear.axe
+!template give gear_axe ogre bag.axe
+!ent set_var ogre bag.axe.dmg 9
+!ent add elf Elf 5 8 8 2 stats.str=1
+!ent kill elf
+!clamp add ogre stats.str max=20 mode=hard
+!func def strength u "entity[u].stats.str + var_get(u, 'stats.str')"
+!passive add ogre p1 on_turn_start "entity[self].stats.str += 1"
+!passive add ogre p2 on_turn_end "p = 'stats.' + 'str'\nentity[self].seen = var_get(self, p)"
+!macro set showstr "eval entity[ogre].stats.str"
+!var rename stats.str stats.might
+?? Renamed var `stats.str` to `stats.might` on 2 unit(s) and 1 corpse(s).
+?? - `oarm`, `ogre`
+?? 🔁 Rewrote 3 stored formula(s) naming var path `stats.str`:
+?? - function `strength` line 1: `entity[u].stats.might + var_get(u, 'stats.might')`
+?? - `ogre` passive `p1` line 1: `entity[self].stats.might += 1`
+?? - macro `showstr` line 1: `eval entity[ogre].stats.might`
+?? ⚠️ 1 reference(s) the formula index can't follow may name `stats.str`
+!assert "entity[ogre].stats.might == 7 and entity[oarm].stats.might == 2"
+!assert "corpse_var('elf', 'stats.might') == 1"
+!assert "not var_has('ogre', 'stats.str')"
+!eval "strength('ogre')"
+?? = `14`
+!clamp list ogre
+?? - `stats.might`: max=20, mode=hard
+!var rename bag.axe.dmg bag.axe.damage
+!template refs ogre
+?? - `bag.axe` ← `gear_axe`: changed `damage`; removed `dmg`
+!undo command 1
+!template refs ogre
+?? - `bag.axe` ← `gear_axe`: changed `dmg`
+!var rename hp health
+?? ❌ `hp` is the var the `hp_var` rule names: rename it with `!system set <system> hp_var <name>`.
+!var rename name label
+?? ❌ `name` is the unit's display name, not a var.
+!var rename __x y
+?? ❌ `__x` is an engine var (a `__` key); it isn't renamed here.
+!var rename stats stats.inner
+?? ❌ The new path can't be the old one, or inside it, or hold it.
+Expected: `!var rename stats.str stats.might` moves the var on the 2×2
+ogre, its arm and the elf's corpse, silently (the ogre's on_var passives
+don't fire; none here) and in one undo step. The ogre's clamp follows the
+path. Formulas naming the path are rewritten: `entity[u].stats.str` and
+the var_get literal in a function, the passive's `+=`, and the macro's
+`eval` text; the passive building the path from two pieces is counted as
+a reference the index can't follow. The values and the function's result
+read the same under the new name. Renaming a var inside a partial
+template's container is recorded in its marker (the new key changed, the
+old one removed), and an undo puts the marker back. The hp var (renamed
+with its rule), the display name, a `__` key and a path inside the old
+one are refused.
+
+SCENARIO 1495 — `!var rename` and the system, var_name_collision and saved templates
+--------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+!system new vs
+!match new vs vs 10 10 vs
+!match use vs
+!defvar add stats.str 1
+!system set vs private_vars stats.str
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2 stats.str=7
+!ent add gob Gob 5 6 6 3 stats.str=4 stats.might=1
+!template save ogre ogretpl
+!system set vs var_name_collision refuse
+!var rename stats.str stats.might
+?? ❌ `gob` already has a var `stats.might`: moving its `stats.str` there would overwrite it (var_name_collision is refuse). Nothing was renamed.
+!assert "entity[ogre].stats.str == 7"
+!system set vs var_name_collision existing
+!var rename stats.str stats.might
+?? `gob`: kept its existing `stats.might`; `stats.str` stays.
+?? ⚠️ System `vs` still names `stats.str` in `default_entity_vars`, `private_vars` (add `system` to rename it there).
+?? ⚠️ Server templates / prefabs whose saved units hold `stats.str`, left as saved (a spawn brings the old name; re-save them from a renamed unit):
+?? - template `ogretpl`
+!assert "entity[gob].stats.str == 4 and entity[gob].stats.might == 1"
+!assert "entity[ogre].stats.might == 7"
+!undo command 1
+!var rename stats.str stats.power system
+?? 🔁 System `vs`: renamed in `default_entity_vars`, `private_vars`.
+!defvar list
+?? - `stats.power` = 1
+!eval "rule_get('private_vars')"
+?? stats.power
+!ent add imp Imp 5 9 9 1
+!assert "entity[imp].stats.power == 1"
+Expected: under var_name_collision refuse, a unit already holding the new
+path refuses the whole rename, naming it, and nothing moves. Under
+existing, that unit keeps its own `stats.might` and its `stats.str`
+stays; the 2×2 ogre's moves. Without `system`, the reply names the system
+lists still naming the old path (the default var and private_vars: a
+renamed private var is no longer private until they follow) and the
+saved template whose unit holds it. With `system`, the default var and
+the private_vars entry follow, so a new unit gets `stats.power`.
+
+SCENARIO 1496 — `!search <text> replace=<new>` previews, then rewrites with `confirm`
+--------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+!match new rp rp 10 10
+!match use rp
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2 stats.str=7
+!func def strength u "entity[u].stats.str * 2"
+!passive add ogre p1 on_turn_start "entity[self].stats.str += 1"
+!passive add ogre p2 on_turn_end "entity[self].seen = entity[self].stats.str"
+!template save ogre ogretpl
+!match new rq rq 6 6
+!match use rq
+!func def boost u "entity[u].stats.str + 1"
+!match use rp
+!search "stats.str" replace=stats.might
+?? 🔎 Would replace `stats.str` with `stats.might` in 3 stored text(s):
+?? - function `strength` line 1: `entity[u].stats.str * 2` → `entity[u].stats.might * 2`
+?? Run the same command with `confirm` to apply it.
+!eval "strength('ogre')"
+?? = `14`
+!search "stats.str" replace=stats.might templates server
+?? - match `rq` function `boost` line 1: `entity[u].stats.str + 1` → `entity[u].stats.might + 1`
+?? Server templates / prefabs:
+?? - template `ogretpl` passive `p1` line 1: `entity[self].stats.str += 1` → `entity[self].stats.might += 1`
+!search "stats.str" replace=stats.might templates server confirm
+?? 🔁 Replaced `stats.str` with `stats.might` in 4 stored text(s) and 1 template(s) / prefab(s):
+?? - template `ogretpl`: 2 formula(s)
+!passive list ogre
+?? `p1` (on_turn_start): `entity[self].stats.might += 1`
+!template trash ogretpl
+?? ogretpl
+!match use rq
+!history list command
+?? !search stats.str replace=stats.might templates server confirm
+!undo command 1
+!func list
+?? `boost(u)` → entity[u].stats.str + 1
+!match use rp
+!undo command 1
+!func list
+?? `strength(u)` → entity[u].stats.str * 2
+!search "* 2" replace="* ("
+?? ⚠️ Left as written (1):
+?? - function `strength` line 1: `entity[u].stats.str * 2` — the replacement wouldn't parse
+!search call:strength replace=x
+?? ❌ `replace=` takes plain text: a name is renamed with its own command, which also renames the thing itself (`!func rename`, `!status rename`, `!var rename`, `!zone rename`, ...).
+!search stats i replace=x
+?? ❌ `replace=` matches the text exactly: drop `i`.
+!search stats confirm
+?? ❌ `confirm` applies a `replace=`.
+!search stats replace=stats
+?? ❌ `stats` would be replaced by itself.
+Expected: without `confirm` the replace only shows each stored text it
+would change, before and after, and changes nothing (`strength` still
+reads the old var). With `templates server` it also shows the other
+match's function and the server template's passive lines. With `confirm`
+it rewrites them: the channel's match, the other match `rq`, and the
+template `ogretpl` (its old version goes to the trash). Each match gets
+its own undo step, and undoing one leaves the other as it is. A
+replacement that would break a formula is left as written and named.
+`replace=` refuses a `call:` query (renames do that), `i`, `confirm`
+alone and a replacement equal to the text.
+
+SCENARIO 1497 — `replace=` in a child system and a prefab's carried tile template
+-----------------------------------------------------------------------------------
+!system new base
+!system new kid parent=base
+!system func def base sysf u "entity[u].stats.str"
+!system set base death_condition "entity[self].stats.str <= 0 and entity[self].hp <= 0"
+!match new ps ps 10 10 kid
+!match use ps
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2 stats.str=7
+!tile def new lava
+!tile def hook lava on_enter "entity[self].stats.str -= 1"
+!tile place lava 6 6
+!prefab save camp 5 5 7 7
+!search "stats.str" replace=stats.might system prefabs
+?? - system `kid` rule `death_condition` line 1: `entity[self].stats.str <= 0 and entity[self].hp <= 0` → `entity[self].stats.might <= 0 and entity[self].hp <= 0`
+?? Server templates / prefabs:
+?? - prefab `camp` tile template `lava` hook `on_enter` line 1: `entity[self].stats.str -= 1` → `entity[self].stats.might -= 1`
+!search "stats.str" replace=stats.might system prefabs confirm
+?? 🔁 Replaced `stats.str` with `stats.might` in 4 stored text(s) and 1 template(s) / prefab(s):
+?? - prefab `camp`: 1 formula(s)
+!system func info kid sysf
+?? entity[u].stats.might
+!system func info base sysf
+?? entity[u].stats.str
+!eval "rule_get('death_condition')"
+?? stats.might
+!search "stats.str" prefabs
+?! prefab `camp`
+!system undo
+?? - system `kid`: rules death_condition; functions sysf
+!system func info kid sysf
+?? (inherited)
+!eval "rule_get('death_condition')"
+?? stats.str
+Expected: a replace with `system prefabs` changes the match's own copies,
+the channel's system `kid` and the server prefab `camp`. The function and
+death condition `kid` inherits from `base` become `kid`'s own entries,
+rewritten, while `base` keeps its text, and the match's rules follow at
+once. The prefab's carried `lava` template hook is rewritten too (the old
+version goes to the trash), so a search no longer finds it there. `!system
+undo` takes the system's part back: `kid` inherits `sysf` again and the
+match's death condition reads the old text.

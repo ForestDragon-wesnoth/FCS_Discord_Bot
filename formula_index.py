@@ -391,6 +391,8 @@ def _status_level_formulas(sdef: Any) -> List[Tuple[str, str, str]]:
 # The slot registry
 # ---------------------------------------------------------------------------
 
+Setter = Callable[[Tuple[str, ...], str], Any]
+
 
 class Slot(NamedTuple):
     """One stored formula (or command / table text). `mode`: eval (an
@@ -398,8 +400,10 @@ class Slot(NamedTuple):
     expansions, a `cmd()` text) or table (a named table's text). `lint`
     False for text found only because its key reads like a formula field
     (a GM's own data under `condition`, `body`, ...): searched, never
-    linted. `func_params`: a `!func`'s parameters (for following names
-    through them, §4.5)."""
+    linted. `func_params` / `func_name`: a `!func`'s parameters and name
+    (for following names through them, §4.5). `write(text)` stores new
+    text through the owner's own write path (§9.2 of the design); None
+    where nothing may be rewritten."""
     where: str
     text: Any
     mode: str
@@ -408,11 +412,31 @@ class Slot(NamedTuple):
     lint: bool = True
     func_params: Tuple[str, ...] = ()
     func_name: str = ""
+    write: Optional[Callable[[str], Any]] = None
 
 
 def _slot(t: Tuple, **kw: Any) -> Slot:
     """A Slot from one of the older generators' 5-tuples."""
     return Slot(t[0], t[1], t[2], t[3], t[4], **kw)
+
+
+def _w(setter: Optional[Setter], path: Tuple[str, ...]
+       ) -> Optional[Callable[[str], Any]]:
+    """A slot's writer: `setter` bound to the text's path."""
+    if setter is None:
+        return None
+    return lambda text, _p=path: setter(_p, text)
+
+
+def set_in(node: Any, path: Tuple[str, ...], value: Any) -> None:
+    """Set `value` at `path` inside nested dicts / lists."""
+    for seg in path[:-1]:
+        node = node[int(seg)] if isinstance(node, list) else node[seg]
+    last = path[-1]
+    if isinstance(node, list):
+        node[int(last)] = value
+    else:
+        node[last] = value
 
 
 # Keys whose text value is a formula wherever they sit in data the index
@@ -436,6 +460,17 @@ _UNIT_FORMULA_VARS = ("__death_condition", "__done_condition",
                       "__map_vehicle_death_effect", "__mount_death_effect")
 _EFFECT_KEYS = (SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, "effects",
                 "glyph_effects")
+# An action record's text fields: (key, mode, action_mode, label suffix).
+_ACTION_KEYS = (
+    ("body", "exec", True, ""), ("prepare", "exec", True, " prepare"),
+    ("cost", "exec", True, " cost"),
+    ("affects", "eval", False, " affects"),
+    ("target_condition", "eval", False, " target_condition"),
+    ("condition", "eval", True, " condition"),
+    ("before", "exec", True, " before"), ("after", "exec", True, " after"),
+    ("auto_when", "eval", True, " auto_when"),
+    ("cooldown", "eval", False, " cooldown"),
+    ("list_note", "eval", True, " list_note"))
 
 
 def _q(x: Any) -> str:
@@ -452,114 +487,152 @@ def _records(bundle: Any) -> Iterator[Tuple[str, Any]]:
             yield str(i), v
 
 
-def _action_record_slots(label: str, name: str, rec: Any,
-                         container: str, full_path: str) -> Iterator[Slot]:
-    """The slots of one action record found in data (an action of a
-    container the unit's discovery doesn't read, a status's or a zone's
-    action, a template's): through Action.from_dict when it reads as an
-    action, else its text fields as unlinted text."""
-    from action import Action
-    try:
-        act = Action.from_dict(name, rec, container_path=container,
-                               full_path=full_path)
-    except Exception:          # noqa: BLE001 - any malformed record
-        act = None
-    if act is not None:
-        for t in _action_slots(label, act):
-            yield _slot(t)
-        cd = rec.get("cooldown") if isinstance(rec, dict) else None
-        if isinstance(cd, str) and cd.strip():
-            yield Slot(f"{label} cooldown", cd, "eval")
-        note = rec.get("list_note") if isinstance(rec, dict) else None
-        if isinstance(note, str) and note.strip():
-            yield Slot(f"{label} list_note", note, "eval", action_mode=True)
+def _str(v: Any) -> bool:
+    return isinstance(v, str) and bool(v.strip())
+
+
+def action_record_slots(label: str, rec: Any, path: Tuple[str, ...],
+                        setter: Optional[Setter]) -> Iterator[Slot]:
+    """The text fields of one action record (body, prepare, cost, its
+    conditions, a reaction's halves, cooldown, list_note)."""
+    if not isinstance(rec, dict):
         return
-    if isinstance(rec, dict):
-        for key in sorted(rec):
-            if isinstance(rec[key], str) and key in FIELD_MODES:
-                yield Slot(f"{label} {key}" if key != "body" else label,
-                           rec[key], FIELD_MODES[key], lint=False)
+    from formula import program_locals
+    pre = frozenset()
+    if _str(rec.get("prepare")):
+        try:
+            pre = program_locals(rec["prepare"])
+        except Exception:      # noqa: BLE001 - a prepare that doesn't parse
+            pre = frozenset()
+    ok = isinstance(rec.get("body"), str) or "before" in rec \
+        or "after" in rec
+    for key, mode, am, suffix in _ACTION_KEYS:
+        src = rec.get(key)
+        if _str(src):
+            yield Slot(label + suffix, src, mode,
+                       pre if key in ("body", "cost") else frozenset(), am,
+                       lint=ok, write=_w(setter, path + (key,)))
 
 
-def _unit_action_label(owner: str, full_path: str) -> str:
-    return f"{owner} action `{full_path}`"
+def passive_record_slots(label: str, rec: Any, path: Tuple[str, ...],
+                         setter: Optional[Setter]) -> Iterator[Slot]:
+    """A held passive record's formula and condition (#411, #461)."""
+    if not isinstance(rec, dict):
+        return
+    if _str(rec.get("formula")):
+        yield Slot(label, rec["formula"], "exec", PASSIVE_DATA_ROOTS, "attr",
+                   write=_w(setter, path + ("formula",)))
+    if _str(rec.get("condition")):
+        yield Slot(f"{label} condition", rec["condition"], "eval",
+                   PASSIVE_DATA_ROOTS, "attr",
+                   write=_w(setter, path + ("condition",)))
+
+
+def watcher_record_slots(label: str, rec: Any, path: Tuple[str, ...],
+                         setter: Optional[Setter]) -> Iterator[Slot]:
+    """A watcher record's condition and effect."""
+    if not isinstance(rec, dict):
+        return
+    for key, mode in (("condition", "eval"), ("effect", "exec")):
+        if _str(rec.get(key)):
+            yield Slot(f"{label} {key}", rec[key], mode,
+                       write=_w(setter, path + (key,)))
+
+
+def _passive_obj_slots(label: str, p: Any,
+                       after: Optional[Callable[[], Any]] = None
+                       ) -> Iterator[Slot]:
+    """A Passive object's formula and condition (global / team / unit),
+    written on the object itself (`after` marks its owner changed)."""
+    def setter(attr: str) -> Callable[[str], Any]:
+        def write(text: str) -> None:
+            setattr(p, attr, text)
+            if after is not None:
+                after()
+        return write
+    if _str(getattr(p, "formula", None)):
+        yield Slot(label, p.formula, "exec", PASSIVE_DATA_ROOTS, "attr",
+                   write=setter("formula"))
+    if _str(getattr(p, "condition", None)):
+        yield Slot(f"{label} condition", p.condition, "eval",
+                   PASSIVE_DATA_ROOTS, "attr", write=setter("condition"))
 
 
 def walk_data(owner: str, node: Any, path: Tuple[str, ...] = (), *,
-              skip: Callable[[Tuple[str, ...], str], bool] = lambda p, k: False,
+              setter: Optional[Setter] = None,
+              root_tag: Optional[str] = "unit",
               top_formula_vars: Tuple[str, ...] = ()) -> Iterator[Slot]:
     """Every formula found in a data tree (a unit's vars, a status
     instance, team / match / map data, a zone's or tile's data, a
     template's vars): actions, held passives and watchers, modifier
-    records, looks and sprite-effect conditions, mount slots, hooks, and
+    records, looks and sprite-effect conditions, mount seats, hooks, and
     text under a formula field key (unlinted outside a record). `owner`
-    starts every label (`` `gob` ``, ``team `red` data``). `skip(path,
-    kind)` leaves out what another generator already yields (kind
-    `actions` / `passives` / `watchers` with the record's path)."""
+    starts every label; a passive or watcher in the tree's root reads
+    ``(`<root_tag>`)`` after its name (none when root_tag is None).
+    `setter(path, text)` writes a text back; the paths are from the
+    tree's root."""
     if not isinstance(node, dict):
         if isinstance(node, list):
             for i, v in enumerate(node):
-                yield from walk_data(owner, v, path + (str(i),), skip=skip)
+                yield from walk_data(owner, v, path + (str(i),),
+                                     setter=setter, root_tag=root_tag)
         return
+
+    def cont_of() -> str:
+        c = ".".join(path)
+        if c:
+            return f" (`{c}`)"
+        return f" (`{root_tag}`)" if root_tag else ""
     for k, v in node.items():
         ks = str(k)
         p = path + (ks,)
         dotted = ".".join(p)
         if ks == "actions" and isinstance(v, dict):
-            cont = ".".join(path)
             for an, rec in v.items():
-                fp = f"{dotted}.{an}"
-                if skip(p + (str(an),), "actions"):
-                    continue
-                yield from _action_record_slots(
-                    _unit_action_label(owner, fp), str(an), rec, cont, fp)
+                yield from action_record_slots(
+                    f"{owner} action `{dotted}.{an}`", rec, p + (str(an),),
+                    setter)
             continue
         if ks == PASSIVES_KEY and isinstance(v, dict):
-            cont = ".".join(path) or "unit"
             for pid, rec in v.items():
-                if skip(p + (str(pid),), "passives") or not isinstance(rec,
-                                                                        dict):
-                    continue
-                for t in _passive_slots(f"{owner} passive `{pid}` "
-                                        f"(`{cont}`)", rec.get("formula"),
-                                        rec.get("condition")):
-                    yield _slot(t)
+                yield from passive_record_slots(
+                    f"{owner} passive `{pid}`{cont_of()}", rec,
+                    p + (str(pid),), setter)
             continue
         if ks == WATCHERS_KEY and isinstance(v, dict):
-            cont = ".".join(path) or "unit"
             for wname, rec in v.items():
-                if skip(p + (str(wname),), "watchers"):
-                    continue
-                for t in _watcher_slots(f"{owner} watcher `{wname}` "
-                                        f"(`{cont}`)", rec):
-                    yield _slot(t)
+                yield from watcher_record_slots(
+                    f"{owner} watcher `{wname}`{cont_of()}", rec,
+                    p + (str(wname),), setter)
             continue
         if ks == "modifiers" and isinstance(v, (dict, list)):
             for rk, rec in _records(v):
                 if not isinstance(rec, dict):
                     continue
                 for fld in ("value", "condition", "priority"):
-                    src = rec.get(fld)
-                    if isinstance(src, str) and src.strip():
+                    if _str(rec.get(fld)):
                         yield Slot(f"{owner} modifier `{dotted}.{rk}` {fld}",
-                                   src, "eval")
+                                   rec[fld], "eval",
+                                   write=_w(setter, p + (rk, fld)))
             continue
         if ks == LOOKS_KEY and isinstance(v, list):
             for i, ent in enumerate(v):
                 cond = ent.get("condition") if isinstance(ent, dict) else None
-                if isinstance(cond, str) and cond.strip():
+                if _str(cond):
                     yield Slot(f"{owner} look `{dotted}.{i}` condition", cond,
-                               "eval", frozenset({"data"}), "attr")
+                               "eval", frozenset({"data"}), "attr",
+                               write=_w(setter, p + (str(i), "condition")))
             continue
         if ks in _EFFECT_KEYS and isinstance(v, (dict, list)):
-            recs = [("", v)] if isinstance(v, dict) and "effect" in v \
-                else list(_records(v))
+            single = isinstance(v, dict) and "effect" in v
+            recs = [("", v)] if single else list(_records(v))
             for rk, rec in recs:
                 cond = rec.get("condition") if isinstance(rec, dict) else None
-                if isinstance(cond, str) and cond.strip():
+                if _str(cond):
                     where = f"{dotted}.{rk}" if rk else dotted
+                    rp = p + ((rk,) if rk else ()) + ("condition",)
                     yield Slot(f"{owner} effect `{where}` condition", cond,
-                               "eval")
+                               "eval", write=_w(setter, rp))
             continue
         if ks == "slots" and isinstance(v, dict) and len(path) == 0:
             for sn, sd in v.items():
@@ -567,208 +640,176 @@ def walk_data(owner: str, node: Any, path: Tuple[str, ...] = (), *,
                     continue
                 for fld, mode in (("condition", "eval"), ("cost", "eval"),
                                   ("death_effect", "exec")):
-                    src = sd.get(fld)
-                    if isinstance(src, str) and src.strip():
-                        yield Slot(f"{owner} seat `{sn}` {fld}", src, mode)
+                    if _str(sd.get(fld)):
+                        yield Slot(f"{owner} seat `{sn}` {fld}", sd[fld],
+                                   mode, write=_w(setter, p + (str(sn), fld)))
                 if isinstance(sd.get("actions"), dict):
                     yield from walk_data(owner, {"actions": sd["actions"]},
-                                         p + (str(sn),), skip=skip)
+                                         p + (str(sn),), setter=setter,
+                                         root_tag=root_tag)
             continue
         if ks == "hooks" and isinstance(v, dict):
             at = f" `{'.'.join(path)}`" if path else ""
             for hk, src in sorted(v.items()):
-                if isinstance(src, str) and src.strip():
+                if _str(src):
                     yield Slot(f"{owner}{at} hook `{hk}`", src, "exec",
-                               lint=False)
+                               lint=False, write=_w(setter, p + (str(hk),)))
             continue
         if isinstance(v, str):
             if not path and ks in top_formula_vars and v.strip():
-                yield Slot(f"{owner} `{ks}`", v, FIELD_MODES[ks])
+                yield Slot(f"{owner} `{ks}`", v, FIELD_MODES[ks],
+                           write=_w(setter, p))
             elif ks in FIELD_MODES and v.strip():
                 yield Slot(f"{owner} `{dotted}`", v, FIELD_MODES[ks],
-                           lint=False)
+                           lint=False, write=_w(setter, p))
             continue
         if isinstance(v, (dict, list)):
-            yield from walk_data(owner, v, p, skip=skip)
+            yield from walk_data(owner, v, p, setter=setter,
+                                 root_tag=root_tag)
 
 
-def _unit_slots(m: Match, e: Any, owner: str, covered: Set[str]) -> Iterator[Slot]:
-    """What the older generator doesn't read of one unit: its vars beyond
-    the discovered actions and the held passives / watchers (`covered`:
-    their dotted paths), its status instances, its colour formula."""
-    from logic import color_ok
-
-    def skip(p: Tuple[str, ...], kind: str) -> bool:
-        return ".".join(p) in covered
-    yield from walk_data(owner, e.vars, skip=skip,
-                         top_formula_vars=_UNIT_FORMULA_VARS)
-    col = e.vars.get("color") if isinstance(e.vars, dict) else None
-    if isinstance(col, str) and col.strip() and not color_ok(col):
-        yield Slot(f"{owner} `color`", col, "eval")
-    for sname, inst in sorted((e.status or {}).items()):
-        if isinstance(inst, dict):
-            yield from walk_data(f"{owner} status `{sname}`", inst)
+def _unit_writer(e: Any) -> Setter:
+    """Write a unit's var through write_var (clamps, var hooks, partial
+    template tracking, §9.3 of the design)."""
+    return lambda p, text: e.write_var(".".join(p), text)
 
 
-def _covered_paths(m: Match, e: Any) -> Set[str]:
-    """Dotted var paths of the actions, held passives and held watchers
-    the older generator already yields for unit `e`."""
-    from action import discover_actions
-    out: Set[str] = set()
-    try:
-        for acts in discover_actions(e, m.rules).values():
-            for act in acts:
-                out.add(act.full_path)
-    except Exception:          # noqa: BLE001 - tolerant, as lint is
-        pass
-    try:
-        for src, pid, spec, problem, sname in m.held_passive_entries(e):
-            if sname is None and isinstance(spec, dict):
-                out.add(f"{src}.{PASSIVES_KEY}.{pid}")
-    except Exception:          # noqa: BLE001
-        pass
-    try:
-        for src, wname, spec, problem in m.held_watchers(e):
-            if problem is None and not src.startswith(("status:", "team:")):
-                base = "" if src == "unit" else f"{src}."
-                out.add(f"{base}{WATCHERS_KEY}.{wname}")
-    except Exception:          # noqa: BLE001
-        pass
-    return out
+def _status_inst_writer(e: Any, inst: Dict[str, Any]) -> Setter:
+    def write(p: Tuple[str, ...], text: str) -> None:
+        set_in(inst, p, text)
+        e.mark_changed()
+    return write
 
 
-def _status_def_extra(label: str, sdef: Any) -> Iterator[Slot]:
-    """What the older generator doesn't read of a status definition:
-    suspended_while, its actions (#412) and their data, modifier and
-    sprite-effect records, in the definition, its data and its level
-    entries (passives, watchers, ticks, hooks and `_unless` it reads)."""
+def status_def_slots(label: str, sdef: Any,
+                     setter: Optional[Setter]) -> Iterator[Slot]:
+    """Every formula of a status definition, labelled as the older lint
+    generator does: tick, hooks, the `_unless` and visibility conditions,
+    suspended_while, its passives, watchers and actions, in the
+    definition, its data and its level entries, and the rest of them."""
     if not isinstance(sdef, dict):
         return
-    sw = sdef.get("suspended_while")
-    if isinstance(sw, str) and sw.strip():
-        yield Slot(f"{label} suspended_while", sw, "eval")
-    done = {"tick", "hooks", PASSIVES_KEY, WATCHERS_KEY, STATUS_LEVELS_FIELD,
-            STATUS_VISIBILITY_FIELD, "data", "suspended_while"}
-    done |= {f + UNLESS_SUFFIX for f in ACTION_RESTRICTION_FIELDS}
-
-    def rest(d: Dict[str, Any], skip_keys: Set[str]) -> Dict[str, Any]:
-        return {k: v for k, v in d.items() if k not in skip_keys}
-    yield from walk_data(label, rest(sdef, done))
+    unless = [f + UNLESS_SUFFIX for f in ACTION_RESTRICTION_FIELDS]
+    if _str(sdef.get("tick")):
+        yield Slot(f"{label} tick", sdef["tick"], "exec",
+                   write=_w(setter, ("tick",)))
+    hooks = sdef.get("hooks")
+    for hook, src in sorted((hooks if isinstance(hooks, dict) else {}).items()):
+        if _str(src):
+            yield Slot(f"{label} {hook} hook", src, "exec",
+                       write=_w(setter, ("hooks", str(hook))))
+    for key in unless:
+        if _str(sdef.get(key)):
+            yield Slot(f"{label} {key}", sdef[key], "eval",
+                       write=_w(setter, (key,)))
+    for key in (STATUS_VISIBILITY_FIELD, "suspended_while"):
+        if _str(sdef.get(key)):
+            yield Slot(f"{label} {key}", sdef[key], "eval",
+                       write=_w(setter, (key,)))
+    places: List[Tuple[str, Tuple[str, ...], Any]] = [("", (), sdef)]
     data = sdef.get("data")
     if isinstance(data, dict):
-        yield from walk_data(f"{label} data", rest(data, {PASSIVES_KEY,
-                                                          WATCHERS_KEY}))
-    for spec_key, ent in sorted((sdef.get(STATUS_LEVELS_FIELD) or {}).items()
-                                if isinstance(sdef.get(STATUS_LEVELS_FIELD),
-                                              dict) else ()):
-        if isinstance(ent, dict):
-            sw = ent.get("suspended_while")
-            if isinstance(sw, str) and sw.strip():
-                yield Slot(f"{label} level `{spec_key}` suspended_while", sw,
-                           "eval")
-            skip = {"tick", PASSIVES_KEY, WATCHERS_KEY,
-                    STATUS_VISIBILITY_FIELD, "suspended_while"}
-            skip |= {f + UNLESS_SUFFIX for f in ACTION_RESTRICTION_FIELDS}
-            yield from walk_data(f"{label} level `{spec_key}`",
-                                 rest(ent, skip))
+        places.append(("data ", ("data",), data))
+    levels = sdef.get(STATUS_LEVELS_FIELD)
+    for spec, ent in sorted((levels if isinstance(levels, dict)
+                             else {}).items()):
+        if not isinstance(ent, dict):
+            continue
+        lp = (STATUS_LEVELS_FIELD, str(spec))
+        lab = f"{label} level `{spec}`"
+        if _str(ent.get("tick")):
+            yield Slot(f"{lab} tick", ent["tick"], "exec",
+                       write=_w(setter, lp + ("tick",)))
+        for key in [STATUS_VISIBILITY_FIELD, "suspended_while"] + unless:
+            if _str(ent.get(key)):
+                yield Slot(f"{lab} {key}", ent[key], "eval",
+                           write=_w(setter, lp + (key,)))
+        places.append((f"level {spec} ", lp, ent))
+    for where, base, d in places:
+        for pid, rec in sorted((d.get(PASSIVES_KEY) or {}).items()
+                               if isinstance(d.get(PASSIVES_KEY), dict)
+                               else []):
+            yield from passive_record_slots(
+                f"{label} {where}passive `{pid}`", rec,
+                base + (PASSIVES_KEY, str(pid)), setter)
+        wlab = "" if where == "data " else where
+        for wname, rec in sorted((d.get(WATCHERS_KEY) or {}).items()
+                                 if isinstance(d.get(WATCHERS_KEY), dict)
+                                 else []):
+            yield from watcher_record_slots(
+                f"{label} {wlab}watcher `{wname}`", rec,
+                base + (WATCHERS_KEY, str(wname)), setter)
+        done = {"tick", "hooks", PASSIVES_KEY, WATCHERS_KEY,
+                STATUS_LEVELS_FIELD, STATUS_VISIBILITY_FIELD, "data",
+                "suspended_while"} | set(unless)
+        rest = {k: v for k, v in d.items() if k not in done}
+        sub = f"{label} {where}".rstrip() if where else label
+
+        def sub_setter(p: Tuple[str, ...], text: str,
+                       _base: Tuple[str, ...] = base) -> Any:
+            return setter(_base + p, text) if setter is not None else None
+        yield from walk_data(sub, rest, setter=sub_setter
+                             if setter is not None else None, root_tag=None)
 
 
-def _zone_extra(label: str, z: Any) -> Iterator[Slot]:
-    """What the older generator doesn't read of a zone or zone
-    definition: move_block, zone actions (#338), looks and sprite
+def zone_slots(label: str, z: Any, setter: Optional[Setter]
+               ) -> Iterator[Slot]:
+    """A zone's or zone definition's formulas: hooks, block / opaque /
+    move_block, grant_condition, actions (#338), looks and sprite
     effects, the rest of its data."""
     if not isinstance(z, dict):
         return
+    hooks = z.get("hooks")
+    for when, src in sorted((hooks if isinstance(hooks, dict) else {}).items()):
+        if _str(src):
+            yield Slot(f"{label} hook `{when}`", src, "exec",
+                       write=_w(setter, ("hooks", str(when))))
     data = z.get("data") if isinstance(z.get("data"), dict) else {}
-    mb = data.get("move_block")
-    if isinstance(mb, str) and mb.strip():
-        yield Slot(f"{label} move_block", mb, "eval")
-    yield from walk_data(f"{label} data", {k: v for k, v in data.items()
-                                            if k not in ("block", "opaque",
-                                                         "move_block")})
+    for key in ("block", "opaque", "move_block"):
+        if _str(data.get(key)):
+            yield Slot(f"{label} {key}", data[key], "eval",
+                       write=_w(setter, ("data", key)))
+    if _str(z.get("grant_condition")):
+        yield Slot(f"{label} grant_condition", z["grant_condition"], "eval",
+                   write=_w(setter, ("grant_condition",)))
+
+    def sub(base: Tuple[str, ...]) -> Optional[Setter]:
+        if setter is None:
+            return None
+        return lambda p, text: setter(base + p, text)
+    yield from walk_data(f"{label} data",
+                         {k: v for k, v in data.items()
+                          if k not in ("block", "opaque", "move_block")},
+                         setter=sub(("data",)), root_tag=None)
     acts = z.get("actions")
     if isinstance(acts, dict):
         for an, rec in sorted(acts.items()):
-            yield from _action_record_slots(f"{label} action `{an}`", str(an),
-                                            rec, "", f"actions.{an}")
+            yield from action_record_slots(f"{label} action `{an}`", rec,
+                                           ("actions", str(an)), setter)
     yield from walk_data(label, {k: z[k] for k in (LOOKS_KEY,
                                                    SPRITE_EFFECTS_KEY)
-                                 if k in z})
+                                 if k in z}, setter=setter, root_tag=None)
 
 
-def _tile_extra(label: str, data: Any) -> Iterator[Slot]:
-    """What the older generator doesn't read of a tile's or a tile
-    template's data: looks, sprite effects, actions and the rest."""
+def tile_data_slots(label: str, data: Any, setter: Optional[Setter]
+                    ) -> Iterator[Slot]:
+    """A tile's or tile template's data: hooks, block / opaque /
+    grant_condition, looks, effects, actions and the rest."""
     if not isinstance(data, dict):
         return
+    hooks = data.get("hooks")
+    for when, src in sorted((hooks if isinstance(hooks, dict) else {}).items()):
+        if _str(src):
+            yield Slot(f"{label} hook `{when}`", src, "exec",
+                       write=_w(setter, ("hooks", str(when))))
+    for key in ("block", "opaque", "grant_condition"):
+        if _str(data.get(key)):
+            yield Slot(f"{label} {key}", data[key], "eval",
+                       write=_w(setter, (key,)))
     yield from walk_data(label, {k: v for k, v in data.items()
                                  if k not in ("hooks", "block", "opaque",
-                                              "grant_condition")})
-
-
-def match_slots(m: Match) -> Iterator[Slot]:
-    """Every formula, command and table text match `m` stores (§3 of the
-    design): the older lint generator's slots, labels unchanged, then
-    the places it never read."""
-    for t in _match_formula_slots(m):
-        fp: Tuple[str, ...] = ()
-        name = ""
-        if t[0].startswith("function `"):
-            name = t[0][len("function `"):-1]
-            fn = m.formula_functions.get(name)
-            fp = tuple(getattr(fn, "params", ()) or ())
-        yield _slot(t, func_params=fp, func_name=name)
-    for eid, e in sorted(m.entities.items()):
-        yield from _unit_slots(m, e, _q(eid), _covered_paths(m, e))
-    for mp in m.maps.values():
-        for cid, rec in sorted(mp.corpses.items()):
-            ent = rec.get("entity") if isinstance(rec, dict) else None
-            if not isinstance(ent, dict):
-                continue
-            owner = f"corpse `{cid}`"
-            yield from walk_data(owner, ent.get("vars") or {},
-                                 top_formula_vars=_UNIT_FORMULA_VARS)
-            for pid, p in sorted((ent.get("passives") or {}).items()):
-                if isinstance(p, dict):
-                    for t in _passive_slots(f"{owner} passive `{pid}`",
-                                            p.get("formula"),
-                                            p.get("condition")):
-                        yield _slot(t)
-            for sname, inst in sorted((ent.get("status") or {}).items()):
-                yield from walk_data(f"{owner} status `{sname}`", inst)
-    for sname, sdef in sorted(m.status_definitions.items()):
-        yield from _status_def_extra(f"status `{sname}`", sdef)
-    for tname, tpl in sorted(m.tile_templates.items()):
-        yield from _tile_extra(f"tile template `{tname}`", tpl.data)
-    many = len(m.maps) > 1
-    for mp in m.maps.values():
-        on = f" on `{mp.name}`" if many else ""
-        for (x, y), tile in sorted(mp.tiles.items()):
-            yield from _tile_extra(f"tile ({x},{y}){on}", tile)
-        yield from walk_data(f"map `{mp.name}` var", mp.vars)
-    for zname in m.zone_names():
-        yield from _zone_extra(f"zone `{zname}`", m.find_zone(zname))
-    for dname, zdef in sorted(m.zone_definitions.items()):
-        yield from _zone_extra(f"zone definition `{dname}`", zdef)
-    for team, td in sorted(m.team_data.items()):
-        yield from walk_data(f"team `{team}` data",
-                             {k: v for k, v in (td or {}).items()
-                              if k != WATCHERS_KEY}
-                             if isinstance(td, dict) else td)
-    yield from walk_data("match var", m.vars if isinstance(m.vars, dict)
-                         else {})
-    for i, ent in enumerate(m.scheduled):
-        body = ent.get("body") if isinstance(ent, dict) else None
-        if isinstance(body, str) and body.strip():
-            nm = ent.get("name", i)
-            yield Slot(f"schedule `{nm}`", body, "exec",
-                       frozenset({"args"}), "attr")
-    for mn, body in sorted(m.macros.items()):
-        yield Slot(f"macro `{mn}`", _entry_text(body), "command")
-    for an, body in sorted(m.aliases.items()):
-        yield Slot(f"alias `{an}`", _entry_text(body), "command")
-    for tn, body in sorted(m.tables.items()):
-        yield Slot(f"table `{tn}`", _entry_text(body), "table")
+                                              "grant_condition")},
+                         setter=setter, root_tag=None)
 
 
 def _entry_text(v: Any) -> str:
@@ -778,106 +819,389 @@ def _entry_text(v: Any) -> str:
     return str(v)
 
 
+def _text_entry_writer(store: Dict[str, Any], name: str
+                       ) -> Callable[[str], Any]:
+    def write(text: str) -> None:
+        cur = store.get(name)
+        if isinstance(cur, dict):
+            cur["body"] = text
+        else:
+            store[name] = text
+    return write
+
+
+def match_slots(m: Match) -> Iterator[Slot]:
+    """Every formula, command and table text match `m` stores (§3 of the
+    design), each with its writer."""
+    from logic import color_ok
+    for fname, fn in sorted(m.formula_functions.items()):
+        def fwrite(text: str, _n: str = fname) -> None:
+            old = m.formula_functions[_n]
+            m.formula_functions[_n] = FormulaFunction(
+                name=old.name, params=list(old.params), body=text,
+                defaults=dict(getattr(old, "defaults", None) or {}))
+        yield Slot(f"function `{fname}`", fn.body, "exec",
+                   frozenset(fn.params), func_params=tuple(fn.params),
+                   func_name=fname, write=fwrite)
+    for pid, p in sorted(m.global_passives.items()):
+        yield from _passive_obj_slots(f"global passive `{pid}`", p)
+    for team, ps in sorted(m.team_passives.items()):
+        for pid, p in sorted(ps.items()):
+            yield from _passive_obj_slots(f"team `{team}` passive `{pid}`", p)
+    for eid, e in sorted(m.entities.items()):
+        for pid, p in sorted(e.passives.items()):
+            yield from _passive_obj_slots(f"`{eid}` passive `{pid}`", p,
+                                          after=e.mark_changed)
+        yield from walk_data(_q(eid), e.vars, setter=_unit_writer(e),
+                             top_formula_vars=_UNIT_FORMULA_VARS)
+        col = e.vars.get("color") if isinstance(e.vars, dict) else None
+        if _str(col) and not color_ok(col):
+            yield Slot(f"`{eid}` `color`", col, "eval",
+                       write=_w(_unit_writer(e), ("color",)))
+        for sname, inst in sorted((e.status or {}).items()):
+            if isinstance(inst, dict):
+                yield from walk_data(f"`{eid}` status `{sname}`", inst,
+                                     setter=_status_inst_writer(e, inst),
+                                     root_tag=None)
+    for lib_name, noun in (("damage_steps", "damage"),
+                           ("healing_steps", "healing")):
+        lib = getattr(m, lib_name)
+        for sname, step in sorted(lib.items()):
+            if isinstance(step, dict) and _str(step.get("formula")):
+                yield Slot(f"{noun} step `{sname}`", step["formula"], "exec",
+                           frozenset(), True,
+                           write=_w(lambda p, t, _l=lib, _s=sname:
+                                    set_in(_l[_s], p, t), ("formula",)))
+    for wname, w in sorted(m.watchers.items()):
+        yield from watcher_record_slots(
+            f"watcher `{wname}`", w, (),
+            lambda p, t, _w=wname: set_in(m.watchers[_w], p, t))
+    for team, td in sorted(m.team_data.items()):
+        yield from walk_data(f"team `{team}`", td if isinstance(td, dict)
+                             else {},
+                             setter=lambda p, t, _t=team: m.team_set(
+                                 _t, ".".join(p), t), root_tag=None)
+    for sname, sdef in sorted(m.status_definitions.items()):
+        yield from status_def_slots(
+            f"status `{sname}`", sdef,
+            lambda p, t, _s=sname: set_in(m.status_definitions[_s], p, t))
+    for tname, tpl in sorted(m.tile_templates.items()):
+        yield from _tile_template_slots(f"tile template `{tname}`", tpl)
+    many = len(m.maps) > 1
+    for mp in m.maps.values():
+        on = f" on `{mp.name}`" if many else ""
+        for (x, y), tile in sorted(mp.tiles.items()):
+            def tset(p: Tuple[str, ...], t: str, _mp=mp, _x=x, _y=y) -> None:
+                set_in(_mp.tiles[(_x, _y)], p, t)
+                _mp.tile_touch(_x, _y)
+            yield from tile_data_slots(f"tile ({x},{y}){on}", tile, tset)
+    for zname in m.zone_names():
+        z = m.find_zone(zname)
+
+        def zset(p: Tuple[str, ...], t: str, _z=zname) -> None:
+            zmp = m.zone_map(_z)
+            set_in(zmp.zones[_z], p, t)
+            zmp.zone_changed(_z)
+        yield from zone_slots(f"zone `{zname}`", z, zset)
+    for dname, zdef in sorted(m.zone_definitions.items()):
+        yield from zone_slots(
+            f"zone definition `{dname}`", zdef,
+            lambda p, t, _d=dname: set_in(m.zone_definitions[_d], p, t))
+    for mp in m.maps.values():
+        for cid, rec in sorted(mp.corpses.items()):
+            ent = rec.get("entity") if isinstance(rec, dict) else None
+            if isinstance(ent, dict):
+                yield from _entity_dict_slots(
+                    f"corpse `{cid}`", ent, _corpse_writer(mp, cid))
+        yield from walk_data(f"map `{mp.name}` var", mp.vars,
+                             setter=lambda p, t, _mp=mp: m.map_var_write(
+                                 _mp, ".".join(p), t), root_tag=None)
+    yield from walk_data("match var", m.vars if isinstance(m.vars, dict)
+                         else {}, setter=lambda p, t: m.match_var_write(
+                             ".".join(p), t), root_tag=None)
+    for i, ent in enumerate(m.scheduled):
+        body = ent.get("body") if isinstance(ent, dict) else None
+        if _str(body):
+            yield Slot(f"schedule `{ent.get('name', i)}`", body, "exec",
+                       frozenset({"args"}), "attr",
+                       write=_w(lambda p, t, _e=ent: set_in(_e, p, t),
+                                ("body",)))
+    for mn, body in sorted(m.macros.items()):
+        yield Slot(f"macro `{mn}`", _entry_text(body), "command",
+                   write=_text_entry_writer(m.macros, mn))
+    for an, body in sorted(m.aliases.items()):
+        yield Slot(f"alias `{an}`", _entry_text(body), "command",
+                   write=_text_entry_writer(m.aliases, an))
+    for tn, body in sorted(m.tables.items()):
+        yield Slot(f"table `{tn}`", _entry_text(body), "table",
+                   write=_text_entry_writer(m.tables, tn))
+
+
+def _tile_template_slots(label: str, tpl: Any) -> Iterator[Slot]:
+    """A SpecialTileTemplate's hooks, block / opaque, grant_condition and
+    data, written on the template."""
+    for when, src in sorted((tpl.hooks or {}).items()):
+        if _str(src):
+            def hw(text: str, _w=when) -> None:
+                tpl.hooks[_w] = text
+            yield Slot(f"{label} hook `{when}`", src, "exec", write=hw)
+    for key in ("block", "opaque"):
+        if _str(tpl.data.get(key)):
+            yield Slot(f"{label} {key}", tpl.data[key], "eval",
+                       write=_w(lambda p, t: set_in(tpl.data, p, t), (key,)))
+    gc = (tpl.grant_settings or {}).get("grant_condition")
+    if _str(gc):
+        yield Slot(f"{label} grant_condition", gc, "eval",
+                   write=_w(lambda p, t: set_in(tpl.grant_settings, p, t),
+                            ("grant_condition",)))
+    yield from walk_data(label, {k: v for k, v in tpl.data.items()
+                                 if k not in ("hooks", "block", "opaque",
+                                              "grant_condition")},
+                         setter=lambda p, t: set_in(tpl.data, p, t),
+                         root_tag=None)
+
+
+def _corpse_writer(mp: Any, cid: str) -> Setter:
+    """Write into a corpse's snapshot: a new record laid in the old one's
+    place (records are shared with saved states)."""
+    import copy as _copy
+
+    def write(p: Tuple[str, ...], text: str) -> None:
+        rec = _copy.deepcopy(mp.corpses[cid])
+        set_in(rec["entity"], p, text)
+        mp.corpses[cid] = rec
+    return write
+
+
+def _entity_dict_slots(owner: str, ent: Any,
+                       setter: Optional[Setter] = None) -> Iterator[Slot]:
+    """The formulas of an entity-shaped dict (a corpse's snapshot, a
+    template, a prefab's unit, a part): its vars, passives, statuses,
+    parts. `setter` paths start at the dict."""
+    if not isinstance(ent, dict):
+        return
+
+    def sub(base: Tuple[str, ...]) -> Optional[Setter]:
+        if setter is None:
+            return None
+        return lambda p, t: setter(base + p, t)
+    yield from walk_data(owner, ent.get("vars") or {}, setter=sub(("vars",)),
+                         top_formula_vars=_UNIT_FORMULA_VARS)
+    ps = ent.get("passives")
+    for pid, p in sorted(ps.items() if isinstance(ps, dict) else []):
+        yield from passive_record_slots(f"{owner} passive `{pid}`", p,
+                                        ("passives", str(pid)), setter)
+    st = ent.get("status")
+    for sname, inst in sorted(st.items() if isinstance(st, dict) else []):
+        yield from walk_data(f"{owner} status `{sname}`", inst,
+                             setter=sub(("status", str(sname))),
+                             root_tag=None)
+    parts = ent.get("parts")
+    for role, part in _records(parts):
+        key = ("parts", role)
+        yield from _entity_dict_slots(f"{owner} part `{role}`", part,
+                                      sub(key))
+
+
 def system_slots(mgr: Any, s: Any) -> Iterator[Slot]:
     """Every formula, command and table text system `s` stores, read
-    through its chain (`system_value` / `system_library`)."""
-    def rule_value(k: str) -> Any:
-        return mgr.system_value(s, k)
+    through its chain (`system_value` / `system_library`); each writer
+    stores the effective entry back (`system_rule_write` /
+    `system_library_write`), so an inherited entry rewritten becomes the
+    system's own."""
+    from formula import RULE_ATTR_ROOTS
+
+    def lib_setter(kind: str, name: str) -> Setter:
+        def write(p: Tuple[str, ...], text: str) -> None:
+            lib = mgr.system_library(s, kind)
+            entry = lib[name]
+            if not p and kind in ("macros", "aliases", "tables"):
+                if isinstance(entry, dict):
+                    entry["body"] = text
+                else:
+                    lib[name] = text
+            else:
+                set_in(entry, p, text)
+            mgr.system_library_write(s, kind, lib)
+        return write
 
     def library(kind: str) -> Dict[str, Any]:
         return mgr.system_library(s, kind)
-    for t in _system_formula_slots(rule_value, library):
-        name, fp = "", ()
-        if t[0].startswith("function `"):
-            name = t[0][len("function `"):-1]
-            fn = _function_or_none(library("formula_functions").get(name))
-            fp = tuple(fn.params) if fn is not None else ()
-        yield _slot(t, func_params=fp, func_name=name)
-    for sname, sdef in sorted(library("status_definitions").items()):
-        yield from _status_def_extra(f"status `{sname}`", sdef)
+    for k in sorted(RULES_REGISTRY):
+        mode = (RULES_REGISTRY[k].get("schema") or {}).get("formula")
+        val = mgr.system_value(s, k)
+        if not mode or not _str(val):
+            continue
+        attr = k in _ATTR_EXPRESSION_RULES
+        yield Slot(f"rule `{k}`", val,
+                   "eval" if attr or (mode == "expression"
+                                      and k not in RULE_ATTR_ROOTS)
+                   else "exec",
+                   RULE_ATTR_ROOTS.get(k, frozenset()) if attr else
+                   frozenset(), "attr" if attr else k in RULE_ATTR_ROOTS,
+                   write=lambda t, _k=k: mgr.system_rule_write(s, _k, t))
+    defaults = mgr.system_value(s, "default_entity_passives") or []
+    for i, spec in enumerate(defaults if isinstance(defaults, list) else []):
+        if not isinstance(spec, dict):
+            continue
+
+        def dset(p: Tuple[str, ...], t: str, _i: int = i) -> None:
+            cur = list(mgr.system_value(s, "default_entity_passives") or [])
+            import copy as _copy
+            cur = _copy.deepcopy(cur)
+            set_in(cur[_i], p, t)
+            mgr.system_rule_write(s, "default_entity_passives", cur)
+        yield from passive_record_slots(
+            f"default passive `{spec.get('id')}`", spec, (), dset)
     for tname, tdef in sorted(library("tile_templates").items()):
         if isinstance(tdef, dict):
-            yield from _tile_extra(f"tile template `{tname}`",
-                                   tdef.get("data"))
+            setter = lib_setter("tile_templates", tname)
+            hooks = tdef.get("hooks")
+            for when, src in sorted((hooks if isinstance(hooks, dict)
+                                     else {}).items()):
+                if _str(src):
+                    yield Slot(f"tile template `{tname}` hook `{when}`", src,
+                               "exec", write=_w(setter, ("hooks", str(when))))
+            data = tdef.get("data") if isinstance(tdef.get("data"),
+                                                  dict) else {}
+
+            def dsub(p: Tuple[str, ...], t: str, _st=setter) -> None:
+                _st(("data",) + p, t)
+            for key in ("block", "opaque", "grant_condition"):
+                if _str(data.get(key)):
+                    yield Slot(f"tile template `{tname}` {key}", data[key],
+                               "eval", write=_w(dsub, (key,)))
+            yield from walk_data(f"tile template `{tname}`",
+                                 {k: v for k, v in data.items()
+                                  if k not in ("hooks", "block", "opaque",
+                                               "grant_condition")},
+                                 setter=dsub, root_tag=None)
+    for fname, fdef in sorted(library("formula_functions").items()):
+        fn = _function_or_none(fdef)
+        if fn is not None:
+            yield Slot(f"function `{fname}`", fn.body, "exec",
+                       frozenset(fn.params), func_params=tuple(fn.params),
+                       func_name=fname,
+                       write=_w(lib_setter("formula_functions", fname),
+                                ("body",)))
+    for lib_name, noun in (("damage_steps", "damage"),
+                           ("healing_steps", "healing")):
+        for sname, step in sorted(library(lib_name).items()):
+            if isinstance(step, dict) and _str(step.get("formula")):
+                yield Slot(f"{noun} step `{sname}`", step["formula"], "exec",
+                           frozenset(), True,
+                           write=_w(lib_setter(lib_name, sname),
+                                    ("formula",)))
+    for sname, sdef in sorted(library("status_definitions").items()):
+        yield from status_def_slots(f"status `{sname}`", sdef,
+                                    lib_setter("status_definitions", sname))
+    for wname, w in sorted(library("watchers").items()):
+        yield from watcher_record_slots(f"watcher `{wname}`", w, (),
+                                        lib_setter("watchers", wname))
     for zname, zdef in sorted(library("zone_definitions").items()):
-        yield from _zone_extra(f"zone definition `{zname}`", zdef)
+        yield from zone_slots(f"zone definition `{zname}`", zdef,
+                              lib_setter("zone_definitions", zname))
     for kind, noun, mode in (("macros", "macro", "command"),
                              ("aliases", "alias", "command"),
                              ("tables", "table", "table")):
         for n, body in sorted(library(kind).items()):
-            yield Slot(f"{noun} `{n}`", _entry_text(body), mode)
+            yield Slot(f"{noun} `{n}`", _entry_text(body), mode,
+                       write=_w(lib_setter(kind, n), ()))
 
 
-def _entity_dict_slots(owner: str, ent: Any) -> Iterator[Slot]:
-    """The formulas of an entity-shaped dict (a template, a prefab's
-    unit, a part): its vars, passives, statuses, parts."""
-    if not isinstance(ent, dict):
-        return
-    yield from walk_data(owner, ent.get("vars") or {},
-                         top_formula_vars=_UNIT_FORMULA_VARS)
-    ps = ent.get("passives")
-    for pid, p in sorted(ps.items() if isinstance(ps, dict) else []):
-        if isinstance(p, dict):
-            for t in _passive_slots(f"{owner} passive `{pid}`",
-                                    p.get("formula"), p.get("condition")):
-                yield _slot(t)
-    st = ent.get("status")
-    for sname, inst in sorted(st.items() if isinstance(st, dict) else []):
-        yield from walk_data(f"{owner} status `{sname}`", inst)
-    parts = ent.get("parts")
-    for role, part in _records(parts):
-        yield from _entity_dict_slots(f"{owner} part `{role}`", part)
-
-
-def template_slots(name: str, tpl: Any) -> Iterator[Slot]:
+def template_slots(name: str, tpl: Any,
+                   setter: Optional[Setter] = None) -> Iterator[Slot]:
     """Every formula a server template stores: an entity template's unit
-    (parts included) and `on_spawn`, a partial's data and `on_give`."""
+    (parts included) and `on_spawn`, a partial's data and `on_give`.
+    `setter` writes into the template dict (a working copy the caller
+    stores, §9.4)."""
     if not isinstance(tpl, dict):
         return
     owner = f"template `{name}`"
     for ckey in (TEMPLATE_ON_GIVE_KEY, TEMPLATE_ON_SPAWN_KEY):
         src = tpl.get(ckey)
-        if isinstance(src, str) and src.strip():
-            yield Slot(f"{owner} {ckey}", src, "exec", action_mode=True)
+        if _str(src):
+            yield Slot(f"{owner} {ckey}", src, "exec", action_mode=True,
+                       write=_w(setter, (ckey,)))
     if tpl.get("kind") == "partial":
-        yield from walk_data(owner, tpl.get("data") or {})
+        sub = (lambda p, t: setter(("data",) + p, t)) if setter else None
+        yield from walk_data(owner, tpl.get("data") or {}, setter=sub)
     else:
-        yield from _entity_dict_slots(owner, tpl)
+        yield from _entity_dict_slots(owner, tpl, setter)
 
 
-def prefab_slots(name: str, pf: Any) -> Iterator[Slot]:
-    """Every formula a prefab stores: its units, tiles, zones and the
-    definitions it carries."""
+def prefab_slots(name: str, pf: Any,
+                 setter: Optional[Setter] = None) -> Iterator[Slot]:
+    """Every formula a prefab stores: its units, tiles, zones, corpses and
+    the definitions it carries. `setter` writes into the prefab dict."""
     if not isinstance(pf, dict):
         return
     owner = f"prefab `{name}`"
+
+    def sub(base: Tuple[str, ...]) -> Optional[Setter]:
+        if setter is None:
+            return None
+        return lambda p, t: setter(base + p, t)
     for i, ent in enumerate(pf.get("units") or []):
         eid = ent.get("id", i) if isinstance(ent, dict) else i
-        yield from _entity_dict_slots(f"{owner} unit `{eid}`", ent)
-    for rec in pf.get("tiles") or []:
+        yield from _entity_dict_slots(f"{owner} unit `{eid}`", ent,
+                                      sub(("units", str(i))))
+    for i, rec in enumerate(pf.get("tiles") or []):
         if isinstance(rec, list) and len(rec) >= 3:
-            yield from walk_data(f"{owner} tile ({rec[0]},{rec[1]})", rec[2])
+            yield from tile_data_slots(f"{owner} tile ({rec[0]},{rec[1]})",
+                                       rec[2], sub(("tiles", str(i), "2")))
     zones = pf.get("zones")
     for zname, z in sorted(zones.items() if isinstance(zones, dict) else []):
-        yield from walk_data(f"{owner} zone `{zname}`", z)
-    for rec in pf.get("corpses") or []:
+        yield from zone_slots(f"{owner} zone `{zname}`", z,
+                              sub(("zones", str(zname))))
+    for i, rec in enumerate(pf.get("corpses") or []):
         if isinstance(rec, list) and len(rec) >= 4 and isinstance(rec[3],
                                                                    dict):
-            yield from _entity_dict_slots(f"{owner} corpse `{rec[2]}`",
-                                          rec[3].get("entity"))
+            yield from _entity_dict_slots(
+                f"{owner} corpse `{rec[2]}`", rec[3].get("entity"),
+                sub(("corpses", str(i), "3", "entity")))
     defs = pf.get("definitions") or {}
     if isinstance(defs, dict):
-        funcs = defs.get("functions") or defs.get("formula_functions") or {}
-        for fname, fdef in sorted(funcs.items() if isinstance(funcs, dict)
-                                  else []):
+        for fname, fdef in sorted((defs.get("formula_functions") or {}).items()
+                                  if isinstance(defs.get("formula_functions"),
+                                                dict) else []):
             fn = _function_or_none(fdef)
             if fn is not None:
                 yield Slot(f"{owner} function `{fname}`", fn.body, "exec",
                            frozenset(fn.params), func_params=tuple(fn.params),
-                           func_name=str(fname))
-        yield from walk_data(f"{owner} definitions",
-                             {k: v for k, v in defs.items()
-                              if k not in ("functions", "formula_functions")})
+                           func_name=str(fname),
+                           write=_w(sub(("definitions", "formula_functions",
+                                         str(fname))), ("body",)))
+        for sname, sdef in sorted((defs.get("status_definitions") or {}).items()
+                                  if isinstance(defs.get("status_definitions"),
+                                                dict) else []):
+            yield from status_def_slots(
+                f"{owner} status `{sname}`", sdef,
+                sub(("definitions", "status_definitions", str(sname))))
+        for zname, zdef in sorted((defs.get("zone_definitions") or {}).items()
+                                  if isinstance(defs.get("zone_definitions"),
+                                                dict) else []):
+            yield from zone_slots(
+                f"{owner} zone definition `{zname}`", zdef,
+                sub(("definitions", "zone_definitions", str(zname))))
+        for tname, tdef in sorted((defs.get("tile_templates") or {}).items()
+                                  if isinstance(defs.get("tile_templates"),
+                                                dict) else []):
+            if isinstance(tdef, dict):
+                base = sub(("definitions", "tile_templates", str(tname)))
+
+                def tset(p: Tuple[str, ...], t: str,
+                         _b: Optional[Setter] = base) -> None:
+                    if _b is not None:
+                        _b(p if p[:1] == ("hooks",) else ("data",) + p, t)
+                yield from tile_data_slots(
+                    f"{owner} tile template `{tname}`",
+                    {**(tdef.get("data") or {}),
+                     **({"hooks": tdef["hooks"]} if tdef.get("hooks")
+                        else {})},
+                    tset if base is not None else None)
+
+
 # ---------------------------------------------------------------------------
 # The name table (§4.3)
 # ---------------------------------------------------------------------------
@@ -2070,6 +2394,289 @@ def scope_funcs(slots: List[Slot], defaults: Dict[str, Dict[str, Any]]
             out[sl.func_name] = (sl.func_params,
                                  dict(defaults.get(sl.func_name) or {}))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Rewriting (§9 of the design)
+# ---------------------------------------------------------------------------
+
+
+class Rewrite(NamedTuple):
+    """One slot's text rewritten: the new text, the changed lines (line,
+    new line text) and whether it was a whole-word edit of command text
+    (listed apart: it can hit an unrelated word)."""
+    slot: Slot
+    new_text: str
+    lines: List[Tuple[int, str]]
+    whole_word: bool
+
+
+class RenamePlan(NamedTuple):
+    rewrites: List[Rewrite]
+    left: List[Hit]          # mentions left as written
+    unfollowed: List[Hit]
+    defaults: List[Tuple[str, str]]   # (!func, parameter) defaults to rewrite
+
+
+def apply_edits(text: str, edits: List[Tuple[Tuple[int, int], str]]) -> str:
+    """`text` with each span replaced, right to left (§9.1); overlapping
+    or repeated spans are applied once."""
+    seen: Set[Tuple[int, int]] = set()
+    out = text
+    last = len(text) + 1
+    for (a, b), rep in sorted(edits, key=lambda e: e[0], reverse=True):
+        if (a, b) in seen or b > last:
+            continue
+        seen.add((a, b))
+        out = out[:a] + rep + out[b:]
+        last = a
+    return out
+
+
+def _changed_lines(old: str, new: str) -> List[Tuple[int, str]]:
+    a = normalize_body_source(old).split("\n")
+    b = normalize_body_source(new).split("\n")
+    out = []
+    for i, line in enumerate(b, 1):
+        if i > len(a) or a[i - 1] != line:
+            out.append((i, line.strip()))
+    return out
+
+
+def _literal_edit(text: str, span: Tuple[int, int], old: str, new: str,
+                  bare: bool = False) -> Optional[str]:
+    """The replacement for a name's literal at `span`: the same quotes
+    around `new` (`'burn'` -> `'fire'`), or the bare word for a text
+    reference. None when the stored text there isn't exactly the name
+    (an escape, a prefix): such a mention is left as written."""
+    raw = text[span[0]:span[1]]
+    if bare:
+        return new if raw == old else None
+    q = raw[:1]
+    if q in ("'", '"') and raw == f"{q}{old}{q}":
+        return f"{q}{new}{q}"
+    return None
+
+
+def plan_rename(slots: List[Slot], kind: str, old: str, new: str,
+                funcs: Optional[Dict[str, Tuple[Tuple[str, ...],
+                                                Dict[str, Any]]]] = None,
+                whole_word: bool = True) -> RenamePlan:
+    """What renaming `kind` `old` to `new` rewrites in `slots` (§9.5):
+    names in known positions (followed through locals, lists and `!func`
+    parameters) by span with their quotes kept, calls and function values
+    for a function, `macro run` / `@table` words, and with `whole_word`
+    every whole-word mention in macro and alias text. Quoted mentions
+    elsewhere are left as written and listed. A slot whose rewritten text
+    no longer parses (when it did) is left whole."""
+    funcs = funcs or {}
+    pkinds = func_param_kinds(slots, funcs)
+    rewrites: List[Rewrite] = []
+    left: List[Hit] = []
+    unf: List[Hit] = []
+
+    def hit(sl: Slot, line: int, span: Tuple[int, int], via: str) -> Hit:
+        return Hit(sl.where, line, line_text(sl.text, line).strip(), span,
+                   False, via)
+    for sl in slots:
+        if not isinstance(sl.text, str) or old not in sl.text:
+            if isinstance(sl.text, str):
+                a = _analysis(sl)
+                for u in a.unfollowed:
+                    if u.kind == kind:
+                        unf.append(hit(sl, u.line, u.span, u.reason))
+            continue
+        text = sl.text
+        a = _analysis(sl)
+        edits: List[Tuple[Tuple[int, int], str]] = []
+        cover: List[Tuple[int, int]] = []
+        for r in a.refs:
+            if r.kind != kind or r.value != old:
+                continue
+            rep = _literal_edit(text, r.span, old, new, bare=r.via == "text")
+            if rep is None or not r.certain and sl.mode != "command":
+                left.append(hit(sl, r.line, r.span, "not a plain literal"))
+                continue
+            edits.append((r.span, rep))
+            cover.append(r.span)
+        if kind == "function":
+            for c in a.calls:
+                if c.name == old and text[c.span[0]:c.span[1]] == old:
+                    edits.append((c.span, new))
+                    cover.append(c.span)
+        for uc in a.user_calls:
+            ck = pkinds.get(uc.name, {})
+            for pos, lits, asp, ln in uc.args:
+                p = _user_call_param(funcs, uc.name, pos)
+                if p is None or kind not in ck.get(p, set()) \
+                        or lits == _PARAM_FLOW or lits is None:
+                    continue
+                for val, sp, _l2, _via in lits:
+                    if val != old:
+                        continue
+                    rep = _literal_edit(text, sp, old, new)
+                    if rep is None:
+                        left.append(hit(sl, ln, sp, "not a plain literal"))
+                        continue
+                    edits.append((sp, rep))
+                    cover.append(sp)
+        for u in a.unfollowed:
+            if u.kind == kind:
+                unf.append(hit(sl, u.line, u.span, u.reason))
+        ww = False
+        if sl.mode == "command" and whole_word:
+            for mo in re.finditer(rf"(?<![\w$@.]){re.escape(old)}(?![\w])",
+                                  text):
+                sp = mo.span()
+                if any(c0 <= sp[0] < c1 for c0, c1 in cover):
+                    continue
+                edits.append((sp, new))
+                cover.append(sp)
+                ww = True
+        # Quoted mentions outside every edit: left as written.
+        for q in ("'", '"'):
+            needle = f"{q}{old}{q}"
+            start = 0
+            while True:
+                i = text.find(needle, start)
+                if i < 0:
+                    break
+                sp = (i, i + len(needle))
+                if not any(c0 <= i < c1 for c0, c1 in cover):
+                    line = normalize_body_source(text[:i]).count("\n") + 1
+                    left.append(hit(sl, line, sp, "quoted text"))
+                start = i + len(needle)
+        if not edits:
+            continue
+        new_text = apply_edits(text, edits)
+        if new_text == text:
+            continue
+        if sl.mode in ("eval", "exec") and a.error is None and analyze(
+                new_text, sl.mode, sl.params, sl.func_params).error:
+            left.append(hit(sl, 1, (0, 0), "the rewrite wouldn't parse"))
+            continue
+        if sl.write is None:
+            left.append(hit(sl, 1, (0, 0), "can't be rewritten here"))
+            continue
+        rewrites.append(Rewrite(sl, new_text, _changed_lines(text, new_text),
+                                ww))
+    defaults: List[Tuple[str, str]] = []
+    for fname, (params, dv) in sorted(funcs.items()):
+        for p, v in sorted((dv or {}).items()):
+            if v == old and kind in pkinds.get(fname, {}).get(p, set()):
+                defaults.append((fname, p))
+    return RenamePlan(rewrites, left, unf, defaults)
+
+
+def plan_var_rename(slots: List[Slot], old: str, new: str,
+                    whole_word: bool = True) -> RenamePlan:
+    """What renaming the unit var path `old` to `new` rewrites (§9.6):
+    `entity[...]` paths and the var functions' literal path arguments at
+    or under `old` (`old.x` becomes `new.x`), by span; whole-word
+    mentions of the path in macro and alias text. Paths of stores,
+    `match.` and an action's `source.` are other data and left alone;
+    computed paths are counted as unfollowed."""
+    rewrites: List[Rewrite] = []
+    left: List[Hit] = []
+    unf: List[Hit] = []
+
+    def hit(sl: Slot, line: int, span: Tuple[int, int], via: str) -> Hit:
+        return Hit(sl.where, line, line_text(sl.text, line).strip(), span,
+                   False, via)
+    for sl in slots:
+        if not isinstance(sl.text, str):
+            continue
+        a = _analysis(sl)
+        for u in a.unfollowed:
+            if u.kind == "var_path":
+                unf.append(hit(sl, u.line, u.span, u.reason))
+        if old not in sl.text:
+            continue
+        text = sl.text
+        edits: List[Tuple[Tuple[int, int], str]] = []
+        cover: List[Tuple[int, int]] = []
+        for v in a.vars:
+            if v.root in ("store", "match", "source"):
+                continue
+            if not (v.path == old or v.path.startswith(old + ".")):
+                continue
+            raw = text[v.span[0]:v.span[1]]
+            tail = v.path[len(old):]
+            q = raw[:1]
+            if raw == v.path:
+                rep = new + tail
+            elif q in ("'", '"') and raw == f"{q}{v.path}{q}":
+                rep = f"{q}{new}{tail}{q}"
+            else:
+                left.append(hit(sl, v.line, v.span, "not a plain path"))
+                continue
+            edits.append((v.span, rep))
+            cover.append(v.span)
+        ww = False
+        if sl.mode == "command" and whole_word:
+            for mo in re.finditer(
+                    rf"(?<![\w$@.]){re.escape(old)}(?=\.|(?![\w]))", text):
+                sp = mo.span()
+                if any(c0 <= sp[0] < c1 for c0, c1 in cover):
+                    continue
+                edits.append((sp, new))
+                cover.append(sp)
+                ww = True
+        if not edits:
+            continue
+        new_text = apply_edits(text, edits)
+        if new_text == text:
+            continue
+        if sl.mode in ("eval", "exec") and a.error is None and analyze(
+                new_text, sl.mode, sl.params, sl.func_params).error:
+            left.append(hit(sl, 1, (0, 0), "the rewrite wouldn't parse"))
+            continue
+        if sl.write is None:
+            left.append(hit(sl, 1, (0, 0), "can't be rewritten here"))
+            continue
+        rewrites.append(Rewrite(sl, new_text, _changed_lines(text, new_text),
+                                ww))
+    return RenamePlan(rewrites, left, unf, [])
+
+
+def plan_replace(slots: List[Slot], needle: str, new: str) -> RenamePlan:
+    """`!search <text> replace=<new>` (#493, §9.7): every occurrence of
+    the plain text in every slot. A slot whose formula would no longer
+    parse is left whole and listed."""
+    rewrites: List[Rewrite] = []
+    left: List[Hit] = []
+    for sl in slots:
+        if not isinstance(sl.text, str) or needle not in sl.text:
+            continue
+        new_text = sl.text.replace(needle, new)
+        if new_text == sl.text:
+            continue
+        if sl.mode in ("eval", "exec") and _analysis(sl).error is None \
+                and analyze(new_text, sl.mode, sl.params,
+                            sl.func_params).error:
+            line = normalize_body_source(
+                sl.text[:sl.text.index(needle)]).count("\n") + 1
+            left.append(Hit(sl.where, line, line_text(sl.text, line).strip(),
+                            (0, 0), True, "the replacement wouldn't parse"))
+            continue
+        if sl.write is None:
+            left.append(Hit(sl.where, 1, "", (0, 0), True,
+                            "can't be rewritten here"))
+            continue
+        rewrites.append(Rewrite(sl, new_text,
+                                _changed_lines(sl.text, new_text), False))
+    return RenamePlan(rewrites, left, [], [])
+
+
+def apply_plan(plan: RenamePlan) -> List[str]:
+    """Store every rewrite through its slot's writer; the log lines the
+    writes surfaced (var hooks)."""
+    log: List[str] = []
+    for rw in plan.rewrites:
+        got = rw.slot.write(rw.new_text)
+        if isinstance(got, list):
+            log += [str(x) for x in got]
+    return log
 
 
 _drift = name_table_drift()

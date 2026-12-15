@@ -347,8 +347,10 @@ Each of these was learned from a shipped bug.
 - **A new place that stores formulas** (a field holding a condition, a
   hook, a body): add it to the formula index's slot registry
   (`formula_index.match_slots` / `system_slots` / `walk_data`, or a key
-  in `FIELD_MODES`) and a marker for it to scenario 1489, so `!search`,
-  lint, delete warnings and rename notes read it (§7.25).
+  in `FIELD_MODES`) with a writer that stores through the place's own
+  chokepoint (`write_var`, a zone / tile mark, `system_library_write`),
+  and a marker for it to scenario 1489, so `!search`, lint, delete
+  warnings, rewriting renames and `replace=` read and write it (§7.25).
 - **A HOOK_CONTEXT binding:** `_who_arg` handles HOOK_CONTEXT_NAMES by set
   membership, so `entity[<binding>]` works automatically; check the binding is
   actually supplied in the fire site's extras.
@@ -6768,13 +6770,24 @@ in full: 1123-1139).
 
 ### 7.25 The formula index
 
-#568 (`formula_index.py`, design `docs/formula_index_design.md`; PR 1 of
-3 built: the registry, the analysis, `!search`, delete warnings, rename
-notes; 1489-1492).
+#568 (`formula_index.py`, design `docs/formula_index_design.md`; PRs 1
+and 2 of 3 built: the registry with a writer per slot, the analysis,
+`!search` with `replace=`, delete warnings, rewriting renames, `!func
+rename`, `!var rename`; 1489-1497).
 - **Slot registry:** `match_slots(m)`, `system_slots(mgr, s)`,
-  `template_slots(name, tpl)`, `prefab_slots(name, pf)` yield `Slot`s
-  (where, text, mode eval / exec / command / table, params,
-  action_mode, lint, func_params, func_name). The older lint generators
+  `template_slots(name, tpl, setter)`, `prefab_slots(name, pf, setter)`
+  yield `Slot`s (where, text, mode eval / exec / command / table, params,
+  action_mode, lint, func_params, func_name, `write`). `write(text)`
+  stores a new text through the place's own path: a unit's var through
+  `write_var` (no hooks for the text itself: an `actions` / `passives`
+  var is GM data), a Passive / FormulaFunction object replaced, a status
+  instance with `mark_changed`, a tile with `tile_touch`, a zone with
+  `zone_changed`, a corpse as a new record, team / map / match data
+  through their writers, a system's rule or library entry through
+  `system_rule_write` / `system_library_write` (an inherited entry
+  rewritten becomes the child's own), a template or prefab into the
+  working copy the caller stores. A slot without a writer (None) is
+  listed as left as written. The older lint generators
   (`_match_formula_slots`, `_system_formula_slots`, moved here from
   vtt_commands.py, labels unchanged) come first; `walk_data` adds what
   they never read: actions, held passives and watchers outside the
@@ -6828,10 +6841,54 @@ notes; 1489-1492).
   names its matches whose own copy uses the entry (they keep it until
   `!match sync`). After a delete, uncertain mentions and unfollowed
   references are counted (`_fi_unfollowed_note`).
-- **Rename notes** (`_mentions_note`, every rename that had one): the
-  index's hits for the old name, then the unfollowed count; formulas are
-  left as written until PR 2's rewriting renames. A differential over
-  the suite's 23 renames found every hit the old quoted-text scan found.
+- **Rewriting renames** (design §9; `_rename_rewrite`, every rename
+  that had a note: `!status`, `!zone`, `!zone def`, `!tile def`,
+  `!table`, `!macro`, `!map` rename and the `!system` forms;
+  `formula_index.plan_rename` / `apply_plan`): the certain hits are
+  rewritten by span, quotes kept (`_literal_edit`: a mention whose text
+  isn't exactly the quoted name is left), a function's parameter default
+  naming it too; command text (macros, aliases) as a whole word, listed
+  apart; each result re-parsed before it is stored. The reply lists what
+  was rewritten, what was left as written (a quoted mention outside a
+  known position, text that can't be written), data values equal to the
+  old name (possible matches, never rewritten) and the unfollowed count.
+  `templates=yes` also rewrites the server templates and prefabs the
+  caller may edit (old versions to the trash), else they are listed. A
+  system rename names the matches keeping their own copies until
+  `!match sync`; a rewrite of a system rule refreshes its matches' rules.
+  A differential over the suite's 23 renames found every hit the old
+  quoted-text scan found.
+- **`!func rename <name> <new_name> [templates=yes]`** (#492, 1493) and
+  `!system func rename <system> <name> <new_name>`: calls, the name
+  handed to map_with / filter_with / sort_by, a recursive call, macro
+  `eval` lines; refused onto an existing or built-in name; the author
+  record moves.
+- **`!var rename <path> <new_path> [system] [templates=yes]`** (#204,
+  1494-1495, `var_cmd`): every unit, part and corpse of the match, one
+  undo step, silent (`_var_rename_units`: no var hooks; clamps follow,
+  a partial marker records the move, corpses through new records), a
+  unit already holding the new path per `var_name_collision` (refuse
+  refuses the whole rename). Formulas: `entity[...]` paths at or under
+  the old one and the var functions' literal paths (`plan_var_rename`;
+  store and `source.` roots left alone), whole words in command text;
+  computed paths counted. `system` (`systems` capability) also renames
+  the system's default vars, default clamps, private_vars /
+  team_private_vars and the description var lists (`_var_rename_system`,
+  then `refresh_match_rules`), else names them (a private var renamed
+  without them is public until they follow). Saved templates / prefabs
+  whose units hold the old path are named, never moved
+  (`_library_vars_holding`). Refused: an engine var (named with its
+  rule), x / y / name / map, a `__` key, a new path inside the old.
+- **`!search <text> replace=<new> [confirm]`** (#493, 1496-1497,
+  `_search_replace`, `plan_replace`): plain text, every occurrence, in
+  the search's scope (the match, `system`, `templates`, `prefabs`,
+  `server`); without `confirm` a preview of each changed line before and
+  after, with it the rewrite: one undo step per match (the channel's
+  through `_snapshot_by_args`, every other through `_note_other_match`),
+  one `!system undo` step for the system, templates / prefabs to the
+  trash. A formula that would no longer parse is left and named.
+  Refused: `call:` / `var:` / `name:` queries (the renames), `i`,
+  `confirm` alone, a replacement equal to the text.
 - **Prefabs:** `prefab._used_funcs` reads calls and function values
   from the analysis (a regex for text that doesn't parse).
 
@@ -6897,7 +6954,8 @@ rejected already. Update this section in the PR that resolves an item.
   matches, never rewritten), computed var paths, function names held in
   a local, macro / alias text with holes (uncertain), undo history and
   the journal (old text), and unloaded files. #524 (unused definitions)
-  is not built for this reason.
+  is not built for this reason. A rename rewrites only the certain hits;
+  every reply counts what it left and couldn't follow.
 
 - **Dragged corpses fire no hooks** (user: a known limitation; code it
   when a game system needs it): `corpse_move` / `!ent tp <corpse>` cross
