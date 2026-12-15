@@ -35,7 +35,7 @@ import formula_index
 from formula_index import (_watcher_slots, _status_watchers, _status_passive_slots, _passive_slots, _action_slots,
                            _match_formula_slots, _function_or_none, _system_formula_slots, _status_level_formulas)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
-from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps
+from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
 from logic import is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
@@ -1530,7 +1530,8 @@ class CommandRegistry:
         pre_state = None
         pre_active_mid = mgr.active_by_channel.get(ctx.channel_key)
         if ((self._snapshot.get(name, True) or (
-                name, str(args[0]).lower() if args else "") in _SNAPSHOT_SUBS)
+                name, str(args[0]).lower() if args else "") in _SNAPSHOT_SUBS
+                or _snapshot_by_args(name, args))
                 and pre_active_mid is not None
                 and pre_active_mid in mgr.matches):
             m_pre = mgr.matches[pre_active_mid]
@@ -2403,6 +2404,15 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
 _SNAPSHOT_SUBS = frozenset({("turn", "set"), ("turn", "grant"),
                             ("turn", "roll"), ("turn", "done"),
                             ("turn", "reset")})
+
+def _snapshot_by_args(name: str, args: List[str]) -> bool:
+    """A command registered without undo snapshots whose words make it
+    change the match: `!search ... replace=<new> confirm` (#493)."""
+    if name.lower() != "search":
+        return False
+    low = [str(a).lower() for a in args[1:]]
+    return "confirm" in low and any(a.startswith("replace=") for a in low)
+
 
 # Commands that only read the match (no undo snapshot either): the journal
 # doesn't serialize it around them.
@@ -15272,8 +15282,9 @@ async def _system_tile(ctx: ReplyContext, args: List[str],
                               "tile template")
     tpl = SpecialTileTemplate.from_dict(entry)
     if action in ("rename", "copy"):
-        _check_tail(args, 5, (), f"!system tile {action} <system> <name> "
-                                 f"<new_name>")
+        _check_tail(args, 5, ("templates",),
+                    f"!system tile {action} <system> <name> <new_name>"
+                    + (" [templates=yes]" if action == "rename" else ""))
         new = args[4]
         if action == "copy":
             _copy_entry(lib, name, new, "tile template")
@@ -15284,9 +15295,12 @@ async def _system_tile(ctx: ReplyContext, args: List[str],
         lib = _rename_entry(lib, name, new, "tile template")
         lib[new]["name"] = new
         mgr.system_library_write(s, "tile_templates", lib)
+        note = _rename_rewrite(ctx, None, "tile template", name, new, args,
+                               system=s)
         return await ctx.send(f"Renamed tile template `{name}` to `{new}` on "
                               f"`{sys_name}` (matches made from now on get "
-                              f"`{new}`; live ones keep their own).")
+                              f"`{new}`; live ones keep their own)."
+                              + (f"\n{note}" if note else ""))
     if action in _GRANT_SUBS:
         reply = _tile_template_grant_edit(
             tpl, [action, *args[3:]],
@@ -15402,7 +15416,7 @@ async def _system_func(ctx: ReplyContext, args: List[str],
     s = mgr.get_system(sys_name)
     lib = mgr.system_library(s, "formula_functions")
     need = {"def": 6, "del": 4, "delete": 4, "remove": 4, "rm": 4,
-            "info": 4, "promote": 4, "list": 3}
+            "info": 4, "promote": 4, "list": 3, "rename": 5}
     if action not in need:
         return await _help_fallback(ctx, ["system", "func"], args[1])
     if await return_help_if_not_enough_args(ctx, args, need[action],
@@ -15424,6 +15438,27 @@ async def _system_func(ctx: ReplyContext, args: List[str],
             lines.append("Hidden here: " + ", ".join(f"`{h}`" for h in hidden))
         return await ctx.send("\n".join(lines))
     name = args[3]
+    if action == "rename":
+        _check_tail(args, 5, ("templates",), "!system func rename <system> "
+                                            "<name> <new_name> "
+                                            "[templates=yes]")
+        new = args[4]
+        if name not in lib:
+            raise NotFound(f"No formula function `{name}` on system "
+                           f"`{sys_name}`.")
+        if new in lib:
+            raise DuplicateId(f"A formula function `{new}` already exists "
+                              f"on `{sys_name}`.")
+        fn = FormulaFunction.from_dict(lib[name])
+        check_formula_function(new, list(fn.params), fn.defaults)
+        lib = _rename_entry(lib, name, new, "formula function")
+        lib[new]["name"] = new
+        mgr.system_library_write(s, "formula_functions", lib)
+        note = _rename_rewrite(ctx, None, "function", name, new, args,
+                               system=s)
+        return await ctx.send(f"Renamed formula function `{name}` to "
+                              f"`{new}` on `{sys_name}`."
+                              + (f"\n{note}" if note else ""))
     if action == "def":
         params, defaults = _func_params(args[4])
         body = normalize_body_source(" ".join(args[5:]).strip())
@@ -15722,6 +15757,11 @@ async def _system_status(ctx: ReplyContext, args: List[str],
     reply = await _status_def_sub(ctx, [action] + args[3:], scratch,
                                   "!system status {sub} " + sys_name, check)
     mgr.system_library_write(s, kind, scratch.status_definitions)
+    if action == "rename" and reply and not reply.startswith("❌") \
+            and len(args) > 4:
+        note = _rename_rewrite(ctx, None, "status", args[3], args[4], args,
+                               system=s)
+        reply += f"\n{note}" if note else ""
     if reply:
         await ctx.send(reply)
 
@@ -15804,6 +15844,11 @@ async def _system_zone(ctx: ReplyContext, args: List[str],
     reply = await _zone_def_sub(ctx, [action] + args[3:], scratch,
                                 "!system zone {sub} " + sys_name, check)
     mgr.system_library_write(s, kind, scratch.zone_definitions)
+    if action == "rename" and reply and not reply.startswith("❌") \
+            and len(args) > 4:
+        note = _rename_rewrite(ctx, None, "zone definition", args[3],
+                               args[4], args, system=s)
+        reply += f"\n{note}" if note else ""
     if reply:
         await ctx.send(reply)
 
@@ -16122,18 +16167,18 @@ async def _system_text_lib(ctx: ReplyContext, args: List[str],
         mgr.system_library_write(s, kind, lib)
         return await ctx.send(_system_deleted_line(mgr, s, kind, what, name))
     if action in ("rename", "copy"):
-        _check_tail(args, 5, (), f"!system {sub} {action} <system> <name> "
-                                 f"<new_name>")
+        _check_tail(args, 5, ("templates",),
+                    f"!system {sub} {action} <system> <name> <new_name>"
+                    + (" [templates=yes]" if action == "rename" else ""))
         new = args[4]
         if action == "copy":
             _copy_entry(lib, name, new, what)
             mgr.system_library_write(s, kind, lib)
             return await ctx.send(f"Copied {what} `{name}` to `{new}` on "
                                   f"`{sys_name}`.")
-        scratch = _system_scratch(mgr, s)
         lib = _rename_entry(lib, name, new, what)
         mgr.system_library_write(s, kind, lib)
-        note = _mentions_note(scratch, name, what)
+        note = _rename_rewrite(ctx, None, what, name, new, args, system=s)
         return await ctx.send(f"Renamed {what} `{name}` to `{new}` on "
                               f"`{sys_name}`." + (f"\n{note}" if note else ""))
     body = (" ".join(args[4:]).strip() if sub == "table"
@@ -16304,6 +16349,7 @@ registry.annotate_sub(
         "!system func <list <system> | info <system> <name> | "
         "def <system> <name> <params> <body ...> | "
         "remove <system> <name> [confirm] | "
+        "rename <system> <name> <new_name> [templates=yes] | "
         "promote <system> <name>>"
     ),
     desc=(
@@ -21947,11 +21993,12 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         return await ctx.send(f"Deleted map `{args[1]}`."
                               + ("\n" + "\n".join(log) if log else ""))
     if sub == "rename":
-        _check_tail(args, 3, (), "!map rename <name> <new_name>")
+        _check_tail(args, 3, ("templates",),
+                    "!map rename <name> <new_name> [templates=yes]")
         if len(args) < 3:
             raise VTTError("Usage: `!map rename <name> <new_name>`.")
         n = m.rename_map(args[1], args[2])
-        note = _mentions_note(m, args[1], "map")
+        note = _rename_rewrite(ctx, m, "map", args[1], args[2], args)
         return await ctx.send(
             f"Renamed map `{args[1]}` to `{args[2]}`"
             + (f" ({n} stored coordinate(s) updated)" if n else "") + "."
@@ -29932,9 +29979,11 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             # !tile def rename <name> <new_name>
             if await return_help_if_not_enough_args(ctx, args, 4, "tile", "def"):
                 return
-            _check_tail(args, 4, (), "!tile def rename <name> <new_name>")
+            _check_tail(args, 4, ("templates",),
+                        "!tile def rename <name> <new_name> [templates=yes]")
             n = m.rename_tile_template(args[2], args[3])
-            note = _mentions_note(m, args[2], "tile template")
+            note = _rename_rewrite(ctx, m, "tile template", args[2],
+                                   args[3], args)
             return await ctx.send(
                 f"Renamed tile template `{args[2]}` to `{args[3]}`"
                 + (f" ({n} placed tile(s) follow it)." if n else ".")
@@ -30859,7 +30908,8 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "rename":
         if await return_help_if_not_enough_args(ctx, args, 3, "zone", "rename"):
             return
-        _check_tail(args, 3, (), "!zone rename <name> <new_name>")
+        _check_tail(args, 3, ("templates",),
+                    "!zone rename <name> <new_name> [templates=yes]")
         why = m.status_aura_refusal(args[1], "renamed")
         if why:
             raise VTTError(why)
@@ -30873,7 +30923,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         m.rename_zone_in_grants(args[1], args[2])
         okey, nkey = f"zone:{args[1]}", f"zone:{args[2]}"
         m.rekey_hook_unit_data(lambda k: nkey if k == okey else k)
-        note = _mentions_note(m, args[1], "zone")
+        note = _rename_rewrite(ctx, m, "zone", args[1], args[2], args)
         return await ctx.send(f"Renamed zone `{args[1]}` to `{args[2]}`."
                               + (f"\n{note}" if note else ""))
 
@@ -31979,10 +32029,11 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
                 f"of any shape with `!zone new [<name>] def={name}` (without "
                 f"a name, one is made for you).")
     if sub == "rename":
-        _check_tail(args, 3, (), prefix.format(sub="rename")
-                    + " <name> <new_name>")
+        _check_tail(args, 3, ("templates",), prefix.format(sub="rename")
+                    + " <name> <new_name> [templates=yes]")
         n = m.rename_zone_def(name, args[2])
-        note = _mentions_note(m, name, "zone definition")
+        note = _rename_rewrite(ctx, m, "zone definition", name, args[2],
+                               args)
         return (f"Renamed zone definition `{name}` to `{args[2]}`"
                 + (f" ({n} zone(s) follow it)." if n else ".")
                 + (f"\n{note}" if note else ""))
@@ -32891,7 +32942,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
     if sub == "rename":
         if await return_help_if_not_enough_args(ctx, args, 3, "status", "rename"):
             return ""
-        _check_tail(args, 3, (), "!status rename <name> <new_name>")
+        _check_tail(args, 3, ("templates",),
+                    "!status rename <name> <new_name> [templates=yes]")
         n = m.rename_status(args[1], args[2])
         bits = [f"{v} {k}" for k, v in (
             ("live instance(s)", n["instances"]),
@@ -32899,7 +32951,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
             ("other definition(s)' removes / blocked_by", n["definitions"]),
             ("immunity / resistance var(s)", n["vars"]),
             ("zone grant(s)", n.get("zone grants", 0))) if v]
-        note = _mentions_note(m, args[1], "status")
+        note = _rename_rewrite(ctx, m, "status", args[1], args[2], args)
         return (
             f"Renamed status `{args[1]}` to `{args[2]}`"
             + (f" (with {', '.join(bits)})." if bits else ".")
@@ -34674,6 +34726,30 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             )
         return await ctx.send(f"Defined formula function `{fn.signature()}`.")
 
+    # ---- rename <name> <new_name> ----
+    if sub == "rename":
+        if await return_help_if_not_enough_args(ctx, args, 3, "func",
+                                                "rename"):
+            return
+        old, new = args[1], args[2]
+        _check_tail(args, 3, ("templates",),
+                    "!func rename <name> <new_name> [templates=yes]")
+        fn = m.formula_functions.get(old)
+        if fn is None:
+            raise NotFound(f"No formula function `{old}` (`!func list`).")
+        if new in m.formula_functions:
+            raise DuplicateId(f"A formula function `{new}` already exists.")
+        _check_owner(m, "func", old, ctx)
+        m.define_formula_function(new, list(fn.params), fn.body,
+                                  overwrite=False,
+                                  defaults=dict(fn.defaults or {}))
+        del m.formula_functions[old]
+        if old in m.func_authors:
+            m.func_authors[new] = m.func_authors.pop(old)
+        note = _rename_rewrite(ctx, m, "function", old, new, args)
+        return await ctx.send(f"Renamed formula function `{old}` to `{new}`."
+                              + (f"\n{note}" if note else ""))
+
     # ---- del <name> ----
     if sub == "remove":
         if await return_help_if_not_enough_args(ctx, args, 2, "func", "remove"):
@@ -35261,6 +35337,21 @@ registry.annotate_sub(
         "The body is validated at definition time; parameters and the "
         "function's own name (for recursion) are in scope. Redefining "
         "an existing name overwrites it."
+    ),
+)
+registry.annotate_sub(
+    "func", "rename",
+    usage="!func rename <name> <new_name> [templates=yes]",
+    desc=(
+        "Rename a formula function and rewrite its calls in every stored "
+        "formula of the match (the formula index, #492): calls, its name "
+        "handed to map_with / filter_with / sort_by, its own recursive "
+        "calls; whole words in macro and alias text are rewritten and "
+        "listed apart. Quoted mentions elsewhere and calls the index "
+        "can't follow (a name built at run time) are listed and left as "
+        "written. Server templates and prefabs naming it are listed; "
+        "`templates=yes` rewrites those you may edit (old versions go to "
+        "the trash). One undo step."
     ),
 )
 registry.annotate_sub(
@@ -36869,7 +36960,9 @@ async def macro_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub in ("rename", "copy"):
         if await return_help_if_not_enough_args(ctx, args, 3, "macro", sub):
             return
-        _check_tail(args, 3, (), f"!macro {sub} <name> <new_name>")
+        _check_tail(args, 3, ("templates",),
+                    f"!macro {sub} <name> <new_name>"
+                    + (" [templates=yes]" if sub == "rename" else ""))
         if sub == "rename":
             _check_macro_owner(m, args[1], ctx)
         if sub == "copy":
@@ -36879,7 +36972,7 @@ async def macro_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         m.macros = _rename_entry(m.macros, args[1], args[2], "macro")
         if args[1] in m.macro_authors:
             m.macro_authors[args[2]] = m.macro_authors.pop(args[1])
-        note = _mentions_note(m, args[1], "macro")
+        note = _rename_rewrite(ctx, m, "macro", args[1], args[2], args)
         return await ctx.send(f"Renamed macro `{args[1]}` to `{args[2]}`."
                               + (f"\n{note}" if note else ""))
 
@@ -37110,9 +37203,10 @@ async def table_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "rename":
         if await return_help_if_not_enough_args(ctx, args, 3, "table", "rename"):
             return
-        _check_tail(args, 3, (), "!table rename <name> <new_name>")
+        _check_tail(args, 3, ("templates",),
+                    "!table rename <name> <new_name> [templates=yes]")
         m.tables = _rename_entry(m.tables, args[1], args[2], "table")
-        note = _mentions_note(m, args[1], "table")
+        note = _rename_rewrite(ctx, m, "table", args[1], args[2], args)
         return await ctx.send(f"Renamed table `{args[1]}` to `{args[2]}`."
                               + (f"\n{note}" if note else ""))
 
@@ -40948,6 +41042,308 @@ _FI_KIND_NOUN = {"function": "function", "status": "status", "table": "table",
 _FI_KIND_QUERY = {"function": "call:{n}"}
 
 
+def _fi_templates_opt(args: List[str]) -> bool:
+    """`templates=yes|no` on a rename (§9.4): rewrite the server templates
+    and prefabs the caller may edit."""
+    for a in args:
+        if a.lower().startswith("templates="):
+            v = a.split("=", 1)[1].lower()
+            if v not in ("yes", "no", "on", "off", "true", "false"):
+                raise VTTError("`templates=` takes yes or no.")
+            return v in ("yes", "on", "true")
+    return False
+
+
+def _fi_rewrite_library(ctx: ReplyContext, mgr: MatchManager, kind: str,
+                        old: str, new: str, write: bool,
+                        plan_fn: Any = None,
+                        libs: Tuple[str, ...] = ("templates", "prefabs"),
+                        rows: Optional[List[str]] = None,
+                        left: Optional[List[Any]] = None
+                        ) -> Tuple[List[str], List[str]]:
+    """The server templates and prefabs naming `kind` `old`: rewritten
+    (with `write`, those the caller may edit; the old version goes to the
+    trash) or listed. Returns (rewritten lines, listed lines); `rows`
+    collects each changed line, before and after (a replace's preview)."""
+    done: List[str] = []
+    listed: List[str] = []
+    plan_fn = plan_fn or (lambda slots: formula_index.plan_rename(
+        slots, kind, old, new))
+    for lib, store in (("templates", mgr.templates), ("prefabs",
+                                                      mgr.prefabs)):
+        if lib not in libs:
+            continue
+        for name, entry in sorted(store.items()):
+            if lib == "templates" and _template_hidden(ctx, mgr, entry):
+                continue
+            work = jcopy(entry)
+            setter = (lambda p, t, _w=work: formula_index.set_in(_w, p, t))
+            slots = list(formula_index.template_slots(name, work, setter)
+                         if lib == "templates" else
+                         formula_index.prefab_slots(name, work, setter))
+            plan = plan_fn(slots)
+            if left is not None:
+                left += plan.left
+            if not plan.rewrites:
+                continue
+            noun = "template" if lib == "templates" else "prefab"
+            may = _template_saver_ok(ctx, entry, lib)
+            if rows is not None:
+                rows += _fi_replace_rows(plan.rewrites)
+            if not write or not may:
+                why = " (saved by someone else)" if write else ""
+                listed.append(f"- {noun} `{name}`: "
+                              f"{len(plan.rewrites)} formula(s){why}")
+                continue
+            formula_index.apply_plan(plan)
+            saver = (entry.get("saved_by"), entry.get("saved_by_name"))
+            if lib == "templates":
+                _store_template(ctx, mgr, name, work, saver=saver,
+                                check_saver=False)
+                _template_changed(mgr, name, "edited")
+            else:
+                _store_prefab(ctx, mgr, name, work, saver=saver,
+                              check_saver=False)
+                _prefab_changed(mgr, name, "edited")
+            done.append(f"- {noun} `{name}`: {len(plan.rewrites)} "
+                        f"formula(s)")
+    return done, listed
+
+
+def _fi_replace_rows(rewrites: List[Any]) -> List[str]:
+    """Each changed line of a replace's rewrites, before and after."""
+    out: List[str] = []
+
+    def cut(t: str) -> str:
+        t = t.strip().replace("`", "'")
+        return t[:77] + "..." if len(t) > 80 else t
+    for rw in rewrites:
+        old_lines = normalize_body_source(rw.slot.text).split("\n")
+        new_lines = normalize_body_source(rw.new_text).split("\n")
+        same = len(old_lines) == len(new_lines)
+        for ln, txt in rw.lines[:3]:
+            before = (f"`{cut(old_lines[ln - 1])}` → " if same
+                      and 0 < ln <= len(old_lines) else "")
+            out.append(f"- {rw.slot.where} line {ln}: {before}"
+                       f"`{cut(txt)}`")
+        if len(rw.lines) > 3:
+            out.append(f"  (+{len(rw.lines) - 3} more line(s) in "
+                       f"{rw.slot.where})")
+    return out
+
+
+async def _search_replace(ctx: ReplyContext, mgr: MatchManager, m: Match,
+                          query: Tuple[Any, ...], words: Set[str],
+                          new: str, confirm: bool, limit: int) -> None:
+    """`!search <text> replace=<new> [confirm]` (#493, design §9.7): every
+    occurrence of the plain text in the stored formulas, macros, aliases
+    and tables of the search's scope. Without `confirm` it shows what
+    would change; with it, the rewrite is one undo step per match (the
+    channel's, and each other match `server` reaches) and one `!system
+    undo` step for the system scope. A formula that would no longer parse
+    is left whole and named."""
+    if query[0] != "text":
+        raise VTTError(
+            "`replace=` takes plain text: a name is renamed with its own "
+            "command, which also renames the thing itself (`!func rename`, "
+            "`!status rename`, `!var rename`, `!zone rename`, ...).")
+    if len(query) > 2 and query[2]:
+        raise VTTError("`replace=` matches the text exactly: drop `i`.")
+    needle = query[1]
+    if not needle:
+        raise VTTError("Name the text to replace.")
+    if needle == new:
+        raise VTTError(f"`{needle}` would be replaced by itself.")
+    matches: List[Match] = [m]
+    if "server" in words:
+        matches += [mm for _mid, mm in sorted(mgr.matches.items())
+                    if mm is not m]
+    plans: List[Tuple[Optional[Match], Any, Any]] = []
+    for mm in matches:
+        prefix = "" if len(matches) == 1 else f"match `{mm.id}` "
+        plans.append((mm, None, formula_index.plan_replace(
+            _fi_prefixed(prefix, formula_index.match_slots(mm)),
+            needle, new)))
+    s = mgr.systems.get(m.system_name) if "system" in words else None
+    if s is not None:
+        plans.append((None, s, formula_index.plan_replace(
+            _fi_prefixed(f"system `{s.name}` ",
+                         formula_index.system_slots(mgr, s)),
+            needle, new)))
+    libs = tuple(w for w in ("templates", "prefabs") if w in words)
+    rows: List[str] = []
+    lib_done: List[str] = []
+    lib_listed: List[str] = []
+    lib_left: List[Any] = []
+    if libs:
+        lib_done, lib_listed = _fi_rewrite_library(
+            ctx, mgr, "", needle, new, confirm,
+            plan_fn=lambda slots: formula_index.plan_replace(
+                slots, needle, new), libs=libs,
+            rows=None if confirm else rows, left=lib_left)
+    n = sum(len(p.rewrites) for _mm, _s, p in plans)
+    left = [h for _mm, _s, p in plans for h in p.left] + lib_left
+    log: List[str] = []
+    if confirm:
+        for mm, sys_, plan in plans:
+            if not plan.rewrites:
+                continue
+            if mm is not None and mm is not m:
+                _note_other_match(mgr, mm.id)
+            log += formula_index.apply_plan(plan)
+            if sys_ is not None:
+                mgr.refresh_match_rules(sys_.name)
+    match_rows = [r for _mm, _s, p in plans
+                  for r in _fi_replace_rows(p.rewrites)]
+    head = ("🔁 Replaced" if confirm else "🔎 Would replace")
+    out = [f"{head} `{needle}` with `{new}` in {n} stored text(s)"
+           + (f" and {len(lib_done)} template(s) / prefab(s)"
+              if confirm and lib_done else "")
+           + (":" if n or (confirm and lib_done) else ".")]
+    out += _fi_capped(match_rows, limit)
+    if confirm and lib_done:
+        out.append("🔁 Server templates / prefabs rewritten (the old "
+                   "versions are in the trash):")
+        out += _fi_capped(lib_done, limit)
+    elif rows:
+        out.append("Server templates / prefabs:")
+        out += _fi_capped(rows, limit)
+    if left:
+        out.append(f"⚠️ Left as written ({len(left)}):")
+        out += _fi_capped([_fi_line(h) + f" — {h.via}" for h in left],
+                          limit)
+    if confirm and lib_listed:
+        out.append("⚠️ Server templates / prefabs left as written "
+                   "(saved by someone else):")
+        out += _fi_capped(lib_listed, limit)
+    if not confirm and (n or rows):
+        out.append("Run the same command with `confirm` to apply it.")
+    await ctx.send("\n".join(out + log))
+
+
+def _fi_rename_report(noun: str, old: str, new: str, plan: Any,
+                      limit: int, tpl_done: List[str],
+                      tpl_listed: List[str], data: List[str],
+                      tail: str = "") -> str:
+    """The lines a rewriting rename adds to its reply (§9.5)."""
+    out: List[str] = []
+    exact = [r for r in plan.rewrites if not r.whole_word]
+    loose = [r for r in plan.rewrites if r.whole_word]
+
+    def rows(rws: List[Any]) -> List[str]:
+        lines = []
+        for rw in rws:
+            for ln, txt in rw.lines[:3]:
+                t = txt.replace("`", "'")
+                lines.append(f"- {rw.slot.where} line {ln}: "
+                             f"`{t[:107] + '...' if len(t) > 110 else t}`")
+        return lines
+    if exact:
+        out.append(f"🔁 Rewrote {len(exact)} stored formula(s) naming "
+                   f"{noun} `{old}`:")
+        out += _fi_capped(rows(exact), limit)
+    if loose:
+        out.append(f"🔁 Rewrote `{old}` as a whole word in {len(loose)} "
+                   f"macro / alias text(s); check these read as meant:")
+        out += _fi_capped(rows(loose), limit)
+    if plan.defaults:
+        out.append("🔁 Rewrote parameter default(s): " + ", ".join(
+            f"`{f}({p}=...)`" for f, p in plan.defaults))
+    if tpl_done:
+        out.append("🔁 Rewrote server templates / prefabs (the old versions "
+                   "are in the trash):")
+        out += _fi_capped(tpl_done, limit)
+    if plan.left:
+        out.append(f"⚠️ Left as written ({len(plan.left)}): `{old}` outside "
+                   f"a known position, or text the rename couldn't edit:")
+        out += _fi_capped([_fi_line(h) + f" — {h.via}"
+                           for h in plan.left], limit)
+    if tpl_listed:
+        out.append(f"⚠️ Server templates / prefabs naming `{old}`, left as "
+                   f"written (`templates=yes` rewrites those you may "
+                   f"edit):")
+        out += _fi_capped(tpl_listed, limit)
+    if data:
+        out.append(f"⚠️ Possible matches in data, left as written "
+                   f"({len(data)}):")
+        out += _fi_capped([f"- {d}" for d in data], limit)
+    if plan.unfollowed:
+        out.append(f"⚠️ {len(plan.unfollowed)} reference(s) the formula "
+                   f"index can't follow may name `{old}` "
+                   f"(`!search name:{_MENTION_KINDS.get(noun, noun)}:"
+                   f"{old}`).")
+    if tail:
+        out.append(tail)
+    return "\n".join(out)
+
+
+def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
+                    old: str, new: str, args: List[str],
+                    system: Any = None, rename_defaults: bool = True) -> str:
+    """After renaming `what` `old` to `new`: rewrite the stored formulas
+    naming it (§9.5) in match `m` (or, with `system`, in that system's
+    own rules and libraries) and, with `templates=yes`, the server
+    templates and prefabs the caller may edit; report what was rewritten
+    and what was left. Data values equal to the old name are listed."""
+    mgr = CURRENT_WORKSPACE.get()
+    kind = _MENTION_KINDS.get(what)
+    if mgr is None or kind is None or (m is not None and m.id == "_system"
+                                       and system is None):
+        return ""
+    if system is not None:
+        slots = list(formula_index.system_slots(mgr, system))
+        funcs = _fi_funcs(None, mgr.system_library(system,
+                                                   "formula_functions"))
+        limit_m = _channel_match_or_none(mgr, ctx)
+    else:
+        slots = list(formula_index.match_slots(m))
+        funcs = _fi_funcs(m, None)
+        limit_m = m
+    plan = formula_index.plan_rename(slots, kind, old, new, funcs)
+    log = formula_index.apply_plan(plan)
+    if system is not None and any(
+            rw.slot.where.startswith(("rule `", "default passive `"))
+            for rw in plan.rewrites):
+        mgr.refresh_match_rules(system.name)
+    if rename_defaults and plan.defaults:
+        for fname, p in plan.defaults:
+            if system is not None:
+                lib = mgr.system_library(system, "formula_functions")
+                if isinstance(lib.get(fname), dict):
+                    lib[fname].setdefault("defaults", {})[p] = new
+                    mgr.system_library_write(system, "formula_functions",
+                                             lib)
+            elif fname in m.formula_functions:
+                m.formula_functions[fname].defaults[p] = new
+    tpl_left: List[Any] = []
+    tpl_done, tpl_listed = _fi_rewrite_library(
+        ctx, mgr, kind, old, new, _fi_templates_opt(args), left=tpl_left)
+    plan.left.extend(h for h in tpl_left if h.certain)
+    data: List[str] = []
+    if m is not None and system is None and kind not in ("function",):
+        data = formula_index.data_matches(
+            formula_index.match_data_stores(m), old)
+    tail = ""
+    if system is not None:
+        users = []
+        for mid, mm in sorted(mgr.matches.items()):
+            if mm.system_name != system.name:
+                continue
+            hits, _u = _fi_uses(ctx, mgr, mm, kind, old)
+            if any(h.certain for h in hits):
+                users.append(f"`{mid}`")
+        if users:
+            tail = (f"ℹ️ Match(es) {', '.join(users)} keep their own copies "
+                    f"naming `{old}` until `!match sync`.")
+    limit = int(limit_m.rules.get("search_result_limit", 50)) \
+        if limit_m is not None else 50
+    text = _fi_rename_report(what, old, new, plan, limit, tpl_done,
+                             tpl_listed, data, tail)
+    if log:
+        text = "\n".join([text] + log) if text else "\n".join(log)
+    return text
+
+
 def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
              kind: str, name: str, own: str = "",
              system: Any = None, server_wide: bool = False,
@@ -41108,10 +41504,267 @@ def _fi_unfollowed_note(ctx: ReplyContext, mgr: MatchManager,
     return (f"\n⚠️ {' and '.join(what)} may have used it (`!search {q}`).")
 
 
+def _path_moved(p: Any, old: str, new: str) -> Any:
+    """`p` with the var path `old` (or a path under it) renamed `new`;
+    anything else unchanged."""
+    if isinstance(p, str) and (p == old or p.startswith(old + ".")):
+        return new + p[len(old):]
+    return p
+
+
+def _clamp_dict_moved(cd: Dict[str, Any], old: str,
+                      new: str) -> Dict[str, Any]:
+    out = dict(cd)
+    for k in ("path", "max", "min"):
+        if k in out:
+            out[k] = _path_moved(out[k], old, new)
+    return out
+
+
+_VAR_LIST_RULES = ("private_vars", "team_private_vars",
+                   "entity_description_shown_vars",
+                   "entity_description_hidden_vars")
+
+
+def _var_rename_units(m: Match, old: str, new: str
+                      ) -> Tuple[List[str], List[str], List[str]]:
+    """Move var `old` to `new` on every unit, part and corpse of `m`
+    holding it, silently (no var hooks), with their clamps; a partial
+    template's marker records the move (as sync_var_names does). Returns
+    (units moved, corpses moved, notes). var_name_collision decides a
+    unit already holding `new` (refuse raises before anything moves)."""
+    from logic import _rel_get, _rel_set, _rel_del
+    mode = str(m.rules.get("var_name_collision", "tracked"))
+    plan: List[Any] = []
+    notes: List[str] = []
+    for eid, e in sorted(m.entities.items()):
+        found, value = _rel_get(e.vars, old)
+        if not found:
+            continue
+        clash, _v = _rel_get(e.vars, new)
+        if clash and mode == "refuse":
+            raise VTTError(f"`{eid}` already has a var `{new}`: moving its "
+                           f"`{old}` there would overwrite it "
+                           f"(var_name_collision is refuse). Nothing was "
+                           f"renamed.")
+        if clash and mode == "existing":
+            notes.append(f"`{eid}`: kept its existing `{new}`; `{old}` "
+                         f"stays.")
+            continue
+        if clash:
+            notes.append(f"`{eid}`: `{old}` replaced the `{new}` it had.")
+        plan.append((e, jcopy(value)))
+    corpses: List[Any] = []
+    for mp in m.maps.values():
+        for cid, rec in sorted(mp.corpses.items()):
+            ent = rec.get("entity") if isinstance(rec, dict) else None
+            vars_ = ent.get("vars") if isinstance(ent, dict) else None
+            if isinstance(vars_, dict) and _rel_get(vars_, old)[0]:
+                corpses.append((mp, cid))
+    moved: List[str] = []
+    for e, value in plan:
+        _rel_del(e.vars, old)
+        _rel_set(e.vars, new, value)
+        if e.clamps:
+            e.clamps = {_path_moved(p, old, new): ClampSpec.from_dict(
+                _clamp_dict_moved(c.to_dict(), old, new))
+                for p, c in e.clamps.items()}
+        e.mark_changed()
+        m.track_template_change(e, old, deleted=True)
+        m.track_template_change(e, new, deleted=False)
+        moved.append(f"`{e.id}`")
+    done_c: List[str] = []
+    for mp, cid in corpses:
+        rec = jcopy(mp.corpses[cid])
+        vars_ = rec["entity"]["vars"]
+        found, value = _rel_get(vars_, old)
+        if _rel_get(vars_, new)[0] and mode == "existing":
+            continue
+        _rel_del(vars_, old)
+        _rel_set(vars_, new, value)
+        cl = rec["entity"].get("clamps")
+        if isinstance(cl, dict):
+            rec["entity"]["clamps"] = {
+                _path_moved(p, old, new): _clamp_dict_moved(c, old, new)
+                if isinstance(c, dict) else c for p, c in cl.items()}
+        mp.corpses[cid] = rec
+        done_c.append(f"`{cid}`")
+    return moved, done_c, notes
+
+
+def _var_rename_system(mgr: MatchManager, s: Any, old: str, new: str,
+                       write: bool) -> List[str]:
+    """The system rules naming the var path `old` (default vars, default
+    clamps, the private / description var lists): rewritten with `write`,
+    else named. Returns the lines for the reply."""
+    out: List[str] = []
+    dv = mgr.system_value(s, "default_entity_vars") or {}
+    if isinstance(dv, dict) and any(k == old or str(k).startswith(old + ".")
+                                    for k in dv):
+        if write:
+            mgr.system_rule_write(s, "default_entity_vars", {
+                _path_moved(k, old, new): v for k, v in dv.items()})
+        out.append("default_entity_vars")
+    dc = mgr.system_value(s, "default_clamps") or []
+    if isinstance(dc, list) and any(
+            isinstance(c, dict) and _clamp_dict_moved(c, old, new) != c
+            for c in dc):
+        if write:
+            mgr.system_rule_write(s, "default_clamps", [
+                _clamp_dict_moved(c, old, new) if isinstance(c, dict) else c
+                for c in dc])
+        out.append("default_clamps")
+    for rule in _VAR_LIST_RULES:
+        raw = str(mgr.system_value(s, rule) or "")
+        words = [w.strip() for w in raw.split(",")]
+        moved = [_path_moved(w, old, new) for w in words]
+        if moved != words:
+            if write:
+                mgr.system_rule_write(s, rule, ", ".join(
+                    w for w in moved if w))
+            out.append(rule)
+    return out
+
+
+@registry.command(
+    "var", usage="!var rename <path> <new_path> [system] [templates=yes]",
+    desc=(
+        "`!var rename <path> <new_path>` (#204) renames a GM var on every "
+        "unit, part and corpse of the match (a path under it moves along: "
+        "`inventory` -> `bag` moves `inventory.potion` to `bag.potion`), "
+        "silently and in one undo step: its clamps follow, a partial "
+        "template's marker records the move, and the var_name_collision "
+        "rule decides a unit already holding the new path. Formulas "
+        "naming the path are rewritten by the formula index: "
+        "`entity[...]` paths and the var functions' literal path "
+        "arguments; whole words in macro and alias text, listed apart; "
+        "computed paths (`var_get(self, p)`) are counted and left. "
+        "`system` (an administrator) also renames it in the channel "
+        "system's default vars, default clamps and the private / "
+        "description var lists; without it those are named. "
+        "`templates=yes` rewrites the formulas of the server templates "
+        "and prefabs you may edit (their saved vars are named, not "
+        "moved). An engine var (hp, team, ... the var-name rules) is "
+        "renamed with its rule."
+    ),
+)
+async def var_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    if not args:
+        return await ctx.send(registry.help_for(["var"])[1])
+    if args[0].lower() != "rename":
+        return await _help_fallback(ctx, ["var"], args[0])
+    usage = "!var rename <path> <new_path> [system] [templates=yes]"
+    if len(args) < 3:
+        raise VTTError(f"Usage: `{usage}`.")
+    old, new = args[1], args[2]
+    flags = [a.lower() for a in args[3:] if "=" not in a]
+    if any(f != "system" for f in flags):
+        raise VTTError(f"Unexpected `{' '.join(flags)}` — usage: "
+                       f"`{usage}`.")
+    _check_options([a for a in args[3:] if "=" in a], ("templates",),
+                   "!var rename")
+    use_system = "system" in flags
+    m = active_match(mgr, ctx)
+    for p in (old, new):
+        check_store_path(p)
+        seg = p.split(".", 1)[0]
+        if seg in RESERVED_VAR_PATHS:
+            raise VTTError(f"`{seg}` is the unit's "
+                           f"{reserved_path_meaning(seg)}, not a var.")
+        if seg.startswith("__"):
+            raise VTTError(f"`{seg}` is an engine var (a `__` key); it "
+                           f"isn't renamed here.")
+    engine = {str(m.rules.get(r) or "") for r in VAR_NAME_RULES}
+    for p in (old, new):
+        if p.split(".", 1)[0] in engine:
+            rule = next(r for r in VAR_NAME_RULES
+                        if str(m.rules.get(r) or "") == p.split(".", 1)[0])
+            raise VTTError(f"`{p.split('.', 1)[0]}` is the var the "
+                           f"`{rule}` rule names: rename it with `!system "
+                           f"set <system> {rule} <name>`.")
+    if old == new or new.startswith(old + ".") or old.startswith(new + "."):
+        raise VTTError("The new path can't be the old one, or inside it, "
+                       "or hold it.")
+    if use_system and not _caller_may(ctx, "systems"):
+        raise VTTError("`system` needs a server administrator (or the "
+                       "`systems` capability).")
+    s = mgr.systems.get(m.system_name)
+    moved, corpses, notes = _var_rename_units(m, old, new)
+    slots = list(formula_index.match_slots(m))
+    plan = formula_index.plan_var_rename(slots, old, new)
+    log = formula_index.apply_plan(plan)
+    sys_lines = (_var_rename_system(mgr, s, old, new, use_system)
+                 if s is not None else [])
+    if sys_lines and use_system:
+        mgr.refresh_match_rules(s.name)
+    tpl_done, tpl_listed = _fi_rewrite_library(
+        ctx, mgr, "var_path", old, new, _fi_templates_opt(args),
+        plan_fn=lambda sl: formula_index.plan_var_rename(sl, old, new))
+    limit = int(m.rules.get("search_result_limit", 50))
+    out = [f"Renamed var `{old}` to `{new}` on {len(moved)} unit(s)"
+           + (f" and {len(corpses)} corpse(s)" if corpses else "") + "."]
+    if moved:
+        out += _fi_capped(["- " + ", ".join(moved)], limit)
+    out += notes
+    if sys_lines:
+        if use_system:
+            out.append(f"🔁 System `{s.name}`: renamed in "
+                       + ", ".join(f"`{r}`" for r in sys_lines) + ".")
+        else:
+            out.append(f"⚠️ System `{s.name}` still names `{old}` in "
+                       + ", ".join(f"`{r}`" for r in sys_lines)
+                       + f" (add `system` to rename it there).")
+    rep = _fi_rename_report("var", old, new, plan, limit, tpl_done,
+                            tpl_listed, [])
+    if rep:
+        out.append(rep.replace("naming var", "naming var path"))
+    held = _library_vars_holding(ctx, mgr, old)
+    if held:
+        out.append(f"⚠️ Server templates / prefabs whose saved units hold "
+                   f"`{old}`, left as saved (a spawn brings the old name; "
+                   f"re-save them from a renamed unit):")
+        out += _fi_capped([f"- {h}" for h in held], limit)
+    await ctx.send("\n".join(out + log))
+
+
+def _path_in(node: Any, path: str) -> bool:
+    for seg in path.split("."):
+        if not isinstance(node, dict) or seg not in node:
+            return False
+        node = node[seg]
+    return True
+
+
+def _library_vars_holding(ctx: ReplyContext, mgr: MatchManager,
+                          path: str) -> List[str]:
+    """The entity templates (their units and parts) and prefabs (their
+    units and corpses) whose saved vars hold `path` (`!var rename`
+    names them; a partial's data is given at a path of the GM's
+    choosing, so it isn't judged)."""
+    out: List[str] = []
+    for name, tpl in sorted(mgr.templates.items()):
+        if not isinstance(tpl, dict) or tpl.get("kind") == "partial" \
+                or _template_hidden(ctx, mgr, tpl):
+            continue
+        bodies = [tpl] + [p for p in (tpl.get("parts") or [])
+                          if isinstance(p, dict)]
+        if any(_path_in(b.get("vars"), path) for b in bodies):
+            out.append(f"template `{name}`")
+    for name, pf in sorted(mgr.prefabs.items()):
+        units = [u for u in (pf.get("units") or []) if isinstance(u, dict)]
+        for c in pf.get("corpses") or []:
+            rec = c[3] if isinstance(c, list) and len(c) > 3 else None
+            if isinstance(rec, dict) and isinstance(rec.get("entity"), dict):
+                units.append(rec["entity"])
+        if any(_path_in(u.get("vars"), path) for u in units):
+            out.append(f"prefab `{name}`")
+    return out
+
+
 @registry.command(
     "search", access="host_only", snapshot=False,
     usage=("!search <query> [i] [system] [templates] [prefabs] [server] "
-           "[limit=<n>]"),
+           "[limit=<n>] [replace=<new> [confirm]]"),
     desc=(
         "Where stored formulas use something (#203, the formula index). "
         "`<query>` is `<text>`, `call:<fn>`, `var:<path>[@<unit>]` or "
@@ -41147,10 +41800,16 @@ async def search_cmd(ctx: ReplyContext, args: List[str],
     query = _fi_query(args[0])
     words: Set[str] = set()
     limit = int(m.rules.get("search_result_limit", 50))
+    replace: Optional[str] = None
+    confirm = False
     for w in args[1:]:
         low = w.lower()
         if low in _SEARCH_SCOPE_WORDS:
             words.add(low)
+        elif low.startswith("replace="):
+            replace = w.split("=", 1)[1]
+        elif low == "confirm":
+            confirm = True
         elif low == "i" and query[0] == "text":
             query = ("text", query[1], True)
         elif low.startswith("limit="):
@@ -41164,7 +41823,9 @@ async def search_cmd(ctx: ReplyContext, args: List[str],
         else:
             raise VTTError(f"Unexpected `{w}` — usage: `!search <query> "
                            f"[i] [system] [templates] [prefabs] [server] "
-                           f"[limit=<n>]`.")
+                           f"[limit=<n>] [replace=<new> [confirm]]`.")
+    if confirm and replace is None:
+        raise VTTError("`confirm` applies a `replace=`.")
     if ({"system", "server"} & words) and not _caller_may(ctx, "systems"):
         raise VTTError("`system` and `server` searches need a server "
                        "administrator (or the `systems` capability).")
@@ -41177,6 +41838,9 @@ async def search_cmd(ctx: ReplyContext, args: List[str],
                        f"this channel shows team `{pov}`'s view, which "
                        f"players read: run it in a channel without a team "
                        f"view.")
+    if replace is not None:
+        return await _search_replace(ctx, mgr, m, query, words, replace,
+                                     confirm, limit)
     slots, stores, funcs, scope = _fi_scope(ctx, mgr, m, words)
     found = formula_index.find(slots, query, funcs)
     shown = {"text": f"`{query[1]}`", "call": f"calls of `{query[1]}`",

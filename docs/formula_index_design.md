@@ -1,9 +1,10 @@
 # The formula index (#568) and what builds on it: agreed design
 
 Status: design agreed with the user (every question below answered in
-chat, mostly as recommended). PR 1 of §12 is built (the registry, the
-analysis, `!search`, delete warnings, rename notes; CLAUDE.md §7.25);
-PR 2 and PR 3 are not. Read this whole file before touching any part of it. §11 lists
+chat, mostly as recommended). PRs 1 and 2 of §12 are built (the
+registry with a writer per slot, the analysis, `!search` with
+`replace=`, delete warnings, rewriting renames, `!func rename`, `!var
+rename`; CLAUDE.md §7.25); PR 3 is not. Read this whole file before touching any part of it. §11 lists
 what the index can't see: every feature built on it inherits those
 limits, and each one says so in its help and its replies.
 
@@ -518,7 +519,7 @@ Where each limit shows:
    (scenario 1489); the analysis (§4) with the name table and its drift
    guard; `!search`; delete warnings; rename notes from the index; the
    prefab's used functions on the analysis.
-2. **PR 2 (writes):** writers per slot kind; rewriting renames (#492 and
+2. **PR 2 (writes), built:** writers per slot kind; rewriting renames (#492 and
    the existing renames); `!var rename` (#204); replace (#493).
 3. **PR 3:** #279, #427 (with `HOOK_BINDINGS` and its regression
    check), `!system lint` on the whole registry, #370, #613, #273.
