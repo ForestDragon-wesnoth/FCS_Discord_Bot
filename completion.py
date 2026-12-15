@@ -48,6 +48,8 @@ _FREE_SLOTS = {
     "amount", "format", "expression", "expr", "entries", "X", "sprite",
     "sprite:weight", "hours", "seconds", "identity", "arg", "description",
     "dice_or_list", "length", "cells:word", "dx_or_dir",
+    # The formula index's search (#203).
+    "query",
 }
 # Placeholders that name a unit.
 _ENTITY_SLOTS = {

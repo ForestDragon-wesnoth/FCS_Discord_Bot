@@ -106,13 +106,23 @@ def _unit_cells(m: Match, u: Entity) -> List[Tuple[int, int]]:
 def _used_funcs(m: Match, texts: List[str]) -> Set[str]:
     """The match's `!func`s named as calls in `texts`, and those they call
     in turn."""
+    import formula_index
     found: Set[str] = set()
     pending = list(texts)
     while pending:
         text = pending.pop()
-        for fname, fn in m.formula_functions.items():
-            if fname not in found and re.search(
-                    rf"(?<![\w.]){re.escape(fname)}\s*\(", text):
+        got = formula_index.analyze(text, "exec")
+        if got.error is None:
+            # The formula index's calls and function values (a name
+            # handed to map_with / filter_with / sort_by too).
+            named = {c.name for c in got.calls} | {
+                r.value for r in got.refs if r.kind == "function"}
+        else:
+            named = {fname for fname in m.formula_functions if re.search(
+                rf"(?<![\w.]){re.escape(fname)}\s*\(", text)}
+        for fname in sorted(named):
+            fn = m.formula_functions.get(fname)
+            if fn is not None and fname not in found:
                 found.add(fname)
                 pending.append(fn.body)
     return found

@@ -1,8 +1,9 @@
 # The formula index (#568) and what builds on it: agreed design
 
 Status: design agreed with the user (every question below answered in
-chat, mostly as recommended). Nothing is built yet; §12 is the build
-order. Read this whole file before touching any part of it. §11 lists
+chat, mostly as recommended). PR 1 of §12 is built (the registry, the
+analysis, `!search`, delete warnings, rename notes; CLAUDE.md §7.25);
+PR 2 and PR 3 are not. Read this whole file before touching any part of it. §11 lists
 what the index can't see: every feature built on it inherits those
 limits, and each one says so in its help and its replies.
 
@@ -125,8 +126,13 @@ a `hooks` dict is a slot; a `modifiers` record's `value` / `condition`;
 a `looks` entry's `condition`. Templates and prefabs reuse it on their
 stored dicts.
 
-Shared users after PR 1: `!system lint`, the rename notes, `!search`,
-the delete warnings and `prefab._collect_definitions`. The formula-text
+Shared users after PR 1: the rename notes, `!search`, the delete
+warnings and `prefab._used_funcs`. `!system lint` keeps reading the
+older generators' slots (their labels are unchanged inside the
+registry) and moves to the whole registry in PR 3, with the bindings
+table of §10.2: the slots the older generators never read (modifier
+values, effect conditions, ...) run with bindings lint can't check
+without that table. The formula-text
 hiding keeps its key-based test (it judges a value by its path, not by
 enumerating) and the registry's key list replaces `_FORMULA_FIELD_KEYS`,
 so both read one list.
@@ -251,14 +257,16 @@ rewritten. The engine's own status fields (`status_immune`,
 - **Formula arguments** (kind `formula` in the name table): the body of
   `schedule` / `schedule_on`, `watch_add`'s condition and effect, the
   formula and condition of `passive_add` / `gpassive_add` /
-  `team_passive_add`, `zone_hook`-style setters. A literal is analysed
+  `team_passive_add`. A literal is analysed
   as a nested formula; a computed one is listed as unfollowed.
 - **Command lines** (kind `command`: `cmd('...')`; macro lines; alias
-  expansions): split with the shared command splitter; each `$()` piece
-  is an expression; arguments in a usage slot that holds a formula
-  (`<formula>`, `<body>`, `<condition>`, `<effect>` in the command's
-  `annotate_sub` usage) are analysed in the slot's mode; the first word
-  names a command (a macro's `!macro run <name>` names a macro).
+  expansions): each `$()` piece is an expression; an `!eval` line's
+  program is analysed as one; every other quoted argument that parses is
+  analysed as a program (a quoted formula of `!passive add`, `!watch
+  add`, ...); the words after `macro run`, `table roll`, `prefab stamp`,
+  `template spawn` and `template give` name a macro, table, prefab or
+  template. Any other whole-word mention of a queried name in command
+  text is an uncertain hit (§6).
 - **Holes:** text holding `$1`, `$@`, `${name}`, `$id` and the other
   macro / sweep tokens is analysed with each hole replaced by a
   placeholder name; every result from it is marked **uncertain** in
@@ -283,12 +291,15 @@ rewritten. The engine's own status fields (`status_immune`,
 ## 6. `!search` (#203, PR 1)
 
 ```
-!search <text> [i] [scope words] [limit=<n>]
-!search call:<fn> | var:<path>[@<unit>] | name:<kind>:<name> [scope words] [limit=<n>]
+!search <query> [i] [system] [templates] [prefabs] [server] [limit=<n>]
+  <query>: <text> | call:<fn> | var:<path>[@<unit>] | name:<kind>:<name>
 ```
 
-- A hit prints `where`, the line number and the line, the match marked
-  with `**`; an uncertain hit (§4.6) ends with `(uncertain: macro text)`.
+- A hit prints `where`, the line number and the line; how a name was
+  found follows it: `(through a local)`, `(from a list)`, `(through a
+  function's parameter)`, `(a parameter default)`, `(uncertain: command
+  text)`; a var hit that writes ends with `(writes)` (a line reading and
+  writing the path is one hit).
 - Sections in order: hits; "possible matches in data" (name modes);
   "references the index can't follow" (name and call modes); each capped,
   with "(+N more)".
@@ -296,24 +307,31 @@ rewritten. The engine's own status fields (`status_immune`,
   section; `limit=` lowers it for one query.
 - A host read: never an undo step, never journaled (`_JOURNAL_READS`),
   `READ_ONLY_SUBCOMMANDS` doesn't list it (players are refused).
-- Tab completes the mode words, kinds, function names, var paths and
-  names of the given kind.
+- Tab completion of the mode words and kinds is not built yet (the
+  query is a free slot).
 
 ## 7. Delete warnings (question 9, PR 1)
 
 Each library delete that can leave references behind runs a `name:`
-query over its scope first. When anything uses the name (followed
-references included), the delete refuses with ❌ (a strict batch stops),
-naming the users (capped) and the unfollowed count, and `confirm` goes
-ahead:
+query over its scope first. When a certain reference uses the name
+(followed references included; a whole-word mention in macro or alias
+text is uncertain and only counted), the delete refuses with ❌ (a
+strict batch stops), naming the users (capped by
+`search_result_limit`), the uncertain mentions and the unfollowed
+count, and `confirm` goes ahead; after a delete the reply counts the
+uncertain and unfollowed references that may have used it. Hits inside
+the entry's own definition (a function calling itself, a status's tick
+naming the status) go with it and don't count:
 
 - `!func remove`, `!status remove` (a definition), `!table remove`,
   `!macro remove`, `!zone def remove` (which already refuses for live
   zones; it gains formula users), `!tile def remove` (likewise),
   `!watch remove` (`watch_remove` callers), `!prefab remove`,
   `!template remove` (formula users; partial holders are §10.3).
-- The `!system` forms judge the system scope and also name each match of
-  the system whose own copy holds users.
+- The `!system` forms judge the system's own formulas and name each
+  match of the system whose own copy uses the entry (those matches keep
+  their copy until `!match sync`, so their formulas don't break by the
+  system's delete).
 - A formula-driven delete (`watch_remove(name)` in a formula) isn't
   checked (it runs mid-game; the GM chose it).
 
@@ -496,14 +514,14 @@ Where each limit shows:
 
 ## 12. Build order
 
-1. **PR 1 (read-only):** the slot registry and marker test; the
-   analysis (§4) with the name table and its drift guard; `!search`;
-   delete warnings; rename notes from the index; `!system lint` and the
-   prefab's used functions on the registry.
+1. **PR 1 (read-only), built:** the slot registry and marker test
+   (scenario 1489); the analysis (§4) with the name table and its drift
+   guard; `!search`; delete warnings; rename notes from the index; the
+   prefab's used functions on the analysis.
 2. **PR 2 (writes):** writers per slot kind; rewriting renames (#492 and
    the existing renames); `!var rename` (#204); replace (#493).
 3. **PR 3:** #279, #427 (with `HOOK_BINDINGS` and its regression
-   check), #370, #613, #273.
+   check), `!system lint` on the whole registry, #370, #613, #273.
 
 ## 13. Tests (each PR)
 
