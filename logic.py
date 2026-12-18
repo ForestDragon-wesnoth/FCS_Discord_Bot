@@ -9797,6 +9797,76 @@ def _window_bounds(viewport: Any, gw: int, gh: int
     return max(1, vx), max(1, vy), min(gw, vx + vw - 1), min(gh, vy + vh - 1)
 
 
+# Descriptions on GM definitions (#273). A macro, alias or table entry is
+# its text, or, once described, a record {"body": text, "description":
+# text}; a function, watcher, tile template or zone definition keeps a
+# `description` field (a tile template's and a zone definition's is their
+# data's `description`, the one their descriptions show).
+DESCRIPTION_MAX = 500
+
+
+def entry_body(v: Any) -> str:
+    """A macro's, alias's or table's text, described or not."""
+    if isinstance(v, dict):
+        b = v.get("body")
+        return b if isinstance(b, str) else ""
+    return v if isinstance(v, str) else ("" if v is None else str(v))
+
+
+def entry_description(v: Any) -> str:
+    """A macro's, alias's or table's description ('' = none)."""
+    if isinstance(v, dict):
+        d = v.get("description")
+        return d if isinstance(d, str) else ""
+    return ""
+
+
+def make_entry(body: str, description: str = "") -> Any:
+    """The stored form: the text alone, or a record when described."""
+    return {"body": body, "description": description} if description \
+        else body
+
+
+def with_body(v: Any, body: str) -> Any:
+    """Entry `v` with its text replaced, its description kept."""
+    return make_entry(body, entry_description(v))
+
+
+def entry_bodies(d: Any) -> Dict[str, str]:
+    """name -> text of a macro / alias / table dict."""
+    return {k: entry_body(v) for k, v in (d or {}).items()}
+
+
+def entry_from_json(v: Any) -> Any:
+    """A loaded entry, or None when it is neither text nor a record."""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, dict) and isinstance(v.get("body"), str):
+        desc = v.get("description")
+        return make_entry(v["body"], desc if isinstance(desc, str) else "")
+    return None
+
+
+def checked_description(text: Any) -> str:
+    """A description as stored: text of at most DESCRIPTION_MAX
+    characters; '' clears it."""
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        raise VTTError("A description is text.")
+    text = text.strip()
+    if len(text) > DESCRIPTION_MAX:
+        raise VTTError(f"A description is at most {DESCRIPTION_MAX} "
+                       f"characters (this one has {len(text)}).")
+    return text
+
+
+def description_first_line(text: Any, cut: int = 80) -> str:
+    """A description's first line, cut for a list."""
+    line = str(text or "").strip().split("\n", 1)[0].strip()
+    return line if len(line) <= cut else line[:cut - 1] + "…"
+
+
 def same_value(a: Any, b: Any) -> bool:
     """Whether two stored values are the same, types included: Python's ==
     takes 1, 1.0 and True (0, 0.0, False) for one value, and the engine
@@ -11457,6 +11527,28 @@ def hook_output(m: Optional["Match"], kind: str, line: str) -> List[str]:
     return [line] if mode == "all" else []
 
 
+# #427: the bindings each fire site really supplies, recorded while
+# FCS_BINDINGS_CHECK is set (the regression's check of
+# formula.HOOK_BINDINGS: a kind recorded with a name the table lacks fails
+# the run, since the binding lint would call a supplied name unsupplied).
+BINDINGS_RECORD: Optional[Dict[str, Set[str]]] = (
+    {} if os.environ.get("FCS_BINDINGS_CHECK") else None)
+
+
+def note_bindings(kind: str, extras: Optional[Dict[str, Any]]) -> None:
+    """Record the HOOK_CONTEXT names a `kind` fire site supplied."""
+    if BINDINGS_RECORD is None:
+        return
+    BINDINGS_RECORD.setdefault(kind, set()).update(
+        str(k) for k in (extras or {}))
+
+
+def binding_kind(hook: str) -> str:
+    """The HOOK_BINDINGS key a passive firing on `hook` reads: an
+    `event:<name>` passive's is `event`."""
+    return "event" if str(hook).startswith(_EVENT_WHEN_PREFIX) else str(hook)
+
+
 def _run_passive_safely(engine, p: "Passive", ctx, *, target_id: str,
                         is_global: bool, label: Optional[str] = None
                         ) -> List[str]:
@@ -11536,6 +11628,8 @@ def _run_passive_line(engine, p: "Passive", ctx, *, target_id: str,
         if isinstance(fired, str) and fired:
             when = fired
     m = getattr(engine, "_match", None)
+    if BINDINGS_RECORD is not None:
+        note_bindings(binding_kind(when), getattr(ctx, "extras", None))
     binds = passive_bindings(m, p, target_id)
     kind, line = _run_passive_body(engine, p, ctx, m, binds, target_id,
                                    label, when)
@@ -12409,6 +12503,8 @@ def watcher_definition(w: Dict[str, Any]) -> Dict[str, Any]:
             out[k] = True
     if w.get("tag") not in (None, ""):
         out["tag"] = copy.deepcopy(w["tag"])
+    if isinstance(w.get("description"), str) and w["description"]:
+        out["description"] = w["description"]
     return out
 
 
@@ -12417,7 +12513,8 @@ def watcher_add_args(d: Dict[str, Any]) -> Dict[str, Any]:
     d = watcher_definition(d)
     return {"condition": d["condition"], "effect": d["effect"],
             "once": bool(d.get("once")), "once_each": bool(d.get("once_each")),
-            "each": bool(d.get("each")), "tag": d.get("tag")}
+            "each": bool(d.get("each")), "tag": d.get("tag"),
+            "description": d.get("description", "")}
 
 
 def watcher_spec_problem(spec: Any) -> Optional[str]:
@@ -13001,6 +13098,9 @@ class FormulaFunction:
     # Default values of the trailing parameters (`b=0`): a parameter with
     # one may be left out of a call, or given by name. JSON values.
     defaults: Dict[str, Any] = field(default_factory=dict)
+    # What it does, in the GM's words (#273): `!func describe`, shown in
+    # `!func list` (its first line) and `!help function <name>`.
+    description: str = ""
 
     def signature(self) -> str:
         """Human-readable `name(p1, p2=0)` for listings and errors."""
@@ -13014,6 +13114,8 @@ class FormulaFunction:
         }
         if self.defaults:
             out["defaults"] = _own_value(self.defaults)
+        if self.description:
+            out["description"] = self.description
         return out
 
     @staticmethod
@@ -13028,6 +13130,8 @@ class FormulaFunction:
             params=params,
             body=str(d.get("body", "")),
             defaults=defaults,
+            description=(d["description"] if isinstance(
+                d.get("description"), str) else ""),
         )
 
 
@@ -13678,15 +13782,15 @@ class GameSystem:
                 for fname, fdef in sorted(self.formula_functions.items())
             },
             "aliases": {
-                aname: str(self.aliases[aname])
+                aname: jcopy(self.aliases[aname])
                 for aname in sorted(self.aliases.keys())
             },
             "status_definitions": {
                 n: copy.deepcopy(d)
                 for n, d in sorted(self.status_definitions.items())
             },
-            "tables": {n: str(t) for n, t in sorted(self.tables.items())},
-            "macros": {n: str(b) for n, b in sorted(self.macros.items())},
+            "tables": {n: jcopy(t) for n, t in sorted(self.tables.items())},
+            "macros": {n: jcopy(b) for n, b in sorted(self.macros.items())},
             "zone_definitions": {
                 n: normalize_zone_def(d)
                 for n, d in sorted(self.zone_definitions.items())
@@ -13758,17 +13862,17 @@ class GameSystem:
             if isinstance(fdef, dict) and isinstance(fname, str):
                 funcs[fname] = copy.deepcopy(fdef)
         raw_sys_aliases = d.get("aliases", {}) or {}
-        sys_aliases: Dict[str, str] = {
-            str(k): str(v) for k, v in raw_sys_aliases.items()
-            if isinstance(k, str) and isinstance(v, str)
+        sys_aliases: Dict[str, Any] = {
+            str(k): entry_from_json(v) for k, v in raw_sys_aliases.items()
+            if isinstance(k, str) and entry_from_json(v) is not None
         }
         sys_statuses = {
             k: copy.deepcopy(v)
             for k, v in (d.get("status_definitions") or {}).items()
             if isinstance(k, str) and isinstance(v, dict)}
         sys_tables, sys_macros = (
-            {k: v for k, v in (d.get(key) or {}).items()
-             if isinstance(k, str) and isinstance(v, str)}
+            {k: entry_from_json(v) for k, v in (d.get(key) or {}).items()
+             if isinstance(k, str) and entry_from_json(v) is not None}
             for key in ("tables", "macros"))
         sys_zone_defs = {
             k: normalize_zone_def(v)
@@ -24477,11 +24581,13 @@ class Match:
 
     def add_watcher(self, name: str, condition: str, effect: str, *,
                     once: bool = False, once_each: bool = False,
-                    each: bool = False, tag: Any = None) -> bool:
+                    each: bool = False, tag: Any = None,
+                    description: Optional[str] = None) -> bool:
         """Add or replace match watcher `name`, armed from now: its
         condition is read once (per unit for `each`) and recorded, so one
         that holds already fires the next time it turns true. Returns
-        whether the condition holds now (any unit for `each`)."""
+        whether the condition holds now (any unit for `each`).
+        `description` (#273): None keeps the replaced watcher's."""
         name = str(name)
         if not name.strip():
             raise VTTError("A watcher needs a name.")
@@ -24529,6 +24635,10 @@ class Match:
             except FormulaError:
                 holds = False
             w["last"] = holds
+        if description is None:
+            description = (self.watchers.get(name) or {}).get("description")
+        if isinstance(description, str) and description:
+            w["description"] = description
         self.watchers[name] = w
         return holds
 
@@ -26967,8 +27077,11 @@ class Match:
         check_formula_function(name, params, defaults)
         if not overwrite and name in self.formula_functions:
             raise DuplicateId(f"formula function '{name}' already exists.")
+        prior = self.formula_functions.get(name)
         fn = FormulaFunction(name=name, params=list(params), body=body,
-                             defaults=dict(defaults or {}))
+                             defaults=dict(defaults or {}),
+                             description=getattr(prior, "description", "")
+                             or "")
         self.formula_functions[name] = fn
         return fn
 
@@ -31088,6 +31201,7 @@ class Match:
         if entity_id and entity_id in self.entities:
             extras["this_hook_unit"] = HookUnitProxy(
                 self, entity_id, hook_unit_key("tile", mp, (x, y)))
+        note_bindings("tile:" + binding_kind(when), extras)
         ctx = EvalCtx(
             this=self.current_entity_id(),
             target=entity_id or None,  # "" -> None for unbound `self`
@@ -31215,6 +31329,7 @@ class Match:
         if entity_id and entity_id in self.entities:
             extras["this_hook_unit"] = HookUnitProxy(
                 self, entity_id, hook_unit_key("zone", mp, name))
+        note_bindings("zone:" + binding_kind(when), extras)
         ctx = EvalCtx(
             this=self.current_entity_id(),
             target=entity_id or None,
@@ -31713,6 +31828,7 @@ class Match:
         if entity_id and entity_id in self.entities:
             extras["this_hook_unit"] = HookUnitProxy(
                 self, entity_id, hook_unit_key("zone", mp, name))
+        note_bindings("zone:" + binding_kind(when), extras)
         ctx = EvalCtx(
             this=self.current_entity_id(),
             target=entity_id or None,
@@ -33735,6 +33851,7 @@ class Match:
             this=this_id, target=eid,
             extras={"status_name": sname},
         )
+        note_bindings("status_tick", ctx.extras)
         ticking = STATUS_TICKING.set((eid, sname))
         try:
             engine.eval_program(src, ctx)
@@ -35380,19 +35497,13 @@ class Match:
                            f"template (`!template refs {e.id}`).")
         return node
 
-    def resync_container(self, e: "Entity", path: str) -> List[str]:
-        """Rebuild the marked container at `path` ('' = the whole vars) from
-        its base as this match sees it now (its partial; for one inherited
-        from an enclosing partial, what that partial holds there),
-        re-applying its recorded deviations (nested containers included).
-        At the vars root, engine-kept vars, vitals and default vars stay."""
-        path = "" if path in ("", ".") else path
+    def _resync_target(self, e: "Entity", path: str
+                       ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """(the marked container at `path`, what a resync would make of
+        it): its base as this match sees it now with the container's
+        recorded changes laid over it."""
         node = self._marked_container_at(e, path)
         mk = node[TEMPLATE_MARKER]
-        # Template hooks (W22): removed then applied for every marker the
-        # container holds, as a swap; its own writes fire none.
-        olds = [(p, n, jcopy(c)) for p, n, c in
-                template_marker_list(node, path)]
         live = copy.deepcopy(self._container_base(
             e.vars, path, self.unit_names_for(e.var_names)))
         file = self._dematerialize(node, None)
@@ -35407,6 +35518,53 @@ class Match:
                                  "removed": removed}
         if mk.get("inherited"):
             live[TEMPLATE_MARKER]["inherited"] = True
+        return node, live
+
+    def resync_preview(self, e: "Entity", path: str) -> List[str]:
+        """The var paths a resync of the marked container at `path` would
+        change (#613), without changing anything: leaf paths whose value
+        differs, a key it would add or remove included. At the vars root
+        the vars a resync keeps (engine-kept, vitals, default vars, the
+        derived size pair) don't count."""
+        path = "" if path in ("", ".") else path
+        node, live = self._resync_target(e, path)
+        keep: Set[str] = set()
+        if not path:
+            keep = set(e.protected_var_names()) | set(_ENGINE_STATE_VARS)
+            keep |= set((self.rules.get("default_entity_vars") or {}))
+            keep |= set(self.size_names()[1:])
+        out: List[str] = []
+
+        def diff(a: Any, b: Any, at: str, top: bool) -> None:
+            if isinstance(a, dict) and isinstance(b, dict):
+                for k in list(a) + [k for k in b if k not in a]:
+                    if k == TEMPLATE_MARKER:
+                        continue
+                    if top and k in keep:
+                        continue
+                    sub = f"{at}.{k}" if at else k
+                    if k not in b or k not in a:
+                        out.append(sub)
+                    else:
+                        diff(a[k], b[k], sub, False)
+                return
+            if not same_value(a, b):
+                out.append(at or ".")
+        diff(node, live, path, True)
+        return out
+
+    def resync_container(self, e: "Entity", path: str) -> List[str]:
+        """Rebuild the marked container at `path` ('' = the whole vars) from
+        its base as this match sees it now (its partial; for one inherited
+        from an enclosing partial, what that partial holds there),
+        re-applying its recorded deviations (nested containers included).
+        At the vars root, engine-kept vars, vitals and default vars stay."""
+        path = "" if path in ("", ".") else path
+        node, live = self._resync_target(e, path)
+        # Template hooks (W22): removed then applied for every marker the
+        # container holds, as a swap; its own writes fire none.
+        olds = [(p, n, jcopy(c)) for p, n, c in
+                template_marker_list(node, path)]
         log: List[str] = []
         # All or nothing: a rebuilt body that no longer fits, or a hook that
         # refuses a write, puts every var back.
@@ -39749,8 +39907,8 @@ class Match:
                 name: fn.to_dict()
                 for name, fn in sorted(self.formula_functions.items())
             },
-            "aliases": dict(self.aliases),
-            "macros": dict(self.macros),
+            "aliases": jcopy(self.aliases),
+            "macros": jcopy(self.macros),
             "macro_authors": dict(self.macro_authors),
             "alias_authors": dict(self.alias_authors),
             "func_authors": dict(self.func_authors),
@@ -39758,7 +39916,7 @@ class Match:
             "reminder_seq": self.reminder_seq,
             "held_reminders": copy.deepcopy(self.held_reminders),
             "held_says": list(self.held_says),
-            "tables": dict(self.tables),
+            "tables": jcopy(self.tables),
             "template_pins": copy.deepcopy(self.template_pins),
             "watchers": copy.deepcopy(self.watchers),
             "watcher_state": copy.deepcopy(self.watcher_state),
@@ -40041,13 +40199,13 @@ class Match:
                 continue
         raw_aliases = d.get("aliases", {}) or {}
         m.aliases = {
-            str(k): str(v) for k, v in raw_aliases.items()
-            if isinstance(k, str) and isinstance(v, str)
+            str(k): entry_from_json(v) for k, v in raw_aliases.items()
+            if isinstance(k, str) and entry_from_json(v) is not None
         }
         raw_macros = d.get("macros", {}) or {}
         m.macros = {
-            str(k): str(v) for k, v in raw_macros.items()
-            if isinstance(k, str) and isinstance(v, str)
+            str(k): entry_from_json(v) for k, v in raw_macros.items()
+            if isinstance(k, str) and entry_from_json(v) is not None
         }
         m.reminders = [copy.deepcopy(r) for r in d.get("reminders") or []
                        if isinstance(r, dict) and isinstance(r.get("due"), int)
@@ -40069,8 +40227,8 @@ class Match:
                     if isinstance(raw_a, dict) else {})
         raw_tables = d.get("tables", {}) or {}
         m.tables = {
-            str(k): str(v) for k, v in raw_tables.items()
-            if isinstance(k, str) and isinstance(v, str)
+            str(k): entry_from_json(v) for k, v in raw_tables.items()
+            if isinstance(k, str) and entry_from_json(v) is not None
         }
         m.template_pins = {
             str(k): copy.deepcopy(v)
@@ -45965,8 +46123,8 @@ class MatchManager:
         # snapshot-not-link semantics. Plain string copy — match-side
         # !alias def/del afterwards doesn't reach back into the system.
         for aname, expansion in self.system_library(sysobj, "aliases").items():
-            if isinstance(aname, str) and isinstance(expansion, str):
-                m.aliases[aname] = expansion
+            if isinstance(aname, str) and entry_from_json(expansion) is not None:
+                m.aliases[aname] = jcopy(expansion)
         # Status definitions, dice tables and macros, the same way. A
         # system macro carries no author, so it runs as a host's.
         for kind in ("status_definitions", "tables", "macros",

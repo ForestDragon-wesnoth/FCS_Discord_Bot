@@ -787,7 +787,7 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
     root = words[0].lower()
     m = _match(mgr, ctx)
     if root not in registry._handlers and m is not None and root in m.aliases:
-        exp = _split_words(m.aliases[root]) or []
+        exp = _split_words(logic.entry_body(m.aliases[root])) or []
         if exp:
             return _command_candidates(exp + words[1:], word, mgr, ctx)
     if root in ("batch", "foreach") and ";" in words:

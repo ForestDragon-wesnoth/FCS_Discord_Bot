@@ -985,6 +985,12 @@ def _check_formula_function(entry: Dict[str, Any], name: str,
     out = {"name": fname, "params": list(params), "body": body}
     if defaults:
         out["defaults"] = logic._own_value(defaults)
+    if entry.get("description") not in (None, ""):
+        try:
+            out["description"] = logic.checked_description(
+                entry["description"])
+        except VTTError as ex:
+            raise VTTError(f"{who}: {ex}")
     return out
 
 

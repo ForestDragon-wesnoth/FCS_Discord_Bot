@@ -353,7 +353,10 @@ Each of these was learned from a shipped bug.
   warnings, rewriting renames and `replace=` read and write it (§7.25).
 - **A HOOK_CONTEXT binding:** `_who_arg` handles HOOK_CONTEXT_NAMES by set
   membership, so `entity[<binding>]` works automatically; check the binding is
-  actually supplied in the fire site's extras.
+  actually supplied in the fire site's extras, and add it to
+  `formula.HOOK_BINDINGS` for every hook whose fire site passes it (a new
+  hook or fire site gets its entry too); the regression under
+  `FCS_BINDINGS_CHECK=1` fails on a name the table lacks (§7.25).
 - **A gamerule:** schema keys — int rules carry `min` / `max` / `unlimited`
   (-1), str rules with fixed words carry `choices` (enum), formula-valued
   rules carry `"formula": "expression"|"program"`; a limit a server could
@@ -519,7 +522,9 @@ back, load the schema with `ToolSearch` before calling
   formula, macro, alias or table text is stored), the analysis
   (`analyze`: calls, var references, names in known argument positions
   through `NAME_ARGS`, names followed through locals, lists and `!func`
-  parameters), and the queries (`find`, `data_matches`).
+  parameters), the queries (`find`, `data_matches`), the rewrites
+  (`plan_rename`, `plan_var_rename`, `plan_replace`, `apply_plan`) and
+  the lints (`lint_slot`, `arity_specs`, `var_typo_findings`).
 - **`completion.py`**: Tab completion for a typed line, shared by gui.py and
   cli.py (readline). It walks the typed words through the command's usage
   strings (`_usage_tails` / `_usage_tokens`, the stray-word check's
@@ -6770,10 +6775,11 @@ in full: 1123-1139).
 
 ### 7.25 The formula index
 
-#568 (`formula_index.py`, design `docs/formula_index_design.md`; PRs 1
-and 2 of 3 built: the registry with a writer per slot, the analysis,
+#568 (`formula_index.py`, design `docs/formula_index_design.md`, built
+in three PRs: the registry with a writer per slot, the analysis,
 `!search` with `replace=`, delete warnings, rewriting renames, `!func
-rename`, `!var rename`; 1489-1497).
+rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
+`resync all`, descriptions on GM definitions; 1489-1503).
 - **Slot registry:** `match_slots(m)`, `system_slots(mgr, s)`,
   `template_slots(name, tpl, setter)`, `prefab_slots(name, pf, setter)`
   yield `Slot`s (where, text, mode eval / exec / command / table, params,
@@ -6891,6 +6897,61 @@ rename`, `!var rename`; 1489-1497).
   `confirm` alone, a replacement equal to the text.
 - **Prefabs:** `prefab._used_funcs` reads calls and function values
   from the analysis (a regex for text that doesn't parse).
+- **`!system lint`** (PR 3, 1498-1499, `_system_lint`) reads every
+  slot of `system_slots` and `match_slots` whose `lint` flag holds:
+  validation as before (`_lint_one`), plus `formula_index.lint_slot`:
+  ARGUMENTS (`arity_specs`: each built-in's innermost signature through
+  its `__wrapped__` chain, `map=` / `tag=` where the wrapper adds them,
+  a coordinate pair not held to the required count; a `!func`'s
+  parameters and defaults) and BINDINGS (`Analysis.names`: bare
+  HOOK_CONTEXT names a slot reads, against `formula.HOOK_BINDINGS` for
+  the slot's `hooks`; `ALWAYS_BOUND` names skipped). Slot `hooks` keys:
+  a passive hook name (`passive_binding_kinds` splits a comma list),
+  `event`, `tile:<hook>`, `zone:<hook>`, `status_tick`, `watcher`.
+  `HOOK_BINDINGS` is checked against the fire sites by the regression
+  under `FCS_BINDINGS_CHECK=1` (`logic.note_bindings` records the extras
+  `_run_passive_line`, the tile / zone hook fire sites and
+  `_run_status_tick` pass; `run_scenarios._bindings_check` fails on a
+  name the table lacks and lists kinds the suite never reaches).
+  VAR-PATH TYPOS (#279, `var_typo_findings`, `_lint_var_typos`): a read
+  of `entity[...].<path>` or a var function's literal path that no unit,
+  part, corpse, default var, template, prefab unit or partial holds and
+  no formula writes, reported only when a held path is close
+  (`near_names`, 75 %); soft reads (`var_has`, `var_get` with a default,
+  `_SOFT_VAR_READS`) and `__` keys are left alone (user call: no
+  report without a near name, which would flag the vars commands and
+  payloads make).
+- **`!template usedby <partial>`** (#370, 1500, `_usedby_text`):
+  templates and prefabs built on it, directly or through another
+  partial (`_partial_closure`), and for a host outside a team view the
+  units and corpses holding it in the matches they host
+  (`_live_holders`, `_held_partials`); a player read. `!template refs
+  all [<partial>]` (#613, host read) lists the units of the channel's
+  match whose copy a resync would change (`Match.resync_preview`: what
+  `resync_container` would write, through `_resync_target`, compared
+  leaf by leaf, nothing written, no hooks), corpses named apart.
+  `!template resync all <partial> [preview]` rebuilds every living
+  unit's outermost container holding the partial (or one built on it)
+  whose copy differs, all or nothing (`_rollback_match` on a refusal
+  naming the unit), one undo step. `!template remove` of a partial
+  units or corpses in play hold is refused until `confirm`, naming them
+  (after the formula-use refusal, before the `force` one).
+- **Descriptions** (#273, 1502-1503): `describe <name> [<text ...> | -]`
+  on `!macro`, `!alias`, `!table`, `!func`, `!watch`, `!tile def`,
+  `!zone def` and the `!system alias|table|macro|func|watch|tile|zone`
+  forms (`_describe_field`, `_describe_entry`); at most
+  `logic.DESCRIPTION_MAX` (500) characters (`checked_description`);
+  lists show the first line (`_description_tail`), `show` / `info` /
+  `!help function` all of it. A macro, alias or table entry is its text,
+  or `{body, description}` once described (`logic.entry_body`,
+  `entry_description`, `make_entry`, `with_body`, `entry_from_json`;
+  every reader of the text goes through `entry_body`, the table
+  functions through `entry_bodies`); `FormulaFunction.description`;
+  a watcher's `description` key (`watcher_definition`, `add_watcher`
+  keeps the replaced one's); a tile template's and a zone definition's
+  is their data's `description`. Redefining keeps it; promote, sync,
+  new matches, export / import (checked as the editors check it),
+  prefabs and the journal carry it with the entry.
 
 ## 8. Open questions, planned work, deferred and rejected ideas
 

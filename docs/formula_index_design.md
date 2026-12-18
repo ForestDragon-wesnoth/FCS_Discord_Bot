@@ -1,10 +1,13 @@
 # The formula index (#568) and what builds on it: agreed design
 
 Status: design agreed with the user (every question below answered in
-chat, mostly as recommended). PRs 1 and 2 of §12 are built (the
-registry with a writer per slot, the analysis, `!search` with
-`replace=`, delete warnings, rewriting renames, `!func rename`, `!var
-rename`; CLAUDE.md §7.25); PR 3 is not. Read this whole file before touching any part of it. §11 lists
+chat, mostly as recommended) and built: PR 1 (the registry, the
+analysis, `!search`, delete warnings), PR 2 (a writer per slot,
+rewriting renames, `!func rename`, `!var rename`, `replace=`) and PR 3
+(`!system lint` over the whole registry with the argument, binding and
+var-path typo checks, `!template usedby`, `refs all` / `resync all`,
+descriptions on GM definitions); CLAUDE.md §7.25. §10.5 lists the choices
+made while building PR 3. Read this whole file before touching any part of it. §11 lists
 what the index can't see: every feature built on it inherits those
 limits, and each one says so in its help and its replies.
 
@@ -467,6 +470,44 @@ functions, watchers, tile templates and zone definitions gain a
 their `!system` forms; at most 500 characters; lists show the first
 line, `!help function` shows a `!func`'s. Promote, sync, import, export,
 prefabs and the journal carry it.
+
+### 10.5 Choices made while building PR 3
+
+- **Typos need a near name.** A read whose path nothing holds or writes
+  is reported only when a held path is close to it (`near_names`,
+  75 %). A path close to nothing is more often a var a command, a
+  payload or a hook makes, which the index can't see: over the
+  scenario suite the unfiltered check reported 12 such reads, all of
+  them deliberate or made by commands, and no near-name report was
+  wrong.
+- **Known paths** are the default vars, every unit, part and corpse of
+  the system's matches, entity templates (their parts too), prefab
+  units, a partial's data under any path (and under its own `path`
+  metadata), the engine's var names, and any path a formula writes.
+  A read guarded in the same formula (`var_has`, `var_get` with a
+  default, the other soft readers) is left alone.
+- **HOOK_BINDINGS** (formula.py) keys: each passive hook name, `event`,
+  `tile:<hook>`, `zone:<hook>`, `status_tick`, `watcher`. The run under
+  `FCS_BINDINGS_CHECK=1` records the extras every fire site passes and
+  fails on a name the table lacks (63 kinds reached, 0 mismatches when
+  it shipped); a kind the suite never reaches is listed.
+- **Arity** reads each built-in's innermost signature through its
+  `__wrapped__` chain, plus `map=` / `tag=` where the wrapper adds them;
+  a function taking an `[x, y]` coordinate for a pair isn't held to its
+  required count. A `!func` uses its parameters and defaults.
+- **Lint scope:** `!system lint` now reads every slot whose `lint` flag
+  is set (text under a formula key in a GM's own data is searched, never
+  linted), so it also reports validation errors in modifier values,
+  looks, colours and `__death_condition` that it skipped before.
+- **`resync all`** judges each container by what a resync would write
+  (`Match.resync_preview`, nothing changed) rather than by a trial
+  resync rolled back: a trial would fire template hooks. The run itself
+  is one rollback on any refusal.
+- **Descriptions** of macros, aliases and tables are records only once
+  described; an undescribed one stays its text, so files written before
+  load unchanged. A tile template's and a zone definition's description
+  is their data's `description` (the field their player descriptions
+  already read): one description per definition.
 
 ## 11. Known limitations (documented in every feature's help)
 

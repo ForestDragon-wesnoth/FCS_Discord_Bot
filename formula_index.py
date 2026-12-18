@@ -33,7 +33,8 @@ from logic import (Match, RULES_REGISTRY, ACTION_RESTRICTION_FIELDS,
                    normalize_zone_def, VTTError, FormulaFunction,
                    WATCHERS_KEY, LOOKS_KEY, SPRITE_EFFECTS_KEY,
                    OVERLAY_EFFECTS_KEY, TEMPLATE_ON_GIVE_KEY,
-                   TEMPLATE_ON_SPAWN_KEY)
+                   TEMPLATE_ON_SPAWN_KEY, STATUS_DEF_HOOKS, binding_kind,
+                   near_names)
 import formula as _formula
 from formula import normalize_body_source
 
@@ -413,6 +414,11 @@ class Slot(NamedTuple):
     func_params: Tuple[str, ...] = ()
     func_name: str = ""
     write: Optional[Callable[[str], Any]] = None
+    # #427: the HOOK_BINDINGS kinds whose fire sites run this text (a
+    # passive's hooks, `tile:<hook>`, `zone:<hook>`, `status_tick`,
+    # `watcher`); empty where the lint doesn't judge bindings (actions,
+    # conditions, rules, functions).
+    hooks: Tuple[str, ...] = ()
 
 
 def _slot(t: Tuple, **kw: Any) -> Slot:
@@ -514,18 +520,28 @@ def action_record_slots(label: str, rec: Any, path: Tuple[str, ...],
                        lint=ok, write=_w(setter, path + (key,)))
 
 
+def passive_binding_kinds(when: Any) -> Tuple[str, ...]:
+    """The HOOK_BINDINGS kinds of a passive firing on `when` (a hook, a
+    comma list of hooks, `event:<name>`); () when it can't be read."""
+    if not isinstance(when, str) or not when.strip():
+        return ()
+    return tuple(dict.fromkeys(
+        binding_kind(h.strip()) for h in when.split(",") if h.strip()))
+
+
 def passive_record_slots(label: str, rec: Any, path: Tuple[str, ...],
                          setter: Optional[Setter]) -> Iterator[Slot]:
     """A held passive record's formula and condition (#411, #461)."""
     if not isinstance(rec, dict):
         return
+    kinds = passive_binding_kinds(rec.get("when"))
     if _str(rec.get("formula")):
         yield Slot(label, rec["formula"], "exec", PASSIVE_DATA_ROOTS, "attr",
-                   write=_w(setter, path + ("formula",)))
+                   write=_w(setter, path + ("formula",)), hooks=kinds)
     if _str(rec.get("condition")):
         yield Slot(f"{label} condition", rec["condition"], "eval",
                    PASSIVE_DATA_ROOTS, "attr",
-                   write=_w(setter, path + ("condition",)))
+                   write=_w(setter, path + ("condition",)), hooks=kinds)
 
 
 def watcher_record_slots(label: str, rec: Any, path: Tuple[str, ...],
@@ -536,7 +552,7 @@ def watcher_record_slots(label: str, rec: Any, path: Tuple[str, ...],
     for key, mode in (("condition", "eval"), ("effect", "exec")):
         if _str(rec.get(key)):
             yield Slot(f"{label} {key}", rec[key], mode,
-                       write=_w(setter, path + (key,)))
+                       write=_w(setter, path + (key,)), hooks=("watcher",))
 
 
 def _passive_obj_slots(label: str, p: Any,
@@ -550,12 +566,14 @@ def _passive_obj_slots(label: str, p: Any,
             if after is not None:
                 after()
         return write
+    kinds = passive_binding_kinds(getattr(p, "when", None))
     if _str(getattr(p, "formula", None)):
         yield Slot(label, p.formula, "exec", PASSIVE_DATA_ROOTS, "attr",
-                   write=setter("formula"))
+                   write=setter("formula"), hooks=kinds)
     if _str(getattr(p, "condition", None)):
         yield Slot(f"{label} condition", p.condition, "eval",
-                   PASSIVE_DATA_ROOTS, "attr", write=setter("condition"))
+                   PASSIVE_DATA_ROOTS, "attr", write=setter("condition"),
+                   hooks=kinds)
 
 
 def walk_data(owner: str, node: Any, path: Tuple[str, ...] = (), *,
@@ -692,12 +710,14 @@ def status_def_slots(label: str, sdef: Any,
     unless = [f + UNLESS_SUFFIX for f in ACTION_RESTRICTION_FIELDS]
     if _str(sdef.get("tick")):
         yield Slot(f"{label} tick", sdef["tick"], "exec",
-                   write=_w(setter, ("tick",)))
+                   write=_w(setter, ("tick",)), hooks=("status_tick",))
     hooks = sdef.get("hooks")
+    rev = {v: k for k, v in STATUS_DEF_HOOKS.items()}
     for hook, src in sorted((hooks if isinstance(hooks, dict) else {}).items()):
         if _str(src):
             yield Slot(f"{label} {hook} hook", src, "exec",
-                       write=_w(setter, ("hooks", str(hook))))
+                       write=_w(setter, ("hooks", str(hook))),
+                       hooks=((rev[hook],) if hook in rev else ()))
     for key in unless:
         if _str(sdef.get(key)):
             yield Slot(f"{label} {key}", sdef[key], "eval",
@@ -719,7 +739,8 @@ def status_def_slots(label: str, sdef: Any,
         lab = f"{label} level `{spec}`"
         if _str(ent.get("tick")):
             yield Slot(f"{lab} tick", ent["tick"], "exec",
-                       write=_w(setter, lp + ("tick",)))
+                       write=_w(setter, lp + ("tick",)),
+                       hooks=("status_tick",))
         for key in [STATUS_VISIBILITY_FIELD, "suspended_while"] + unless:
             if _str(ent.get(key)):
                 yield Slot(f"{lab} {key}", ent[key], "eval",
@@ -763,7 +784,8 @@ def zone_slots(label: str, z: Any, setter: Optional[Setter]
     for when, src in sorted((hooks if isinstance(hooks, dict) else {}).items()):
         if _str(src):
             yield Slot(f"{label} hook `{when}`", src, "exec",
-                       write=_w(setter, ("hooks", str(when))))
+                       write=_w(setter, ("hooks", str(when))),
+                       hooks=("zone:" + binding_kind(str(when)),))
     data = z.get("data") if isinstance(z.get("data"), dict) else {}
     for key in ("block", "opaque", "move_block"):
         if _str(data.get(key)):
@@ -801,7 +823,8 @@ def tile_data_slots(label: str, data: Any, setter: Optional[Setter]
     for when, src in sorted((hooks if isinstance(hooks, dict) else {}).items()):
         if _str(src):
             yield Slot(f"{label} hook `{when}`", src, "exec",
-                       write=_w(setter, ("hooks", str(when))))
+                       write=_w(setter, ("hooks", str(when))),
+                       hooks=("tile:" + binding_kind(str(when)),))
     for key in ("block", "opaque", "grant_condition"):
         if _str(data.get(key)):
             yield Slot(f"{label} {key}", data[key], "eval",
@@ -839,7 +862,8 @@ def match_slots(m: Match) -> Iterator[Slot]:
             old = m.formula_functions[_n]
             m.formula_functions[_n] = FormulaFunction(
                 name=old.name, params=list(old.params), body=text,
-                defaults=dict(getattr(old, "defaults", None) or {}))
+                defaults=dict(getattr(old, "defaults", None) or {}),
+                description=getattr(old, "description", "") or "")
         yield Slot(f"function `{fname}`", fn.body, "exec",
                    frozenset(fn.params), func_params=tuple(fn.params),
                    func_name=fname, write=fwrite)
@@ -944,7 +968,8 @@ def _tile_template_slots(label: str, tpl: Any) -> Iterator[Slot]:
         if _str(src):
             def hw(text: str, _w=when) -> None:
                 tpl.hooks[_w] = text
-            yield Slot(f"{label} hook `{when}`", src, "exec", write=hw)
+            yield Slot(f"{label} hook `{when}`", src, "exec", write=hw,
+                       hooks=("tile:" + binding_kind(str(when)),))
     for key in ("block", "opaque"):
         if _str(tpl.data.get(key)):
             yield Slot(f"{label} {key}", tpl.data[key], "eval",
@@ -1061,7 +1086,8 @@ def system_slots(mgr: Any, s: Any) -> Iterator[Slot]:
                                      else {}).items()):
                 if _str(src):
                     yield Slot(f"tile template `{tname}` hook `{when}`", src,
-                               "exec", write=_w(setter, ("hooks", str(when))))
+                               "exec", write=_w(setter, ("hooks", str(when))),
+                               hooks=("tile:" + binding_kind(str(when)),))
             data = tdef.get("data") if isinstance(tdef.get("data"),
                                                   dict) else {}
 
@@ -1520,6 +1546,9 @@ class VarRef(NamedTuple):
     span: Tuple[int, int]
     line: int
     write: bool
+    # #279: a read that tolerates a missing var (var_has, var_get with a
+    # default, the container counts); the typo lint skips its path
+    soft: bool = False
 
 
 class Call(NamedTuple):
@@ -1552,9 +1581,13 @@ class Analysis(NamedTuple):
     # (parameter, callee, position-or-keyword): a parameter handed on to
     # another call unchanged, for chains of `!func`s
     param_flows: Tuple[Tuple[str, str, Any], ...]
+    # #427: the hook bindings (HOOK_CONTEXT names) the text reads as bare
+    # names, with their lines (locals and the slot's params left out)
+    names: Tuple[Tuple[str, int], ...] = ()
 
 
 _EMPTY = Analysis(None, (), (), (), (), (), (), ())
+_HOOK_NAMES_SET = frozenset(_formula.HOOK_CONTEXT_NAMES)
 _MEMO: Dict[Tuple[Any, ...], Analysis] = {}
 MEMO_LIMIT = 5000
 
@@ -1694,17 +1727,28 @@ class _Analyzer:
             else:
                 return _EMPTY._replace(error=str(ex.msg))
         self._collect_locals(tree)
+        names: List[Tuple[str, int]] = []
+        lambda_params = {a.arg for n in ast.walk(tree)
+                         if isinstance(n, ast.Lambda) for a in n.args.args}
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 self._call(node)
             elif isinstance(node, ast.Attribute):
                 self._attr_chain(node)
+            elif isinstance(node, ast.Name) \
+                    and isinstance(node.ctx, ast.Load) \
+                    and node.id in _HOOK_NAMES_SET \
+                    and node.id not in self.locals \
+                    and node.id not in self.params \
+                    and node.id not in self.func_params \
+                    and node.id not in lambda_params:
+                names.append((node.id, node.lineno))
         return Analysis(None, tuple(self.calls), tuple(self.refs),
                         tuple(self.unf), tuple(self.vars),
                         tuple(self.ucalls),
                         tuple((k, tuple(sorted(v)))
                               for k, v in sorted(self.pkinds.items())),
-                        tuple(self.pflows))
+                        tuple(self.pflows), tuple(names))
 
     # -- locals -------------------------------------------------------
     def _collect_locals(self, tree: ast.AST) -> None:
@@ -1896,7 +1940,11 @@ class _Analyzer:
                 if kind is None:
                     continue
                 if kind == "var_path":
-                    self._var_arg(fname, arg, first, pname)
+                    soft = fname in _SOFT_VAR_READS or (
+                        fname == "var_get" and (
+                            len(node.args) >= 3 or any(
+                                k.arg == "default" for k in node.keywords)))
+                    self._var_arg(fname, arg, first, pname, soft)
                     continue
                 if kind == "function" and isinstance(arg, ast.Lambda):
                     continue
@@ -1928,7 +1976,7 @@ class _Analyzer:
         return tuple((v, self.t.span(n), n.lineno, via) for v, n, via in got)
 
     def _var_arg(self, fname: str, node: ast.AST, first: Optional[ast.AST],
-                 pname: str) -> None:
+                 pname: str, soft: bool = False) -> None:
         """A var path argument of a var function: recorded with the root
         its first argument names (a unit id, a store, a token...)."""
         root, unit = "unit", None
@@ -1950,7 +1998,7 @@ class _Analyzer:
         for value, lit, via in got:
             sp = self.t.span(lit)
             self.vars.append(VarRef(value, root, unit, sp, lit.lineno,
-                                    fname in _VAR_WRITERS))
+                                    fname in _VAR_WRITERS, soft))
 
     def _unit_root(self, node: ast.AST) -> Tuple[str, Optional[str]]:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -2010,6 +2058,12 @@ class _Analyzer:
 # parameters: followed through the parameter chain (§4.5), never listed
 # as unfollowed.
 _PARAM_FLOW = "param"
+
+# Var functions whose path may be missing without an error (#279).
+_SOFT_VAR_READS = frozenset({"var_has", "var_has_key", "var_count",
+                             "var_keys", "var_sum", "var_sum_field",
+                             "var_max_key", "var_min_key",
+                             "var_pick_random"})
 
 _VAR_WRITERS = frozenset({
     "var_set", "var_del", "var_add", "var_clear", "item_add",
@@ -2393,6 +2447,257 @@ def scope_funcs(slots: List[Slot], defaults: Dict[str, Dict[str, Any]]
         if sl.func_name and sl.func_name not in out:
             out[sl.func_name] = (sl.func_params,
                                  dict(defaults.get(sl.func_name) or {}))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Lints (§10.1, §10.2 of the design)
+# ---------------------------------------------------------------------------
+
+class Arity(NamedTuple):
+    """How a function may be called: its positional parameters in order,
+    how many of them are required, the keyword names it takes, and
+    whether it takes more positional / keyword arguments than it names.
+    `pairs`: it takes coordinates, so one `[x, y]` argument fills two
+    positional parameters (§4 "Values")."""
+    positional: Tuple[str, ...]
+    required: int
+    keywords: frozenset
+    varargs: bool
+    varkw: bool
+    pairs: bool = False
+
+
+_ARITY: Optional[Dict[str, Arity]] = None
+_COORD_PARAMS = frozenset({"x", "y", "x1", "y1", "x2", "y2", "from_x",
+                           "from_y", "origin_x", "origin_y", "to_x", "to_y"})
+
+
+def arity_specs() -> Dict[str, Arity]:
+    """Built-in function -> its Arity, read from the function the
+    namespace holds and the functions it wraps (a wrapper's own keyword
+    parameters count; `map=` / `tag=` for the functions whose wrappers
+    take them)."""
+    global _ARITY
+    if _ARITY is not None:
+        return _ARITY
+    import inspect
+    from logic import MatchManager
+    mgr = MatchManager()
+    mgr.create_match("ari", "ari", 2, 2)
+    ns = _formula.FormulaEngine(mgr.matches["ari"])._namespace(
+        _formula.EvalCtx())
+    out: Dict[str, Arity] = {}
+    for name in sorted(set(_formula._MATCH_FUNC_NAMES)
+                       | set(_formula._ALLOWED_FUNCS)):
+        fn = _formula._ALLOWED_FUNCS.get(name) or ns.get(name)
+        if not callable(fn):
+            continue
+        chain = []
+        f = fn
+        while f is not None and len(chain) < 12:
+            chain.append(f)
+            f = getattr(f, "__wrapped__", None)
+        try:
+            inner = inspect.signature(chain[-1], follow_wrapped=False)
+        except (TypeError, ValueError):
+            continue
+        keywords: Set[str] = set()
+        for g in chain[:-1]:
+            try:
+                for prm in inspect.signature(
+                        g, follow_wrapped=False).parameters.values():
+                    if prm.kind in (prm.KEYWORD_ONLY,
+                                    prm.POSITIONAL_OR_KEYWORD):
+                        keywords.add(prm.name)
+            except (TypeError, ValueError):
+                pass
+        positional: List[str] = []
+        required = 0
+        varargs = varkw = False
+        for prm in inner.parameters.values():
+            if prm.kind == prm.VAR_POSITIONAL:
+                varargs = True
+            elif prm.kind == prm.VAR_KEYWORD:
+                varkw = True
+            elif prm.kind in (prm.POSITIONAL_ONLY,
+                              prm.POSITIONAL_OR_KEYWORD):
+                positional.append(prm.name)
+                keywords.add(prm.name)
+                if prm.default is prm.empty:
+                    required += 1
+            else:
+                keywords.add(prm.name)
+        if name in _formula._MAP_ARG_FUNCS:
+            keywords.add("map")
+        if name in _formula._TAG_ARG_FUNCS:
+            keywords.add("tag")
+        out[name] = Arity(tuple(positional), required, frozenset(keywords),
+                          varargs, varkw,
+                          bool(_COORD_PARAMS & set(positional)))
+    _ARITY = out
+    return out
+
+
+def _arity_problem(fname: str, nargs: int, keywords: Tuple[str, ...],
+                   spec: Arity, takes_map: bool) -> Optional[str]:
+    """Why calling `fname` with `nargs` positional arguments and these
+    keywords fails, or None."""
+    room = len(spec.positional) + (1 if takes_map else 0)
+    if not spec.varargs and nargs > room:
+        return (f"`{fname}` takes at most {room} argument"
+                f"{'s' if room != 1 else ''} by position, given {nargs}")
+    if not spec.varkw:
+        unknown = [k for k in keywords if k not in spec.keywords]
+        if unknown:
+            return (f"`{fname}` takes no keyword "
+                    + ", ".join(f"`{k}=`" for k in unknown))
+    if not spec.pairs:
+        given = set(spec.positional[:nargs]) | set(keywords)
+        missing = [p for p in spec.positional[:spec.required]
+                   if p not in given]
+        if missing:
+            return (f"`{fname}` is missing "
+                    + ", ".join(f"`{p}`" for p in missing))
+    return None
+
+
+def func_arity(params: Tuple[str, ...], defaults: Dict[str, Any]) -> Arity:
+    """A `!func`'s Arity: its parameters, those without a default
+    required (#2)."""
+    req = 0
+    for p in params:
+        if p in defaults:
+            break
+        req += 1
+    return Arity(tuple(params), req, frozenset(params), False, False)
+
+
+def lint_slot(sl: Slot, funcs: Dict[str, Tuple[Tuple[str, ...],
+                                              Dict[str, Any]]]
+              ) -> List[Tuple[int, str]]:
+    """The arity (#427) and binding (#427) findings of one slot, as
+    (line, text): calls that would fail for their arguments, and hook
+    bindings read where none of the slot's hooks supplies them."""
+    if not isinstance(sl.text, str) or sl.mode not in ("eval", "exec"):
+        return []
+    a = _analysis(sl)
+    if a.error is not None:
+        return []
+    out: List[Tuple[int, str]] = []
+    specs = arity_specs()
+    for c in a.calls:
+        if c.name in funcs:
+            params, defaults = funcs[c.name]
+            spec = func_arity(tuple(params), dict(defaults or {}))
+            why = _arity_problem(c.name, c.nargs, c.keywords, spec, False)
+        elif c.name in specs:
+            why = _arity_problem(c.name, c.nargs, c.keywords, specs[c.name],
+                                 c.name in _formula._MAP_ARG_FUNCS)
+        else:
+            why = None
+        if why:
+            out.append((c.line, why))
+    if sl.hooks:
+        supplied: Set[str] = set(_formula.ALWAYS_BOUND)
+        known = True
+        for kind in sl.hooks:
+            got = _formula.hook_bindings(kind)
+            if got is None:
+                known = False
+                break
+            supplied |= set(got)
+        if known:
+            seen: Set[str] = set()
+            for name, line in a.names:
+                if name in supplied or name in seen:
+                    continue
+                seen.add(name)
+                hooks = ", ".join(f"`{h}`" for h in sl.hooks)
+                out.append((line, f"reads `{name}`, which {hooks} never "
+                                  f"binds (it reads None there)"))
+    return out
+
+
+def var_paths(node: Any, prefix: str = "", out: Optional[Set[str]] = None,
+              depth: int = 0) -> Set[str]:
+    """Every dotted path a var tree holds (each container and leaf; list
+    items aren't paths)."""
+    out = set() if out is None else out
+    if isinstance(node, dict) and depth < 40:
+        for k, v in node.items():
+            p = f"{prefix}.{k}" if prefix else str(k)
+            out.add(p)
+            var_paths(v, p, out, depth + 1)
+    return out
+
+
+_TYPO_ROOTS = frozenset({"unit", "token", "binding", "local", "param"})
+
+
+def var_typo_findings(slots: List[Slot], known: Set[str],
+                      suffixes: Set[str], engine: Set[str]
+                      ) -> List[Tuple[Slot, VarRef, str]]:
+    """#279: unit var reads whose path nothing holds or writes and that
+    are close to a path something does (a likely typo). `known`:
+    the paths units, corpses, default vars and templates hold; `suffixes`:
+    paths a partial template holds below wherever it is given; `engine`:
+    the vars the engine names (hp, team, ...). A path written by any
+    formula of `slots`, read softly in the same formula (var_has,
+    var_get with a default), or at or under a `__` key is left alone.
+    Returns (slot, read, the close known path)."""
+    written: Set[str] = set()
+    analyses: List[Tuple[Slot, Analysis]] = []
+    for sl in slots:
+        if not isinstance(sl.text, str) or sl.mode not in ("eval", "exec"):
+            continue
+        a = _analysis(sl)
+        if a.error is not None:
+            continue
+        analyses.append((sl, a))
+        for v in a.vars:
+            if v.write and v.root in _TYPO_ROOTS:
+                written.add(v.path)
+
+    def covered(p: str, pool: Set[str]) -> bool:
+        if p in pool:
+            return True
+        head = p
+        while "." in head:
+            head = head.rsplit(".", 1)[0]
+            if head in pool:
+                return True
+        return False
+
+    def ok(p: str, soft: Set[str]) -> bool:
+        first = p.split(".", 1)[0]
+        if first in engine or any(seg.startswith("__") for seg in
+                                  p.split(".")):
+            return True
+        if p in known or covered(p, written) or covered(p, soft):
+            return True
+        if any(w.startswith(p + ".") for w in written):
+            return True
+        return any(p == s or p.endswith("." + s) for s in suffixes)
+    out: List[Tuple[Slot, VarRef, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+    pool = sorted(known | written)
+    for sl, a in analyses:
+        if not sl.lint:
+            continue
+        soft = {v.path for v in a.vars if v.soft}
+        for v in a.vars:
+            if v.write or v.soft or v.root not in _TYPO_ROOTS:
+                continue
+            if ok(v.path, soft) or (sl.where, v.path) in seen:
+                continue
+            seen.add((sl.where, v.path))
+            # A typo is a path close to one that exists: a path nothing
+            # resembles is more likely a var a command or a payload makes,
+            # which the index can't see, so it isn't reported.
+            near = near_names(v.path, pool, 75)
+            if near:
+                out.append((sl, v, near[0]))
     return out
 
 

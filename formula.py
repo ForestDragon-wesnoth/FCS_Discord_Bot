@@ -398,6 +398,7 @@ import random
 
 from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
 from logic import segment_pieces as _segment_pieces
+from logic import entry_bodies as _entry_bodies
 
 
 class FormulaError(VTTError):
@@ -1310,6 +1311,7 @@ def check_table_text(name: str, text: str, tables: Dict[str, str]
     FormulaError on a bad spec, a rank naming no entry, dice that don't
     parse or a table naming itself. Returns notes (a sub-table the match
     doesn't hold yet)."""
+    tables = _entry_bodies(tables)
     spec, rank = split_table_rank(text)
     pairs = _table_pairs(spec)
     _pick_pairs(random.Random(0), pairs)
@@ -1403,6 +1405,7 @@ def roll_named_table(rng, tables: Dict[str, str], name: str, *,
     deep (past it the entry's text stays, and `warn` gets a note).
     `picks` are the top table's picks a best / worst chose from; `path`
     the tables an `@` entry led to, then the final text."""
+    tables = _entry_bodies(tables)
     text = tables[name]
     if adjust or keep:
         pairs = adjusted_entries(text, adjust or {})
@@ -1450,6 +1453,7 @@ def table_odds_rows(tables: Dict[str, str], name: str, *,
     "(back to `t`)" (X27: a loop between two tables of six entries listed
     two million rows). Returns (rows, cut): at most `row_limit` rows, cut
     True when more were left out."""
+    tables = _entry_bodies(tables)
     def _probs(text: str, adj: Optional[Dict[str, float]]) -> list:
         pairs = adjusted_entries(text, adj or {})
         total = sum(w for _k, w in pairs)
@@ -5461,6 +5465,123 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
     "move_kind",
 )
 
+
+# #427: the HOOK_CONTEXT names each kind of fire site supplies (a passive
+# on the hook, `event` for an event:<name> passive, `tile:<hook>` /
+# `zone:<hook>` for a tile's / zone's own hook, `status_tick`, `watcher`).
+# The binding lint reports a slot reading a name none of its kinds
+# supplies; the regression under FCS_BINDINGS_CHECK=1 fails when a fire
+# site supplies a name its entry lacks. Filled below.
+HOOK_BINDINGS: Dict[str, frozenset] = {}
+
+
+def _fill_hook_bindings() -> None:
+    held = {"hook_name", "passive_source", "passive_status"}
+    status_ev = {"status_name", "old_value", "new_value", "removed_by"}
+    var_ev = {"changed_key", "old_value", "new_value", "intended_value",
+              "was_clamped"}
+    action_ev = {"action_name", "action_path", "action_tags", "actor",
+                 "args", "target"}
+    damage_ev = {"attacker", "defender", "damage_source", "damage_tags",
+                 "damage_taken", "damage_lost", "damage_components"}
+    healing_ev = {"healing_giver", "healing_receiver", "healing_source",
+                  "healing_tags", "healing_received", "healing_gained",
+                  "healing_components"}
+    tile_side = {"tile_x", "tile_y", "tile_map", "move_kind"}
+    zone_side = {"zone_name", "zone_map", "tile_x", "tile_y", "move_kind",
+                 "zone_moved"}
+    passive = {
+        "on_turn_start": set(), "on_turn_end": set(),
+        "on_round_start": set(), "on_round_end": set(),
+        "on_side_start": {"side_team"}, "on_side_end": {"side_team"},
+        "on_turn_skipped": {"skip_status"},
+        "on_entity_spawned": set(), "on_entity_despawned": set(),
+        "on_revive": set(),
+        "on_death": {"killer", "death_cause"},
+        "on_kill": {"killer", "victim", "death_cause"},
+        "on_part_destroyed": {"destroyed_part", "part_parent", "killer",
+                              "death_cause"},
+        "on_entity_moved": {"from_x", "from_y", "to_x", "to_y", "from_map",
+                            "to_map", "move_kind"},
+        "on_entity_step": {"from_x", "from_y", "to_x", "to_y",
+                           "move_kind"},
+        "on_entity_changed_map": {"from_map", "to_map"},
+        "on_map_vehicle_moved": {"map_vehicle", "context_map"},
+        "on_map_vehicle_death": {"map_vehicle", "context_map"},
+        "on_mount_vehicle_death": {"vehicle", "slot"},
+        "on_mounted": {"vehicle", "slot"},
+        "on_dismounted": {"vehicle", "slot"},
+        "on_action_used": action_ev,
+        "on_action_used_on_target": action_ev,
+        "on_action_failed": action_ev | {"fail_reason", "fail_message"},
+        "on_damage_taken": damage_ev, "on_damage_dealt": damage_ev,
+        "on_healing_received": healing_ev, "on_healing_given": healing_ev,
+        "on_status_blocked": status_ev | {"block_reason", "status_applier",
+                                          "status_level_tried",
+                                          "status_duration_tried"},
+        "on_template_applied": {"template_name", "template_path",
+                                "applied_by", "removed_by", "old_value",
+                                "new_value"},
+        "on_template_removed": {"template_name", "template_path",
+                                "applied_by", "removed_by", "old_value",
+                                "new_value"},
+        "on_transformed": {"transform_kind"},
+        "on_tile_entered": tile_side, "on_tile_exited": tile_side,
+        "on_tile_stopped": tile_side,
+        "on_zone_entered": zone_side, "on_zone_exited": zone_side,
+        "on_zone_stopped": zone_side,
+        "event": {"event_name", "target"},
+    }
+    for hook in ("on_status_added", "on_status_removed", "on_status_changed",
+                 "on_status_suppressed", "on_status_resumed"):
+        passive[hook] = set(status_ev)
+    for hook in ("on_var_changed", "on_var_created", "on_var_removed",
+                 "on_var_write_attempt", "on_var_written"):
+        passive[hook] = set(var_ev)
+    for hook, names in passive.items():
+        HOOK_BINDINGS[hook] = frozenset(names | held)
+    tile = {"hook_name", "tile_x", "tile_y", "tile_map", "move_kind",
+            "this_hook_unit"}
+    for hook in ("on_enter", "on_exit", "on_stop", "on_expire",
+                 "on_turn_start", "on_turn_end", "on_round_start",
+                 "on_round_end"):
+        HOOK_BINDINGS["tile:" + hook] = frozenset(
+            tile | ({"tile_created"} if hook in ("on_enter", "on_stop")
+                    else set()))
+    zone = {"hook_name", "zone_name", "zone_map", "tile_x", "tile_y",
+            "move_kind", "this_hook_unit"}
+    moving = {"zone_moved"}
+    for hook in ("on_enter", "on_exit", "on_stop", "on_cell_enter",
+                 "on_cell_exit", "on_cell_stop"):
+        HOOK_BINDINGS["zone:" + hook] = frozenset(
+            zone | moving | ({"zone_created"}
+                             if hook in ("on_enter", "on_stop",
+                                         "on_cell_enter", "on_cell_stop")
+                             else set()))
+    HOOK_BINDINGS["zone:on_moved"] = frozenset(
+        zone | moving | {"move_dir", "zone_dx", "zone_dy", "zone_covered"})
+    for hook in ("on_expire", "on_turn_start", "on_turn_end",
+                 "on_round_start", "on_round_end"):
+        HOOK_BINDINGS["zone:" + hook] = frozenset(zone)
+    HOOK_BINDINGS["zone:event"] = frozenset(zone | {"event_name", "target"})
+    HOOK_BINDINGS["status_tick"] = frozenset({"status_name"})
+    HOOK_BINDINGS["watcher"] = frozenset({"watcher_name",
+                                          "watcher_source"})
+
+
+_fill_hook_bindings()
+
+# Names every formula reads meaningfully wherever it runs (the namespace
+# computes them when no fire site passes them).
+ALWAYS_BOUND: frozenset = frozenset({"extra_turn", "joined_turn",
+                                     "side_team"})
+
+
+def hook_bindings(kind: str) -> Optional[frozenset]:
+    """The names `kind`'s fire sites supply (HOOK_BINDINGS), or None for a
+    kind the table doesn't know."""
+    return HOOK_BINDINGS.get(kind)
+
 # Entity-id sentinel identifiers. Inside `entity[X]` these get
 # special-cased by the transformer; as bare identifiers they bind to
 # the actual entity id string at namespace build time (or to None when
@@ -7198,7 +7319,7 @@ class FormulaEngine:
             match RNG."""
             if not isinstance(name, str) or not name.strip():
                 raise FormulaError("table_roll(name): name must be a string.")
-            tables = getattr(match, "tables", {}) or {}
+            tables = _entry_bodies(getattr(match, "tables", {}) or {})
             name = name.strip()
             if name not in tables:
                 raise FormulaError(f"table_roll: no table named '{name}'.")
