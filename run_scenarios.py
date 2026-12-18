@@ -686,7 +686,48 @@ async def main_async(args: argparse.Namespace) -> int:
         f"\n{len(scenarios)} scenario(s) run; "
         f"{total_fail} with flagged failures."
     )
+    if _bindings_check():
+        total_fail += 1
     return 1 if total_fail else 0
+
+
+def _bindings_check() -> bool:
+    """FCS_BINDINGS_CHECK=1 (#427): compare the bindings each kind of fire
+    site supplied during the run with formula.HOOK_BINDINGS. A name a site
+    supplied that the table lacks fails the run (the binding lint would
+    call it unsupplied); table names no site supplied are listed only, as
+    the suite needn't reach every path. FCS_BINDINGS_DUMP=<file> writes
+    what was recorded as JSON."""
+    import json
+    import os
+    import logic
+    import formula
+    rec = logic.BINDINGS_RECORD
+    if rec is None:
+        return False
+    dump = os.environ.get("FCS_BINDINGS_DUMP")
+    if dump:
+        with open(dump, "w", encoding="utf-8") as fh:
+            json.dump({k: sorted(v) for k, v in sorted(rec.items())}, fh,
+                      indent=1)
+    table = formula.HOOK_BINDINGS
+    bad = []
+    for kind, names in sorted(rec.items()):
+        known = formula.hook_bindings(kind)
+        if known is None:
+            bad.append(f"  {kind}: not in HOOK_BINDINGS ({sorted(names)})")
+            continue
+        extra = sorted(set(names) - set(known))
+        if extra:
+            bad.append(f"  {kind}: supplies {extra}, not in the table")
+    unseen = sorted(k for k in table if k not in rec)
+    print(f"\nBindings check: {len(rec)} kind(s) recorded, "
+          f"{len(bad)} mismatch(es).")
+    for line in bad:
+        print(line)
+    if unseen:
+        print(f"  (not reached by the suite: {', '.join(unseen)})")
+    return bool(bad)
 
 
 def main() -> None:

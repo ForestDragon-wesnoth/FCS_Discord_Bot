@@ -20569,6 +20569,9 @@ SCENARIO 729 — Partial templates: resync after a library edit, detach, forced 
 !template resync raider inventory.axe
 !assert "entity[raider].inventory.axe.damage == 10 and entity[raider].inventory.axe.weight == 2"
 !template delete axe_common
+?? ❌ Units in play hold partial `axe_common`.
+?? - `raider`: `inventory.axe`
+!template delete axe_common confirm
 ?? `axe_common` is referenced by `raider`
 !as player bob
 !template delete axe_common force
@@ -20616,8 +20619,9 @@ Expected: HARNESS-ALLOWS-ERRORS. A library edit (damage 10, a new `edge`)
 doesn't reach units already built from `axe_common`. `!template resync`
 rebuilds the smith's axe from the current partial and keeps its own change
 (damage 7 stays, `edge` arrives); the raider's axe gets damage 10 and keeps
-its template's weight 2. Deleting a partial another template references is
-refused. A forced delete needs the template's saver or an administrator,
+its template's weight 2. Deleting a partial units in play hold is refused
+until `confirm`, naming them (#613); deleting one another template
+references is refused. A forced delete needs the template's saver or an administrator,
 and when the partial is referenced, an administrator: bob, a co-host who
 saved `trinket` and `bauble`, can't force-delete `trinket`.
 A forced rename (the harness owner is an administrator) updates `raider`'s
@@ -20684,6 +20688,8 @@ SCENARIO 730 — Partial templates: pinning keeps a match on the versions it use
 !template import rope {"kind": "partial", "data": {"len": 5}}
 !template give rope a rope
 !template delete rope
+?? ❌ Units in play hold partial `rope`.
+!template delete rope confirm
 !template save a a_rope
 ?? `rope` can't be used (it is no longer in this server's library, only pinned in this match)
 !template show a_rope vars.rope compact
@@ -20699,8 +20705,9 @@ and the reply says the library moved on. Pins are match state: the clone
 give pins (and uses) the library's damage 9; undoing two commands brings the
 old pin back. The clone still has its own pin. With the rule off, the match
 reads the library directly (damage 9) and keeps its pins unused; refreshing
-a name that isn't pinned is refused. A partial deleted from the library but
-still pinned here (`rope`) is written out in full when the unit is saved,
+a name that isn't pinned is refused. A partial deleted from the library
+(with `confirm`, since a unit holds it) but still pinned here (`rope`) is
+written out in full when the unit is saved,
 with a ⚠️ note: the library can't hold a reference to it (the save used to
 be refused).
 
@@ -59381,3 +59388,340 @@ once. The prefab's carried `lava` template hook is rewritten too (the old
 version goes to the trash), so a search no longer finds it there. `!system
 undo` takes the system's part back: `kid` inherits `sysf` again and the
 match's death condition reads the old text.
+
+
+SCENARIO 1498 — `!system lint` reads every stored formula: arguments and hook bindings (#427)
+-------------------------------------------------------------------------------------------------
+!match new ln ln 10 10
+!match use ln
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2
+!func def f a,b=1 "a + b"
+!passive add ogre p1 on_turn_start "say(killer)\nstatus_apply(self, 'x', 1, 2, 3, 4, 5, 6, 7)"
+!passive add ogre p2 on_death "say(killer)\nget(self)"
+!passive add ogre p3 on_turn_end "f(1, 2, 3)\nf(c=2)\nf(1, b=2)\ndistance(1, 2, nonsense=3)"
+!zone new trap
+!zone hook trap on_enter "say(victim)"
+!tile hook 5 5 on_enter "say(tile_x)"
+!watch add w1 "entity[ogre].hp < 5" "say(actor)"
+!system lint default
+?? 0 problem(s), 8 warning(s)
+?? ⚠️ match `ln` `ogre` passive `p1` line 1: reads `killer`, which `on_turn_start` never binds (it reads None there)
+?? ⚠️ match `ln` `ogre` passive `p1` line 2: `status_apply` takes at most 7 arguments by position, given 9
+?? ⚠️ match `ln` `ogre` passive `p2` line 2: `get` is missing `key`
+?? ⚠️ match `ln` `ogre` passive `p3` line 1: `f` takes at most 2 arguments by position, given 3
+?? ⚠️ match `ln` `ogre` passive `p3` line 2: `f` takes no keyword `c=`
+?? ⚠️ match `ln` `ogre` passive `p3` line 4: `distance` takes no keyword `nonsense=`
+?? reads `victim`, which `zone:on_enter` never binds
+?? reads `actor`, which `watcher` never binds
+?! p2` line 1
+?! p3` line 3
+?! tile (5,5)
+Expected:
+`!system lint` now reads every formula the formula index knows (§7.25),
+and two checks join the validation it ran before. An ARGUMENT check
+compares each call with the function's signature: too many arguments by
+position (`status_apply` with 9, the user's `f` with 3), a keyword the
+function doesn't take (`f(c=2)`, `distance(nonsense=3)`) and a required
+argument left out (`get(self)` without `key`); `f(1, b=2)` passes. A
+BINDING check compares the hook names a formula reads with what its hook
+supplies (`HOOK_BINDINGS`): `killer` read in an `on_turn_start` passive
+always reads None there, `victim` in a zone's on_enter and `actor` in a
+watcher too, while `killer` in an on_death passive and `tile_x` in a
+tile's on_enter are bound. Both are warnings: the formula runs, it just
+can't do what it says.
+
+
+SCENARIO 1499 — Var-path typos: a read close to a var something holds (#279)
+-----------------------------------------------------------------------------------
+!match new ty ty 10 10
+!match use ty
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2 stats.str=7
+!part add ogre oarm arm 10 10
+!ent set_var oarm stats.reach 2
+!template import axe '{"kind": "partial", "path": "gear.axe", "data": {"damage": 8}}'
+!template give axe ogre
+!passive add ogre p1 on_turn_start "entity[self].hp = entity[self].stats.strr + entity[oarm].stats.reachh"
+!passive add ogre p2 on_turn_end "entity[self].mood = 'calm'\nsay(entity[self].mood)\nsay(entity[self].gear.axe.damgae)"
+!passive add ogre p3 on_turn_end "if var_has(self, 'stats.strr'): say(entity[self].stats.strr)"
+!passive add ogre p4 on_turn_end "say(entity[self].brand_new_thing)"
+!system lint default
+?? reads var `stats.strr`, which no unit, corpse, default var or template holds and no formula writes; `stats.str` is close (a typo?)
+?? reads var `stats.reachh`, which no unit, corpse, default var or template holds and no formula writes; `stats.reach` is close (a typo?)
+?? reads var `gear.axe.damgae`, which no unit, corpse, default var or template holds and no formula writes; `gear.axe.damage` is close (a typo?)
+?! `mood`
+?! passive `p3`
+?! brand_new_thing
+!ent set_var ogre stats.strr 1
+!system lint default
+?! `stats.strr`
+Expected:
+A var path a formula reads is a likely typo when no unit, part, corpse,
+default var or template holds it, no formula writes it, and a path that
+is held lies close to it: `stats.strr` (the ogre holds `stats.str`),
+`stats.reachh` (its arm holds `stats.reach`) and `gear.axe.damgae` (the
+partial template `axe`, given at its default path, holds `damage`) are
+named with the close path. Left alone: `mood`, which p2 writes before it
+reads it; a read guarded by `var_has` in the same formula (p3); and
+`brand_new_thing`, close to nothing held, which a command or a payload
+may well make (the index can't see those, so only near misses are
+reported). Once a unit holds `stats.strr` the warning goes.
+
+
+SCENARIO 1500 — `!template usedby` and `refs all`: who holds a partial, and whose copy is out of date (#370, #613)
+--------------------------------------------------------------------------------------------------------------------------
+!match new ub ub 10 10
+!match use ub
+!template import weapon_base '{"kind": "partial", "data": {"damage": 4, "kind": "blade"}}'
+!template import axe_common '{"kind": "partial", "data": {"__template": "weapon_base", "damage": 8, "weight": 3}}'
+!template import shield '{"kind": "partial", "data": {"block": 2}}'
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2
+!ent add elf Elf 10 6 6 3
+!template give axe_common ogre gear.axe
+!template give axe_common elf gear.axe
+!template give shield elf gear.shield
+!ent set_var elf gear.axe.weight 5
+!prefab save camp 1 1 4 4
+!template usedby weapon_base
+?? - `axe_common` (partial)
+?? - `camp`, through `axe_common`
+?? Match `ub`:
+?? - `elf`: `gear.axe` (`axe_common`)
+?? - `ogre`: `gear.axe` (`axe_common`)
+?? Formulas naming it: `!search name:template:weapon_base server`.
+!template refs all
+?? No unit's copy of a partial differs from the library.
+!template set weapon_base kind cleaver
+!template set axe_common damage 9
+!template refs all weapon_base
+?? - `elf` `gear.axe` (`axe_common`): `gear.axe.damage`, `gear.axe.kind`
+?? - `ogre` `gear.axe` (`axe_common`): `gear.axe.damage`, `gear.axe.kind`
+?? `!template resync all weapon_base` updates them
+!template refs all shield
+?? No unit's copy of partial `shield` differs from the library.
+!ent kill elf
+!template refs all axe_common
+?? - `ogre` `gear.axe` (`axe_common`): `gear.axe.damage`, `gear.axe.kind`
+?? Corpses holding it (a resync doesn't reach them):
+?? - `elf` (corpse): `gear.axe`
+!template remove shield
+?? ❌ Units in play hold partial `shield`.
+?? - `elf` (corpse): `gear.shield`
+?? `!template remove shield confirm` deletes it anyway.
+!assert "has_template('shield')"
+!template remove shield confirm
+!assert "not has_template('shield')"
+!as player bob
+!template usedby axe_common
+?? Units in play: none in the matches you host.
+?! `ogre`
+!as host
+!template usedby ogre
+?? ❌ No template `ogre`
+!template save ogre ogre_t
+!template usedby ogre_t
+?? `ogre_t` is an entity template: no template is built on it.
+Expected:
+`!template usedby <partial>` lists what is built on a partial: the
+templates referencing it (`axe_common`), the prefabs holding units built
+from it, directly or through another partial (`camp`, through
+`axe_common`), and, for a host outside a team view, the units and
+corpses holding it in the matches they host, with the container and the
+partial that brought it. A player sees the library side only. `!template
+refs all [<partial>]` names the units of this match whose copy a resync
+would change, with the var paths, judged without changing anything:
+after `weapon_base` and `axe_common` change, both axes are out of date
+(the elf's own `weight` change isn't, a resync keeps it), the shield is
+current, and once the elf dies its corpse is named apart (a resync
+reaches living units only). `!template remove` of a partial units in
+play hold is refused until `confirm`, naming them. An entity template
+has no users of this kind; the reply points at `!search`.
+
+
+SCENARIO 1501 — `!template resync all`: preview, every unit at once, all or nothing (#613)
+------------------------------------------------------------------------------------------------
+!match new ra ra 10 10
+!match use ra
+!template import brute '{"kind": "partial", "data": {"footprint_w": 2, "footprint_h": 2, "str": 4}}'
+!template import ogre '{"name": "Ogre", "vars": {"__template": "brute", "hp": 30, "max_hp": 30, "initiative": 5}}'
+!template spawn ogre 2 2
+!template spawn ogre 9 7
+!ent set_var ogre2 str 5
+!template set brute str 6
+!template resync all brute preview
+?? 🔍 `!template resync all brute` would change:
+?? - `ogre` its vars: `str`
+?! `ogre2`
+!template resync all brute
+?? 🔄 Rebuilt 1 container(s) from `brute`
+!assert "entity[ogre].str == 6 and entity[ogre2].str == 5"
+!undo command 1
+!assert "entity[ogre].str == 4"
+!template resync all brute
+!template set brute footprint_w 3
+!template refs all brute
+?? - `ogre` its vars (`brute`): `footprint_w`
+?? - `ogre2` its vars (`brute`): `footprint_w`
+!template resync all brute
+?? ❌ Nothing was resynced: `ogre2`.footprint_w: `ogre2` can't become 3x2 at (9,7) — (11,7) is outside the 10x10 grid.
+!assert "footprint_width('ogre') == 2 and footprint_width('ogre2') == 2"
+!ent tp ogre2 6 7
+!template resync all brute
+?? 🔄 Rebuilt 2 container(s)
+!assert "footprint_width('ogre') == 3 and footprint_width('ogre2') == 3 and entity[ogre2].str == 5"
+!template resync all brute
+?? Every unit's copy of `brute` already matches the library; nothing to resync.
+!template resync all ogre
+?? ❌ `ogre` is an entity template; units hold partials
+!template resync all brute please
+?? ❌ Unexpected `please` — usage: `!template resync all <partial> [preview]`.
+HARNESS-ALLOWS-ERRORS
+Expected:
+`!template resync all <partial> [preview]` rebuilds every living unit's
+container built from the partial whose copy differs, keeping each unit's
+own changes as the one-unit `resync` does: after `str` changes to 6,
+only `ogre` is out of date (ogre2 set its own 5, which stays). It is one
+undo step. All or nothing: once the partial widens the body to 3, ogre2
+standing at the map's edge can't take it, so nothing is resynced and the
+refusal names it; moved inside, both bodies widen in one command.
+
+
+SCENARIO 1502 — Descriptions on GM definitions: macros, aliases, tables, functions, watchers, tile templates, zone definitions (#273)
+-----------------------------------------------------------------------------------------------------------------------------------------------
+!match new de de 10 10
+!match use de
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2
+!ent hp ogre 20
+!macro set heal "ent hp $1 +5"
+!macro describe heal Heals a unit by 5.
+?? ✏️ Described macro `heal`.
+!macro set heal "ent hp $1 +6"
+!macro describe heal
+?? macro `heal`: Heals a unit by 5.
+!macro run heal ogre
+!assert "entity[ogre].hp == 26"
+!macro list
+?? - `heal` — Heals a unit by 5.
+!alias def boost "ent hp"
+!alias describe boost Sets or changes hp.
+!alias list
+?? - `!boost` → `!ent hp` — Sets or changes hp.
+!boost ogre +1
+!assert "entity[ogre].hp == 27"
+!table def loot gold:2,gem:1
+!table describe loot What a chest holds.
+!table rank loot gem,gold
+!table show loot
+?? **table `loot`** = `gold:2,gem:1 rank=gem,gold`
+?? What a chest holds.
+!eval "table_roll('loot') in ('gold', 'gem')"
+?? = `True`
+!func def dbl x "x * 2"
+!func describe dbl "Doubles a number.\nUse it for crits."
+!func def dbl x "x * 2 + 0"
+!func list
+?? - `dbl(x)` → x * 2 + 0 — Doubles a number.
+?! Use it for crits.
+!help function dbl
+?? Doubles a number.
+?? Use it for crits.
+!watch add low "entity[ogre].hp < 5" "say('low')"
+!watch describe low Says when the ogre is nearly dead.
+!watch show low
+?? Says when the ogre is nearly dead.
+!watch add low "entity[ogre].hp < 4" "say('low')"
+!watch list
+?? - `low` — Says when the ogre is nearly dead.
+!tile def new lava
+!tile def describe lava Burning rock.
+!tile def list
+?? - `lava` (0 placed; hooks: —) — Burning rock.
+!tile set 5 5 _template lava
+!tile info 5 5
+?? Burning rock.
+!zone def new trap
+!zone def describe trap A hidden spike trap.
+!zone place trap 7 7
+!zone def list
+?? - `trap` (1 zone(s)) — A hidden spike trap.
+!tile def describe lava -
+?? ✏️ Cleared the description of tile template `lava`.
+!tile def list
+?! Burning rock.
+!macro describe heal yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+?? ❌ A description is at most 500 characters (this one has 501).
+!table describe nothing here
+?? ❌ no table `nothing`.
+Expected:
+`describe <name> [<text> | -]` reads, sets or clears what a definition
+does in the GM's words, at most 500 characters: on `!macro`, `!alias`,
+`!table`, `!func`, `!watch`, `!tile def` and `!zone def`. Lists show its
+first line, the definition's own reading (`show`, `info`, `!help
+function`) all of it. Redefining keeps it (a macro set again, a function
+defined again, a watcher added again), and the definition keeps working
+as before (the macro heals, the alias expands, the table rolls). A tile
+template's and a zone definition's description is their data's
+`description`, the one their tiles' and zones' descriptions read.
+
+
+SCENARIO 1503 — Descriptions travel: promote, new matches, sync, export / import, restart, prefabs (#273)
+----------------------------------------------------------------------------------------------------------------
+!match new dt dt 10 10
+!match use dt
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2
+!macro set heal "ent hp $1 +5"
+!macro describe heal Heals a unit by 5.
+!table def loot gold:2,gem:1
+!table describe loot What a chest holds.
+!func def dbl x "x * 2"
+!func describe dbl Doubles a number.
+!watch add low "entity[ogre].hp < 5" "say('low')"
+!watch describe low Says when the ogre is nearly dead.
+!system macro promote default heal
+!system table promote default loot
+!system func promote default dbl
+!system watch promote default low
+!system macro list default
+?? - `heal`: `ent hp $1 +5` — Heals a unit by 5.
+!system macro describe default heal Heals by 5 (system).
+!system func describe default dbl Doubles (system).
+!match sync macros diff
+?? `heal`: `ent hp $1 +5 (Heals a unit by 5.)` → `ent hp $1 +5 (Heals by 5 (system).)`
+!match new dt2 dt2 8 8
+!match use dt2
+!macro list
+?? - `heal` — Heals by 5 (system).
+!table list
+?? — What a chest holds.
+!func info dbl
+?? Doubles (system).
+!watch list
+?? - `low` — Says when the ogre is nearly dead.
+!system export default descs.json
+!system import descs.json as=copied
+!system func info copied dbl
+?? Doubles (system).
+!as restart
+!match use dt2
+!macro show heal
+?? Heals by 5 (system).
+!macro rename heal mend
+!macro show mend
+?? Heals by 5 (system).
+!tile def new spikes
+!tile def hook spikes on_enter "entity[self].hp = dbl(entity[self].hp)"
+!tile set 1 1 _template spikes
+!prefab save trapfloor 1 1 2 2 definitions=all
+!system new bare
+!match new dt3 dt3 8 8 system=bare
+!match use dt3
+!prefab stamp trapfloor 1 1
+!func info dbl
+?? Doubles (system).
+Expected:
+A description is part of its definition, so it goes where the definition
+goes: `promote` copies it into the system, a NEW match on the system
+starts with it, `!match sync ... diff` shows it changing, a system file
+exported and imported keeps it (a function's description is checked as
+the editors check it), a restart keeps it and a rename takes it along. A
+prefab saved with `definitions=all` carries the functions its tiles call,
+descriptions included, into a match on another system.
