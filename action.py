@@ -2845,6 +2845,8 @@ def selector_word(token: str) -> bool:
     word (`group:party`, `!status:stunned`), never a unit id (ids hold no
     `:`)."""
     body = token[1:] if token.startswith("!") else token
+    if body.startswith("@") and len(body) > 1:
+        return True             # a named selector (#151)
     kind, sep, _rest = body.partition(":")
     return bool(sep) and kind in SELECTOR_KINDS
 

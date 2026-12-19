@@ -13422,7 +13422,7 @@ SYSTEM_LIBRARIES: Tuple[str, ...] = ("aliases", "tile_templates",
                                      "macros", "zone_definitions",
                                      "tag_vocabulary", "watchers",
                                      "var_labels", "damage_steps",
-                                     "healing_steps")
+                                     "healing_steps", "selectors")
 
 # Bot-owner limits that aren't gamerules (a gamerule belongs to a system, so
 # it can't bound the system chain itself). Set with `!owner ceiling <key>
@@ -13774,6 +13774,9 @@ class GameSystem:
     status_definitions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     tables: Dict[str, str] = field(default_factory=dict)
     macros: Dict[str, str] = field(default_factory=dict)
+    # Named selectors (#151, `!system selector`): name -> `!find` words
+    # (a text, or {body, description}), copied into a new match.
+    selectors: Dict[str, Any] = field(default_factory=dict)
     # Zone definitions (`!system zone def`, the normalize_zone_def shape of
     # Match.zone_definitions), copied into a new match the same way.
     zone_definitions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
@@ -13856,6 +13859,9 @@ class GameSystem:
             },
             "tables": {n: jcopy(t) for n, t in sorted(self.tables.items())},
             "macros": {n: jcopy(b) for n, b in sorted(self.macros.items())},
+            **({"selectors": {n: jcopy(b) for n, b
+                              in sorted(self.selectors.items())}}
+               if self.selectors else {}),
             "zone_definitions": {
                 n: normalize_zone_def(d)
                 for n, d in sorted(self.zone_definitions.items())
@@ -13935,10 +13941,10 @@ class GameSystem:
             k: copy.deepcopy(v)
             for k, v in (d.get("status_definitions") or {}).items()
             if isinstance(k, str) and isinstance(v, dict)}
-        sys_tables, sys_macros = (
+        sys_tables, sys_macros, sys_selectors = (
             {k: entry_from_json(v) for k, v in (d.get(key) or {}).items()
              if isinstance(k, str) and entry_from_json(v) is not None}
-            for key in ("tables", "macros"))
+            for key in ("tables", "macros", "selectors"))
         sys_zone_defs = {
             k: normalize_zone_def(v)
             for k, v in (d.get("zone_definitions") or {}).items()
@@ -13966,7 +13972,7 @@ class GameSystem:
             name=d["name"], settings=settings,
             tile_templates=templates, formula_functions=funcs,
             aliases=sys_aliases, status_definitions=sys_statuses,
-            tables=sys_tables, macros=sys_macros,
+            tables=sys_tables, macros=sys_macros, selectors=sys_selectors,
             zone_definitions=sys_zone_defs,
             tag_vocabulary=vocab,
             watchers={str(k): watcher_definition(v) for k, v in
@@ -18314,6 +18320,10 @@ class Match:
     # `table_roll(name)` formula primitive or `!table roll <name>`. Per-match;
     # serialized. The named-resource companion to inline roll_table().
     tables: Dict[str, str] = field(default_factory=dict)
+    # ---- named selectors (#151) ----
+    # name -> `!find` words (text, or {body, description}): `@name` in a
+    # `!find` / `!foreach` / list target, select(name) in formulas.
+    selectors: Dict[str, Any] = field(default_factory=dict)
 
     # ---- pinned partial templates ----
     # name -> {"data": <file-form partial data>, "turn": turns_elapsed when
@@ -39987,6 +39997,7 @@ class Match:
             "held_reminders": copy.deepcopy(self.held_reminders),
             "held_says": list(self.held_says),
             "tables": jcopy(self.tables),
+            "selectors": jcopy(self.selectors),
             "template_pins": copy.deepcopy(self.template_pins),
             "watchers": copy.deepcopy(self.watchers),
             "watcher_state": copy.deepcopy(self.watcher_state),
@@ -40309,6 +40320,11 @@ class Match:
         raw_tables = d.get("tables", {}) or {}
         m.tables = {
             str(k): entry_from_json(v) for k, v in raw_tables.items()
+            if isinstance(k, str) and entry_from_json(v) is not None
+        }
+        m.selectors = {
+            str(k): entry_from_json(v)
+            for k, v in (d.get("selectors") or {}).items()
             if isinstance(k, str) and entry_from_json(v) is not None
         }
         m.template_pins = {
@@ -46208,7 +46224,7 @@ class MatchManager:
                 m.aliases[aname] = jcopy(expansion)
         # Status definitions, dice tables and macros, the same way. A
         # system macro carries no author, so it runs as a host's.
-        for kind in ("status_definitions", "tables", "macros",
+        for kind in ("status_definitions", "tables", "macros", "selectors",
                      "zone_definitions", "damage_steps", "healing_steps"):
             setattr(m, kind, copy.deepcopy(self.system_library(sysobj, kind)))
         # Watchers arrive armed: each reads its condition once now.

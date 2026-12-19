@@ -305,6 +305,8 @@ READ_ONLY_SUBCOMMANDS: Dict[str, frozenset] = {
     # board mutation), so players may roll a GM-defined table. def/remove stay
     # host-gated.
     "table":      frozenset({"list", "roll", "odds"}),
+    # Named selectors (#151): reading the library is open.
+    "selector":   frozenset({"list", "show"}),
     # The server's template library is readable by anyone; save / import /
     # delete check the saver themselves, spawn changes the match. `refs`
     # stays host-gated: it lists which of a unit's vars changed, and a
@@ -3085,7 +3087,8 @@ def _server_state_diff(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
                           ("watchers", "watchers"),
                           ("var_labels", "var labels"),
                           ("damage_steps", "damage steps"),
-                          ("healing_steps", "healing steps")):
+                          ("healing_steps", "healing steps"),
+                          ("selectors", "selectors")):
             la, lb = a.get(lib) or {}, b.get(lib) or {}
             names = sorted(k for k in set(la) | set(lb)
                            if la.get(k) != lb.get(k))
@@ -6829,13 +6832,13 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                  "statuses": "status_definitions", "tables": "tables",
                  "macros": "macros", "zones": "zone_definitions",
                  "watchers": "watchers", "damage": "damage_steps",
-                 "healing": "healing_steps"}
+                 "healing": "healing_steps", "selectors": "selectors"}
         singular = {"aliases": "alias", "tiles": "tile template",
                     "funcs": "formula function",
                     "statuses": "status definition", "tables": "table",
                     "macros": "macro", "zones": "zone definition",
                     "watchers": "watcher", "damage": "damage step",
-                    "healing": "healing step"}
+                    "healing": "healing step", "selectors": "selector"}
         kind = args[1].lower()
         if kind not in kinds and kind != "all":
             raise VTTError(f"`{args[1]}` — sync one of: "
@@ -6856,7 +6859,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                "them.")
         _check_tail(["sync", kind] + rest, 3 if kind != "all" else 2, (),
                     "!match sync <aliases|tiles|funcs|statuses|tables|"
-                    "macros|zones|watchers|damage|healing> [name] "
+                    "macros|zones|watchers|damage|healing|selectors> [name] "
                     "[reapply] [diff] | "
                     "!match sync all [reapply] [diff]")
         want = rest[0] if rest else None
@@ -7181,11 +7184,13 @@ registry.annotate_sub(
 registry.annotate_sub(
     "match", "sync",
     usage=("!match sync <aliases|tiles|funcs|statuses|tables|macros|zones|"
-           "watchers|damage|healing> [name] [reapply] [diff] | !match sync "
+           "watchers|damage|healing|selectors> [name] [reapply] [diff] | "
+           "!match sync "
            "all [reapply] [diff]"),
     desc=("Copy the GameSystem's aliases, tile templates, formula "
           "functions, status definitions, tables, macros, zone "
-          "definitions, watchers or damage / healing steps (its own and "
+          "definitions, watchers, damage / healing steps or named "
+          "selectors (its own and "
           "inherited ones; one by name, or all) over this match's. A "
           "system's libraries reach only matches created after an edit by "
           "themselves; this brings a live match up to date. Entries only "
@@ -14988,7 +14993,7 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await _system_labels(ctx, args, mgr)
     if sub == "modgroup":
         return await _system_modgroup(ctx, args, mgr)
-    if sub in ("table", "macro"):
+    if sub in ("table", "macro", "selector"):
         return await _system_text_lib(ctx, args, mgr, sub)
     if sub == "watch":
         return await _system_watch(ctx, args, mgr)
@@ -15310,7 +15315,7 @@ _MENTION_KINDS = {"map": "map", "tile template": "tile_template",
                   "zone": "zone", "zone definition": "zone_def",
                   "status": "status", "macro": "macro", "table": "table",
                   "function": "function", "template": "template",
-                  "prefab": "prefab"}
+                  "prefab": "prefab", "selector": "selector"}
 
 
 def _mentions_note(m: Match, name: str, what: str) -> Optional[str]:
@@ -15602,7 +15607,7 @@ def _lint_undeclared_tags(mgr: MatchManager, s: Any,
 def _sync_change(lib_name: str, name: str, old: Any, new: Any) -> str:
     """One line of `!match sync ... diff`: what syncing entry `name` would
     change (`old` is the match's entry as a dict / text, None if absent)."""
-    if lib_name in ("aliases", "tables", "macros"):
+    if lib_name in ("aliases", "tables", "macros", "selectors"):
         # Text entries (#273: a described one is a record).
         def _t(v: Any) -> str:
             d = entry_description(v)
@@ -15619,7 +15624,7 @@ def _sync_change(lib_name: str, name: str, old: Any, new: Any) -> str:
                     f"{_watcher_flags(d)}")
         return (f"  `{name}`: " + (f"{_w(old)} → " if old is not None else "")
                 + _w(new))
-    if lib_name in ("tables", "macros"):
+    if lib_name in ("tables", "macros", "selectors"):
         return (f"  `{name}`: "
                 + (f"`{_clip(old, 40)}` → " if old is not None else "")
                 + f"`{_clip(new, 40)}`")
@@ -16020,7 +16025,7 @@ def _system_scratch(mgr: MatchManager, s: Any) -> Match:
     m = Match(id="_system", name="", maps=default_maps(1, 1),
               system_name=s.name, rules=mgr._build_rules_dict(s))
     for kind in ("status_definitions", "tables", "macros",
-                 "zone_definitions"):
+                 "zone_definitions", "selectors"):
         setattr(m, kind, mgr.system_library(s, kind))
     for fname, fdef in mgr.system_library(s, "formula_functions").items():
         try:
@@ -16587,14 +16592,16 @@ async def _system_modgroup(ctx: ReplyContext, args: List[str],
 
 async def _system_text_lib(ctx: ReplyContext, args: List[str],
                            mgr: MatchManager, sub: str):
-    """`!system table|macro <action> <system> ...` — the tables (`!table`
-    grammar) and macros (`!macro` grammar) of a system's library."""
+    """`!system table|macro|selector <action> <system> ...` — the tables
+    (`!table` grammar), macros (`!macro` grammar) and named selectors
+    (`!selector` grammar, #151) of a system's library."""
     if await return_help_if_not_enough_args(ctx, args, 3, "system", sub):
         return
     action, sys_name = args[1].lower(), args[2]
     s = mgr.get_system(sys_name)
-    kind, what, write = (("tables", "table", "def") if sub == "table"
-                         else ("macros", "macro", "set"))
+    kind, what, write = {"table": ("tables", "table", "def"),
+                         "selector": ("selectors", "selector", "def"),
+                         "macro": ("macros", "macro", "set")}[sub]
     need = {"list": 3, "info": 4, "show": 4, "promote": 4, write: 5,
             "rename": 5, "copy": 5, "describe": 4,
             **{d: 4 for d in _SYSTEM_LIB_DELETES},
@@ -16613,7 +16620,7 @@ async def _system_text_lib(ctx: ReplyContext, args: List[str],
         lines = [f"**{what.capitalize()}s on `{sys_name}`:**"]
         for name in sorted(lib):
             body = entry_body(lib[name])
-            text = body if sub == "table" else body.split("\n")[0]
+            text = body if sub != "macro" else body.split("\n")[0]
             text = text if len(text) <= 60 else text[:57] + "..."
             src = "" if name in own else " (inherited)"
             lines.append(f"- `{name}`: `{text}`{src}"
@@ -16671,8 +16678,8 @@ async def _system_text_lib(ctx: ReplyContext, args: List[str],
         entry = _system_lib_entry(mgr, s, kind, name, sys_name, what)
         src = "" if name in own else " (inherited)"
         desc = _description_block(entry_description(entry))
-        if sub == "table":
-            return await ctx.send(f"**table `{name}`** on `{sys_name}`{src} "
+        if sub in ("table", "selector"):
+            return await ctx.send(f"**{what} `{name}`** on `{sys_name}`{src} "
                                   f"= `{entry_body(entry)}`{desc}")
         return await ctx.send(f"**macro `{name}`** on `{sys_name}`{src}"
                               f"{desc}\n```\n{entry_body(entry)}\n```")
@@ -16706,9 +16713,14 @@ async def _system_text_lib(ctx: ReplyContext, args: List[str],
         return await ctx.send(f"Renamed {what} `{name}` to `{new}` on "
                               f"`{sys_name}`." + (f"\n{note}" if note else ""))
     body = (" ".join(args[4:]).strip() if sub == "table"
+            else selector_text(list(args[4:])) if sub == "selector"
             else _macro_body_lines(normalize_body_source(
                 " ".join(args[4:]).strip())))
-    if sub == "table":
+    if sub == "selector":
+        notes = check_selector_text(name, list(args[4:]), lib)
+        reply = (f"Defined selector `@{name}` = `{body}` on `{sys_name}`."
+                 + "".join(f"\n⚠️ {n}" for n in notes))
+    elif sub == "table":
         try:
             notes = check_table_text(name, body, lib)
         except FormulaError as ex:
@@ -17027,7 +17039,9 @@ registry.annotate_sub(
 for _sub, _write, _what, _gram in (
         ("table", "def <system> <name> <spec ...>", "named dice tables",
          "`!table`"),
-        ("macro", "set <system> <name> <body ...>", "macros", "`!macro`")):
+        ("macro", "set <system> <name> <body ...>", "macros", "`!macro`"),
+        ("selector", "def <system> <name> <words ...>", "named selectors",
+         "`!selector`")):
     registry.annotate_sub(
         "system", _sub,
         usage=(
@@ -17039,7 +17053,9 @@ for _sub, _write, _what, _gram in (
             f"remove <system> <name> [confirm] | "
             f"promote <system> <name>" + (" [trust]" if _sub == "macro"
                                           else " | rank <system> <name> "
-                                               "[<entries> | -]") + ">"),
+                                               "[<entries> | -]"
+                                          if _sub == "table" else "")
+            + ">"),
         desc=(
             f"Manage a GameSystem's {_what} with the grammar of {_gram} (the "
             f"system name after the action). Copied into every NEW match on "
@@ -23809,6 +23825,13 @@ def _parse_find_predicate(token: str) -> Tuple[str, str, Optional[str]]:
         "action"  — action:NAME            (value is None, key is NAME)
         "<op>"    — one of =, !=, <, <=, >, >=  (key is var path, value is RHS)
     Raises VTTError on malformed input."""
+    if token.startswith("@"):
+        # @<name> (#151): the units a named selector matches.
+        name = token[1:]
+        if not name or not ID_RE.fullmatch(name):
+            raise VTTError(f"`{token}`: `@` names a selector "
+                           f"(`!selector list`).")
+        return "named", name, None
     if token.startswith("where:"):
         # where:<expression> (#552): a read-only formula, self = the
         # candidate; checked here so a bad one is refused before anything
@@ -24061,6 +24084,8 @@ def _parse_find_selector(token: str) -> Tuple[bool, List[Tuple[str, str, Optiona
         if kind in ("status", "group", "action", "map", "tag", "zone",
                     "part_of", "sees"):
             alts.append((kind, raw, None))
+        elif kind == "named":
+            alts.append(_parse_find_predicate("@" + raw))
         elif kind == "riding":
             alts.append(_parse_find_predicate("riding:" + raw))
         elif kind == "size":
@@ -24557,11 +24582,105 @@ def _selector_notes(m: Match, selectors, pov: Optional[str] = None
     return notes
 
 
+# #151: the named selectors a query is reading now (a loop is refused) and
+# how deep one may name another.
+_NAMED_SELECTORS: "contextvars.ContextVar[Tuple[str, ...]]" = \
+    contextvars.ContextVar("vtt_named_selectors", default=())
+SELECTOR_NESTING_LIMIT = 8
+
+
+def selector_words(m: Match, name: str) -> List[str]:
+    """The `!find` words of the match's named selector `name` (#151)."""
+    entry = m.selectors.get(name)
+    if entry is None:
+        close = difflib.get_close_matches(name, list(m.selectors), n=3,
+                                          cutoff=0.75)
+        hint = (" Did you mean " + ", ".join(f"`@{c}`" for c in close)
+                + "?") if close else " `!selector list` names them."
+        raise VTTError(f"No selector `@{name}`.{hint}")
+    return split_command_line(entry_body(entry))
+
+
+class _NamedSet:
+    """What an `@name` word matches (#151): the units at once, the corpses
+    on first need (a query over the living never reads them, so a word
+    that refuses corpses, `action:`, refuses only `!find dead @x`)."""
+
+    def __init__(self, units: "frozenset[str]", corpse_fn: Callable[[], Any]):
+        self.units = units
+        self._corpse_fn = corpse_fn
+        self._corpses: Optional["frozenset[str]"] = None
+
+    def corpses(self) -> "frozenset[str]":
+        if self._corpses is None:
+            self._corpses = frozenset(self._corpse_fn())
+        return self._corpses
+
+
+def _bind_find_named(ctx: ReplyContext, m: Match, selectors) -> list:
+    """Each `@name` word (#151) read once per query: the named selector's
+    words matched over every unit (and, when asked, every corpse) through
+    the query's view, as a sub-query of their own. A selector naming
+    itself, nesting past SELECTOR_NESTING_LIMIT and a missing name are
+    refused."""
+    if not any(k == "named" for _n, alts in selectors
+               for k, _k, _v in alts):
+        return selectors
+    pov = _query_pov(ctx, m)
+    memo: Dict[str, Any] = {}
+
+    def resolve(name: str) -> "_NamedSet":
+        stack = _NAMED_SELECTORS.get()
+        if name in stack:
+            raise VTTError("`@" + name + "` names itself: "
+                           + " → ".join(f"@{x}" for x in stack + (name,))
+                           + ".")
+        if len(stack) >= SELECTOR_NESTING_LIMIT:
+            raise VTTError(f"Named selectors nest past "
+                           f"{SELECTOR_NESTING_LIMIT} levels at `@{name}`.")
+        words = selector_words(m, name)
+        tok = _NAMED_SELECTORS.set(stack + (name,))
+        try:
+            preds = _bind_find_maps(ctx, m, [_parse_find_selector(t)
+                                             for t in words])
+            with m.vision_pass(), _selector_view(m, preds):
+                units = frozenset(e.id for e in m.entities_in_turn_order()
+                                  if _find_match_entity(m, e, preds, pov))
+        finally:
+            _NAMED_SELECTORS.reset(tok)
+
+        def corpses() -> List[str]:
+            tok2 = _NAMED_SELECTORS.set(stack + (name,))
+            try:
+                with m.vision_pass(), _selector_view(m, preds):
+                    return [cid for mp_, cx, cy, cid, corpse
+                            in m.every_corpse()
+                            if _find_match_corpse(m, cid,
+                                                  (cx, cy, corpse, mp_),
+                                                  preds, pov)]
+            finally:
+                _NAMED_SELECTORS.reset(tok2)
+        return _NamedSet(units, corpses)
+
+    out = []
+    for neg, alts in selectors:
+        new_alts = []
+        for kind, key, val in alts:
+            if kind == "named":
+                if key not in memo:
+                    memo[key] = resolve(key)
+                val = memo[key]
+            new_alts.append((kind, key, val))
+        out.append((neg, new_alts))
+    return out
+
+
 def _bind_find_maps(ctx: ReplyContext, m: Match, selectors) -> list:
     """`selectors` with each `within:<x>:<y>` cell put on one map: the map
     a plain `map:<name>` word names (every one must exist), else the
     channel's map by the hierarchy."""
-    selectors = _bind_find_refs(ctx, m, _bind_find_chains(ctx, m, selectors))
+    selectors = _bind_find_refs(ctx, m, _bind_find_chains(
+        ctx, m, _bind_find_named(ctx, m, selectors)))
     named = [alts[0][1] for neg, alts in selectors
              if not neg and len(alts) == 1 and alts[0][0] == "map"]
     view = _view_pov(ctx, m, [])
@@ -24643,6 +24762,10 @@ def _find_all_preds(m: Match, e: Entity, predicates: List[Tuple[str, str, Option
     """Return True iff every predicate matches `e`. Predicates short-
     circuit on the first failure."""
     for kind, key, val in predicates:
+        if kind == "named":
+            if e.id not in val.units:
+                return False
+            continue
         if kind == "status":
             # The statuses a disguise presents to the query's team.
             shown = m.presented_statuses(e, pov) if pov is not None \
@@ -24797,6 +24920,8 @@ def _find_match_corpse(m: Match, cid: str, loc: Tuple[Any, ...],
     ent = ent if isinstance(ent, dict) else {}
 
     def one(kind: str, key: str, val: Optional[str]) -> bool:
+        if kind == "named":
+            return cid in val.corpses()
         if kind == "status":
             return key in m.visible_statuses(ent.get("status"), pov,
                                              corpse_id=cid)
@@ -37363,12 +37488,14 @@ def _let_text(value: Any, top: bool = True) -> str:
         return repr(value)
     if isinstance(value, str):
         return value if top else repr(value)
+    # A list or a dict is one word (no spaces), so a command line keeps
+    # it whole; a formula reads it as written.
     if isinstance(value, (list, tuple)):
-        return "[" + ", ".join(_let_text(v, False) for v in value) + "]"
+        return "[" + ",".join(_let_text(v, False) for v in value) + "]"
     if isinstance(value, dict):
-        return "{" + ", ".join(f"{_let_text(str(k), False)}: "
-                               f"{_let_text(v, False)}"
-                               for k, v in value.items()) + "}"
+        return "{" + ",".join(f"{_let_text(str(k), False)}:"
+                              f"{_let_text(v, False)}"
+                              for k, v in value.items()) + "}"
     return str(value)
 
 
@@ -37773,7 +37900,7 @@ def _macro_steps_of(nodes: List[Any]) -> List[Tuple[str, List[Any], int]]:
 def _step_label(steps: List[Any], i: int) -> str:
     """`step 2 of 4: <title>` for step index `i`."""
     title = steps[i][0]
-    return f"step {i + 1} of {len(steps)}" + (f": {title}" if title else "")
+    return f"step {i + 1} of {len(steps)}" + (f" ({title})" if title else "")
 
 
 def _step_lines(body: str, steps: List[Any], i: int) -> str:
@@ -38265,6 +38392,188 @@ async def remind_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     return await ctx.send(
         f"⏰ Reminder `{m.reminder_seq}` set for {n} turn(s) from now"
         + (" (secret: hosts only)." if secret else "."))
+
+
+class _FormulaQueryCtx:
+    """The reply context a formula's `select()` reads a selector through
+    (#151): no channel, so no view (a formula sees every unit), with a
+    host's reach (`where:` words run; `sees:` reads any unit)."""
+    channel_key = "__formula__"
+    user_id = None
+    user_name = "formula"
+    is_admin = True
+
+    async def send(self, message: Any = None, *a: Any, **k: Any) -> None:
+        return None
+
+
+def select_ids(m: Match, name: str, dead: bool = False) -> List[str]:
+    """`select(name, dead)` (#151): the ids of the units (or the corpses)
+    named selector `name` matches, in turn order (corpses by map)."""
+    ctx = _FormulaQueryCtx()
+    preds = _bind_find_maps(ctx, m, [_parse_find_selector("@" + name)])
+    found = preds[0][1][0][2]
+    if dead:
+        got = found.corpses()
+        return [cid for _mp, _x, _y, cid, _c in m.every_corpse()
+                if cid in got]
+    return [e.id for e in m.entities_in_turn_order() if e.id in found.units]
+
+
+# `!find` words a selector can't hold: they shape a listing or pick the
+# scope, which the query naming the selector decides (#151).
+_SELECTOR_LISTING_WORDS = ("show:", "sort:", "sum:", "avg:", "min:", "max:")
+
+
+def selector_text(words: List[str]) -> str:
+    """Selector words as stored: a word holding spaces quoted, so the
+    stored text splits back into the same words."""
+    return " ".join(shlex.quote(w) if (not w or any(c.isspace() for c in w)
+                                       or any(c in w for c in "\"'"))
+                    else w for w in words)
+
+
+def check_selector_text(name: str, words: List[str],
+                        known: Any) -> List[str]:
+    """Refuse selector words that aren't `!find` words (#151); returns
+    notes (an `@name` the library lacks yet)."""
+    if not ID_RE.fullmatch(name):
+        raise VTTError(f"`{name}` can't name a selector: use letters, "
+                       f"digits and `_`.")
+    if not words:
+        raise VTTError("A selector needs `!find` words: `!selector def "
+                       "enemies team!=red hp>0`.")
+    notes: List[str] = []
+    for w in words:
+        low = w.lower().lstrip("!")
+        if low in ("dead", "all", "count", "ids") \
+                or low.startswith(_SELECTOR_LISTING_WORDS) \
+                or _is_cells_word(w):
+            raise VTTError(f"`{w}` shapes a listing or names cells; a "
+                           f"selector holds the words that pick units "
+                           f"(the query naming it decides `dead`, `show:` "
+                           f"and the rest).")
+        _neg, alts = _parse_find_selector(w)
+        for kind, key, _v in alts:
+            if kind == "named":
+                if key == name:
+                    raise VTTError(f"A selector can't name itself "
+                                   f"(`@{name}`).")
+                if key not in known:
+                    notes.append(f"`@{key}` names no selector yet.")
+    return notes
+
+
+@registry.command(
+    "selector",
+    raw_args=True,
+    usage="!selector <def|list|show|describe|remove|rename> ...",
+    desc=(
+        "Named selectors (#151): `!find` words stored under a name, used "
+        "as `@<name>` wherever `!find` words go (`!find @enemies hp<5`, "
+        "`!foreach @enemies ; ...`, a list target `!action hero volley "
+        "@enemies`; `!@enemies` negates it, and it ANDs with the other "
+        "words). `def <name> <words ...>` stores them (a word holding spaces "
+        "quoted, as `!find` takes it; a selector may use another `@name`, "
+        "nesting at most 8 deep, never itself); `list`, `show <name>`, "
+        "`describe <name> [<text ...> | -]`, `remove <name> [confirm]` "
+        "(refused while stored formulas use it), `rename <name> <new_name>` "
+        "(rewrites `@name` and select('name') where it is used). A command "
+        "reads one through the channel's view, as `!find` does; a formula "
+        "reads `select(name, dead=False)`: every unit it matches. `!find "
+        "dead @x` applies its words to corpses. Per match, serialized; a "
+        "system holds its own (`!system selector`), copied into new matches."
+    ),
+)
+async def selector_cmd(ctx: ReplyContext, args: List[str],
+                       mgr: MatchManager):
+    if not args:
+        title, body = registry.help_for(["selector"])
+        return await ctx.send(f"**{title}**\n{body}")
+    m = active_match(mgr, ctx)
+    sub = args[0].lower()
+    if sub == "rename":
+        if await return_help_if_not_enough_args(ctx, args, 3, "selector",
+                                                "rename"):
+            return
+        _check_tail(args, 3, ("templates",),
+                    "!selector rename <name> <new_name> [templates=yes]")
+        if not ID_RE.fullmatch(args[2]):
+            return await refuse(ctx, f"❌ `{args[2]}` can't name a selector: "
+                                     f"use letters, digits and `_`.")
+        m.selectors = _rename_entry(m.selectors, args[1], args[2],
+                                    "selector")
+        note = _rename_rewrite(ctx, m, "selector", args[1], args[2], args)
+        return await ctx.send(f"Renamed selector `{args[1]}` to "
+                              f"`{args[2]}`." + (f"\n{note}" if note else ""))
+    if sub == "def":
+        if await return_help_if_not_enough_args(ctx, args, 3, "selector",
+                                                "def"):
+            return
+        name = args[1]
+        words = list(args[2:])
+        notes = check_selector_text(name, words, m.selectors)
+        text = selector_text(words)
+        m.selectors[name] = with_body(m.selectors.get(name), text)
+        return await ctx.send(f"Defined selector `@{name}` = `{text}`."
+                              + "".join(f"\n⚠️ {n}" for n in notes))
+    if sub == "list":
+        _check_tail(args, 1, (), "!selector list")
+        if not m.selectors:
+            return await ctx.send("No selectors defined.")
+        return await ctx.send("\n".join(["**Selectors:**"] + [
+            f"- `@{n}`: `{entry_body(m.selectors[n])}`"
+            f"{_description_tail(m.selectors[n])}"
+            for n in sorted(m.selectors)]))
+    if sub == "show":
+        if await return_help_if_not_enough_args(ctx, args, 2, "selector",
+                                                "show"):
+            return
+        _check_tail(args, 2, (), "!selector show <name>")
+        name = args[1]
+        if name not in m.selectors:
+            return await refuse(ctx, f"❌ no selector `{name}`.")
+        return await ctx.send(
+            f"**selector `@{name}`** = `{entry_body(m.selectors[name])}`"
+            + _description_block(entry_description(m.selectors[name])))
+    if sub == "describe":
+        if await return_help_if_not_enough_args(ctx, args, 2, "selector",
+                                                "describe"):
+            return
+        name = args[1]
+        if name not in m.selectors:
+            return await refuse(ctx, f"❌ no selector `{name}`.")
+        return await ctx.send(_describe_entry(
+            m.selectors, name, args[2:], f"selector `{name}`",
+            lambda: None))
+    if sub in ("remove", "del", "rm"):
+        if await return_help_if_not_enough_args(ctx, args, 2, "selector",
+                                                "remove"):
+            return
+        name = args[1]
+        sure = _confirm_word(args, 2, "!selector remove <name> [confirm]")
+        if name in m.selectors and not sure:
+            refusal = _fi_still_used(ctx, mgr, m, "selector", name,
+                                     f"!selector remove {name} confirm",
+                                     own=f"selector `{name}`")
+            if refusal:
+                return await ctx.send(refusal)
+        if m.selectors.pop(name, None) is None:
+            return await refuse(ctx, f"❌ no selector `{name}`.")
+        return await ctx.send(f"Removed selector `{name}`."
+                              + _fi_unfollowed_note(ctx, mgr, m, "selector",
+                                                    name))
+    return await _help_fallback(ctx, ["selector"], args[0])
+
+
+for _subs, _usage in (
+        (('def',), '!selector def <name> <words ...>'),
+        (('list',), '!selector list'),
+        (('show',), '!selector show <name>'),
+        (('describe',), '!selector describe <name> [<text ...> | -]'),
+        (('remove',), '!selector remove <name> [confirm]'),
+        (('rename',), '!selector rename <name> <new_name> [templates=yes]')):
+    registry.annotate_sub('selector', *_subs, usage=_usage)
 
 
 @registry.command(
@@ -40976,6 +41285,14 @@ def _check_imported_libraries(sname: str, d: Dict[str, Any]) -> None:
                            f"command.")
     for mname, body in lib("macros").items():
         entry_text("macros", "macro", mname, body)
+    sels = lib("selectors")
+    for sname, body in sels.items():
+        try:
+            words = split_command_line(entry_text("selectors", "selector",
+                                                  sname, body))
+            check_selector_text(sname, words, sels)
+        except (VTTError, ValueError) as ex:
+            raise VTTError(f"{own}: selector `{sname}`: {ex}")
     for kind, what in (("formula_functions", "function"),
                        ("watchers", "watcher")):
         for n, v in lib(kind).items():
@@ -42196,7 +42513,8 @@ _FI_KIND_NOUN = {"function": "function", "status": "status", "table": "table",
                  "macro": "macro", "watcher": "watcher",
                  "zone_def": "zone definition",
                  "tile_template": "tile template", "template": "template",
-                 "prefab": "prefab", "zone": "zone", "map": "map"}
+                 "prefab": "prefab", "zone": "zone", "map": "map",
+                 "selector": "selector"}
 _FI_KIND_QUERY = {"function": "call:{n}"}
 
 
@@ -42457,7 +42775,10 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
         slots = list(formula_index.match_slots(m))
         funcs = _fi_funcs(m, None)
         limit_m = m
-    plan = formula_index.plan_rename(slots, kind, old, new, funcs)
+    # A selector is renamed in command text only where `@old` stands
+    # (#151): a bare word of that spelling may be a unit or anything.
+    plan = formula_index.plan_rename(slots, kind, old, new, funcs,
+                                     whole_word=kind != "selector")
     log = formula_index.apply_plan(plan)
     if system is not None and any(
             rw.slot.where.startswith(("rule `", "default passive `"))

@@ -228,7 +228,10 @@ code. How the harness works (`run_scenarios.py`, scenarios in
   failed`) ALWAYS (only `HARNESS-ALLOWS-ASSERT-FAIL` opts out, for a scenario
   demonstrating a failing assert); a "Syntax error" line unless the prose
   carries `HARNESS-ALLOWS-SYNTAX-ERRORS` (a scenario showing a syntax
-  error's wording, 1440).
+  error's wording, 1440); a reply whose first line starts with ❌ but was
+  sent past `refuse()` (`💥 Unmarked refusal`, #583) ALWAYS. Before any
+  scenario runs, it refuses to start while the code holds a `.send(` of a
+  ❌ literal (`unmarked_send_sites`).
 - **What it doesn't.** Anything else. A scenario "passes" with a `❌` reply
   that means the opposite of what it should, so new scenarios check their end
   state with `!assert` (see 597-608) and their reply wording with `??` / `?!`
@@ -403,10 +406,16 @@ Each of these was learned from a shipped bug.
   `require_target_host`; a raw (un-shlexed) tail → `split_command_args`;
   `int()` on user input wrapped to a clean ❌; an optional slot that takes
   any word refuses a word that doesn't fit; a body-accepting command calls
-  `normalize_body_source`; a refusal starts with ❌ (or raises VTTError):
-  `!batch strict` and `!simulate` tell a failed line by that marker, so a
-  refusal without it ran the next strict line (1168; idea #583 would make
-  the marker structural).
+  `normalize_body_source`; a refusal goes through `refuse(ctx, text)`
+  (`logic.Refusal`, a str subclass; ❌ added when missing) or raises
+  VTTError (the dispatcher refuses with it): `!batch strict`, `!simulate`,
+  journal reruns and the harness read the type, never the text (#583,
+  1504). A helper that RETURNS refusal text returns a `Refusal`, and a
+  caller that builds on it (`+`, `.format`, `.replace`, a join) wraps the
+  result again: a plain str loses the marker. Output gathered from nested
+  work (an action's buffered `cmd()` lines, the formula log, a reaction
+  exchange's lines) goes out as `logic.Lines`: it may hold ❌ lines and is
+  no refusal of the command.
 - **A query that names or lists units:** run it through the POV helpers
   (`_query_eid`, `_pov_hides`) so a fogged player can't probe hidden units;
   that includes ids inside arguments (`near:<eid>` matched the visible units
@@ -3257,7 +3266,7 @@ hardcodes**.
   (`_split_words` / `_dollar_end`: `$(len('abc'))` lost its quotes to
   shlex, #11, 1317).
 - **`!batch a ; b ; ...`** = one undo step; `!batch strict` stops at the first
-  ❌ and undoes the lines before it (every match restored in place, created
+  refusal (#583) and undoes the lines before it (every match restored in place, created
   matches removed, deleted ones restored as the original object even when
   a line made a new match under the id, pointers and rules restored;
   bot-wide settings are not; a line that crashes undoes like a ❌, as does
@@ -3267,11 +3276,23 @@ hardcodes**.
   816, 1167). A dispatched line may keep its `!` (`dispatch_no_snapshot`
   strips it): the line splitter drops it only for a typed batch / sweep
   with a `;`, so a one-line `!batch !ent ...` and a batch or sweep under
-  `!dry` / `!simulate` answered "Unknown command `!ent`" (1167). **`!run <file>`** reads a saves-folder file (admin); a quote left open
+  `!dry` / `!simulate` answered "Unknown command `!ent`" (1167). **`!run <file>
+  [args ...]`** reads a saves-folder file (admin) as a macro body (#589,
+  1507): `$1` / `$name` / `${name:default}` from the arguments (a `$name`
+  with no argument stays as written), `if` / `repeat` / `let` / `stop` /
+  `fail`, the step budget shared with the macros it runs; a quote left open
   continues on the next lines not starting with `!`, joined with `\n` as
   the GUI and Discord join a body typed over lines (`quote_unclosed`; the
-  CLI's `...` prompt continues one the same way; Y10, 1221). Both nest
+  CLI's `...` prompt continues one the same way; Y10, 1221); an unclosed
+  quote or block refuses the file before anything runs. Both nest
   within `macro_recursion_limit`.
+- **Positions of refused lines** (#588, 1505): a container running more
+  than one line passes each line a `_PosCtx`, which puts the line's place
+  before a refusal's first line (`Refusal.at`, `where` outermost first):
+  `line N (`!cmd`)` for a batch, `` `unit` [line N] `` for a sweep (a cell
+  `(x,y)` for a cell sweep), `macro `m` line N` (the body line, `!macro
+  show` numbers them), `` `file` line N `` (the file's line). Nested
+  containers chain, only the innermost showing its command.
 - **Lines of `!batch` / `!foreach` are gated** (`_GATE_LINES`, checked in
   `dispatch_no_snapshot`): each typed line passes the per-match gate as its
   caller, so an access override opening the container opens only the
@@ -3295,7 +3316,22 @@ hardcodes**.
   dispatches AND loop iterations, shared by nested runs through
   `mgr._macro_budget`), `macro_recursion_limit`; an `if` whose condition
   can't be read stops the macro; one undo step
-  (425-426, 544-546, 555-556, 817). Each macro records its author
+  (425-426, 544-546, 555-556, 817). The interpreter (`_parse_macro`,
+  `_exec_macro`, `_run_script`, a `_Script` per run) reads (line, text)
+  pairs, shared with `!run`. `let <name> = <formula>` (#355, 1506; read-only
+  like an `if`, a `$( )` around it accepted) is read once where it stands
+  and pasted as text into later lines as `$name` / `${name}` (`_let_text`:
+  text as is, lists and dicts one word, formula literals), shadowing a
+  named arg, unseen by a nested macro run; `stop [text]` ends the macro,
+  `fail [text]` ends it as a refusal naming its line. A line that is a
+  command may start with `!` (`!stop` runs an alias of that name).
+  **Stepped macros** (#500, 1508-1509): `!macro step <name> [args] | status
+  | reset | <n>` (`_macro_step`): `cue <title>` lines (top level only) cut
+  the body into steps, else each top-level line or block is one (a `let`
+  runs with the next, `_macro_steps_of`); `Match.macro_steps` (saved, undo
+  state) keeps the next index and the `let` values; a step ending in
+  `fail` (or a failed `!assert`) stays next, `stop` finishes the list,
+  `!macro set` / remove / rename reset / drop / move the pointer. Each macro records its author
   (`Match.macro_authors`); a body a non-host wrote runs its lines gated as
   the runner, like a typed batch (855). A non-host can't replace, rename
   or remove a macro a host wrote (or one with no recorded author), and
@@ -3312,6 +3348,23 @@ hardcodes**.
   sweep skips units their POV can't see, and so does a host's in a
   channel with a team view unless pov_host_names_hidden (1402)
   (486-490, 557-558, 564-565).
+- **Named selectors** (#151, 1510-1511): `Match.selectors` (name -> `!find`
+  words, text or {body, description}; a system library, copied into new
+  matches, `!match sync selectors`, `!system selector`), edited with
+  `!selector def|list|show|describe|remove|rename` (`check_selector_text`
+  refuses listing words, `cells:`, `dead` / `all` and a selector naming
+  itself). `@name` is a `!find` word (kind `named`; `!@name`, `|`
+  alternatives) in `!find`, `!foreach` and list targets
+  (`action.selector_word`): `_bind_find_named` reads the selector's words
+  once per query through the query's view as a sub-query (`_NamedSet`:
+  units at once, corpses on first need), refusing a missing name, a loop
+  (`_NAMED_SELECTORS`) and nesting past `SELECTOR_NESTING_LIMIT` (8).
+  `select(name, dead=False)` (ARG_SAFE, loopable; `select_ids` through a
+  `_FormulaQueryCtx`: no view) gives a formula the ids. The formula index
+  reads selector text (mode `selector`: `@name` refs, `where:` formulas)
+  and `@name` words in command text (certain on `find` / `foreach` /
+  `action` / `react` / `ent` / `selector` lines); a rename rewrites only
+  `@old` words and `select('old')` there (no bare-word pass).
 - **`!find`** selectors: `var<op>value`, `status:`, `group:`, `action:`,
   `map:`, `near:<eid>:<r>` (a unit the query POV can't see reads as
   missing; only its map), `within:<x>:<y>:<r>` (on one map, §7.8), a
@@ -5245,7 +5298,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   on a parent moves the units of every inheriting system's matches and
   renames their clamps / default vars (`_inheritors`); a child's own engine
   formula equal to its parent's after a rename is dropped (753-756).
-- **System libraries** (`SYSTEM_LIBRARIES`: aliases, tile templates,
+- **System libraries** (`SYSTEM_LIBRARIES`: aliases, tile templates, named
+  selectors (#151),
   formula functions, status definitions, tables, macros, zone
   definitions, watchers, plus `tag_vocabulary` and `var_labels`, read
   live and never copied into a match):
@@ -6782,7 +6836,8 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
 `resync all`, descriptions on GM definitions; 1489-1503).
 - **Slot registry:** `match_slots(m)`, `system_slots(mgr, s)`,
   `template_slots(name, tpl, setter)`, `prefab_slots(name, pf, setter)`
-  yield `Slot`s (where, text, mode eval / exec / command / table, params,
+  yield `Slot`s (where, text, mode eval / exec / command / table /
+  selector, params,
   action_mode, lint, func_params, func_name, `write`). `write(text)`
   stores a new text through the place's own path: a unit's var through
   `write_var` (no hooks for the text itself: an `actions` / `passives`
