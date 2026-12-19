@@ -385,6 +385,7 @@ passives still fire.)
 from __future__ import annotations
 import ast
 import inspect
+import keyword as _pykeyword
 import copy
 import math
 import itertools
@@ -496,6 +497,106 @@ def _syntax_error_text(e: SyntaxError, src: str) -> str:
     if hint and not FORMULA_TEXT_HIDDEN.get():
         out += f". {hint}."
     return out
+
+
+# #537: hints for the mistakes formulas from other languages bring (`&&`,
+# `x++`, `a ? b : c`, `null`, `.length`, `=` in a condition) and for a
+# unit's id written as a bare name. Read from the source with its string
+# literals blanked, and only for the error each mistake causes.
+_HINT_STRING_RE = re.compile(r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*\"""")
+_NULL_WORDS = {"null": "none", "NULL": "none", "Null": "none",
+               "undefined": "none", "nil": "none"}
+_UNKNOWN_ID_RE = re.compile(r"Unknown identifier '(\w+)'")
+
+
+def _code_only(src: str) -> str:
+    """`src` with every string literal's inside blanked (quotes kept)."""
+    return _HINT_STRING_RE.sub(
+        lambda m: m.group(0)[0] + " " * (len(m.group(0)) - 2)
+        + m.group(0)[-1], src or "")
+
+
+def _known_unit(name: str, match: Any = None) -> bool:
+    """`name` is the id of a unit (or a corpse) of `match`, else of any
+    match of the command's server."""
+    matches = [match] if match is not None else []
+    if not matches:
+        mgr = CURRENT_WORKSPACE.get()
+        matches = list(getattr(mgr, "matches", {}).values()) if mgr else []
+    for m in matches:
+        try:
+            if name in m.entities or m.find_corpse(name) is not None:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def mistake_hints(src: str, msg: str, mode: str = "exec",
+                  match: Any = None) -> List[str]:
+    """The hints (#537) for formula `src` failing with `msg`."""
+    code = _code_only(src)
+    out: List[str] = []
+    if "syntax" in msg.lower():
+        pairs = []
+        if "&&" in code:
+            pairs.append("`and` for `&&`")
+        if "||" in code:
+            pairs.append("`or` for `||`")
+        if re.search(r"(?<![!<>=\w)\]'\"])!\s*[\w(\[]", code) \
+                or re.search(r"(?:^|[\s(,=])!(?!=)", code):
+            pairs.append("`not x` for `!x`")
+        if pairs:
+            out.append("Write " + ", ".join(pairs) + ".")
+        inc = re.search(r"([\w\]\.]+)\s*(\+\+|--)\s*(?:$|[\n;)])", code,
+                        re.M)
+        if inc:
+            v, op = inc.group(1), inc.group(2)
+            out.append(f"Write `{v} {op[0]}= 1` for `{v}{op}`.")
+        if "?" in code and ":" in code:
+            out.append("Write `b if a else c` for `a ? b : c`.")
+        if mode == "eval" and re.search(r"(?<![=!<>:+\-*/%])=(?!=)", code):
+            out.append("A condition compares with `==`; `=` stores a "
+                       "value.")
+    m_ = _UNKNOWN_ID_RE.search(msg)
+    if m_:
+        word = m_.group(1)
+        if word in _NULL_WORDS:
+            out.append(f"Write `none` for `{word}`.")
+        elif _known_unit(word, match) and re.search(
+                rf"(?<![\w.\]]){re.escape(word)}\.\w", code):
+            out.append(f"`{word}.<var>` is written `entity[{word}].<var>`.")
+        elif _known_unit(word, match):
+            out.append(f"`{word}` is a unit: write it in quotes "
+                       f"(`'{word}'`) where a function takes a unit, or "
+                       f"`entity[{word}].<var>` for its vars.")
+    if msg.startswith("Attribute access is only allowed"):
+        if re.search(r"\.length\b", code):
+            out.append("Write `len(x)` for `x.length`.")
+        for w in dict.fromkeys(re.findall(r"(?<![\w.\]])(\w+)\.\w", code)):
+            if _known_unit(w, match):
+                out.append(f"`{w}.<var>` is written `entity[{w}].<var>`.")
+                break
+    return out
+
+
+def _hinted(err: "FormulaError", src: str, mode: str = "exec",
+            match: Any = None) -> "FormulaError":
+    """`err` with its #537 hints added once (none while formula text is
+    hidden from the reader: a hint quotes the formula)."""
+    if getattr(err, "_hinted", False) or FORMULA_TEXT_HIDDEN.get():
+        return err
+    try:
+        err._hinted = True
+    except Exception:
+        pass
+    msg = err.args[0] if err.args else ""
+    if not isinstance(msg, str):
+        return err
+    hints = mistake_hints(src, msg, mode, match)
+    if hints:
+        err.args = (msg + " 💡 " + " ".join(hints),) + tuple(err.args[1:])
+    return err
 
 
 def _noted(err: "FormulaError", note: str) -> "FormulaError":
@@ -2220,6 +2321,17 @@ def _is_coord_value(v: Any) -> bool:
                         for n in v[:2])
                 and (len(v) == 2 or isinstance(v[2], str)))
     return type(v).__name__ == "Coord" and hasattr(v, "x")
+
+
+def _declared(fn: Callable, positional: Tuple[str, ...],
+              keywords: Tuple[str, ...] = (), required: int = 4) -> Callable:
+    """`fn` (a wrapper taking `*a, **k`) marked with the positional
+    parameters and extra keywords it reads itself (#528: builtin_specs,
+    the docstring guard and the lint read them)."""
+    fn.__positional__ = tuple(positional)
+    fn.__keywords__ = tuple(keywords)
+    fn.__required__ = required
+    return fn
 
 
 def _wrapping(inner: Callable, outer: Callable) -> Callable:
@@ -5036,9 +5148,9 @@ def validate_arg_safe(src: str) -> None:
             raise FormulaError(_RETURN_IN_EXPRESSION)
         # An assignment / statement in a $() arg lands here (eval mode rejects
         # them) — surface it as the "no mutation" rule, not a raw SyntaxError.
-        raise FormulaError(
+        raise _hinted(FormulaError(
             f"inline $() argument must be a read-only expression "
-            f"(no assignments / statements): {ex.msg}")
+            f"(no assignments / statements): {ex.msg}"), src, "eval")
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fname = node.func.id
@@ -5047,7 +5159,8 @@ def validate_arg_safe(src: str) -> None:
                     raise FormulaError(
                         f"function '{fname}' changes game state and is banned "
                         f"in a $() inline argument (only read-only functions "
-                        f"are allowed).")
+                        f"are allowed). 💡 To change the game, run it with "
+                        f"`!eval`, or from an action's body.")
                 raise FormulaError(
                     f"function '{fname}' is not allowed in a $() inline "
                     f"argument (only read-only functions are; user-defined "
@@ -5888,6 +6001,10 @@ def _refuse_engine_names(tree: ast.AST) -> None:
     # subscripts and f-strings become forms the transformer and the
     # validator already know.
     _SugarTransformer().visit(tree)
+    # A keyword a built-in's documentation names becomes the code's own
+    # parameter (#528; the table is built once at import).
+    if DOC_KEYWORDS:
+        _DocKeywords().visit(tree)
     ast.fix_missing_locations(tree)
 
 
@@ -6795,10 +6912,9 @@ class FormulaEngine:
         if path in self._POSITIONAL_PATHS:
             raise FormulaError(
                 f"entity[{who}].{path} is read-only from formulas. "
-                f"Use `!ent tp <id> <x> <y>` to move an entity — that "
-                f"command validates the full destination at once, "
-                f"avoiding the per-axis collision quirk that would "
-                f"break legal 2D moves past another entity."
+                f"💡 Move a unit with `move_entity(<id>, x, y)` in a "
+                f"formula, or `!ent tp <id> <x> <y>`: both check the "
+                f"whole destination at once."
             )
         msg = reserved_var_path_error(path, f"entity[{who}].{path}")
         if msg:
@@ -7182,7 +7298,7 @@ class FormulaEngine:
             # y slots and !help function shows its parameters.)
             "cells_in_burst": _wrapping(_cells_in_burst, lambda *a, **k: _cells_in_burst(*a, limit=cell_limit, bounds=_grid(), cover_default=_cover_unit(), **k)),
             "cells_in_line": _wrapping(_cells_in_line, lambda *a, **k: _cells_in_line(*a, limit=cell_limit, bounds=_grid(), cover_default=_cover_unit(), **k)),
-            "cells_in_cone": _wrapping(_cells_in_cone, lambda *a, **k: _cone_call(lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(), **k2), "cells_in_cone", a, k)),
+            "cells_in_cone": _declared(_wrapping(_cells_in_cone, lambda *a, **k: _cone_call(lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(), **k2), "cells_in_cone", a, k)), _CONE_ARGS, ("caster",)),
             "cells_in_rect": _wrapping(_cells_in_rect, lambda *a, **k: _cells_in_rect(*a, limit=cell_limit, bounds=_grid(), cover_default=_cover_unit(), **k)),
             "range": lambda *a: _charge(_range(*a, limit=size_limit),
                                         "range"),
@@ -8366,20 +8482,20 @@ class FormulaEngine:
             return e is not None and bool(e.is_alive)
 
         def _cell_behind(target_t: Any, origin: Any) -> Any:
-            """cell_behind(target, from): the cell just past the target's
-            body, seen from `from` (a unit, read at its body's centre, or a
+            """cell_behind(target, origin): the cell just past the target's
+            body, seen from `origin` (a unit, read at its body's centre, or a
             cell [x, y]): where a knockback lands or a backstabber stands.
             Seen from a cell level with a side of the body it is the cell
-            straight across, level with `from`; seen from past a corner, the
+            straight across, level with `origin`; seen from past a corner, the
             cell past the opposite corner. None when it is off the map or a
-            void, when `from` is on another map, or when `from` is inside
+            void, when `origin` is on another map, or when `origin` is inside
             the body."""
             e = _require_e(target_t, "cell_behind")
             mp = match.map_of(e)
             if isinstance(origin, (list, tuple)):
                 if len(origin) not in (2, 3) or not all(
                         _is_num(v) for v in origin[:2]):
-                    raise FormulaError("cell_behind(target, from): from must "
+                    raise FormulaError("cell_behind(target, origin): origin must "
                                        "be a unit or a cell [x, y].")
                 if len(origin) == 3 and origin[2] != mp.name:
                     return None
@@ -14248,7 +14364,7 @@ class FormulaEngine:
 
         def _entities_in_cells(cells: Any, relation: Any = None,
                                of: Any = None) -> list:
-            """entities_in_cells(cells, relation=None, tag=None, of=None):
+            """entities_in_cells(cells, relation=None, of=None, tag=None):
             the alive units covering any cell of a cell list (the reader for
             shapes built with cells_union / cells_minus / cells_intersect),
             each once, in the order of the first of its cells the list
@@ -15931,6 +16047,22 @@ class FormulaEngine:
                     raise FormulaError(hint) from None
 
             def _expand(*a: Any, **k: Any) -> Any:
+                # #528: a cell given by keyword (`x=[3, 3]`, or a form's
+                # `coord=`, which compiles to the x parameter) fills its
+                # pair as a positional one does.
+                for xi in xs:
+                    if xi + 1 < len(params) and xi >= len(a) \
+                            and _is_coord_value(k.get(params[xi])) \
+                            and params[xi + 1] not in k:
+                        c = k.pop(params[xi])
+                        k[params[xi]] = _coord_x(c)
+                        k[params[xi + 1]] = _coord_y(c)
+                        mv = _coord_map(c)
+                        if mv is not None and takes_map \
+                                and k.get("map") is None and not (
+                                    "map" in params
+                                    and params.index("map") < len(a)):
+                            k["map"] = mv
                 if not any(_is_coord_value(v) for v in a):
                     return fn(*a, **k)
                 args = list(a)
@@ -16051,6 +16183,12 @@ class FormulaEngine:
         cached = getattr(fdef, "_compiled", None)
         if cached is not None:
             return cached
+        try:
+            return self._compile_function_body_impl(fdef)
+        except FormulaError as e:
+            raise _hinted(e, fdef.body, "exec", self._match)
+
+    def _compile_function_body_impl(self, fdef):
         known_funcs = self._known_funcs()
         known_params = frozenset(fdef.params)
         try:
@@ -16118,6 +16256,17 @@ class FormulaEngine:
         action_mode: bool = False,
         attr_roots: "frozenset[str]" = frozenset(),
     ) -> ast.AST:
+        try:
+            return FormulaEngine._prepare_impl(
+                src, mode, known_funcs, known_params, action_mode,
+                attr_roots)
+        except FormulaError as e:
+            raise _hinted(e, src, mode)
+
+    @staticmethod
+    def _prepare_impl(src: str, mode: str, known_funcs: "frozenset[str]",
+                      known_params: "frozenset[str]", action_mode: bool,
+                      attr_roots: "frozenset[str]") -> ast.AST:
         try:
             tree = ast.parse(src, mode=mode)
         except SyntaxError as e:
@@ -16261,7 +16410,8 @@ class FormulaEngine:
         try:
             full = ast.parse(src, mode="exec")
         except SyntaxError as e:
-            raise FormulaError(_syntax_error_text(e, src))
+            raise _hinted(FormulaError(_syntax_error_text(e, src)), src,
+                          "exec", self._match)
         _refuse_engine_names(full)
 
         known = self._known_funcs()
@@ -16289,10 +16439,14 @@ class FormulaEngine:
             locals_ok=True, attr_roots=attr_roots,
         ).visit(full)
         ast.fix_missing_locations(full)
-        _validate_tree(
-            full, known_funcs=known, known_params=full_locals | attr_roots,
-            action_mode=action_mode,
-        )
+        try:
+            _validate_tree(
+                full, known_funcs=known,
+                known_params=full_locals | attr_roots,
+                action_mode=action_mode,
+            )
+        except FormulaError as e:
+            raise _hinted(e, src, "exec", self._match)
 
         ns = self._namespace(ctx)
         if action_bindings:
@@ -16332,7 +16486,8 @@ class FormulaEngine:
             except _ReturnSignal as r:
                 return self._returned(r.value, action_mode)
         except FormulaError as e:
-            raise _noted(e, _line_note(e, src, "<formula>"))
+            raise _noted(_hinted(e, src, "exec", self._match),
+                         _line_note(e, src, "<formula>"))
         except Exception as e:
             # Action-system exceptions (ActionFail / ActionEngineFault)
             # propagate unwrapped — they carry user-visible messages the
@@ -16641,16 +16796,360 @@ def unknown_calls(src: Any, known_funcs: Any = ()) -> List[str]:
     return out
 
 
+# ---- documented call forms (#528) -----------------------------------------
+# A built-in's docstring opens with its call forms (`move_entity(eid, x, y,
+# map=None) / move_entity(eid, coord)`), which `!help function` shows and
+# GMs copy. The code's parameters can read differently (`eid_t`, `v`,
+# `direction`), so a keyword the documentation names is rewritten to the
+# code's parameter when the formula compiles (DOC_KEYWORDS, built once),
+# and a form that can't map onto the code's parameters by position and
+# count is refused at import (doc_form_problems, the guard at the end of
+# formula_index.py).
+class FnSpec(tuple):
+    """How a built-in may be called: its positional parameters in order,
+    how many are required, the keyword names it takes, whether it takes
+    more positional / keyword arguments than it names, and whether one
+    `[x, y]` argument fills two positional parameters (`pairs`)."""
+    __slots__ = ()
+    _fields = ("positional", "required", "keywords", "varargs", "varkw",
+               "pairs")
+
+    def __new__(cls, positional: Tuple[str, ...], required: int,
+                keywords: Any, varargs: bool, varkw: bool,
+                pairs: bool = False) -> "FnSpec":
+        return tuple.__new__(cls, (tuple(positional), required,
+                                   frozenset(keywords), varargs, varkw,
+                                   pairs))
+
+    positional = property(lambda s: s[0])
+    required = property(lambda s: s[1])
+    keywords = property(lambda s: s[2])
+    varargs = property(lambda s: s[3])
+    varkw = property(lambda s: s[4])
+    pairs = property(lambda s: s[5])
+
+
+# The two parameters a coordinate argument fills (`_coord_lists`).
+COORD_PAIRS = {"x": "y", "x1": "y1", "x2": "y2", "from_x": "from_y",
+               "origin_x": "origin_y", "to_x": "to_y"}
+_COORD_PARAM_NAMES = frozenset(COORD_PAIRS) | frozenset(COORD_PAIRS.values())
+# Words a documented form uses for one [x, y] argument.
+_DOC_COORD_WORDS = frozenset({"coord", "cell"})
+_REFERENCE_NS: Optional[Dict[str, Any]] = None
+_BUILTIN_SPECS: Optional[Dict[str, FnSpec]] = None
+DOC_KEYWORDS: Optional[Dict[str, Dict[str, str]]] = None
+_DOC_PROBLEMS: List[str] = []
+
+
+def _reference_namespace() -> Dict[str, Any]:
+    """A throwaway match's namespace, built once: the built-ins as a
+    formula sees them, wrappers included."""
+    global _REFERENCE_NS
+    if _REFERENCE_NS is None:
+        from logic import MatchManager
+        mgr = MatchManager()
+        mgr.create_match("ref", "ref", 2, 2)
+        _REFERENCE_NS = FormulaEngine(mgr.matches["ref"])._namespace(
+            EvalCtx())
+    return _REFERENCE_NS
+
+
+def _builtin_callable(name: str) -> Any:
+    return _ALLOWED_FUNCS.get(name) or _reference_namespace().get(name)
+
+
+def builtin_specs() -> Dict[str, FnSpec]:
+    """Built-in function -> its FnSpec. The positional parameters are those
+    of the innermost function a wrapper chain calls (a wrapper taking
+    `*a, **k` passes them on), unless a wrapper declares its own
+    (`__positional__`, as the cone wrappers do); every wrapper's named
+    parameters and `__keywords__` count as keywords, and `map=` / `tag=`
+    for the functions whose wrappers take them."""
+    global _BUILTIN_SPECS
+    if _BUILTIN_SPECS is not None:
+        return _BUILTIN_SPECS
+    out: Dict[str, FnSpec] = {}
+    for name in sorted(set(_MATCH_FUNC_NAMES) | set(_ALLOWED_FUNCS)):
+        fn = _builtin_callable(name)
+        if not callable(fn) or name in _BUILTIN_DOCS:
+            continue
+        chain = []
+        f = fn
+        while f is not None and len(chain) < 12:
+            chain.append(f)
+            f = getattr(f, "__wrapped__", None)
+        declared = next((g for g in chain
+                         if getattr(g, "__positional__", None)), None)
+        try:
+            inner = inspect.signature(chain[-1], follow_wrapped=False)
+        except (TypeError, ValueError):
+            continue
+        keywords: set = set()
+        for g in chain:
+            keywords |= set(getattr(g, "__keywords__", ()) or ())
+        for g in chain[:-1]:
+            try:
+                for prm in inspect.signature(
+                        g, follow_wrapped=False).parameters.values():
+                    if prm.kind in (prm.KEYWORD_ONLY,
+                                    prm.POSITIONAL_OR_KEYWORD):
+                        keywords.add(prm.name)
+            except (TypeError, ValueError):
+                pass
+        positional: List[str] = []
+        required = 0
+        varargs = varkw = False
+        for prm in inner.parameters.values():
+            if prm.kind == prm.VAR_POSITIONAL:
+                varargs = True
+            elif prm.kind == prm.VAR_KEYWORD:
+                varkw = True
+            elif prm.kind in (prm.POSITIONAL_ONLY,
+                              prm.POSITIONAL_OR_KEYWORD):
+                if prm.name.startswith("_"):
+                    continue
+                positional.append(prm.name)
+                keywords.add(prm.name)
+                if prm.default is prm.empty:
+                    required += 1
+            elif not prm.name.startswith("_"):
+                keywords.add(prm.name)
+        if declared is not None:
+            positional = list(declared.__positional__)
+            required = int(getattr(declared, "__required__", 0))
+            keywords |= set(positional)
+            varargs = False
+        if name in _MAP_ARG_FUNCS:
+            keywords.add("map")
+        if name in _TAG_ARG_FUNCS:
+            keywords.add("tag")
+        keywords -= {"limit", "bounds"}
+        out[name] = FnSpec(positional, required, keywords, varargs, varkw,
+                           bool(set(positional) & _COORD_PARAM_NAMES))
+    _BUILTIN_SPECS = out
+    return out
+
+
+def _doc_form_items(form: str) -> Optional[List[Tuple[str, str, bool]]]:
+    """One documented call form's items, as (kind, text, optional): kind
+    `name` (a parameter's name, `=default` dropped), `kw` (a name with a
+    default), `star` (`*name`), `more` (`...`) or `literal` (an example
+    value, `"a:3,b:2"`); `optional` for the items inside `[, ...]`."""
+    i = form.find("(")
+    if i < 0 or not form.endswith(")"):
+        return None
+    inner = form[i + 1:-1]
+    items: List[Tuple[str, bool]] = []
+    cur, depth, opt, quote = "", 0, 0, None
+    start_opt = False
+
+    def push() -> None:
+        nonlocal cur, start_opt
+        if cur.strip():
+            items.append((cur.strip(), start_opt))
+        cur = ""
+        start_opt = opt > 0
+
+    for j, ch in enumerate(inner):
+        if quote:
+            cur += ch
+            if ch == quote:
+                quote = None
+            continue
+        if ch in "\"'":
+            quote = ch
+            cur += ch
+        elif ch == "[" and depth == 0 and inner[j + 1:].lstrip().startswith(","):
+            push()
+            opt += 1
+            start_opt = True
+        elif ch == "]" and depth == 0 and opt:
+            push()
+            opt -= 1
+            start_opt = opt > 0
+        elif ch in "([{":
+            depth += 1
+            cur += ch
+        elif ch in ")]}":
+            depth -= 1
+            cur += ch
+        elif ch == "," and depth == 0:
+            push()
+        else:
+            if not cur.strip():
+                start_opt = opt > 0
+            cur += ch
+    push()
+    out: List[Tuple[str, str, bool]] = []
+    for text, optional in items:
+        if text == "...":
+            out.append(("more", text, optional))
+        elif re.fullmatch(r"\*\w+", text):
+            out.append(("star", text[1:], optional))
+        elif re.fullmatch(r"\w+", text):
+            out.append(("name", text, optional))
+        elif re.fullmatch(r"\w+\s*=.*", text):
+            out.append(("kw", text.split("=")[0].strip(), True))
+        else:
+            out.append(("literal", text, optional))
+    return out
+
+
+def _doc_forms(name: str) -> List[str]:
+    """The call forms `name`'s docstring opens with ([] when none)."""
+    fn = _builtin_callable(name)
+    if fn is None:
+        return []
+    raw = inspect.unwrap(fn) if callable(fn) else fn
+    doc = _BUILTIN_DOCS.get(name) or inspect.getdoc(raw) or ""
+    head = _doc_call_forms(name, doc)
+    if head is None:
+        return []
+    forms, depth, cur = [], 0, ""
+    k = 0
+    while k < len(head):
+        ch = head[k]
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        for sep in (" / ", " or "):
+            if depth == 0 and head.startswith(sep, k):
+                forms.append(cur)
+                cur, k = "", k + len(sep)
+                break
+        else:
+            cur += ch
+            k += 1
+    forms.append(cur)
+    return [f.strip() for f in forms if f.strip()]
+
+
+def _check_doc_forms() -> Tuple[Dict[str, Dict[str, str]], List[str]]:
+    """(name -> {documented keyword: the code's parameter}, problems):
+    each documented form of each built-in mapped onto its FnSpec. A form
+    fits when its items land on the code's positional parameters in
+    order (a coordinate word fills an x / y pair), it names no more of
+    them than the code takes (unless `*args`), it leaves out none the code
+    requires, and each `name=default` it names past them is a keyword the
+    code takes. A documented name that is another of the code's
+    parameters at a different place is a problem (the order differs), as
+    is one name meaning two parameters across forms."""
+    table: Dict[str, Dict[str, str]] = {}
+    problems: List[str] = []
+    for name, spec in builtin_specs().items():
+        forms = _doc_forms(name)
+        P = spec.positional
+        shown = {_PARAM_SHOWN.sub("", p): p for p in P}
+        mapping: Dict[str, str] = {}
+        for form in forms:
+            items = _doc_form_items(form)
+            if items is None:
+                problems.append(f"{name}: can't read the form `{form}`")
+                continue
+            ci, needed, free = 0, 0, False
+            for kind, text, optional in items:
+                if kind in ("name", "kw") and _pykeyword.iskeyword(text):
+                    problems.append(f"{name}: `{form}` names `{text}`, a "
+                                    f"word Python reserves (no keyword "
+                                    f"argument can take it)")
+                if kind in ("more", "star"):
+                    if not spec.varargs and kind == "star":
+                        problems.append(f"{name}: `{form}` takes `*{text}`, "
+                                        f"the code takes no more arguments")
+                    free = True
+                    break
+                if kind == "literal":
+                    ci += 1
+                    if not optional:
+                        needed = ci
+                    continue
+                code = P[ci] if ci < len(P) else None
+                if kind == "kw" and code is None:
+                    if text not in spec.keywords and not spec.varkw:
+                        problems.append(f"{name}: `{form}` names `{text}=`, "
+                                        f"a keyword the code doesn't take")
+                    continue
+                if code is None:
+                    if not spec.varargs:
+                        problems.append(f"{name}: `{form}` names more "
+                                        f"arguments than the code's "
+                                        f"{len(P)} ({', '.join(P)})")
+                    free = True
+                    break
+                width = 1
+                if text in _DOC_COORD_WORDS and code in COORD_PAIRS \
+                        and ci + 1 < len(P) and P[ci + 1] == COORD_PAIRS[code]:
+                    width = 2
+                if text != code and shown.get(text) != code:
+                    if text in spec.keywords or text in shown:
+                        problems.append(
+                            f"{name}: `{form}` names `{text}` where the "
+                            f"code takes `{code}` (the code's order "
+                            f"differs)")
+                    elif mapping.get(text, code) != code:
+                        problems.append(
+                            f"{name}: `{text}` names both `{mapping[text]}`"
+                            f" and `{code}` across its forms")
+                    else:
+                        mapping[text] = code
+                elif text != code:
+                    mapping[text] = code
+                ci += width
+                if not optional and kind == "name":
+                    needed = ci
+            if not free and needed < spec.required and not spec.varargs:
+                problems.append(f"{name}: `{form}` leaves out "
+                                f"{', '.join(P[needed:spec.required])}, "
+                                f"which the code requires")
+        if mapping:
+            table[name] = mapping
+    return table, problems
+
+
+def doc_keyword_table() -> Dict[str, Dict[str, str]]:
+    """name -> {keyword its documentation uses: the code's parameter}
+    (#528), built once."""
+    global DOC_KEYWORDS, _DOC_PROBLEMS
+    if DOC_KEYWORDS is None:
+        DOC_KEYWORDS, _DOC_PROBLEMS = _check_doc_forms()
+    return DOC_KEYWORDS
+
+
+def doc_form_problems() -> List[str]:
+    """The documented call forms that don't fit their code (#528)."""
+    doc_keyword_table()
+    return list(_DOC_PROBLEMS)
+
+
+def documented_keyword(fname: str, kw: str) -> str:
+    """The code's parameter for keyword `kw` of built-in `fname` (`kw`
+    itself when the code takes it, or nothing maps it)."""
+    table = DOC_KEYWORDS
+    if table is None:
+        return kw
+    return table.get(fname, {}).get(kw, kw)
+
+
+class _DocKeywords(ast.NodeTransformer):
+    """Rewrites a documented keyword in a built-in's call to the code's
+    parameter (`atb_rate(eid='hero')` -> `eid_t=`), once, at compile."""
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Name) and DOC_KEYWORDS:
+            mp = DOC_KEYWORDS.get(node.func.id)
+            if mp:
+                for kw in node.keywords:
+                    if kw.arg in mp:
+                        kw.arg = mp[kw.arg]
+        return node
+
+
 def function_reference() -> Dict[str, Dict[str, Any]]:
     """name -> {signature, doc, kind ('reads' / 'changes' / 'pure'),
     loopable, in_args} for every built-in formula function."""
     global _FUNCTION_REFERENCE
     if _FUNCTION_REFERENCE is not None:
         return _FUNCTION_REFERENCE
-    from logic import MatchManager
-    mgr = MatchManager()
-    mgr.create_match("ref", "ref", 2, 2)
-    ns = FormulaEngine(mgr.matches["ref"])._namespace(EvalCtx())
+    ns = _reference_namespace()
     out: Dict[str, Dict[str, Any]] = {}
     for name in sorted(set(_MATCH_FUNC_NAMES) | set(_ALLOWED_FUNCS)):
         fn = _ALLOWED_FUNCS.get(name) or ns.get(name)

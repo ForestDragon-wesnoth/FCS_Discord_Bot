@@ -2504,89 +2504,22 @@ def scope_funcs(slots: List[Slot], defaults: Dict[str, Dict[str, Any]]
 # Lints (§10.1, §10.2 of the design)
 # ---------------------------------------------------------------------------
 
-class Arity(NamedTuple):
-    """How a function may be called: its positional parameters in order,
-    how many of them are required, the keyword names it takes, and
-    whether it takes more positional / keyword arguments than it names.
-    `pairs`: it takes coordinates, so one `[x, y]` argument fills two
-    positional parameters (§4 "Values")."""
-    positional: Tuple[str, ...]
-    required: int
-    keywords: frozenset
-    varargs: bool
-    varkw: bool
-    pairs: bool = False
+# How a function may be called (formula.FnSpec): its positional
+# parameters, how many are required, its keywords, *args / **kw, and
+# whether one [x, y] argument fills two positional parameters.
+Arity = _formula.FnSpec
 
 
-_ARITY: Optional[Dict[str, Arity]] = None
 _COORD_PARAMS = frozenset({"x", "y", "x1", "y1", "x2", "y2", "from_x",
                            "from_y", "origin_x", "origin_y", "to_x", "to_y"})
 
 
 def arity_specs() -> Dict[str, Arity]:
-    """Built-in function -> its Arity, read from the function the
-    namespace holds and the functions it wraps (a wrapper's own keyword
-    parameters count; `map=` / `tag=` for the functions whose wrappers
-    take them)."""
-    global _ARITY
-    if _ARITY is not None:
-        return _ARITY
-    import inspect
-    from logic import MatchManager
-    mgr = MatchManager()
-    mgr.create_match("ari", "ari", 2, 2)
-    ns = _formula.FormulaEngine(mgr.matches["ari"])._namespace(
-        _formula.EvalCtx())
-    out: Dict[str, Arity] = {}
-    for name in sorted(set(_formula._MATCH_FUNC_NAMES)
-                       | set(_formula._ALLOWED_FUNCS)):
-        fn = _formula._ALLOWED_FUNCS.get(name) or ns.get(name)
-        if not callable(fn):
-            continue
-        chain = []
-        f = fn
-        while f is not None and len(chain) < 12:
-            chain.append(f)
-            f = getattr(f, "__wrapped__", None)
-        try:
-            inner = inspect.signature(chain[-1], follow_wrapped=False)
-        except (TypeError, ValueError):
-            continue
-        keywords: Set[str] = set()
-        for g in chain[:-1]:
-            try:
-                for prm in inspect.signature(
-                        g, follow_wrapped=False).parameters.values():
-                    if prm.kind in (prm.KEYWORD_ONLY,
-                                    prm.POSITIONAL_OR_KEYWORD):
-                        keywords.add(prm.name)
-            except (TypeError, ValueError):
-                pass
-        positional: List[str] = []
-        required = 0
-        varargs = varkw = False
-        for prm in inner.parameters.values():
-            if prm.kind == prm.VAR_POSITIONAL:
-                varargs = True
-            elif prm.kind == prm.VAR_KEYWORD:
-                varkw = True
-            elif prm.kind in (prm.POSITIONAL_ONLY,
-                              prm.POSITIONAL_OR_KEYWORD):
-                positional.append(prm.name)
-                keywords.add(prm.name)
-                if prm.default is prm.empty:
-                    required += 1
-            else:
-                keywords.add(prm.name)
-        if name in _formula._MAP_ARG_FUNCS:
-            keywords.add("map")
-        if name in _formula._TAG_ARG_FUNCS:
-            keywords.add("tag")
-        out[name] = Arity(tuple(positional), required, frozenset(keywords),
-                          varargs, varkw,
-                          bool(_COORD_PARAMS & set(positional)))
-    _ARITY = out
-    return out
+    """Built-in function -> its Arity (formula.builtin_specs: the function
+    the namespace holds and the functions it wraps; a wrapper's own
+    keyword parameters count, `map=` / `tag=` for the functions whose
+    wrappers take them)."""
+    return _formula.builtin_specs()
 
 
 def _arity_problem(fname: str, nargs: int, keywords: Tuple[str, ...],
@@ -2642,7 +2575,10 @@ def lint_slot(sl: Slot, funcs: Dict[str, Tuple[Tuple[str, ...],
             spec = func_arity(tuple(params), dict(defaults or {}))
             why = _arity_problem(c.name, c.nargs, c.keywords, spec, False)
         elif c.name in specs:
-            why = _arity_problem(c.name, c.nargs, c.keywords, specs[c.name],
+            # #528: a keyword the documentation names is the code's own.
+            kws = tuple(_formula.documented_keyword(c.name, k)
+                        for k in c.keywords)
+            why = _arity_problem(c.name, c.nargs, kws, specs[c.name],
                                  c.name in _formula._MAP_ARG_FUNCS)
         else:
             why = None
@@ -3038,3 +2974,11 @@ _drift = name_table_drift()
 if _drift:
     raise RuntimeError("formula_index.NAME_ARGS doesn't classify: "
                        + ", ".join(_drift))
+
+# #528: the documented call forms against the code, and the table of
+# documented keywords every compile rewrites (built once, here).
+_doc_problems = _formula.doc_form_problems()
+if _doc_problems:
+    raise RuntimeError("formula.py: documented call form(s) don't fit "
+                       "their code (fix the docstring or the code):\n  "
+                       + "\n  ".join(_doc_problems))
