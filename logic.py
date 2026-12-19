@@ -1669,6 +1669,71 @@ def invalidate_partial_cache() -> None:
         cache.clear()
 
 # -------------------------
+# Refusals (#583)
+# -------------------------
+# The first characters a refusal's text starts with: ❌, or ❓ for an
+# unknown command.
+REFUSAL_PREFIXES = ("❌", "❓")
+
+
+class Refusal(str):
+    """A reply that refuses: the command it answers did nothing (or was
+    undone). A reply's text is what the surface shows; the type is the
+    marker strict batches (`_ErrorWatchCtx`), `!simulate`, journal
+    reruns, the scenario harness and the position notes of #588 read, so
+    a refusal is one whatever its wording. Built by `refuse()` (and the
+    dispatcher for a raised VTTError); text that doesn't start with ❌ / ❓
+    gets `❌ ` in front. `where` holds the container positions #588 put in
+    front of the first line (outermost first), `body` the text after them,
+    so an outer container adds its own position before an inner one's."""
+
+    where: Tuple[str, ...] = ()
+    body: str = ""
+
+    def __new__(cls, text: Any, where: Tuple[str, ...] = ()) -> "Refusal":
+        body = str(text)
+        if not body.lstrip().startswith(REFUSAL_PREFIXES):
+            body = "❌ " + body
+        if where:
+            head, sep, rest = body.partition("\n")
+            mark = "❓" if head.lstrip().startswith("❓") else "❌"
+            core = head.lstrip()[len(mark):].lstrip()
+            shown = f"{mark} {' › '.join(where)}: {core}" + sep + rest
+        else:
+            shown = body
+        out = super().__new__(cls, shown)
+        out.where = tuple(where)
+        out.body = body
+        return out
+
+    def at(self, label: str) -> "Refusal":
+        """This refusal with container position `label` put before the
+        ones it carries (an outer container wraps an inner one's)."""
+        return Refusal(self.body, (label,) + self.where)
+
+
+def is_refusal(message: Any) -> bool:
+    """Whether a reply is a refusal (#583)."""
+    return isinstance(message, Refusal)
+
+
+async def refuse(ctx: Any, text: Any) -> Any:
+    """Send `text` on `ctx` as a refusal (#583): every reply that says a
+    command was refused goes through here (or raises a VTTError, which
+    the dispatcher sends through here), so strict batches, `!simulate`
+    and the harness tell a refusal by its type."""
+    return await ctx.send(text if isinstance(text, Refusal)
+                          else Refusal(text))
+
+
+class Lines(str):
+    """Output gathered from nested work (an action's buffered `cmd()`
+    lines, the formula log flushed after a command): it may hold ❌ lines
+    from nested refusals without being a refusal of the command that
+    sent it (#583)."""
+
+
+# -------------------------
 # Exceptions
 # -------------------------
 class VTTError(Exception):
@@ -18222,6 +18287,10 @@ class Match:
     # like a typed `!batch`; a host's (or one with no record) runs as
     # written.
     macro_authors: Dict[str, str] = field(default_factory=dict)
+    # Stepped macros (#500): macro name -> {"next": the index of the next
+    # step (0-based), "lets": the `let` values its earlier steps set}.
+    # Undo state; `!macro set` / remove drop a macro's entry.
+    macro_steps: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # The same record for aliases (`!alias def`) and formula functions
     # (`!func def`): a non-host can't change a host's entry, and listings
     # name a player's.
@@ -39910,6 +39979,7 @@ class Match:
             "aliases": jcopy(self.aliases),
             "macros": jcopy(self.macros),
             "macro_authors": dict(self.macro_authors),
+            "macro_steps": jcopy(self.macro_steps),
             "alias_authors": dict(self.alias_authors),
             "func_authors": dict(self.func_authors),
             "reminders": copy.deepcopy(self.reminders),
@@ -40219,6 +40289,17 @@ class Match:
         m.macro_authors = ({str(k): str(v) for k, v in raw_ma.items()
                             if k in m.macros and isinstance(v, str)}
                            if isinstance(raw_ma, dict) else {})
+        raw_ms = d.get("macro_steps")
+        m.macro_steps = {}
+        if isinstance(raw_ms, dict):
+            for k, v in raw_ms.items():
+                if k in m.macros and isinstance(v, dict) \
+                        and isinstance(v.get("next"), int):
+                    lets = v.get("lets")
+                    m.macro_steps[str(k)] = {
+                        "next": max(0, int(v["next"])),
+                        "lets": ({str(a): str(b) for a, b in lets.items()}
+                                 if isinstance(lets, dict) else {})}
         for key, names in (("alias_authors", m.aliases),
                            ("func_authors", m.formula_functions)):
             raw_a = d.get(key)

@@ -22617,7 +22617,7 @@ SCENARIO 768 — !dry runs a command and rolls everything back
 ?? Rolled back.
 !assert "entity[ogre].x == 4 and entity[ogre].y == 4"
 !dry batch ent hp a 2 ; ent remove ogre ; system set default friendlyfire true
-?? ❌ `!dry` can't run `!system set`: its effect lives outside the match
+?? ❌ line 3 (`!system set default friendlyfire true`): `!dry` can't run `!system set`: its effect lives outside the match
 ?? vars.hp: 10 -> 2
 ?? Entities removed:
 !assert "entity[a].hp == 10 and has_part('ogre', 'arm')"
@@ -24486,7 +24486,7 @@ SCENARIO 803 — !match replay refuses to overwrite library templates its journa
 ?? isn't a journal export
 !system set default friendlyfire true
 !batch system set default fog_los true ; system undo
-?? ❌ `!system undo` only runs when typed on its own
+?? ❌ line 2 (`!system undo`): `!system undo` only runs when typed on its own
 !system history
 ?? fog_los
 ?? friendlyfire
@@ -25087,7 +25087,7 @@ SCENARIO 818 — An action's cmd() runs as its caller; batch and foreach lines p
 !batch ent dump spy
 ?? ❌ `!ent` can't run inside a batch, foreach or player-written macro for you
 !batch host add alice
-?? ❌ `!host` can't run inside a batch, foreach or player-written macro for you
+?? ❌ macro `evil` line 1 (`!host add alice`): `!host` can't run inside a batch, foreach or player-written macro for you
 !foreach hp>0 ; ent hp $id 1
 ?? can't run inside a batch, foreach or player-written macro
 !as host
@@ -26865,7 +26865,7 @@ SCENARIO 855 — Team views: hidden map names, hidden units through !action and 
 !ent set_var hero note hello
 !macro set evil "host add alice\nent hp hero 1"
 !macro run evil
-?? ❌ `!host` can't run inside a batch, foreach or player-written macro for you
+?? ❌ macro `evil` line 1 (`!host add alice`): `!host` can't run inside a batch, foreach or player-written macro for you
 !as host
 !assert "not var_has('zqxthief', 'looted') and entity[hero].note == 'hello' and entity[hero].hp == 1"
 !as view omniscient
@@ -42191,13 +42191,13 @@ SCENARIO 1167 — A batch line may keep its `!`; an unknown command stops a stri
 ?? `hero.hp`: -1 ×100%
 ?? `ogre.hp`: -2 ×100%
 !simulate 3 !batch !ent hp hero -1 ; !bogus ogre
-?? ❗ 3 run(s) had a ❌ / ❓ reply, e.g.: ❓ Unknown command `bogus`
+?? ❗ 3 run(s) had a ❌ / ❓ reply, e.g.: ❓ line 2 (`!bogus ogre`): Unknown command `bogus`
 !assert "entity[hero].hp == 29 and entity[ogre].hp == 30"
 !batch strict ent hp hero -1 ; bogus x ; ent hp ogre -1
 ?? ⏹ strict batch stopped at line 2 (`bogus`): it failed, so the 1 line(s) before it were undone and 1 line(s) were not run.
 !assert "entity[hero].hp == 29 and entity[ogre].hp == 30"
 !batch ent hp hero -1 ; bogus x ; ent hp ogre -1
-?? ❓ Unknown command `bogus`
+?? ❓ line 2 (`!bogus x`): Unknown command `bogus`
 !assert "entity[hero].hp == 28 and entity[ogre].hp == 29"
 
 Expected: HARNESS-ALLOWS-ERRORS. A one-line `!batch !ent hp hero -1` runs
@@ -42220,15 +42220,15 @@ SCENARIO 1168 — Refusals that lacked their ❌ stop a strict batch
 !ent add hero Hero 30 2 2 3
 !ent add gob Goblin 10 5 2 2
 !batch strict !ent push gob right far ; !ent hp hero -1
-?? ❌ Push distance must be an integer, got 'far'.
+?? ❌ line 1 (`!ent push gob right far`): Push distance must be an integer, got 'far'.
 ?? ⏹ strict batch stopped at line 1
 !assert "entity[hero].hp == 30"
 !batch strict !undo sideways ; !ent hp hero -1
-?? ❌ Unknown undo scope 'sideways'.
+?? ❌ line 1 (`!undo sideways`): Unknown undo scope 'sideways'.
 ?? ⏹ strict batch stopped at line 1
 !assert "entity[hero].hp == 30"
 !batch strict !log nonsense ; !ent hp hero -1
-?? ❌ Expected a number
+?? ❌ line 1 (`!log nonsense`): Expected a number
 ?? ⏹ strict batch stopped at line 1
 !assert "entity[hero].hp == 30"
 !simulate 2 !batch !ent push gob right far ; !ent hp hero -1
@@ -44727,7 +44727,7 @@ SCENARIO 1221 — A `!run` file's quoted body continues over lines (Y10)
 !assert "entity[ogre].size_num == 120"
 ?file write saves/stray.txt !ent set_var ogre a "open\n!ent set_var ogre b 2
 !run stray.txt
-?? ❌ parse error in `saves/stray.txt`: No closing quotation
+?? ❌ parse error in `saves/stray.txt` line 1: No closing quotation
 !assert "not var_has('ogre', 'b')"
 
 Expected: HARNESS-ALLOWS-ERRORS. In a `!run` file a quote left open
@@ -47384,7 +47384,7 @@ SCENARIO 1275 — "Did you mean": near-miss action names and unit ids (W20)
 ?pick grazer
 !assert "entity[grazer].hp == 36"
 !batch ent info grazr ; ent info hunter
-?? ❌ Entity 'grazr' not found. Did you mean `grazer`?
+?? ❌ line 1 (`!ent info grazr`): Entity 'grazr' not found. Did you mean `grazer`?
 ?! ?pick
 !system set default suggestion_similarity 0
 !ent info grazr

@@ -58,7 +58,7 @@ import re
 import sys
 from typing import Dict, List, Tuple
 
-from logic import Workspaces, LOCAL_WORKSPACE
+from logic import Workspaces, LOCAL_WORKSPACE, Refusal, Lines
 from vtt_commands import registry, split_command_line
 
 SCENARIO_RE = re.compile(
@@ -75,7 +75,7 @@ _FAILURE_MARKERS = ("Syntax error",)
 # lines. Game text may hold 💥 ("💥 Critical hit!"), so the emoji alone
 # isn't one (Y9).
 _CRASH_RE = re.compile(
-    r"💥 (?:Unexpected error|Uncaught|shlex parse error|\?file|\?pick|\?choose|Usage: \?file)"
+    r"💥 (?:Unexpected error|Uncaught|shlex parse error|\?file|\?pick|\?choose|Usage: \?file|Unmarked refusal)"
     r"|💥[^\n]*CRASHED")
 
 # Substrings that mark a top-level command error (a caught VTTError/FormulaError
@@ -139,6 +139,15 @@ class _Ctx:
 
     async def send(self, message: str) -> None:
         self.out.append(message)
+        # #583: a reply whose first line starts with ❌ is a refusal, and
+        # every refusal goes through `refuse()` (or a raised VTTError), so
+        # strict batches, `!simulate` and position notes see it. One that
+        # didn't is flagged; gathered nested output (Lines) is exempt.
+        if isinstance(message, str) \
+                and not isinstance(message, (Refusal, Lines)) \
+                and message.lstrip().startswith("❌"):
+            self.out.append("💥 Unmarked refusal (sent past refuse(), #583): "
+                            + message.lstrip().split("\n", 1)[0][:160])
 
     async def post_to_channel(self, channel_key: str, text: str) -> None:
         """A post to another channel (R5: a reaction window shown to a
@@ -590,6 +599,27 @@ def _flagged(transcript: List[Tuple[str, List[str]]],
 _HEADER_RE = re.compile(r"^SCENARIO (\d+)\b", re.MULTILINE)
 
 
+# #583: a reply that refuses goes through `refuse()` (logic.py), never a
+# `.send(` of text starting with ❌; this scan fails the run on one.
+_REFUSAL_SOURCES = ("vtt_commands.py", "reactions.py", "action.py",
+                    "formula.py", "logic.py", "damage.py", "prefab.py",
+                    "storage.py")
+_UNMARKED_SEND_RE = re.compile(
+    r"\.send\(\s*\(?\s*(?:f|r|rf|fr)?[\"']❌")
+
+
+def unmarked_send_sites() -> List[str]:
+    """`file:line` of every `.send(` whose text starts with a ❌ literal."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = []
+    for name in _REFUSAL_SOURCES:
+        with open(os.path.join(here, name), encoding="utf-8") as f:
+            text = f.read()
+        for mt in _UNMARKED_SEND_RE.finditer(text):
+            out.append(f"{name}:{text.count(chr(10), 0, mt.start()) + 1}")
+    return out
+
+
 def header_problems(path: str,
                     scenarios: List[Tuple[int, str, List[str], bool]]) -> List[str]:
     """Cross-check every `SCENARIO N` header line against what SCENARIO_RE
@@ -646,6 +676,8 @@ async def main_async(args: argparse.Namespace) -> int:
     seq_path = os.path.join(here, "test_sequences.txt")
     scenarios = parse_scenarios(seq_path)
     problems = header_problems(seq_path, scenarios)
+    problems += [f"a ❌ reply sent past refuse() (#583) at {site}"
+                 for site in unmarked_send_sites()]
     if problems:
         for p in problems:
             print(f"❌ test_sequences.txt: {p}")
