@@ -959,6 +959,9 @@ def match_slots(m: Match) -> Iterator[Slot]:
     for tn, body in sorted(m.tables.items()):
         yield Slot(f"table `{tn}`", _entry_text(body), "table",
                    write=_text_entry_writer(m.tables, tn))
+    for sn, body in sorted(m.selectors.items()):
+        yield Slot(f"selector `{sn}`", _entry_text(body), "selector",
+                   write=_text_entry_writer(m.selectors, sn))
 
 
 def _tile_template_slots(label: str, tpl: Any) -> Iterator[Slot]:
@@ -1040,7 +1043,8 @@ def system_slots(mgr: Any, s: Any) -> Iterator[Slot]:
         def write(p: Tuple[str, ...], text: str) -> None:
             lib = mgr.system_library(s, kind)
             entry = lib[name]
-            if not p and kind in ("macros", "aliases", "tables"):
+            if not p and kind in ("macros", "aliases", "tables",
+                                  "selectors"):
                 if isinstance(entry, dict):
                     entry["body"] = text
                 else:
@@ -1129,7 +1133,8 @@ def system_slots(mgr: Any, s: Any) -> Iterator[Slot]:
                               lib_setter("zone_definitions", zname))
     for kind, noun, mode in (("macros", "macro", "command"),
                              ("aliases", "alias", "command"),
-                             ("tables", "table", "table")):
+                             ("tables", "table", "table"),
+                             ("selectors", "selector", "selector")):
         for n, body in sorted(library(kind).items()):
             yield Slot(f"{noun} `{n}`", _entry_text(body), mode,
                        write=_w(lib_setter(kind, n), ()))
@@ -1237,7 +1242,7 @@ NAME_KINDS: Tuple[str, ...] = (
     "function", "status", "table", "zone", "zone_def", "tile_template",
     "template", "prefab", "event", "tag", "macro", "watcher", "schedule",
     "map", "team", "group", "action", "var_path", "rule", "passive",
-    "formula", "command")
+    "formula", "command", "selector")
 
 # Kinds a parameter takes by its name alone, unless NAME_ARGS says
 # otherwise for that function.
@@ -1391,6 +1396,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "summon_template_near": {"name": "template"},
     "prefab_size": {"name": "prefab"}, "stamp_prefab": {"name": "prefab"},
     "table_roll": {"name": "table", "path": None},
+    "select": {"name": "selector"},
     "rule_get": {"name": "rule"},
     "group_add": {"name": "group"}, "group_has": {"name": "group"},
     "group_members": {"name": "group"}, "group_remove": {"name": "group"},
@@ -1679,7 +1685,7 @@ def _bindings() -> frozenset:
 def analyze(text: Any, mode: str, params: Iterable[str] = (),
             func_params: Iterable[str] = ()) -> Analysis:
     """What stored text `text` refers to (§4.2), memoized by (text, mode,
-    params). `mode` eval / exec / command / table."""
+    params). `mode` eval / exec / command / table / selector."""
     if not isinstance(text, str) or not text.strip():
         return _EMPTY
     key = (text, mode, frozenset(params), tuple(func_params))
@@ -1690,6 +1696,8 @@ def analyze(text: Any, mode: str, params: Iterable[str] = (),
         res = _analyze_command(text)
     elif mode == "table":
         res = _analyze_table(text)
+    elif mode == "selector":
+        res = _analyze_selector(text)
     else:
         res = _Analyzer(text, mode, frozenset(params),
                         tuple(func_params)).run()
@@ -2146,6 +2154,15 @@ def _analyze_command(text: str) -> Analysis:
                 calls.append(c._replace(span=mv(c.span), line=lineno))
             for v in got.vars:
                 vars_.append(v._replace(span=mv(v.span), line=lineno))
+        # `@name` selector words (#151): certain on a query's line.
+        query = bool(words) and words[0].lower() in _SELECTOR_COMMANDS
+        for mo in _SELECTOR_REF_RE.finditer(line):
+            nm = mo.group(1)
+            if nm.startswith("_x"):
+                continue
+            a, b = mo.span(1)
+            refs.append(Ref("selector", nm, (offset + a, offset + b),
+                            lineno, "text", query and not holes))
         for verb, kind in (("macro run", "macro"), ("table roll", "table"),
                            ("prefab stamp", "prefab"),
                            ("template spawn", "template"),
@@ -2164,6 +2181,39 @@ def _analyze_command(text: str) -> Analysis:
 
 
 _TABLE_REF_RE = re.compile(r"@([A-Za-z0-9_-]+)")
+# A `@name` / `!@name` selector word (#151), standing alone or after `|`.
+_SELECTOR_REF_RE = re.compile(r"(?:(?<=\s)|(?<=^)|(?<=\|))!?@([A-Za-z_]\w*)")
+# Commands whose words are `!find` words (or list targets taking them).
+_SELECTOR_COMMANDS = frozenset({"find", "foreach", "action", "react",
+                                "ent", "selector"})
+
+
+def _analyze_selector(text: str) -> Analysis:
+    """A named selector's words (#151): its `@name` words and each
+    `where:` formula, read as an expression."""
+    refs: List[Ref] = []
+    calls: List[Call] = []
+    vars_: List[VarRef] = []
+    unf: List[Unfollowed] = []
+    for mo in _SELECTOR_REF_RE.finditer(text):
+        a, b = mo.span(1)
+        refs.append(Ref("selector", mo.group(1), (a, b),
+                        text.count("\n", 0, a) + 1, "text"))
+    for mo in re.finditer(r"where:(?:\"([^\"]*)\"|'([^']*)')", text):
+        inner = mo.group(1) if mo.group(1) is not None else mo.group(2)
+        at = mo.start(1) if mo.group(1) is not None else mo.start(2)
+        got = analyze(inner, "eval")
+        if got.error:
+            continue
+
+        def mv(sp: Tuple[int, int]) -> Tuple[int, int]:
+            return (at + sp[0], at + sp[1])
+        refs += [r._replace(span=mv(r.span)) for r in got.refs]
+        calls += [c._replace(span=mv(c.span)) for c in got.calls]
+        vars_ += [v._replace(span=mv(v.span)) for v in got.vars]
+        unf += [u._replace(span=mv(u.span)) for u in got.unfollowed]
+    return _EMPTY._replace(refs=tuple(refs), calls=tuple(calls),
+                           vars=tuple(vars_), unfollowed=tuple(unf))
 
 
 def _analyze_table(text: str) -> Analysis:
@@ -2205,7 +2255,7 @@ class Found(NamedTuple):
 
 
 def _analysis(sl: Slot) -> Analysis:
-    if sl.mode not in ("eval", "exec", "command", "table"):
+    if sl.mode not in ("eval", "exec", "command", "table", "selector"):
         return _EMPTY
     return analyze(sl.text, sl.mode, sl.params, sl.func_params)
 

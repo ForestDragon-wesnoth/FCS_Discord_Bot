@@ -22125,7 +22125,7 @@ SCENARIO 759 — System libraries: promote from a match, !match sync, undo, rest
 !match sync funcs nothere
 ?? ❌ system `default` has no formula function `nothere`
 !match sync spells
-?? ❌ `spells` — sync one of: aliases, tiles, funcs, statuses, tables, macros, zones, watchers, damage, healing, all.
+?? ❌ `spells` — sync one of: aliases, tiles, funcs, statuses, tables, macros, zones, watchers, damage, healing, selectors, all.
 !match sync all calc
 ?? ❌
 ?tab "!system func info default ca"
@@ -22617,7 +22617,7 @@ SCENARIO 768 — !dry runs a command and rolls everything back
 ?? Rolled back.
 !assert "entity[ogre].x == 4 and entity[ogre].y == 4"
 !dry batch ent hp a 2 ; ent remove ogre ; system set default friendlyfire true
-?? ❌ `!dry` can't run `!system set`: its effect lives outside the match
+?? ❌ line 3 (`!system set default friendlyfire true`): `!dry` can't run `!system set`: its effect lives outside the match
 ?? vars.hp: 10 -> 2
 ?? Entities removed:
 !assert "entity[a].hp == 10 and has_part('ogre', 'arm')"
@@ -24486,7 +24486,7 @@ SCENARIO 803 — !match replay refuses to overwrite library templates its journa
 ?? isn't a journal export
 !system set default friendlyfire true
 !batch system set default fog_los true ; system undo
-?? ❌ `!system undo` only runs when typed on its own
+?? ❌ line 2 (`!system undo`): `!system undo` only runs when typed on its own
 !system history
 ?? fog_los
 ?? friendlyfire
@@ -26865,7 +26865,7 @@ SCENARIO 855 — Team views: hidden map names, hidden units through !action and 
 !ent set_var hero note hello
 !macro set evil "host add alice\nent hp hero 1"
 !macro run evil
-?? ❌ `!host` can't run inside a batch, foreach or player-written macro for you
+?? ❌ macro `evil` line 1 (`!host add alice`): `!host` can't run inside a batch, foreach or player-written macro for you
 !as host
 !assert "not var_has('zqxthief', 'looted') and entity[hero].note == 'hello' and entity[hero].hp == 1"
 !as view omniscient
@@ -42191,13 +42191,13 @@ SCENARIO 1167 — A batch line may keep its `!`; an unknown command stops a stri
 ?? `hero.hp`: -1 ×100%
 ?? `ogre.hp`: -2 ×100%
 !simulate 3 !batch !ent hp hero -1 ; !bogus ogre
-?? ❗ 3 run(s) had a ❌ / ❓ reply, e.g.: ❓ Unknown command `bogus`
+?? ❗ 3 run(s) had a ❌ / ❓ reply, e.g.: ❓ line 2 (`!bogus ogre`): Unknown command `bogus`
 !assert "entity[hero].hp == 29 and entity[ogre].hp == 30"
 !batch strict ent hp hero -1 ; bogus x ; ent hp ogre -1
 ?? ⏹ strict batch stopped at line 2 (`bogus`): it failed, so the 1 line(s) before it were undone and 1 line(s) were not run.
 !assert "entity[hero].hp == 29 and entity[ogre].hp == 30"
 !batch ent hp hero -1 ; bogus x ; ent hp ogre -1
-?? ❓ Unknown command `bogus`
+?? ❓ line 2 (`!bogus x`): Unknown command `bogus`
 !assert "entity[hero].hp == 28 and entity[ogre].hp == 29"
 
 Expected: HARNESS-ALLOWS-ERRORS. A one-line `!batch !ent hp hero -1` runs
@@ -42220,15 +42220,15 @@ SCENARIO 1168 — Refusals that lacked their ❌ stop a strict batch
 !ent add hero Hero 30 2 2 3
 !ent add gob Goblin 10 5 2 2
 !batch strict !ent push gob right far ; !ent hp hero -1
-?? ❌ Push distance must be an integer, got 'far'.
+?? ❌ line 1 (`!ent push gob right far`): Push distance must be an integer, got 'far'.
 ?? ⏹ strict batch stopped at line 1
 !assert "entity[hero].hp == 30"
 !batch strict !undo sideways ; !ent hp hero -1
-?? ❌ Unknown undo scope 'sideways'.
+?? ❌ line 1 (`!undo sideways`): Unknown undo scope 'sideways'.
 ?? ⏹ strict batch stopped at line 1
 !assert "entity[hero].hp == 30"
 !batch strict !log nonsense ; !ent hp hero -1
-?? ❌ Expected a number
+?? ❌ line 1 (`!log nonsense`): Expected a number
 ?? ⏹ strict batch stopped at line 1
 !assert "entity[hero].hp == 30"
 !simulate 2 !batch !ent push gob right far ; !ent hp hero -1
@@ -44727,7 +44727,7 @@ SCENARIO 1221 — A `!run` file's quoted body continues over lines (Y10)
 !assert "entity[ogre].size_num == 120"
 ?file write saves/stray.txt !ent set_var ogre a "open\n!ent set_var ogre b 2
 !run stray.txt
-?? ❌ parse error in `saves/stray.txt`: No closing quotation
+?? ❌ parse error in `saves/stray.txt` line 1: No closing quotation
 !assert "not var_has('ogre', 'b')"
 
 Expected: HARNESS-ALLOWS-ERRORS. In a `!run` file a quote left open
@@ -47384,7 +47384,7 @@ SCENARIO 1275 — "Did you mean": near-miss action names and unit ids (W20)
 ?pick grazer
 !assert "entity[grazer].hp == 36"
 !batch ent info grazr ; ent info hunter
-?? ❌ Entity 'grazr' not found. Did you mean `grazer`?
+?? ❌ line 1 (`!ent info grazr`): Entity 'grazr' not found. Did you mean `grazer`?
 ?! ?pick
 !system set default suggestion_similarity 0
 !ent info grazr
@@ -58807,10 +58807,11 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 !macro set m1 "eval \"say('mk_macro')\""
 !alias def sayit "eval say('mk_alias')"
 !table def t1 "mk_table:1, plain:1"
+!selector def s1 "where:len('mk_selector') > 0"
 !passive add rat pr on_turn_start "say('mk_corpse')"
 !ent kill rat
 !search mk_
-?? 🔎 `mk_` in match `fx`: 23 hit(s)
+?? 🔎 `mk_` in match `fx`: 24 hit(s)
 ?? - function `f1` line 1: `say('mk_func')`
 ?? - global passive `g1` line 1:
 ?? - team `red` passive `t1` line 1:
@@ -58833,6 +58834,7 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 ?? - macro `m1` line 1:
 ?? - alias `sayit` line 1:
 ?? - table `t1` line 1:
+?? - selector `s1` line 1:
 ?? - corpse `rat` passive `pr` line 1:
 !search MK_FUNC
 ?? 0 hit(s)
@@ -58848,7 +58850,7 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 !search mk_tile prefabs
 ?? - prefab `camp` tile (2,2) hook `on_enter` line 1:
 !search mk_ limit=3
-?? (+20 more)
+?? (+21 more)
 Expected: one formula, command or table text in each kind of place the
 match stores one: a `!func`, a global, team, unit and body-part passive,
 a unit action, held passives in an equipped item and in a bag (outside
@@ -58856,7 +58858,8 @@ the passive_sources roots), a modifier record's value, the 2×2 ogre's
 seat condition and per-unit death condition, a round schedule, a
 watcher's condition and effect, a status definition's tick and hook, a
 tile's, a zone's and a zone definition's hooks, a macro, an alias, a
-named table and a corpse's passive. `!search mk_` finds each once (23
+named table, a named selector's `where:` formula (#151) and a corpse's
+passive. `!search mk_` finds each once (24
 hits: the watcher's condition and effect and the status's tick and hook
 are separate slots), with the slot's label. A text search is case-sensitive unless
 `i` follows. `system`, `templates` and `prefabs` widen the search to the
@@ -59725,3 +59728,387 @@ exported and imported keeps it (a function's description is checked as
 the editors check it), a restart keeps it and a rename takes it along. A
 prefab saved with `definitions=all` carries the functions its tiles call,
 descriptions included, into a match on another system.
+
+SCENARIO 1504 — A refusal is a reply of its own kind: strict batches and !simulate read it, not the ❌ (#583)
+----------------------------------------------------------------------
+!match new rf Rf 10 8
+!match use rf
+!ent add hero Hero 30 2 2 5 team=red
+!ent add ogre Ogre 40 5 3 3 team=blue footprint_w=2 footprint_h=2
+!func def dbl n "n * 2"
+!passive add hero p1 on_turn_start "dbl(1)"
+!ent set_var hero actions.poke.target entity
+!ent set_var hero actions.poke.body "cmd('ent hp nobody -1')\nentity[target].hp -= 2"
+!batch strict !action hero poke ogre ; !ent hp hero -1
+?? ❌ Entity 'nobody' not found.
+?? Damaged `hero` by 1.
+?! strict batch stopped
+!assert "entity[ogre].hp == 38 and entity[hero].hp == 29"
+!batch strict !ent hp hero -1 ; !func remove dbl ; !ent hp ogre -1
+?? ❌ line 2 (`!func remove dbl`): function `dbl` is still used by 1 stored formula(s)
+?? ⏹ strict batch stopped at line 2 (`func`)
+!assert "entity[hero].hp == 29 and entity[ogre].hp == 38"
+!batch strict !ent hp hero -1 ; !ent hp ogre -1 extra
+?? ❌ line 2 (`!ent hp ogre -1 extra`): Unexpected `extra`
+?? ⏹ strict batch stopped at line 2 (`ent`)
+!simulate 2 !batch !ent hp hero -1 ; !func remove dbl
+?? ❗ 2 run(s) had a ❌ / ❓ reply, e.g.: ❌ line 2 (`!func remove dbl`): function `dbl` is still used
+!assert "entity[hero].hp == 29"
+
+Expected: HARNESS-ALLOWS-ERRORS. A reply that refuses is sent as a
+refusal (logic.Refusal through refuse(), or a raised error), and strict
+batches and `!simulate` read that kind of reply. The action `poke` runs
+a `cmd()` line that is refused (`nobody` doesn't exist) and goes on to
+hit the 2x2 ogre: the refused line is part of the action's own output,
+so the action succeeded and the strict batch runs its second line. A
+delete warning built by a helper (`!func remove` of a function a passive
+calls) and the stray-word refusal of a line with a word too many are
+refusals whatever their text, so both strict batches stop and undo the
+lines before them; `!simulate` counts the runs that met one. The
+harness itself fails any ❌ reply sent past refuse() and refuses to run
+while code sends a ❌ literal past it.
+
+SCENARIO 1505 — A refused line of a batch, sweep, macro or !run file names its position (#588)
+----------------------------------------------------------------------
+!match new lp Lp 10 8
+!match use lp
+!ent add hero Hero 30 2 2 5 team=red
+!ent add ogre Ogre 40 5 3 3 team=blue footprint_w=2 footprint_h=2
+!batch !ent hp hero -1 ; !ent hp nobody -1 ; !ent hp ogre -1
+?? ❌ line 2 (`!ent hp nobody -1`): Entity 'nobody' not found.
+?? Damaged `ogre` by 1.
+!batch !ent hp nobody -1
+?? ❌ Entity 'nobody' not found.
+?! line 1
+!foreach team=blue|red ; ent hp $id -1 ; ent push $id far
+?? ❌ `hero` line 2 (`!ent push hero far`): push: unknown direction 'far'.
+?? ❌ `ogre` line 2 (`!ent push ogre far`): push: unknown direction 'far'.
+!foreach team=blue ; ent push $id far
+?? ❌ push: unknown direction 'far'.
+?! `ogre`
+!foreach cells:1:1:2:1 ; ent tp nobody $x $y
+?? ❌ (1,1) (`!ent tp nobody 1 1`): Entity 'nobody' not found.
+?? ❌ (2,1) (`!ent tp nobody 2 1`): Entity 'nobody' not found.
+!macro set heal "!ent hp $1 +2\n!ent hp nobody +1"
+!macro show heal
+?? 1 | !ent hp $1 +2
+?? 2 | !ent hp nobody +1
+!batch !ent hp hero -1 ; !macro run heal ogre
+?? ❌ line 2 › macro `heal` line 2 (`!ent hp nobody +1`): Entity 'nobody' not found.
+!macro set solo "!ent hp nobody +1"
+!macro run solo
+?? ❌ Entity 'nobody' not found.
+?file write saves/s.txt !ent hp hero -1\n\n# skip\n!ent hp nobody -1
+!run s.txt
+?? ❌ `saves/s.txt` line 4 (`!ent hp nobody -1`): Entity 'nobody' not found.
+!batch strict !ent hp hero -1 ; !run s.txt
+?? ❌ line 2 › `saves/s.txt` line 4 (`!ent hp nobody -1`): Entity 'nobody' not found.
+?? ⏹ strict batch stopped at line 2 (`run`)
+!assert "entity[hero].hp == 26 and entity[ogre].hp == 40"
+
+Expected: HARNESS-ALLOWS-ERRORS. A refusal from one line of a container
+says where it came from, in front of its first line: a batch line's
+number and command, a sweep's unit (and line, when the sweep runs
+several commands; a sweep of one unit and one command keeps the plain
+refusal), a cell sweep's cell, a macro's body line (`!macro
+show` numbers them) and a `!run` file's line (blank and comment lines
+counted). A container running one line keeps the plain refusal. Nested
+containers chain their positions outermost first, only the innermost
+showing its command. The 2x2 ogre is hit, healed and pushed as any unit.
+The strict batch running the file stops on the file's refused line and
+undoes the hit before it.
+
+SCENARIO 1506 — Macro variables: let, stop and fail (#355)
+----------------------------------------------------------------------
+!match new lv Lv 10 8
+!match use lv
+!ent add hero Hero 30 2 2 5 team=red
+!ent add ogre Ogre 40 5 3 3 team=blue footprint_w=2 footprint_h=2
+!macro set hit "let dmg = entity[$1].hp // 10\n!ent hp $1 -$dmg\nlet who = '$1'\nif entity[$who].hp < 30\nstop $who is low\nend\n!ent hp $1 -1"
+!macro run hit ogre
+?? Damaged `ogre` by 4.
+!assert "entity[ogre].hp == 35"
+!macro run hit ogre
+!macro run hit ogre
+?? Damaged `ogre` by 3.
+?? ogre is low
+!assert "entity[ogre].hp == 28"
+!macro set loop "repeat 3\nlet n = $# * 2\n!ent hp hero -$n\nend"
+!macro run loop
+?? Damaged `hero` by 6.
+!assert "entity[hero].hp == 18"
+!macro set shadow "let count = $(2 + 3)\n!ent set_var hero c $count"
+!macro run shadow count=9
+!assert "entity[hero].c == 5"
+!macro set inner "!ent set_var hero seen ${dmg:none}"
+!macro set outer "let dmg = 4\n!macro run inner"
+!macro run outer
+!assert "entity[hero].seen == 'none'"
+!macro set lst "let xs = [1, 'a', true]\nif len($xs) == 3\n!ent set_var hero n3 3\nend"
+!macro run lst
+!assert "entity[hero].n3 == 3"
+!macro set guard "if entity[$1].hp < 100\nfail $1 is too healthy to finish\nend\n!ent kill $1"
+!batch strict !ent hp hero -1 ; !macro run guard ogre ; !ent hp hero -1
+?? ❌ line 2 › macro `guard` line 2: ogre is too healthy to finish
+?? ⏹ strict batch stopped at line 2 (`macro`)
+!assert "entity[hero].hp == 18 and is_alive('ogre')"
+!macro set bad "!ent hp hero -1\nlet x = nosuch(1)\n!ent hp hero -1"
+!macro run bad
+?? ❌ macro `bad` line 2: bad `let x` expression `nosuch(1)`
+!assert "entity[hero].hp == 17"
+!macro set badlet "let = 3"
+?? ❌ macro structure error (line 1): `let` takes `let <name> = <expression>`
+
+Expected: HARNESS-ALLOWS-ERRORS. `let <name> = <formula>` reads a
+read-only formula once, and later lines read it as `$name`: `hit` takes
+a tenth of the 2x2 ogre's hp (4, then 3, then 3), and `stop` ends the
+third run with its text before the last line. Inside a `repeat` a `let`
+reads again on every pass (2, 4, 6). A `$( )` around the formula is
+accepted, and a `let` shadows a named argument (`count=9` is read as 5).
+A nested `!macro run` doesn't see the outer macro's values (`${dmg:none}`
+gets its default). A list value is one word, a formula literal. `fail`
+ends the macro as a refusal naming its line, so the enclosing strict
+batch stops and undoes the hit before it. A `let` whose formula can't be
+read stops the macro there; a `let` line without a name is refused when
+the macro is saved.
+
+SCENARIO 1507 — A !run file takes arguments and the macro language (#589)
+----------------------------------------------------------------------
+!match new ra Ra 10 8
+!match use ra
+!ent add hero Hero 30 2 2 5 team=red
+!ent add ogre Ogre 40 5 3 3 team=blue footprint_w=2 footprint_h=2
+?file write saves/enc.txt # an encounter\n!ent hp $1 -${dmg:2}\nlet t = '$theme'\nif '$t' == 'ice'\n!ent set_var $1 chill 1\nelse\n!ent set_var $1 chill 0\nend\n!foreach team=blue ; ent set_var $id mark $theme
+!run enc.txt ogre theme=ice
+?? Running 4 command(s) from `saves/enc.txt`...
+?? Damaged `ogre` by 2.
+!assert "entity[ogre].chill == 1 and entity[ogre].mark == 'ice' and entity[ogre].hp == 38"
+!run enc.txt ogre dmg=5 theme=fire
+?? Damaged `ogre` by 5.
+!assert "entity[ogre].chill == 0 and entity[ogre].mark == 'fire' and entity[ogre].hp == 33"
+?file write saves/ffail.txt !ent hp hero -1\nfail stopped at $1\n!ent hp hero -1
+!run ffail.txt here
+?? ❌ `saves/ffail.txt` line 2: stopped at here
+!assert "entity[hero].hp == 29"
+?file write saves/broken.txt !ent hp hero -1\nif true\n!ent hp hero -1
+!run broken.txt
+?? ❌ `saves/broken.txt` line 2: `if` without a matching `end`
+!assert "entity[hero].hp == 29"
+
+Expected: HARNESS-ALLOWS-ERRORS. `!run <file> [args ...]` reads the
+file as a macro body: `$1`, `${dmg:2}` and a named `theme=` fill in, an
+`if` / `else` branches and a `let` sets a value; the `$id` of the
+`!foreach` line inside it has no argument, so it stays for the sweep
+(the 2x2 ogre gets its mark). `fail` refuses naming its file line; a
+file whose blocks don't close is refused before anything runs.
+
+SCENARIO 1508 — A stepped macro runs one cue at a time (#500)
+----------------------------------------------------------------------
+!match new st St 10 8
+!match use st
+!ent add hero Hero 30 2 2 5 team=red
+!ent add ogre Ogre 40 5 3 3 team=blue footprint_w=2 footprint_h=2
+!macro set boss "cue Gates open\n!ent set_var hero gates open\nlet wave = 1\ncue Reinforcements\n!ent add gob$wave Gob 5 8 6 2 team=blue\n!ent set_var hero wave $wave\ncue Bridge falls\nif entity[ogre].hp > 10\nfail the ogre must be hurt first\nend\n!ent kill ogre"
+!macro step boss status
+?? Macro `boss` runs step 1 of 3 (Gates open) next:
+!macro step boss
+?? ▶ macro `boss` step 1 of 3 (Gates open)
+!macro step boss
+?? ▶ macro `boss` step 2 of 3 (Reinforcements)
+!assert "entity[gob1].hp == 5 and entity[hero].wave == 1"
+!macro step boss status
+?? Macro `boss` runs step 3 of 3 (Bridge falls) next:
+?? Its `let` values: `wave` = `1`
+!macro step boss
+?? ❌ macro `boss` line 9: the ogre must be hurt first
+!macro step boss status
+?? step 3 of 3 (Bridge falls) next
+!ent hp ogre 5
+!macro step boss
+?? That was the last step of macro `boss`
+!assert "not is_alive('ogre')"
+!macro step boss
+?? ❌ macro `boss` has run all 3 step(s)
+!macro step boss 2
+?? Macro `boss` will run step 2 of 3 (Reinforcements) next.
+!undo command 1
+!macro step boss status
+?? has run all 3 step(s)
+!as restart
+!match use st
+!macro step boss status
+?? has run all 3 step(s)
+!macro step boss reset
+?? will run step 1 of 3 (Gates open) next.
+!macro step boss 2
+!macro set boss "cue One\n!ent hp hero -1"
+?? Its step pointer went back to the start
+!macro step boss status
+?? step 1 of 1 (One) next
+
+Expected: HARNESS-ALLOWS-ERRORS. `cue <title>` lines cut the macro into
+steps, the lines before the first cue running with it. `!macro step
+boss` runs the next one, and the pointer with the `let` values the
+steps set (`wave`) is saved with the match: `status` shows the next
+step's lines and the values. A step that ends in `fail` stays the next
+one: once the 2x2 ogre is hurt, the step runs and the list is finished,
+and another step is refused until `reset`. `<n>` moves the pointer,
+undo puts it back, a restart keeps it, and saving the macro again
+starts it from the first step.
+
+SCENARIO 1509 — Without cue lines each top-level line or block is a step (#500)
+----------------------------------------------------------------------
+!match new sp Sp 10 8
+!match use sp
+!ent add hero Hero 30 2 2 5 team=red
+!ent set_vars hero footprint_w=2 footprint_h=2
+!macro set plain "!ent hp hero -1\nlet k = 2\n!ent hp hero -$k\nrepeat 2\n!ent hp hero -1\nend\nstop all done\n!ent hp hero -100"
+!macro step plain
+?? ▶ macro `plain` step 1 of 5
+!macro step plain status
+?? 2 | let k = 2
+?? 3 | !ent hp hero -$k
+!macro step plain
+?? Damaged `hero` by 2.
+!macro step plain
+!assert "entity[hero].hp == 25"
+!macro step plain
+?? all done
+?? That was the last step of macro `plain`
+!assert "entity[hero].hp == 25"
+!macro step plain
+?? ❌ macro `plain` has run all 5 step(s)
+!macro step nosuch
+?? ❌ no macro `nosuch`.
+
+Expected: HARNESS-ALLOWS-ERRORS. With no `cue` line, each top-level
+command line or block (`repeat ... end`) is a step, and a `let` line runs
+with the step after it (step 2 sets `k` and hits the 2x2 hero for 2).
+`stop` finishes the list: the last line never runs.
+
+SCENARIO 1510 — Named selectors in !find, !foreach, list targets and formulas (#151)
+----------------------------------------------------------------------
+!match new sl Sl 12 8
+!match use sl
+!ent add hero Hero 30 2 2 5 team=red fog_vision_radius=3
+!ent add ogre Ogre 40 4 2 3 team=blue footprint_w=2 footprint_h=2
+!ent add scout Scout 6 11 7 2 team=blue
+!ent add rat Rat 3 3 4 1 team=blue
+!selector def foes team=blue
+!selector def hurt hp<10
+!selector def weak @foes @hurt
+!selector list
+?? - `@weak`: `@foes @hurt`
+!find @weak
+?? Scout (scout)
+?? Rat (rat)
+?! Ogre (ogre)
+!find !@foes
+?? Hero (hero)
+?! Ogre (ogre)
+!find @foes|@hurt count
+?? **3** matches.
+!ent set_var hero actions.volley.target entity_list
+!ent set_var hero actions.volley.body "for t in target:\n    entity[t].hp -= 1"
+!action hero volley @foes
+!assert "entity[ogre].hp == 39 and entity[scout].hp == 5 and entity[rat].hp == 2"
+!action hero volley @foes !@hurt
+!assert "entity[ogre].hp == 38 and entity[scout].hp == 5"
+!foreach @weak ; ent set_var $id flagged 1
+!assert "entity[scout].flagged == 1 and entity[rat].flagged == 1 and not var_has('ogre', 'flagged')"
+!eval "select('weak')"
+?? = `['scout', 'rat']`
+!ent set_var hero nh $(len(select('hurt')))
+!assert "entity[hero].nh == 2"
+!ent set_var hero bad $(kill('rat'))
+?? ❌ function 'kill' changes game state and is banned in a $() inline argument
+!assert "is_alive('rat')"
+!ent kill rat
+!find dead @weak
+?? Rat (`rat`)
+!eval "select('weak', dead=True)"
+?? = `['rat']`
+!find @nope
+?? ❌ No selector `@nope`.
+!selector def a @b
+?? ⚠️ `@b` names no selector yet.
+!selector def b @a
+!find @a
+?? ❌ `@a` names itself: @a → @b → @a.
+!selector def loop @loop
+?? ❌ A selector can't name itself (`@loop`).
+!selector def lst show:hp
+?? ❌ `show:hp` shapes a listing or names cells
+!match fog on
+!match bind pov=red
+!as player bob
+!find @foes
+?? Ogre (ogre)
+?! Scout
+!as host
+
+Expected: HARNESS-ALLOWS-ERRORS. `!selector def` stores `!find` words
+under a name, and `@name` stands wherever those words go: `!find`, a
+`!foreach` sweep and an action's list target, negated with `!@`,
+alternated with `|`, ANDed with the other words, a selector naming
+another. The volley hits every foe, the 2x2 ogre included, then the
+foes that aren't hurt. `select(name)` gives a formula the ids (allowed
+in `$()`, where a mutating call stays refused); `!find dead @x` and
+`select(name, dead=True)` apply the words to corpses. A missing name, a
+loop of selectors, a selector naming itself and a word that shapes a
+listing are refused. A player reads a selector through the channel's
+view: the scout is out of the red team's sight.
+
+SCENARIO 1511 — Named selectors: rename, delete warnings, descriptions and the system library (#151)
+----------------------------------------------------------------------
+!match new sr Sr 10 8
+!match use sr
+!ent add hero Hero 30 2 2 5 team=red
+!ent add ogre Ogre 40 5 3 3 team=blue footprint_w=2 footprint_h=2
+!selector def enemies team!=red
+!selector def weak @enemies hp<50
+!macro set m1 "!find @enemies"
+!ent set_var hero n $(len(select('weak')))
+!passive add hero p1 on_turn_start "len(select('enemies'))"
+!selector rename enemies foes
+?? 🔁 Rewrote 3 stored formula(s) naming selector `enemies`:
+!selector show weak
+?? `@foes hp<50`
+!macro show m1
+?? !find @foes
+!passive list hero
+?? select('foes')
+!selector remove foes
+?? ❌ selector `foes` is still used by 3 stored formula(s)
+!selector describe foes The other side.
+!selector list
+?? - `@foes`: `team!=red` — The other side.
+!system selector def default allies team=red
+!system selector list default
+?? - `allies`: `team=red`
+!match new sr2 Sr2 6 6
+!match use sr2
+!selector list
+?? - `@allies`: `team=red`
+!match use sr
+!match sync selectors diff
+?? selectors: would add `allies`.
+!match sync selectors
+!find @allies
+?? Hero (hero)
+!system selector promote default weak
+?? Promoted selector `weak` from match `sr` to `default`.
+!system selector show default weak
+?? = `@foes hp<50`
+!as restart
+!match use sr
+!selector show foes
+?? The other side.
+
+Expected: `!selector rename` rewrites every stored `@enemies` word and
+`select('enemies')` call (a selector, a macro line, a unit passive); a
+bare word of that spelling elsewhere stays. A selector still used is
+refused a delete naming the users. A description shows in the list. A
+system holds selectors of its own (`!system selector`), copied into a
+new match, synced into a live one (`diff` first) and promoted from one;
+a restart keeps them.

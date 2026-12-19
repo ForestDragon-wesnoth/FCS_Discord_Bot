@@ -40,7 +40,7 @@ import dataclasses
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from logic import (COMMAND_USER, APPROVED_BY, VTTError, UnitFlags, jcopy, _own_value,
+from logic import (refuse, Refusal, Lines, COMMAND_USER, APPROVED_BY, VTTError, UnitFlags, jcopy, _own_value,
                    tag_filter_matches, ACTION_IMMUNE_FIELDS,
                    ACTION_FORBID_FIELDS, FORMULA_TEXT_HIDDEN,
                    JOURNAL_AS_STATE)
@@ -1172,7 +1172,7 @@ class _Env:
         if self.inline:
             self.m.surface_log(lines)
         else:
-            await self.ctx.send("\n".join(lines))
+            await self.ctx.send(Lines("\n".join(lines)))
 
     def runtime(self):
         return _NoRuntime() if self.inline else _Runtime(self.m, self.ctx,
@@ -2002,7 +2002,7 @@ async def begin(ctx: Any, mgr: Any, m: Any, action: Any, *,
         # Refused before an exchange takes a number (L54: the refusal
         # changed reaction_seq, so it was an undo step and a journal
         # entry while changing nothing a user sees).
-        return await ctx.send(f"❌ action `{action.name}`: [reaction] "
+        return await refuse(ctx, f"❌ action `{action.name}`: [reaction] "
                               f"{refusal}")
     with _Runtime(m, ctx, mgr):
         ok, why, pout, target, used = await _prepare(
@@ -2011,7 +2011,7 @@ async def begin(ctx: Any, mgr: Any, m: Any, action: Any, *,
     if not ok:
         reason, message = why
         tag = f"[{reason}] " if reason else ""
-        return await ctx.send(f"❌ action `{action.name}`: {tag}{message}")
+        return await refuse(ctx, f"❌ action `{action.name}`: {tag}{message}")
     m = mgr.matches.get(m.id, m)
     notes: List[str] = []
     ex, refusal = _new_exchange(
@@ -2020,7 +2020,7 @@ async def begin(ctx: Any, mgr: Any, m: Any, action: Any, *,
         rider_mode=rider_mode, pout=pout,
         channel=str(getattr(ctx, "channel_key", "")), depth=0, notes=notes)
     if ex is None:
-        return await ctx.send(f"❌ action `{action.name}`: {refusal}")
+        return await refuse(ctx, f"❌ action `{action.name}`: {refusal}")
     m.reaction_stack.append(ex)
     env = _Env(ctx, mgr, m)
     env.out += notes

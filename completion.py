@@ -50,6 +50,8 @@ _FREE_SLOTS = {
     "dice_or_list", "length", "cells:word", "dx_or_dir",
     # The formula index's search (#203) and `!var rename` (#204).
     "query", "new_path",
+    # A named selector's `!find` words (#151).
+    "words",
 }
 # Placeholders that name a unit.
 _ENTITY_SLOTS = {
@@ -620,6 +622,7 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             return sorted(own | set(m.status_definitions))
         by_root = {
             "macro": m.macros, "table": m.tables, "alias": m.aliases,
+            "selector": m.selectors,
             "func": m.formula_functions, "status": m.status_definitions,
             "zone": _zones(m, ctx), "watch": m.watchers, "tile": m.tile_templates,
             "history": m.history.manual_saves,
@@ -704,13 +707,13 @@ _SYSTEM_LIBS = {"alias": "aliases", "tile": "tile_templates",
                 "func": "formula_functions", "status": "status_definitions",
                 "table": "tables", "macro": "macros",
                 "zone": "zone_definitions", "damage": "damage_steps",
-                "healing": "healing_steps"}
+                "healing": "healing_steps", "selector": "selectors"}
 # `!match sync <kind>` -> the library named.
 _SYNC_LIBS = {"aliases": "aliases", "tiles": "tile_templates",
               "funcs": "formula_functions", "statuses": "status_definitions",
               "tables": "tables", "macros": "macros",
               "zones": "zone_definitions", "damage": "damage_steps",
-              "healing": "healing_steps"}
+              "healing": "healing_steps", "selectors": "selectors"}
 
 
 # Placeholders _slot_names knows a source for (used to tell slots from

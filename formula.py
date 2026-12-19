@@ -4609,6 +4609,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # Weighted random pick (replay-safe via the match RNG). roll_table takes
     # an inline spec; table_roll rolls a NAMED table stored on the match.
     "roll_table", "table_roll",
+    # Named selectors (#151): the units a `!selector def` names.
+    "select",
     # Match-wide entity queries (no reference entity; all loopable). Each
     # returns a list of ALIVE entity ids:
     #   all_entities()                -> every alive entity, insertion order
@@ -4859,7 +4861,7 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     'size_rank', 'size_steps', 'size_range', 'size_categories',
     'status_has_path', 'status_has_tag', 'status_names',
     'status_resist_of', 'status_tags', 'statuses_with_tag',
-    'table_roll', 'team_get', 'team_has', 'team_sees_cell',
+    'table_roll', 'select', 'team_get', 'team_has', 'team_sees_cell',
     'team_sees_cell_losonly', 'team_sees_cell_rangeonly',
     'team_sees_entity', 'team_sees_entity_losonly',
     'team_sees_entity_rangeonly', 'tile_get', 'tile_has', 'tile_keys',
@@ -5158,7 +5160,7 @@ _HOF_FUNCS: "frozenset[str]" = frozenset({"map_with", "filter_with", "sort_by"})
 # (cells_in_*). The for-loop target shape must match: a single Name for
 # the id case, a 2-tuple of Names for the coord case.
 _LOOPABLE_FUNCS: "frozenset[str]" = frozenset({
-    "side_units", "usable_actions",
+    "side_units", "usable_actions", "select",
     "segment_cells", "cell_corners", "body_corners", "corner_lines",
     "maps", "map_var_keys", "inner_maps",
     "template_names", "schedules_of", "map_with", "filter_with", "sort_by",
@@ -7301,6 +7303,16 @@ class FormulaEngine:
             choice companion to band (which buckets a number into a range)."""
             return roll_table_pick(_active_rng(), spec)
         ns["roll_table"] = _roll_table
+
+        def _select(name: Any, dead: Any = False) -> List[str]:
+            """select(name, dead=False): the ids of the living units the
+            match's named selector `name` matches (`!selector def`, #151),
+            in turn order; `dead=True` the corpses instead. A formula sees
+            every unit (no channel view); a `within:` word on a match with
+            several maps needs its `map:` word. Loopable."""
+            import vtt_commands as _vc
+            return _vc.select_ids(match, str(name), bool(dead))
+        ns["select"] = _select
 
         def _table_roll(name: Any, n: Any = None, remove: Any = None,
                         add: Any = None, best: Any = None, worst: Any = None,

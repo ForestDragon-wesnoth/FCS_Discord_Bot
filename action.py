@@ -52,7 +52,7 @@ import re
 import contextvars
 from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from logic import (VTTError, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
+from logic import (Lines, VTTError, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
                    ACTIONS_USED_MAX,
                    check_tag_filter, tag_filter_matches, tag_filter_empty,
                    RULES_REGISTRY)
@@ -2845,6 +2845,8 @@ def selector_word(token: str) -> bool:
     word (`group:party`, `!status:stunned`), never a unit id (ids hold no
     `:`)."""
     body = token[1:] if token.startswith("!") else token
+    if body.startswith("@") and len(body) > 1:
+        return True             # a named selector (#151)
     kind, sep, _rest = body.partition(":")
     return bool(sep) and kind in SELECTOR_KINDS
 
@@ -3703,7 +3705,7 @@ async def _run_action_impl(
             flush = match._runtime_buffer
             match._runtime_buffer = None
             if flush is not None and flush.out:
-                await ctx.send("\n".join(str(x) for x in flush.out))
+                await ctx.send(Lines("\n".join(str(x) for x in flush.out)))
         return True, None
     # The action's say_format line (#215), about the actor; an action that
     # stopped part-way when its unit died (L61) didn't do what it says.
@@ -3791,7 +3793,7 @@ async def _run_action_impl(
         if flush is not None and flush.out:
             # One reply for the whole action (#215): on Discord each send
             # is a message, and an attack's say() lines read as one.
-            await ctx.send("\n".join(str(x) for x in flush.out))
+            await ctx.send(Lines("\n".join(str(x) for x in flush.out)))
     return True, None
 
 
