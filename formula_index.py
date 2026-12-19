@@ -1394,6 +1394,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "summon": {"template": None}, "summon_near": {"template": None},
     "summon_template": {"name": "template"},
     "summon_template_near": {"name": "template"},
+    "summon_template_in": {"name": "template", "zone": "zone"},
     "prefab_size": {"name": "prefab"}, "stamp_prefab": {"name": "prefab"},
     "table_roll": {"name": "table", "path": None},
     "select": {"name": "selector"},

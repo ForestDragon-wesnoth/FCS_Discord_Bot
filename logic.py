@@ -23848,10 +23848,11 @@ class Match:
                 return bad
         return None
 
-    def _body_parts_fit(self, body: Any, ax: int, ay: int, mp: "Map"
-                        ) -> bool:
+    def _body_parts_fit(self, body: Any, ax: int, ay: int, mp: "Map",
+                        blocks: bool = True) -> bool:
         """Whether every located part of a spawning body fits from anchor
-        (ax, ay): on the map, on no unit, on no cell blocking it."""
+        (ax, ay): on the map, on no unit, on no cell blocking it (that
+        last test only with `blocks`)."""
         for dx, dy, pd in body:
             try:
                 pe = Entity.from_dict(dict(pd, x=ax + dx, y=ay + dy,
@@ -23865,6 +23866,8 @@ class Match:
             if any(self.cell_occupant(cx, cy, mp=mp) is not None
                    for cx, cy in self.entity_cells(pe, px, py)):
                 return False
+            if not blocks:
+                continue
             with self.arriving(pe):
                 if self.arrival_blocked_cell(pe, px, py, mp) is not None:
                     return False
@@ -35211,6 +35214,9 @@ class Match:
                        near_radius: Optional[int] = None,
                        mp: Optional["Map"] = None,
                        exact_id: Optional[str] = None,
+                       overrides: Optional[Dict[str, Any]] = None,
+                       pick: Optional[Callable[["Entity"],
+                                               Tuple[int, int]]] = None,
                        ) -> Tuple[str, List[str]]:
         """Spawn a saved template at (x, y) (or the nearest free cell within
         `near_radius`): the unit through summon_entity — id minted from the
@@ -35218,7 +35224,10 @@ class Match:
         footprint-aware placement, on_entity_spawned — then its parts through
         the transform path (multi-level links, segment chains, located parts
         at their offsets, a displaced one at the nearest free cell). All or
-        nothing: the match is restored if any step raises."""
+        nothing: the match is restored if any step raises. `overrides`
+        (#274, path -> value) are written onto the unit before it spawns
+        (apply_spawn_overrides); `pick` (#502) chooses the anchor from the
+        unit about to spawn (zone_spawn_picker), x / y then unused."""
         from action import _rollback_match
         if not isinstance(template, dict):
             raise VTTError(f"Template `{name}` is not an entity dict.")
@@ -35257,7 +35266,8 @@ class Match:
             try:
                 new_id, log = self.summon_entity(
                     root, x, y, id_prefix=name, near_radius=near_radius,
-                    mp=mp, exact_id=exact_id)
+                    mp=mp, exact_id=exact_id, overrides=overrides,
+                    pick=pick)
             finally:
                 SPAWN_BODY_PARTS.reset(body_tok)
             e = self.entities.get(new_id)
@@ -35284,6 +35294,103 @@ class Match:
         finally:
             planning.__exit__(None, None, None)
         return new_id, log
+
+    def zone_spawn_picker(self, zone: str, fit: str = "body"
+                          ) -> Tuple["Map", Callable[["Entity"],
+                                                     Tuple[int, int]]]:
+        """#502: (the zone's map, a placement picker) for spawning in zone
+        `zone`: the picker takes the unit about to spawn and returns a
+        random anchor (the match RNG) where it can stand with its body
+        placed in the zone by `fit` (`body`: every body cell inside;
+        `anchor`: its top-left cell inside, the body on the map), the
+        free_anchors_in_area test; raises Occupied when there is none. An
+        aura counts as a zone."""
+        if fit not in ("body", "anchor"):
+            raise VTTError(f"fit= is `body` or `anchor`, got `{fit}`.")
+        zmp = self.zone_map(zone)
+        if zmp is None:
+            raise NotFound(f"Zone '{zone}' not found.")
+        cells = {(int(c[0]), int(c[1]))
+                 for c in (zmp.zones[zone].get("cells") or ())}
+
+        def pick(e: "Entity") -> Tuple[int, int]:
+            limit = int(self.rules.get("formula_cell_limit", 100000))
+            anchors = self.free_anchors_in_area(cells, e, fit, limit, mp=zmp)
+            # The body's located parts (spawn_template sets them) stand at
+            # their offsets: an anchor leaving one off the map or on a unit
+            # isn't a spot (only the unit's own body is held to `fit`).
+            body = SPAWN_BODY_PARTS.get()
+            if body:
+                judge = self.spawn_block_mode() != "ignore"
+                anchors = [a for a in anchors if self._body_parts_fit(
+                    body, a[0], a[1], zmp, blocks=judge)]
+            if not anchors:
+                w, h = self.entity_footprint(e)
+                raise Occupied(f"no free spot fits `{e.id}`'s {w}x{h} "
+                               f"body, fit={fit}")
+            return anchors[self.formula_rng().randrange(len(anchors))]
+        return zmp, pick
+
+    def apply_spawn_overrides(self, e: "Entity", sets: Dict[str, Any],
+                              where: str) -> None:
+        """#274: a spawn's `set.<path>=<value>` overrides written onto the
+        new unit before it spawns, like the template's own values (no var
+        hooks): `name` its display name, any other path a var under this
+        match's var names (the unit's vars are moved to them first). A path
+        under a partial template's marker is recorded in it, so a save of
+        the unit keeps it. Each path passes the checks write_var makes on
+        it; the whole vars then pass the spawn's own (vitals, team, tags,
+        var schemas, the size number)."""
+        if not sets:
+            return
+        self.sync_var_names(e)
+        r = self.rules
+        vitals = {str(r.get("hp_var", "hp")), str(r.get("max_hp_var",
+                                                        "max_hp")),
+                  str(r.get("turnorder_var", "initiative"))}
+        team_v = str(r.get("team_var", "team"))
+        num_v, text_v, total_v = self.size_names()
+        for path, value in sets.items():
+            path = str(path)
+            who = f"{where} `set.{path}`"
+            if path == "name":
+                if isinstance(value, bool) or not isinstance(
+                        value, (str, int, float)) or not str(value).strip():
+                    raise VTTError(f"{who}: a display name is text.")
+                e.name = str(value).strip()
+                continue
+            check_store_path(path, f"{who}: the path")
+            msg = reserved_var_path_error(path, who)
+            if msg:
+                raise VTTError(msg)
+            segs = path.split(".")
+            if TEMPLATE_MARKER in segs or TEMPLATE_REMOVED in segs:
+                raise VTTError(f"{who}: `{TEMPLATE_MARKER}` / "
+                               f"`{TEMPLATE_REMOVED}` belong to partial "
+                               f"templates and can't be set.")
+            if len(segs) > 1 and segs[0] in vitals | {team_v, num_v}:
+                raise VTTError(f"{who}: `{segs[0]}` holds one value; "
+                               f"nothing nests under it.")
+            if segs[0] in (text_v, total_v):
+                raise VTTError(f"{who}: `{segs[0]}` is derived from "
+                               f"`{num_v}`; set the size number there.")
+            value = _own_value(value)
+            check_live_markers(value, who)
+            check_no_value_ancestor(e.vars, path, who)
+            value = checked_tag_vars(path, value,
+                                     str(r.get("tags_var", "tags")), who)
+            checked_glyph_write(path, value, who,
+                                ("", str(r.get("disguise_var",
+                                               "disguise"))))
+            check_effect_write(path, value, str(r.get(
+                "sprite_effects_var", SPRITE_EFFECTS_KEY)), who)
+            bad = held_passive_write_problem(
+                path, value, self._effective_passive_sources(e),
+                self.formula_functions.keys())
+            if bad:
+                raise VTTError(f"{who}: {bad}")
+            e._set_path(path, value)
+            self.track_template_change(e, path, deleted=False)
 
     def _plan_carried_maps(self, form: Dict[str, Any], new_id: str,
                            mp: Optional["Map"], who: str, where: str,
@@ -36126,6 +36233,8 @@ class Match:
         near_radius: Optional[int] = None,
         mp: Optional["Map"] = None,
         exact_id: Optional[str] = None,
+        overrides: Optional[Dict[str, Any]] = None,
+        pick: Optional[Callable[["Entity"], Tuple[int, int]]] = None,
     ) -> Tuple[str, List[str]]:
         """Instantiate a live entity from a template dict and place it on
         map `mp` (None = the only map).
@@ -36216,13 +36325,20 @@ class Match:
         if not d.get("name"):
             d["name"] = new_id
         e = Entity.from_dict(d)
+        # A spawn's overrides (#274) before the placement is searched, so
+        # a footprint they set is what is placed.
+        self.apply_spawn_overrides(e, overrides or {},
+                                   f"`{id_prefix or new_id}`")
         # Apply default vars to the probe so the footprint size reflects
         # them; spawn re-applies (fill-only, idempotent).
         self._apply_default_vars(e)
         stackable_template = e.is_cell_stackable
 
         place_x, place_y = x, y
-        if near_radius is not None:
+        if pick is not None:
+            # A placement chosen from the unit (#502: a spot in a zone).
+            place_x, place_y = pick(e)
+        elif near_radius is not None:
             place = self._find_free_cell_near(x, y, int(near_radius), e=e,
                                               mp=mp)
             if place is None:
@@ -44548,7 +44664,7 @@ TEMPLATE_NOTES_MAX = 2000
 TEMPLATE_ON_SPAWN_KEY = "on_spawn"
 TEMPLATE_SPAWN_KEYS = ("args", TEMPLATE_ON_SPAWN_KEY)
 # The words `!template spawn` takes itself, which no spawn arg can take.
-TEMPLATE_SPAWN_WORDS = ("near", "count", "map", "id")
+TEMPLATE_SPAWN_WORDS = ("near", "count", "map", "id", "in", "fit")
 _TEMPLATE_LIBRARY_KEYS = _TEMPLATE_META_KEYS + (TEMPLATE_PRIVATE_KEY,
                                                TEMPLATE_NOTES_KEY) \
     + TEMPLATE_SPAWN_KEYS
@@ -45163,6 +45279,18 @@ def legacy_template_fixes(data: Any, name: str) -> List[str]:
                 if cd.get("max") is None and cd.get("min") is None:
                     del cl[path]
     fix(data, f"Template `{name}`")
+    # A spawn arg under a word `!template spawn` took since (#502: in, fit)
+    # moves to `<name>_old`, as a var under a reserved name does.
+    sargs = data.get(TEMPLATE_ARGS_KEY)
+    if isinstance(sargs, dict):
+        for k in [k for k in sargs if str(k).lower() in TEMPLATE_SPAWN_WORDS]:
+            new, n = f"{k}_old", 2
+            while new in sargs:
+                new, n = f"{k}_old{n}", n + 1
+            sargs[new] = sargs.pop(k)
+            notes.append(f"Template `{name}`: spawn arg `{k}` is a word of "
+                         f"`!template spawn` now; moved to `{new}` (its "
+                         f"on_spawn code reads `args.{new}`).")
     parts = data.get("parts")
     if isinstance(parts, dict):
         for role, pt in parts.items():

@@ -10447,11 +10447,15 @@ def _clone_spot(m: Match, src: Entity, mp: "Map",
 
 
 def _spawn_many(m: Match, name: str, tpl: Dict[str, Any], x: int, y: int,
-                near: Optional[int], count: int, mp: "Map"
+                near: Optional[int], count: int, mp: "Map",
+                overrides: Optional[Dict[str, Any]] = None,
+                pick: Any = None, zone: Optional[str] = None
                 ) -> Tuple[List[str], List[str]]:
     """`!template spawn ... count=N`: N copies on the free cells nearest
     (x, y) that fit their bodies (within `near` if given, else anywhere on
-    the map): (ids, log). All or nothing: if one doesn't fit, none stay."""
+    the map), or each on a random spot of zone `zone` (`pick`, #502):
+    (ids, log). Every copy takes `overrides` (#274). All or nothing: if one
+    doesn't fit, none stay."""
     from action import _rollback_match
     radius = near if near is not None else max(mp.grid_width, mp.grid_height)
     pre = m.to_dict(include_history=False)
@@ -10463,16 +10467,20 @@ def _spawn_many(m: Match, name: str, tpl: Dict[str, Any], x: int, y: int,
         arrived: List[str] = []
         with logic_held_arrivals(arrived):
             for _ in range(count):
-                new_id, more = m.spawn_template(name, tpl, x, y,
-                                                near_radius=radius, mp=mp)
+                new_id, more = m.spawn_template(
+                    name, tpl, x, y,
+                    near_radius=None if pick is not None else radius,
+                    mp=mp, overrides=overrides, pick=pick)
                 ids.append(new_id)
                 log += [str(v) for v in more]
         log += [str(v) for v in arrived]
     except VTTError as ex:
         _rollback_match(m, None, pre)
-        raise VTTError(f"Only {len(ids)} of {count} `{name}` fit"
-                       + (f" within {near} of ({x},{y})" if near is not None
-                          else "") + f"; spawned none ({ex}).")
+        where = (f" in zone `{zone}`" if zone is not None
+                 else f" within {near} of ({x},{y})" if near is not None
+                 else "")
+        raise VTTError(f"Only {len(ids)} of {count} `{name}` fit{where}; "
+                       f"spawned none ({ex}).")
     return ids, log
 
 
@@ -10567,7 +10575,8 @@ def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
         "(folders organize the library; a name is unique across them). "
         "Only whoever saved a template, or a server "
         "administrator, can change or delete it. Formulas: summon_template / "
-        "summon_template_near / give_template / has_template / template_names "
+        "summon_template_near / summon_template_in / give_template / "
+        "has_template / template_names "
         "/ template_of. " + _TEMPLATE_EDIT_NOTE
     ),
 )
@@ -11451,41 +11460,73 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
              f"{_template_summary(name, data)}."] + notes))
 
     if sub == "spawn":
-        if await return_help_if_not_enough_args(ctx, args, 4, "template", "spawn"):
+        # #502: `in=<zone>` stands for the cell, so x and y are left out.
+        in_zone = any(a.lower().startswith("in=") for a in args[2:])
+        if await return_help_if_not_enough_args(
+                ctx, args, 3 if in_zone else 4, "template", "spawn"):
             return
         usage = ("!template spawn <name> <x> <y> [near=<radius>] "
-                 "[count=<n>] [map=<map>] [id=<id>] [key=value ...]")
-        stray = [a for a in args[4:] if "=" not in a]
+                 "[count=<n>] [map=<map>] [id=<id>] "
+                 "[set.<path>=<value> ...] [key=value ...] | "
+                 "!template spawn <name> in=<zone> [fit=body|anchor] "
+                 "[count=<n>] [id=<id>] [set.<path>=<value> ...] "
+                 "[key=value ...]")
+        first = 2 if in_zone else 4
+        stray = [a for a in args[first:] if "=" not in a]
         if stray:
             raise VTTError(f"Unexpected `{' '.join(stray)}` — usage: "
                            f"`{usage}`. Quote a value that contains "
                            f"spaces.")
         m = active_match(mgr, ctx)
         args, mapspec = _pop_map_opt(args)
-        smp = _one_map(ctx, m, mapspec, strict=True)
         name, tpl = _usable_template(ctx, mgr, args[1], "spawn")
         if _is_partial(tpl):
             raise VTTError(f"`{name}` is a partial template: hand it to a unit "
                            f"with `!template give {name} <unit> <path>`, or "
                            f"reference it from an entity template.")
-        try:
-            x, y = int(args[2]), int(args[3])
-        except ValueError:
-            raise VTTError("x and y must be whole numbers.")
+        if in_zone:
+            x = y = 0
+        else:
+            try:
+                x, y = int(args[2]), int(args[3])
+            except ValueError:
+                raise VTTError("x and y must be whole numbers.")
         near = None
         count = 1
         want_id: Optional[str] = None
+        zone_name: Optional[str] = None
+        fit: Optional[str] = None
         from action import coerce_args_token, template_spawn
         spawn_args: Dict[str, Any] = {}
-        for t in args[4:]:
+        # #274: `set.<path>=<value>` overrides, written before the spawn.
+        overrides: Dict[str, Any] = {}
+        for t in args[first:]:
             key, _, raw = t.partition("=")
             if not key:
                 raise VTTError(f"`{t}` has an empty key — usage: "
                                f"`{usage}`.")
-            if key.lower() == "id":
+            low = key.lower()
+            if low.startswith("set."):
+                path = key[4:]
+                if not path:
+                    raise VTTError(f"`{t}` names no path: "
+                                   f"`set.<path>=<value>`.")
+                if path in overrides:
+                    raise VTTError(f"`set.{path}` is given twice.")
+                if raw.startswith("$("):
+                    raw = resolve_arg_token(raw, m)
+                overrides[path] = _parse_scalar(raw)
+                continue
+            if low == "id":
                 want_id = raw
                 continue
-            if key.lower() not in ("near", "count"):
+            if low == "in":
+                zone_name = raw
+                continue
+            if low == "fit":
+                fit = raw.lower()
+                continue
+            if low not in ("near", "count"):
                 # The template's own spawn args (#627).
                 spawn_args[key] = coerce_args_token(raw)
                 continue
@@ -11493,17 +11534,37 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 val = int(raw)
             except ValueError:
                 val = -1
-            if key.lower() == "near":
+            if low == "near":
                 if val < 0:
                     raise VTTError("near= must be a whole number >= 0.")
                 near = val
-            elif key.lower() == "count":
+            elif low == "count":
                 if val < 1:
                     raise VTTError("count= must be a whole number >= 1.")
                 count = val
         if count > 1 and want_id is not None:
             raise VTTError("id= names one unit; count= spawns several, "
                            "each numbered from the template's name.")
+        pick = None
+        if in_zone:
+            if near is not None:
+                raise VTTError("near= searches around a cell; `in=` picks "
+                               "the spots in the zone.")
+            if not zone_name:
+                raise VTTError(f"`in=` names a zone — usage: `{usage}`.")
+            _query_zone(ctx, m, zone_name)
+            smp, pick = m.zone_spawn_picker(zone_name, fit or "body")
+            if mapspec is not None:
+                named = _one_map(ctx, m, mapspec, strict=True)
+                if named is not smp:
+                    raise VTTError(f"Zone `{zone_name}` is on map "
+                                   f"`{smp.name}`; map= can't name "
+                                   f"another map.")
+        else:
+            if fit is not None:
+                raise VTTError(f"fit= says how a body sits in a zone: give "
+                               f"`in=<zone>` — usage: `{usage}`.")
+            smp = _one_map(ctx, m, mapspec, strict=True)
         for k, spec in (tpl.get(TEMPLATE_ARGS_KEY) or {}).items():
             if spec.get("type") == "unit" and k in spawn_args:
                 # A unit arg names a unit the channel's view can see.
@@ -11513,10 +11574,20 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
         def place() -> Tuple[List[str], List[str]]:
             if count > 1:
-                return _spawn_many(m, name, tpl, x, y, near, count, smp)
-            new_id, more = m.spawn_template(name, tpl, x, y,
-                                            near_radius=near, mp=smp,
-                                            exact_id=want_id)
+                return _spawn_many(m, name, tpl, x, y, near, count, smp,
+                                   overrides=overrides, pick=pick,
+                                   zone=zone_name)
+            try:
+                new_id, more = m.spawn_template(name, tpl, x, y,
+                                                near_radius=near, mp=smp,
+                                                exact_id=want_id,
+                                                overrides=overrides,
+                                                pick=pick)
+            except Occupied as ex:
+                if pick is None:
+                    raise
+                raise VTTError(f"No spot in zone `{zone_name}` for "
+                               f"`{name}`: {ex}.")
             return [new_id], [str(v) for v in more]
         ok, why, ids, log = await template_spawn(m, mgr, ctx, name, tpl,
                                                  spawn_args, place)
@@ -11936,17 +12007,33 @@ for _subs, _usage, _desc in (
          "(`monsters/undead`; made if new); a name is unique across "
          "folders, so naming another folder than the one it is in is "
          "refused (`!template move`)."),
-        (("spawn",), "!template spawn <name> <x> <y> [near=<radius>] [count=<n>] [map=<map>] [id=<id>] [key=value ...]",
+        (("spawn",), "!template spawn <name> [<x> <y>] [in=<zone>] [fit=body|anchor] [near=<radius>] [count=<n>] [map=<map>] [id=<id>] [set.<path>=<value> ...] [key=value ...]",
          "Spawn an entity template at a cell (near=: the nearest free cell "
-         "within the radius). Its id is the template name, numbered when "
+         "within the radius), or with `in=<zone>` (x and y left out) on a "
+         "random free spot of the zone, from the match's dice: fit=body "
+         "(default) keeps the whole body inside the zone, fit=anchor only "
+         "its top-left cell (the rest on the map); the zone's map is the "
+         "spawn's. Its id is the template name, numbered when "
          "taken, or the id= given (refused when taken; its parts' ids "
          "follow it). count= spawns that many on the free cells nearest the cell "
-         "that fit their bodies (within near= if given): all or nothing, the "
-         "reply says how many fit when they don't all. Other key=value words "
+         "that fit their bodies (within near= if given), or on that many "
+         "random spots of the zone: all or nothing, the "
+         "reply says how many fit when they don't all. `set.<path>=<value>` "
+         "words override the template's values for this spawn "
+         "(`set.team=red set.hp=20 set.name=\"Orc Chief\"`; `set.name` is "
+         "the display name, any other path a var): written before the unit "
+         "spawns, as the template's own values are (no var hooks), on "
+         "every copy of count=, the unit itself (never its parts). Other "
+         "key=value words "
          "are the args the template declares (`!template arg`); a template "
          "with on_spawn code (`!template on_spawn`) runs it on each new "
          "unit, one transaction with the spawn that a fail() refuses "
-         "whole."),
+         "whole. One template can cover a creature at every level: a "
+         "`level` arg and on_spawn code writing the stats from it "
+         "(`entity[self].max_hp = 50 * args.level`). To pass a unit to "
+         "another match or bot as JSON: `!template save <unit> <name>` and "
+         "`!template show <name>` there, `!template import <name> <json>` "
+         "and `!template spawn` here."),
         (("give",), "!template give <partial> <unit> [path] [key=value ...]",
          "Build a partial template into a unit's var path (replacing what is "
          "there); the unit's own changes to it are recorded from then on. "
@@ -11965,7 +12052,7 @@ for _subs, _usage, _desc in (
          "<unit> amount=4`), read by its on_give code as `args.<arg>`, or "
          "an entity template's spawn (`!template spawn <name> <x> <y> "
          "level=2`, summon_template(..., args=)), read by its on_spawn "
-         "code; a spawn arg can't take near / count / map / id. An "
+         "code; a spawn arg can't take near / count / map / id / in / fit. An "
          "arg without a default must be given; naming an arg the "
          "template doesn't declare, or a value of the wrong type, is "
          "refused. Its saver or an administrator."),
