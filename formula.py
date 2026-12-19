@@ -400,6 +400,7 @@ import random
 from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
 from logic import segment_pieces as _segment_pieces
 from logic import entry_bodies as _entry_bodies
+from logic import held_arrivals as _held_arrivals
 
 
 class FormulaError(VTTError):
@@ -4571,8 +4572,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     #   summon_template_near(name, x, y, radius) -> new id (ring search)
     #   has_template(name) / template_names()    -> read the library
     #   template_data(name, path="")             -> a template, resolved
-    "summon_template", "summon_template_near", "has_template",
-    "template_names", "template_data",
+    "summon_template", "summon_template_near", "summon_template_in",
+    "has_template", "template_names", "template_data",
     # The server's prefabs (`!prefab`): stamp_prefab(name, x, y, ...) ->
     # the new top-level unit ids; prefab_names(), prefab_size(name).
     "stamp_prefab", "prefab_names", "prefab_size",
@@ -4886,8 +4887,8 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "emit",
     "use_action",
     "summon", "summon_near", "summon_from", "remove_entity",
-    "summon_template", "summon_template_near", "give_template",
-    "stamp_prefab",
+    "summon_template", "summon_template_near", "summon_template_in",
+    "give_template", "stamp_prefab",
     "kill", "revive", "transform", "replace_form", "revert",
     "remove_corpse",
     "schedule", "schedule_on", "cancel_schedule",
@@ -5103,7 +5104,8 @@ _GRANT_SETTLE_FUNCS: "frozenset[str]" = frozenset({
     "zone_fill", "zone_shift", "zone_spawn", "zone_anchor", "zone_unanchor",
     "zone_grant", "zone_ungrant", "zone_place", "zone_move", "zone_step",
     "summon", "summon_near", "summon_from", "summon_template",
-    "summon_template_near", "stamp_prefab", "remove_entity", "kill",
+    "summon_template_near", "summon_template_in", "stamp_prefab",
+    "remove_entity", "kill",
     "revive", "transform", "replace_form", "revert", "mount", "dismount",
     "switch_slot",
     "damage_part", "damage_spread", "void_add", "void_remove",
@@ -11112,32 +11114,84 @@ class FormulaEngine:
 
         def _template_spawn(fn: str, name: Any, x: Any, y: Any,
                             radius: Any, mv: Any = None,
-                            want_id: Any = None, args: Any = None
-                            ) -> Optional[str]:
+                            want_id: Any = None, args: Any = None,
+                            sets: Any = None, zone: Any = None,
+                            count: Any = 1, fit: Any = "body"
+                            ) -> Any:
             if not isinstance(name, str):
                 raise FormulaError(f"{fn}: the template name must be text.")
-            for v, what in ((x, "x"), (y, "y")):
-                if not isinstance(v, int) or isinstance(v, bool):
-                    raise FormulaError(f"{fn}: {what} must be a whole number.")
+            if zone is None:
+                for v, what in ((x, "x"), (y, "y")):
+                    if not isinstance(v, int) or isinstance(v, bool):
+                        raise FormulaError(f"{fn}: {what} must be a whole "
+                                           f"number.")
             key = name.strip().lower()
             tpl = _usable(fn, key, _workspace_templates().get(key))
             if tpl is None:
                 raise FormulaError(f"{fn}: this server has no template "
                                    f"`{name}` (see `!template list`).")
-            mp = _place_map(fn, mv)
+            if tpl.get("kind") == "partial":
+                raise FormulaError(f"{fn}: `{key}` is a partial template "
+                                   f"(give_template builds it into a "
+                                   f"unit).")
             if want_id is not None and not isinstance(want_id, str):
                 raise FormulaError(f"{fn}: id= must be text.")
             if args is not None and not isinstance(args, dict):
                 raise FormulaError(f"{fn}: args must be a dict "
                                    "({'level': 2}).")
+            if sets is not None and not isinstance(sets, dict):
+                raise FormulaError(f"{fn}: set must be a dict of path -> "
+                                   "value ({'team': 'red', 'hp': 20}).")
+            pick = None
+            if zone is not None:
+                if not isinstance(zone, str):
+                    raise FormulaError(f"{fn}: the zone name must be text.")
+                if not isinstance(fit, str):
+                    raise FormulaError(f"{fn}: fit must be text.")
+                if not isinstance(count, int) or isinstance(count, bool) \
+                        or count < 1:
+                    raise FormulaError(f"{fn}: count must be a whole "
+                                       f"number >= 1.")
+                if count > 1 and want_id is not None:
+                    raise FormulaError(f"{fn}: id= names one unit; count= "
+                                       f"spawns several.")
+                try:
+                    mp, pick = match.zone_spawn_picker(zone, fit)
+                except (VTTError, NotFound) as ex:
+                    raise FormulaError(f"{fn}: {ex}")
+            else:
+                mp = _place_map(fn, mv)
             from logic import COMMAND_CTX, TEMPLATE_ON_SPAWN_KEY
             from reactions import _sync
             import action as _action
 
             def place() -> Tuple[List[str], List[str]]:
+                if pick is not None:
+                    from action import _rollback_match
+                    pre = match.to_dict(include_history=False)
+                    ids: List[str] = []
+                    out: List[str] = []
+                    try:
+                        held: List[str] = []
+                        with _held_arrivals(held):
+                            for _ in range(count):
+                                nid, more = match.spawn_template(
+                                    key, tpl, 0, 0, mp=mp,
+                                    exact_id=want_id,
+                                    overrides=dict(sets or {}), pick=pick)
+                                ids.append(nid)
+                                out += [str(v) for v in more]
+                        out += [str(v) for v in held]
+                    except VTTError as ex:
+                        _rollback_match(match, None, pre)
+                        raise VTTError(f"only {len(ids)} of {count} "
+                                       f"`{key}` fit in zone `{zone}`; "
+                                       f"spawned none ({ex}).")
+                    return ids, out
                 nid, more = match.spawn_template(key, tpl, x, y,
                                                  near_radius=radius, mp=mp,
-                                                 exact_id=want_id)
+                                                 exact_id=want_id,
+                                                 overrides=dict(sets or {}))
                 return [nid], list(more)
             try:
                 if not tpl.get(TEMPLATE_ON_SPAWN_KEY):
@@ -11170,36 +11224,55 @@ class FormulaEngine:
                 match.surface_log([f"❌ spawn `{key}`: {msg}"])
                 return None
             match.surface_log(_log)
-            engine._note_affected(ids[0])
-            return ids[0]
+            for i in ids:
+                engine._note_affected(i)
+            return list(ids) if zone is not None else ids[0]
 
         def _summon_template(name: Any, x: Any, y: Any, map: Any = None,
-                             id: Any = None, args: Any = None
-                             ) -> Optional[str]:
-            """summon_template(name, x, y, map=None, id=None, args=None):
-            spawn the server's saved template `name` (`!template save`) at
-            exactly (x, y), with its body parts.
+                             id: Any = None, args: Any = None,
+                             set: Any = None) -> Optional[str]:
+            """summon_template(name, x, y, map=None, id=None, args=None,
+            set=None): spawn the server's saved template `name` (`!template
+            save`) at exactly (x, y), with its body parts.
             Its id is the template name (`guardsman`, then `guardsman2`,
             ...), or `id` (refused when taken). `args` is a dict of the
             spawn args the template declares (`!template arg`); a template
             with on_spawn code runs it on the new unit, and a fail() there
-            takes the spawn back. Returns the new id, or None when the code
-            refused."""
+            takes the spawn back. `set` overrides the template's values for
+            this spawn ({'team': 'red', 'hp': 20, 'name': 'Orc Chief'};
+            `name` the display name, any other key a var path), written
+            before the unit spawns as the template's own values are.
+            Returns the new id, or None when the code refused."""
             return _template_spawn("summon_template", name, x, y, None, map,
-                                   id, args)
+                                   id, args, set)
 
         def _summon_template_near(name: Any, x: Any, y: Any, radius: Any,
                                   map: Any = None, id: Any = None,
-                                  args: Any = None) -> Optional[str]:
+                                  args: Any = None,
+                                  set: Any = None) -> Optional[str]:
             """summon_template_near(name, x, y, radius, map=None, id=None,
-            args=None): summon_template, but at the nearest free cell within
-            `radius` (Chebyshev rings)."""
+            args=None, set=None): summon_template, but at the nearest free
+            cell within `radius` (Chebyshev rings)."""
             if not isinstance(radius, int) or isinstance(radius, bool) \
                     or radius < 0:
                 raise FormulaError("summon_template_near: radius must be a "
                                    "whole number >= 0.")
             return _template_spawn("summon_template_near", name, x, y, radius,
-                                   map, id, args)
+                                   map, id, args, set)
+
+        def _summon_template_in(name: Any, zone: Any, count: Any = 1,
+                                fit: Any = "body", args: Any = None,
+                                set: Any = None, id: Any = None) -> Any:
+            """summon_template_in(name, zone, count=1, fit='body',
+            args=None, set=None, id=None): spawn `count` copies of template
+            `name` on random free spots of zone `zone` (the match's dice),
+            on the zone's map: fit 'body' keeps each whole body inside the
+            zone, 'anchor' only its top-left cell. All or nothing. args /
+            set / id as summon_template (id= for one copy). Returns the
+            list of new ids, or None when on_spawn code refused."""
+            return _template_spawn("summon_template_in", name, 0, 0, None,
+                                   None, id, args, set, zone=zone,
+                                   count=count, fit=fit)
 
         def _has_template(name: Any) -> bool:
             """has_template(name): True when this server has a saved template
@@ -11353,6 +11426,7 @@ class FormulaEngine:
         ns["give_template"]        = _give_template
         ns["template_of"]          = _template_of
         ns["summon_template"]      = _summon_template
+        ns["summon_template_in"]   = _summon_template_in
         ns["summon_template_near"] = _summon_template_near
         ns["has_template"]         = _has_template
         ns["template_names"]       = _template_names

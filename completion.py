@@ -841,7 +841,13 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
     if "=" not in word:
         # `[key=value ...]` names no option: the args a template declares
         # stand in for it on a spawn or a give (#627).
-        out |= {f"{k}=" for k in walk.keys if k != "key"}
+        # A key holding a placeholder (`set.<path>=`, #274) offers its
+        # literal head (`set.`), which the word continues.
+        out |= {(k.split("<", 1)[0] if "<" in k else f"{k}=")
+                for k in walk.keys if k != "key"}
+        if root == "template" and sub == "spawn" and len(args) > 2:
+            # A spawn at a cell takes no zone (#502).
+            out -= {"in=", "fit="}
         if "key" in walk.keys and root == "template" \
                 and sub in ("spawn", "give") and len(args) > 1:
             name = args[1].lower()
@@ -852,6 +858,10 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
     elif (word.lower().startswith("map=") and "map" in walk.keys
           and m is not None):
         out |= {f"map={n}" for n in _map_names(m, ctx)}
+    elif (word.lower().startswith("in=") and "in" in walk.keys
+          and root == "template" and m is not None):
+        # #502: a spawn in a zone, the zones the channel's view sees.
+        out |= {f"in={n}" for n in _zones(m, ctx)}
     elif (word.lower().startswith("from=") and "from" in walk.keys
           and root == "map"):
         out |= {f"from={n}" for n in getattr(mgr, "prefabs", {}) or {}}

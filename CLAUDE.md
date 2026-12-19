@@ -5969,8 +5969,42 @@ and carried maps' handling; L71). Message and log conditionals nest
   ...`. A transform, prefab stamp or part runs no code. `!template arg`
   edits either kind's args, `!template on_spawn` the code; lint reads
   it; Tab offers a template's declared args after `!template spawn|give
-  <name>`.
-- **Formulas:** `summon_template` / `summon_template_near` (mutating),
+  <name>`. A per-level creature is one template: a `level` arg and
+  on_spawn code writing the stats from it (#251 composed, 1525); a unit
+  passes to another server as `!template show` JSON taken by `!template
+  import` there (#129 composed, 1526).
+- **Spawn overrides** (#274, user picks, 1521-1522): `!template spawn
+  ... set.<path>=<value>` (a dot, so no arg name clashes; `$()` read,
+  `_parse_scalar` values) and `set=` on summon_template /
+  summon_template_near / summon_template_in: `Match.apply_spawn_overrides`
+  on summon_entity's probe, after `sync_var_names` (paths are in the
+  match's var names) and before the placement search (a footprint
+  override is placed as such), so no var hook fires and
+  on_entity_spawned, the death check, turn order and spawn facing read
+  the overridden values; `set.name` is the display name. Each path gets
+  write_var's path checks (reserved paths, partial markers, nesting
+  under a vital / team / size number, the derived size vars, tags,
+  glyphs, sprite effects, held passives), the whole vars the spawn's own
+  (vitals, team, var schemas); `track_template_change` records a path
+  under a partial's marker, so a save keeps it. Every copy of count=,
+  the root unit only.
+- **Spawns in a zone** (#502, 1523-1524): `!template spawn <name>
+  in=<zone> [fit=body|anchor] [count=]` (x and y left out; near=
+  refused, map= only the zone's map; Tab offers the view's zones, and
+  `in=` / `fit=` only while no cell is typed, `set.` for the overrides) and
+  `summon_template_in(name, zone, count=1, fit='body', args=, set=,
+  id=)` (the list of ids): `Match.zone_spawn_picker` gives
+  summon_entity a `pick` choosing a random anchor (match RNG) among
+  `free_anchors_in_area` of the zone's cells (an aura's too) for the
+  unit about to spawn, its located parts tested at their offsets
+  (`SPAWN_BODY_PARTS`, `_body_parts_fit(blocks=)`, block tests only
+  under spawn_block_mode refuse / nearest; `fit` holds the unit's own
+  body); all or nothing through `_spawn_many` ("Only n of
+  m ... fit in zone"). `in` / `fit` joined TEMPLATE_SPAWN_WORDS; an
+  older file declaring an arg of such a name loads with it moved to
+  `<name>_old` (`legacy_template_fixes`).
+- **Formulas:** `summon_template` / `summon_template_near` /
+  `summon_template_in` (mutating),
   `has_template` / `template_names` / `template_data(name, path='')`
   (read-only; the template resolved through `Match.expand_template`, the
   same expansion `show ... expanded` prints), via `CURRENT_WORKSPACE`

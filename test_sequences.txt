@@ -21089,7 +21089,7 @@ SCENARIO 738 — Tab completion: commands, subcommands, literal words and option
 ?tab "!ent rm h"
 ?? healer  hero
 ?tab "!template spawn guard 1 1 "
-?? candidates: count=  id=  map=  near=
+?? candidates: count=  id=  map=  near=  set.
 ?tab "!map pan "
 ?? up_left
 ?! as=
@@ -49741,7 +49741,7 @@ SCENARIO 1320 — Spawn args and on_spawn on an entity template: a 2x2 body with
 !template on_spawn orc
 ?? entity[self].max_hp = 10 * args.level
 ?tab "!template spawn orc 3 3 "
-?? candidates: clan=  count=  id=  level=  map=  near=
+?? candidates: clan=  count=  id=  level=  map=  near=  set.
 !template spawn orc 3 3 level=3 clan=red
 ?? ✨ Spawned `orc` from template `orc` at (3,3) with 1 body part(s) (its on_spawn ran).
 ?? Orc of red rises at level 3.
@@ -60542,3 +60542,277 @@ stored). A transform whose form breaks a schema is refused and changes
 nothing; fixed, it goes through. The 2×2 ogre revives with the `sad` it
 died with: a revive restores the unit as it was, and a schema added since
 changes nothing.
+
+
+SCENARIO 1521 — Spawn overrides (#274): `set.<path>=` on `!template spawn` before the unit spawns, every copy of count=, a 2×2 body set by an override, the refusals, a partial template's record and the match's var names
+----------------------------------------------------------------------
+!match new so So 12 10
+!match use so
+!gpassive add seen on_entity_spawned "entity[self].seen_team = entity[self].team"
+!ent add orc Orc 10 2 2 5 team=blue stats.str=3
+!template import axe {"kind": "partial", "data": {"damage": 5, "edge": "keen"}}
+!template give axe orc gear.axe
+!template save orc orc
+!ent remove orc
+!template spawn orc 5 5 set.team=red set.hp=20 set.name="Orc Chief" set.stats.str=7 set.gear.axe.damage=9
+?? Spawned `orc` from template `orc` at (5,5)
+!assert "entity[orc].team == 'red' and entity[orc].seen_team == 'red' and entity[orc].hp == 20 and entity[orc].name == 'Orc Chief' and entity[orc].stats.str == 7 and entity[orc].gear.axe.damage == 9 and entity[orc].gear.axe.edge == 'keen'"
+!template refs orc
+?? - `gear.axe` ← `axe`: changed `damage`
+!template save orc chief
+!template spawn chief 9 2
+!assert "entity[chief].gear.axe.damage == 9 and entity[chief].team == 'red' and entity[chief].name == 'Orc Chief'"
+!template spawn orc 1 8 count=2 set.team=green set.mark=1
+!find team=green ids
+?? orc2 orc3
+!assert "entity[orc2].mark == 1 and entity[orc3].mark == 1 and entity[orc3].seen_team == 'green'"
+!ent add rock Rock 50 3 3 5 team=stone
+!template spawn orc 2 2 set.footprint_w=2 set.footprint_h=2
+?? occupied
+!template spawn orc 2 2 near=3 set.footprint_w=2 set.footprint_h=2
+!assert "footprint_width('orc4') == 2 and not occupies('orc4', 3, 3)"
+!template spawn orc 9 9 set.x=3
+?? `x` is a reserved var path
+!template spawn orc 9 9 set.hp.max=3
+?? `hp` holds one value; nothing nests under it.
+!template spawn orc 9 9 set.size_text=big
+?? `size_text` is derived from `size_num`
+!template spawn orc 9 9 set.team=red set.team=blue
+?? `set.team` is given twice.
+!template spawn orc 9 9 set.gear.axe.__template=x
+?? belong to partial templates and can't be set.
+!assert "len(template_names()) == 3 and not exists('orc5')"
+!system set default hp_var health
+!template spawn orc 9 9 set.health=4
+!assert "entity[orc5].health == 4 and entity[orc5].max_hp == 10"
+Expected: An override is written before the unit spawns, as the
+template's own values are: the global on_entity_spawned passive already
+reads the red team, the display name is `Orc Chief`, and the axe's
+damage, set under the partial template's marker, is recorded there
+(`!template refs` names it), so saving the unit as `chief` keeps it.
+count= gives every copy the same overrides. A 2×2 body set by an
+override is placed as 2×2: at (2,2) it would cover the rock and is
+refused; with near= the search finds a spot that fits the whole body. A
+reserved path, a path under a vital, a derived size var, a path given
+twice and a partial template's marker are refused, and nothing spawns.
+After hp_var becomes `health`, `set.health` names the template's hp
+under the match's var name.
+
+
+SCENARIO 1522 — Spawn overrides from formulas (#274): `set=` on summon_template / summon_template_near in an action body, a var schema holding an override, and an override `$()` reads
+----------------------------------------------------------------------
+!match new sf Sf 12 10
+!match use sf
+!ent add guard Guard 8 2 2 5 team=none
+!template save guard guard
+!ent remove guard
+!ent add cap Captain 20 5 5 9 team=red rank=3
+!ent set_var cap actions.call.target none
+!ent set_var cap actions.call.body "g = summon_template_near('guard', entity[self].x, entity[self].y, 2, set={'team': entity[self].team, 'name': 'Red Guard', 'loyal_to': self})\nsay('{g} answers the call.', g=g)"
+!action cap call
+?? Red Guard answers the call.
+!find team=red ids
+?? cap guard
+!assert "entity[guard].loyal_to == 'cap' and entity[guard].name == 'Red Guard' and entity_distance('cap', 'guard') <= 2"
+!eval "summon_template('guard', 10, 9, set={'x': 1})"
+?? `x` is a reserved var path
+!eval "summon_template('guard', 10, 9, set=['team'])"
+?? set must be a dict of path -> value
+!system schema set default rank int min=1
+!template spawn guard 10 9 set.rank=0
+?? must be a whole number at least 1 (var schema `rank`)
+!assert "not exists('guard2')"
+!template spawn guard 10 9 set.rank=$(entity[cap].rank + 1)
+!assert "entity[guard2].rank == 4"
+Expected: A captain's action calls a guard onto its own team: the
+summon's `set=` writes the captain's team, a name and a var naming the
+captain before the guard spawns, and the action's say() reads the new
+id. A formula's override is held to the same checks as a typed one (a
+reserved path refused, `set` must be a dict). A var schema holds an
+override as it holds a template value: rank 0 is refused and nothing
+spawns. A `$()` in an override's value is read when the command runs.
+
+
+
+SCENARIO 1523 — Spawns in a zone (#502): `in=<zone>` on distinct random spots inside, a 2×2 body refused whole when it can't fit, fit=anchor, the zone's own map, the same picks from the same dice, the refusals
+----------------------------------------------------------------------
+!match new sz Sz 12 10
+!match use sz
+!ent add rat Rat 3 1 1 5
+!template save rat rat
+!ent remove rat
+!ent add ogre Ogre 30 10 1 5 footprint_w=2 footprint_h=2
+!template save ogre ogre
+!ent remove ogre
+!zone new pen
+!zone fill pen 4 4 6 6
+!match rng set seven 0
+!template spawn rat in=pen count=5
+?? Spawned 5 from template `rat`: `rat` (4,4), `rat2` (5,6), `rat3` (6,5), `rat4` (6,4), `rat5` (4,5)
+!assert "len(entities_in_zone('pen')) == 5"
+!undo command 1
+!assert "not exists('rat')"
+!match rng set seven 0
+!template spawn rat in=pen count=5
+?? Spawned 5 from template `rat`: `rat` (4,4), `rat2` (5,6), `rat3` (6,5), `rat4` (6,4), `rat5` (4,5)
+!template spawn rat in=pen count=5
+?? Only 4 of 5 `rat` fit in zone `pen`; spawned none
+!assert "not exists('rat6') and len(entities_in_zone('pen')) == 5"
+!zone new yard
+!zone fill yard 8 4 10 6
+!template spawn ogre in=yard count=2
+?? Only 1 of 2 `ogre` fit in zone `yard`; spawned none
+!assert "not exists('ogre') and len(entities_in_zone('yard')) == 0"
+!template spawn ogre in=yard
+!assert "in_zone('ogre', 'yard') and len(footprint_cells('ogre')) == 4"
+!template spawn ogre in=pen
+?? No spot in zone `pen` for `ogre`: no free spot fits `ogre2`'s 2x2 body, fit=body.
+!template spawn ogre in=pen fit=anchor
+!assert "in_zone('ogre2', 'pen') and footprint_width('ogre2') == 2 and len(cells_intersect(footprint_cells('ogre2'), zone_cells('pen'))) < 4"
+!template spawn ogre in=pen fit=sideways
+?? fit= is `body` or `anchor`, got `sideways`.
+!template spawn ogre 1 1 fit=body
+?? fit= says how a body sits in a zone
+!template spawn ogre in=pen near=2
+?? near= searches around a cell
+!template spawn ogre in=nowhere
+?? Zone 'nowhere' not found.
+!map new cave 6 6
+!zone new den map=cave
+!zone fill den 2 2 3 3 map=cave
+!template spawn rat in=den count=2
+!assert "map_of('rat6') == 'cave' and map_of('rat7') == 'cave' and in_zone('rat6', 'den') and in_zone('rat7', 'den')"
+!template spawn rat in=den map=main
+?? Zone `den` is on map `cave`; map= can't name another map.
+?tab "!template spawn rat in="
+?? den
+?tab "!template spawn rat "
+?? fit=  id=  in=  map=  near=  set.
+Expected: `in=pen count=5` puts five rats on five random spots of the
+3×3 pen, from the match's dice: set back to the same seed and position,
+the same spots come again after an undo. With four spots left, five more
+don't fit and none spawn. Two 2×2 ogres can't both fit in the empty 3×3
+yard, so the spawn is refused whole; one fits with its whole body inside.
+In the pen, full of rats, no 2×2 spot is left inside; with fit=anchor the
+ogre's top-left cell is in the pen and the rest of its body hangs out of
+it. fit= without in=, near= with in=, an unknown fit word and a missing
+zone are refused. A zone on another map spawns on its own map, and map=
+naming another map is refused. Tab offers zone names after `in=`, and
+`in=` / `fit=` only while no cell is typed.
+
+
+SCENARIO 1524 — Spawns in a zone from formulas (#502): summon_template_in in an action body with spawn args, set= and on_spawn code, an aura as the zone, a refused fill taking nothing back, and a template saved before `in` / `fit` were spawn words
+----------------------------------------------------------------------
+!match new sr Sr 12 10
+!match use sr
+!ent add zombie Zombie 5 1 1 3 team=none
+!template save zombie zombie
+!ent remove zombie
+!template arg zombie add level type=number default=1
+!template on_spawn zombie "entity[self].max_hp = 10 * args.level\nentity[self].hp = entity[self].max_hp"
+!zone new grave
+!zone fill grave 8 6 10 8
+!ent add necro Necro 20 2 2 9 team=dead
+!ent set_var necro actions.raise.target none
+!ent set_var necro actions.raise.body "ids = summon_template_in('zombie', 'grave', 3, args={'level': 3}, set={'team': entity[self].team})\nfor z in each(ids):\n    entity[z].master = self\nsay('{n} raises {k} dead.', n=self, k=len(ids))"
+!action necro raise
+?? Necro raises 3 dead.
+!find team=dead ids
+?? necro zombie zombie2 zombie3
+!assert "len(entities_in_zone('grave')) == 3 and entity[zombie].max_hp == 30 and entity[zombie3].hp == 30 and entity[zombie2].master == 'necro'"
+!eval "summon_template_in('zombie', 'grave', 7)"
+?? only 6 of 7 `zombie` fit in zone `grave`; spawned none
+!assert "not exists('zombie4') and len(entities_in_zone('grave')) == 3"
+!eval "summon_template_in('zombie', 'grave', 2, id='boss')"
+?? id= names one unit; count= spawns several.
+!eval "summon_template_in('zombie', 'grave', id='boss')"
+!assert "exists('boss') and in_zone('boss', 'grave')"
+!ent add priest Priest 20 4 4 5 team=light footprint_w=2 footprint_h=2
+!zone new halo
+!zone anchor halo priest 1
+!eval "summon_template_in('zombie', 'halo', 4, set={'team': 'light'})"
+!assert "len(entities_in_zone('halo')) == 5 and in_zone('zombie4', 'halo') and in_zone('zombie7', 'halo') and entity[zombie7].team == 'light'"
+!ent add wyrm Wyrm 20 2 8 5
+!part add wyrm wtail tail 5 5
+!part locate wtail 3 8
+!template save wyrm wyrm
+!ent remove wyrm
+!zone new ledge
+!zone fill ledge 11 1 12 1
+!template spawn wyrm in=ledge count=2
+?? Only 1 of 2 `wyrm` fit in zone `ledge`; spawned none
+!template spawn wyrm in=ledge
+!assert "entity[wyrm].x == 11 and entity[wyrm_wtail].x == 12 and entity[wyrm_wtail].y == 1"
+!template import ghoul {"name": "Ghoul", "vars": {"hp": 6}, "args": {"fit": {"default": 1, "type": "number"}}}
+?? `fit=` is the command's own word
+!template import ghoul {"name": "Ghoul", "vars": {"hp": 6}, "args": {"step": {"default": 1, "type": "number"}}}
+?file set templates/ghoul.json args.fit {"default": 2, "type": "number"}
+!as restart
+!template arg ghoul list
+?? - `fit_old` (number, default 2)
+!template spawn ghoul in=grave fit=anchor
+?? Spawned `ghoul`
+Expected: The necromancer's action fills the graveyard: the call passes
+the template's level arg (its on_spawn code makes each zombie 30 hp) and
+a set= placing each on the necromancer's team, and the body loops over
+the ids it returns. Seven more can't fit on the six spots left, so none
+spawn. id= names one copy. An aura is a zone: the four zombies stand in
+the ring around the 2×2 priest. A wyrm's located tail stands one cell to
+its right, so on the two-cell ledge at the map's edge only the left spot
+holds the whole body: two don't fit, one spawns there with its tail on
+the right spot. A template can't declare an arg named
+after a spawn word (`fit`); a file an older build saved with one loads
+with the arg moved to `fit_old` (a console note), and `fit=` then reads
+as the spawn's own word.
+
+
+SCENARIO 1525 — One template covers a creature at every level (#251 composed): a `level` spawn arg and on_spawn code writing the per-level stats, spawned at levels 1 and 4, with spawn overrides on top
+----------------------------------------------------------------------
+!match new rl Rl 10 8
+!match use rl
+!ent add human Human 1 1 1 5
+!template save human human
+!ent remove human
+!template arg human add level type=number default=1 description="NCS level"
+!template on_spawn human "lv = args.level\nentity[self].max_hp = 50 * lv\nentity[self].hp = 50 * lv\nentity[self].stamina = 50 * lv\nentity[self].awareness = 50 + 10 * lv"
+!template spawn human 2 2
+!template spawn human 4 4 level=4 set.team=red set.name="Veteran"
+?? its on_spawn ran
+!assert "entity[human].max_hp == 50 and entity[human].stamina == 50 and entity[human].awareness == 60"
+!assert "entity[human2].max_hp == 200 and entity[human2].hp == 200 and entity[human2].stamina == 200 and entity[human2].awareness == 90 and entity[human2].team == 'red' and entity[human2].name == 'Veteran'"
+!help template spawn
+?? `level` arg and on_spawn code writing the stats from it
+Expected: NCS writes races per level ("Hp: 50 * level, Stamina: 50 *
+level, Awareness: 50 + 10 per level"). One template with a `level` spawn
+arg (default 1) and on_spawn code writing those stats covers every
+level: level 1 gives 50 / 50 / 60, level 4 gives 200 / 200 / 90. A
+spawn's `set.` overrides go on the same spawn. `!help template spawn`
+names the pattern.
+
+
+SCENARIO 1526 — A unit passed to another server as JSON (#129 composed): `!template save` + `!template show` on one server, `!template import` + `!template spawn` on the other, body parts included
+----------------------------------------------------------------------
+!match new ex Ex 10 10
+!match use ex
+!ent add scout Scout 12 2 2 7 team=blue stats.spd=4
+!part add scout sarm arm 5 5
+!template save scout scout
+!template show scout compact
+?? "parts":[{"clamps":{},"facing":"down","id":"@root_sarm","name":"arm","part_of":"@root"
+!as server other
+!match new im Im 10 10
+!match use im
+!template list
+?? This server has no saved templates
+!template import scout {"clamps":{},"facing":"down","name":"Scout","parts":[{"clamps":{},"facing":"down","id":"@root_sarm","name":"arm","part_of":"@root","passives":{},"status":{},"vars":{"hp":5,"max_hp":5,"part_name":"arm"},"x":0,"y":0}],"passives":{},"status":{},"vars":{"hp":12,"initiative":7,"max_hp":12,"size_text":"medium","size_total":100,"stats":{"spd":4},"team":"blue"}}
+!template spawn scout 5 5 set.team=green
+?? with 1 body part(s)
+!assert "entity[scout].stats.spd == 4 and entity[scout].team == 'green' and has_part('scout', 'arm') and entity[scout_sarm].hp == 5"
+!help template spawn
+?? `!template show <name>` there, `!template import <name> <json>`
+Expected: Sharing a unit between matches or bots needs no export
+command: `!template show ... compact` prints the saved unit as JSON
+with its body part, and on another server `!template import` takes that
+JSON (pasted as is; its `var_names` can be left out) and `!template
+spawn` makes the unit, here with a spawn override on its team. `!help
+template spawn` names the route.
