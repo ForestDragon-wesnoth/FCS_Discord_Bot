@@ -343,6 +343,18 @@ Each of these was learned from a shipped bug.
   nonexistent helper name once hid in a function body). Its docstring is its
   `!help function` entry (`formula.function_reference`: first line the call
   form, then what it does; a wrapper in the namespace sets `__wrapped__`).
+  Each documented call form must map onto the code's parameters by
+  position and count (#528, `formula.doc_form_problems`, refused at
+  import at the end of formula_index.py): a documented name that differs
+  from the code's (`eid` for `eid_t`, `dir` for `direction`) is rewritten
+  to it when a formula compiles (`formula.DOC_KEYWORDS`, `_DocKeywords`),
+  so the form `!help` shows works with keywords too; a name that is
+  another of the code's parameters at another place (the order differs),
+  a Python keyword, or more arguments than the code takes is refused. A
+  wrapper taking `*a, **k` that reads its own positional parameters
+  declares them (`formula._declared`: `__positional__`, `__keywords__`),
+  as the cone wrappers do; lint (`arity_specs` = `builtin_specs`) and Tab
+  read the same names (1512).
   A parameter that names a stored thing (`name`, `path`, `template`,
   `body`, ... : `formula_index._AMBIGUOUS_PARAMS`) is classified in
   `formula_index.NAME_ARGS` (its kind, or None); the import-time drift
@@ -986,6 +998,19 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
   bot runs (`vtt_commands._keyword_lines`, `mgr._kw_warned`, user call
   L124, 1483); formula writes, gives and spawns say nothing.
 
+**Hints** (#537, `formula.mistake_hints` / `_hinted`, applied where a
+formula compiles: `_prepare`, `eval_program`, a `!func` body): an error
+caused by a mistake formulas from other languages bring ends with a 💡
+naming the fix: `&&` / `||` / `!x`, `x++` / `x--`, `a ? b : c` and `=` in
+a condition (syntax errors), `null` / `undefined` / `nil` and a unit id
+written bare (unknown identifier; a unit of the match, else of any match
+of the command's server), `.length` and `hero.hp` (attribute access).
+String literals are blanked first (`_code_only`); no hint while formula
+text is hidden from the reader (a hint quotes the formula). A write to
+`.x` / `.y` and a changing function in `$()` name the fix in their own
+message. `!system lint` shows the same hints for stored formulas
+(1513-1514).
+
 **One namespace dict.** A formula runs with its namespace as globals AND
 locals (`exec(code, ns)`, `ns["__builtins__"] = {}`), so a lambda body
 resolves names (`__read`, action locals, a `!func`'s parameters) where its
@@ -1506,6 +1531,27 @@ hardcodes**.
   aren't identifiers (`orc-1`) are read with `entity['orc-1']`.
 - **`default_entity_vars`** (`!defvar`) fills MISSING vars at spawn, before
   vital validation; `!ent add` / template values win.
+- **Var schemas** (#192, 1518-1520): the system library `var_schemas`
+  (`!system schema list|set|remove <system> <var_path> <type>
+  [choices=] [min=] [max=]`; read live, never copied into a match, like
+  var_labels) says what a unit var holds when it exists: `number`, `int`
+  (5.0 stored as 5), `text` (choices), `bool`, `list`, `dict`, `unit`,
+  `any`; `min` / `max` a number or a var path read from the unit (or
+  from inside the value being written). Paths are dotted with `*` for one
+  segment, or `*.<key>` at any depth (`logic.SchemaSet`, `schema_check`).
+  Engine vars (VAR_NAME_RULES' names) and x / y / name / map take none.
+  `Match.schema_checked` holds a write to it per the rule
+  `var_schema_mode` (refuse default / warn / off): `Entity.write_var`
+  (after the store checks), `Entity.spawn` (not a revive: a schema added
+  since changes nothing), `apply_statblock` (transform),
+  `corpse_var_set`, and `_library_schema_check` for template / prefab
+  saves and imports (the channel's system; a `unit` schema takes any text
+  there). `Match.var_schema_set` compiles the chain's schemas once per
+  state of it (`mgr._schema_cache`, keyed by each layer's dict identity,
+  size and hides; None when there are none: a write costs a chain walk).
+  A schema edit's reply and `!system lint` name the values in play that
+  break one (`Match.schema_violations`, any mode). Team, match, map, zone
+  and tile data aren't covered (user call, for now).
 - **Clamps** (entity + system `default_clamps`, `!clamp` / `!gclamp`; a
   bound is a number or a var path wherever a clamp arrives, `ClampSpec`): hard
   always clamps; soft engages only when a write crosses from the legal side
@@ -5052,7 +5098,20 @@ and carried maps' handling; L71). Message and log conditionals nest
   under a team view offers only what that view's queries show: unit ids,
   their teams, actions, statuses and mount slots of visible units; the
   `!ent` forms that take a corpse (`_ENT_CORPSE_SUBS`) offer the corpses
-  the view sees and their vars (L56, 1236).
+  the view sees and their vars (L56, 1236). Inside a formula (#194,
+  `completion._formula_complete`, 1515-1516): an open quote whose usage
+  slot takes one (`_FORMULA_SLOTS`: formula / expr / expression / body /
+  condition, a watcher's effect, a `condition=` / `until=` / `tally=`
+  option, a formula rule's value; a macro body is command text) or an
+  unclosed `$(` anywhere completes the formula under the cursor: built-in
+  functions and `!func`s (`name(`; inside `$(` only those allowed there),
+  unit ids after `entity[` (`id].`, through the view), that unit's var
+  paths through the reader, match vars after `match.` (outside a team
+  view), keyword names inside a call's parentheses (`dir=`, the
+  documented names, #528), the names the slot's hook binds
+  (`formula.HOOK_BINDINGS`: `<when>` of a passive, `tile:` / `zone:` of a
+  hook, `watcher`, `status_tick`), a `!func`'s parameters. Nothing inside
+  a string literal. A candidate ending in `(` or `[` takes no space.
   The CLI gets all of it from readline where the terminal has one.
   Sprites come from `sprites/` and per-server `data/<server>/sprites/`
   (server-side only — there is NO in-chat upload, deliberately).
@@ -5297,12 +5356,19 @@ and carried maps' handling; L71). Message and log conditionals nest
   Deleting a system others inherit from is refused. A var-name rule renamed
   on a parent moves the units of every inheriting system's matches and
   renames their clamps / default vars (`_inheritors`); a child's own engine
-  formula equal to its parent's after a rename is dropped (753-756).
+  formula equal to its parent's after a rename is dropped (753-756). A
+  library entry renamed on a parent (`!system status|zone|tile|func|table|
+  macro|alias|selector rename`) is followed by every system inheriting
+  from it (#555, `MatchManager.follow_library_rename`, `_child_renames`,
+  1517): a hide of the old name hides the new one, the child's own
+  override moves to the new name, and a child already holding its own
+  entry under the new name keeps both (the reply says so); one `!system
+  undo` step with the rename.
 - **System libraries** (`SYSTEM_LIBRARIES`: aliases, tile templates, named
   selectors (#151),
   formula functions, status definitions, tables, macros, zone
-  definitions, watchers, plus `tag_vocabulary` and `var_labels`, read
-  live and never copied into a match):
+  definitions, watchers, plus `tag_vocabulary`, `var_labels` and
+  `var_schemas` (#192), read live and never copied into a match):
   `!system alias|tile|func|status|table|macro|zone <action> <system> ...` edit
   them with the grammar of `!alias` / `!tile def` / `!func` / `!status` /
   `!table` / `!macro` (action first, like alias), through the effective
@@ -7032,12 +7098,6 @@ rejected already. Update this section in the PR that resolves an item.
   on the nearest free cell with a ⚠️. Whether spawns should recreate the
   overlap is open.
 
-- **A child's hide after a parent rename:** a child system's hidden
-  inherited entry (`GameSystem.removed`, any library or merge rule) is
-  stored by name, so when the parent renames that entry (`!system status
-  rename`, `!system table|macro rename`) the hide keeps the old name and
-  hides nothing; the renamed entry shows through in the child. Known
-  limitation, left as is (user: note it); idea #555 proposes the fix.
 - **Modifier tags doing two jobs (#640)** (user: not sure yet, decide
   later): a modifier record's `tags` both gate it against the query's
   tags (a record with tags applies only to queries carrying a matching

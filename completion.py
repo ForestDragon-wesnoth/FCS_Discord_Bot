@@ -23,6 +23,7 @@ import shlex
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import logic
+import formula
 from vtt_commands import (registry, _usage_tokens, _split_top, _usage_tails,
                           _is_option_group, _is_variadic, _OPTION_WORD,
                           _SUB_ALIASES, _query_pov, _pov_hides, _MAP_LAYERS,
@@ -518,6 +519,13 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return sorted(mgr.systems if slot == "system" else mgr.matches)
     if slot == "rule":
         return sorted(logic.RULES_REGISTRY)
+    if slot == "var_path" and root == "system" and sub == "schema":
+        if binds.get(_LAST_LIT) == "set":
+            return []
+        s = mgr.systems.get(binds.get("system", ""))
+        return sorted(mgr.system_library(s, "var_schemas")) if s else []
+    if slot == "type" and root == "system" and sub == "schema":
+        return list(logic.VAR_SCHEMA_TYPES)
     if slot == "var_path" and root == "system" and sub == "labels":
         # `set` names any path; the removals one the system labels.
         if binds.get(_LAST_LIT) == "set":
@@ -898,16 +906,6 @@ def _complete(text: str, mgr, ctx) -> Tuple[int, List[str]]:
     body = stripped[1:]
     if body[:1].isspace():
         return len(text), []
-    words = _split_words(body)
-    if words is None:
-        return len(text), []
-    if body and not body[-1].isspace() and words:
-        word = words.pop()
-    else:
-        word = ""
-    start = len(text) - len(word)
-    if not words and start == lead:
-        start += 1                      # the `!` stays
     # Completion runs outside a command: read as the command would (the
     # caller's private-var reader, the workspace), so what a read hides
     # (a private container's actions under private_container_effects
@@ -921,12 +919,277 @@ def _complete(text: str, mgr, ctx) -> Tuple[int, List[str]]:
     t1 = logic.VAR_READER.set(reader)
     t2 = logic.CURRENT_WORKSPACE.set(mgr)
     try:
+        got = _formula_complete(text, body, mgr, ctx)
+    except Exception:
+        got = None
+    finally:
+        logic.CURRENT_WORKSPACE.reset(t2)
+        logic.VAR_READER.reset(t1)
+    if got is not None:
+        return got
+    words = _split_words(body)
+    if words is None:
+        return len(text), []
+    if body and not body[-1].isspace() and words:
+        word = words.pop()
+    else:
+        word = ""
+    start = len(text) - len(word)
+    if not words and start == lead:
+        start += 1                      # the `!` stays
+    t1 = logic.VAR_READER.set(reader)
+    t2 = logic.CURRENT_WORKSPACE.set(mgr)
+    try:
         cands = _command_candidates(words, word, mgr, ctx)
     finally:
         logic.CURRENT_WORKSPACE.reset(t2)
         logic.VAR_READER.reset(t1)
     low = word.lower()
     return start, [c for c in cands if c.lower().startswith(low)]
+
+
+# ---- formulas (#194) --------------------------------------------------------
+# Inside an open quote whose usage slot takes a formula (`!eval "...`,
+# a passive's, watcher's, hook's or tick's formula, a `condition=` /
+# `until=` / `tally=` option, a formula rule's value) and inside an
+# unclosed `$(` anywhere, Tab completes the formula under the cursor:
+# built-in functions and the match's `!func`s, unit ids after `entity[`,
+# that unit's vars after `entity[x].`, match vars after `match.`, keyword
+# names inside a call's parentheses, and the names the slot's hook binds.
+_FORMULA_SLOTS = frozenset({"formula", "expr", "expression", "body",
+                            "condition", "effect"})
+_FORMULA_OPTIONS = frozenset({"condition", "until", "tally"})
+_FORMULA_IDENT = re.compile(r"[A-Za-z_]\w*$")
+
+
+def _open_quote(body: str) -> Optional[int]:
+    """The index just past the quote `body` leaves open (shlex's posix
+    rules: `\` escapes outside single quotes), or None when none is."""
+    quote, i, start = None, 0, None
+    while i < len(body):
+        c = body[i]
+        if quote is None:
+            if c == "\\":
+                i += 2
+                continue
+            if c in "\"'":
+                quote, start = c, i + 1
+        elif c == quote:
+            quote = None
+        elif c == "\\" and quote == '"':
+            i += 2
+            continue
+        i += 1
+    return start if quote is not None else None
+
+
+def _dollar_open(word: str) -> Optional[int]:
+    """The index just past the last `$(` of `word` its parentheses leave
+    open, or None."""
+    depth_at: List[int] = []
+    i = 0
+    while i < len(word):
+        if word.startswith("$(", i):
+            depth_at.append(i + 2)
+            i += 2
+            continue
+        if word[i] == "(" and depth_at:
+            depth_at.append(-1)
+        elif word[i] == ")" and depth_at:
+            depth_at.pop()
+        i += 1
+    opens = [d for d in depth_at if d >= 0]
+    return opens[-1] if opens else None
+
+
+def _formula_slot(before: str, mgr, ctx) -> Optional[Tuple[str, Set[str],
+                                                            List[str]]]:
+    """Whether the quote opened after `before` (the command line up to it,
+    no `!`) is a formula: (mode, hook kinds, parameter names), or None."""
+    words = _split_words(before)
+    if not words:
+        return None
+    attached = "" if before[-1:].isspace() else words.pop()
+    if attached:
+        key = attached[:-1].lower() if attached.endswith("=") else ""
+        if key in _FORMULA_OPTIONS:
+            return "eval", set(), []
+        return None
+    root = words[0].lower()
+    m = _match(mgr, ctx)
+    if root not in registry._handlers and m is not None and root in m.aliases:
+        exp = _split_words(logic.entry_body(m.aliases[root])) or []
+        if exp:
+            words = exp + words[1:]
+            root = words[0].lower()
+    gram = _grammar(root)
+    if gram is None:
+        return None
+    args = [w for w in words[1:] if not _OPTION_WORD.match(w)]
+    if args:
+        canon = _SUB_ALIASES.get((root, args[0].lower()))
+        if canon:
+            args[0] = canon
+    sub = args[0].lower() if args else None
+    walk = _Walk(args)
+    walk.visit(gram, 0, {}, lambda i, b: None)
+    for node, binds in walk.expect:
+        if node[0] != "slot":
+            continue
+        slot = node[1]
+        if root == "system" and sub == "set" and slot == "value":
+            rule = binds.get("key", binds.get("rule", ""))
+            mode = ((logic.RULES_REGISTRY.get(rule) or {}).get("schema")
+                    or {}).get("formula")
+            if mode:
+                return ("eval" if mode == "expression" else "exec",
+                        set(), [])
+            continue
+        if slot not in _FORMULA_SLOTS:
+            continue
+        if slot == "body" and (root == "macro"
+                               or (root == "system" and sub == "macro")):
+            continue
+        if slot == "effect" and not (root == "watch" or (
+                root == "system" and sub == "watch")):
+            continue
+        hooks: Set[str] = set()
+        when = binds.get("when")
+        lit = binds.get(_LAST_LIT, "")
+        if root in ("watch",) or (root == "system" and sub == "watch"):
+            hooks.add("watcher")
+        elif (root == "status" and sub == "tick") or (
+                root == "system" and lit == "tick"):
+            hooks.add("status_tick")
+        elif when:
+            pre = ("tile:" if root == "tile" or (root == "system"
+                                                 and sub == "tile")
+                   else "zone:" if root == "zone" or (root == "system"
+                                                      and sub == "zone")
+                   else "")
+            hooks |= {pre + w for w in when.split(",") if w}
+        params = [p.split("=")[0] for p in
+                  (binds.get("params") or "").split(",") if p] \
+            if root == "func" or (root == "system" and sub == "func") else []
+        mode = "eval" if slot in ("condition", "expr", "expression") \
+            else "exec"
+        return mode, hooks, params
+    return None
+
+
+def _innermost_call(code: str) -> Optional[str]:
+    """The function whose parentheses `code` (strings blanked) ends
+    inside, or None."""
+    depth = 0
+    for i in range(len(code) - 1, -1, -1):
+        c = code[i]
+        if c in ")]}":
+            depth += 1
+        elif c in "([{":
+            if depth == 0:
+                if c != "(":
+                    return None
+                m_ = re.search(r"([A-Za-z_]\w*)\s*$", code[:i])
+                return m_.group(1) if m_ else None
+            depth -= 1
+    return None
+
+
+def _call_keywords(fname: str) -> List[str]:
+    """The keyword names a call of built-in `fname` takes: its documented
+    names and the code's own (no engine-internal ones)."""
+    spec = formula.builtin_specs().get(fname)
+    if spec is None:
+        return []
+    names = set(spec.keywords)
+    names |= set((formula.DOC_KEYWORDS or {}).get(fname, {}))
+    # The code's own spelling of a documented name (`eid_t`) stays out.
+    names -= set((formula.DOC_KEYWORDS or {}).get(fname, {}).values())
+    return sorted(n for n in names if not n.startswith("_")
+                  and n not in ("cover_default", "body", "body_rect"))
+
+
+def _formula_candidates(ftext: str, mgr, ctx, hooks: Set[str],
+                        params: List[str], safe_only: bool
+                        ) -> Tuple[int, List[str]]:
+    """(the length of the fragment being completed, candidates) for the
+    formula text `ftext` up to the cursor."""
+    code = formula._code_only(ftext)
+    if code.count("'") % 2 or code.count('"') % 2:
+        return 0, []                     # inside a string literal
+    m = _match(mgr, ctx)
+    mt = re.search(r"entity\[\s*([\w-]*)$", code)
+    if mt:
+        frag = mt.group(1)
+        return len(frag), [f"{i}]." for i in _entity_ids(mgr, ctx)
+                           if i.startswith(frag)]
+    mt = re.search(r"entity\[\s*['\"]?([\w-]+)['\"]?\s*\]\.([\w.]*)$", code)
+    if mt:
+        eid, frag = mt.group(1), mt.group(2)
+        if m is None or eid not in _entity_ids(mgr, ctx):
+            return len(frag), []
+        from vtt_commands import _var_reader
+        reader = _var_reader(ctx, mgr, mgr.active_by_channel.get(
+            getattr(ctx, "channel_key", None)))
+        tree = (m.reader_vars(m.entities[eid], None, reader)
+                if reader is not None else m.entities[eid].vars)
+        return len(frag), [p for p in _var_paths(tree, frag)
+                           if p.startswith(frag)]
+    mt = re.search(r"(?<![\w.\]])match\.([\w.]*)$", code)
+    if mt:
+        frag = mt.group(1)
+        if m is None or _view(m, ctx) is not None:
+            return len(frag), []
+        return len(frag), [p for p in _var_paths(m.vars, frag)
+                           if p.startswith(frag)]
+    mt = _FORMULA_IDENT.search(code)
+    frag = mt.group(0) if mt else ""
+    if frag and code[:len(code) - len(frag)].endswith("."):
+        return len(frag), []             # an attribute: nothing known
+    names: Set[str] = set()
+    funcs = set(formula.ARG_SAFE_FUNC_NAMES) if safe_only else (
+        set(formula._MATCH_FUNC_NAMES) | set(formula._ALLOWED_FUNCS))
+    if m is not None and not safe_only:
+        funcs |= set(m.formula_functions)
+    names |= {f"{f}(" for f in funcs}
+    names |= {"entity[", "match."} if not safe_only else {"entity["}
+    names |= set(formula._ENTITY_TOKEN_NAMES) | set(formula.ALWAYS_BOUND)
+    names |= {"true", "false", "none"} | set(params)
+    for kind in hooks:
+        names |= set(formula.hook_bindings(kind) or ())
+    call = _innermost_call(code[:len(code) - len(frag)])
+    if call and re.search(r"[(,]\s*$", code[:len(code) - len(frag)]):
+        names |= {f"{k}=" for k in _call_keywords(call)}
+    return len(frag), sorted(n for n in names if n.startswith(frag))
+
+
+def _formula_complete(text: str, body: str, mgr, ctx
+                      ) -> Optional[Tuple[int, List[str]]]:
+    """Formula completion for `text` (the line up to the cursor; `body`
+    is it after the `!`), or None when the cursor isn't in a formula."""
+    q = _open_quote(body)
+    if q is not None:
+        inside = body[q:]
+        d = _dollar_open(inside)
+        if d is not None:
+            n, cands = _formula_candidates(inside[d:], mgr, ctx, set(), [],
+                                           True)
+            return len(text) - n, cands
+        slot = _formula_slot(body[:q - 1], mgr, ctx)
+        if slot is None:
+            return None
+        mode, hooks, params = slot
+        n, cands = _formula_candidates(inside, mgr, ctx, hooks, params,
+                                       False)
+        return len(text) - n, cands
+    words = _split_words(body)
+    if not words or body[-1:].isspace():
+        return None
+    d = _dollar_open(words[-1])
+    if d is None:
+        return None
+    n, cands = _formula_candidates(words[-1][d:], mgr, ctx, set(), [], True)
+    return len(text) - n, cands
 
 
 def common_prefix(cands: Iterable[str]) -> str:
@@ -952,7 +1215,8 @@ def apply_completion(text: str, mgr, ctx) -> Tuple[str, List[str]]:
         return text, []
     if len(cands) == 1:
         c = cands[0]
-        return text[:start] + c + ("" if c.endswith((".", "=", ":")) else " "), []
+        return text[:start] + c + ("" if c.endswith((".", "=", ":", "(",
+                                                      "[")) else " "), []
     pre = common_prefix(cands)
     if len(pre) > len(word):
         return text[:start] + pre, []

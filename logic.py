@@ -2319,6 +2319,286 @@ ACTIONS_USED_MAX = 1000
 VAR_LABEL_MAX = 100
 
 
+# ---- var schemas (#192) -----------------------------------------------------
+# A system library `var_schemas` (path -> spec), read live like var_labels:
+# what a unit var holds when it exists. `path` is dotted, `*` standing for
+# one segment (`inventory.*.amount`), or `*.<key>` for that key at any depth
+# (the private_vars form). Checked on every unit / part / corpse var write,
+# on spawn and transform, and on template / prefab saves and imports, per
+# the var_schema_mode rule.
+VAR_SCHEMA_TYPES = ("number", "int", "text", "bool", "list", "dict", "unit",
+                    "any")
+VAR_SCHEMA_WORDS = {"number": "a number", "int": "a whole number",
+                    "text": "text", "bool": "true or false",
+                    "list": "a list", "dict": "a dict",
+                    "unit": "a unit's id", "any": "any value"}
+
+
+def var_schema_path_problem(path: Any) -> Optional[str]:
+    """Why `path` can't name a schema's vars, or None."""
+    if not isinstance(path, str) or not path.strip():
+        return "a schema needs a var path"
+    body = path[2:] if path.startswith("*.") else path
+    segs = body.split(".")
+    for seg in segs:
+        if not seg:
+            return f"`{path}` has an empty segment"
+        if seg != "*" and not re.fullmatch(r"[\w-]+", seg):
+            return f"`{seg}` (in `{path}`) isn't a var name or `*`"
+        if seg.startswith("__"):
+            return f"`{path}` names an engine key (`__`)"
+    if not path.startswith("*.") and segs[0] in RESERVED_VAR_PATHS:
+        return (f"`{segs[0]}` is the unit's {reserved_path_meaning(segs[0])},"
+                f" not a var")
+    return None
+
+
+def _schema_bound(word: str, what: str) -> Any:
+    """A schema bound: a number, or a var path read from the unit."""
+    try:
+        v = float(word)
+    except ValueError:
+        if var_schema_path_problem(word) or "*" in word:
+            raise VTTError(f"{what}= takes a number or a var path, got "
+                           f"`{word}`.")
+        return word
+    if not math.isfinite(v):
+        raise VTTError(f"{what}= takes a finite number, got `{word}`.")
+    return int(v) if v.is_integer() else v
+
+
+def parse_var_schema(words: Iterable[str]) -> Dict[str, Any]:
+    """A schema spec from its words: `<type> [choices=a,b] [min=<n|path>]
+    [max=<n|path>]`."""
+    words = [str(w) for w in words]
+    if not words or words[0].lower() not in VAR_SCHEMA_TYPES:
+        raise VTTError("A schema starts with its type: "
+                       + ", ".join(f"`{t}`" for t in VAR_SCHEMA_TYPES) + ".")
+    spec: Dict[str, Any] = {"type": words[0].lower()}
+    for w in words[1:]:
+        key, eq, val = w.partition("=")
+        key = key.lower()
+        if not eq or not val:
+            raise VTTError(f"`{w}`: a schema option is `choices=a,b`, "
+                           f"`min=<n>` or `max=<n>`.")
+        if key == "choices":
+            if spec["type"] != "text":
+                raise VTTError("choices= is for a `text` schema.")
+            spec["choices"] = [c for c in val.split(",") if c]
+        elif key in ("min", "max"):
+            if spec["type"] not in ("number", "int"):
+                raise VTTError(f"{key}= is for a `number` or `int` schema.")
+            spec[key] = _schema_bound(val, key)
+        else:
+            raise VTTError(f"`{key}=` isn't a schema option (choices=, min=,"
+                           f" max=).")
+    return checked_var_schema(spec)
+
+
+def checked_var_schema(spec: Any) -> Dict[str, Any]:
+    """A stored schema spec, checked (loads and imports)."""
+    if not isinstance(spec, dict) or spec.get("type") not in VAR_SCHEMA_TYPES:
+        raise VTTError("a schema is {type, choices, min, max} with a type of "
+                       + ", ".join(VAR_SCHEMA_TYPES) + ".")
+    out: Dict[str, Any] = {"type": spec["type"]}
+    if "choices" in spec:
+        ch = spec["choices"]
+        if out["type"] != "text" or not isinstance(ch, list) or not ch \
+                or not all(isinstance(c, str) for c in ch):
+            raise VTTError("choices is a list of text, on a `text` schema.")
+        out["choices"] = list(ch)
+    for key in ("min", "max"):
+        if key in spec and spec[key] is not None:
+            if out["type"] not in ("number", "int"):
+                raise VTTError(f"{key} is for a `number` or `int` schema.")
+            b = spec[key]
+            if isinstance(b, bool) or not isinstance(b, (int, float, str)):
+                raise VTTError(f"{key} is a number or a var path.")
+            out[key] = _schema_bound(str(b), key) if isinstance(b, str) \
+                else b
+    if isinstance(out.get("min"), (int, float)) \
+            and isinstance(out.get("max"), (int, float)) \
+            and out["min"] > out["max"]:
+        raise VTTError("min is above max.")
+    return out
+
+
+def var_schema_text(spec: Dict[str, Any]) -> str:
+    """A schema as its words (`int min=0 max=max_hp`)."""
+    bits = [str(spec.get("type"))]
+    if spec.get("choices"):
+        bits.append("choices=" + ",".join(spec["choices"]))
+    for key in ("min", "max"):
+        if key in spec:
+            bits.append(f"{key}={spec[key]}")
+    return " ".join(bits)
+
+
+def _schema_regex(path: str) -> "re.Pattern[str]":
+    body, lead = (path[2:], r"(?:[^.]+\.)*") if path.startswith("*.") \
+        else (path, "")
+    return re.compile(lead + r"\.".join(
+        r"[^.]+" if seg == "*" else re.escape(seg) for seg in body.split(".")))
+
+
+class SchemaSet:
+    """A system chain's var schemas, compiled: (path, pattern, spec)."""
+    __slots__ = ("items",)
+
+    def __init__(self, lib: Dict[str, Dict[str, Any]]) -> None:
+        self.items: List[Tuple[str, Any, Dict[str, Any], List[str]]] = []
+        for path in sorted(lib):
+            spec = lib[path]
+            if not isinstance(spec, dict):
+                continue
+            segs = None if path.startswith("*.") else path.split(".")
+            self.items.append((path, _schema_regex(path), spec, segs))
+
+    def relevant(self, path: str) -> list:
+        """The schemas that can name `path` or a path under it."""
+        out = []
+        parts = path.split(".") if path else []
+        for item in self.items:
+            segs = item[3]
+            if segs is None:
+                out.append(item)
+                continue
+            if len(parts) > len(segs):
+                continue
+            if all(a == "*" or a == b for a, b in zip(segs, parts)):
+                out.append(item)
+        return out
+
+
+def _schema_bound_value(bound: Any, path: str, value: Any,
+                        unit_vars: Any) -> Optional[float]:
+    """A bound's number: itself, or the var it names (read inside the value
+    being written when it lies under `path`, else in the unit's vars)."""
+    if isinstance(bound, (int, float)):
+        return bound
+    node: Any
+    rest: Optional[str] = None
+    if path and (bound == path or bound.startswith(path + ".")):
+        node, rest = value, bound[len(path) + 1:]
+    elif not path:
+        node, rest = value, bound
+    else:
+        node, rest = unit_vars, bound
+    for seg in (rest.split(".") if rest else []):
+        node = node.get(seg) if isinstance(node, dict) else None
+    if isinstance(node, bool) or not isinstance(node, (int, float)):
+        return None
+    return node
+
+
+def _schema_fits(spec: Dict[str, Any], v: Any, path: str, value: Any,
+                 unit_vars: Any, known_unit: Optional[Callable[[str], bool]]
+                 ) -> Tuple[Any, Optional[str]]:
+    """(the value as stored, why it breaks `spec` or None)."""
+    t = spec.get("type")
+    if t == "any":
+        return v, None
+    if t in ("number", "int"):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not math.isfinite(v):
+            return v, VAR_SCHEMA_WORDS[t]
+        if t == "int":
+            if float(v) != int(v):
+                return v, VAR_SCHEMA_WORDS[t]
+            v = int(v)
+        for key, cmp in (("min", lambda a, b: a < b),
+                         ("max", lambda a, b: a > b)):
+            if key in spec:
+                b = _schema_bound_value(spec[key], path, value, unit_vars)
+                if b is not None and cmp(v, b):
+                    return v, (f"{VAR_SCHEMA_WORDS[t]} "
+                               f"{'at least' if key == 'min' else 'at most'} "
+                               f"{b}" + (f" (`{spec[key]}`)"
+                                         if isinstance(spec[key], str)
+                                         else ""))
+        return v, None
+    if t == "text":
+        if not isinstance(v, str):
+            return v, "text"
+        ch = spec.get("choices")
+        if ch and v not in ch:
+            return v, "one of " + ", ".join(f"`{c}`" for c in ch)
+        return v, None
+    if t == "bool":
+        return v, None if isinstance(v, bool) else VAR_SCHEMA_WORDS[t]
+    if t == "list":
+        return v, None if isinstance(v, list) else VAR_SCHEMA_WORDS[t]
+    if t == "dict":
+        return v, None if isinstance(v, dict) else VAR_SCHEMA_WORDS[t]
+    if t == "unit":
+        if isinstance(v, str) and (known_unit is None or known_unit(v)):
+            return v, None
+        return v, VAR_SCHEMA_WORDS[t]
+    return v, None
+
+
+def schema_check(schemas: SchemaSet, path: str, value: Any, unit_vars: Any,
+                 known_unit: Optional[Callable[[str], bool]] = None,
+                 coerce: bool = True) -> Tuple[Any, List[Tuple[Any, ...]]]:
+    """(the value as stored, [(path, what it must be, the schema's path,
+    the value found)]) for writing `value`
+    at `path` ("" = the whole vars): every node at or under `path` that a
+    schema names, checked against it (an `int` schema stores 5.0 as 5)."""
+    items = schemas.relevant(path)
+    problems: List[Tuple[Any, ...]] = []
+    if not items:
+        return value, problems
+    budget = [STORE_SIZE_LIMIT]
+
+    def walk(at: str, v: Any) -> Any:
+        budget[0] -= 1
+        if budget[0] < 0:
+            return v
+        for sp, rx, spec, _s in items:
+            if at and rx.fullmatch(at):
+                nv, why = _schema_fits(spec, v, path, value, unit_vars,
+                                       known_unit)
+                if why:
+                    problems.append((at, why, sp, v))
+                elif coerce:
+                    v = nv
+        if isinstance(v, dict):
+            for k in list(v):
+                if not str(k).startswith("__"):
+                    v[k] = walk(f"{at}.{k}" if at else str(k), v[k])
+        elif isinstance(v, list):
+            for i in range(len(v)):
+                v[i] = walk(f"{at}.{i}" if at else str(i), v[i])
+        return v
+
+    out = walk(path, value)
+    return out, problems
+
+
+def _loaded_schemas(raw: Any) -> Dict[str, Dict[str, Any]]:
+    """A saved system's var schemas, each checked (a broken one dropped
+    with a console note)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for path, spec in (raw or {}).items() if isinstance(raw, dict) else ():
+        try:
+            if var_schema_path_problem(path):
+                raise VTTError(var_schema_path_problem(path))
+            out[str(path)] = checked_var_schema(spec)
+        except VTTError as ex:
+            print(f"⚠️ dropped var schema `{path}`: {ex}")
+    return out
+
+
+def schema_problem_text(owner: str, problem: Tuple[Any, ...]) -> str:
+    """One schema problem as a sentence."""
+    at, why, sp, v = problem
+    shown = json.dumps(v) if not isinstance(v, str) else repr(v)
+    if len(shown) > 60:
+        shown = shown[:57] + "..."
+    return (f"{owner}.{at} must be {why} (var schema `{sp}`), got "
+            f"{shown}")
+
+
 def var_label_problem(path: Any, label: Any) -> Optional[str]:
     """Why `path` -> `label` can't be a var label, or None: the path is a
     dotted var path (no empty segment, no `__` segment: engine keys never
@@ -2902,6 +3182,25 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "size_total_mode), derived, refused to direct writes; var hooks "
             "fire when it changes."
         ),
+    },
+    "var_schema_mode": {
+        "default": "refuse",
+        "schema": {"type": "enum", "choices": ["off", "warn", "refuse"]},
+        "desc": (
+            "What the system's var schemas (`!system schema`: a var path -> "
+            "what the var holds when it exists, a type with choices or "
+            "bounds) do with a value that breaks one, written to a unit's, "
+            "a body part's or a corpse's vars (by a command, a formula, a "
+            "spawn, a summon, a transform) or held by a template or prefab "
+            "being saved or imported. `refuse`: the write fails (a formula "
+            "error inside a formula, ❌ for a command). `warn`: the value is "
+            "stored, and the command ends with a ⚠️ naming it. `off`: "
+            "schemas are only read by `!system lint`. A missing var is "
+            "always fine; an `int` schema stores 5.0 as 5 in every mode but "
+            "off. Engine vars (hp, team, footprint, ...) take no schema: the "
+            "engine types them already. A schema added over existing data "
+            "changes nothing; its reply and `!system lint` name the units "
+            "whose values break it."),
     },
     "tag_vocabulary_mode": {
         "default": "off",
@@ -13422,7 +13721,8 @@ SYSTEM_LIBRARIES: Tuple[str, ...] = ("aliases", "tile_templates",
                                      "macros", "zone_definitions",
                                      "tag_vocabulary", "watchers",
                                      "var_labels", "damage_steps",
-                                     "healing_steps", "selectors")
+                                     "healing_steps", "selectors",
+                                     "var_schemas")
 
 # Bot-owner limits that aren't gamerules (a gamerule belongs to a system, so
 # it can't bound the system chain itself). Set with `!owner ceiling <key>
@@ -13794,6 +14094,10 @@ class GameSystem:
     # place of the key, under var_labels_enabled. Read live from the system
     # (never copied into a match), like tag_vocabulary.
     var_labels: Dict[str, str] = field(default_factory=dict)
+    # Var schemas (`!system schema`, #192): a var path -> the spec of what
+    # the var holds (parse_var_schema). Read live from the system (never
+    # copied into a match), like var_labels.
+    var_schemas: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # The damage pipeline's steps (#25, `!system damage` / `!system heal`):
     # step name -> a damage.normalize_step dict, ordered by its `order`
     # field. Copied into a new match like the other libraries.
@@ -13872,6 +14176,9 @@ class GameSystem:
                          for n, w in sorted(self.watchers.items())},
             "var_labels": {k: str(v)
                            for k, v in sorted(self.var_labels.items())},
+            **({"var_schemas": {k: copy.deepcopy(v) for k, v
+                                in sorted(self.var_schemas.items())}}
+               if self.var_schemas else {}),
             **({"damage_steps": {n: copy.deepcopy(v) for n, v
                                  in sorted(self.damage_steps.items())}}
                if self.damage_steps else {}),
@@ -13981,6 +14288,7 @@ class GameSystem:
             var_labels={k: v for k, v in (d.get("var_labels") or {}).items()
                         if isinstance(k, str) and isinstance(v, str)
                         and var_label_problem(k, v) is None},
+            var_schemas=_loaded_schemas(d.get("var_schemas")),
             damage_steps=_loaded_steps(d.get("damage_steps"), "damage"),
             healing_steps=_loaded_steps(d.get("healing_steps"), "healing"),
             parent=parent if isinstance(parent, str) and parent else None,
@@ -14513,6 +14821,11 @@ class Entity:
              match.rules.get("turnorder_var", "initiative")),
             f"`{self.id}`", match.rules.get("team_var", "team"),
             match.rules.get("tags_var", "tags"))
+        # #192: the system's var schemas (a revive restores the unit as it
+        # was: a schema added since changes nothing).
+        if not REVIVING.get():
+            self.vars = match.schema_checked(f"`{self.id}`", self.vars, "",
+                                             self.vars)
         # A size number arrives checked (a category name converted, #242).
         num_v = match.size_names()[0]
         if match.sizes_on() and num_v in self.vars:
@@ -15221,6 +15534,9 @@ class Entity:
                 self._match.formula_functions.keys())
             if bad:
                 raise VTTError(f"Writing '{path}' on `{self.id}`: {bad}")
+            # #192: the system's var schemas.
+            value = self._match.schema_checked(
+                f"`{self.id}`", self.vars, path, value, about=self.id)
             # #483 / #484: engine-shaped data the engine can't use.
             if self._match.rules.get("data_warnings", True):
                 self._match.surface_log(
@@ -36880,6 +37196,96 @@ class Match:
             text = new
         return self._MSG_FMT_RE.sub(sub, text)
 
+    def var_schema_set(self) -> Optional["SchemaSet"]:
+        """#192: this match's system's var schemas (read live through the
+        command's workspace), compiled once per state of the system chain;
+        None when there are none or var_schema_mode is off."""
+        if str(self.rules.get("var_schema_mode", "refuse")) == "off":
+            return None
+        mgr = CURRENT_WORKSPACE.get()
+        systems = getattr(mgr, "systems", None)
+        s = systems.get(self.system_name) if systems else None
+        if s is None:
+            return None
+        chain = mgr.system_chain(s)
+        if not any(x.var_schemas for x in chain):
+            return None
+        fp = tuple((id(x), id(x.var_schemas), len(x.var_schemas),
+                    tuple(x.removed.get("var_schemas", ()))) for x in chain)
+        cache = getattr(mgr, "_schema_cache", None)
+        if cache is None:
+            cache = {}
+            try:
+                mgr._schema_cache = cache
+            except Exception:
+                pass
+        hit = cache.get(s.name)
+        if hit is not None and hit[0] == fp:
+            return hit[1]
+        compiled = SchemaSet(mgr.system_library(s, "var_schemas"))
+        cache[s.name] = (fp, compiled)
+        return compiled
+
+    def _schema_unit_known(self, v: str) -> bool:
+        return v in self.entities or self.find_corpse(v) is not None
+
+    def schema_checked(self, owner: str, unit_vars: Any, path: str,
+                       value: Any, about: Optional[str] = None) -> Any:
+        """`value` written at `path` of `owner`'s vars held to the var
+        schemas (#192): returned as stored (an `int` schema's 5.0 as 5);
+        under var_schema_mode refuse a value that breaks one raises
+        VTTError, under warn it is stored with a ⚠️ (once per path per
+        command)."""
+        schemas = self.var_schema_set()
+        if schemas is None:
+            return value
+        value, problems = schema_check(schemas, path, value, unit_vars,
+                                       self._schema_unit_known)
+        if not problems:
+            return value
+        if str(self.rules.get("var_schema_mode", "refuse")) == "refuse":
+            raise VTTError(schema_problem_text(owner, problems[0]) + ".")
+        lines = []
+        for pr in problems:
+            if warn_once(("var_schema", owner, pr[0])):
+                lines.append("⚠️ " + schema_problem_text(owner, pr)
+                             + " (stored: var_schema_mode warn).")
+        if lines:
+            tag = self.unit_tag(about) if about else ""
+            self.surface_log([tag + ln for ln in lines])
+        return value
+
+    def schema_violations(self) -> List[str]:
+        """#192: every unit's, part's and corpse's var that breaks a var
+        schema of this match's system (whatever var_schema_mode says), as
+        sentences (`!system lint`, a schema edit's reply)."""
+        mgr = CURRENT_WORKSPACE.get()
+        systems = getattr(mgr, "systems", None)
+        s = systems.get(self.system_name) if systems else None
+        if s is None:
+            return []
+        lib = mgr.system_library(s, "var_schemas")
+        if not lib:
+            return []
+        schemas = SchemaSet(lib)
+        out: List[str] = []
+        for eid in sorted(self.entities):
+            e = self.entities[eid]
+            _v, probs = schema_check(schemas, "", copy.deepcopy(e.vars),
+                                     e.vars, self._schema_unit_known,
+                                     coerce=False)
+            out += [schema_problem_text(f"`{eid}`", pr) for pr in probs]
+        for _mp, _x, _y, cid, c in self.every_corpse():
+            cv = (c.get("entity") or {}).get("vars") \
+                if isinstance(c, dict) else None
+            if isinstance(cv, dict):
+                _v, probs = schema_check(schemas, "", copy.deepcopy(cv), cv,
+                                         self._schema_unit_known,
+                                         coerce=False)
+                out += [schema_problem_text(f"corpse `{cid}`", pr)
+                        for pr in probs]
+        return out
+
     def unit_tag(self, eid: str) -> str:
         """The UNIT_LINE_TAG prefix for unit `eid` where it stands now ("" for
         a unit that isn't in the match)."""
@@ -37683,7 +38089,8 @@ class Match:
                 nxt = node[k] = {}
             node = nxt
         old = node.get(keys[-1])
-        node[keys[-1]] = _own_value(value)
+        node[keys[-1]] = self.schema_checked(
+            f"corpse `{cid}`", cur, path, _own_value(value))
         self._track_corpse_write(corpse, cur, path, False)
         self._store_corpse_vars(cid, mp, corpse, cur)
         return old
@@ -38536,6 +38943,8 @@ class Match:
         new_vars = checked_unit_vars(new_vars, (hp_var, max_hp_var, turnorder_var),
                                      "transform", self.rules.get("team_var", "team"),
                                      self.rules.get("tags_var", "tags"))
+        new_vars = self.schema_checked(f"`{e.id}` (transform)", new_vars, "",
+                                       new_vars, about=e.id)
         if hp_var not in new_vars:
             raise VTTError(f"transform: the new form has no `{hp_var}`.")
         # The new body must fit where the unit stands (its own parts, which
@@ -45908,6 +46317,39 @@ class MatchManager:
             s.removed[kind] = gone
         else:
             s.removed.pop(kind, None)
+
+    def follow_library_rename(self, s: "GameSystem", kind: str, old: str,
+                              new: str) -> List[str]:
+        """#555: after `s` renamed entry `old` of library `kind` to `new`,
+        every system inheriting from `s` follows: a hide of `old` becomes a
+        hide of `new`, and its own entry `old` (its override of the
+        inherited one) becomes its own `new`, unless it already holds an
+        own `new`: then both stay. Returns a line per system changed."""
+        notes: List[str] = []
+        for x in sorted(self.systems.values(), key=lambda g: g.name):
+            if x is s or s not in self.system_chain(x)[:-1]:
+                continue
+            gone = list(x.removed.get(kind) or ())
+            if old in gone:
+                gone = sorted(set(n for n in gone if n != old) | {new})
+                x.removed[kind] = gone
+                notes.append(f"`{x.name}` hid `{old}`; it hides `{new}` now.")
+            own = getattr(x, kind, None)
+            if isinstance(own, dict) and old in own:
+                if new in own:
+                    notes.append(
+                        f"`{x.name}` has its own `{old}` and its own "
+                        f"`{new}`: both stay (its `{new}` replaces the "
+                        f"renamed entry there; `!system unset {x.name} "
+                        f"{kind}:{old}` drops the old one).")
+                    continue
+                entry = own.pop(old)
+                if isinstance(entry, dict) and entry.get("name") == old:
+                    entry["name"] = new
+                own[new] = entry
+                notes.append(f"`{x.name}`'s own `{old}` is its own `{new}` "
+                             f"now.")
+        return notes
 
     def system_unset(self, s: "GameSystem", key: str,
                      entry: Optional[str] = None) -> bool:

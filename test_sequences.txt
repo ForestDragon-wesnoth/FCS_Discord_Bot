@@ -60112,3 +60112,433 @@ refused a delete naming the users. A description shows in the list. A
 system holds selectors of its own (`!system selector`), copied into a
 new match, synced into a live one (`diff` first) and promoted from one;
 a restart keeps them.
+
+
+SCENARIO 1512 — Documented keywords work in calls (#528): a keyword a function's `!help function` form names compiles to the code's parameter, a cell given by keyword fills its pair, and lint reads the same names
+----------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+!match new dk Dk 10 8
+!match use dk
+!ent add hero Hero 10 2 2 5
+!ent add ogre Ogre 30 6 5 3 footprint_w=2 footprint_h=2
+!eval "clamp(value=12, lo=0, hi=10)"
+?? = `10`
+!eval "cell_toward(1, 1, dir='right', n=2)"
+?? = `[3, 1]`
+!eval "atb_rate(eid='hero')"
+?? = `5`
+!eval "len(value=[1, 2, 3])"
+?? = `3`
+!eval "move_entity(eid='ogre', coord=[3, 4])"
+!assert "entity[ogre].x == 3 and entity[ogre].y == 4 and occupies('ogre', 4, 5)"
+!eval "face_toward(eid='hero', x=8, y=2)"
+!assert "facing_of('hero') == 'right'"
+!eval "nearest_cell(eid='ogre', coord=[1, 1])"
+?? = `[3, 4]`
+!eval "cell_behind(target='ogre', origin='hero')"
+?? = `[5, 6]`
+!eval "cells_in_cone(2, 2, 'right', 2, caster='hero')"
+?? [3, 2]
+!eval "entities_in_cells([[3, 4], [4, 5]], of='hero')"
+?? = `['ogre']`
+!eval "atb_rate(unit='hero')"
+?? unexpected keyword argument 'unit'
+!func def push_me u "move_entity(eid=u, x=1, y=8)"
+!passive add hero p1 on_turn_start "status_has_tag(eid=self, name='burn', filter='fire')"
+!system lint default
+?? all clean
+!passive add hero p2 on_turn_start "atb_rate(unit=self)"
+!system lint default
+?? `atb_rate` takes no keyword `unit=`
+!help function cell_behind
+?? cell_behind(target, origin)
+Expected: A keyword the documented call form names works:
+`clamp(value=...)`, `cell_toward(dir=...)`, `atb_rate(eid=...)`,
+`len(value=...)`, `cell_behind(target=..., origin=...)`. `move_entity(eid=
+'ogre', coord=[3, 4])` moves the 2×2 ogre (its anchor to (3,4), its body
+covering (4,5)): the documented `coord` compiles to the code's `x`, and a
+cell given by keyword fills x and y. `face_toward(x=, y=)` and
+`nearest_cell(coord=)` map onto the code's polymorphic `a` / `b`. The cone
+takes `caster=` (its wrapper's own keyword), `entities_in_cells` its
+documented `of=` before `tag=`. A keyword no form names still fails. Lint
+reads the same names: a passive and a `!func` calling with documented
+keywords are clean, `atb_rate(unit=self)` is named. `cell_behind`'s form
+now reads `origin` (it documented `from`, which no keyword argument can
+take; the import-time guard refuses such a form).
+
+
+SCENARIO 1513 — Hints for common formula mistakes (#537): `&&` / `||` / `!x`, `x++` / `x--`, `a ? b : c`, `=` in a condition, `null` / `undefined` / `nil`, `.length`, a unit id written bare, a write to `.x`, a changing function in `$()`
+----------------------------------------------------------------------
+HARNESS-ALLOWS-SYNTAX-ERRORS
+!match new hn Hn 10 8
+!match use hn
+!ent add hero Hero 10 2 2 5
+!ent add ogre Ogre 30 6 5 3 footprint_w=2 footprint_h=2
+!eval "entity[hero].hp > 0 && entity[ogre].hp > 0"
+?? 💡 Write `and` for `&&`.
+!eval "entity[hero].hp > 0 || false"
+?? 💡 Write `or` for `||`.
+!eval "!status_has('hero', 'burn')"
+?? 💡 Write `not x` for `!x`.
+!eval "n = 1\nn++\nn"
+?? 💡 Write `n += 1` for `n++`.
+!eval "n = 3\nn--\nn"
+?? 💡 Write `n -= 1` for `n--`.
+!eval "entity[hero].hp > 5 ? 1 : 2"
+?? 💡 Write `b if a else c` for `a ? b : c`.
+!passive add hero p1 on_turn_start condition="entity[self].hp = 3" "say('a')"
+?? 💡 A condition compares with `==`; `=` stores a value.
+!eval "x = null\nx"
+?? 💡 Write `none` for `null`.
+!eval "undefined"
+?? 💡 Write `none` for `undefined`.
+!eval "nil == none"
+?? 💡 Write `none` for `nil`.
+!eval "l = [1, 2]\nl.length"
+?? 💡 Write `len(x)` for `x.length`.
+!eval "distance(hero, ogre)"
+?? 💡 `hero` is a unit: write it in quotes (`'hero'`)
+!eval "ogre.hp + 1"
+?? 💡 `ogre.<var>` is written `entity[ogre].<var>`.
+!eval "entity[ogre].x = 3"
+?? 💡 Move a unit with `move_entity(<id>, x, y)` in a formula
+!ent hp hero $(kill('ogre'))
+?? 💡 To change the game, run it with `!eval`, or from an action's body.
+!assert "is_alive('ogre') and entity[ogre].x == 6"
+!eval "say('a && b ? c : d')"
+?? a && b ? c : d
+!eval "entity[hero].hp >= 3 and entity[hero].hp != 2"
+?! 💡
+!func def g a "a && true"
+?? 💡 Write `and` for `&&`.
+Expected: Each mistake a formula from another language brings gets a
+💡 line after the error naming the fix: `and` / `or` / `not x` for `&&` /
+`||` / `!x`, `n += 1` for `n++`, `b if a else c` for `a ? b : c`, `==` in
+a condition (a passive's `condition=`), `none` for `null` / `undefined` /
+`nil`, `len(x)` for `x.length`. A unit id written bare reads as a unit
+(`hero` in quotes, or `ogre.hp` as `entity[ogre].hp`). A write to `.x`
+names `move_entity`, a changing function in a `$()` argument `!eval`.
+Text inside a string literal is no mistake (`say('a && b ? c : d')`
+runs), nor are `>=` / `!=`; a `!func` body is hinted too.
+
+
+SCENARIO 1514 — Hints in `!system lint`, and none while formula text is hidden (#537)
+----------------------------------------------------------------------
+HARNESS-ALLOWS-SYNTAX-ERRORS
+!match new hl Hl 10 8
+!match use hl
+!ent add hero Hero 10 2 2 5
+!ent add ogre Ogre 30 6 5 3 footprint_w=2 footprint_h=2
+!ent set_var ogre actions.smash.target entity
+!ent set_var ogre actions.smash.body "if entity[target].hp > 0 && true:\n    deal_damage(target, 3)"
+!ent set_var ogre actions.taunt.target none
+!ent set_var ogre actions.taunt.body "x = hero.hp"
+!system lint default
+?? `ogre` action `actions.smash`: Syntax error: invalid syntax (line 1: `if entity[target].hp > 0 && true:`) 💡 Write `and` for `&&`.
+?? `ogre` action `actions.taunt`: Unknown identifier 'hero'. Did you mean: 'other'? 💡 `hero.<var>` is written `entity[hero].<var>`.
+!as player pip
+!ent info $(1 && 2)
+?? 💡 Write `and` for `&&`.
+!find where:"1 && 2"
+?? 💡 Write `and` for `&&`.
+!as host
+!system set default formula_text_visibility host
+!as player pip
+!ent info $(1 && 2)
+?? invalid syntax
+?! 💡
+!as host
+!ent info $(1 && 2)
+?? 💡 Write `and` for `&&`.
+Expected: `!system lint` validates the ogre's two stored action bodies and
+its findings carry the same hints as a typed formula's error. A player's
+`$()` argument and `where:` formula get the hint. Under
+`formula_text_visibility host` a player's error has no hint (a hint
+quotes the formula, and while formula text is hidden from the reader no
+formula's text is quoted); the host's does.
+
+
+SCENARIO 1515 — Tab completes formulas (#194): functions and `!func`s, unit ids after `entity[`, a unit's vars, match vars, documented keyword names, the names a hook binds, a formula rule's value
+----------------------------------------------------------------------
+!match new tb Tb 10 8
+!match use tb
+!ent add hero Hero 10 2 2 5
+!ent add ogre Ogre 30 6 5 3 footprint_w=2 footprint_h=2
+!ent set_var hero stats.str 5
+!ent set_var hero stats.dex 3
+!match var set round_goal 4
+!func def heal_up u,n=2 "entity[u].hp + n"
+?tab "!eval "entity[og"
+?? → '!eval "entity[ogre].'
+?tab "!eval "entity[hero].st"
+?? → '!eval "entity[hero].stats.'
+?tab "!eval "entity[hero].stats.d"
+?? candidates: stats.dex
+?tab "!eval "match.rou"
+?? candidates: round_goal
+?tab "!eval "heal_"
+?? → '!eval "heal_up('
+?tab "!eval "cell_toward(1, 1, di"
+?? dir=
+?? direction_to(
+?tab "!eval "move_entity(ogre, co"
+?? coord=
+?tab "!passive add hero p1 on_kill "say(vic"
+?? candidates: victim
+?tab "!passive add hero p1 on_turn_start "say(vic"
+?? candidates: (none)
+?tab "!watch add w1 "entity[ogre].hp < 5" "say(watcher_n"
+?? candidates: watcher_name
+?tab "!tile hook add 1 1 on_enter "say(tile_"
+?? tile_x
+?tab "!status tick burn "status_na"
+?? status_name
+?tab "!func def g a,bb "a + b"
+?? bb
+?tab "!passive add hero p2 on_turn_start condition="entity[self].hp < 3 and is_al"
+?? candidates: is_alive(
+?tab "!system set default death_condition "is_al"
+?? candidates: is_alive(
+?tab "!eval "say('entity[h"
+?? candidates: (none)
+?tab "!macro set m "ent h"
+?? candidates: (none)
+Expected: Inside an open quote whose slot takes a formula, Tab completes
+the formula under the cursor: unit ids after `entity[` (ending `].`),
+the unit's var paths one segment at a time, match vars after `match.`,
+built-in functions and the match's `!func`s (ending `(`), keyword names
+inside a call's parentheses (`dir=` and `coord=`, the documented names,
+#528), the names the slot's hook binds (`victim` under on_kill only;
+`watcher_name` in a watcher; `tile_x` in a tile hook; `status_name` in
+a status tick), a `!func`'s parameters, a `condition=` option, a formula
+rule's value. Nothing inside a string literal, nor in a macro body
+(command text).
+
+
+SCENARIO 1516 — Tab in a formula reads as the channel's view (#194): `$()` offers read-only functions, a fogged unit isn't offered, private vars aren't
+----------------------------------------------------------------------
+!match new tv Tv 12 8
+!match use tv
+!ent add hero Hero 10 2 2 5 team=red fog_vision_radius=3
+!ent add ogre Ogre 30 10 6 3 team=blue footprint_w=2 footprint_h=2
+!ent set_var hero secret.code 7
+!ent set_var hero stats.str 5
+!system set default private_vars secret
+?tab "!ent hp hero $(kil"
+?? candidates: (none)
+?tab "!ent hp hero $(entity[og"
+?? candidates: ogre].
+?tab "!ent hp hero $(lowest_v"
+?? candidates: lowest_var(
+!match fog on
+!match bind pov=red
+?tab "!eval "entity[o"
+?? candidates: (none)
+?tab "!eval "entity[h"
+?? candidates: hero].
+!as player pip
+?tab "!eval "entity[hero]."
+?? stats.
+?! secret
+Expected: Inside `$(` only functions allowed there (read-only) are
+offered: `kil` offers nothing, `lowest_v` offers `lowest_var(`. With fog
+on and the channel bound to red's view, the blue ogre (out of sight) isn't
+offered after `entity[`, the red hero is. A player reading the hero's vars
+is offered `stats.` but not the private `secret`.
+
+
+SCENARIO 1517 — A child system follows its parent's rename (#555): its hide of the entry hides the new name, its own override is its own under the new name, both kept when it already holds the new name; one `!system undo` step
+----------------------------------------------------------------------
+!system new base
+!system new kid parent=base
+!system new kid2 parent=base
+!system new grandkid parent=kid
+!system status def base burn
+!system status def base chill
+!system status data base chill cold 2
+!system table def base loot a:3,b:1
+!system status remove kid burn
+!system status data kid2 chill cold 5
+!system status def kid2 frost
+!system status data kid2 frost cold 9
+!system table def grandkid loot a:1,b:9
+!system status rename base burn scorch
+?? ↪ `kid` hid `burn`; it hides `scorch` now.
+!system status list kid
+?? Hidden here: `scorch`
+?! `scorch` (when
+!system status list grandkid
+?! `scorch` (when
+!system status rename base chill frost
+?? ↪ `kid2` has its own `chill` and its own `frost`: both stay
+!system status info kid2 frost
+?? "cold": 9
+!system table rename base loot spoils
+?? ↪ `grandkid`'s own `loot` is its own `spoils` now.
+!system table list grandkid
+?? - `spoils`: `a:1,b:9`
+?! `loot`
+!system table list kid
+?? - `spoils`: `a:3,b:1` (inherited)
+!system undo preview
+?? - system `grandkid`: tables loot, spoils
+!system undo confirm
+!system table list grandkid
+?? - `loot`: `a:1,b:9`
+?! spoils
+!system table rename base loot spoils
+!as restart
+!system table list grandkid
+?? - `spoils`: `a:1,b:9`
+Expected: `kid` hid `burn`; after base renames it to `scorch`, kid hides
+`scorch` (base's renamed entry doesn't show through), and the grandchild
+under kid inherits the hide. `kid2` held its own `chill` override and its
+own `frost`: after base renames chill to frost both stay and the reply
+says so, kid2's `frost` (cold 9) winning. `grandkid`'s own `loot`
+override moves to `spoils` with base's rename, so the grandchild's
+`spoils` is its own a:1,b:9 while kid inherits base's a:3,b:1. The rename
+and the children's changes are one `!system undo` step; a restart keeps
+the result.
+
+
+SCENARIO 1518 — Var schemas (#192): types, choices, bounds read from a var, `*` and `*.<key>` paths, `int` stored whole; a refused write changes nothing, from a command, a formula and a body part
+----------------------------------------------------------------------
+!match new vs Vs 10 8
+!match use vs
+!ent add hero Hero 10 2 2 5
+!ent add ogre Ogre 30 6 5 3 footprint_w=2 footprint_h=2
+!part add ogre oarm arm 10 10
+!system schema set default hp int
+?? `hp` is an engine var (hp_var): the engine types it already, so it takes no schema
+!system schema set default stats.str int min=0 max=stats.cap
+!system schema set default mood text choices=calm,angry,sad
+!system schema set default inventory.*.amount int min=0
+!system schema set default *.weight number min=0
+!system schema set default target unit
+!system schema list default
+?? - `*.weight`: number min=0
+?? - `stats.str`: int min=0 max=stats.cap
+!ent set_var hero mood happy
+?? `hero`.mood must be one of `calm`, `angry`, `sad` (var schema `mood`), got 'happy'.
+!assert "not var_has('hero', 'mood')"
+!ent set_var hero mood sad
+!ent set_var hero stats.cap 10
+!ent set_var hero stats.str 12
+?? must be a whole number at most 10 (`stats.cap`)
+!ent set_var hero stats.str 7.0
+!assert "entity[hero].stats.str == 7 and is_number(entity[hero].stats.str)"
+!eval "entity[hero].stats.str = 'big'"
+?? `hero`.stats.str must be a whole number (var schema `stats.str`), got 'big'. Nothing was changed.
+!assert "entity[hero].stats.str == 7"
+!ent set_var hero inventory.potion.amount -1
+?? must be a whole number at least 0 (var schema `inventory.*.amount`)
+!ent set_var hero inventory.potion.amount 2
+!ent set_var ogre bag.deep.weight -3
+?? `ogre`.bag.deep.weight must be a number at least 0 (var schema `*.weight`)
+!ent set_var oarm weight -1
+?? `oarm`.weight must be a number at least 0 (var schema `*.weight`)
+!ent set_var oarm weight 4
+!ent set_var hero target ogre
+!ent set_var hero target nobody
+?? `hero`.target must be a unit's id (var schema `target`), got 'nobody'.
+!eval "var_set('hero', 'stats', {'cap': 3, 'str': 5})"
+?? must be a whole number at most 3 (`stats.cap`)
+!assert "entity[hero].stats.cap == 10 and entity[oarm].weight == 4 and entity[hero].target == 'ogre' and entity[hero].inventory.potion.amount == 2"
+Expected: Engine vars take no schema. A text with choices refuses
+another word; `stats.str`'s bound `max=stats.cap` reads the unit's var
+(10), so 12 is refused and 7.0 is stored as the whole number 7; a
+formula's write is refused the same way and changes nothing.
+`inventory.*.amount` names any item's amount; `*.weight` a weight at any
+depth, a body part's own var too. `unit` takes an id a unit holds. A
+dict written whole is checked at every path under it, its bound read
+inside the dict being written (cap 3 makes str 5 too big).
+
+
+SCENARIO 1519 — Var schemas: warn mode, lint, spawns, template and prefab saves, inheritance, a schema over existing data, a restart (#192)
+----------------------------------------------------------------------
+!match new vw Vw 10 8
+!match use vw
+!ent add hero Hero 10 2 2 5 mood=grumpy
+!ent add ogre Ogre 30 6 5 3 footprint_w=2 footprint_h=2
+!system schema set default mood text choices=calm,angry
+?? ⚠️ Values already in play break the schemas (nothing was changed; `!system lint` lists them all):
+?? match `vw`: `hero`.mood must be one of `calm`, `angry` (var schema `mood`), got 'grumpy'
+!assert "entity[hero].mood == 'grumpy'"
+!ent add gob Goblin 5 1 1 2 mood=sneaky
+?? `gob`.mood must be one of `calm`, `angry` (var schema `mood`), got 'sneaky'
+!assert "not exists('gob')"
+!system set default var_schema_mode warn
+!ent set_var ogre mood furious
+?? ⚠️ `ogre`.mood must be one of `calm`, `angry` (var schema `mood`), got 'furious' (stored: var_schema_mode warn).
+!assert "entity[ogre].mood == 'furious'"
+!system lint default
+?? match `vw`: `hero`.mood must be one of `calm`, `angry`
+?? match `vw`: `ogre`.mood must be one of `calm`, `angry`
+!system set default var_schema_mode refuse
+!template import badt {"name":"Bad","vars":{"hp":5,"mood":"weird"}}
+?? template `badt`.mood must be one of `calm`, `angry` (var schema `mood`), got 'weird' (system `default`'s var schemas, var_schema_mode refuse): Template `badt` wasn't saved.
+!template import goodt {"name":"Good","vars":{"hp":5,"mood":"calm"}}
+?? Saved
+!prefab save camp 5 4 8 7
+?? prefab `camp` unit `ogre`.mood must be one of `calm`, `angry`
+!ent set_var ogre mood angry
+!prefab save camp 5 4 8 7
+?? Saved
+!system new skirmish parent=default
+!match new vk Vk 8 8 skirmish
+!match use vk
+!ent add imp Imp 4 1 1 1 mood=bored
+?? `imp`.mood must be one of `calm`, `angry` (var schema `mood`)
+!system schema remove skirmish mood
+!ent add imp Imp 4 1 1 1 mood=bored
+!system schema list skirmish
+?? Hidden here: `mood`
+!as restart
+!system schema list default
+?? - `mood`: text choices=calm,angry
+!match use vw
+!ent set_var hero mood sleepy
+?? must be one of `calm`, `angry`
+Expected: A schema added over a unit already breaking it changes nothing:
+the reply names the unit. A spawn whose vars break it is refused. Under
+`warn` a write is stored with a ⚠️, and `!system lint` names every value
+in play that breaks a schema. Back under `refuse`, a template import
+holding a bad value isn't saved and a good one is; a prefab saving a
+unit that breaks a schema isn't saved until the value is fixed. A child
+system inherits the schema; removing it there hides it for the child's
+matches only. A restart keeps the schemas.
+
+
+SCENARIO 1520 — Var schemas on corpses and transforms; a revive brings back a value a later schema forbids (#192)
+----------------------------------------------------------------------
+!match new vc Vc 10 8
+!match use vc
+!ent add hero Hero 10 2 2 5
+!ent add ogre Ogre 30 6 5 3 footprint_w=2 footprint_h=2 mood=sad
+!ent add rat Rat 3 8 8 1 mood=calm
+!ent add gob Goblin 5 1 1 2 mood=calm
+!ent store_entity_into_var gob hero forms.gob
+!ent set_var hero forms.gob.vars.mood weird
+!ent kill ogre
+!ent kill rat
+!system schema set default mood text choices=calm,angry
+?? ⚠️ Values already in play break the schemas
+?? corpse `ogre`.mood must be one of `calm`, `angry`
+!ent set_var rat mood joyful
+?? corpse `rat`.mood must be one of `calm`, `angry` (var schema `mood`), got 'joyful'.
+!ent set_var rat mood angry
+!assert "corpse_var('rat', 'mood') == 'angry'"
+!ent transform hero forms.gob
+?? `hero` (transform).mood must be one of `calm`, `angry` (var schema `mood`), got 'weird'.
+!assert "entity[hero].name == 'Hero'"
+!ent set_var hero forms.gob.vars.mood calm
+!ent transform hero forms.gob
+!assert "entity[hero].mood == 'calm'"
+!ent revive ogre
+!assert "is_alive('ogre') and entity[ogre].mood == 'sad' and occupies('ogre', 7, 6)"
+Expected: A schema added while a corpse breaks it names the corpse. A
+corpse's var write is held to the schemas (`joyful` refused, `angry`
+stored). A transform whose form breaks a schema is refused and changes
+nothing; fixed, it goes through. The 2×2 ogre revives with the `sad` it
+died with: a revive restores the unit as it was, and a schema added since
+changes nothing.

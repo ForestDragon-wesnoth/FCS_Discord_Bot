@@ -29,6 +29,7 @@ from logic import SUPPRESSED_COUNTDOWNS, STATUS_SUPPRESSED_KEY, STATUS_DURATION_
 from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY_FOLDER_DEPTH,
                    folder_within)
 from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
+from logic import var_schema_path_problem, parse_var_schema, checked_var_schema, var_schema_text, schema_check, SchemaSet, schema_problem_text
 from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
@@ -556,7 +557,7 @@ def _systems_capability(name: str, sub: str, args: List[str]) -> bool:
             return len(args) < 3 or args[2].lower() != "list"
         if sub in ("alias", "tile", "func", "status", "table", "macro",
                    "zone", "tags", "labels", "defpassive", "defvar",
-                   "clamp", "modgroup"):
+                   "clamp", "modgroup", "schema"):
             # !system alias <action> <sys> ...
             return len(args) < 2 or args[1].lower() not in ("list", "info",
                                                             "show")
@@ -3086,6 +3087,7 @@ def _server_state_diff(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
                           ("tag_vocabulary", "tag vocabulary"),
                           ("watchers", "watchers"),
                           ("var_labels", "var labels"),
+                          ("var_schemas", "var schemas"),
                           ("damage_steps", "damage steps"),
                           ("healing_steps", "healing steps"),
                           ("selectors", "selectors")):
@@ -3834,7 +3836,8 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
 ] + [("system", (_lib,), 1, {**_REMOVE_ALIAS_MAP, **_DEF_DATA_ALIAS_MAP})
      for _lib in ("alias", "tile", "func", "zone", "status", "watch",
                   "table", "macro", "damage", "healing", "defpassive",
-                  "defvar", "clamp", "labels", "tags", "modgroup")]
+                  "defvar", "clamp", "labels", "tags", "modgroup",
+                  "schema")]
 
 
 def _canonical_sub(name: str, args: List[str]) -> List[str]:
@@ -9694,7 +9697,7 @@ def _store_template(ctx: ReplyContext, mgr: MatchManager, name: str,
                 f"template in its place would break them. Save under another "
                 f"name, or `!template remove {name} force` first (it writes "
                 f"`{name}` into them).")
-    _check_expansion(ctx, mgr, name, data)
+    schema_notes = _check_expansion(ctx, mgr, name, data)
     note_stored_tags(None, old, data, extra_keys=[
         v for v in ((data.get("var_names") or {}).get("tags_var"),) if v])
     by, by_name = saver if saver is not None else (ctx_user(ctx),
@@ -9704,11 +9707,12 @@ def _store_template(ctx: ReplyContext, mgr: MatchManager, name: str,
             data.pop(k, None)
         else:
             data[k] = str(v)
-    notes: List[str] = []
+    notes: List[str] = list(schema_notes or [])
     st = storage_of(mgr)
     was = mgr.lib_folder("templates", name) if old is not None else None
     if st is not None:
-        notes, trashed = st.write_template(mgr, name, data, folder=folder)
+        wnotes, trashed = st.write_template(mgr, name, data, folder=folder)
+        notes += wnotes
         if trashed:
             notes.append(f"The previous version is kept 24 hours "
                          f"(`!template restore {name}`).")
@@ -9722,8 +9726,57 @@ def _store_template(ctx: ReplyContext, mgr: MatchManager, name: str,
     return ("Replaced" if old is not None else "Saved"), notes
 
 
+def _library_schema_check(ctx: ReplyContext, mgr: MatchManager, what: str,
+                          units: List[Tuple[str, Any]]) -> List[str]:
+    """#192: the units a template or prefab being saved or imported holds,
+    against the var schemas of the command's system (the channel's
+    match's, else the channel's default). Under var_schema_mode refuse a
+    value that breaks one refuses the save; under warn the ⚠️ lines to
+    add. A `unit` schema takes any text here (the units aren't placed)."""
+    mid = mgr.active_by_channel.get(getattr(ctx, "channel_key", None))
+    sysname = (mgr.matches[mid].system_name if mid in mgr.matches
+               else mgr.effective_system_name(getattr(ctx, "channel_key",
+                                                      None)))
+    s = mgr.systems.get(sysname)
+    if s is None or mgr.system_value(s, "var_schema_mode") == "off":
+        return []
+    lib = mgr.system_library(s, "var_schemas")
+    if not lib:
+        return []
+    schemas = SchemaSet(lib)
+    found: List[str] = []
+    for label, vars_ in units:
+        if isinstance(vars_, dict):
+            _v, probs = schema_check(schemas, "", copy.deepcopy(vars_),
+                                     vars_, None, coerce=False)
+            found += [schema_problem_text(label, pr) for pr in probs]
+    if not found:
+        return []
+    if mgr.system_value(s, "var_schema_mode") == "refuse":
+        raise VTTError(f"{found[0]} (system `{sysname}`'s var schemas, "
+                       f"var_schema_mode refuse): {what} wasn't saved.")
+    return [f"⚠️ {t} (system `{sysname}`; stored: var_schema_mode warn)."
+            for t in found[:8]]
+
+
+def _template_units(name: str, expanded: Dict[str, Any]
+                    ) -> List[Tuple[str, Any]]:
+    """An expanded entity template's units for the schema check: the unit
+    and each part, labelled."""
+    out: List[Tuple[str, Any]] = [(f"template `{name}`",
+                                   expanded.get("vars"))]
+    parts = expanded.get("parts")
+    items = parts.items() if isinstance(parts, dict) else enumerate(
+        parts or [])
+    for key, p in items:
+        if isinstance(p, dict):
+            out.append((f"template `{name}` part `{p.get('id', key)}`",
+                        p.get("vars")))
+    return out
+
+
 def _check_expansion(ctx: ReplyContext, mgr: MatchManager, name: str,
-                     data: Dict[str, Any]) -> None:
+                     data: Dict[str, Any]) -> List[str]:
     """Refuse a template whose partial references expand past
     partial_template_size_limit, or whose expanded vars break a template
     rule (a reserved var name like `x` reached through a partial): what a
@@ -9735,14 +9788,18 @@ def _check_expansion(ctx: ReplyContext, mgr: MatchManager, name: str,
     try:
         expanded = _expanded_template(data, _template_resolver(mgr, ctx,
                                                                library=True))
+        notes: List[str] = []
         if not _is_partial(data):
             check_template(expanded, name)
+            notes = _library_schema_check(ctx, mgr, f"Template `{name}`",
+                                          _template_units(name, expanded))
     finally:
         if old is None:
             mgr.templates.pop(name, None)
         else:
             mgr.templates[name] = old
         invalidate_partial_cache()
+    return notes
 
 
 def _reserve_template_room(mgr: MatchManager,
@@ -12094,6 +12151,11 @@ def _store_prefab(ctx: ReplyContext, mgr: MatchManager, name: str,
     old = mgr.prefabs.get(name)
     if old is not None and check_saver:
         _require_prefab_saver(ctx, name, old, "replace")
+    schema_notes = _library_schema_check(
+        ctx, mgr, f"Prefab `{name}`",
+        [(f"prefab `{name}` unit `{u.get('id', i)}`", u.get("vars"))
+         for i, u in enumerate(data.get("units") or [])
+         if isinstance(u, dict)])
     note_stored_tags(None, old, data)
     by, by_name = saver if saver is not None else (ctx_user(ctx),
                                                    ctx_user_name(ctx))
@@ -12102,12 +12164,13 @@ def _store_prefab(ctx: ReplyContext, mgr: MatchManager, name: str,
             data.pop(k, None)
         else:
             data[k] = str(v)
-    notes: List[str] = []
+    notes: List[str] = list(schema_notes)
     st = storage_of(mgr)
     was = mgr.lib_folder("prefabs", name) if old is not None else None
     if st is not None:
-        notes, trashed = st.write_template(mgr, name, data, lib="prefabs",
+        wnotes, trashed = st.write_template(mgr, name, data, lib="prefabs",
                                            folder=folder)
+        notes += wnotes
         if trashed:
             notes.append(f"The previous version is kept 24 hours "
                          f"(`!prefab restore {name}`).")
@@ -14991,6 +15054,8 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await _system_tags(ctx, args, mgr)
     if sub == "labels":
         return await _system_labels(ctx, args, mgr)
+    if sub == "schema":
+        return await _system_schema(ctx, args, mgr)
     if sub == "modgroup":
         return await _system_modgroup(ctx, args, mgr)
     if sub in ("table", "macro", "selector"):
@@ -15288,6 +15353,15 @@ def _lint_one(src: Any, mode: str, known: frozenset,
     return None
 
 
+def _child_renames(mgr: MatchManager, s: Any, kind: str, old: str,
+                   new: str) -> str:
+    """#555: the systems inheriting from `s` follow its rename of `old`
+    (their hides and own overrides), in the same `!system undo` step; the
+    lines saying what moved, or ""."""
+    notes = mgr.follow_library_rename(s, kind, old, new)
+    return ("\n".join("↪ " + n for n in notes)) if notes else ""
+
+
 def _rename_entry(d: Dict[str, Any], old: str, new: str, what: str) -> Dict[str, Any]:
     """`d` with key `old` renamed `new` (order kept). Refuses a missing
     `old`, a taken or blank `new`."""
@@ -15441,6 +15515,10 @@ def _system_lint(mgr: MatchManager, s: Any) -> str:
                 check_slot(f"match `{m.id}` ", sl, known, funcs, soft=False)
     warn += _lint_var_typos(mgr, s, matches, typo_slots)
     warn += _lint_undeclared_tags(mgr, s, matches)
+    # #192: values in play that break the system's var schemas.
+    for m in matches:
+        warn += [f"⚠️ match `{m.id}`: {t} (`!system schema list {s.name}`)"
+                 for t in m.schema_violations()]
     warn += _lint_sizes(matches)
     head = (f"🔍 `{s.name}` and its {len(matches)} match"
             f"{'es' if len(matches) != 1 else ''}: {n} formula slot(s) "
@@ -15775,11 +15853,13 @@ async def _system_tile(ctx: ReplyContext, args: List[str],
         lib = _rename_entry(lib, name, new, "tile template")
         lib[new]["name"] = new
         mgr.system_library_write(s, "tile_templates", lib)
+        kids = _child_renames(mgr, s, "tile_templates", name, new)
         note = _rename_rewrite(ctx, None, "tile template", name, new, args,
                                system=s)
         return await ctx.send(f"Renamed tile template `{name}` to `{new}` on "
                               f"`{sys_name}` (matches made from now on get "
                               f"`{new}`; live ones keep their own)."
+                              + (f"\n{kids}" if kids else "")
                               + (f"\n{note}" if note else ""))
     if action == "describe":
         def store(text: str) -> None:
@@ -15943,10 +16023,12 @@ async def _system_func(ctx: ReplyContext, args: List[str],
         lib = _rename_entry(lib, name, new, "formula function")
         lib[new]["name"] = new
         mgr.system_library_write(s, "formula_functions", lib)
+        kids = _child_renames(mgr, s, "formula_functions", name, new)
         note = _rename_rewrite(ctx, None, "function", name, new, args,
                                system=s)
         return await ctx.send(f"Renamed formula function `{name}` to "
                               f"`{new}` on `{sys_name}`."
+                              + (f"\n{kids}" if kids else "")
                               + (f"\n{note}" if note else ""))
     if action == "def":
         params, defaults = _func_params(args[4])
@@ -16274,8 +16356,10 @@ async def _system_status(ctx: ReplyContext, args: List[str],
     reply = await _status_def_sub(ctx, [action] + args[3:], scratch,
                                   "!system status {sub} " + sys_name, check)
     mgr.system_library_write(s, kind, scratch.status_definitions)
-    if action == "rename" and reply and not reply.startswith("❌") \
+    if action == "rename" and reply and not is_refusal(reply) \
             and len(args) > 4:
+        kids = _child_renames(mgr, s, kind, args[3], args[4])
+        reply += f"\n{kids}" if kids else ""
         note = _rename_rewrite(ctx, None, "status", args[3], args[4], args,
                                system=s)
         reply += f"\n{note}" if note else ""
@@ -16363,8 +16447,10 @@ async def _system_zone(ctx: ReplyContext, args: List[str],
     reply = await _zone_def_sub(ctx, [action] + args[3:], scratch,
                                 "!system zone {sub} " + sys_name, check)
     mgr.system_library_write(s, kind, scratch.zone_definitions)
-    if action == "rename" and reply and not reply.startswith("❌") \
+    if action == "rename" and reply and not is_refusal(reply) \
             and len(args) > 4:
+        kids = _child_renames(mgr, s, kind, args[3], args[4])
+        reply += f"\n{kids}" if kids else ""
         note = _rename_rewrite(ctx, None, "zone definition", args[3],
                                args[4], args, system=s)
         reply += f"\n{note}" if note else ""
@@ -16500,6 +16586,110 @@ async def _system_labels(ctx: ReplyContext, args: List[str],
     mgr.system_library_write(s, kind, lib)
     return await ctx.send("\n".join(
         _system_deleted_line(mgr, s, kind, "label", k) for k in gone))
+
+
+_SYSTEM_SCHEMA_USAGE = ("!system schema <list <system> | "
+                        "set <system> <var_path> <type> [choices=<a,b>] "
+                        "[min=<n|path>] [max=<n|path>] | "
+                        + " | ".join(f"{d} <system> <var_path ...>"
+                                     for d in _SYSTEM_LIB_DELETES) + ">")
+
+
+def _schema_engine_problem(mgr: MatchManager, s: Any, path: str
+                           ) -> Optional[str]:
+    """#192: why `path` can't take a schema on `s` because it names an
+    engine var (hp, team, footprint, ... as `s`'s rules name them)."""
+    engine = {str(mgr.system_value(s, r)) for r in VAR_NAME_RULES}
+    engine.discard("")
+    head = path[2:] if path.startswith("*.") else path
+    first = head.split(".")[0]
+    if first in engine or (path.startswith("*.") and head in engine):
+        rule = next((r for r in VAR_NAME_RULES
+                     if str(mgr.system_value(s, r)) == first
+                     or str(mgr.system_value(s, r)) == head), "")
+        return (f"`{first}` is an engine var ({rule}): the engine types it "
+                f"already, so it takes no schema")
+    return None
+
+
+def _schema_breakers(mgr: MatchManager, s: Any, limit: int = 8) -> List[str]:
+    """The lines naming the units (in the matches of `s` and the systems
+    inheriting from it) whose values break `s`'s schemas now."""
+    found: List[str] = []
+    for mid in sorted(mgr.matches):
+        m = mgr.matches[mid]
+        ms = mgr.systems.get(m.system_name)
+        if ms is None or s not in mgr.system_chain(ms):
+            continue
+        found += [f"match `{mid}`: {t}" for t in m.schema_violations()]
+    if not found:
+        return []
+    shown = found[:limit]
+    more = len(found) - len(shown)
+    return (["⚠️ Values already in play break the schemas (nothing was "
+             "changed; `!system lint` lists them all):"]
+            + [f"- {t}" for t in shown]
+            + ([f"- …and {more} more."] if more > 0 else []))
+
+
+async def _system_schema(ctx: ReplyContext, args: List[str],
+                         mgr: MatchManager):
+    """`!system schema <list|set|remove> <system> ...` (#192): what a unit
+    var holds when it exists, a type with choices or bounds, held by
+    var_schema_mode. Inherited entry by entry, read live (never copied into
+    a match)."""
+    if await return_help_if_not_enough_args(ctx, args, 3, "system", "schema"):
+        return
+    action, sys_name = args[1].lower(), args[2]
+    s = mgr.get_system(sys_name)
+    kind = "var_schemas"
+    if action not in ("list", "set") + _SYSTEM_LIB_DELETES:
+        return await _help_fallback(ctx, ["system", "schema"], args[1])
+    lib = mgr.system_library(s, kind)
+    mode = mgr.system_value(s, "var_schema_mode")
+    if action == "list":
+        _check_tail(args, 3, (), "!system schema list <system>")
+        if not lib:
+            return await ctx.send("\n".join(
+                [f"No var schemas on system `{sys_name}` (var_schema_mode "
+                 f"{mode})."] + _system_hidden_line(s, kind)))
+        lines = [f"**Var schemas of `{sys_name}`** ({len(lib)}; "
+                 f"var_schema_mode {mode}):"]
+        for k in sorted(lib):
+            src = "" if k in s.var_schemas else " (inherited)"
+            lines.append(f"- `{k}`: {var_schema_text(lib[k])}{src}")
+        return await ctx.send("\n".join(lines + _system_hidden_line(s, kind)))
+    if await return_help_if_not_enough_args(ctx, args, 4, "system", "schema"):
+        return
+    if action == "set":
+        if len(args) < 5:
+            raise VTTError(f"Usage: `{_SYSTEM_SCHEMA_USAGE}`.")
+        path = args[3]
+        why = var_schema_path_problem(path) \
+            or _schema_engine_problem(mgr, s, path)
+        if why:
+            raise VTTError(f"Can't give `{path}` a schema: {why}.")
+        spec = parse_var_schema(args[4:])
+        prior = lib.get(path)
+        lib[path] = spec
+        mgr.system_library_write(s, kind, lib)
+        lines = [f"📐 `{path}` holds {var_schema_text(spec)} on "
+                 f"`{sys_name}`"
+                 + (f" (it was {var_schema_text(prior)})"
+                    if prior is not None and prior != spec else "")
+                 + f" (var_schema_mode {mode})."]
+        return await ctx.send("\n".join(lines + _schema_breakers(mgr, s)))
+    gone = []
+    for raw in args[3:]:
+        if raw not in lib:
+            raise VTTError(f"`{raw}` has no schema on system `{sys_name}` "
+                           f"(`!system schema list {sys_name}`).")
+        gone.append(raw)
+    for k in gone:
+        del lib[k]
+    mgr.system_library_write(s, kind, lib)
+    return await ctx.send("\n".join(
+        _system_deleted_line(mgr, s, kind, "var schema", k) for k in gone))
 
 
 _SYSTEM_MODGROUP_USAGE = (
@@ -16709,9 +16899,11 @@ async def _system_text_lib(ctx: ReplyContext, args: List[str],
                                   f"`{sys_name}`.")
         lib = _rename_entry(lib, name, new, what)
         mgr.system_library_write(s, kind, lib)
+        kids = _child_renames(mgr, s, kind, name, new)
         note = _rename_rewrite(ctx, None, what, name, new, args, system=s)
         return await ctx.send(f"Renamed {what} `{name}` to `{new}` on "
-                              f"`{sys_name}`." + (f"\n{note}" if note else ""))
+                              f"`{sys_name}`." + (f"\n{kids}" if kids else "")
+                              + (f"\n{note}" if note else ""))
     body = (" ".join(args[4:]).strip() if sub == "table"
             else selector_text(list(args[4:])) if sub == "selector"
             else _macro_body_lines(normalize_body_source(
@@ -17200,6 +17392,28 @@ registry.annotate_sub(
         "takes no copy); a child system inherits its parent's labels, and "
         "removing an inherited one hides it (`!system unset <sys> "
         "var_labels:<path>` brings it back)."),
+)
+registry.annotate_sub(
+    "system", "schema",
+    usage=_SYSTEM_SCHEMA_USAGE,
+    desc=(
+        "Optional var schemas (#192): `set <sys> <var_path> <type>` says "
+        "what a unit var holds when it exists. Types: `number`, `int` (5.0 "
+        "is stored as 5), `text` (with `choices=a,b,c`), `bool`, `list`, "
+        "`dict`, `unit` (text naming a unit or corpse when written), `any`; "
+        "`min=` / `max=` bound a number (a number or a var path read from "
+        "the unit: `max=max_mana`). A path is dotted, `*` standing for one "
+        "segment (`inventory.*.amount`), or `*.<key>` for that key at any "
+        "depth. Checked on every unit, body part and corpse var write, on "
+        "spawn, summon and transform, and on template and prefab saves and "
+        "imports, per the var_schema_mode rule (refuse / warn / off). A "
+        "missing var is fine. Engine vars (hp, team, footprint, ...) take "
+        "no schema. A schema over existing data changes nothing: the reply "
+        "and `!system lint` name the units it breaks. Read live from the "
+        "system (a match takes no copy); a child system inherits its "
+        "parent's schemas, and removing an inherited one hides it "
+        "(`!system unset <sys> var_schemas:<path>` brings it back). Team, "
+        "match, map, zone and tile data aren't covered."),
 )
 registry.annotate_sub("system", "default", usage="!system default <server|channel> <name>", desc="Set the GameSystem new matches use: this server's default, or this channel's own.")
 
@@ -41314,6 +41528,14 @@ def _check_imported_libraries(sname: str, d: Dict[str, Any]) -> None:
         why = var_label_problem(path, label)
         if why:
             raise VTTError(f"{own}: var label `{path}`: {why}")
+    for path, spec in lib("var_schemas").items():
+        try:
+            why = var_schema_path_problem(path)
+            if why:
+                raise VTTError(why)
+            lib("var_schemas")[path] = checked_var_schema(spec)
+        except VTTError as ex:
+            raise VTTError(f"{own}: var schema `{path}`: {ex}")
     for kind, key in (("damage", "damage_steps"),
                       ("healing", "healing_steps")):
         for step_name, step in lib(key).items():
