@@ -3413,11 +3413,24 @@ async def _run_action_impl(
 
     # Statuses that forbid the action, or make its targets immune (#234),
     # before the body runs; an immune unit in a list target is dropped.
-    refusal = None if skip_checks else _restriction_refusal(
-        action, actor_id, target, match, extra_ctx)
-    if refusal is None and not skip_checks and action.target_condition:
-        refusal = _target_condition_refusal(action, actor_id, target, match)
-    if refusal is not None:
+    # The target_condition is read on the targets those checks kept (a
+    # list that dropped an immune unit was not judged at all before), and
+    # taunt and fear (#497) on what is left after it.
+    for check in (() if skip_checks else ("status", "condition",
+                                          "source")):
+        if check == "status":
+            refusal = _restriction_refusal(action, actor_id, target, match,
+                                           extra_ctx)
+        elif check == "source":
+            refusal = _target_source_refusal(action, actor_id, target, match,
+                                             extra_ctx)
+        elif action.target_condition:
+            refusal = _target_condition_refusal(action, actor_id, target,
+                                                match)
+        else:
+            refusal = None
+        if refusal is None:
+            continue
         reason, message, kept, notes = refusal
         if reason:
             return _finish_action_fail(ActionFail(message, reason=reason))
@@ -3948,6 +3961,8 @@ def _restriction_refusal(action: Action, actor_id: str, target: Any,
                                   corpse_target)
         return ("target_tags", lines) if lines else ("", [])
 
+    now: Any = target
+    notes: List[str] = []
     if action.target_type in ("entity", "corpse", "zone") \
             and isinstance(target, str):
         reason, lines = refusals(target)
@@ -3969,9 +3984,79 @@ def _restriction_refusal(action: Action, actor_id: str, target: Any,
         if dropped and not kept:
             return reasons[0], "\n".join(dropped), target, []
         if dropped:
-            return "", "", kept, [
-                f"⚠️ `{action.name}` dropped a target: {ln}" for ln in dropped]
+            now = kept
+            notes = [f"⚠️ `{action.name}` dropped a target: {ln}"
+                     for ln in dropped]
+    if notes:
+        return "", "", now, notes
     return None
+
+
+def _target_source_refusal(action: Action, actor_id: str, target: Any,
+                           match: "Match",
+                           extra: Optional[Dict[str, Any]],
+                           ) -> Optional[Tuple[str, str, Any, List[str]]]:
+    """target_source_check in _restriction_refusal's shape: read after the
+    other target checks, so `must` judges the targets they left."""
+    now, dropped, lines = target_source_check(action, actor_id, target,
+                                              match, extra)
+    if lines:
+        return "target_source", "\n".join(lines), target, []
+    return ("", "", now, [f"⚠️ `{action.name}` dropped a target: {ln}"
+                          for _t, ln in dropped]) if dropped else None
+
+
+def target_source_check(action: Action, actor_id: str, target: Any,
+                        match: "Match",
+                        extra: Optional[Dict[str, Any]] = None,
+                        ) -> Tuple[Any, List[Tuple[Any, str]], List[str]]:
+    """#497: (target kept, [(dropped target, why)], refusal lines) under the
+    must_target_source / cannot_target_source statuses of the acting unit
+    (its body root, and a mount action's rider and vehicle with theirs).
+    Only `entity` / `entity_list` targets are judged. Under `cannot` no
+    source may be targeted: a single target is refused, a list drops the
+    source (refused when none is left); under `must` a single target must
+    be a source and a list must keep one. Any one source satisfies `must`;
+    a target counts as a source when its body root is the source's."""
+    if action.target_type not in ("entity", "entity_list") or \
+            not isinstance(target, (str, list)):
+        return target, [], []
+    ex = extra or {}
+    units = match.action_forbid_units(actor_id, ex.get("vehicle"),
+                                      ex.get("rider"))
+    hits = match.target_source_rules(units, action.name, action.tags,
+                                     actor_id, target)
+    if not hits:
+        return target, [], []
+    must = [h for h in hits if h["kind"] == "must"]
+    cannot = [h for h in hits if h["kind"] == "cannot"]
+
+    def line(h: Dict[str, Any], t: Any) -> str:
+        return match.target_source_line(h, action.name, action.tags,
+                                        actor_id, t)
+
+    def met(t: Any) -> bool:
+        return any(match.is_target_source(t, h) for h in must)
+    if isinstance(target, list):
+        kept: List[Any] = []
+        dropped: List[Tuple[Any, str]] = []
+        for tid in target:
+            bad = [h for h in cannot if match.is_target_source(tid, h)]
+            if bad:
+                dropped.extend((tid, line(h, tid)) for h in bad)
+            else:
+                kept.append(tid)
+        if dropped and not kept:
+            return target, [], [ln for _t, ln in dropped]
+        if must and not any(met(t) for t in kept):
+            return target, [], [line(h, kept) for h in must]
+        return kept, dropped, []
+    bad = [h for h in cannot if match.is_target_source(target, h)]
+    if bad:
+        return target, [], [line(h, target) for h in bad]
+    if must and not met(target):
+        return target, [], [line(h, target) for h in must]
+    return target, [], []
 
 
 def action_condition_ok(action: Action, actor_id: str, match: "Match", *,

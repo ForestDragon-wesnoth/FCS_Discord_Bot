@@ -10667,7 +10667,7 @@ class FormulaEngine:
             if ok is False and isinstance(why, tuple) and len(why) == 2 \
                     and why[0] in ("forbidden", "immune", "target_tags",
                                    "target_condition", "reaction",
-                                   "condition"):
+                                   "condition", "target_source"):
                 match.surface_log([f"↳ use_action `{name}`: {why[1]}"])
             # None: the action waits on a reaction window (#36).
             return ok

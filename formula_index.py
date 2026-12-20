@@ -27,7 +27,7 @@ import re
 from typing import (Any, Callable, Dict, Iterable, Iterator, List,
                     NamedTuple, Optional, Set, Tuple)
 
-from logic import (Match, RULES_REGISTRY, ACTION_RESTRICTION_FIELDS,
+from logic import (Match, RULES_REGISTRY, STATUS_UNLESS_FIELDS,
                    UNLESS_SUFFIX, STATUS_LEVELS_FIELD, PASSIVES_KEY,
                    PASSIVE_DATA_ROOTS, STATUS_VISIBILITY_FIELD,
                    normalize_zone_def, VTTError, FormulaFunction,
@@ -206,7 +206,7 @@ def _match_formula_slots(m: Match):
                                  else {}).items()):
             yield (f"status `{sname}` {hook} hook", src, "exec", frozenset(),
                    False)
-        for fld in ACTION_RESTRICTION_FIELDS:
+        for fld in STATUS_UNLESS_FIELDS:
             yield (f"status `{sname}` {fld}{UNLESS_SUFFIX}",
                    sdef.get(fld + UNLESS_SUFFIX), "eval", frozenset(), False)
         for where, src, mode in _status_level_formulas(sdef):
@@ -332,7 +332,7 @@ def _system_formula_slots(rule_value: Callable[[str], Any],
                            + [(f"{h} hook", hooks[h]) for h in sorted(hooks)]):
             yield (f"status `{sname}` {where}", src, "exec", frozenset(),
                    False)
-        for fld in ACTION_RESTRICTION_FIELDS:
+        for fld in STATUS_UNLESS_FIELDS:
             yield (f"status `{sname}` {fld}{UNLESS_SUFFIX}",
                    sdef.get(fld + UNLESS_SUFFIX), "eval", frozenset(), False)
         for where, src, mode in _status_level_formulas(sdef):
@@ -381,7 +381,7 @@ def _status_level_formulas(sdef: Any) -> List[Tuple[str, str, str]]:
         if isinstance(src, str) and src.strip():
             out.append((f"level `{spec}` {STATUS_VISIBILITY_FIELD}", src,
                         "eval"))
-        for fld in ACTION_RESTRICTION_FIELDS:
+        for fld in STATUS_UNLESS_FIELDS:
             src = ent.get(fld + UNLESS_SUFFIX)
             if isinstance(src, str) and src.strip():
                 out.append((f"level `{spec}` {fld}{UNLESS_SUFFIX}", src,
@@ -707,7 +707,7 @@ def status_def_slots(label: str, sdef: Any,
     definition, its data and its level entries, and the rest of them."""
     if not isinstance(sdef, dict):
         return
-    unless = [f + UNLESS_SUFFIX for f in ACTION_RESTRICTION_FIELDS]
+    unless = [f + UNLESS_SUFFIX for f in STATUS_UNLESS_FIELDS]
     if _str(sdef.get("tick")):
         yield Slot(f"{label} tick", sdef["tick"], "exec",
                    write=_w(setter, ("tick",)), hooks=("status_tick",))
