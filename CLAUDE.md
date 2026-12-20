@@ -596,6 +596,11 @@ back, load the schema with `ToolSearch` before calling
 - **`docs/team_turns_design.md`**: the agreed design for team turns
   (#143, with #262; built, §7.3 "Team turns"); its §11 variants are idea
   #631.
+- **`docs/height_design.md`**: heights and 3D space (#37), parked: what
+  the user settled (optional rule, continuous heights over the square
+  grid, metric by default, sight lines never stop at units) and the open
+  questions with recommendations. Not agreed, not built; settle it with
+  the user before any code.
 - **`docs/tags_design.md`**: the agreed design for widening tags (#260):
   one filter rule, unit / corpse / container / team / map / library tags,
   the vocabulary (built, §7.20).
@@ -7442,9 +7447,10 @@ hasn't named the next.
   animation ("foreseeable future"); a per-entity ATB threshold; arbitrary /
   L-shaped footprints and footprint rotation; per-rider footprints inside a
   vehicle, shared vehicle fuel / initiative, positional cover for riders;
-  `trail` segment spacing > 1; more modifier context roles; elevation as a
-  rule; vision caching beyond one render (idea #567); a targeting-fooling "deep illusion"
-  disguise; a force / reflect status transfer.
+  `trail` segment spacing > 1; more modifier context roles; heights and 3D
+  space (#37, `docs/height_design.md`, parked with open questions); vision
+  caching beyond one render (idea #567); a targeting-fooling "deep
+  illusion" disguise; a force / reflect status transfer.
 - **Not interested yet:** branching (tree-shaped) snake bodies.
 
 ### Rejected (don't propose again)
