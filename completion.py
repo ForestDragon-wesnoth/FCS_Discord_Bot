@@ -36,6 +36,7 @@ _FREE_SLOTS = {
     "x", "y", "x1", "y1", "x2", "y2", "n", "value", "formula", "body", "dice",
     "hp", "maxhp", "w", "h", "number", "delay", "delta", "level", "duration", "count",
     "r", "radius", "dx", "dy", "expansion", "params", "spec", "json", "text", "mask",
+    "offsets-json", "wxh",
     "phrase", "condition", "effect", "new_name", "new_id", "init", "field",
     "base", "op", "0-100", "MB", "csv", "row", "legend", "char", "color",
     "r,g,b", "predicate", "selector", "selector_a", "selector_b", "reason",
@@ -602,6 +603,13 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
                 return sorted(getattr(m, kind)) if m is not None else []
             s = mgr.systems.get(binds.get("system", ""))
             return sorted(mgr.system_library(s, kind)) if s else []
+        if root == "system" and sub == "linekind":
+            # A line kind (#107) of the system: `set` names any kind.
+            if binds.get(_LAST_LIT) == "set":
+                return []
+            s = mgr.systems.get(binds.get("system", ""))
+            kinds = mgr.system_value(s, "line_kinds") if s else None
+            return sorted(kinds) if isinstance(kinds, dict) else []
         if root == "system" and sub == "modgroup":
             # A stack group (#640) of the system: `set` names any group.
             if binds.get(_LAST_LIT) == "set":
@@ -665,6 +673,9 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
         return sorted(m.status_definitions) if m is not None else []
     if slot == "zone_def":
         return sorted(m.zone_definitions) if m is not None else []
+    if slot == "shape":
+        # #594: the shape words; a shape's own numbers are free
+        return ["burst", "cells:", "cone", "line", "rect"]
     if slot in ("holder", "dest_eid"):
         return _entity_ids(mgr, ctx)
     if slot == "action" and root == "status" and m is not None:
@@ -738,7 +749,8 @@ _KIND_SLOTS = {"name", "template", "template_ref", "partial", "system", "map",
 # four (L151): a new one completed from the general name pool (unit and
 # system names where a number or a status goes) until someone noticed.
 _CASE_SLOTS = {"action", "capability", "dest_eid", "holder", "other",
-               "reaction", "request id", "status", "var_path", "zone_def"}
+               "reaction", "request id", "shape", "status", "var_path",
+               "zone_def"}
 
 
 def _slot_drift() -> List[str]:

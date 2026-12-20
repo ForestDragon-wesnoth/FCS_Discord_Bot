@@ -2849,7 +2849,8 @@ def _cover_result(order: List[Tuple[int, int]],
 
 def _cells_in_burst(x: Any, y: Any, r: Any,
                     mode: Any = "square_radius_distance",
-                    cover: Any = None, min_cover: Any = None, *,
+                    cover: Any = None, min_cover: Any = None,
+                    los: Any = None, caster: Any = None, *,
                     limit: int = _DEFAULT_CELL_LIMIT,
                     bounds: Optional[Tuple[int, int]] = None,
                     cover_default: str = "percent") -> list:
@@ -2868,7 +2869,13 @@ def _cells_in_burst(x: Any, y: Any, r: Any,
     square a euclidean disc covers (the metric is ignored): radius r + 0.5
     from a cell's centre (the burst counted from its edge), r from a grid
     line. min_cover= (in that unit, or 'any') keeps the cells covered at
-    least that much, with or without cover=."""
+    least that much, with or without cover=.
+
+    los= (#107: true / 'sight', 'move', 'tag:<filter>',
+    'when:<expression>' or a line_kinds name) keeps the cells a line from
+    the centre reaches before something of that kind stops it (the cell
+    that stops it is kept); caster= names the unit whose sight, walk or
+    `self` the kind reads, and whose body the lines start from."""
     ox = _half_coord(x, "cells_in_burst", "x")
     oy = _half_coord(y, "cells_in_burst", "y")
     if isinstance(r, bool) or not isinstance(r, (int, float)):
@@ -2965,7 +2972,8 @@ def _strip_cells(ax: int, ay: int, bx: int, by: int, width: float,
 
 def _cells_in_line(x1: Any, y1: Any, x2: Any, y2: Any,
                    width: Any = None, cover: Any = None,
-                   min_cover: Any = None, *,
+                   min_cover: Any = None, los: Any = None,
+                   caster: Any = None, *,
                    limit: int = _DEFAULT_CELL_LIMIT,
                    bounds: Optional[Tuple[int, int]] = None,
                    cover_default: str = "percent") -> list:
@@ -2982,7 +2990,12 @@ def _cells_in_line(x1: Any, y1: Any, x2: Any, y2: Any,
     holds, ordered along the line. cover= (True for the area_cover_unit
     rule, 'percent', 'fraction') gives [cell, share] pairs, each square's
     exact share of the strip (width 1 when not given); min_cover= (that
-    unit, or 'any') keeps the cells covered at least that much."""
+    unit, or 'any') keeps the cells covered at least that much.
+
+    los= (#107, the kinds cells_in_burst takes) stops the line at the
+    first cell of that kind, which is kept; a strip (width= / cover=)
+    keeps each cell its own line from the start cell reaches. caster=
+    names the unit the kind reads for."""
     from logic import line_cells
     ax = _coord_int(x1, "cells_in_line", "x1")
     ay = _coord_int(y1, "cells_in_line", "y1")
@@ -3088,6 +3101,10 @@ def _cells_in_cone(x: Any, y: Any, direction: Any, length: Any,
                 (manhattan); alternating is refused.
     min_cover   keep the cells covered at least this much (the call's
                 unit, or 'any'), with or without cover=.
+    los         (#107) keep the cells a line of that kind reaches from the
+                cone's source body (the caster's cells, else the origin
+                cell): true / 'sight', 'move', 'tag:<filter>',
+                'when:<expression>' or a line_kinds name.
 
     Returns a list of [cx, cy] cells sorted in (x, y) order."""
     cx0 = _coord_int(x, "cells_in_cone", "x")
@@ -4656,6 +4673,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # walks (both fire the movement hooks of the units they move onto or
     # off, then on_moved); zone_can_move reads.
     "zone_place", "zone_move", "zone_step", "zone_can_move",
+    # Growing and shrinking zones (#118).
+    "zone_grow", "zone_shrink",
     # Status-granting zones (#136): zone_grants(zone) reads, zone_grant /
     # zone_ungrant change a zone's own grants.
     "zone_grants", "zone_grant", "zone_ungrant",
@@ -4725,6 +4744,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     "roll_table", "table_roll",
     # Named selectors (#151): the units a `!selector def` names.
     "select",
+    # Shapes (#594): the cells a command's shape words name.
+    "shape_cells",
     # Match-wide entity queries (no reference entity; all loopable). Each
     # returns a list of ALIVE entity ids:
     #   all_entities()                -> every alive entity, insertion order
@@ -4902,6 +4923,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "zone_fill", "zone_shift", "zone_set", "zone_del", "zone_spawn",
     "zone_anchor", "zone_unanchor", "zone_grant", "zone_ungrant",
     "zone_place", "zone_move", "zone_step", "zone_set_owner",
+    "zone_grow", "zone_shrink",
     "watch_add", "watch_remove",
     "passive_add", "passive_remove", "gpassive_add", "gpassive_remove", "team_passive_add", "team_passive_remove", "passive_enable", "gpassive_enable", "team_passive_enable", "watcher_enable", "reveal_cells", "reveal_clear", "part_attach", "part_detach", "part_remove",
     "mount", "dismount", "switch_slot",
@@ -4976,7 +4998,8 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     'size_rank', 'size_steps', 'size_range', 'size_categories',
     'status_has_path', 'status_has_tag', 'status_names',
     'status_resist_of', 'status_tags', 'statuses_with_tag',
-    'table_roll', 'select', 'team_get', 'team_has', 'team_sees_cell',
+    'table_roll', 'select', 'shape_cells', 'team_get', 'team_has',
+    'team_sees_cell',
     'team_sees_cell_losonly', 'team_sees_cell_rangeonly',
     'team_sees_entity', 'team_sees_entity_losonly',
     'team_sees_entity_rangeonly', 'tile_get', 'tile_has', 'tile_keys',
@@ -5091,6 +5114,7 @@ _MAP_CELL_RESULT_FUNCS: "frozenset[str]" = frozenset({
     "first_opaque", "raycast", "free_cell_near", "clip_cells",
     "cells_in_burst", "cells_in_line", "cells_in_cone", "cells_in_rect",
     "tiles_with_tag", "void_cells", "free_cells_near", "segment_cells",
+    "shape_cells",
 })
 # Unit searches taking `tag=` (a tag filter the units' tags must match).
 _TAG_ARG_FUNCS: "frozenset[str]" = frozenset({
@@ -5105,6 +5129,7 @@ _GRANT_SETTLE_FUNCS: "frozenset[str]" = frozenset({
     "create_zone", "delete_zone", "zone_add_cell", "zone_remove_cell",
     "zone_fill", "zone_shift", "zone_spawn", "zone_anchor", "zone_unanchor",
     "zone_grant", "zone_ungrant", "zone_place", "zone_move", "zone_step",
+    "zone_grow", "zone_shrink",
     "summon", "summon_near", "summon_from", "summon_template",
     "summon_template_near", "summon_template_in", "stamp_prefab",
     "remove_entity", "kill",
@@ -5277,7 +5302,7 @@ _HOF_FUNCS: "frozenset[str]" = frozenset({"map_with", "filter_with", "sort_by"})
 # (cells_in_*). The for-loop target shape must match: a single Name for
 # the id case, a 2-tuple of Names for the coord case.
 _LOOPABLE_FUNCS: "frozenset[str]" = frozenset({
-    "side_units", "usable_actions", "select",
+    "side_units", "usable_actions", "select", "shape_cells",
     "segment_cells", "cell_corners", "body_corners", "corner_lines",
     "maps", "map_var_keys", "inner_maps",
     "template_names", "schedules_of", "map_with", "filter_with", "sort_by",
@@ -5548,6 +5573,9 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
     # moved); a zone's on_moved also binds zone_dx / zone_dy (the move)
     # and zone_covered (the units it covers now).
     "zone_moved", "zone_dx", "zone_dy", "zone_covered",
+    # Growing and shrinking zones (#118): `grow` / `shrink` in the hooks a
+    # zone_grow / zone_shrink fires on the units it covers or leaves.
+    "zone_resized",
     # Arrival hooks (#557, arrival_fires_enter_hooks): True in the enter /
     # stop hooks a zone or a tile appearing under a unit fires on it.
     "zone_created", "tile_created",
@@ -5608,7 +5636,7 @@ def _fill_hook_bindings() -> None:
                   "healing_components"}
     tile_side = {"tile_x", "tile_y", "tile_map", "move_kind"}
     zone_side = {"zone_name", "zone_map", "tile_x", "tile_y", "move_kind",
-                 "zone_moved"}
+                 "zone_moved", "zone_resized"}
     passive = {
         "on_turn_start": set(), "on_turn_end": set(),
         "on_round_start": set(), "on_round_end": set(),
@@ -5669,7 +5697,7 @@ def _fill_hook_bindings() -> None:
                     else set()))
     zone = {"hook_name", "zone_name", "zone_map", "tile_x", "tile_y",
             "move_kind", "this_hook_unit"}
-    moving = {"zone_moved"}
+    moving = {"zone_moved", "zone_resized"}
     for hook in ("on_enter", "on_exit", "on_stop", "on_cell_enter",
                  "on_cell_exit", "on_cell_stop"):
         HOOK_BINDINGS["zone:" + hook] = frozenset(
@@ -7187,6 +7215,104 @@ class FormulaEngine:
         _CONE_ARGS = ("x", "y", "direction", "length", "half_angle",
                       "include_origin", "end", "origin", "metric")
 
+        def _los_setup(los: Any, caster: Any, fname: str,
+                       body: Any = None, viewer: Any = None) -> Any:
+            """#107: (blocks, map, body cells) for a `los=` option, or None
+            when it checks nothing. The caster (else `viewer`, a unit id) is
+            the unit the kind reads for; its body (or `body`) is where the
+            lines start."""
+            if los is None or los is False:
+                return None
+            m_ = self._match
+            if m_ is None:
+                raise FormulaError(f"{fname}(...): los= needs a match.")
+            cid = viewer
+            if caster is not None:
+                if not isinstance(caster, str):
+                    raise FormulaError(f"{fname}(...): caster= takes a "
+                                       f"unit id.")
+                cid = _eid(caster)
+            lmp = _cur_map()
+            if body is None:
+                body = set()
+                ce = m_.entities.get(cid) if caster is not None else None
+                if ce is not None and ce.map == lmp.name:
+                    body = m_.cone_source(lmp, ce.x, ce.y, cid)[0]
+            try:
+                blocks = m_.line_blocker(los, cid, lmp)
+            except VTTError as ex:
+                raise FormulaError(f"{fname}(...): {ex}")
+            if blocks is None:
+                return None
+            return blocks, lmp, set(body)
+
+        def _los_apply(items: Any, origin: Any, setup: Any,
+                       fname: str) -> Any:
+            """#107: the items (cells, or [cell, share] pairs) of an area
+            a line of the setup's kind reaches from `origin`."""
+            blocks, lmp, body = setup
+            if items and isinstance(items[0], (list, tuple)) \
+                    and len(items[0]) == 2 \
+                    and isinstance(items[0][0], (list, tuple)):
+                def cell_of(it: Any) -> Tuple[int, int]:
+                    return (int(it[0][0]), int(it[0][1]))
+            else:
+                def cell_of(it: Any) -> Tuple[int, int]:
+                    return (int(it[0]), int(it[1]))
+            try:
+                return self._match.los_keep(list(items), origin, blocks,
+                                            lmp, body, cell_of,
+                                            f"{fname}(...)")
+            except VTTError as ex:
+                raise FormulaError(str(ex))
+
+        def _burst_call(a: tuple, k: dict) -> Any:
+            if len(a) > 8:
+                raise FormulaError("cells_in_burst(...) takes at most 8 "
+                                   "plain arguments.")
+            los = a[6] if len(a) > 6 else k.pop("los", None)
+            caster = a[7] if len(a) > 7 else k.pop("caster", None)
+            k.pop("los", None)
+            k.pop("caster", None)
+            a = a[:6]
+            res = _cells_in_burst(*a, limit=cell_limit, bounds=_grid(),
+                                  cover_default=_cover_unit(), **k)
+            setup = _los_setup(los, caster, "cells_in_burst")
+            if setup is None:
+                return res
+            kw = dict(zip(("x", "y"), a))
+            kw.update({n: k[n] for n in ("x", "y") if n in k})
+            return _los_apply(res, (_half_coord(kw.get("x"), "cells_in_burst",
+                                                "x"),
+                                    _half_coord(kw.get("y"), "cells_in_burst",
+                                                "y")),
+                              setup, "cells_in_burst")
+
+        def _line_call(a: tuple, k: dict) -> Any:
+            names = ("x1", "y1", "x2", "y2", "width", "cover", "min_cover",
+                     "los", "caster")
+            kw = dict(zip(names, a))
+            for n, v in k.items():
+                if n in kw:
+                    raise FormulaError(f"cells_in_line(...): {n} given twice.")
+                kw[n] = v
+            los = kw.pop("los", None)
+            caster = kw.pop("caster", None)
+            res = _cells_in_line(limit=cell_limit, bounds=_grid(),
+                                 cover_default=_cover_unit(), **kw)
+            setup = _los_setup(los, caster, "cells_in_line")
+            if setup is None:
+                return res
+            sx = _coord_int(kw.get("x1"), "cells_in_line", "x1")
+            sy = _coord_int(kw.get("y1"), "cells_in_line", "y1")
+            strip = (kw.get("width") is not None or kw.get("cover")
+                     not in (None, False) or kw.get("min_cover") is not None)
+            if strip:
+                return _los_apply(res, (sx, sy), setup, "cells_in_line")
+            blocks, lmp, _body = setup
+            return [tuple(c) for c in self._match.los_line_prefix(
+                [tuple(c) for c in res], blocks, lmp)]
+
         def _cone_call(fn: Any, fname: str, a: tuple, k: dict) -> Any:
             """cells_in_cone / entities_in_cone with the source body
             (L114: the unit standing on the origin, or caster=; #639) and
@@ -7200,6 +7326,7 @@ class FormulaEngine:
                     raise FormulaError(f"{fname}(...): {n} given twice.")
                 kw[n] = v
             caster = kw.pop("caster", None)
+            los = kw.pop("los", None)
             kw["cover_default"] = _cover_unit()
             m_ = self._match
             if m_ is not None:
@@ -7225,7 +7352,20 @@ class FormulaEngine:
                         raise FormulaError(f"{fname}(...): caster=: {ex}")
                     kw["body"] = cells
                     kw["body_rect"] = rect
-            return fn(**kw)
+            res = fn(**kw)
+            if los is None or los is False:
+                return res
+            ox, oy = (_coord_int(kw.get("x"), fname, "x"),
+                      _coord_int(kw.get("y"), fname, "y"))
+            viewer = None
+            if caster is None and m_ is not None:
+                occ = m_.cell_occupant(ox, oy, mp=_cur_map())
+                viewer = getattr(occ, "id", occ)
+            setup = _los_setup(los, caster, fname,
+                               body=kw.get("body") or set(), viewer=viewer)
+            if setup is None:
+                return res
+            return _los_apply(res, (ox, oy), setup, fname)
         # The namespace is the formula's globals AND locals: one dict, so
         # a lambda body (#174) resolves names (`__read`, locals, a !func's
         # parameters) where its formula does; with separate globals a nested
@@ -7300,9 +7440,9 @@ class FormulaEngine:
             "__safe_mod": _safe_mod,
             # (__wrapped__ = the builder, so a coordinate list fills its x /
             # y slots and !help function shows its parameters.)
-            "cells_in_burst": _wrapping(_cells_in_burst, lambda *a, **k: _cells_in_burst(*a, limit=cell_limit, bounds=_grid(), cover_default=_cover_unit(), **k)),
-            "cells_in_line": _wrapping(_cells_in_line, lambda *a, **k: _cells_in_line(*a, limit=cell_limit, bounds=_grid(), cover_default=_cover_unit(), **k)),
-            "cells_in_cone": _declared(_wrapping(_cells_in_cone, lambda *a, **k: _cone_call(lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(), **k2), "cells_in_cone", a, k)), _CONE_ARGS, ("caster",)),
+            "cells_in_burst": _wrapping(_cells_in_burst, lambda *a, **k: _burst_call(a, k)),
+            "cells_in_line": _wrapping(_cells_in_line, lambda *a, **k: _line_call(a, k)),
+            "cells_in_cone": _declared(_wrapping(_cells_in_cone, lambda *a, **k: _cone_call(lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(), **k2), "cells_in_cone", a, k)), _CONE_ARGS, ("caster", "los")),
             "cells_in_rect": _wrapping(_cells_in_rect, lambda *a, **k: _cells_in_rect(*a, limit=cell_limit, bounds=_grid(), cover_default=_cover_unit(), **k)),
             "range": lambda *a: _charge(_range(*a, limit=size_limit),
                                         "range"),
@@ -7433,6 +7573,26 @@ class FormulaEngine:
             import vtt_commands as _vc
             return _vc.select_ids(match, str(name), bool(dead))
         ns["select"] = _select
+
+        def _shape_cells_fn(text: Any) -> List[Any]:
+            """shape_cells(text, map=None): the cells a shape names, in the
+            words the area commands take (#594): `rect <x1> <y1> <x2>
+            <y2>`, `burst <x> <y> <r> [metric]`, `burst from=<eid> <r>`,
+            `cone <x> <y> <dir> <length> [half_angle]`, `line <x1> <y1>
+            <x2> <y2> [width=<n>]` or `cells:` words, with `los` /
+            `los=<kind>`, `min_cover=`, `metric=`, `end=`, `origin=`; a
+            point may be a unit's id. By row. On the formula's map, or
+            map=. Loopable."""
+            if not isinstance(text, str):
+                raise FormulaError("shape_cells(...): the shape is text, "
+                                   "e.g. 'burst 3 3 2 los'.")
+            import vtt_commands as _vc
+            try:
+                return [list(c) for c in _vc.shape_cells_text(
+                    match, text, _cur_map())]
+            except VTTError as ex:
+                raise FormulaError(f"shape_cells(...): {ex}")
+        ns["shape_cells"] = _shape_cells_fn
 
         def _table_roll(name: Any, n: Any = None, remove: Any = None,
                         add: Any = None, best: Any = None, worst: Any = None,
@@ -12482,13 +12642,15 @@ class FormulaEngine:
                 raise FormulaError(str(ex))
 
         def _zone_place(definition: Any, x: Any, y: Any, name: Any = None,
-                        map: Any = None, owner: Any = None) -> str:
+                        map: Any = None, owner: Any = None,
+                        facing: Any = None) -> str:
             """zone_place(definition, x, y, name=None, map=None,
-            owner=None): place a one-cell zone of zone definition
+            owner=None, facing=None): place a zone of zone definition
             `definition` on (x, y) (`!zone place`): an object standing on
-            the ground; `owner=` a unit (#358). Returns its name: `name`,
-            or one made from the definition's (`buzzsaw`, `buzzsaw2`,
-            ...)."""
+            the ground; `owner=` a unit (#358). One cell, or the
+            definition's `shape` (#559) turned by `facing` (else the
+            definition's facing). Returns its name: `name`, or one made
+            from the definition's (`buzzsaw`, `buzzsaw2`, ...)."""
             own = None if owner is None else _resolve_entity(
                 owner, "zone_place")[0]
             if not isinstance(definition, str) or not definition:
@@ -12503,11 +12665,14 @@ class FormulaEngine:
             if not mp.in_bounds(px, py):
                 raise FormulaError(f"zone_place: ({px},{py}) "
                                    f"{mp.off_text(px, py)}.")
+            if facing is not None and not isinstance(facing, str):
+                raise FormulaError("zone_place(...): facing= is a "
+                                   "direction's name.")
             try:
-                zn = match.create_zone_from_def(name, definition, mp)
+                zn = match.place_zone_def(definition, px, py, mp, name,
+                                          facing)
             except VTTError as ex:
                 raise FormulaError(f"zone_place: {ex}")
-            mp.zone_add_cell(zn, px, py, create=False)
             if own is not None:
                 match.set_zone_owner(zn, own)
             match.zone_made(zn)
@@ -12551,6 +12716,47 @@ class FormulaEngine:
                 raise FormulaError(f"zone_step: {ex}")
             match.surface_log(log)
             return steps
+
+        def _zone_resize_fn(fname: str, grow: bool, name: Any, n: Any,
+                            metric: Any, blocked: Any, hooks: Any) -> int:
+            if isinstance(n, bool) or not isinstance(n, int):
+                raise FormulaError(f"{fname}(name, n): n must be a whole "
+                                   f"number.")
+            if metric is not None and not isinstance(metric, str):
+                raise FormulaError(f"{fname}(...): metric= is a metric's "
+                                   f"name.")
+            try:
+                changed, log = match.zone_resize(
+                    _zone_name(name, fname), n, metric, grow=grow,
+                    blocked=bool(blocked), hooks=bool(hooks))
+            except VTTError as ex:
+                raise FormulaError(f"{fname}: {ex}")
+            match.surface_log(log)
+            return changed
+
+        def _zone_grow(name: Any, n: Any = 1, metric: Any = None,
+                       blocked: Any = False, hooks: Any = True) -> int:
+            """zone_grow(name, n=1, metric=None, blocked=False,
+            hooks=True): add to zone `name` every cell within n of it (the
+            metric, else default_distance_metric); off-map and void cells
+            stay out. blocked=True grows ring by ring and skips the cells
+            its move check refuses (move_block, else
+            zone_move_block_condition): gas spreading around a wall. The
+            units it newly covers get on_enter / on_cell_enter / on_stop /
+            on_cell_stop (`zone_resized` 'grow'). Returns the cells added.
+            An aura is refused."""
+            return _zone_resize_fn("zone_grow", True, name, n, metric,
+                                   blocked, hooks)
+
+        def _zone_shrink(name: Any, n: Any = 1, metric: Any = None,
+                         hooks: Any = True) -> int:
+            """zone_shrink(name, n=1, metric=None, hooks=True): take from
+            zone `name` every cell within n of its outside (off-map and
+            void cells count as outside). The units it leaves get
+            on_cell_exit / on_exit (`zone_resized` 'shrink'). Returns the
+            cells removed. An aura is refused."""
+            return _zone_resize_fn("zone_shrink", False, name, n, metric,
+                                   False, hooks)
 
         def _zone_can_move(name: Any, dx: Any, dy: Any) -> bool:
             """zone_can_move(name, dx, dy): whether zone_move(name, dx, dy)
@@ -12720,6 +12926,8 @@ class FormulaEngine:
         ns["zone_place"]        = _zone_place
         ns["zone_move"]         = _zone_move
         ns["zone_step"]         = _zone_step
+        ns["zone_grow"]         = _zone_grow
+        ns["zone_shrink"]       = _zone_shrink
         ns["zone_can_move"]     = _zone_can_move
         def _watch_add(name: Any, condition: Any, effect: Any = "",
                        once: Any = False, each: Any = False,
@@ -14420,7 +14628,8 @@ class FormulaEngine:
         def _entities_in_area(x: Any, y: Any, n: Any,
                               mode: Any = "square_radius_distance",
                               cover: Any = None, min_cover: Any = None,
-                              cover_body: Any = None) -> list:
+                              cover_body: Any = None, los: Any = None,
+                              caster: Any = None) -> list:
             """entities_in_area(x, y, n, mode): coord-rooted version of
             entities_within. Returns alive entity ids whose FOOTPRINT
             comes within distance n of the POINT (x, y) (nearest covered
@@ -14433,12 +14642,24 @@ class FormulaEngine:
             euclidean disc cells_in_burst(x, y, n, cover=...) covers (the
             mode is ignored), its body judged by area_cover_body or
             cover_body= (body, max, sum); min_cover= (that unit, or 'any')
-            keeps the units covered at least that much."""
+            keeps the units covered at least that much.
+
+            los= / caster= (#107, as cells_in_burst): a unit counts when a
+            line of that kind from the centre reaches one of its cells
+            inside the area."""
             unit, thr = _cover_opts("entities_in_area", cover, min_cover,
                                     _cover_unit())
+            setup = _los_setup(los, caster, "entities_in_area")
+            origin = None
+            if setup is not None:
+                origin = (_half_coord(x, "entities_in_area", "x"),
+                          _half_coord(y, "entities_in_area", "y"))
             if unit is not None or thr is not None:
                 pairs = _cells_in_burst(x, y, n, cover=_RAW_COVER,
                                         limit=cell_limit, bounds=_grid())
+                if setup is not None:
+                    pairs = _los_apply(pairs, origin, setup,
+                                       "entities_in_area")
                 return _unit_cover(
                     "entities_in_area", _shares_of(pairs), unit, thr,
                     cover_body, lambda e: match.cell_entity_distance(
@@ -14460,6 +14681,14 @@ class FormulaEngine:
                 d = match.cell_entity_distance(x, y, e, mode)
                 if d <= n:
                     scored.append((d, eid))
+            if setup is not None and scored:
+                reach = set(_los_apply(
+                    _cells_in_burst(x, y, n, mode, limit=cell_limit,
+                                    bounds=_grid()),
+                    origin, setup, "entities_in_area"))
+                scored = [(d, eid) for d, eid in scored
+                          if any(c in reach for c in match.entity_cells(
+                              match.entities[eid]))]
             scored.sort(key=lambda t: (t[0], t[1]))
             return [eid for _, eid in scored]
         ns["entities_in_area"] = _entities_in_area
@@ -14587,15 +14816,32 @@ class FormulaEngine:
 
         _occupants = _Occupants
 
+        def _search_cells(fname: str, cx1: int, cy1: int, cx2: int,
+                          cy2: int, width: Any, lmp: Any) -> list:
+            """#314: the cells a line search walks, near->far: the thin
+            line, or with width= the strip of cells_in_line(width=)."""
+            if width is None:
+                return match._line_cells(cx1, cy1, cx2, cy2, mp=lmp)
+            if isinstance(width, bool) or not isinstance(width, (int, float)) \
+                    or not math.isfinite(width) or width <= 0:
+                raise FormulaError(f"{fname}(...): width= is a number of "
+                                   f"cells above 0, got {width!r}.")
+            return [tuple(c) for c in _cells_in_line(
+                cx1, cy1, cx2, cy2, width, limit=cell_limit,
+                bounds=(lmp.grid_width, lmp.grid_height, lmp.voids))]
+
         def _entities_in_line_ignorelos(x1: Any, y1: Any,
-                                        x2: Any, y2: Any) -> list:
-            """entities_in_line_ignorelos(x1, y1, x2, y2): alive entity ids
-            on the geometric line from (x1,y1) to (x2,y2), INCLUDING the
-            endpoints, ordered near->far (same line walk as has_los, but
-            opacity is ignored — walls don't stop the count). A large entity
-            counts if any footprint cell is on the line (listed once, at its
-            nearest cell). For the sight-aware version that stops at terrain
-            and skips the shooter and target, use entities_on_los."""
+                                        x2: Any, y2: Any,
+                                        width: Any = None) -> list:
+            """entities_in_line_ignorelos(x1, y1, x2, y2, width=None): alive
+            entity ids on the geometric line from (x1,y1) to (x2,y2),
+            INCLUDING the endpoints, ordered near->far (same line walk as
+            has_los, but opacity is ignored — walls don't stop the count). A
+            large entity counts if any footprint cell is on the line (listed
+            once, at its nearest cell). width= (#314) searches the strip
+            cells_in_line(width=) covers. For the sight-aware version that
+            stops at terrain and skips the shooter and target, use
+            entities_on_los."""
             cx1 = _coord_int(x1, "entities_in_line_ignorelos", "x1")
             cy1 = _coord_int(y1, "entities_in_line_ignorelos", "y1")
             cx2 = _coord_int(x2, "entities_in_line_ignorelos", "x2")
@@ -14604,7 +14850,8 @@ class FormulaEngine:
             here = _occupants(lmp)
             out: list = []
             seen: set = set()
-            for cell in match._line_cells(cx1, cy1, cx2, cy2, mp=lmp):
+            for cell in _search_cells("entities_in_line_ignorelos", cx1, cy1,
+                                      cx2, cy2, width, lmp):
                 for eid in sorted(here.get(cell, ())):
                     if eid not in seen:
                         seen.add(eid)
@@ -14612,21 +14859,27 @@ class FormulaEngine:
             return out
 
         def _entities_on_los(x1: Any, y1: Any, x2: Any, y2: Any,
-                             viewer: Any = None) -> list:
-            """entities_on_los(x1, y1, x2, y2, viewer=None): alive entity ids
-            STRICTLY BETWEEN (x1,y1) and (x2,y2) that the viewer has line of
-            sight to (terrain past an opaque cell is cut off), ordered
-            near->far. The endpoints (a shooter at the start, the target at
-            the end) are excluded — these are the bodies IN THE WAY. Compose
-            the block rule yourself, e.g.
-            `for e in entities_on_los(sx,sy,tx,ty): if not entity[e].tiny:
-            fail('blocked')`. viewer is for viewer-conditional opacity."""
+                             viewer: Any = None, los: Any = None,
+                             width: Any = None) -> list:
+            """entities_on_los(x1, y1, x2, y2, viewer=None, los=None,
+            width=None): alive entity ids STRICTLY BETWEEN (x1,y1) and
+            (x2,y2) that the viewer has line of sight to (terrain past an
+            opaque cell is cut off), ordered near->far. The endpoints (a
+            shooter at the start, the target at the end) are excluded —
+            these are the bodies IN THE WAY. Compose the block rule
+            yourself, e.g. `for e in entities_on_los(sx,sy,tx,ty): if not
+            entity[e].tiny: fail('blocked')`. viewer is for
+            viewer-conditional opacity. los= (#107) cuts the line by that
+            line kind instead of sight; width= (#314) searches the strip
+            cells_in_line(width=) covers, each cell judged by its own line
+            from the start cell."""
             cx1 = _coord_int(x1, "entities_on_los", "x1")
             cy1 = _coord_int(y1, "entities_on_los", "y1")
             cx2 = _coord_int(x2, "entities_on_los", "x2")
             cy2 = _coord_int(y2, "entities_on_los", "y2")
             vid = None if viewer is None else _eid(viewer)
             lmp = _view_map(vid)
+            test = _line_test(los, vid, lmp, "entities_on_los")
             here = _occupants(lmp)
             # Exclude the shooter and target BY ID, not just their anchor
             # cells: a large shooter/target's body can extend onto the
@@ -14635,13 +14888,15 @@ class FormulaEngine:
             out: list = []
             seen: set = set(endpoint_ids)
             ends = ((cx1, cy1), (cx2, cy2))
-            for cell in [c for c in match._line_cells(cx1, cy1, cx2, cy2,
-                                                      mp=lmp)
+            for cell in [c for c in _search_cells(
+                             "entities_on_los", cx1, cy1, cx2, cy2, width,
+                             lmp)
                          if c not in ends]:
                 ids = here.get(cell)
                 if not ids:
                     continue
-                if not match.has_los(vid, cx1, cy1, cell[0], cell[1], lmp):
+                if not match.has_los(vid, cx1, cy1, cell[0], cell[1], lmp,
+                                     test):
                     continue
                 for eid in sorted(ids):
                     if eid not in seen:
@@ -14649,34 +14904,50 @@ class FormulaEngine:
                         out.append(eid)
             return out
 
+        def _line_test(los: Any, vid: Any, lmp: Any, fname: str) -> Any:
+            """#107: a line kind's test for `los=`, or None (sight)."""
+            if los is None:
+                return None
+            try:
+                return match.line_blocker(los, vid, lmp)
+            except VTTError as ex:
+                raise FormulaError(f"{fname}(...): {ex}")
+
         def _first_opaque(x1: Any, y1: Any, x2: Any, y2: Any,
-                          viewer: Any = None) -> Any:
-            """first_opaque(x1, y1, x2, y2, viewer=None): the first opaque
-            cell strictly between the two points (near->far) as an (x, y)
-            pair, or None if the line is clear of terrain. Read the result
-            with coord_x / coord_y. The terrain a beam would strike."""
+                          viewer: Any = None, los: Any = None) -> Any:
+            """first_opaque(x1, y1, x2, y2, viewer=None, los=None): the
+            first opaque cell strictly between the two points (near->far)
+            as an (x, y) pair, or None if the line is clear of terrain. Read
+            the result with coord_x / coord_y. The terrain a beam would
+            strike. los= (#107) asks for the first cell of that line kind."""
             cx1 = _coord_int(x1, "first_opaque", "x1")
             cy1 = _coord_int(y1, "first_opaque", "y1")
             cx2 = _coord_int(x2, "first_opaque", "x2")
             cy2 = _coord_int(y2, "first_opaque", "y2")
             vid = None if viewer is None else _eid(viewer)
-            return match.first_opaque(vid, cx1, cy1, cx2, cy2, _view_map(vid))
+            lmp = _view_map(vid)
+            return match.first_opaque(vid, cx1, cy1, cx2, cy2, lmp,
+                                      _line_test(los, vid, lmp,
+                                                 "first_opaque"))
 
         def _raycast(x1: Any, y1: Any, x2: Any, y2: Any,
-                     viewer: Any = None) -> Any:
-            """raycast(x1, y1, x2, y2, viewer=None): the IMPACT point of a
+                     viewer: Any = None, los: Any = None) -> Any:
+            """raycast(x1, y1, x2, y2, viewer=None, los=None): the IMPACT point of a
             beam cast from (x1,y1) toward (x2,y2) — the farthest cell with
             clear sight before terrain stops it, as an (x, y) pair (read with
             coord_x / coord_y). (x2,y2) if the line is clear; the last clear
             cell before the first opaque one otherwise. The companion to
             first_opaque (which returns the blocker); raycast returns where
-            the beam LANDS — for placing an effect at the point of impact."""
+            the beam LANDS — for placing an effect at the point of impact.
+            los= (#107) casts a line of that kind instead."""
             cx1 = _coord_int(x1, "raycast", "x1")
             cy1 = _coord_int(y1, "raycast", "y1")
             cx2 = _coord_int(x2, "raycast", "x2")
             cy2 = _coord_int(y2, "raycast", "y2")
             vid = None if viewer is None else _eid(viewer)
-            return match.raycast(vid, cx1, cy1, cx2, cy2, _view_map(vid))
+            lmp = _view_map(vid)
+            return match.raycast(vid, cx1, cy1, cx2, cy2, lmp,
+                                 _line_test(los, vid, lmp, "raycast"))
 
         def _entities_in_cone(x: Any, y: Any, direction: Any, length: Any,
                               half_angle: Any = None,
@@ -14684,7 +14955,7 @@ class FormulaEngine:
                               origin: Any = None, metric: Any = None,
                               caster: Any = None, cover: Any = None,
                               min_cover: Any = None,
-                              cover_body: Any = None) -> list:
+                              cover_body: Any = None, los: Any = None) -> list:
             """entities_in_cone(x, y, direction, length, half_angle=None,
             include_origin=False, end=None, origin=None, metric=None,
             caster=None): alive entity ids inside the cone (see
@@ -14692,13 +14963,17 @@ class FormulaEngine:
             from origin, id). The cone's source body (the unit standing on
             (x, y), or caster=) is left out unless include_origin=True.
             cover= / min_cover= / cover_body= (#647) as entities_in_area,
-            over the cone's exact cell shares (cells_in_cone's cover=)."""
+            over the cone's exact cell shares (cells_in_cone's cover=).
+            los= (#107) as cells_in_cone: a unit counts when a line of that
+            kind reaches one of its cells inside the cone."""
             unit, thr = _cover_opts("entities_in_cone", cover, min_cover,
                                     _cover_unit())
             if unit is not None or thr is not None:
                 kc = {"cover": _RAW_COVER}
                 if caster is not None:
                     kc["caster"] = caster
+                if los is not None:
+                    kc["los"] = los
                 pairs = _cone_call(
                     lambda **k2: _cells_in_cone(limit=cell_limit,
                                                 bounds=_grid(), **k2),
@@ -14718,7 +14993,8 @@ class FormulaEngine:
                 "entities_in_cone",
                 (x, y, direction, length, half_angle, include_origin, end,
                  origin, metric),
-                {"caster": caster} if caster is not None else {}))
+                dict(({"caster": caster} if caster is not None else {}),
+                     **({"los": los} if los is not None else {}))))
             cx0 = _coord_int(x, "entities_in_cone", "x")
             cy0 = _coord_int(y, "entities_in_cone", "y")
             # Order by NEAREST covered cell to the origin (so a large entity
@@ -14752,17 +15028,23 @@ class FormulaEngine:
             return [eid for (_x, _y, eid) in sorted(_alive_at(cells))]
 
         def _entities_in_line_until(x1: Any, y1: Any, x2: Any, y2: Any,
-                                    max_targets: Any, viewer: Any = None) -> list:
+                                    max_targets: Any, viewer: Any = None,
+                                    los: Any = None,
+                                    width: Any = None) -> list:
             """entities_in_line_until(x1, y1, x2, y2, max_targets,
-            viewer=None): the first `max_targets` alive entity ids the
-            segment passes through, near->far, endpoints INCLUDED — the
-            capped sibling of entities_in_line_ignorelos, for 'a shot that
-            pierces up to N targets'. With a `viewer`, sight is cut at the
-            first opaque cell (LOS-aware); without one, walls are ignored.
-            A large body counts once, at its nearest cell. max_targets <= 0
-            returns []. For armor-limited penetration (depth varies by what
-            it hits) loop entities_in_line_ignorelos / entities_on_los with
-            your own accumulator instead."""
+            viewer=None, los=None, width=None): the first `max_targets`
+            alive entity ids the segment passes through, near->far,
+            endpoints INCLUDED — the capped sibling of
+            entities_in_line_ignorelos, for 'a shot that pierces up to N
+            targets'. With a `viewer`, sight is cut at the first opaque cell
+            (LOS-aware); without one, walls are ignored. los= (#107) cuts
+            it at the first cell of that line kind instead. width= (#314)
+            searches the strip cells_in_line(width=) covers, each cell
+            judged by its own line from the start cell. A large body counts
+            once, at its nearest cell. max_targets <= 0 returns []. For
+            armor-limited penetration (depth varies by what it hits) loop
+            entities_in_line_ignorelos / entities_on_los with your own
+            accumulator instead."""
             cx1 = _coord_int(x1, "entities_in_line_until", "x1")
             cy1 = _coord_int(y1, "entities_in_line_until", "y1")
             cx2 = _coord_int(x2, "entities_in_line_until", "x2")
@@ -14775,16 +15057,22 @@ class FormulaEngine:
                 return []
             vid = None if viewer is None else _eid(viewer)
             lmp = _view_map(vid)
+            test = _line_test(los, vid, lmp, "entities_in_line_until")
             here = _occupants(lmp)
             out: list = []
             seen: set = set()
-            for cell in match._line_cells(cx1, cy1, cx2, cy2, mp=lmp):
-                # With a viewer, stop the line at the first opaque cell
-                # (a wall halts the shot); the start cell never blocks.
-                if vid is not None and cell != (cx1, cy1) and \
+            for cell in _search_cells("entities_in_line_until", cx1, cy1,
+                                      cx2, cy2, width, lmp):
+                # With a viewer (or los=), stop the line at the first cell
+                # that blocks it (a wall halts the shot); the start cell
+                # never blocks. A strip judges each cell on its own line.
+                if (vid is not None or test is not None) \
+                        and cell != (cx1, cy1) and \
                         not match.has_los(vid, cx1, cy1, cell[0], cell[1],
-                                          lmp):
-                    break
+                                          lmp, test):
+                    if width is None:
+                        break
+                    continue
                 for eid in sorted(here.get(cell, ())):
                     if eid not in seen:
                         seen.add(eid)
@@ -15697,19 +15985,24 @@ class FormulaEngine:
             return match._entity_has_los(_eid(eid_t), _cell_arg(x, "can_see_losonly", "x"), _cell_arg(y, "can_see_losonly", "y"))
 
         def _has_los(x1: Any, y1: Any, x2: Any, y2: Any,
-                     viewer: Any = None) -> bool:
-            """has_los(x1,y1,x2,y2,viewer=None): clear line of sight between
-            two cells? Pass a viewer entity for viewer-conditional opacity
-            (without one, such conditions read transparent)."""
+                     viewer: Any = None, los: Any = None) -> bool:
+            """has_los(x1,y1,x2,y2,viewer=None,los=None): clear line of
+            sight between two cells? Pass a viewer entity for
+            viewer-conditional opacity (without one, such conditions read
+            transparent). los= (#107: 'move', 'tag:<filter>',
+            'when:<expression>' or a line_kinds name) asks whether a line
+            of that kind is clear instead (the viewer is the unit it reads
+            for)."""
             vid = None if viewer is None else _eid(viewer)
             ve = match.entities.get(vid) if vid else None
             if _map_stack and ve is not None and ve.map != _map_stack[-1].name:
                 return False               # no sight across maps
+            lmp = _view_map(vid)
             return match.has_los(vid, _cell_arg(x1, "has_los", "x1"),
                                  _cell_arg(y1, "has_los", "y1"),
                                  _cell_arg(x2, "has_los", "x2"),
                                  _cell_arg(y2, "has_los", "y2"),
-                                 _view_map(vid))
+                                 lmp, _line_test(los, vid, lmp, "has_los"))
 
         # #638: corner-to-corner lines (5e / 4e / Pathfinder cover). Points
         # are in cell units, a half (3.5) a grid line, so a cell's corners
