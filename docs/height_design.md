@@ -1,12 +1,13 @@
-# Heights and 3D space (#37): design in progress
+# Heights and 3D space (#37): agreed design, not scheduled
 
-Status: parked on the large-feature list (#37 in `docs/feature_ideas.md`),
-NOT agreed and NOT scheduled. The user proposed it after a discussion with
-a player of their group and chose to record it before building anything.
-§1 is what the user settled, §3 the open questions with options and a
-recommendation each, §4 what the build will touch. Nothing here is built.
-Settle §3 with the user before any code (CLAUDE.md §6 "Large features"),
-then mark this file agreed and add a build order.
+Status: every question in §3 is answered (agreed with the user), and the
+feature stays parked on the large-feature list (#37 in
+`docs/feature_ideas.md`) until the user picks it. The user proposed it
+after a discussion with a player of their group and chose to settle the
+design before building anything. §1 is the summary of what was settled,
+§3 each question with its answer, §4 what the build will touch. The build
+order is Q20. Nothing here is built; read the whole file before starting,
+and ask before deviating from it (CLAUDE.md §6 "Large features").
 
 ## Why
 
@@ -66,27 +67,27 @@ vertical axis:
 - **#375 Edge walls** (parked): a wall on a cell's edge would need a height
   of its own.
 
-## 3. Open questions
+## 3. Questions and answers
 
-Each has a recommendation; agreed ones say so. Open: 23a (seats on and in a vehicle). Everything else is agreed; the file becomes the agreed design once 23a is settled.
+Every question is agreed; each records the user's answer or the
+recommendation the user took.
 
 ### The model
 
 1. **Switch.** A system rule `height_mode`, off by default. Later PRs add
    their own rules where systems differ. Agreed.
-2. **Lengths.** Agreed, with 2a-2c. Two system rules that work without `height_mode` too:
+2. **Lengths.** Two system rules that work without `height_mode` too:
    `cell_size` (default 1, the length of a cell's side) and `length_unit`
    (default `m`, the name printed in replies, "3.5 m"). A D&D port sets
-   `cell_size 5`, `length_unit ft`. Rec: yes.
+   `cell_size 5`, `length_unit ft`. Agreed, with 2a-2c.
    - 2a. Every height and 3D length is in the length unit: altitude, body
      height, elevation, ray range, sphere radius, what `distance_3d`
      returns. The 2D functions keep counting cells (with 1 m cells the two
-     agree); a formula converts with `rule_get('cell_size')`. Rec: yes.
+     agree); a formula converts with `rule_get('cell_size')`. Agreed.
    - 2b. Metric defaults: `default_body_height` 1.8, `eye_height` 0.9 of
-     the body (1.62 m), `max_step_height` 0.5. Rec: yes.
+     the body (1.62 m), `default_step_height` 0.5 (3c-i). Agreed.
    - 2c. `!dist` prints the length beside the cell count ("4 cells, 4 m";
-     "4 cells, 20 ft" in a D&D port); formulas keep plain numbers. Rec:
-     yes.
+     "4 cells, 20 ft" in a D&D port); formulas keep plain numbers. Agreed.
 3. **A unit's vertical position.** Agreed (user): two values, an absolute
    `z` (the bottom of the body; its top is z + body height) and an
    `altitude` above the floor under it. A single altitude var would bump a
@@ -277,7 +278,7 @@ New functions; the 2D ones keep measuring flat.
     seat's height, carried on every move as x and y are; a flying vehicle
     carries its riders at their seat offsets. The user: a rider ON a mount
     and a driver IN a vehicle differ (a car's driver doesn't add 1.8 m on
-    top of the car). Open, 23a.
+    top of the car): 23a.
     - 23a. **Seats on and in.** Seat fields:
       - `seat_height`: the rider's bottom above the vehicle's bottom.
         Default: the vehicle's body height for an outside seat (a rider
@@ -294,7 +295,7 @@ New functions; the 2D ones keep measuring flat.
 
       An outside rider adds its box above the vehicle (a horse 1.6 m with
       a rider on it reaches 3.4 m): stacking (Q15) and rays see both
-      boxes. Rec: yes.
+      boxes. Agreed.
 24. **Snake segments and located parts.** The trail records z with x and
     y, so segments take the height the head had on their cell (a flying
     serpent's body follows its path in the air); a re-lay after a teleport
