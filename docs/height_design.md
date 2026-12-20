@@ -68,7 +68,7 @@ vertical axis:
 
 ## 3. Open questions
 
-Each has a recommendation; agreed ones say so. Open: 10 (the proposed primitive), 17, 20, 21-27.
+Each has a recommendation; agreed ones say so. Open: 23a (seats on and in a vehicle). Everything else is agreed; the file becomes the agreed design once 23a is settled.
 
 ### The model
 
@@ -218,7 +218,7 @@ New functions; the 2D ones keep measuring flat.
     length kept; the GM rolls the angles with its own dice and
     distribution, so recoil, a cone of fire or a normal spread compose,
     and a low aim lands sooner through `raycast_3d`. No spread function or
-    `spread_shape` rule. Rec: yes.
+    `spread_shape` rule. Agreed.
 11. **Near misses.** Agreed as primitives: `units_near_ray(ray, radius)`
     and `cells_along_ray(ray)` (each cell with the heights the ray passes
     through). Suppression is the GM's composition over them (a status on
@@ -245,7 +245,7 @@ New functions; the 2D ones keep measuring flat.
 17. **Sight and fog.** Under a rule `sight_height`, `has_los` and fog draw
     their lines from eye height to any point of the target's box, through
     the terrain: high ground sees over a low wall, a unit crouched behind a
-    crate stays hidden. Rec: yes, in its own PR.
+    crate stays hidden. Agreed, in its own PR.
 18. **Existing areas.** Bursts, cones, lines and the shape grammar take an
     optional `z=` (an airburst) and `height=` band; without them a 2D area
     stays a column covering every height. Agreed, with 17.
@@ -256,57 +256,59 @@ New functions; the 2D ones keep measuring flat.
     parity (CLAUDE.md §2). Agreed, the last PR.
 20. **Order.** After this file is agreed, four PRs: the model and the
     primitives (1-14); stacking and movement (15-16); sight, fog, areas and
-    zone bands (6, 17, 18); rendering (19). Rec: yes.
+    zone bands (6, 17, 18); rendering (19). Agreed.
 
 ### Further questions
 
 21. **Several solid spans per cell** (ceilings, upper floors, bridges,
     overhangs, tunnels; the user raised ceilings and tiers of floors at
-    Q5).
-    - (a) One column now (`elevation`), spans a later idea. Every floor
-      lookup written for one column (the floor under a unit, step checks,
-      rays, stacking, sight) is reworked when spans arrive.
-    - (b) Spans in the model from the first PR: a cell's solid ground is a
-      list `solids: [[bottom, top], ...]`, and `elevation: 3` stays the
-      shorthand for one span from below the map up to 3, so a common map
-      still writes one number. The floor under a unit is the top of the
-      highest span at or below its z + step-up height (z is stored, 3a);
-      a span above a unit is a ceiling: a body that would overlap it can't
-      enter (a low tunnel stops a tall unit, a flyer can't rise through a
-      roof); rays and sight stop inside any span. Drawing follows Q19 (the
-      highest unit in a cell shown, the rest in the legend); `!map
-      heights` lists a cell's spans.
-
-    Rec (b): the lookups are written once, and the floors of a small
-    building can share one map (separate maps, #40, stay the tool for
-    large interiors).
+    Q5). Agreed (user): a separate medium feature built on this one, idea
+    #655. #37 keeps one solid column per cell. So that #655 extends it in
+    one place, every floor lookup goes through one helper (the floor under
+    a cell at a height, and whether a box fits a cell), never a direct
+    read of `elevation`. #655's proposal (spans as `solids: [[bottom,
+    top], ...]`, `elevation` the one-span shorthand, ceilings stopping
+    bodies and lines) is in its entry.
 22. **Corpses.** A corpse keeps a box at the floor where it fell, its
     footprint times a `corpse_height` rule (0.3). Rays pass corpses unless
     a call asks for them (`corpses=True`), so a body is cover only where
-    the GM makes it so. Rec: yes.
-23. **Riders and vehicles.** A seat's `height` field (default the
-    vehicle's body height: the rider sits on top) puts the rider's z at
-    the vehicle's z + that height, carried on every move as x and y are; a
-    hidden rider has no box (rays and spheres skip it, as area searches do
-    today); a flying vehicle carries its riders at their seat offsets.
-    Rec: yes.
+    the GM makes it so. Agreed.
+23. **Riders and vehicles.** Agreed: a rider's z is the vehicle's z + its
+    seat's height, carried on every move as x and y are; a flying vehicle
+    carries its riders at their seat offsets. The user: a rider ON a mount
+    and a driver IN a vehicle differ (a car's driver doesn't add 1.8 m on
+    top of the car). Open, 23a.
+    - 23a. **Seats on and in.** Seat fields:
+      - `seat_height`: the rider's bottom above the vehicle's bottom.
+        Default: the vehicle's body height for an outside seat (a rider
+        on top), 0 for an inside one.
+      - `inside` (bool): the rider sits within the vehicle's box. Its box
+        is cut to the vehicle's top plus `exposed` (default 0: nothing
+        shows; a tank commander in a hatch 0.6), so it never makes the
+        vehicle taller; a ray reaching the covered part meets the
+        vehicle's box first and stops there, the exposed part can be hit
+        directly.
+      - A seat without a region (a hidden rider) counts as inside with
+        nothing exposed: the rider has no box of its own (rays and spheres
+        skip it, as area searches do today).
+
+      An outside rider adds its box above the vehicle (a horse 1.6 m with
+      a rider on it reaches 3.4 m): stacking (Q15) and rays see both
+      boxes. Rec: yes.
 24. **Snake segments and located parts.** The trail records z with x and
     y, so segments take the height the head had on their cell (a flying
     serpent's body follows its path in the air); a re-lay after a teleport
     puts each segment at its floor + the head's altitude. A located part
-    keeps a z offset from its body root (`__part_z`, default 0). Rec: yes.
+    keeps a z offset from its body root (`__part_z`, default 0). Agreed.
 25. **Nested maps.** Each map measures its own heights: an inner map's
     units keep their z when the carrier climbs or flies, and rays don't
-    cross between maps (cross-map "no relation", as in 2D). Rec: yes.
-26. **Prefabs and templates.** Tiles stamp their elevation and spans as
-    saved (tile data); units land per 3e at the floor + their saved
-    altitude; templates keep altitude and drop z (3e). Rec: yes.
+    cross between maps (cross-map "no relation", as in 2D). Agreed.
+26. **Prefabs and templates.** Tiles stamp their elevation as saved (tile
+    data); units land per 3e at the floor + their saved altitude;
+    templates keep altitude and drop z (3e). Agreed.
 27. **Fog memory.** A remembered cell shows its current elevation, as
     memory shows current terrain today (no snapshot of what was seen).
-    Rec: yes.
-
-Open from the first round: 17 (sight and fog from eye height) and 20 (the
-PR order).
+    Agreed.
 
 ## 4. What the build will touch
 
