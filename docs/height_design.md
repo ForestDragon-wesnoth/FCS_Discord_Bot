@@ -68,7 +68,7 @@ vertical axis:
 
 ## 3. Open questions
 
-Each has a recommendation; agreed ones say so.
+Each has a recommendation; agreed ones say so. Q1-Q3 are agreed.
 
 ### The model
 
@@ -115,7 +115,7 @@ Each has a recommendation; agreed ones say so.
      walk refused, a push stopping before it) and is bypassed some other
      way (a jump, a ladder, flight). A unit's `__terrain_follow` (true)
      keeps its altitude above the terrain (a helicopter hugging the
-     ground). Open:
+     ground). Details:
      - 3c-i. **The value.** A var named by a `step_height_var` rule
        (default `step_height`), else the rule `default_step_height` (0.5),
        so items and passives can change it. A vehicle's applies when a
@@ -129,7 +129,7 @@ Each has a recommendation; agreed ones say so.
        with a drop greater than the unit's step-up height, `fall_distance`
        bound (the GM's passive decides the damage). A system where a unit
        can't walk off a high ledge refuses it through a formula condition
-       (the user: customizable over hardcoded). Open, 3c-v.
+       (the user: customizable over hardcoded), 3c-v.
      - 3c-v. **Step conditions.** Two expression rules, each with a
        per-unit override as `__death_condition` has
        (`__step_up_condition` / `__step_down_condition`):
@@ -144,7 +144,7 @@ Each has a recommendation; agreed ones say so.
        one. A condition that fails to read allows the step (fail-open,
        as the block conditions), with one ⚠️ per command. Teleports and
        vertical moves (3d) don't read them. `!map cell ... for=` names
-       which condition refused a step. Rec: yes.
+       which condition refused a step. Agreed.
      - 3c-iv. **Block conditions see heights.** Tile, zone and corpse
        block conditions bind `step_rise` (the next floor minus the mover's
        z, negative going down), so a GM composes "won't walk off a cliff"
@@ -164,10 +164,14 @@ Each has a recommendation; agreed ones say so.
    - 3e. **Arrivals.** Agreed. Spawns, revives and teleports without a
      height land at floor + the unit's altitude, so a template of a flyer
      (it keeps altitude, z is stripped) spawns at its altitude anywhere.
-   - 3f. **Gravity.** The engine knows no flight: a unit raised above the
-     floor stays there until something lowers it (`on_fall` as in
-     3c-iii). A non-flyer knocked into the air falls by a GM passive. Rec: yes (a rule later if
-     every system composes the same passive).
+   - 3f. **Gravity.** Agreed. The engine knows no flight: a unit raised
+     above the floor stays there until something lowers it (`on_fall` as
+     in 3c-iii). A non-flyer knocked into the air falls by a GM passive
+     (an `on_turn_end` or `on_entity_moved` passive calling
+     `set_altitude(self, 0)` unless the unit flies). Later idea (user): a
+     default gravity system, a rule (with a per-unit flight test) that
+     brings units down without a passive, once systems show what they
+     compose.
    - 3g. **Terrain edited under a unit.** Agreed. A unit on the floor
      moves with it (a rise lifts it, a drop past its step-up height fires
      `on_fall`); a unit above keeps z, and one the new floor reaches is set on top of it
