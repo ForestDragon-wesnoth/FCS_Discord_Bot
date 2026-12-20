@@ -12772,19 +12772,33 @@ class FormulaEngine:
                 raise FormulaError(f"zone_can_move: {ex}")
 
         def _zone_anchor(name: Any, eid: Any, radius: Any = 0,
-                         metric: Any = "square_radius") -> int:
-            """zone_anchor(name, eid, radius=0, metric="square_radius"):
+                         metric: Any = "square_radius", los: Any = None,
+                         shape: Any = None, arc: Any = None,
+                         toward: Any = None) -> int:
+            """zone_anchor(name, eid, radius=0, metric="square_radius",
+            los=None, shape=None, arc=None, toward=None):
             bind a zone to an entity as an AURA and stamp its cells now (a
             footprint-aware disc of `radius` around `eid`). The cells
             re-stamp whenever the anchor moves. radius 0 = exactly the
             anchor's footprint. Returns the cell count. The 'burning aura'
-            / 'commander's banner' primitive."""
+            / 'commander's banner' primitive.
+
+            shape   'cone' (#446): a cone from the unit's body toward
+                    `toward` ('front' default, 'back', 'left', 'right' of
+                    its facing), `arc` degrees wide (default 90), reaching
+                    `radius` with a round end; it turns as the unit turns.
+            los     (#479) keep only the cells a line of that kind reaches
+                    from the unit's body: true / 'sight', 'move',
+                    'tag:<filter>', 'when:<expression>' or a line_kinds
+                    name; redrawn when the unit moves or turns and after
+                    each command that changed the match."""
             if isinstance(radius, bool) or not isinstance(radius, (int, float)):
                 raise FormulaError("zone_anchor(...): radius must be a number.")
             try:
                 return match.anchor_zone(
                     _aura_zone(_zone_name(name, "zone_anchor"), "re-anchored"), _eid(eid),
-                    int(radius), str(metric))
+                    int(radius), str(metric), los=los, shape=shape, arc=arc,
+                    toward=toward)
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
 

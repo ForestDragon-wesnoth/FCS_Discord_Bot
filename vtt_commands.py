@@ -2,7 +2,7 @@
 # vtt_commands.py
 from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
-from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec, line_kind_problem, parse_los_spec, ZONE_SHAPE_KEY, checked_zone_shape, turn_zone_shape
+from logic import STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, checked_zone_shape, turn_zone_shape
 from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    TEAM_LABEL_FIELD, TEAM_LABEL_MAX, TEAM_WRITE_FIELD,
                    TEAM_WRITE_MODES, STATUS_DEATH_FIELD, STATUS_DEATH_MODES,
@@ -1958,13 +1958,26 @@ async def _settle_after(ctx: ReplyContext, mgr: MatchManager, name: str,
         except VTTError as e:
             await refuse(ctx, f"❌ settling status auras: {e}")
     grants = m_post._grants_present()
+    los_auras = bool(m_post.los_auras())
     if (getattr(m_post, "_action_depth", 0) == 0
-            and (grants or m_post.sizes_on())):
+            and (grants or m_post.sizes_on() or los_auras)):
         if pre_state is not None:
             post_state = m_post.to_dict(include_history=False)
             due = _differs_in_undo_state(pre_state, post_state)
         else:
             due = not _settles_nothing(name, args)
+        if due and los_auras:
+            # #479: an aura that stops at walls redraws once after a
+            # command that changed the match (a door closed, a wall
+            # placed), before the grants settle on its new cells.
+            try:
+                warn, changed = m_post.redraw_los_auras()
+                m_post.surface_log(warn)
+            except VTTError as e:
+                changed = True
+                await refuse(ctx, f"❌ redrawing auras: {e}")
+            if changed:
+                post_state = None
         if due:
             # Sizes (#242): what the command changed (a part
             # attached or killed, a unit spawned) re-derives each
@@ -17360,6 +17373,9 @@ registry.annotate_sub(
         "on_transform <system> <name> <keep|drop|-> | "
         "if_source_lost <system> <name> <keep|remove|-> | "
         "team_while <system> <name> <team|@source|-> | "
+        "aura <system> <name> <zone_def> [radius=<n>] [metric=<m>] "
+        "[los] [los=<kind>] [shape=<burst|cone>] [arc=<deg>] "
+        "[toward=<front|back|left|right>] | aura <system> <name> - | "
         "team_priority <system> <name> <n|-> | "
         "team_label <system> <name> <text ...|-> | "
         "on_team_write <system> <name> <keep|remove|-> | "
@@ -32277,8 +32293,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # An aura's anchor stays with the original: the copy is a plain
         # zone on the cells the aura covers now.
         new = {k: copy.deepcopy(v) for k, v in z.items()
-               if k not in ("cells", "anchor", "anchor_radius",
-                            "anchor_metric", "status_aura")}
+               if k not in ("cells", "status_aura") + AURA_FIELDS}
         new["cells"] = kept
         dest.zones[new_name] = new
         dest.zone_touch(new_name)
@@ -32420,20 +32435,49 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         radius = 0
         # No metric named: the default_distance_metric rule (L131).
         metric = _default_metric(m)
-        if len(args) >= 4:
+        usage = ("!zone anchor <name> <eid> [radius] [metric] "
+                 + _AURA_OPTIONS_USAGE)
+        # #446 / #479: the options after the radius and metric, in any
+        # order: `los` / `los=<kind>`, shape=, arc=, toward=.
+        opts: Dict[str, str] = {}
+        plain: List[str] = []
+        for w in args[3:]:
+            k, eq, v = w.partition("=")
+            kl = k.lower()
+            if not eq and kl == "los":
+                kl, v, eq = "los", "true", "="
+            if eq:
+                if kl not in ("los", "shape", "arc", "toward") \
+                        or kl in opts:
+                    return await refuse(ctx, f"❌ Unexpected `{w}` — "
+                                             f"usage: `{usage}`")
+                opts[kl] = v
+            else:
+                plain.append(w)
+        if len(plain) > 2:
+            return await refuse(ctx, f"❌ Unexpected `{plain[2]}` — usage: "
+                                     f"`{usage}`")
+        if plain:
             try:
-                radius = int(args[3])
+                radius = int(plain[0])
             except ValueError:
                 return await refuse(ctx, "❌ radius must be a non-negative integer.")
-        if len(args) >= 5:
-            metric = args[4]
+        if len(plain) > 1:
+            metric = plain[1]
         try:
-            n = m.anchor_zone(name, eid, radius, metric)
+            n = m.anchor_zone(name, eid, radius, metric,
+                              los=opts.get("los"), shape=opts.get("shape"),
+                              arc=opts.get("arc"), toward=opts.get("toward"))
         except (NotFound, VTTError) as ex:
             return await refuse(ctx, f"❌ {ex}")
+        z = m.find_zone(name) or {}
         return await ctx.send(
-            f"Anchored `{name}` to `{eid}` (radius {radius}, {metric}): "
-            f"{n} cell(s). It now follows `{eid}`."
+            f"Anchored `{name}` to `{eid}` (radius {radius}, {metric}"
+            + _aura_text(z.get("anchor_shape"), z.get("anchor_arc"),
+                         z.get("anchor_toward"), z.get("anchor_los"))
+            + f"): {n} cell(s). It now follows `{eid}`"
+            + (" and turns with it" if z.get("anchor_shape") == "cone"
+               else "") + "."
         )
 
     # ---- unanchor <name> ----  (detach aura; leave cells static)
@@ -32909,6 +32953,11 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 "radius": z.get("anchor_radius", 0),
                 "metric": z.get("anchor_metric", "square_radius"),
             }
+            if z.get("anchor_shape") == "cone":
+                view["anchor"].update(shape="cone", arc=z.get("anchor_arc"),
+                                      toward=z.get("anchor_toward"))
+            if z.get("anchor_los") not in (None, False, ""):
+                view["anchor"]["los"] = z["anchor_los"]
         return await ctx.send(
             f"**zone `{name}`** ({len(cells)} cell(s))\n"
             f"```json\n{json.dumps(_hide_formula_fields(view), indent=2, sort_keys=True)}\n```"
@@ -32964,7 +33013,14 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     m, _query_pov(ctx, m), str(z["anchor"])):
                 # V43: the unit an aura follows only where the view sees it.
                 extras.append(
-                    f"aura→`{z['anchor']}` r{z.get('anchor_radius', 0)}")
+                    f"aura→`{z['anchor']}` r{z.get('anchor_radius', 0)}"
+                    + (f" cone {z.get('anchor_arc')}° "
+                       f"{z.get('anchor_toward')}"
+                       if z.get("anchor_shape") == "cone" else "")
+                    + (" los" if z.get("anchor_los") is True else
+                       f" los={z['anchor_los']}"
+                       if z.get("anchor_los") not in (None, False, "")
+                       else ""))
             tail = (" — " + "; ".join(extras)) if extras else ""
             lines.append(f"- `{name}`{_on_map(m, m.zone_map(name))}: "
                          f"{n} cell(s){tail}")
@@ -33810,10 +33866,31 @@ registry.annotate_sub(
           "`on_transform` key and level entries (`!status level`) "
           "override the definition's."),
 )
+# #446 / #479: the options an aura takes, on `!zone anchor` and a status's
+# aura field.
+_AURA_OPTIONS_USAGE = ("[los] [los=<kind>] [shape=<burst|cone>] "
+                       "[arc=<deg>] [toward=<front|back|left|right>]")
+_STATUS_AURA_TAIL = ("<name> <zone_def|-> [radius=<n>] [metric=<m>] "
+                     + _AURA_OPTIONS_USAGE)
+
+
+def _aura_text(shape: Any = None, arc: Any = None, toward: Any = None,
+               los: Any = None) -> str:
+    """An aura's shape and line kind in words, after its radius and
+    metric: `, a 90° cone to its front, stopped by sight` ("" for a
+    plain burst)."""
+    out = ""
+    if shape == "cone":
+        out += f", a {arc}° cone to its {toward}"
+    if los not in (None, False, ""):
+        out += (", stopped by sight" if los is True
+                else f", stopped by los={los}")
+    return out
+
+
 registry.annotate_sub(
     "status", "aura",
-    usage=("!status aura <name> <zone_def> [radius=<n>] [metric=<m>] | "
-           "<name> -"),
+    usage=("!status aura " + _STATUS_AURA_TAIL),
     desc=("#439: every unit holding the status carries a zone of the "
           "definition anchored to it (an aura around each of its body "
           "cells, radius 0 = the body; metric square_radius, manhattan or "
@@ -33823,7 +33900,13 @@ registry.annotate_sub(
           "or the holder dies. `-` removes the field. A level entry may "
           "set its own (`!status level <name> <n> aura ...`); there `-` "
           "means no aura at that level, and `unset aura` removes the "
-          "entry's field so the definition's applies."),
+          "entry's field so the definition's applies. `shape=cone` (#446) "
+          "points the aura from the holder's body toward a side of it "
+          "(`toward=`, default front), `arc=` degrees wide (default 90), "
+          "turning as the holder turns; `los` / `los=<kind>` (#479) keeps "
+          "only the cells a line of that kind reaches from the holder's "
+          "body (the line kinds of `los=`), redrawn after each command "
+          "that changed the match."),
 )
 registry.annotate_sub(
     "status", "if_source_lost",
@@ -34823,8 +34906,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         name, val = args[1], args[2]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
-        usage = (prefix.format(sub=sub)
-                 + " <name> <zone_def> [radius=<n>] [metric=<m>] | <name> -")
+        usage = (prefix.format(sub=sub) + " " + _STATUS_AURA_TAIL)
         if val.lower() in ("-", "default", "clear", "none"):
             _check_tail(args, 3, (), usage)
             m.status_definitions[name].pop(sub, None)
@@ -34833,11 +34915,26 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         opts = {}
         for w in args[3:]:
             k, eq, v = w.partition("=")
-            if not eq or k not in ("radius", "metric") or k in opts:
+            if not eq and k.lower() == "los":
+                k, v, eq = "los", "true", "="
+            if not eq or k not in ("radius", "metric", "los", "shape", "arc",
+                                   "toward") or k in opts:
                 return Refusal(f"❌ Unexpected `{w}` — usage: `{usage}`")
             opts[k] = v
         check_zone_def_name(val)
         rec = {"definition": val}
+        # #446 / #479: a cone pointing to a side of the holder, and a
+        # line kind its cells must be reached by.
+        shape, arc, toward = checked_aura_shape(
+            opts.get("shape"), opts.get("arc"), opts.get("toward"))
+        if shape == "cone":
+            rec.update(shape="cone", arc=arc, toward=toward)
+        if "los" in opts:
+            if parse_los_spec(opts["los"]) is not None:
+                if hasattr(m, "checked_aura_los"):
+                    m.checked_aura_los(opts["los"])
+                rec["los"] = (True if opts["los"].strip().lower()
+                              in LOS_SIGHT_WORDS else opts["los"])
         if "radius" in opts:
             try:
                 rec["radius"] = int(opts["radius"])
@@ -34858,7 +34955,10 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
                 f" ⚠️ No zone definition `{val}` yet: no aura is made until "
                 f"one exists.")
         return (f"`{name}` aura = zone of `{val}` radius {spec['radius']} "
-                f"({spec['metric']}) around each unit holding it." + note)
+                f"({spec['metric']})" + _aura_text(
+                    spec.get("shape"), spec.get("arc"), spec.get("toward"),
+                    spec.get("los"))
+                + " around each unit holding it." + note)
 
     if sub == TEAM_WHILE_FIELD:
         # #344: the team the bearer counts as while it holds the status.
@@ -37461,6 +37561,7 @@ async def dry_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # The sizes and zone grants it would settle (#242, #136), as after
         # a real command.
         if after is not None:
+            after.surface_log(after.redraw_los_auras()[0])
             after.surface_log(after.sync_touched_sizes())
         if after is not None and after._grants_present():
             after.surface_log(after.sync_zone_grants())
@@ -37873,6 +37974,7 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
                     cur = mgr.matches.get(mid)
                     if cur is not None:
                         _release_holds(cur)
+                        cur.surface_log(cur.redraw_los_auras()[0])
                         cur.surface_log(cur.sync_touched_sizes())
                         if cur._grants_present():
                             cur.surface_log(cur.sync_zone_grants())
@@ -44607,7 +44709,16 @@ _SUB_DESCS = {
         "Bind the zone to a unit as an AURA: its cells become every cell "
         "within [radius] (default 0 = the body) of any cell the unit "
         "covers, by [metric] (square_radius, manhattan or euclidean), and "
-        "follow the unit as it moves. Anchor loss follows the "
+        "follow the unit as it moves. `shape=cone` (#446) draws it as a "
+        "cone from the unit's body toward `toward=` (front, back, left or "
+        "right of its facing; default front), `arc=` degrees wide "
+        "(default 90) with a round end at the radius, turning as the unit "
+        "turns. `los` (sight) or `los=<kind>` (#479: move, tag:<filter>, "
+        "when:<expression> or a line_kinds name) keeps only the cells a "
+        "line of that kind reaches from the unit's body, redrawn when it "
+        "moves or turns and after each command that changed the match (a "
+        "door closed), up to the owner limit aura_line_checks. Redrawing "
+        "fires no enter / exit hooks. Anchor loss follows the "
         "anchored_zone_on_anchor_loss rule."),
     ("zone", "unanchor"): (
         "Release an aura: the zone keeps its current cells and stops "
@@ -44630,7 +44741,8 @@ for _root, _sub, _usage in (
         ("match", "outcome", "!match outcome"),
         ("tile", "line", "!tile line <x1> <y1> <x2> <y2> <path> <value> [map=<map>]"),
         ("tile", "fill", "!tile fill <x1> <y1> <x2> <y2> <path> <value> | <shape ...> <path> <value> [map=<map>]"),
-        ("zone", "anchor", "!zone anchor <name> <eid> [radius] [metric]"),
+        ("zone", "anchor", "!zone anchor <name> <eid> [radius] [metric] "
+         + _AURA_OPTIONS_USAGE),
         ("zone", "unanchor", "!zone unanchor <name>"),
         ("zone", "sprite", "!zone sprite <name> <key|-> [<facing>]"),
         ("zone", "legend", "!zone legend <name> <text ...>")):
