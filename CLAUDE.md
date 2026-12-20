@@ -2535,7 +2535,8 @@ hardcodes**.
   while the unit exists. Removal hooks (passives too) bind `removed_by`:
   `dispel`, `transfer`, `removes` (another status's `removes`), `zone`
   (a granting zone let go, §7.12), `transform` (§7.11), `source` (its
-  applier lost, #267), `expired`
+  applier lost, #267), `team` (a direct team write, #344), `death` (its
+  bearer died, `on_death`), `expired`
   (a counter reached 0, or the status's own tick removed it:
   `logic.STATUS_TICKING`) or `removed`; `_emit_status_diff(removed_by=)`
   carries a caller's cause (884). The formula status functions surface
@@ -2750,6 +2751,48 @@ hardcodes**.
   `_process_part_death`. A revive brings nothing back. A status applied
   with a source already lost (a destroyed body part as `source=`) ends at
   once under remove (`apply_status`, 1401).
+- **Team statuses** (#344, user design, 1527-1531): a status's
+  `team_while` (`status_field`: instance key, definition, level entry;
+  `!status team_while <name> <team|@source|->`) makes its bearer count as
+  that team while it holds it; `@source` is the team its source had when
+  it landed (`_stamp_team_status` stores it as `__source_team`, user call:
+  a caster charmed later doesn't drag its victims along). Three layers
+  (user call): the HOME team (`__home_team`, `HOME_TEAM_KEY`, kept only
+  while the unit holds a team status, suppressed ones included; an
+  `_ENGINE_STATE_VARS` entry), the team statuses, and the EFFECTIVE team
+  in the team var: the active (not suppressed) team status with the
+  highest `team_priority` (default 0), ties by the latest application
+  (`__team_at`, a per-unit counter `apply_status` stamps on every
+  application that lands, so a recast is the newest; user call), else the
+  home team. `Match.sync_unit_team` writes the team var through
+  write_var under `TEAM_DERIVING` (hooks, turn order and team turns
+  follow as for any team write), from `_emit_status_diff`,
+  `_flip_suppression`, `Entity.spawn`, `apply_statblock` (a transform
+  keeps the home team) and `_status_def_sub` (`sync_all_teams`); a nested
+  request settles again (`_team_syncing` / `_team_dirty`, runtime). A
+  DIRECT write of the team var (any write outside TEAM_DERIVING:
+  set_var, a formula, `set.team=` / a prefab's `team=` through
+  `spawn_team_write`) sets the home team too (user call), then per
+  `on_team_write` (status field) else the rule `team_write_while_status`:
+  keep (default; the status keeps deciding, a ⚠️ naming it) or remove
+  (removed_by `team`) (`Match.direct_team_write`, from write_var /
+  remove_var). Reads: `home_team(eid)` (units, parts, corpses),
+  `{home_team}`, `{team_status}` (the rule `team_status_line_format` with
+  the status's `team_label` while a team status decides, else `{team}`;
+  the default `!ent info` / description vitals use it), both plain for a
+  view that can't see the deciding status. Parts: their team var follows
+  the body root's (`sync_part_team(s)`, at spawn, attach, a body's team
+  write); a direct write on a part is refused naming the root, `!part
+  add|segment ... team=` refused before the part is made, `team_while` on a
+  part a ⚠️; a detached part keeps the team it had as its home.
+- **Statuses that end at death** (user call, 1530): `on_death` keep /
+  remove (`status_field`; `!status on_death`), else the rule
+  `status_default_on_death` (keep). `_process_death_one` removes the
+  `remove` ones from the unit and its body parts after the on_death
+  passives (which still read them), before the corpse is made
+  (`_end_statuses_at_death`: removed_by `death`, on_removed hooks fire,
+  the loss line quiet), so a charm set to remove lets the corpse lie on
+  its home team. A destroyed limb keeps its statuses.
 - **Ticks on the applier's clock** (#310, 1260): tick_when
   `source_turn_start` / `source_turn_end` (`SOURCE_TICK_WHENS`, a
   definition or level entry). `fire_status_tick` at a turn phase adds a
@@ -3988,7 +4031,11 @@ hardcodes**.
 - **Teams and relations:** a unit's team is the `team_var` var, stored and
   read as text (`team_text`, §7.1; None / "" = no team). `relation`
   arguments filter any / hostile / ally / same_team / attackable
-  (`is_hostile`; `is_attackable` honours `friendlyfire`).
+  (`is_hostile`; `is_attackable` honours `friendlyfire`). The team var
+  holds the EFFECTIVE team: a status's `team_while` can decide it, the
+  unit's own team waiting as its home team (§7.4 "Team statuses"). A
+  body part's team var always equals its body root's (#344, user call:
+  parts are locked to the main body's team).
 - **Directional sides:** `relative_angle`, `relative_side`, `side_hit(target,
   x, y[, sides, corner_arc])` (`front` / `back` / `left_side` /
   `right_side`, plus diagonal corners when `sides=8`, each corner spanning

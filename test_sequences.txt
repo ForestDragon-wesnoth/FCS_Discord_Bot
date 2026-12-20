@@ -60816,3 +60816,260 @@ with its body part, and on another server `!template import` takes that
 JSON (pasted as is; its `var_names` can be left out) and `!template
 spawn` makes the unit, here with a spawn override on its team. `!help
 template spawn` names the route.
+
+SCENARIO 1527 — Charm and possession (#344): a status's team_while gives its bearer a team while held; the home team waits; priority, the latest application, suppression and a body part
+----------------------------------------------------------------------
+!match new ch Ch 10 10
+!match use ch
+!ent add mage Mage 10 1 1 9 team=blue
+!ent add witch Witch 10 1 3 8 team=purple
+!ent add ogre Ogre 30 4 4 4 team=red footprint_w=2 footprint_h=2
+!part add ogre ogre_arm Arm 5 5
+!status def charm
+!status team_while charm @source
+?? its bearer counts as on the team its source has when it lands
+!status team_label charm charmed
+!status def possess
+!status team_while possess @source
+!status team_label possess possessed
+!status team_priority possess 10
+!status def bribe
+!status team_while bribe gold
+!status def ward
+!status suspended_by charm ward
+!status apply ogre charm 1 3 source=mage
+!ent info ogre short
+?? Team: blue (charmed; will return to team red if the effect expires)
+!assert "entity[ogre].team == 'blue' and home_team('ogre') == 'red' and entity[ogre_arm].team == 'blue' and home_team('ogre_arm') == 'red' and not is_hostile('mage', 'ogre') and is_hostile('witch', 'ogre')"
+!status apply ogre possess 1 5 source=witch
+!status apply ogre charm 1 3 source=mage
+!assert "entity[ogre].team == 'purple' and entity[ogre_arm].team == 'purple'"
+!ent info ogre short
+?? Team: purple (possessed; will return to team red if the effect expires)
+!ent status ogre remove possess
+!assert "entity[ogre].team == 'blue'"
+!status apply ogre bribe 1 2
+!assert "entity[ogre].team == 'gold'"
+!ent info ogre short
+?? Team: gold (bribe; will return to team red if the effect expires)
+!status apply ogre charm 1 3 source=mage
+!assert "entity[ogre].team == 'blue'"
+!status apply ogre ward 1 1
+!assert "entity[ogre].team == 'gold' and status_has('ogre', 'charm') and not status_active('ogre', 'charm')"
+!ent status ogre remove ward
+!assert "entity[ogre].team == 'blue'"
+!ent status ogre remove charm
+!assert "entity[ogre].team == 'gold'"
+!ent status ogre remove bribe
+!assert "entity[ogre].team == 'red' and entity[ogre_arm].team == 'red' and not var_has('ogre', '__home_team')"
+!undo command 1
+!assert "entity[ogre].team == 'gold' and home_team('ogre') == 'red'"
+!as restart
+!assert "entity[ogre].team == 'gold' and home_team('ogre') == 'red'"
+!status apply ogre charm 1 3 source=witch
+!assert "entity[ogre].team == 'purple'"
+Expected: A charm (`team_while @source`) puts the 2x2 ogre, and its
+arm with it, on the mage's team blue; its own team red waits as the
+home team (`home_team`), the info line reads "Team: blue (charmed;
+will return to team red if the effect expires)", and relations follow
+(the mage no longer counts it hostile, the witch does). The
+possession at team_priority 10 decides over the charm even after the
+charm is re-applied; removing it gives the charm back. The bribe (team
+gold, applied later, same priority) decides until the charm is cast
+again, which makes it the newest. A ward suppresses the charm (#340),
+so the bribe decides until the ward goes. With the last team status
+gone the ogre is red again and keeps no home-team var; an undo and a
+restart bring the bribe's team back. Cast by the witch, the charm
+gives purple: `@source` is read when it lands.
+
+
+SCENARIO 1528 — Writing the team of a charmed unit (#344): the home team takes the write; team_write_while_status keep / remove, a status's on_team_write, a spawn's set.team and a prefab's team=
+----------------------------------------------------------------------
+!match new cw Cw 12 12
+!match use cw
+!ent add mage Mage 10 1 1 9 team=blue
+!ent add orc Orc 10 3 3 4 team=red
+!status def charm
+!status team_while charm @source
+!status hook charm on_removed "say(fmt('{u} snaps out of it ({r})', u=self, r=removed_by))"
+!status def bribe
+!status team_while bribe gold
+!status on_team_write bribe remove
+!status apply orc charm 1 3 source=mage
+!ent set_var orc team green
+?? `orc`'s home team is green now; its team stays blue while it holds `charm`. Remove the status to change its team now.
+!assert "entity[orc].team == 'blue' and home_team('orc') == 'green'"
+!ent status orc remove charm
+!assert "entity[orc].team == 'green' and home_team('orc') == 'green'"
+!status apply orc charm 1 3 source=mage
+!status apply orc bribe 1 3
+!eval "entity[orc].team = 'yellow'"
+?? Orc loses bribe.
+?? its team stays blue while it holds `charm`
+?! snaps out of it
+!assert "entity[orc].team == 'blue' and home_team('orc') == 'yellow' and not status_has('orc', 'bribe')"
+!system set default team_write_while_status remove
+!ent set_var orc team silver
+?? orc snaps out of it (team)
+!assert "entity[orc].team == 'silver' and not status_has('orc', 'charm') and not var_has('orc', '__home_team')"
+!system set default team_write_while_status keep
+!status apply orc charm 1 3 source=mage
+!template save orc thrall
+!template spawn thrall 8 8 set.team=black
+?? `thrall`'s home team is black now; its team stays blue while it holds `charm`.
+!assert "entity[thrall].team == 'blue' and home_team('thrall') == 'black'"
+!prefab save camp 3 3 3 3
+!prefab stamp camp 6 2 team=white
+?? its team stays blue while it holds `charm`
+!assert "home_team('orc2') == 'white' and entity[orc2].team == 'blue'"
+!status on_team_write charm remove
+!prefab stamp camp 6 5 team=white
+!assert "entity[orc3].team == 'white' and not status_has('orc3', 'charm')"
+Expected: Under team_write_while_status keep (default) a direct write
+of a charmed orc's team sets its home team green and the charm keeps
+deciding (blue), with a ⚠️ naming it; the charm's removal leaves green.
+A bribe whose own on_team_write is remove goes when a formula writes
+the team, while the charm stays and decides (its hook doesn't run). With the rule set to remove, the write ends
+the charm too (its hook says `team`) and the orc is silver at once,
+holding no home-team var. A template of the charmed orc spawned with
+`set.team=black` arrives charmed, home team black; a prefab stamped
+with team=white the same, until the charm's own on_team_write says
+remove: then the stamped orc arrives white, uncharmed (the stamp notes
+that the match's charm definition differs from the one the prefab
+carries and keeps the match's).
+
+
+SCENARIO 1529 — Body parts follow their body's team (#344): a part's team can't be set, a team status on a part changes nothing, an attached unit takes the body's team and a detached one keeps it as its home
+----------------------------------------------------------------------
+!match new bp Bp 10 10
+!match use bp
+!ent add mage Mage 10 1 1 9 team=blue
+!ent add ogre Ogre 30 4 4 4 team=red footprint_w=2 footprint_h=2
+!part add ogre ogre_arm Arm 5 5 team=yellow
+?? A body part's team follows its body's (`ogre`); leave `team=` out.
+!part add ogre ogre_arm Arm 5 5
+!assert "entity[ogre_arm].team == 'red'"
+!ent set_var ogre_arm team yellow
+?? `ogre_arm` is a body part of `ogre`: its team follows `ogre`'s. Set the team on `ogre`.
+!status def charm
+!status team_while charm @source
+!status apply ogre_arm charm 1 3 source=mage
+?? `charm` gives a team, but `ogre_arm` is a body part of `ogre`
+!assert "entity[ogre_arm].team == 'red'"
+!ent set_var ogre team green
+!assert "entity[ogre_arm].team == 'green'"
+!ent add imp Imp 5 8 8 2 team=black
+!status apply imp charm 1 3 source=mage
+!part attach ogre imp
+!assert "entity[imp].team == 'green' and home_team('imp') == 'green'"
+!part detach imp
+!assert "entity[imp].team == 'blue' and home_team('imp') == 'green'"
+!ent status imp remove charm
+!assert "entity[imp].team == 'green'"
+!status apply ogre charm 1 3 source=mage
+!ent transform ogre imp
+!assert "entity[ogre].team == 'blue' and home_team('ogre') == 'green' and status_has('ogre', 'charm')"
+!ent status ogre remove charm
+!assert "entity[ogre].team == 'green'"
+Expected: HARNESS-ALLOWS-ERRORS. `!part add ... team=yellow` is
+refused before anything is made; the arm takes its 2x2 body's team, and a direct write of the
+arm's team is refused naming the body. A charm on the arm changes
+nothing, with a ⚠️. A team change on the body reaches the arm. A
+charmed imp attached as a part takes the body's team (green); detached
+again it keeps green as its home team and its charm decides again
+(blue). A transform keeps the ogre's home team and its charm.
+
+
+SCENARIO 1530 — Statuses that end at death (on_death / status_default_on_death): removed after on_death, before the corpse is made; a charmed corpse lies on its home team
+----------------------------------------------------------------------
+!match new dd Dd 10 10
+!match use dd
+!ent add mage Mage 10 1 1 9 team=blue
+!ent add ogre Ogre 30 4 4 4 team=red footprint_w=2 footprint_h=2
+!part add ogre ogre_arm Arm 5 5
+!status def charm
+!status team_while charm @source
+!status def bless
+!status hook bless on_removed "say(fmt('{u} loses bless ({r})', u=self, r=removed_by))"
+!status def rot
+!gpassive add seen on_death "say(fmt('{u} dies holding bless: {b}', u=self, b=status_has(self, 'bless')))"
+!status apply ogre charm 1 3 source=mage
+!status apply ogre bless 1 3
+!status apply ogre_arm rot 1 3
+!ent kill ogre
+!assert "corpse_status_has('ogre', 'charm') and corpse_status_has('ogre', 'bless') and corpse_var('ogre', 'team') == 'blue' and home_team('ogre') == 'red'"
+!ent revive ogre
+!assert "entity[ogre].team == 'blue' and status_has('ogre', 'bless')"
+!status on_death bless remove
+!status on_death charm remove
+!ent kill ogre
+?? ogre dies holding bless: True
+?? ogre loses bless (death)
+?! loses charm
+!assert "not corpse_status_has('ogre', 'charm') and not corpse_status_has('ogre', 'bless') and corpse_var('ogre', 'team') == 'red'"
+!ent revive ogre
+!assert "entity[ogre].team == 'red' and not status_has('ogre', 'charm') and status_has('ogre_arm', 'rot')"
+!system set default status_default_on_death remove
+!status apply ogre_arm rot 1 3
+!ent kill ogre
+!ent revive ogre
+!assert "not status_has('ogre_arm', 'rot')"
+!status on_death rot keep
+!status apply ogre_arm rot 1 3
+!ent kill ogre
+!ent revive ogre
+!assert "status_has('ogre_arm', 'rot')"
+Expected: By default (keep) the corpse keeps the charm, the bless and
+the charmed team blue, and a revive brings them back. Set to remove,
+the bless goes after the on_death passives (which still see it) with
+removed_by `death`, and the charm too, so the corpse lies on its home
+team red and the revive comes back red. With the rule
+status_default_on_death remove, a status without its own on_death
+(the arm's rot) goes too; one set to keep stays.
+
+SCENARIO 1531 — The team line through a view (#344): team_status_line_format, `{team_status}` / `{home_team}`, a possession the view can't see, and team turns following the possession
+----------------------------------------------------------------------
+!match new pv Pv 10 10
+!match use pv
+!system set default turn_mode team
+!ent add witch Witch 10 1 3 8 team=purple
+!ent add ogre Ogre 30 4 4 4 team=red footprint_w=2 footprint_h=2
+!ent add gob Gob 30 7 7 3 team=red
+!status def possess
+!status team_while possess @source
+!status team_label possess possessed
+!status visibility possess "pov_team == 'purple'"
+!turn next
+!status apply ogre possess 1 3 source=witch
+!turn
+?? `ogre` **Ogre** (initiative 4)
+!assert "entity[ogre].team == 'purple' and len(team_members('purple')) == 2"
+!turn next
+?? It is now **red**'s turn
+!system set default entity_line_format "{name} {team_status} home {home_team}"
+!list
+?? Ogre purple (possessed; will return to team red if the effect expires) home red
+!match bind pov=red
+!ent info ogre short
+?? Team: purple
+?! possessed
+!list
+?? Ogre purple home purple
+!match bind pov=purple
+!system set default team_status_line_format "{team} [{label} by {status}{duration_text}]"
+!ent info ogre short
+?? Team: purple [possessed by possess for 3 turns]
+!ent status ogre remove possess
+!list
+?? Ogre red home red
+!turn
+?? `ogre` **Ogre** (initiative 4)
+Expected: Under team turns the possessed 2x2 ogre joins the witch's
+side (purple) at once and the side order follows. The rule
+team_status_line_format makes the team line, and `{team_status}` /
+`{home_team}` put it in the roster formats. A channel whose view can't
+see the possession (its visibility_condition) reads "Team: purple" and
+`{home_team}` purple too, with no label: nothing tells that view an
+effect holds the ogre. Another format names the status and its
+duration. With the possession gone the ogre is red again and back on
+the red side.
