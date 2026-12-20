@@ -4100,6 +4100,50 @@ hardcodes**.
   (`touch=`, `map=`), `cell_corners`, `body_corners`, `corner_lines`
   (one cell a side), `corner_blocked(a, b, field=, units=)`,
   `has_los_corners(a, b, need=any|all|n)`.
+- **Line kinds** (#107, user design, 1536-1537): `los=` names what stops
+  a line: true / `sight` (opacity, the viewer's conditions), `move` (a
+  cell blocking a walk for the caster, `_check_block` walk; a void
+  stops it), `tag:<filter>` (a cell whose tile, template, ground or a
+  covering zone has matching tags), `when:<expression>` (read once per
+  cell per call, self = the caster, tile_x / tile_y / tile_map bound;
+  an error refuses the call) or a name from the system rule
+  `line_kinds` (MERGE dict, `!system linekind list|set|remove`,
+  `logic.line_kind_problem`: a word, no built-in name, a base form, not
+  another kind). `logic.parse_los_spec`, `Match.line_kind_spec` /
+  `line_blocker(spec, caster, mp)` (a memoized per-cell test, None for
+  sight's off words). Every kind walks `_los_stop` (its `blocks=`) with
+  the corner rule of los_corner_mode; units never stop a line (the
+  rejected `block_entities`). `Match.los_keep` keeps an area's cells a
+  line reaches: from each body cell of the caster when the area starts
+  in its body (any one is enough), else from the origin; a half-cell
+  origin walks `corner_line_blocked`; the cell that stops a line is
+  reached; charged to sight_check_limit. `los_line_prefix` cuts a thin
+  line at its blocker. On `cells_in_burst` / `cells_in_line` /
+  `cells_in_cone` (with `caster=`), `entities_in_area` /
+  `entities_in_cone` (a unit counts when a line reaches one of its cells
+  in the area), `has_los` / `raycast` / `first_opaque` /
+  `entities_on_los` / `entities_in_line_until`, and the shape grammar's
+  `los` word. A rect takes none (no centre).
+- **Shapes** (#594, 1538): one grammar for every area command
+  (`vtt_commands._shape_split` / `_shape_cells`, `SHAPE_HELP`): `rect`,
+  `burst` (a point, or `from=<eid>` from the whole body), `cone`, `line`
+  (`width=`), `cells:` words, options `los` / `los=<kind>`,
+  `min_cover=`, `metric=`, `end=`, `origin=`. Read by `!map preview`,
+  `!zone fill / add / cell remove`, `!tile place_area / fill / clear`,
+  `!reveal_fog` (`at` / `around` stay as spellings) and `!map void
+  add|remove`; bare numbers stay the old shorthand (four a rectangle
+  where the command took one, two a cell). `_preview_cells` builds the
+  geometry (its `info` out-dict gives `_shape_los` the origin, caster and
+  a line's order). `shape_cells(text, map=)` (ARG_SAFE, loopable,
+  `vtt_commands.shape_cells_text` through `_FormulaQueryCtx`: no view).
+  On `!tile place_area` a data key named like a shape option is read as
+  the option.
+- **Wide line searches** (#314, 1539): `width=` on
+  `entities_in_line_ignorelos` / `entities_on_los` /
+  `entities_in_line_until` searches the strip `cells_in_line(width=)`
+  covers (`_search_cells`, near->far), each strip cell judged by its own
+  line from the start cell (a thin `entities_in_line_until` stops at the
+  first blocked cell, a strip skips it).
 - **Coverage shares** (#647, 1466-1467): exact clipping of each square
   (formula.py `_poly_clip`, `_poly_disc_area`: a tangent edge counts as
   outside). `cover=` (True for the rule `area_cover_unit`, 'percent' to 2
@@ -4552,10 +4596,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   serialization cache's marks, `TileDict.also`, 1080). Formulas place a template with `tile_place(template,
   x, y, data=None)` (`!tile place`: replaces the cell's data,
   `data` overrides fields; mutating) and read it back with
-  `tile_template_of(x, y)` (892). `!tile clear <x> <y> | rect <x1> <y1>
-  <x2> <y2> | <cells:word ...> | all [confirm]` (#595, 1372) clears the
-  data of a cell, a rectangle or the cells `cells:` words name
-  (`_select_cells`, as `!foreach` sweeps them); `all` without `confirm`
+  `tile_template_of(x, y)` (892). `!tile clear <x> <y> | <shape ...> |
+  all [confirm]` (#595, 1372) clears the data of a cell or a shape's cells
+  (§7.8 "Shapes": a rect, burst, cone, line or `cells:` words,
+  `_select_cells` as `!foreach` sweeps them); `all` without `confirm`
   only counts. `!tile def rename` takes the placed tiles
   along (`Match.rename_tile_template`); deleting a used template needs
   `confirm` and detaches them (`_template` cleared, their data stays, so
@@ -4683,6 +4727,35 @@ and carried maps' handling; L71). Message and log conditionals nest
   `_UNBOUND_HOOK_UNIT`, which refuses. The keys move with a resize, a map
   rename and a zone rename, and go with a deleted zone
   (`Match.rekey_hook_unit_data`, L63).
+- **Growing and shrinking zones** (#118, 1540): `Match.zone_resize(name,
+  n, metric, grow=, blocked=)` (`!zone grow <name> [n] [metric=]
+  [blocked]`, `!zone shrink <name> [n] [metric=]`, formulas `zone_grow`
+  / `zone_shrink`, mutating, grants settle): grow adds every on-map cell
+  within n of the zone (offsets around its edge cells, `metric_gap`, the
+  metric else default_distance_metric); `blocked` grows ring by ring (8
+  neighbours under square_radius / alternating, 4 under manhattan /
+  euclidean) and skips the cells the zone's move check refuses
+  (`move_block`, else zone_move_block_condition, from_x / from_y /
+  move_dir bound); shrink removes every cell within n of its outside
+  (off-map and void cells count). `_zone_resize_hooks`: grow fires
+  on_enter (once a body), on_cell_enter, on_stop, on_cell_stop on the
+  units it newly covers, shrink on_cell_exit then on_exit, with
+  `zone_moved` False and `zone_resized` `grow` / `shrink` (a
+  HOOK_CONTEXT name, in the zone hooks' HOOK_BINDINGS and the unit-side
+  zone passives); an aura or status aura refused; charged to
+  formula_cell_limit.
+- **Shaped objects** (#559, 1541): a zone definition's `shape`
+  (`logic.ZONE_SHAPE_KEY`, `checked_zone_shape`: distinct [dx, dy]
+  offsets holding [0, 0], at most ZONE_SHAPE_MAX; `<w>x<h>` the
+  rectangle from its top-left; `!zone def shape`, `!system zone shape`,
+  prefab definitions checked) is the cells a placed zone covers when it
+  faces up. `Match.place_zone_def` (`!zone place ... facing=`,
+  `zone_place(..., facing=)`) turns it by facing= (else the definition's
+  facing; `turn_zone_shape`: a quarter clockwise per step, so 3x1 runs
+  right facing up, down facing right, left facing down, up facing left;
+  a diagonal refused) and refuses the placement whole when a cell is off
+  the map or a void. Turning a placed shape (`!zone face`) leaves its
+  cells, with a ⚠️ (re-laying it is idea #654).
 - **Moving zones** (1149-1151): `Match.zone_move(name, dx, dy)` jumps,
   `zone_step(name, dir, n, face=)` walks a cell at a time (`!zone move
   <name> <dx> <dy> | <dir> [n] [face]`, formulas `zone_move` /
@@ -4900,7 +4973,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   block — a unit standing ON the first opaque cell is seen / hit (user call:
   intended). `entities_on_los` (strictly between, sight-aware),
   `entities_in_line_ignorelos`, `entities_in_line_until` (cap). Entities never
-  block sight in fog; the GM composes body blocking in actions.
+  block sight in fog; the GM composes body blocking in actions. Each takes
+  `los=` (a line kind, §7.8 "Line kinds") and the line searches `width=`.
 - **Sight prims:** `can_see`, `team_sees_cell`, `team_sees_entity` (range AND
   los; `_rangeonly` / `_losonly` variants; all ignore the fog toggles),
   `visible_entities(eid[, relation])` (minus units the stealth rule hides

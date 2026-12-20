@@ -681,6 +681,77 @@ def action_source_covers(raw: Any, action_tags: List[str]) -> bool:
         return False
 
 
+# What stops a line (#107): `los=` on the area builders, the line
+# searches, has_los / raycast / first_opaque, and auras. `sight` reads
+# opacity, `move` what blocks a walk, `tag:<filter>` the tags of a cell's
+# tile and the zones covering it, `when:<expression>` a formula per cell;
+# any other word names an entry of the line_kinds rule (one of those).
+LOS_OFF_WORDS = ("", "false", "off", "no", "none")
+LOS_SIGHT_WORDS = ("true", "sight", "yes", "on", "los")
+_LOS_KIND_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]*")
+
+
+def parse_los_spec(spec: Any) -> Optional[Tuple[str, Any]]:
+    """A line kind (#107) as (kind, value): None for no line check (False,
+    None, '', false / off); ('sight', None) for True / true / sight;
+    ('move', None); ('tag', filter) for `tag:<filter>`; ('when', text) for
+    `when:<expression>`; ('kind', name) for a line_kinds name. VTTError for
+    anything else."""
+    if spec is None or spec is False:
+        return None
+    if spec is True:
+        return ("sight", None)
+    if not isinstance(spec, str):
+        raise VTTError(f"los= takes true, sight, move, tag:<filter>, "
+                       f"when:<expression> or a line kind's name, got "
+                       f"{spec!r}.")
+    text = spec.strip()
+    low = text.lower()
+    if low in LOS_OFF_WORDS:
+        return None
+    if low in LOS_SIGHT_WORDS:
+        return ("sight", None)
+    if low == "move":
+        return ("move", None)
+    if low.startswith("tag:"):
+        filt = text[4:].strip()
+        if not filt:
+            raise VTTError("los=tag: needs a tag filter (`tag:lead`, "
+                           "`tag:(wall and not thin)`).")
+        return ("tag", check_tag_filter(filt))
+    if low.startswith("when:"):
+        expr = text[5:].strip()
+        if not expr:
+            raise VTTError("los=when: needs an expression (true = the cell "
+                           "stops the line).")
+        return ("when", expr)
+    if _LOS_KIND_NAME.fullmatch(text):
+        return ("kind", text)
+    raise VTTError(f"los= takes true, sight, move, tag:<filter>, "
+                   f"when:<expression> or a line kind's name, got `{text}`.")
+
+
+def line_kind_problem(name: Any, spec: Any) -> Optional[str]:
+    """Why a line_kinds entry can't be used, or None: its name is a word
+    (not one of the built-in forms) and its value one of the base forms (a
+    kind can't name another kind). A `when:` formula is checked by the
+    command that stores it."""
+    if not isinstance(name, str) or not _LOS_KIND_NAME.fullmatch(name):
+        return f"a line kind's name is a word, not {name!r}"
+    if name.lower() in LOS_OFF_WORDS + LOS_SIGHT_WORDS + ("move",):
+        return f"`{name}` is a built-in line kind"
+    try:
+        p = parse_los_spec(spec)
+    except VTTError as ex:
+        return str(ex)
+    if p is None:
+        return "its value stops nothing (false / off)"
+    if p[0] == "kind":
+        return (f"its value names another kind (`{p[1]}`): a kind is "
+                f"sight, move, tag:<filter> or when:<expression>")
+    return None
+
+
 def active_statuses(status: Any) -> Dict[str, Any]:
     """`status` (name -> instance) without its suppressed statuses (#340);
     the same dict when none is."""
@@ -3800,6 +3871,22 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "chain. Edit with `!system modgroup`. 4e: one group per bonus "
             "type, highest; PF2e: a bonus tag keeping the highest and a "
             "penalty tag the lowest per type."
+        ),
+    },
+    "line_kinds": {
+        "default": {},
+        "schema": {"type": "dict"},
+        "desc": (
+            "Named line kinds (#107): name -> what stops a line of that "
+            "kind, one of `sight` (opacity), `move` (what blocks a walk), "
+            "`tag:<filter>` (a cell whose tile, or a zone covering it, has "
+            "tags matching the filter) or `when:<expression>` (true = the "
+            "cell stops the line; self = the caster, tile_x / tile_y / "
+            "tile_map bound). `los=<name>` on the area builders, the line "
+            "searches, has_los / raycast / first_opaque and the shape "
+            "grammar reads it: `radiation: tag:lead` passes a thin wall and "
+            "stops at the lead one. Units never stop a line. Merged entry "
+            "by entry down a system chain. Edit with `!system linekind`."
         ),
     },
     "modifier_stat_caps": {
@@ -13347,6 +13434,66 @@ def check_zone_def_name(name: Any) -> None:
                        f"digits, `_` and `-` only ({name_limit_text()}).")
 
 
+# Shaped objects (#559): a zone definition's `shape`, the [dx, dy]
+# offsets its placed zone covers from the placed cell when it faces up
+# ([0, 0] among them); a placement turns them by its facing.
+ZONE_SHAPE_KEY = "shape"
+ZONE_SHAPE_MAX = 400
+
+
+def checked_zone_shape(value: Any) -> List[List[int]]:
+    """A zone definition's `shape` (#559) in its stored form: a list of
+    distinct [dx, dy] whole-number pairs holding [0, 0], at most
+    ZONE_SHAPE_MAX of them; text `<w>x<h>` is that rectangle with the
+    placed cell at its top-left. Raises VTTError."""
+    if isinstance(value, str):
+        mt = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", value)
+        if not mt:
+            raise VTTError(f"A shape is a JSON list of [dx, dy] offsets or "
+                           f"`<w>x<h>`, not `{value}`.")
+        w, h = int(mt.group(1)), int(mt.group(2))
+        if w < 1 or h < 1 or w * h > ZONE_SHAPE_MAX:
+            raise VTTError(f"A `<w>x<h>` shape holds 1 to {ZONE_SHAPE_MAX} "
+                           f"cells, not {w}x{h}.")
+        return [[dx, dy] for dy in range(h) for dx in range(w)]
+    if not isinstance(value, list) or not value:
+        raise VTTError("A shape is a non-empty list of [dx, dy] offsets.")
+    if len(value) > ZONE_SHAPE_MAX:
+        raise VTTError(f"A shape holds at most {ZONE_SHAPE_MAX} cells.")
+    out: List[List[int]] = []
+    seen: Set[Tuple[int, int]] = set()
+    for off in value:
+        if not (isinstance(off, (list, tuple)) and len(off) == 2
+                and all(isinstance(v, int) and not isinstance(v, bool)
+                        and abs(v) <= ZONE_SHAPE_MAX for v in off)):
+            raise VTTError(f"A shape's offsets are [dx, dy] whole numbers, "
+                           f"not {off!r}.")
+        t = (off[0], off[1])
+        if t in seen:
+            raise VTTError(f"The shape lists [{t[0]}, {t[1]}] twice.")
+        seen.add(t)
+        out.append([t[0], t[1]])
+    if (0, 0) not in seen:
+        raise VTTError("A shape holds [0, 0], the placed cell.")
+    return out
+
+
+def turn_zone_shape(shape: List[List[int]],
+                    facing: str) -> List[Tuple[int, int]]:
+    """#559: a shape's offsets turned from facing up to `facing` (a
+    quarter turn clockwise per step: up, right, down, left)."""
+    turns = {"up": 0, "right": 1, "down": 2, "left": 3}.get(facing)
+    if turns is None:
+        raise VTTError(f"A shaped zone faces up, right, down or left, not "
+                       f"{facing}.")
+    out = []
+    for dx, dy in shape:
+        for _ in range(turns):
+            dx, dy = -dy, dx
+        out.append((dx, dy))
+    return out
+
+
 def normalize_zone_def(raw: Any) -> Dict[str, Any]:
     """A zone definition in its stored shape: `data` (a dict), `hooks` (zone
     hook name -> formula text), `tags` (a list) and the look fields that are
@@ -13371,6 +13518,11 @@ def normalize_zone_def(raw: Any) -> Dict[str, Any]:
     clamps = _store_clamps_from(raw.get("clamps"))
     if clamps:
         out["clamps"] = clamps
+    if raw.get(ZONE_SHAPE_KEY) is not None:
+        try:
+            out[ZONE_SHAPE_KEY] = checked_zone_shape(raw[ZONE_SHAPE_KEY])
+        except VTTError:
+            pass
     return out
 
 
@@ -13842,7 +13994,7 @@ MERGE_RULES: Dict[str, Optional[str]] = {
     "command_access": None, "default_entity_vars": None,
     "default_map_vars": None, "default_match_vars": None,
     "event_log_format": None, "default_clamps": "path",
-    "modifier_stack_groups": None,
+    "modifier_stack_groups": None, "line_kinds": None,
     "default_entity_passives": "id",
 }
 SYSTEM_LIBRARIES: Tuple[str, ...] = ("aliases", "tile_templates",
@@ -17620,6 +17772,37 @@ class Map:
         self.zone_touch(name)
         return added
 
+    def zone_add_cells(self, name: str, cells: Iterable[Tuple[int, int]],
+                       *, create: bool = True) -> int:
+        """#594: add the on-map cells of `cells` to a zone (creating it if
+        missing and create=True). Returns the count of NEWLY added cells."""
+        z = self.zones.get(name)
+        if z is None:
+            if not create:
+                raise NotFound(f"Zone '{name}' not found.")
+            z = self.create_zone(name)
+        added = 0
+        for (xx, yy) in cells:
+            if self.in_bounds(xx, yy) and (xx, yy) not in z["cells"]:
+                z["cells"].add((xx, yy))
+                added += 1
+        self.zone_touch(name)
+        return added
+
+    def zone_remove_cells(self, name: str,
+                          cells: Iterable[Tuple[int, int]]) -> int:
+        """#594: remove `cells` from a zone; the count removed. An emptied
+        zone still exists."""
+        z = self._require_zone(name)
+        n = 0
+        for c in cells:
+            if c in z["cells"]:
+                z["cells"].discard(c)
+                n += 1
+        if n:
+            self.zone_touch(name)
+        return n
+
     def zone_shift(self, name: str, dx: int, dy: int) -> int:
         """Translate every cell of the zone by (dx,dy). Cells that would
         leave the grid are DROPPED (a zone may drift off the edge and,
@@ -19377,6 +19560,22 @@ class Match:
             self.zone_appeared(name, before)
         return n
 
+    def zone_add_cells(self, name: str, cells: Iterable[Tuple[int, int]],
+                       *, create: bool = True,
+                       mp: Optional["Map"] = None) -> int:
+        """#594: add a shape's cells to a zone, as zone_fill_rect does a
+        rectangle's (its arrival hooks fire on the units it newly covers)."""
+        owner = self._zone_for_write(name, create, mp)
+        before = self.zone_cover_before(name, owner)
+        n = owner.zone_add_cells(name, cells, create=False)
+        if n:
+            self.zone_appeared(name, before)
+        return n
+
+    def zone_remove_cells(self, name: str,
+                          cells: Iterable[Tuple[int, int]]) -> int:
+        return self._zone_owner(name).zone_remove_cells(name, cells)
+
     def zone_shift(self, name: str, dx: int, dy: int) -> int:
         return self._zone_owner(name).zone_shift(name, dx, dy)
 
@@ -19536,6 +19735,173 @@ class Match:
                         if not self._zone_unit_hook(name, eid, "on_cell_stop",
                                                     c, mp, log):
                             break
+
+    # ---- growing and shrinking zones (#118) ----------------------------
+    def _resize_offsets(self, n: int, metric: str) -> List[Tuple[int, int]]:
+        """The offsets (dx, dy) within n of a cell under `metric`."""
+        return [(dx, dy) for dx in range(-n, n + 1) for dy in range(-n, n + 1)
+                if metric_gap(dx, dy, metric) <= n + 1e-9]
+
+    def zone_resize(self, name: str, n: Any = 1, metric: Any = None, *,
+                    grow: bool = True, blocked: bool = False,
+                    hooks: bool = True) -> Tuple[int, List[str]]:
+        """#118: grow zone `name` by every cell within `n` of it (`metric`,
+        else default_distance_metric), or shrink it by every cell within n
+        of its outside (off-map and void cells count as outside). `blocked`
+        grows ring by ring (a diagonal step under square_radius and
+        alternating), skipping the cells its move check refuses (the
+        zone's move_block, else zone_move_block_condition). The units it
+        newly covers get on_enter / on_cell_enter / on_stop /
+        on_cell_stop, the units it leaves on_cell_exit / on_exit, with
+        `zone_resized` bound. Refused on an aura. Returns (cells added or
+        removed, the hooks' log)."""
+        why = self.status_aura_refusal(name, "resized")
+        if why:
+            raise VTTError(why)
+        mp, z = self._movable_zone(name)
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            raise VTTError(f"A zone grows or shrinks by a whole number of "
+                           f"cells, not `{n}`.")
+        longest = max(mp.grid_width, mp.grid_height)
+        if n < 0 or n > longest:
+            raise VTTError(f"A zone grows or shrinks by 0 to {longest} cells "
+                           f"on map `{mp.name}` (its longer side), not {n}.")
+        metric = str(metric or self.rules.get("default_distance_metric",
+                                              "square_radius")).lower()
+        metric_gap(0, 0, metric)                 # refuses an unknown name
+        cells = set(z.get("cells") or ())
+        limit = int(self.rules.get("formula_cell_limit", 100000))
+        spent = [0]
+
+        def charge(k: int) -> None:
+            spent[0] += k
+            if spent[0] > limit:
+                raise VTTError(f"Resizing zone `{name}` walks more than "
+                               f"formula_cell_limit ({limit}) cells.")
+        near8 = [(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                 if (dx, dy) != (0, 0)]
+        if grow:
+            if blocked:
+                spec = self.zone_data_spec(z, "move_block")
+                if spec is None:
+                    spec = self.rules.get("zone_move_block_condition", "")
+                step = ([(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        if metric in ("manhattan", "manhattan_distance",
+                                      "euclidean", "euclidean_distance")
+                        else near8)
+                have = set(cells)
+                front = set(cells)
+                refused: Set[Tuple[int, int]] = set()
+                for _ring in range(n):
+                    nxt: Set[Tuple[int, int]] = set()
+                    for (fx, fy) in sorted(front, key=lambda c: (c[1], c[0])):
+                        for dx, dy in step:
+                            c = (fx + dx, fy + dy)
+                            if c in have or c in nxt or c in refused:
+                                continue
+                            charge(1)
+                            if not mp.in_bounds(*c):
+                                refused.add(c)
+                                continue
+                            mdir = next((d for d, v in
+                                         DIRECTION_VECTORS.items()
+                                         if v == (dx, dy)), None)
+                            if self._eval_block_spec(
+                                    spec, self.current_entity_id(), {
+                                        "zone_name": name,
+                                        "zone_map": mp.name,
+                                        "tile_x": c[0], "tile_y": c[1],
+                                        "from_x": fx, "from_y": fy,
+                                        "move_dir": mdir}):
+                                refused.add(c)
+                                continue
+                            nxt.add(c)
+                    if not nxt:
+                        break
+                    have |= nxt
+                    front = nxt
+                change = have - cells
+            else:
+                offs = self._resize_offsets(n, metric)
+                edge = [c for c in cells if any(
+                    (c[0] + dx, c[1] + dy) not in cells for dx, dy in near8)]
+                change = set()
+                for (cx, cy) in edge:
+                    charge(len(offs))
+                    for dx, dy in offs:
+                        c = (cx + dx, cy + dy)
+                        if c not in cells and mp.in_bounds(*c):
+                            change.add(c)
+        else:
+            offs = self._resize_offsets(n, metric)
+            outside = {(c[0] + dx, c[1] + dy) for c in cells
+                       for dx, dy in near8} - cells
+            outside |= {c for c in cells if not mp.in_bounds(*c)}
+            change = set()
+            for (ox, oy) in outside:
+                charge(len(offs))
+                for dx, dy in offs:
+                    c = (ox + dx, oy + dy)
+                    if c in cells:
+                        change.add(c)
+        log: List[str] = []
+        if not change:
+            return 0, log
+        before = self._zone_cover(mp, cells) if hooks else {}
+        z["cells"] = (cells | change) if grow else (cells - change)
+        mp.zone_touch(name)
+        if hooks:
+            self._zone_resize_hooks(name, mp, before,
+                                    "grow" if grow else "shrink", log)
+        return len(change), log
+
+    @_move_kind("zone")
+    def _zone_resize_hooks(self, name: str, mp: "Map",
+                           before: Dict[str, Set[Tuple[int, int]]],
+                           kind: str, log: List[str]) -> None:
+        """The hooks of a zone that grew or shrank (#118) on the units it
+        newly covers or leaves, in turn order, as a moving zone's."""
+        extra = {"zone_moved": False, "zone_resized": kind}
+        with move_hook_level(self.rules, log, self.id, move=True) as ok:
+            if not ok:
+                return
+            after = self._zone_cover(mp, mp.zones[name].get("cells") or ())
+            for eid in self._turn_ordered(set(before) | set(after)):
+                e = self.entities.get(eid)
+                if e is None or name not in mp.zones:
+                    continue
+                b, a = before.get(eid, set()), after.get(eid, set())
+                order = list(self.entity_cells(e))
+                alive = True
+                if kind == "shrink":
+                    lost = [c for c in order if c in b and c not in a]
+                    for c in lost:
+                        if alive:
+                            alive = self._zone_unit_hook(
+                                name, eid, "on_cell_exit", c, mp, log, extra)
+                    if alive and lost and not a:
+                        self._zone_unit_hook(name, eid, "on_exit", lost[0],
+                                             mp, log, extra)
+                    continue
+                gained = [c for c in order if c in a and c not in b]
+                if not gained:
+                    continue
+                if not b:
+                    alive = self._zone_unit_hook(name, eid, "on_enter",
+                                                 gained[0], mp, log, extra)
+                for c in gained:
+                    if alive:
+                        alive = self._zone_unit_hook(
+                            name, eid, "on_cell_enter", c, mp, log, extra)
+                if alive and not b:
+                    alive = self._zone_unit_hook(name, eid, "on_stop",
+                                                 gained[0], mp, log, extra)
+                for c in gained:
+                    if alive:
+                        alive = self._zone_unit_hook(
+                            name, eid, "on_cell_stop", c, mp, log, extra)
 
     def zone_move(self, name: str, dx: int, dy: int,
                   hooks: bool = True) -> Tuple[bool, List[str]]:
@@ -19751,6 +20117,43 @@ class Match:
             z[FACING_FIELD] = d[FACING_FIELD]
         self.zone_map(name).zone_touch(name)
         return name
+
+    def place_zone_def(self, definition: str, x: int, y: int, mp: "Map",
+                       name: Optional[str] = None,
+                       facing: Optional[str] = None) -> str:
+        """`!zone place` / zone_place: a zone of zone definition
+        `definition` on (x, y) of map `mp`, its cells the definition's
+        `shape` (#559) turned by `facing` (else the definition's facing,
+        else up), or the one cell. Refused whole when a cell is off the map
+        or a void, or (a shape) the facing is diagonal. Returns its name;
+        the caller marks it made (zone_made)."""
+        d = self.zone_definitions.get(definition)
+        if d is None:
+            raise NotFound(f"No zone definition `{definition}`.")
+        if facing is not None:
+            facing = self.checked_facing(facing)
+        shape = d.get(ZONE_SHAPE_KEY)
+        face = facing or (d.get(FACING_FIELD)
+                          if zone_look_value(FACING_FIELD,
+                                             d.get(FACING_FIELD)) else None)
+        if shape:
+            offs = turn_zone_shape(shape, face or "up")
+        else:
+            offs = [(0, 0)]
+        cells = [(x + dx, y + dy) for dx, dy in offs]
+        for (cx, cy) in cells:
+            if not mp.in_bounds(cx, cy):
+                where = ("" if (cx, cy) == (x, y)
+                         else f" (zone definition `{definition}`'s shape, "
+                              f"facing {face or 'up'})")
+                raise OutOfBounds(f"({cx},{cy}) {mp.off_text(cx, cy)}"
+                                  f"{where}.")
+        zn = self.create_zone_from_def(name, definition, mp)
+        if facing is not None:
+            mp.zones[zn][FACING_FIELD] = facing
+        for (cx, cy) in cells:
+            mp.zone_add_cell(zn, cx, cy, create=False)
+        return zn
 
     def set_zone_def(self, name: str, definition: Optional[str]) -> int:
         """Attach zone definition `definition` to zone `name` (its data keys
@@ -26255,7 +26658,9 @@ class Match:
         return False
 
     def _los_stop(self, viewer_id: Optional[str], x1: int, y1: int,
-                  x2: int, y2: int, mp: Optional["Map"] = None
+                  x2: int, y2: int, mp: Optional["Map"] = None,
+                  blocks: Optional[Callable[[int, int], bool]] = None,
+                  steps: Optional[List[int]] = None
                   ) -> Tuple[Tuple[int, int], bool, Optional[Tuple[int, int]]]:
         """Walk the thin LOS line (x1,y1)->(x2,y2) near->far with the SAME
         corner-mode flanker logic as sight, tracking where the line stops.
@@ -26271,10 +26676,14 @@ class Match:
         flanking cells blocks; strict: any corner-touch; open: corners never
         block). Geometric integer DDA (cross-multiplied (2n+1) compare) so it
         is symmetric; the viewer's own cell and the target's own opacity never
-        block."""
+        block. `blocks(x, y)` replaces the opacity test (#107: a line
+        kind, `line_blocker`); `steps` ([n]) counts the cells walked."""
         if (x1, y1) == (x2, y2):
             return ((x2, y2), False, None)
         mp = self._viewer_map(mp, viewer_id)
+        if blocks is None:
+            def blocks(x: int, y: int) -> bool:
+                return self.cell_opaque(viewer_id, x, y, mp)
         # Only the map's part of the line is walked (off-map cells are never
         # opaque, see _line_span), so the cost follows the map's size.
         span = self._line_span(x1, y1, x2, y2, mp)
@@ -26307,27 +26716,28 @@ class Match:
                     f1 = (cx + sx, cy)
                     f2 = (cx, cy + sy)
                     if mode == "strict":
-                        if self.cell_opaque(viewer_id, *f1, mp) or \
-                           self.cell_opaque(viewer_id, *f2, mp):
+                        if blocks(*f1) or blocks(*f2):
                             return (last, True, None)
                     elif mode != "open":  # permissive (default)
-                        if self.cell_opaque(viewer_id, *f1, mp) and \
-                           self.cell_opaque(viewer_id, *f2, mp):
+                        if blocks(*f1) and blocks(*f2):
                             return (last, True, None)
                     cx += sx; cy += sy; nx += 1; ny += 1
                 elif a < b:
                     cx += sx; nx += 1
                 else:
                     cy += sy; ny += 1
+            if steps is not None:
+                steps[0] += 1
             if (cx, cy) == (x2, y2):
                 return ((x2, y2), False, None)
-            if self.cell_opaque(viewer_id, cx, cy, mp):
+            if blocks(cx, cy):
                 return (last, True, (cx, cy))
             last = (cx, cy)
         return ((x2, y2), False, None)
 
     def has_los(self, viewer_id: Optional[str], x1: int, y1: int,
-                x2: int, y2: int, mp: Optional["Map"] = None) -> bool:
+                x2: int, y2: int, mp: Optional["Map"] = None,
+                blocks: Optional[Callable[[int, int], bool]] = None) -> bool:
         """Clear line of sight between the centers of (x1,y1) and (x2,y2)
         for `viewer_id`? Blocked by an opaque cell strictly between the
         endpoints; diagonal corner crossings obey los_corner_mode
@@ -26336,8 +26746,9 @@ class Match:
         viewer's own cell and the target's own opacity never block. viewer_id
         None -> viewer-conditional opacity reads transparent. Thin wrapper over
         the shared _los_stop walk so sight / first_opaque / raycast never
-        drift on the corner rule. `mp`: the map (None: the viewer's)."""
-        return not self._los_stop(viewer_id, x1, y1, x2, y2, mp)[1]
+        drift on the corner rule. `mp`: the map (None: the viewer's).
+        `blocks`: a line kind's test in place of opacity (#107)."""
+        return not self._los_stop(viewer_id, x1, y1, x2, y2, mp, blocks)[1]
 
     def corner_line_blocked(self, viewer_id: Optional[str],
                             p0: Tuple[int, int], p1: Tuple[int, int],
@@ -26457,8 +26868,9 @@ class Match:
         return line_cells(x1, y1, x2, y2, None)
 
     def first_opaque(self, viewer_id: Optional[str], x1: int, y1: int,
-                     x2: int, y2: int,
-                     mp: Optional["Map"] = None) -> Optional[Tuple[int, int]]:
+                     x2: int, y2: int, mp: Optional["Map"] = None,
+                     blocks: Optional[Callable[[int, int], bool]] = None
+                     ) -> Optional[Tuple[int, int]]:
         """The cell where sight stops between (x1,y1) and (x2,y2) for
         `viewer_id`, near->far, or None if the line is clear of terrain. For an
         ON-PATH opaque cell that's the opaque cell itself (the cell a beam
@@ -26466,13 +26878,16 @@ class Match:
         pre-corner cell where the line stops (the blocker is the diagonal
         flankers, not on the path). Corner-aware via the shared _los_stop walk,
         so it AGREES with has_los: clear iff has_los is clear."""
-        last, blocked, blocker = self._los_stop(viewer_id, x1, y1, x2, y2, mp)
+        last, blocked, blocker = self._los_stop(viewer_id, x1, y1, x2, y2, mp,
+                                                blocks)
         if not blocked:
             return None
         return blocker if blocker is not None else last
 
     def raycast(self, viewer_id: Optional[str], x1: int, y1: int,
-                x2: int, y2: int, mp: Optional["Map"] = None) -> Tuple[int, int]:
+                x2: int, y2: int, mp: Optional["Map"] = None,
+                blocks: Optional[Callable[[int, int], bool]] = None
+                ) -> Tuple[int, int]:
         """The IMPACT point of a beam cast from (x1,y1) toward (x2,y2) for
         `viewer_id`: the farthest cell with clear sight before terrain stops
         it, or (x2,y2) if the whole line is clear. The companion to
@@ -26482,8 +26897,170 @@ class Match:
         has_los. The viewer's own cell never blocks; the target's own opacity
         never blocks. If the cell adjacent to the origin is opaque the impact
         is the origin itself. `mp`: the map (None: the viewer's)."""
-        last, _blocked, _blocker = self._los_stop(viewer_id, x1, y1, x2, y2, mp)
+        last, _blocked, _blocker = self._los_stop(viewer_id, x1, y1, x2, y2,
+                                                  mp, blocks)
         return last
+
+    # ---- line kinds (#107) ------------------------------------------
+    def line_kind_spec(self, spec: Any) -> Optional[Tuple[str, Any]]:
+        """`spec` (parse_los_spec) with a line_kinds name looked up: one of
+        ('sight', None), ('move', None), ('tag', filter), ('when', text),
+        or None for no line check."""
+        p = parse_los_spec(spec)
+        if p is None or p[0] != "kind":
+            return p
+        kinds = self.rules.get("line_kinds") or {}
+        if not isinstance(kinds, dict):
+            kinds = {}
+        if p[1] not in kinds:
+            known = ", ".join(f"`{k}`" for k in sorted(kinds)) or "none"
+            raise VTTError(
+                f"No line kind `{p[1]}` (the line_kinds rule holds: {known}). "
+                f"los= takes true, sight, move, tag:<filter>, "
+                f"when:<expression> or a line kind's name.")
+        bad = line_kind_problem(p[1], kinds[p[1]])
+        if bad:
+            raise VTTError(f"Line kind `{p[1]}`: {bad}.")
+        return parse_los_spec(kinds[p[1]])
+
+    def line_blocker(self, spec: Any, caster_id: Optional[str],
+                     mp: "Map") -> Optional[Callable[[int, int], bool]]:
+        """#107: what stops a line of kind `spec` on map `mp`, as a test of
+        one cell (each cell judged once per blocker), or None when `spec`
+        checks nothing. `caster_id` is the viewer for sight that depends on
+        the viewer, the mover for `move` and `self` in `when:`. Units never
+        stop a line."""
+        p = self.line_kind_spec(spec)
+        if p is None:
+            return None
+        kind, val = p
+        test: Callable[[int, int], bool]
+        if kind == "sight":
+            def test(x: int, y: int) -> bool:
+                return self.cell_opaque(caster_id, x, y, mp)
+        elif kind == "move":
+            def test(x: int, y: int) -> bool:
+                if not mp.in_bounds(x, y):
+                    # a void cell can't be walked onto
+                    return mp.in_rect(x, y)
+                return self._check_block(caster_id, x, y, "walk", mp)
+        elif kind == "tag":
+            def test(x: int, y: int) -> bool:
+                if not mp.in_bounds(x, y):
+                    return False
+                cell = mp.tiles.get((x, y))
+                if isinstance(cell, dict) or \
+                        self.cell_template(mp, cell) is not None:
+                    if tag_filter_matches(self.tile_tags(x, y, mp), val):
+                        return True
+                return any(tag_filter_matches(self.zone_tags(zn), val)
+                           for zn in sorted(mp.zones_at(x, y)))
+        else:
+            from formula import FormulaEngine, EvalCtx, FormulaError
+            engine = FormulaEngine(self)
+
+            def test(x: int, y: int) -> bool:
+                if not mp.in_bounds(x, y):
+                    return False
+                ctx = EvalCtx(this=self.current_entity_id(), target=caster_id,
+                              extras={"tile_x": x, "tile_y": y,
+                                      "tile_map": mp.name})
+                try:
+                    return bool(engine.eval_expression(val, ctx))
+                except (FormulaError, VTTError) as ex:
+                    raise VTTError(f"los=when: failed at ({x},{y}): {ex}")
+        memo: Dict[Tuple[int, int], bool] = {}
+
+        def blocks(x: int, y: int) -> bool:
+            k = (x, y)
+            v = memo.get(k)
+            if v is None:
+                v = memo[k] = bool(test(x, y))
+            return v
+        return blocks
+
+    def los_keep(self, items: List[Any], origin: Tuple[float, float],
+                 blocks: Callable[[int, int], bool], mp: "Map",
+                 body: Optional[Iterable[Tuple[int, int]]] = None,
+                 cell_of: Optional[Callable[[Any], Tuple[int, int]]] = None,
+                 what: str = "los=") -> List[Any]:
+        """#107: the items of an area (cells, or anything `cell_of` reads a
+        cell from) a line reaches through `blocks`: from each cell of
+        `body` (a caster's body on the map: any one is enough), else from
+        `origin` (a cell centre, or a grid corner or edge given in halves,
+        walked with the corner-line walk of #638). The cell that stops a
+        line is itself reached; a body's own cells always are. The lines
+        walked are charged to sight_check_limit."""
+        cell_of = cell_of or (lambda it: (int(it[0]), int(it[1])))
+        body_set = set(body or ())
+        limit = int(self.rules.get("sight_check_limit", 1000000))
+        steps = [0]
+        ox, oy = origin
+        half = not (float(ox).is_integer() and float(oy).is_integer())
+
+        def charge(c: Tuple[int, int], fx: float, fy: float) -> None:
+            steps[0] += int(max(abs(c[0] - fx), abs(c[1] - fy))) + 1
+            if steps[0] > limit:
+                raise VTTError(
+                    f"{what}: the lines of this area walk more than the "
+                    f"sight_check_limit of {limit} cells.")
+
+        def b2(x: int, y: int) -> bool:
+            return (x, y) not in body_set and blocks(x, y)
+        # Lines start from the body only when the area starts inside it
+        # (a caster standing elsewhere doesn't move the area's centre); a
+        # half-cell origin is a point the corner walk starts from.
+        if half:
+            starts: List[Tuple[int, int]] = []
+        elif body_set and (int(ox), int(oy)) in body_set:
+            starts = sorted(body_set)
+        else:
+            starts = [(int(ox), int(oy))]
+        out: List[Any] = []
+        for it in items:
+            c = cell_of(it)
+            if c in body_set or (not half and c == (int(ox), int(oy))):
+                out.append(it)
+                continue
+            reached = False
+            if starts:
+                for sx, sy in starts:
+                    charge(c, sx, sy)
+                    if not self._los_stop(None, sx, sy, c[0], c[1], mp,
+                                          b2)[1]:
+                        reached = True
+                        break
+            else:
+                charge(c, ox, oy)
+                p0 = (int(round(ox * 2)), int(round(oy * 2)))
+                reached = not self.corner_line_blocked(
+                    None, p0, (2 * c[0], 2 * c[1]), mp, {c} | body_set,
+                    blocks)
+            if reached:
+                out.append(it)
+        return out
+
+    def los_line_prefix(self, cells: List[Tuple[int, int]],
+                        blocks: Callable[[int, int], bool], mp: "Map"
+                        ) -> List[Tuple[int, int]]:
+        """#107: a thin line's cells (from its start, line_cells order) up
+        to and including the first that stops it: a cell `blocks` says
+        stops it, or the cell before a corner its two flanking cells close
+        (los_corner_mode), as raycast stops a beam."""
+        if len(cells) < 2:
+            return list(cells)
+        (x1, y1), (x2, y2) = cells[0], cells[-1]
+        last, blocked, blocker = self._los_stop(None, x1, y1, x2, y2, mp,
+                                                blocks)
+        if not blocked:
+            return list(cells)
+        stop = blocker if blocker is not None else last
+        out = []
+        for c in cells:
+            out.append(c)
+            if tuple(c) == tuple(stop):
+                break
+        return out
 
     # ---- combined vision (range and/or LOS) -------------------------
     def _member_sees(self, e: "Entity", x: int, y: int, mp: "Map", *,

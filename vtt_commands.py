@@ -2,7 +2,7 @@
 # vtt_commands.py
 from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
-from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec
+from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec, line_kind_problem, parse_los_spec, ZONE_SHAPE_KEY, checked_zone_shape, turn_zone_shape
 from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    TEAM_LABEL_FIELD, TEAM_LABEL_MAX, TEAM_WRITE_FIELD,
                    TEAM_WRITE_MODES, STATUS_DEATH_FIELD, STATUS_DEATH_MODES,
@@ -561,7 +561,7 @@ def _systems_capability(name: str, sub: str, args: List[str]) -> bool:
             return len(args) < 3 or args[2].lower() != "list"
         if sub in ("alias", "tile", "func", "status", "table", "macro",
                    "zone", "tags", "labels", "defpassive", "defvar",
-                   "clamp", "modgroup", "schema"):
+                   "clamp", "modgroup", "linekind", "schema"):
             # !system alias <action> <sys> ...
             return len(args) < 2 or args[1].lower() not in ("list", "info",
                                                             "show")
@@ -3841,7 +3841,7 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
      for _lib in ("alias", "tile", "func", "zone", "status", "watch",
                   "table", "macro", "damage", "healing", "defpassive",
                   "defvar", "clamp", "labels", "tags", "modgroup",
-                  "schema")]
+                  "linekind", "schema")]
 
 
 def _canonical_sub(name: str, args: List[str]) -> List[str]:
@@ -15179,6 +15179,8 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await _system_schema(ctx, args, mgr)
     if sub == "modgroup":
         return await _system_modgroup(ctx, args, mgr)
+    if sub == "linekind":
+        return await _system_linekind(ctx, args, mgr)
     if sub in ("table", "macro", "selector"):
         return await _system_text_lib(ctx, args, mgr, sub)
     if sub == "watch":
@@ -16813,11 +16815,84 @@ async def _system_schema(ctx: ReplyContext, args: List[str],
         _system_deleted_line(mgr, s, kind, "var schema", k) for k in gone))
 
 
+_SYSTEM_LINEKIND_USAGE = (
+    "!system linekind <list <system> | set <system> <name> <spec ...> | "
+    + " | ".join(f"{d} <system> <name ...>" for d in _SYSTEM_LIB_DELETES)
+    + ">")
 _SYSTEM_MODGROUP_USAGE = (
     "!system modgroup <list <system> | set <system> <name> "
     "[pick=<highest|lowest|expr>] [tags=<filter>] [not_tags=<filter>] | "
     + " | ".join(f"{d} <system> <name ...>" for d in _SYSTEM_LIB_DELETES)
     + ">")
+
+
+async def _system_linekind(ctx: ReplyContext, args: List[str],
+                           mgr: MatchManager):
+    """`!system linekind <list|set|remove> <system> ...` (#107): the
+    line_kinds rule, entry by entry (a child system's own entries over its
+    parent's)."""
+    if await return_help_if_not_enough_args(ctx, args, 3, "system",
+                                            "linekind"):
+        return
+    action, sys_name = args[1].lower(), args[2]
+    s = mgr.get_system(sys_name)
+    rule = "line_kinds"
+    cur = dict(mgr.system_value(s, rule) or {})
+    if action == "list":
+        _check_tail(args, 3, (), "!system linekind list <system>")
+        if not cur:
+            return await ctx.send(
+                f"System `{sys_name}` has no line kinds: los= takes sight, "
+                f"move, tag:<filter> and when:<expression>.")
+        lines = [f"**Line kinds of `{sys_name}`:**"]
+        for name, spec in sorted(cur.items()):
+            bad = line_kind_problem(name, spec)
+            lines.append(f"- `{name}`: {formula_text(str(spec))}"
+                         + (f" ⚠️ {bad}" if bad else ""))
+        return await ctx.send("\n".join(lines))
+    if await return_help_if_not_enough_args(ctx, args, 4, "system",
+                                            "linekind"):
+        return
+    if action == "set":
+        name = args[3]
+        spec = normalize_body_source(" ".join(args[4:])).strip()
+        if not spec:
+            raise VTTError("`!system linekind set <system> <name> <kind>`: "
+                           "the kind is sight, move, tag:<filter> or "
+                           "when:<expression>.")
+        bad = line_kind_problem(name, spec)
+        if bad:
+            raise VTTError(f"Line kind `{name}`: {bad}.")
+        warn = None
+        p = parse_los_spec(spec)
+        if p is not None and p[0] == "when":
+            warn = _system_formula_warning(
+                mgr, s, p[1], "eval", f"Line kind `{name}`'s when: formula",
+                "until a match defines it")
+        cur[name] = spec
+        mgr.system_rule_write(s, rule, cur)
+        refreshed = mgr.refresh_match_rules(sys_name)
+        return await ctx.send(
+            f"Line kind `{name}` on `{sys_name}`: {formula_text(spec)} "
+            f"[refreshed {refreshed} live match"
+            f"{'es' if refreshed != 1 else ''}]."
+            + (f"\n{warn}" if warn else ""))
+    if action in _SYSTEM_LIB_DELETES:
+        gone = []
+        for raw in args[3:]:
+            if raw not in cur:
+                raise VTTError(f"No line kind `{raw}` on system `{sys_name}` "
+                               f"(`!system linekind list {sys_name}`).")
+            gone.append(raw)
+        for k in gone:
+            del cur[k]
+        mgr.system_rule_write(s, rule, cur)
+        refreshed = mgr.refresh_match_rules(sys_name)
+        return await ctx.send(
+            "Removed line kind(s) " + ", ".join(f"`{k}`" for k in gone)
+            + f" from `{sys_name}` [refreshed {refreshed} live "
+            f"match{'es' if refreshed != 1 else ''}].")
+    return await _help_fallback(ctx, ["system", "linekind"], args[1])
 
 
 async def _system_modgroup(ctx: ReplyContext, args: List[str],
@@ -17231,6 +17306,7 @@ registry.annotate_sub(
             "add <name> <effect> [<field>=<value> ...]", "remove <name>",
             "hide <name>", "list", "clear")) + " | "
         "face <system> <name> <dir|-> | layer <system> <name> <n|-> | "
+        "shape <system> <name> [<offsets-json> | <w>x<h> | -] | "
         "looks <system> <name> [<json> | -] | "
         "variants <system> <name> [<sprite ...> | -] | "
         "draw <system> <name> [fill | outline | -] | "
@@ -17489,6 +17565,20 @@ registry.annotate_sub(
           "active_unit_highlight on) or `corpse` (corpse_sprite_effects: a "
           "corpse drawn with its living sprite). The rule's JSON is "
           "rewritten and the system's matches refresh. `!help effects`."),
+)
+registry.annotate_sub(
+    "system", "linekind",
+    usage=_SYSTEM_LINEKIND_USAGE,
+    desc=("Line kinds (#107): the line_kinds rule. `set <sys> <name> "
+          "<kind>` names what stops a line of that kind: `sight` "
+          "(opacity), `move` (what blocks a walk), `tag:<filter>` (a cell "
+          "whose tile, or a zone covering it, has tags matching the "
+          "filter) or `when:<expression>` (true = the cell stops the line; "
+          "self = the caster, tile_x / tile_y / tile_map bound). `los=<name>` "
+          "then picks it on the area builders, the line searches, has_los / "
+          "raycast / first_opaque and in shapes: `radiation tag:lead` "
+          "passes a thin wall and stops at the lead one. A child system "
+          "inherits its parent's kinds entry by entry."),
 )
 registry.annotate_sub(
     "system", "modgroup",
@@ -21875,10 +21965,11 @@ _PREVIEW_USAGE = (
     "`cone <x> <y>|<eid> <dir> <length> [half_angle] [end=round|flat] "
     "[origin=cell|edge] [metric=<m>] [from=<eid>]` | "
     "`line <x1> <y1>|<eid> <x2> <y2>|<eid> [width=<n>]` | "
-    "`rect <x1> <y1> <x2> <y2>` [cover] "
+    "`rect <x1> <y1> <x2> <y2>` | `cells:<...>` words [cover] [los | "
+    "los=<kind>] [min_cover=<n|any>] "
     "[color=<r,g,b|#rrggbb>] [opacity=<0-100>] (`cover`, #647: each "
     "cell's covered share, as tenths digits in text and opacity in "
-    "images)")
+    "images; `los`, #107: only the cells a line of that kind reaches)")
 
 
 def _preview_rgb(value: str) -> List[int]:
@@ -21965,13 +22056,20 @@ def _preview_cells(ctx, m, toks: List[str],
                    mp: "Map", origin: Optional[str] = None,
                    cone_kv: Optional[Dict[str, str]] = None,
                    shares: Optional[Dict[Tuple[int, int], float]] = None,
-                   width: Optional[float] = None
+                   width: Optional[float] = None,
+                   info: Optional[Dict[str, Any]] = None,
+                   keep_voids: bool = False, fog_view: bool = True
                    ) -> Tuple[str, List[Tuple[int, int]]]:
     """(description, cells) for a `!map preview` shape. Same geometry as the
     cells_in_* formula functions, bounded by formula_cell_limit, clipped to
     the grid. With `shares` (a dict, #647) the cells are the ones the shape
     covers any of, and the dict is filled with each one's share (0-1);
-    `width` makes a line that many cells wide."""
+    `width` makes a line that many cells wide. `info` (a dict) is filled
+    with what a `los` filter needs (#107): the shape, its origin, the unit
+    it is cast for and a line's cells in order. `keep_voids` keeps void
+    cells (the void editors); `fog_view` hides a void the channel's view
+    can't see (the preview)."""
+    info = info if info is not None else {}
     from formula import (_cells_in_burst, _cells_in_cone, _cells_in_line,
                          _cells_in_rect, _RAW_COVER)
     cov = {"cover": _RAW_COVER} if shares is not None else {}
@@ -21994,11 +22092,18 @@ def _preview_cells(ctx, m, toks: List[str],
     # and counted like the fogged cells around it (V24: the preview marked
     # every existing cell through the fog, outlining a secret void).
     pov = _view_pov(ctx, m, [])
-    fog_voids = (pov is not None and mp.voids and m.fog_on(mp)
+    fog_voids = (fog_view and pov is not None and mp.voids and m.fog_on(mp)
                  and m.rules.get("void_under_fog", "show") == "fog")
-    if fog_voids:
+    if fog_voids or keep_voids:
         bounds = (mp.grid_width, mp.grid_height, frozenset())
     shape = toks[0].lower()
+    info["shape"] = shape
+
+    def occupant(x: Any, y: Any) -> Optional[str]:
+        try:
+            return m.cell_occupant(int(x), int(y), mp=mp)
+        except (TypeError, ValueError):
+            return None
 
     def done(i: int, maxn: int) -> None:
         if len(toks) > maxn:
@@ -22028,6 +22133,8 @@ def _preview_cells(ctx, m, toks: List[str],
         done(1, 3)
         desc, cells = _body_burst_cells(ctx, m, origin, r, metric, mp,
                                         limit, bounds)
+        ce = m.entities[_query_eid(ctx, m, origin)]
+        info.update(origin=(ce.x, ce.y), caster=ce.id)
     elif shape == "burst":
         x, y, i = _preview_point(ctx, m, toks, 1, "the centre", mp)
         r = _preview_num(toks, i, "the radius")
@@ -22044,6 +22151,7 @@ def _preview_cells(ctx, m, toks: List[str],
                                      bounds=bounds, **cov))
         desc = (f"burst r{r} at ({x},{y}) [{metric}]" if shares is None
                 else f"burst r{r} at ({x},{y}) [cover]")
+        info.update(origin=(x, y), caster=occupant(x, y))
     elif shape == "cone":
         from logic import normalize_direction as _nd
         if origin is not None and 1 < len(toks) <= 4 and (
@@ -22075,6 +22183,9 @@ def _preview_cells(ctx, m, toks: List[str],
                                      half, cone_kv or {}, origin, limit,
                                      bounds, cov))
         desc = f"cone {toks[i]} length {length} from ({x},{y})"
+        info.update(origin=(x, y),
+                    caster=(_resolve_eid(m, origin) if origin is not None
+                            else occupant(x, y)))
     elif shape == "line":
         x1, y1, i = _preview_point(ctx, m, toks, 1, "the start", mp)
         x2, y2, i = _preview_point(ctx, m, toks, i, "the end", mp)
@@ -22083,6 +22194,9 @@ def _preview_cells(ctx, m, toks: List[str],
                                     limit=limit, bounds=bounds, **cov))
         desc = f"line ({x1},{y1}) to ({x2},{y2})" + (
             f" width {width:g}" if width is not None else "")
+        info.update(origin=(x1, y1), caster=occupant(x1, y1),
+                    ordered=[tuple(c) for c in cells],
+                    thin=width is None and shares is None)
     elif shape == "rect":
         x1, y1, i = _preview_point(ctx, m, toks, 1, "the first corner", mp)
         x2, y2, i = _preview_point(ctx, m, toks, i, "the second corner", mp)
@@ -22097,7 +22211,208 @@ def _preview_cells(ctx, m, toks: List[str],
             {(cx, cy) for (cx, cy) in cells if mp.in_rect(cx, cy) and (
                 (cx, cy) not in mp.voids
                 or not m._fog_terrain_visible(pov, cx, cy, mp))})
+    if keep_voids:
+        return desc, sorted({(cx, cy) for (cx, cy) in cells
+                             if mp.in_rect(cx, cy)})
     return desc, sorted({(cx, cy) for (cx, cy) in cells if mp.in_bounds(cx, cy)})
+
+
+SHAPE_KINDS = ("burst", "cone", "line", "rect")
+SHAPE_OPTIONS = ("from", "end", "origin", "metric", "width", "los",
+                 "min_cover")
+SHAPE_HELP = (
+    "A shape (#594) is `rect <x1> <y1> <x2> <y2>`, `burst <x> <y>|<eid> "
+    "<r> [metric]` (or `burst from=<eid> <r>`: from the whole body), "
+    "`cone <x> <y>|<eid> <dir> <length> [half_angle]`, `line <x1> <y1> "
+    "<x2> <y2> [width=<n>]` or `cells:` words; options `los` / "
+    "`los=<kind>` (keep the cells a line of that kind reaches: sight, "
+    "move, tag:<filter>, when:<expression> or a line_kinds name), "
+    "`min_cover=<n|any>` (the cells the shape covers at least that much, "
+    "area_cover_unit), `metric=`, `end=` / `origin=` (a cone).")
+
+
+def _shape_split(args: List[str]) -> Tuple[List[str], Dict[str, Any],
+                                           List[str]]:
+    """(the shape's words, its options, the other key=value words) of a
+    command's arguments: the option words SHAPE_OPTIONS names, and a bare
+    `los` (sight)."""
+    toks: List[str] = []
+    kv: Dict[str, Any] = {}
+    other: List[str] = []
+    for a in args:
+        if "=" in a and not _is_cells_word(a):
+            k, v = a.split("=", 1)
+            kl = k.lower()
+            if kl in SHAPE_OPTIONS:
+                if kl in kv:
+                    raise VTTError(f"`{kl}=` is given twice.")
+                kv[kl] = v
+                continue
+            other.append(a)
+            continue
+        if a.lower() == "los" and toks:
+            if "los" in kv:
+                raise VTTError("`los` is given twice.")
+            kv["los"] = True
+            continue
+        toks.append(a)
+    return toks, kv, other
+
+
+def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
+                 shorthand: Tuple[str, ...] = (), keep_voids: bool = False,
+                 pov: Optional[str] = None, usage: str = "",
+                 shares: Optional[Dict[Tuple[int, int], float]] = None,
+                 fog_view: bool = False
+                 ) -> Tuple[str, List[Tuple[int, int]]]:
+    """#594: (description, cells by row) of a shape (SHAPE_HELP) on map
+    `mp`, the one grammar `!map preview`, `!zone fill / add / cell remove`,
+    `!tile place_area / fill / clear`, `!reveal_fog` and `!map void` read.
+    `shorthand` names what bare numbers mean there: `cell` (two), `rect`
+    (four). `keep_voids` keeps void cells (the void editors); `pov` limits
+    `cells:` words to what that view sees."""
+    from formula import _cover_keep
+    tail = f" {usage}" if usage else ""
+    if not toks:
+        raise VTTError(f"Missing the shape. {SHAPE_HELP}{tail}")
+    los = kv.get("los")
+    if isinstance(los, str):
+        if los.strip().lower() in LOS_OFF_WORDS_CMD:
+            los = None
+        else:
+            parse_los_spec(los)
+    thr: Any = None
+    if kv.get("min_cover") is not None:
+        raw = str(kv["min_cover"]).lower()
+        if raw == "any":
+            thr = "any"
+        else:
+            try:
+                val = float(raw)
+            except ValueError:
+                raise VTTError("`min_cover=` takes a number (in the "
+                               "area_cover_unit rule's unit) or `any`.")
+            if not math.isfinite(val) or val < 0:
+                raise VTTError("`min_cover=` takes a number 0 or more, or "
+                               "`any`.")
+            unit = m.rules.get("area_cover_unit", "percent")
+            thr = val / (100.0 if unit == "percent" else 1.0)
+    head = toks[0].lower()
+    if _is_number_word(toks[0]) and shorthand:
+        extra = [k for k in kv if kv[k] is not None]
+        if extra:
+            raise VTTError(f"`{extra[0]}` shapes a named shape (burst, "
+                           f"cone, line, rect); bare numbers name a cell or "
+                           f"a rectangle.")
+        try:
+            nums = [int(t) for t in toks]
+        except ValueError:
+            raise VTTError("Coordinates must be whole numbers.")
+        if len(nums) == 2 and "cell" in shorthand:
+            x, y = nums
+            ok = mp.in_rect(x, y) if keep_voids else mp.in_bounds(x, y)
+            if not ok:
+                raise OutOfBounds(f"({x},{y}) {mp.off_text(x, y)}")
+            return f"({x},{y})", [(x, y)]
+        if len(nums) == 4 and "rect" in shorthand:
+            toks = ["rect"] + toks
+            head = "rect"
+        else:
+            means = " and ".join(
+                {"cell": "two numbers name a cell",
+                 "rect": "four numbers name a rectangle"}[k]
+                for k in shorthand)
+            raise VTTError(f"Here {means}. {SHAPE_HELP}{tail}")
+    if _is_cells_word(toks[0]):
+        bad = [t for t in toks if not _is_cells_word(t)]
+        if bad:
+            raise VTTError(f"`{bad[0]}`: a `cells:` shape is `cells:` words "
+                           f"only.")
+        extra = [k for k in kv if kv[k] is not None]
+        if extra:
+            raise VTTError(f"`{extra[0]}` doesn't shape `cells:` words (they "
+                           f"name their cells outright).")
+        _mp, cells = _select_cells(ctx, m, toks, mp.name, pov)
+        if keep_voids is False:
+            cells = [c for c in cells if mp.in_bounds(*c)]
+        return " ".join(toks), sorted(cells, key=lambda c: (c[1], c[0]))
+    if head not in SHAPE_KINDS:
+        raise VTTError(f"Unknown shape `{toks[0]}`. {SHAPE_HELP}{tail}")
+    if los is not None and head == "rect":
+        raise VTTError("A rect has no centre for `los` to start from: use a "
+                       "burst, a cone or a line.")
+    origin = kv.get("from")
+    cone_kv = {k: kv[k] for k in ("end", "origin") if kv.get(k) is not None}
+    toks = list(toks)
+    if kv.get("metric") is not None:
+        if head == "cone":
+            cone_kv["metric"] = kv["metric"]
+        elif head == "burst":
+            if any(t.lower() in _DIST_METRICS for t in toks[2:]):
+                raise VTTError("The burst's metric is given twice.")
+            toks.append(kv["metric"])
+        else:
+            raise VTTError(f"A {head} takes no `metric=`.")
+    width = None
+    if kv.get("width") is not None:
+        if head != "line":
+            raise VTTError("`width=` makes a line wider; the other shapes "
+                           "take no width.")
+        try:
+            width = float(kv["width"])
+        except ValueError:
+            width = -1.0
+        if not (width > 0 and math.isfinite(width)):
+            raise VTTError("`width=` is a number of cells above 0.")
+    if shares is None and thr is not None:
+        shares = {}
+    info: Dict[str, Any] = {}
+    try:
+        desc, cells = _preview_cells(ctx, m, toks, mp, origin=origin,
+                                     cone_kv=cone_kv, shares=shares,
+                                     width=width, info=info,
+                                     keep_voids=keep_voids,
+                                     fog_view=fog_view)
+    except VTTError as ex:
+        text = str(ex)
+        if not fog_view and "`!map preview`" in text:
+            # another command's shape: its own usage, not the preview's
+            text = text.replace("`!map preview`: ", "")
+            text = text.replace(f"Usage: {_PREVIEW_USAGE}",
+                                usage or SHAPE_HELP)
+            raise type(ex)(text) from None
+        raise
+    if thr is not None:
+        cells = [c for c in cells if _cover_keep(shares.get(c, 0.0), thr)]
+        desc += f" (min_cover {kv['min_cover']})"
+    if los is not None:
+        cells = _shape_los(m, mp, cells, info, los)
+        desc += " (los)" if los is True else f" (los={los})"
+    return desc, cells
+
+
+LOS_OFF_WORDS_CMD = ("false", "off", "no", "none")
+
+
+def _shape_los(m, mp: "Map", cells: List[Tuple[int, int]],
+               info: Dict[str, Any], los: Any) -> List[Tuple[int, int]]:
+    """#107: the cells of a shape a line of kind `los` reaches from its
+    origin (a line: up to the cell that stops it)."""
+    caster = info.get("caster")
+    blocks = m.line_blocker(True if los is True else los, caster, mp)
+    if blocks is None:
+        return cells
+    ox, oy = info["origin"]
+    body: List[Tuple[int, int]] = []
+    ce = m.entities.get(caster) if caster else None
+    if ce is not None and ce.map == mp.name:
+        body = list(m.cone_source(mp, ce.x, ce.y, caster)[0])
+    if info.get("shape") == "line" and info.get("thin"):
+        keep = set(m.los_line_prefix(
+            [c for c in info["ordered"] if mp.in_rect(*c)], blocks, mp))
+        return [c for c in cells if c in keep]
+    return m.los_keep(list(cells), (ox, oy), blocks, mp, body,
+                      what="`los`")
 
 
 def _is_number_word(w: str) -> bool:
@@ -22142,33 +22457,25 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
     (preview_color / preview_opacity rules, or color= / opacity= args).
     Drawn under the channel's POV: hidden units stay hidden (an entity id
     the channel can't see reads as missing) and aren't listed."""
-    opts = [a for a in args if "=" in a]
-    toks = [a for a in args if "=" not in a]
-    _check_options(opts, {"color", "opacity", "from", "end", "origin",
-                          "metric", "width"}, "map preview")
+    toks, skv, opts = _shape_split(args)
+    _check_options(opts, {"color", "opacity"}, "map preview")
     kv = {a.split("=", 1)[0].lower(): a.split("=", 1)[1] for a in opts}
-    origin = kv.pop("from", None)
-    cone_kv = {k: kv.pop(k) for k in ("end", "origin", "metric") if k in kv}
-    width = None
-    if "width" in kv:
-        try:
-            width = float(kv.pop("width"))
-        except ValueError:
-            raise VTTError("`width=` is a number of cells above 0.")
-        if not (width > 0 and math.isfinite(width)):
-            raise VTTError("`width=` is a number of cells above 0.")
-        if not toks or toks[0].lower() != "line":
-            raise VTTError("`width=` makes a line wider (#647); the other "
-                           "shapes take no width.")
     # #647: `cover` shows each cell's share of the shape
     covering = any(t.lower() == "cover" for t in toks[1:])
     toks = [t for i, t in enumerate(toks) if i == 0 or t.lower() != "cover"]
     rgb, opacity = _mark_style(m, kv)
     shares: Optional[Dict[Tuple[int, int], float]] = {} if covering else None
-    desc, cells = _preview_cells(ctx, m, toks, mp, origin=origin,
-                                 cone_kv=cone_kv, shares=shares,
-                                 width=width)
+    if toks and (_is_number_word(toks[0]) or toks[0].lower() not in
+                 SHAPE_KINDS and not _is_cells_word(toks[0])):
+        raise VTTError(f"Unknown preview shape `{toks[0]}`. Usage: "
+                       f"{_PREVIEW_USAGE}")
+    if covering and toks and _is_cells_word(toks[0]):
+        raise VTTError("`cover` shows the share of a burst, cone, line or "
+                       "rect; `cells:` words name whole cells.")
     pov = _view_pov(ctx, m, [])
+    desc, cells = _shape_cells(ctx, m, toks, skv, mp, shares=shares,
+                               fog_view=True, pov=pov,
+                               usage=f"Usage: {_PREVIEW_USAGE}")
     area = set(cells)
     inside = []
     for e in m.entities_in_turn_order():
@@ -22412,8 +22719,8 @@ def _colour_note(value: Any, ascii_c: Any = None,
             + f". {_color_guide()}")
 
 
-_VOID_USAGE = ("!map void <list | <add|remove> <x> <y> | <add|remove> "
-               "<rect|line> <x1> <y1> <x2> <y2> | remove all> [confirm] "
+_VOID_USAGE = ("!map void <list | add <x> <y> | add <shape ...> | remove "
+               "<x> <y> | remove <shape ...> | remove all> [confirm] "
                "[map=<map>]")
 
 
@@ -22519,33 +22826,21 @@ async def _map_void(ctx: ReplyContext, m: "Match", args: List[str],
         cells: Set[Tuple[int, int]] = set(mp.voids)
         what = "every void"
     else:
-        kind = "cell"
-        if rest and rest[0].lower() in ("rect", "line"):
-            kind, rest = rest[0].lower(), rest[1:]
-        want = 2 if kind == "cell" else 4
-        if len(rest) != want:
+        # #594: one cell (two numbers) or any shape, voids included
+        toks, skv, other = _shape_split(rest)
+        if other:
             raise VTTError(f"Usage: `{_VOID_USAGE}`.")
-        try:
-            nums = [int(r) for r in rest]
-        except ValueError:
-            raise VTTError("Coordinates must be whole numbers.")
-        if kind == "cell":
-            x, y = nums
+        if len(toks) == 2 and all(_is_number_word(t) for t in toks):
+            try:
+                x, y = (int(t) for t in toks)
+            except ValueError:
+                raise VTTError("Coordinates must be whole numbers.")
             if not mp.in_rect(x, y):
                 raise OutOfBounds(f"({x},{y}) outside {mp.size_text()}")
-            cells = {(x, y)}
-            what = f"({x},{y})"
-        elif kind == "rect":
-            x1, y1, x2, y2 = nums
-            cells = _grid_box(mp, x1, y1, x2, y2, keep_voids=True)
-            what = f"rect ({x1},{y1})-({x2},{y2})"
-        else:
-            x1, y1, x2, y2 = nums
-            m._check_line_budget(x1, y1, x2, y2, "line")
-            from logic import line_cells
-            cells = set(line_cells(x1, y1, x2, y2,
-                                         (mp.grid_width, mp.grid_height)))
-            what = f"line ({x1},{y1})-({x2},{y2})"
+        what, got = _shape_cells(ctx, m, toks, skv, mp, shorthand=("cell",),
+                                 keep_voids=True,
+                                 usage=f"Usage: `{_VOID_USAGE}`.")
+        cells = set(got)
         if not cells:
             raise VTTError(f"The {what} has no cell on the "
                            f"{mp.size_text()} map.")
@@ -22686,7 +22981,7 @@ for _sub, _usage in (
         ("random", "!map random [free] [<x1> <y1> <x2> <y2>] [zone=<name>] [for=<eid>] [fit=<mode>] [map=<map>]"),
         ("colors", "!map colors"),
         ("cell", "!map cell <x> <y> [full] [for=<eid>] [dir=<dir>] [as=<team>] [map=<map>]"),
-        ("preview", "!map preview <burst|cone|line|rect> <shape args ...> [cover] [from=<eid>] [width=<n>] [end=<round|flat>] [origin=<cell|edge>] [metric=<metric>] [color=<color>] [opacity=<0-100>] [map=<map>]"),
+        ("preview", "!map preview <shape ...> [cover] [los] [los=<kind>] [min_cover=<n|any>] [from=<eid>] [width=<n>] [end=<round|flat>] [origin=<cell|edge>] [metric=<metric>] [color=<color>] [opacity=<0-100>] [map=<map>]"),
         ("ent_sight", "!map ent_sight <eid> [color=<r,g,b>] [opacity=<0-100>]"),
         ("background", "!map background <key|clear> [stretch|tile|center] [map=<map>]"),
         ("border", "!map border <on | off | clear | color <name> | opacity <0-100>> [map=<map>]"),
@@ -26112,8 +26407,8 @@ async def dist_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     usage=("!reveal_fog <team> <all | at <x> <y> <r> | rect <x1> <y1> <x2> <y2> "
            "| around <eid> <r> | cone <x> <y> <dir> <length> [half_angle] "
            "[end=<round|flat>] [origin=<cell|edge>] [metric=<m>] [from=<eid>] "
-           "| line <x1> <y1> <x2> <y2> | clear> [turns=N] [map=<map>] "
-           "| !reveal_fog list"),
+           "| line <x1> <y1> <x2> <y2> | <shape ...> | clear> [turns=N] "
+           "[map=<map>] | !reveal_fog list"),
     desc=(
         "Reveal fogged cells to a TEAM independent of unit vision (a scout "
         "ping / clairvoyance / GM reveal). A revealed cell shows terrain AND "
@@ -26121,7 +26416,9 @@ async def dist_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         "disc), `rect <x1> <y1> <x2> <y2>`, `around <eid> <r>` (disc around an "
         "entity's footprint), `cone <x> <y> <dir> <length> [half_angle]` "
         "(the cells_in_cone area, half angle 45 by default), `line <x1> <y1> "
-        "<x2> <y2>` (the cells_in_line cells), `clear` (drop the team's "
+        "<x2> <y2>` (the cells_in_line cells), any other shape (#594: a "
+        "burst, `cells:` words, `los` to keep what a line of sight "
+        "reaches; `!help map preview` lists them), `clear` (drop the team's "
         "reveals). Optional "
         "`turns=N` makes it TEMPORARY (expires after N rounds); omit for a "
         "permanent reveal. `!reveal_fog list` shows active reveals. Host-"
@@ -26168,36 +26465,38 @@ async def reveal_fog_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await _fan_out(ctx, reveal_fog_cmd, mgr, args, maps)
     mp = maps[0]
     # Pull an optional turns=N from anywhere in the rest; the remaining tokens
-    # are the form's positional args.
+    # are the form's positional args. A burst, cone, line, rect or `cells:`
+    # words are a shape (#594), with the shape options.
     duration: Optional[int] = None
-    rest: List[str] = []
-    _check_options(args[2:], {"turns", "end", "origin", "metric", "from"},
-                   "!reveal_fog")
-    cone_kv: Dict[str, str] = {}
-    for t in args[2:]:
-        k0 = t.split("=", 1)[0].lower() if "=" in t else ""
-        if k0 in ("end", "origin", "metric", "from"):
-            if form != "cone":
-                return await refuse(ctx,
-                    f"❌ `{k0}=` shapes a cone (#639); `{form}` takes none.")
-            cone_kv[k0] = t.split("=", 1)[1]
-        elif t.lower().startswith("turns="):
-            try:
-                duration = int(t[6:])
-            except ValueError:
-                return await refuse(ctx, "❌ `turns=` must be an integer.")
-            if duration < 1:
-                return await refuse(ctx,
-                    f"❌ `turns=` must be at least 1, got {duration} (leave it "
-                    f"out for a permanent reveal).")
-        else:
-            rest.append(t)
+    toks, skv, other = _shape_split(args[1:])
+    _check_options(other, {"turns"}, "!reveal_fog")
+    for t in other:
+        try:
+            duration = int(t[6:])
+        except ValueError:
+            return await refuse(ctx, "❌ `turns=` must be an integer.")
+        if duration < 1:
+            return await refuse(ctx,
+                f"❌ `turns=` must be at least 1, got {duration} (leave it "
+                f"out for a permanent reveal).")
+    rest = toks[1:]
+    shaped = form in SHAPE_KINDS or _is_cells_word(args[1])
+    if not shaped and skv:
+        k0 = next(iter(skv))
+        return await refuse(ctx,
+            f"❌ `{k0}` shapes a burst, cone, line or rect (#594); `{form}` "
+            f"takes none.")
     if form == "clear":
         n = m.clear_reveals(team, mp)
         return await ctx.send(f"Cleared {n} reveal record(s) for `{team}`.")
     cells = set()
     try:
-        if form == "all":
+        if shaped:
+            _desc, got = _shape_cells(
+                ctx, m, toks, skv, mp, keep_voids=(form == "rect"),
+                usage="Usage: `!reveal_fog <team> <shape ...>`.")
+            cells = set(got)
+        elif form == "all":
             cells = {(x, y) for x in range(1, mp.grid_width + 1)
                      for y in range(1, mp.grid_height + 1)}
         elif form == "at":
@@ -26205,9 +26504,6 @@ async def reveal_fog_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if r < 0:
                 return await refuse(ctx, f"❌ the radius must be 0 or more, got {r}.")
             cells = _grid_box(mp, cx - r, cy - r, cx + r, cy + r, keep_voids=True)
-        elif form == "rect":
-            x1, y1, x2, y2 = (int(rest[i]) for i in range(4))
-            cells = _grid_box(mp, x1, y1, x2, y2, keep_voids=True)
         elif form == "around":
             eid = _resolve_eid(m, rest[0])
             e = m.entities.get(eid)
@@ -26218,36 +26514,9 @@ async def reveal_fog_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 return await refuse(ctx, f"❌ the radius must be 0 or more, got {r}.")
             for (ex, ey) in m.entity_cells(e):
                 cells |= _grid_box(mp, ex - r, ey - r, ex + r, ey + r, keep_voids=True)
-        elif form in ("cone", "line"):
-            from formula import _cells_in_cone, _cells_in_line
-            limit = int(m.rules.get("formula_cell_limit", 100_000))
-            grid = (mp.grid_width, mp.grid_height)
-            if form == "cone":
-                # cone <x> <y> <dir> <length> [half_angle]
-                cx, cy, ln = int(rest[0]), int(rest[1]), int(rest[3])
-                half = float(rest[4]) if len(rest) > 4 else None
-                if len(rest) > 5:
-                    raise IndexError
-                direction: Any = rest[2]
-                try:
-                    direction = float(direction)
-                except ValueError:
-                    from logic import normalize_direction
-                    direction = normalize_direction(direction) or direction
-                caster = cone_kv.pop("from", None)
-                got = _cone_cells_cmd(ctx, m, mp, cx, cy, direction, ln,
-                                      half, cone_kv, caster, limit, grid)
-            else:
-                # line <x1> <y1> <x2> <y2>
-                if len(rest) != 4:
-                    raise IndexError
-                got = _cells_in_line(*(int(v) for v in rest), limit=limit,
-                                     bounds=grid)
-            cells = {(int(c[0]), int(c[1])) for c in got
-                     if mp.in_bounds(int(c[0]), int(c[1]))}
         else:
             return await refuse(ctx,
-                "❌ Usage: `!reveal_fog <team> all|at|rect|around|cone|line|clear "
+                "❌ Usage: `!reveal_fog <team> all|at|around|clear|<shape> "
                 "...`.")
     except (IndexError, ValueError):
         return await refuse(ctx,
@@ -30646,9 +30915,9 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # #595: one cell, a rectangle, `cells:` words (#455), or the whole
         # map behind `all confirm`.
         rest = args[1:]
-        usage = ("`!tile clear <x> <y>`, `!tile clear rect <x1> <y1> <x2> "
-                 "<y2>`, `!tile clear cells:...` or `!tile clear all "
-                 "confirm`")
+        usage = ("`!tile clear <x> <y>`, `!tile clear <shape ...>` (a "
+                 "rect, burst, cone, line or `cells:` words) or `!tile "
+                 "clear all confirm`")
         if not rest:
             raise VTTError(f"Clear what? {usage}.")
         if rest[0].lower() == "all":
@@ -30667,26 +30936,13 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     f"confirm`.")
             mp.tiles.clear()
             return await ctx.send(f"Cleared {n} tile(s){_on_map(m, mp)}.")
-        if all(_is_cells_word(t) for t in rest):
-            _mp, cells = _select_cells(ctx, m, rest, mp.name, None)
-        elif rest[0].lower() == "rect":
-            if len(rest) != 5:
-                raise VTTError("Usage: `!tile clear rect <x1> <y1> <x2> "
-                               "<y2>`.")
-            try:
-                x1, y1, x2, y2 = (int(a) for a in rest[1:5])
-            except ValueError:
-                raise VTTError("x1 y1 x2 y2 must be whole numbers.")
-            cells = sorted(_grid_box(mp, x1, y1, x2, y2),
-                           key=lambda c: (c[1], c[0]))
-        elif len(rest) == 2:
-            x, y = _parse_xy(args)
-            if not mp.in_rect(x, y):
-                raise OutOfBounds(f"({x},{y}) {mp.off_text(x, y)}")
-            cells = [(x, y)]
-        else:
-            raise VTTError(f"Unexpected `{' '.join(rest)}` — usage: "
-                           f"{usage}.")
+        toks, skv, other = _shape_split(rest)
+        if other:
+            raise VTTError(f"Unexpected `{other[0]}` — usage: {usage}.")
+        # #594: any shape; two numbers are one cell
+        _desc, cells = _shape_cells(ctx, m, toks, skv, mp,
+                                    shorthand=("cell",), keep_voids=True,
+                                    usage=f"Usage: {usage}.")
         gone = [c for c in cells if c in mp.tiles]
         for c in gone:
             mp.tiles.pop(c, None)
@@ -31147,54 +31403,57 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # tile data in the rectangle is replaced — matches single-place
     # semantics (which defaults to replace=True).
     if sub == "place_area":
-        if await return_help_if_not_enough_args(ctx, args, 6, "tile", "place_area"):
+        if await return_help_if_not_enough_args(ctx, args, 3, "tile", "place_area"):
             return
         name = args[1]
-        try:
-            x1 = int(args[2]); y1 = int(args[3])
-            x2 = int(args[4]); y2 = int(args[5])
-        except ValueError:
-            return await refuse(ctx, "❌ expected integer corner coordinates.")
+        # #594: a shape (four numbers are a rectangle); key=value words
+        # other than the shape's options override the template's data
+        toks, skv, other = _shape_split(args[2:])
         overrides: Dict[str, Any] = {}
-        for tok in args[6:]:
-            if "=" not in tok:
-                return await refuse(ctx,
-                    f"❌ override `{tok}` must be `key=value`."
-                )
+        for tok in other:
             k, v = tok.split("=", 1)
             overrides[k] = _parse_scalar(v)
         if name not in m.tile_templates:
             return await refuse(ctx, f"❌ template `{name}` not found.")
-        # Normalize so (x1,y1) is the top-left and (x2,y2) the bottom-right.
-        xa, xb = (x1, x2) if x1 <= x2 else (x2, x1)
-        ya, yb = (y1, y2) if y1 <= y2 else (y2, y1)
-        # Validate bounds BEFORE writing anything — if any corner is
-        # off-grid we want an all-or-nothing failure, not a partial
-        # fill that the GM has to clean up. The four corners are
-        # representative because the rectangle is axis-aligned.
-        for cx, cy in ((xa, ya), (xb, yb)):
-            if not mp.in_bounds(cx, cy):
-                return await refuse(ctx,
-                    f"❌ corner ({cx},{cy}) is outside the "
-                    f"{mp.grid_width}x{mp.grid_height} grid."
-                )
-        placed = 0
-        for px in range(xa, xb + 1):
-            for py in range(ya, yb + 1):
-                try:
-                    m.place_tile_template(
-                        name, px, py,
-                        overrides=overrides or None, mp=mp,
-                    )
-                    placed += 1
-                except (NotFound, OutOfBounds, VTTError) as ex:
-                    # Should be unreachable given the bounds pre-check
-                    # and the template-exists pre-check, but surface
-                    # whatever it is rather than swallow.
+        bare = bool(toks) and _is_number_word(toks[0])
+        if bare and len(toks) == 4:
+            try:
+                x1, y1, x2, y2 = (int(t) for t in toks)
+            except ValueError:
+                return await refuse(ctx, "❌ expected integer corner "
+                                         "coordinates.")
+            xa, xb = (x1, x2) if x1 <= x2 else (x2, x1)
+            ya, yb = (y1, y2) if y1 <= y2 else (y2, y1)
+            # Validate bounds BEFORE writing anything — if any corner is
+            # off-grid we want an all-or-nothing failure, not a partial
+            # fill that the GM has to clean up.
+            for cx, cy in ((xa, ya), (xb, yb)):
+                if not mp.in_bounds(cx, cy):
                     return await refuse(ctx,
-                        f"❌ failed at ({px},{py}): {ex}"
+                        f"❌ corner ({cx},{cy}) is outside the "
+                        f"{mp.grid_width}x{mp.grid_height} grid."
                     )
-        rect_desc = f"({xa},{ya})..({xb},{yb})"
+        desc, area = _shape_cells(
+            ctx, m, toks, skv, mp, shorthand=("rect",),
+            usage="Usage: `!tile place_area <template> <shape ...> "
+                  "[key=value ...]`.")
+        placed = 0
+        for px, py in sorted(area):
+            try:
+                m.place_tile_template(
+                    name, px, py,
+                    overrides=overrides or None, mp=mp,
+                )
+                placed += 1
+            except (NotFound, OutOfBounds, VTTError) as ex:
+                # Should be unreachable given the bounds pre-check and
+                # the template-exists pre-check, but surface whatever it
+                # is rather than swallow.
+                return await refuse(ctx,
+                    f"❌ failed at ({px},{py}): {ex}"
+                )
+        rect_desc = (f"({xa},{ya})..({xb},{yb})" if bare and len(toks) == 4
+                     else f"({desc})")
         msg = f"Placed template `{name}` at {placed} cells {rect_desc}."
         if overrides:
             override_str = ", ".join(f"{k}={v!r}" for k, v in overrides.items())
@@ -31409,6 +31668,25 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # single command (drawing a wall line, filling a room). `line` walks the
     # segment between the two points (the same geometry LOS uses); `fill`
     # covers the whole bounding rectangle. Off-grid cells are skipped.
+    if sub == "fill" and len(args) >= 4 and not (
+            len(args) == 7 and all(_is_number_word(a) for a in args[1:5])):
+        # #594: `!tile fill <shape ...> <path> <value>`
+        path = args[-2]
+        value = m.tile_data_value(path, _parse_scalar(args[-1]))
+        toks, skv, other = _shape_split(args[1:-2])
+        if other:
+            raise VTTError(f"Unexpected `{other[0]}` — usage: `!tile fill "
+                           f"<shape ...> <path> <value>`. {SHAPE_HELP}")
+        desc, cells = _shape_cells(
+            ctx, m, toks, skv, mp, shorthand=("rect",),
+            usage="Usage: `!tile fill <shape ...> <path> <value>`.")
+        for c in cells:
+            mp.tile_set_path(c[0], c[1], path, value)
+            if path == "_template":
+                m.tile_appeared(mp, c[0], c[1])      # #557
+        return await ctx.send(
+            f"Set `{path}` = {value!r} on {len(cells)} tile(s) ({desc})."
+            + _cell_formula_warning(m, path, value))
     if sub in ("line", "fill"):
         if await return_help_if_not_enough_args(ctx, args, 7, "tile", sub):
             return
@@ -31577,13 +31855,13 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "tile", "clear",
-    usage=("!tile clear <x> <y> | !tile clear rect <x1> <y1> <x2> <y2> | "
-           "!tile clear <cells:word ...> | !tile clear all [confirm] "
-           "[map=<map>]"),
+    usage=("!tile clear <x> <y> | !tile clear <shape ...> | !tile clear "
+           "all [confirm] [map=<map>]"),
     desc=(
         "#595: clear the tile data (template, hooks, every field) of one "
-        "cell, a rectangle (`rect`) or the cells `cells:` words name "
-        "(`cells:zone:gas`, `cells:tag:lava`, as `!foreach` reads them). "
+        "cell or of a shape's cells (#594: a rect, burst, cone, line, or "
+        "the cells `cells:` words name: `cells:zone:gas`, `cells:tag:lava`, "
+        "as `!foreach` reads them; `!help map preview` lists the shapes). "
         "`all` clears every tile of the map, and needs the trailing "
         "`confirm`: without it the command reports how many tiles would "
         "be cleared."
@@ -31695,10 +31973,13 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "tile", "place_area",
-    usage="!tile place_area <template> <x1> <y1> <x2> <y2> [key=value ...] [map=<map>]",
+    usage="!tile place_area <template> <x1> <y1> <x2> <y2> [key=value ...] | <template> <shape ...> [key=value ...] [map=<map>]",
     desc=(
         "Bulk-fill the inclusive rectangle between (x1,y1) and (x2,y2) "
-        "with placements of <template>. Corners may be given in any "
+        "with placements of <template>, or a shape's cells (#594; `!help "
+        "map preview` lists the shapes; a data key named like a shape "
+        "option, from= metric= end= origin= width= los= min_cover=, is "
+        "read as the option). Corners may be given in any "
         "order. Existing tile data inside the rectangle is replaced — "
         "this is the multi-cell version of `!tile place` and has the "
         "same single-cell replace semantics. Optional `key=value` "
@@ -32040,61 +32321,68 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         sub = "add" if args[1].lower() == "add" else "cell_remove"
         args = [sub] + list(args[2:])
 
-    # ---- add <name> <x> <y> ----  (add one cell; creates the zone)
-    if sub == "add":
-        if await return_help_if_not_enough_args(ctx, args, 4, "zone", "add"):
+    # ---- add <name> <shape> ----  (#594; two numbers: one cell)
+    if sub in ("add", "fill"):
+        if await return_help_if_not_enough_args(
+                ctx, args, 4 if sub == "add" else 3, "zone", sub):
             return
-        if len(args) > 4:
-            return await refuse(ctx,
-                "❌ `!zone add` takes one cell (`<name> <x> <y>`); use "
-                "`!zone fill <name> <x1> <y1> <x2> <y2>` for a rectangle.")
         name = args[1]
         _refuse_anchored_edit(m, name)
-        x, y = _parse_xy(args, offset=2)
-        try:
-            added = m.zone_add_cell(name, x, y, mp=_new_zone_map(name))
-        except (VTTError, OutOfBounds) as ex:
-            return await refuse(ctx, f"❌ {ex}")
-        verb = "Added" if added else "Already in zone:"
-        prep = "to" if added else "for"
+        toks, skv, other = _shape_split(args[2:])
+        if other:
+            raise VTTError(f"Unexpected `{other[0]}` — usage: "
+                           f"`!zone {sub} <name> <shape>`. {SHAPE_HELP}")
+        tmp = _new_zone_map(name)
+        desc, cells = _shape_cells(
+            ctx, m, toks, skv, tmp,
+            shorthand=("cell",) if sub == "add" else ("rect",),
+            usage=f"Usage: `!zone {sub} <name> <shape>`.")
+        if sub == "add" and len(cells) == 1 and _is_number_word(toks[0]):
+            x, y = cells[0]
+            try:
+                added = m.zone_add_cell(name, x, y, mp=tmp)
+            except (VTTError, OutOfBounds) as ex:
+                return await refuse(ctx, f"❌ {ex}")
+            verb = "Added" if added else "Already in zone:"
+            prep = "to" if added else "for"
+            return await ctx.send(
+                f"{verb} ({x},{y}) {prep} `{name}` ({m.zone_size(name)} "
+                f"cell(s)).")
+        if not cells:
+            return await refuse(ctx, f"❌ The {desc} holds no cell of the "
+                                     f"map; `{name}` is unchanged.")
+        added = m.zone_add_cells(name, cells, mp=tmp)
         return await ctx.send(
-            f"{verb} ({x},{y}) {prep} `{name}` ({m.zone_size(name)} cell(s))."
-        )
+            f"Filled `{name}` with the {desc}: +{added} cell(s), "
+            f"{m.zone_size(name)} total.")
 
-    # ---- cell remove <name> <x> <y> ----  (drop one cell)
+    # ---- cell remove <name> <shape> ----  (drop cells; #594)
     if sub == "cell_remove":
-        if await return_help_if_not_enough_args(ctx, args, 4, "zone", "cell"):
+        if await return_help_if_not_enough_args(ctx, args, 3, "zone", "cell"):
             return
         name = args[1]
         _refuse_anchored_edit(m, name)
-        x, y = _parse_xy(args, offset=2)
-        try:
-            removed = m.zone_remove_cell(name, x, y)
-        except NotFound as ex:
-            return await refuse(ctx, f"❌ {ex}")
-        if not removed:
-            return await ctx.send(f"({x},{y}) was not in zone `{name}`.")
+        zmp = m.zone_map(name)
+        if zmp is None:
+            return await refuse(ctx, f"❌ Zone '{name}' not found.")
+        toks, skv, other = _shape_split(args[2:])
+        if other:
+            raise VTTError(f"Unexpected `{other[0]}` — usage: `!zone cell "
+                           f"remove <name> <shape>`. {SHAPE_HELP}")
+        desc, cells = _shape_cells(
+            ctx, m, toks, skv, zmp, shorthand=("cell",),
+            usage="Usage: `!zone cell remove <name> <shape>`.")
+        removed = m.zone_remove_cells(name, cells)
+        if len(cells) == 1 and _is_number_word(toks[0]):
+            x, y = cells[0]
+            if not removed:
+                return await ctx.send(f"({x},{y}) was not in zone `{name}`.")
+            return await ctx.send(
+                f"Removed ({x},{y}) from `{name}` ({m.zone_size(name)} "
+                f"cell(s)).")
         return await ctx.send(
-            f"Removed ({x},{y}) from `{name}` ({m.zone_size(name)} cell(s))."
-        )
-
-    # ---- fill <name> <x1> <y1> <x2> <y2> ----  (rect, creates the zone)
-    if sub == "fill":
-        if await return_help_if_not_enough_args(ctx, args, 6, "zone", "fill"):
-            return
-        name = args[1]
-        _refuse_anchored_edit(m, name)
-        x1, y1 = _parse_xy(args, offset=2)
-        x2, y2 = _parse_xy(args, offset=4)
-        try:
-            added = m.zone_fill_rect(name, x1, y1, x2, y2,
-                                     mp=_new_zone_map(name))
-        except VTTError as ex:
-            return await refuse(ctx, f"❌ {ex}")
-        return await ctx.send(
-            f"Filled `{name}` over ({x1},{y1})-({x2},{y2}): +{added} cell(s), "
-            f"{m.zone_size(name)} total."
-        )
+            f"Removed {removed} cell(s) of the {desc} from `{name}` "
+            f"({m.zone_size(name)} left).")
 
     # ---- shift <name> <dx> <dy> ----  (translate the footprint)
     if sub == "shift":
@@ -32233,11 +32521,11 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         opts: Dict[str, str] = {}
         for a in args[4:]:
             k, eq, v = a.partition("=")
-            if not eq or k.lower() not in ("name", "owner") \
+            if not eq or k.lower() not in ("name", "owner", "facing") \
                     or k.lower() in opts:
                 raise VTTError("Usage: `!zone place <definition> <x> <y> "
                                "[name=<name>] [owner=<unit>] "
-                               "[map=<map>]`.")
+                               "[facing=<dir>] [map=<map>]`.")
             opts[k.lower()] = v
         zname = opts.get("name")
         owner = _resolve_eid(m, opts["owner"]) if opts.get("owner") \
@@ -32246,13 +32534,17 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         zmp = _one_map(ctx, m, mapspec, strict=True)
         if not zmp.in_bounds(x, y):
             raise VTTError(f"({x},{y}) {zmp.off_text(x, y)}.")
-        name = m.create_zone_from_def(zname or None, args[1], zmp)
-        zmp.zone_add_cell(name, x, y, create=False)
+        name = m.place_zone_def(args[1], x, y, zmp, zname or None,
+                                opts.get("facing"))
         if owner is not None:
             m.set_zone_owner(name, owner)
         m.zone_made(name)
+        ncells = len(zmp.zones[name].get("cells") or ())
         return await ctx.send(f"Placed zone `{name}` of definition "
                               f"`{args[1]}` at ({x},{y}){_on_map(m, zmp)}"
+                              + (f" ({ncells} cells, facing "
+                                 f"{zmp.zones[name].get(FACING_FIELD, 'up')})"
+                                 if ncells > 1 else "")
                               + (f", owned by `{owner}`" if owner else "")
                               + ".")
 
@@ -32304,6 +32596,43 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(
             f"Zone `{name}` is owned by `{eid}`: the damage and healing its "
             f"hooks deal come from `{eid}`.")
+
+    # ---- grow | shrink <name> [n] [metric=] [blocked] ----  (#118)
+    if sub in ("grow", "shrink"):
+        if await return_help_if_not_enough_args(ctx, args, 2, "zone", sub):
+            return
+        name = args[1]
+        n, metric, blocked = 1, None, False
+        for w in args[2:]:
+            low = w.lower()
+            if low.startswith("metric="):
+                metric = low[7:]
+                if metric in _DIST_METRICS:
+                    metric = _DIST_METRICS[metric]
+            elif low == "blocked" and sub == "grow":
+                blocked = True
+            elif _is_number_word(w) and n == 1 and w == args[2]:
+                try:
+                    n = int(w)
+                except ValueError:
+                    raise VTTError("A zone grows or shrinks by a whole "
+                                   "number of cells.")
+            else:
+                raise VTTError(f"Unexpected `{w}` — usage: `!zone {sub} "
+                               f"<name> [n] [metric=<metric>]"
+                               + (" [blocked]" if sub == "grow" else "")
+                               + "`.")
+        if m.find_zone(name) is None:
+            return await refuse(ctx, f"❌ Zone '{name}' not found.")
+        changed, log = m.zone_resize(name, n, metric, grow=sub == "grow",
+                                     blocked=blocked)
+        z = m.find_zone(name)
+        size = len(z.get("cells") or ()) if z is not None else 0
+        verb = "Grew" if sub == "grow" else "Shrank"
+        sign = "+" if sub == "grow" else "-"
+        lines = [f"{verb} `{name}` by {n}: {sign}{changed} cell(s), "
+                 f"{size} total."]
+        return await ctx.send("\n".join(lines + list(log)))
 
     # ---- move <name> <dx> <dy> | <name> <dir> [n] [face] ----  (§4)
     if sub == "move":
@@ -32403,12 +32732,21 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         z = m.find_zone(name)
         if z is None:
             return await refuse(ctx, f"❌ Zone '{name}' not found.")
+        # Q17 (#559): a shaped object's cells stay where they lie
+        d = m.zone_definitions.get(z.get("def") or "")
+        shaped = (f"\n⚠️ `{name}`'s cells stay where they are: turning a "
+                  f"placed shape doesn't lay it again (its definition "
+                  f"`{z['def']}` has a shape; place it again facing that "
+                  f"way to turn it)."
+                  if isinstance(d, dict) and d.get(ZONE_SHAPE_KEY)
+                  and len(z.get("cells") or ()) > 1 else "")
         if args[2] in _FACING_CLEAR:
             z.pop(FACING_FIELD, None)
             return await ctx.send(
-                f"Zone `{name}` has no facing of its own: it faces up.")
+                f"Zone `{name}` has no facing of its own: it faces up."
+                + shaped)
         return await ctx.send(f"Zone `{name}` faces "
-                              f"{m.zone_face(name, args[2])}.")
+                              f"{m.zone_face(name, args[2])}." + shaped)
 
     if sub == "legend":
         # !zone legend <name> <text ...|false|->  — what the map legend calls
@@ -32996,7 +33334,7 @@ _ZONE_DEF_SUBS = {"action": 3, "new": 2, "data": 4, "unset_data": 3, "hook": 4,
                   "remove_hook": 3, "glyph": 3, "color": 3, "sprite": 3,
                   "effect": 3,
                   "face": 3, "reapply": 2, "layer": 3,
-                  "looks": 2, "variants": 2, "draw": 2,
+                  "looks": 2, "variants": 2, "draw": 2, "shape": 2,
                   "legend": 3, "tags": 2, "rename": 3, "copy": 3,
                   "clamp": 3,
                   **_GRANT_SUBS}
@@ -33120,6 +33458,31 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
         d[FACING_FIELD] = canon
         return (f"zone definition `{name}` faces {canon} (new zones of it "
                 f"copy it; `reapply` pushes it to its zones).")
+    if sub == "shape":
+        # #559: the cells a placed zone of the definition covers
+        raw = " ".join(args[2:]).strip()
+        if not raw:
+            cur = d.get(ZONE_SHAPE_KEY)
+            return (f"zone definition `{name}` places "
+                    + (f"{len(cur)} cell(s): {json.dumps(cur)} (facing up)."
+                       if cur else "one cell (no shape)."))
+        if raw in _FACING_CLEAR:
+            d.pop(ZONE_SHAPE_KEY, None)
+            return (f"Cleared zone definition `{name}`'s shape: its zones "
+                    f"are placed on one cell (zones already placed keep "
+                    f"their cells).")
+        value: Any = raw
+        if raw.startswith("["):
+            try:
+                value = json.loads(raw)
+            except ValueError as ex:
+                raise VTTError(f"The shape isn't valid JSON: {ex}")
+        d[ZONE_SHAPE_KEY] = checked_zone_shape(value)
+        return (f"zone definition `{name}` places "
+                f"{len(d[ZONE_SHAPE_KEY])} cell(s) from the placed cell, "
+                f"turned by the placement's facing (`!zone place {name} "
+                f"<x> <y> facing=<dir>`; zones already placed keep their "
+                f"cells).")
     if sub in ("looks", "variants", "draw"):
         return _look_field_edit(d, sub, args[2:],
                                 f"zone definition `{name}`", m)
@@ -36158,6 +36521,7 @@ _ZONE_DEF_USAGE = (
     "!zone def color <name> <color|-> [ascii=<name>] | "
     "!zone def sprite <name> <key|-> [<facing>] | "
     "!zone def face <name> <dir|-> | !zone def reapply <name> [reset] | "
+    "!zone def shape <name> [<offsets-json> | <w>x<h> | -] | "
     "!zone def layer <name> <n|-> | "
     "!zone def looks <name> [<json> | -] | "
     "!zone def variants <name> [<sprite ...> | -] | "
@@ -36232,19 +36596,21 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "add",
-    usage="!zone add <name> <x> <y> [map=<map>]",
+    usage="!zone add <name> <x> <y> | <name> <shape ...> [map=<map>]",
     desc=(
         "Add a single cell to a zone, creating the zone if it doesn't "
         "exist yet. Off-grid coordinates are rejected. No-op (reported) "
-        "if the cell is already in the zone."
+        "if the cell is already in the zone. A shape (#594) adds its "
+        "cells: " + SHAPE_HELP
     ),
 )
 registry.annotate_sub(
     "zone", "cell",
-    usage="!zone cell <add <name> <x> <y> [map=<map>] | remove <name> <x> <y>>",
+    usage="!zone cell <add <name> <x> <y> [map=<map>] | remove <name> <x> <y> | remove <name> <shape ...>>",
     desc=(
         "Add one cell to a zone (`!zone add` is the short form; it makes "
-        "the zone when it doesn't exist) or remove one. Removing the last "
+        "the zone when it doesn't exist) or remove one, or a shape's "
+        "cells (#594; `!help map preview` lists the shapes). Removing the last "
         "cell keeps the zone (its data and hooks survive, so a later "
         "`shift` or `add` can fill it again); `!zone remove <name>` "
         "deletes it."
@@ -36252,12 +36618,12 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "fill",
-    usage="!zone fill <name> <x1> <y1> <x2> <y2> [map=<map>]",
+    usage="!zone fill <name> <x1> <y1> <x2> <y2> | <name> <shape ...> [map=<map>]",
     desc=(
         "Add every in-bounds cell of the rectangle spanned by the two "
-        "corners (in any order) to a zone, creating it if needed. The "
-        "fast way to paint a rectangular region; combine with `remove` "
-        "to carve out holes."
+        "corners (in any order) to a zone, creating it if needed, or a "
+        "shape's cells (#594): " + SHAPE_HELP + " Combine with `!zone cell "
+        "remove` to carve out holes."
     ),
 )
 registry.annotate_sub(
@@ -36283,6 +36649,31 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
+    "zone", "grow",
+    usage="!zone grow <name> [n] [metric=<metric>] [blocked]",
+    desc=(
+        "#118: add every cell within n (default 1) of the zone, by the "
+        "metric (default_distance_metric when not given); off-map and void "
+        "cells stay out. `blocked` grows ring by ring and skips the cells "
+        "the zone's move check refuses (its `move_block` data, else its "
+        "definition's, else zone_move_block_condition): a cloud spreading "
+        "around a wall. Units it newly covers fire its on_enter / "
+        "on_cell_enter / on_stop / on_cell_stop with `zone_resized` "
+        "`grow`. An aura is refused. Formula: zone_grow."
+    ),
+)
+registry.annotate_sub(
+    "zone", "shrink",
+    usage="!zone shrink <name> [n] [metric=<metric>]",
+    desc=(
+        "#118: take from the zone every cell within n (default 1) of its "
+        "outside (off-map and void cells count as outside), by the metric "
+        "(default_distance_metric when not given). Units it leaves fire "
+        "its on_cell_exit / on_exit with `zone_resized` `shrink`. An aura "
+        "is refused. Formula: zone_shrink."
+    ),
+)
+registry.annotate_sub(
     "zone", "move",
     usage="!zone move <name> <dx_or_dir> [dy_or_n] [face]",
     desc=(
@@ -36303,13 +36694,17 @@ registry.annotate_sub(
 registry.annotate_sub(
     "zone", "place",
     usage=("!zone place <definition> <x> <y> [name=<name>] [owner=<unit>] "
-           "[map=<map>]"),
+           "[facing=<dir>] [map=<map>]"),
     desc=(
         "Place a one-cell zone of a zone definition: an object standing on "
         "the ground (a trap, a chest, a fire). Named after the definition "
         "(`buzzsaw`, `buzzsaw2`, ...) unless `name=` gives one; `owner=` "
-        "names its owner (`!zone owner`). Formula: "
-        "zone_place(definition, x, y, owner=)."
+        "names its owner (`!zone owner`). A definition with a `shape` "
+        "(#559, `!zone def shape`: a cart, a wall segment) places every "
+        "cell of it, turned by `facing=` (else the definition's facing; "
+        "up, right, down or left), refused whole when a cell is off the "
+        "map or a void. Formula: zone_place(definition, x, y, owner=, "
+        "facing=)."
         + _TILES_OR_ZONES_POINTER
     ),
 )
@@ -38947,6 +39342,19 @@ class _FormulaQueryCtx:
 
     async def send(self, message: Any = None, *a: Any, **k: Any) -> None:
         return None
+
+
+def shape_cells_text(m: Match, text: str, mp: "Map") -> List[Tuple[int, int]]:
+    """`shape_cells(text, map=)` (#594): the cells a shape names on `mp`,
+    read as the area commands read one, with no channel view."""
+    words = split_command_line(text)
+    toks, skv, other = _shape_split(words)
+    if other:
+        raise VTTError(f"`{other[0]}` is no shape option ("
+                       f"{', '.join(SHAPE_OPTIONS)}).")
+    _desc, cells = _shape_cells(_FormulaQueryCtx(), m, toks, skv, mp,
+                                shorthand=("cell", "rect"))
+    return cells
 
 
 def select_ids(m: Match, name: str, dead: bool = False) -> List[str]:
@@ -41735,6 +42143,11 @@ def _checked_rule_value(key: str, v: Any) -> Any:
             if not isinstance(fmt, str):
                 raise VTTError(f"`{key}`: the format of `{etype}` is text, "
                                f"got {fmt!r}.")
+    elif key == "line_kinds":
+        for name, spec in v.items():
+            problem = line_kind_problem(name, spec)
+            if problem:
+                raise VTTError(f"`{key}`: {problem}")
     json_text(v)
     return v
 
@@ -44216,7 +44629,7 @@ for _root, _sub, _usage in (
         ("match", "win", "!match win <clear | <winner> [reason ...]>"),
         ("match", "outcome", "!match outcome"),
         ("tile", "line", "!tile line <x1> <y1> <x2> <y2> <path> <value> [map=<map>]"),
-        ("tile", "fill", "!tile fill <x1> <y1> <x2> <y2> <path> <value> [map=<map>]"),
+        ("tile", "fill", "!tile fill <x1> <y1> <x2> <y2> <path> <value> | <shape ...> <path> <value> [map=<map>]"),
         ("zone", "anchor", "!zone anchor <name> <eid> [radius] [metric]"),
         ("zone", "unanchor", "!zone unanchor <name>"),
         ("zone", "sprite", "!zone sprite <name> <key|-> [<facing>]"),

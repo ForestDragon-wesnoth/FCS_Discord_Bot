@@ -22855,7 +22855,7 @@ SCENARIO 772 — Formula unit colours, and cone / line fog reveals
 !reveal_fog red cone 2 2 sideways 3
 ?? ❌ direction 'sideways' must be a named direction
 !reveal_fog red line 1 1
-?? ❌ bad arguments for that form
+?? ❌ missing the end. Usage: `!reveal_fog <team> <shape ...>`.
 !reveal_fog red cone 2 2 up 2 30 turns=2
 ?? for 2 round(s)
 !as view red
@@ -37127,7 +37127,7 @@ SCENARIO 1054 — Void edits: !map void add / remove (cell, rect, remove all), u
 ?? drops the tile data of 1 cell(s), cuts cells from zones `pit`
 !assert "not is_void(3, 2) and zone_size('pit') == 4"
 !map void add rect 3 2 4 2 confirm
-?? 2 cell(s) of rect (3,2)-(4,2) made void (2 void, 22 cells)
+?? 2 cell(s) of rect (3,2) to (4,2) made void (2 void, 22 cells)
 !assert "is_void(3, 2) and is_void(4, 2) and zone_size('pit') == 2 and tile_keys(4, 2) == []"
 !map void list
 ?? ..  ..
@@ -56693,7 +56693,7 @@ SCENARIO 1453 — Cone shapes: end= round|flat, origin= cell|edge, caster=, metr
 !eval "cells_in_cone(3, 3, 'right', 3, caster='nobody')"
 ?? caster=
 !reveal_fog blue at 2 2 1 end=flat
-?? shapes a cone
+?? `at` takes none
 !ent set_var a3 hits $(len(cells_in_cone(3, 3, 'right', 3)))
 !assert "entity[a3].hits == 4"
 !system set default cone_half_angle 181
@@ -61278,3 +61278,251 @@ refusal names the error. Once the var exists and is above 0 the goad
 lifts. `!search` finds the `_unless` text in the match's copy of the
 definition, and `!system lint` reads the system's (a `_unless` calling `get`
 without its key is named).
+
+SCENARIO 1536 — Line kinds (#107): radiation passes a plain wall and stops at a lead barrier; `!system linekind` names the kind, and a 2x2 caster's area reads lines from its whole body
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!system linekind set default radiation tag:lead
+!system linekind list default
+?? `radiation`: tag:lead
+!match new lk lk 10 8
+!match use lk
+!tile set 6 3 opaque true
+!tile tags 6 3 wall
+!tile set 6 5 opaque true
+!tile tags 6 5 wall lead
+!ent add ogre Ogre 30 2 4 5 footprint_w=2 footprint_h=2
+!ent add a A 10 8 3 5
+!ent add b B 10 8 5 5
+!assert "has_los(3, 3, 8, 3) == False"
+!assert "has_los(3, 3, 8, 3, los='radiation')"
+!assert "not has_los(3, 5, 8, 5, los='radiation')"
+!assert "cells_in_line(3, 5, 9, 5, los='radiation') == [[3, 5], [4, 5], [5, 5], [6, 5]]"
+!assert "cells_in_line(3, 3, 9, 3, los=True) == [[3, 3], [4, 3], [5, 3], [6, 3]]"
+!assert "[8, 3] in cells_in_burst(3, 4, 5, los='radiation', caster='ogre')"
+!assert "[8, 5] not in cells_in_burst(3, 4, 5, los='radiation', caster='ogre')"
+!assert "[6, 5] in cells_in_burst(3, 4, 5, los='radiation', caster='ogre')"
+!assert "entities_in_area(3, 4, 6, los='radiation', caster='ogre') == ['ogre', 'a']"
+!assert "entities_in_cone(3, 4, 'right', 6, caster='ogre', los='radiation') == ['a']"
+!ent set_var ogre actions.pulse.target none
+!ent set_var ogre actions.pulse.body "for u in entities_in_area(entity[self].x, entity[self].y, 6, los='radiation', caster=self):\n  if u != self:\n    deal_damage(u, 4)"
+!action ogre pulse
+?? **A** (`a`) takes 4 damage
+?! **B**
+!system linekind set default sight tag:x
+?? `sight` is a built-in line kind
+!system linekind set default loop radiation
+?? its value names another kind
+!eval "has_los(1, 1, 2, 2, los='nope')"
+?? No line kind `nope`
+!system linekind remove default radiation
+!system linekind list default
+?? has no line kinds
+Expected: HARNESS-ALLOWS-ERRORS. `radiation` is a line kind of the
+system: a line stops at a cell whose tile (or a zone covering it) has
+the `lead` tag. The plain wall at (6,3) and the lead wall at (6,5) are
+both opaque, so sight stops at both; radiation passes the plain wall
+and stops at the lead one, which is kept as the cell it reaches. The 2x2
+ogre's burst reads a line from any of its body's cells: A at (8,3) is
+reached, B at (8,5) sits behind the lead. The ogre's `pulse` action
+deals 4 to every unit its radiation reaches (A, never B). A kind can't
+take a built-in name or name another kind; an unknown kind is refused
+naming the kinds the rule holds.
+
+SCENARIO 1537 — Line kinds (#107): `move` stops where the caster can't walk, `when:` reads a formula per cell, a corner-origin burst walks corner lines, raycast / first_opaque take los=
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new lk2 lk2 10 6
+!match use lk2
+!ent add a A 10 1 1 5
+!tile set 4 1 wall true
+!tile set 7 1 fire true
+!system set default tile_block_condition "tile_get(tile_x, tile_y, 'wall', False) and entity[self].hp > 0"
+!assert "cells_in_line(1, 1, 9, 1, los='move', caster='a') == [[1, 1], [2, 1], [3, 1], [4, 1]]"
+!assert "cells_in_line(1, 1, 9, 1, los='move') == [[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1], [7, 1], [8, 1], [9, 1]]"
+!system linekind set default nofire "when:tile_get(tile_x, tile_y, 'fire', False)"
+!assert "cells_in_line(1, 1, 9, 1, los='nofire') == [[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1], [7, 1]]"
+!assert "raycast(1, 1, 9, 1, los='nofire') == [6, 1]"
+!assert "first_opaque(1, 1, 9, 1, los='nofire') == [7, 1]"
+!assert "first_opaque(1, 1, 9, 1, los='tag:wall') == None"
+!tile set 4 3 opaque true
+!assert "len(cells_in_burst(3.5, 3.5, 1)) == 4"
+!assert "len(cells_in_burst(4.5, 2.5, 2, los=True)) < len(cells_in_burst(4.5, 2.5, 2))"
+!assert "[4, 3] in cells_in_burst(4.5, 2.5, 2, los=True)"
+!system linekind set default broken "when:(1"
+Expected: HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS. `move` stops a
+line at the first cell blocking a walk for the caster (the wall at
+(4,1) is kept as the cell that stops it). With no caster the block
+condition reads with no mover: one that names `self` fails, and a
+failing block condition blocks nothing (fail-open). A `when:` kind reads its
+formula once per cell (tile_x / tile_y bound): the fire at (7,1) stops
+it, raycast lands on the cell before and first_opaque names the fire.
+A burst from a grid corner (x.5) reaches the cells around the corner by
+corner lines; the opaque cell at (4,3) is reached and cuts what lies
+past it. A `when:` formula that doesn't parse is refused.
+
+SCENARIO 1538 — Shapes (#594): one grammar for `!map preview`, `!zone fill / add / cell remove`, `!tile place_area / fill / clear`, `!reveal_fog` and `!map void`, with `los`, `min_cover` and `cells:` words; `shape_cells()` in an action
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new sh sh 10 8
+!match use sh
+!tile set 5 3 opaque true
+!ent add ogre Ogre 30 2 3 5 footprint_w=2 footprint_h=2
+!ent add rat Rat 5 7 6 3
+!map preview cone ogre right 4 los
+?? cone right length 4 from (2,3) (los) — 11 cell(s)
+!map preview line 1 3 9 3 los
+?? (los) — 5 cell(s)
+!map preview cells:1:1:3:2
+?? 6 cell(s)
+!map preview rect 1 1 3 3 los
+?? A rect has no centre for `los`
+!map preview burst 6 6 2 min_cover=50
+?? (min_cover 50) — 21 cell(s)
+!zone fill gas burst 7 6 1
+?? +9 cell(s), 9 total
+!zone add gas line 1 8 4 8
+?? +4 cell(s), 13 total
+!zone cell remove gas line 2 8 4 8
+?? Removed 3 cell(s)
+!zone add gas 1 2 3 4
+?? Here two numbers name a cell
+!tile def new lava
+!tile place_area lava cone 9 8 up 2 burn=2
+?? Placed template `lava` at
+!assert "tile_get(9, 7, 'burn') == 2"
+!tile place_area lava 1 1 2 2
+?? (1,1)..(2,2)
+!tile fill burst 8 2 1 hot true
+?? on 9 tile(s)
+!tile clear burst 8 2 1
+?? Cleared the tile data of 9 cells
+!reveal_fog red burst 3 4 3 los turns=2
+?? Revealed
+!map void add burst 10 1 1
+?? 4 cell(s) of burst r1 at (10,1)
+!map void remove line 9 1 10 1
+?? 2 void cell(s) of line (9,1) to (10,1) made cells again
+!map void remove all confirm
+!assert "len(shape_cells('burst 3 4 1')) == 9"
+!assert "shape_cells('line 1 3 9 3 los') == [[1, 3], [2, 3], [3, 3], [4, 3], [5, 3]]"
+!assert "len(shape_cells('cells:zone:gas')) == 10 and [1, 8] in shape_cells('cells:zone:gas')"
+!eval "shape_cells('blob 1 2')"
+?? Unknown shape `blob`
+!ent set_var ogre actions.quake.target none
+!ent set_var ogre actions.quake.body "for c in shape_cells('burst 7 6 1'):\n  for u in entities_at(c[0], c[1]):\n    deal_damage(u, 3)"
+!action ogre quake
+?? **Rat** (`rat`) takes 3 damage
+Expected: HARNESS-ALLOWS-ERRORS. Every command that takes cells reads
+the one shape grammar: a rect, a burst, a cone, a line or `cells:` words,
+with `los` (only the cells a line of sight reaches from the shape's
+origin, here past the 2x2 ogre's body to the opaque cell at (5,3)),
+`min_cover` (the cells the shape covers at least that much) and the
+shape's own options. Bare numbers stay the old shorthand: four a
+rectangle where the command took one, two a cell. A rect takes no
+`los` (it has no centre). `shape_cells(text)` gives the same cells to a
+formula: the ogre's `quake` hits every unit standing in the burst.
+
+SCENARIO 1539 — Wide line searches (#314): width= on entities_on_los / entities_in_line_ignorelos / entities_in_line_until, each strip cell judged by its own line from the start cell; a 2x2 body in the strip counts once
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new wl wl 10 6
+!match use wl
+!tile set 6 3 opaque true
+!tile set 6 5 opaque true
+!ent add ogre Ogre 30 2 4 5 footprint_w=2 footprint_h=2
+!ent add a A 10 8 3 5
+!ent add b B 10 8 5 5
+!ent add c C 10 8 4 5
+!assert "entities_in_line_ignorelos(1, 4, 9, 4) == ['ogre', 'c']"
+!assert "entities_in_line_ignorelos(1, 4, 9, 4, width=3) == ['ogre', 'a', 'c', 'b']"
+!assert "entities_on_los(1, 4, 9, 4, width=3) == ['ogre', 'c']"
+!assert "entities_in_line_until(1, 4, 9, 4, 2, width=3) == ['ogre', 'a']"
+!assert "entities_in_line_until(1, 4, 9, 4, 5, width=3, los=True) == ['ogre', 'c']"
+!eval "entities_on_los(1, 4, 9, 4, width=0)"
+?? width= is a number of cells above 0
+Expected: HARNESS-ALLOWS-ERRORS. A thin line along row 4 meets the 2x2
+ogre and C. Three cells wide it also sweeps rows 3 and 5, so A and B
+count when walls are ignored. Judged by sight, each strip cell is read
+by its own line from the start cell: the opaque cells at (6,3) and
+(6,5) hide A and B, while C on the open row 4 stays. The ogre counts
+once though several of its cells lie in the strip.
+
+SCENARIO 1540 — Growing and shrinking zones (#118): zone_grow / zone_shrink and `!zone grow|shrink`, the hooks on a 2x2 unit with `zone_resized`, a blocked growth spreading around a wall, an aura refused
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new gz gz 10 8
+!match use gz
+!ent add ogre Ogre 30 5 3 5 footprint_w=2 footprint_h=2
+!zone fill gas 3 3 3 3
+!zone hook gas on_enter "say(f'enter {self} {zone_resized}')"
+!zone hook gas on_cell_exit "say(f'cellexit {self} ({tile_x},{tile_y}) {zone_resized}')"
+!zone hook gas on_exit "say(f'exit {self} {zone_resized}')"
+!zone grow gas 2
+?? Grew `gas` by 2: +24 cell(s), 25 total.
+?? enter ogre grow
+!zone shrink gas 1
+?? Shrank `gas` by 1: -16 cell(s), 9 total.
+?? cellexit ogre (5,3) shrink
+?? exit ogre shrink
+!zone fill cloud 2 2 2 2
+!tile set 3 2 block true
+!tile set 3 1 block true
+!tile set 3 3 block true
+!system set default zone_move_block_condition "tile_get(tile_x, tile_y, 'block', False)"
+!zone grow cloud 2 blocked
+!assert "not cell_in_zone(3, 2, 'cloud') and not cell_in_zone(4, 2, 'cloud')"
+!assert "cell_in_zone(1, 1, 'cloud')"
+!eval "zone_grow('cloud', 2)"
+?? = `
+!assert "cell_in_zone(4, 2, 'cloud')"
+!eval "zone_shrink('cloud', 1, metric='manhattan')"
+!assert "not cell_in_zone(1, 1, 'cloud')"
+!zone new halo
+!zone anchor halo ogre 1
+!zone grow halo
+?? moves with its anchor
+!zone grow gas -1
+?? 0 to 10 cells
+Expected: HARNESS-ALLOWS-ERRORS. Growing the one-cell gas by 2 covers
+two cells of the 2x2 ogre: on_enter fires once with `zone_resized`
+`grow`. Shrinking by 1 leaves the ogre's cells: on_cell_exit per cell,
+then on_exit, with `shrink`. A blocked growth spreads ring by ring and
+skips the cells the zone_move_block_condition refuses: the wall column
+at x 3 keeps the cloud from reaching (4,2) at radius 2; an unblocked
+growth reaches it. An aura is refused (it follows its anchor), and a
+negative size is refused.
+
+SCENARIO 1541 — Shaped objects (#559): `!zone def shape`, a placement turned by facing=, a shape off the map refused whole, zone_place(facing=), the `!zone face` warning, and the object's hook on a 2x2 unit
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new so so 10 8
+!match use so
+!system set default arrival_fires_enter_hooks true
+!ent add ogre Ogre 30 4 4 5 footprint_w=2 footprint_h=2
+!zone def new cart
+!zone def shape cart 3x1
+?? places 3 cell(s)
+!zone def shape cart [[1,0]]
+?? A shape holds [0, 0]
+!zone def hook cart on_enter "say(f'{self} under the cart')"
+!zone place cart 1 1
+?? (3 cells, facing up)
+!assert "zone_cells('cart') == [[1, 1], [2, 1], [3, 1]]"
+!zone place cart 2 1 facing=down
+?? (0,1) outside 10x8 (zone definition `cart`'s shape, facing down)
+!zone place cart 5 3 facing=right
+?? Placed zone `cart2`
+?? ogre under the cart
+!assert "zone_cells('cart2') == [[5, 3], [5, 4], [5, 5]]"
+!eval "zone_place('cart', 9, 8, facing='left')"
+?? = `'cart3'`
+!assert "zone_cells('cart3') == [[9, 6], [9, 7], [9, 8]]"
+!zone face cart2 down
+?? cells stay where they are
+!zone def shape cart -
+!zone place cart 1 8
+?? Placed zone `cart4` of definition `cart` at (1,8).
+!assert "zone_cells('cart4') == [[1, 8]]"
+Expected: HARNESS-ALLOWS-ERRORS. A zone definition's shape lists the
+cells a placed zone covers when it faces up ([0, 0] is the placed cell;
+`3x1` is the rectangle). `facing=right` turns it a quarter clockwise, so
+the cart placed at (5,3) runs down over two cells of the 2x2 ogre
+(facing left it runs up from the placed cell), and
+its on_enter fires on it (arrival_fires_enter_hooks on). A shape running off the map refuses the
+placement whole. Turning a placed shape keeps its cells, with a ⚠️;
+clearing the shape places one cell again.

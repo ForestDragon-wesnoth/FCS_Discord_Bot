@@ -610,6 +610,13 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
                     entry.get(logic.SPRITE_EFFECTS_KEY),
                     f"{who}: zone definition `{ename}`: "
                     f"`{logic.SPRITE_EFFECTS_KEY}`")
+                if isinstance(entry, dict) and entry.get(
+                        logic.ZONE_SHAPE_KEY) is not None:
+                    try:
+                        logic.checked_zone_shape(entry[logic.ZONE_SHAPE_KEY])
+                    except VTTError as ex:
+                        raise VTTError(f"{who}: zone definition `{ename}`: "
+                                       f"{ex}")
                 entries[ename] = logic.normalize_zone_def(entry)
     return d
 
