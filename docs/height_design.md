@@ -68,7 +68,7 @@ vertical axis:
 
 ## 3. Open questions
 
-Each has a recommendation; agreed ones say so. Q1-Q3 are agreed.
+Each has a recommendation; agreed ones say so. Open: 10 (the proposed primitive), 17, 20, 21-27.
 
 ### The model
 
@@ -178,22 +178,22 @@ Each has a recommendation; agreed ones say so. Q1-Q3 are agreed.
      (altitude 0).
 4. **Body height.** A `body_height` var, else the rule
    `default_body_height`. A multi-tile unit is one box: its footprint
-   times its height. Rec: yes.
-5. **Terrain.** A per-cell `elevation` in tile data, read through the
+   times its height. Agreed.
+5. **Terrain.** Agreed (several spans per cell: Q21). A per-cell `elevation` in tile data, read through the
    cell's template and the map's ground as `block` is: the top of solid
    ground in that cell. Units stand on it and any line below it is blocked,
    which gives hills, cliffs and walls (a wall is a cell with elevation 3).
-   One solid column per cell, so no bridges, overhangs or tunnels (Q21).
    Plus `opaque_top`: an opaque tile such as a hedge blocks lines only up
-   to that height. Rec: both.
+   to that height. The user asked about ceilings and floors stacked in one
+   cell: Q21.
 6. **Zones with a vertical band.** Optional `bottom` / `top` above the
    floor (a smoke cloud from 0 to 3). A unit is inside when its box
    overlaps the band; a zone without one covers every height, as today.
-   Rec: yes.
+   Agreed.
 7. **Body parts as vertical bands.** A part's `__part_band: [from, to]`,
    fractions of the body's height (legs 0-0.4, torso 0.4-0.8, head
    0.8-1). A ray striking the box names the part it hit; bands combine
-   with the front / back / side regions parts have today. Rec: yes.
+   with the front / back / side regions parts have today. Agreed.
 
 ### 3D primitives
 
@@ -201,7 +201,7 @@ New functions; the 2D ones keep measuring flat.
 
 8. **Points.** `[x, y, z]`, or `[x, y, z, map]` on another map; x and y
    may be fractional, cell centres on whole numbers as now. A third item
-   that is text still means a map (`[x, y, map]`). Rec: yes.
+   that is text still means a map (`[x, y, map]`). Agreed.
 9. **Rays.** `raycast_3d(from, to, range=, los=)` returns the first thing
    the ray meets and the point where it met it:
    - a unit's box, with the part band it hit;
@@ -210,71 +210,103 @@ New functions; the 2D ones keep measuring flat.
    - the map's edge, or the end of the range.
 
    Units stop rays, so a miss hits whoever stands behind; `has_los_3d`
-   passes through units (§1). Rec: yes.
-10. **Spread.** `ray_spread(from, to, yaw=, pitch=, shape=)` turns the aim
-    ray by random angles from the match's dice, sideways (yaw) and up /
-    down (pitch) set apart. A low aim lands sooner. The shape (uniform /
-    normal) defaults to a `spread_shape` rule. Rec: yes.
-11. **Near misses (suppression).** `units_near_ray(ray, radius)` and
-    `cells_along_ray(ray)` (each cell with the heights the ray passes
-    through). A suppression mechanic applies its status to everyone within
-    r of a burst's paths, the shooter's own side included unless the
-    formula filters it out. Rec: yes.
+   passes through units (§1). Agreed.
+10. **Spread.** The user: the engine supplies approximate geometry
+    primitives and leaves the mechanics (recoil, spread shapes, odds) to
+    the GM. Proposed primitive: `ray_turn(from, to, yaw=0, pitch=0)`, the
+    end point of the aim ray turned by the given angles (degrees), its
+    length kept; the GM rolls the angles with its own dice and
+    distribution, so recoil, a cone of fire or a normal spread compose,
+    and a low aim lands sooner through `raycast_3d`. No spread function or
+    `spread_shape` rule. Rec: yes.
+11. **Near misses.** Agreed as primitives: `units_near_ray(ray, radius)`
+    and `cells_along_ray(ray)` (each cell with the heights the ray passes
+    through). Suppression is the GM's composition over them (a status on
+    everyone within r of a burst's paths, the shooter's own side included
+    unless the formula filters it out).
 12. **Explosions.** `entities_in_sphere(x, y, z, r, los=)` and
-    `cells_in_sphere` (the floor cells the sphere reaches). Rec: yes.
+    `cells_in_sphere` (the floor cells the sphere reaches). Agreed.
 13. **3D distance.** `distance_3d(a, b, metric=)` between bodies (nearest
     points of their boxes) or points. Each metric gets a 3D form:
     square_radius the largest of dx, dy, dz; manhattan their sum;
-    euclidean; alternating with dz as a third axis. Rec: yes.
+    euclidean; alternating with dz as a third axis. Agreed.
 14. **Arcs.** Thrown and lobbed shots on a gravity arc: `arc_path(from, to,
-    apex=)` gives points that rays are cast between. Rec: after straight
-    rays work.
+    apex=)` gives points that rays are cast between. Agreed, after
+    straight rays work.
 
 ### Existing systems under `height_mode`
 
 15. **Stacking.** Two bodies may share a cell when their vertical spans
     don't overlap (a flyer above a soldier), under a rule
     `height_stacking`. Touches placement, the spatial index and every move.
-    Rec: yes, in its own PR.
+    Agreed, in its own PR.
 16. **Movement.** Step-ups, airborne units, falls and the `step_rise`
-    binding moved to 3c; built with 15. Rec: yes.
+    binding moved to 3c; built with 15. Agreed.
 17. **Sight and fog.** Under a rule `sight_height`, `has_los` and fog draw
     their lines from eye height to any point of the target's box, through
     the terrain: high ground sees over a low wall, a unit crouched behind a
     crate stays hidden. Rec: yes, in its own PR.
 18. **Existing areas.** Bursts, cones, lines and the shape grammar take an
     optional `z=` (an airburst) and `height=` band; without them a 2D area
-    stays a column covering every height. Rec: yes, with 17.
+    stays a column covering every height. Agreed, with 17.
 19. **Rendering.** The view stays top-down. Text: a cell holding a flyer
     and a ground unit shows the higher one, its altitude in the legend;
     `!map heights` prints each cell's elevation. Images: flyers get an
     altitude badge and a shadow, elevation is shading. Both renderers at
-    parity (CLAUDE.md §2). Rec: the last PR.
+    parity (CLAUDE.md §2). Agreed, the last PR.
 20. **Order.** After this file is agreed, four PRs: the model and the
     primitives (1-14); stacking and movement (15-16); sight, fog, areas and
     zone bands (6, 17, 18); rendering (19). Rec: yes.
 
-### Still to discuss
+### Further questions
 
-Raised while writing this file; 22-27 have no recommendation yet.
+21. **Several solid spans per cell** (ceilings, upper floors, bridges,
+    overhangs, tunnels; the user raised ceilings and tiers of floors at
+    Q5).
+    - (a) One column now (`elevation`), spans a later idea. Every floor
+      lookup written for one column (the floor under a unit, step checks,
+      rays, stacking, sight) is reworked when spans arrive.
+    - (b) Spans in the model from the first PR: a cell's solid ground is a
+      list `solids: [[bottom, top], ...]`, and `elevation: 3` stays the
+      shorthand for one span from below the map up to 3, so a common map
+      still writes one number. The floor under a unit is the top of the
+      highest span at or below its z + step-up height (z is stored, 3a);
+      a span above a unit is a ceiling: a body that would overlap it can't
+      enter (a low tunnel stops a tall unit, a flyer can't rise through a
+      roof); rays and sight stop inside any span. Drawing follows Q19 (the
+      highest unit in a cell shown, the rest in the legend); `!map
+      heights` lists a cell's spans.
 
-21. **Several solid spans per cell:** bridges, overhangs, tunnels, the
-    floors of a building on one map. Rec: a later idea on top of the
-    one-column model; the floors of a building are separate maps (#40)
-    today.
-22. **Corpses:** the box a corpse keeps (lying at its floor, a fraction of
-    its body height), whether rays stop at it.
-23. **Riders and vehicles:** a rider's box sits at its seat's height on the
-    vehicle; a hidden rider has none; a flying vehicle carries its riders'
-    altitude.
-24. **Snake segments and located parts:** each segment's altitude follows
-    the head's path or its own floor.
-25. **Nested maps (#164):** an inner map's floor relative to the carrier
-    (a ship's deck above the water), and whether rays cross between them.
-26. **Prefabs and templates:** elevation travels as tile data and altitude
-    as a var already; whether a stamp keeps absolute heights or heights
-    above the floor it lands on.
-27. **Fog memory:** whether a remembered cell remembers its elevation.
+    Rec (b): the lookups are written once, and the floors of a small
+    building can share one map (separate maps, #40, stay the tool for
+    large interiors).
+22. **Corpses.** A corpse keeps a box at the floor where it fell, its
+    footprint times a `corpse_height` rule (0.3). Rays pass corpses unless
+    a call asks for them (`corpses=True`), so a body is cover only where
+    the GM makes it so. Rec: yes.
+23. **Riders and vehicles.** A seat's `height` field (default the
+    vehicle's body height: the rider sits on top) puts the rider's z at
+    the vehicle's z + that height, carried on every move as x and y are; a
+    hidden rider has no box (rays and spheres skip it, as area searches do
+    today); a flying vehicle carries its riders at their seat offsets.
+    Rec: yes.
+24. **Snake segments and located parts.** The trail records z with x and
+    y, so segments take the height the head had on their cell (a flying
+    serpent's body follows its path in the air); a re-lay after a teleport
+    puts each segment at its floor + the head's altitude. A located part
+    keeps a z offset from its body root (`__part_z`, default 0). Rec: yes.
+25. **Nested maps.** Each map measures its own heights: an inner map's
+    units keep their z when the carrier climbs or flies, and rays don't
+    cross between maps (cross-map "no relation", as in 2D). Rec: yes.
+26. **Prefabs and templates.** Tiles stamp their elevation and spans as
+    saved (tile data); units land per 3e at the floor + their saved
+    altitude; templates keep altitude and drop z (3e). Rec: yes.
+27. **Fog memory.** A remembered cell shows its current elevation, as
+    memory shows current terrain today (no snapshot of what was seen).
+    Rec: yes.
+
+Open from the first round: 17 (sight and fog from eye height) and 20 (the
+PR order).
 
 ## 4. What the build will touch
 
@@ -284,8 +316,8 @@ From CLAUDE.md's checklists, for whoever builds it:
   a body, its body parts by band and region, riders at seat height,
   segments; smoke-test each against a multi-tile unit with parts.
 - **Formula functions** (§2 checklist): register each, classify it
-  (`raycast_3d` reads; `ray_spread` draws from the match RNG as `roll()`
-  does), charge rays and spheres to `formula_cell_limit` /
+  (`raycast_3d`, `ray_turn` and the searches read; the GM's spread rolls
+  its own dice), charge rays and spheres to `formula_cell_limit` /
   `sight_check_limit`, clip them to the map (one process serves every
   server).
 - **Gamerules:** schemas with min / max, ceilings on any limit a server
