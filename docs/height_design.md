@@ -119,19 +119,36 @@ Each has a recommendation; agreed ones say so.
      - 3c-i. **The value.** A var named by a `step_height_var` rule
        (default `step_height`), else the rule `default_step_height` (0.5),
        so items and passives can change it. A vehicle's applies when a
-       rider drives it, so riding a horse gives the horse's step. Rec: yes.
+       rider drives it, so riding a horse gives the horse's step. Agreed.
      - 3c-ii. **Airborne units.** The step-up counts from z for a unit
        above the floor too: one whose z is below the next cell's floor by
        at most its step-up height lands on that floor (altitude 0), so a
-       jump onto a ledge reaches jump height + step-up. Rec: yes.
-     - 3c-iii. **Stepping down.** No limit: a unit walks off any ledge, and
-       `on_fall` fires when a move ends on the floor with a drop greater
-       than the unit's step-up height, `fall_distance` bound (the GM's
-       passive decides the damage). Rec: yes.
+       jump onto a ledge reaches jump height + step-up. Agreed.
+     - 3c-iii. **Stepping down.** Agreed (user): by default a unit walks
+       off any ledge, and `on_fall` fires when a move ends on the floor
+       with a drop greater than the unit's step-up height, `fall_distance`
+       bound (the GM's passive decides the damage). A system where a unit
+       can't walk off a high ledge refuses it through a formula condition
+       (the user: customizable over hardcoded). Open, 3c-v.
+     - 3c-v. **Step conditions.** Two expression rules, each with a
+       per-unit override as `__death_condition` has
+       (`__step_up_condition` / `__step_down_condition`):
+       `step_up_condition` (default `step_rise <= step_height`, the 3c-i
+       value bound as `step_height`) and `step_down_condition` (default
+       empty: every drop allowed). Self = the mover; bound `step_rise`
+       (signed), `step_drop` (the drop, 0 going up), `step_height`,
+       `move_kind`, `from_x` / `from_y` / `move_dir`, `tile_x` / `tile_y`.
+       False blocks the step as a wall does (a walk refused, a push
+       stopping before it), so `step_drop <= 3 or move_kind == 'push'`
+       keeps walkers off cliffs and still lets a push throw a unit over
+       one. A condition that fails to read allows the step (fail-open,
+       as the block conditions), with one ⚠️ per command. Teleports and
+       vertical moves (3d) don't read them. `!map cell ... for=` names
+       which condition refused a step. Rec: yes.
      - 3c-iv. **Block conditions see heights.** Tile, zone and corpse
        block conditions bind `step_rise` (the next floor minus the mover's
        z, negative going down), so a GM composes "won't walk off a cliff"
-       or a ledge only some units climb. Rec: yes.
+       or a ledge only some units climb. Agreed.
      - **Jumps compose** (no engine feature): a `jump` action calls
        `set_altitude(self, 1.25)` and gives a status whose held
        `on_entity_step` passive lowers the altitude by 0.5 a step
