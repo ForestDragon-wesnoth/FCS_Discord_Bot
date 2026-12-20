@@ -91,8 +91,8 @@ Each has a recommendation; agreed ones say so.
    `z` (the bottom of the body; its top is z + body height) and an
    `altitude` above the floor under it. A single altitude var would bump a
    plane flying level over a hill and make a rifleman in a valley and one
-   on a mountain top both "altitude 0". Open:
-   - 3a. **Which is stored.** Rec: `z` is stored, as a position beside x
+   on a mountain top both "altitude 0". How they are kept:
+   - 3a. **Which is stored.** Agreed: `z` is stored, as a position beside x
      and y (read `entity[u].z`, saved with the unit, stripped from
      templates as x / y are). `altitude` is derived: z minus the floor
      under the body, written by the engine into a var named by an
@@ -104,32 +104,57 @@ Each has a recommendation; agreed ones say so.
      level flight: the same work turned around).
    - 3b. **The floor under a multi-tile body:** the highest elevation among
      its footprint cells (a tank half over a ledge rests on the ledge).
-     Rec: yes.
-   - 3c. **Who follows the terrain.** A unit on the floor (altitude 0)
-     walks with z following the floor (step heights and falls, Q16); a
-     unit above it keeps z, so the plane flies level and its altitude
-     shrinks over the hill; a step where the floor would rise above its z
-     blocks as a wall does (a walk or teleport refused, a push stopping
-     before it). A unit's `__terrain_follow` (true) keeps its altitude
-     instead (a helicopter hugging the ground). Rec: yes.
-   - 3d. **Changing height.** A direct write of `altitude` is refused (a
-     derived var), naming `set_z(eid, z)` / `set_altitude(eid, a)`: a
+     Agreed. Later idea (user): a body whose cells each settle to their own
+     floor (a giant slime flowing over uneven ground), opt-in per unit.
+   - 3c. **Who follows the terrain.** Agreed, with a step-up height
+     (user): a unit on the floor (altitude 0) walks with z following the
+     floor; a unit above it keeps z, so the plane flies level and its
+     altitude shrinks over the hill. Each unit steps up by itself onto a
+     cell whose floor rises at most its step-up height (a horse takes a
+     1 m rise, a soldier 0.5 m); a higher rise blocks as a wall does (a
+     walk refused, a push stopping before it) and is bypassed some other
+     way (a jump, a ladder, flight). A unit's `__terrain_follow` (true)
+     keeps its altitude above the terrain (a helicopter hugging the
+     ground). Open:
+     - 3c-i. **The value.** A var named by a `step_height_var` rule
+       (default `step_height`), else the rule `default_step_height` (0.5),
+       so items and passives can change it. A vehicle's applies when a
+       rider drives it, so riding a horse gives the horse's step. Rec: yes.
+     - 3c-ii. **Airborne units.** The step-up counts from z for a unit
+       above the floor too: one whose z is below the next cell's floor by
+       at most its step-up height lands on that floor (altitude 0), so a
+       jump onto a ledge reaches jump height + step-up. Rec: yes.
+     - 3c-iii. **Stepping down.** No limit: a unit walks off any ledge, and
+       `on_fall` fires when a move ends on the floor with a drop greater
+       than the unit's step-up height, `fall_distance` bound (the GM's
+       passive decides the damage). Rec: yes.
+     - 3c-iv. **Block conditions see heights.** Tile, zone and corpse
+       block conditions bind `step_rise` (the next floor minus the mover's
+       z, negative going down), so a GM composes "won't walk off a cliff"
+       or a ledge only some units climb. Rec: yes.
+     - **Jumps compose** (no engine feature): a `jump` action calls
+       `set_altitude(self, 1.25)` and gives a status whose held
+       `on_entity_step` passive lowers the altitude by 0.5 a step
+       (`set_altitude(self, max(0, entity[self].altitude - 0.5))`) and
+       removes itself at 0; while airborne the unit passes cells whose
+       floor stays below its z, and 3c-ii lands it on a ledge.
+   - 3d. **Changing height.** Agreed. A direct write of `altitude` is
+     refused (a derived var), naming `set_z(eid, z)` / `set_altitude(eid, a)`: a
      vertical move through the move path (on_entity_moved, move_kind
      `vertical`), refused into terrain or another body (Q15). Commands:
      `!ent tp <id> <x> <y> [z=<n> | altitude=<n>]` (the unit's own cell
-     lifts it in place). Rec: yes.
-   - 3e. **Arrivals.** Spawns, revives and teleports without a height land
-     at floor + the unit's altitude, so a template of a flyer (it keeps
-     altitude, z is stripped) spawns at its altitude anywhere. Rec: yes.
+     lifts it in place).
+   - 3e. **Arrivals.** Agreed. Spawns, revives and teleports without a
+     height land at floor + the unit's altitude, so a template of a flyer
+     (it keeps altitude, z is stripped) spawns at its altitude anywhere.
    - 3f. **Gravity.** The engine knows no flight: a unit raised above the
-     floor stays there until something lowers it, and `on_fall` fires only
-     when a unit on the floor steps down past its step height. A non-flyer
-     knocked into the air falls by a GM passive. Rec: yes (a rule later if
+     floor stays there until something lowers it (`on_fall` as in
+     3c-iii). A non-flyer knocked into the air falls by a GM passive. Rec: yes (a rule later if
      every system composes the same passive).
-   - 3g. **Terrain edited under a unit.** A unit on the floor moves with it
-     (a rise lifts it, a drop past its step height fires `on_fall`); a unit
-     above keeps z, and one the new floor reaches is set on top of it
-     (altitude 0). Rec: yes.
+   - 3g. **Terrain edited under a unit.** Agreed. A unit on the floor
+     moves with it (a rise lifts it, a drop past its step-up height fires
+     `on_fall`); a unit above keeps z, and one the new floor reaches is set on top of it
+     (altitude 0).
 4. **Body height.** A `body_height` var, else the rule
    `default_body_height`. A multi-tile unit is one box: its footprint
    times its height. Rec: yes.
@@ -190,11 +215,8 @@ New functions; the 2D ones keep measuring flat.
     don't overlap (a flyer above a soldier), under a rule
     `height_stacking`. Touches placement, the spatial index and every move.
     Rec: yes, in its own PR.
-16. **Movement.** A walker can't step onto a cell whose floor rises more
-    than its step height (`max_step_height`, a unit's `__max_step`); a
-    flyer crosses any cell whose elevation is below its own height; a drop
-    further than the step height fires an `on_fall` hook with the drop
-    bound, so the GM's own fall damage applies. Rec: yes, with 15.
+16. **Movement.** Step-ups, airborne units, falls and the `step_rise`
+    binding moved to 3c; built with 15. Rec: yes.
 17. **Sight and fog.** Under a rule `sight_height`, `has_los` and fog draw
     their lines from eye height to any point of the target's box, through
     the terrain: high ground sees over a low wall, a unit crouched behind a
