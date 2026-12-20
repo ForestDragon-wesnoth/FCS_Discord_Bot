@@ -61073,3 +61073,208 @@ see the possession (its visibility_condition) reads "Team: purple" and
 effect holds the ogre. Another format names the status and its
 duration. With the possession gone the ogre is red again and back on
 the red side.
+
+SCENARIO 1532 — Taunt (#497): must_target_source steers a unit's melee actions onto the 2x2 unit that applied it, any part of its body counting, until the source dies
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new tt tt 12 12
+!match use tt
+!ent add knight Knight 40 2 2 10 team=blue footprint_w=2 footprint_h=2
+!part add knight kshield shield 10 10
+!ent add orc Orc 30 6 6 5 team=red
+!ent add goblin Goblin 20 8 8 4 team=blue
+!ent add rat Rat 10 9 9 3 team=blue
+!ent set_var orc actions.attack.target entity
+!ent set_var orc actions.attack.tags melee
+!ent set_var orc actions.attack.body "deal_damage(target, 3)"
+!ent set_var orc actions.cleave.target entity_list
+!ent set_var orc actions.cleave.tags melee
+!ent set_var orc actions.cleave.body "for t in target:\n    deal_damage(t, 2)"
+!ent set_var orc actions.shout.target entity
+!ent set_var orc actions.shout.tags voice
+!ent set_var orc actions.shout.body "say('Over here!')"
+!status def taunt
+!status must_target_source taunt melee
+?? `taunt` must_target_source: actions tagged melee (any of them).
+!status apply orc taunt 1 3 source=knight
+!action orc attack goblin
+?? ❌ action `attack`: [target_source] `orc` can't use `attack` on `goblin`: taunt on `orc` makes it target Knight.
+!assert "entity[goblin].hp == 20"
+!action orc attack kshield
+?? `Orc` used action `attack` on `shield`.
+!action orc attack knight
+?? `Orc` used action `attack` on `Knight`.
+!action orc cleave goblin rat
+?? can't use `cleave` on `goblin, rat`: taunt on `orc` makes it target Knight.
+!action orc cleave goblin knight
+?? `Orc` used action `cleave` on `Goblin, Knight`.
+!assert "entity[knight].hp == 35 and entity[kshield].hp == 7 and entity[goblin].hp == 18"
+!action orc shout goblin
+?? `Orc` used action `shout` on `Goblin`.
+!action list orc
+?? - `attack` (target: `entity`, at `(entity root)`, tags: melee) 🎯 must target Knight (taunt on `orc`)
+?? - `cleave` (target: `entity_list`, at `(entity root)`, tags: melee) 🎯 must target Knight (taunt on `orc`)
+?! `shout` (target: `entity`, at `(entity root)`, tags: voice) 🎯
+!eval "use_action('orc', 'attack', 'goblin')"
+?? = `False`
+?? ↳ use_action `attack`: `orc` can't use `attack` on `goblin`: taunt on `orc` makes it target Knight.
+!status must_target_source_unless taunt "entity[self].hp < 20 or target == 'rat'"
+!action orc attack rat
+?? `Orc` used action `attack` on `Rat`.
+!action orc attack goblin
+?? [target_source]
+!ent hp orc 15
+!action orc attack goblin
+?? `Orc` used action `attack` on `Goblin`.
+!ent hp orc 30
+!ent kill knight
+!action orc attack goblin
+?? `Orc` used action `attack` on `Goblin`.
+!assert "entity[goblin].hp == 12"
+Expected: The knight (2x2, with a shield part) taunts the orc:
+`taunt`'s must_target_source covers actions tagged `melee`. A single
+unit target must be the knight's body (the shield counts as the
+knight), a list must include it, and the untagged `shout` is free and
+carries no 🎯 mark in `!action list`. use_action from a formula is
+refused the same way, with the refusal line. The `_unless` expression
+(self = the bearer, `target` the unit named) lifts the taunt for the rat
+and once the orc is below 20 hp. A source that dies restricts nothing.
+
+SCENARIO 1533 — Fear (#497): cannot_target_source keeps every action off the source, a list drops it, the rule words the refusal, and a status with no source warns
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new tf tf 12 12
+!match use tf
+!ent add dragon Dragon 80 2 2 10 team=red footprint_w=2 footprint_h=2
+!part add dragon tail tail 20 20
+!ent add hero Hero 30 6 6 5 team=blue
+!ent add imp Imp 10 8 8 3 team=red
+!ent set_var hero actions.sweep.target entity_list
+!ent set_var hero actions.sweep.tags melee
+!ent set_var hero actions.sweep.body "for t in target:\n    deal_damage(t, 2)"
+!ent set_var hero actions.shove.target entity
+!ent set_var hero actions.shove.body "deal_damage(target, 1)"
+!ent set_var hero actions.shout.target location
+!ent set_var hero actions.shout.body "say('Begone!')"
+!status def fear
+!status cannot_target_source fear true
+?? `fear` cannot_target_source: every action.
+!status apply hero fear 1 2 source=dragon
+!action hero sweep tail imp
+?? ⚠️ `sweep` dropped a target: `hero` can't use `sweep` on `tail`: fear on `hero` keeps it from targeting Dragon.
+?? `Hero` used action `sweep` on `Imp`.
+!assert "entity[tail].hp == 20 and entity[imp].hp == 8"
+!action hero sweep dragon tail
+?? ❌ action `sweep`: [target_source] `hero` can't use `sweep` on `dragon`: fear on `hero` keeps it from targeting Dragon.
+?? `hero` can't use `sweep` on `tail`: fear on `hero` keeps it from targeting Dragon.
+!action hero shove dragon
+?? [target_source]
+!action hero shout 3 3
+?? `Hero` used action `shout`
+!action info hero shove
+?? Targets:     can't target Dragon (fear on `hero`)
+!system set default action_target_source_message_format "{status} ({kind}, {field}): `{actor}` won't go near {source} with `{action}`."
+!action hero shove tail
+?? ❌ action `shove`: [target_source] fear (cannot, cannot_target_source): `hero` won't go near Dragon with `shove`.
+!status apply imp fear 1 2
+?? ⚠️ `fear` on `imp` has cannot_target_source but no source, so it steers no target: apply it with `source=<unit>` (an action's own status_apply names its user).
+!status level fear 2 cannot_target_source melee
+!status apply hero fear 2 2 source=dragon
+!action hero shove dragon
+?? `Hero` used action `shove` on `Dragon`.
+!action hero sweep tail
+?? [target_source]
+!assert "entity[dragon].hp == 79"
+Expected: The 2x2 dragon frightens the hero: `fear` covers every
+action (`true`). A list drops the dragon's body (its tail too) with a
+⚠️ and runs on the rest; a list of nothing but the dragon is refused,
+naming each; a single target is refused. A location target is never
+judged. `!action info` names the rule. The rule
+action_target_source_message_format words the refusal ({kind},
+{field}, {source} named as the view sees it). A status landing with no
+source warns that it steers nothing. A level entry (#259) narrows fear
+at level 2 to melee actions, so the untagged `shove` reaches the dragon
+while `sweep` still can't.
+
+SCENARIO 1534 — Taunt and fear in reactions (#497): a refused pick, an auto pick skipped, and a reaction that frightens the attacker cancels its attack at the re-read
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new tr tr 12 12
+!match use tr
+!ent add knight Knight 40 2 2 10 team=blue footprint_w=2 footprint_h=2
+!part add knight kshield shield 10 10
+!ent add orc Orc 30 6 6 5 team=red
+!ent add goblin Goblin 20 7 6 4 team=blue
+!status def taunt
+!status must_target_source taunt melee
+!status def fear
+!status cannot_target_source fear melee
+!ent set_var orc actions.attack.target entity
+!ent set_var orc actions.attack.tags melee
+!ent set_var orc actions.attack.body "deal_damage(target, 3)"
+!ent set_var orc actions.riposte.target entity
+!ent set_var orc actions.riposte.tags melee
+!ent set_var orc actions.riposte.reacts_to melee
+!ent set_var orc actions.riposte.before "deal_damage(reaction_target, 1)"
+!ent set_var goblin actions.stab.target entity
+!ent set_var goblin actions.stab.tags melee
+!ent set_var goblin actions.stab.body "deal_damage(target, 2)"
+!ent set_var knight actions.glare.reacts_to melee
+!ent set_var knight actions.glare.before "status_apply(actor, 'fear', 1, 1)"
+!status apply orc taunt 1 3 source=knight
+!action goblin stab orc
+?? - Orc can react: `!react orc riposte <unit>`
+!react orc riposte goblin
+?? ❌ `orc` can't pick `riposte` there: `orc` can't use `riposte` on `goblin`: taunt on `orc` makes it target Knight.
+!react orc riposte kshield
+?? 🩸 **shield** (`kshield`) takes 1 damage from Orc.
+!assert "entity[orc].hp == 28 and entity[goblin].hp == 20 and entity[kshield].hp == 9"
+!ent set_var orc __reaction_mode auto
+!action goblin stab orc
+?? 🤖 Orc doesn't react.
+!assert "entity[orc].hp == 26 and entity[goblin].hp == 20"
+!action orc attack knight
+?? - Knight can react: `!react knight glare`
+!react knight glare
+?? Orc gains fear for 1 turn.
+?? ⚠️ Knight drops out of `attack`: `orc` can't use `attack` on `knight`: fear on `orc` keeps it from targeting Knight.
+?? 🚫 Orc's `attack` is cancelled: its target dropped out.
+!assert "entity[knight].hp == 40"
+Expected: The orc is taunted by the 2x2 knight. When the goblin stabs
+it, `!react orc riposte goblin` is refused at the pick (the window
+stays open) and a riposte on the knight's shield is taken. With the orc
+answering on its own (auto mode) its riposte would target the goblin,
+so it isn't picked. When the orc attacks the knight, the knight's
+`glare` frightens it in the before window (the status's source is the
+reacting knight); the re-read drops the knight from the attack and the
+attack is cancelled.
+
+SCENARIO 1535 — #497 in systems, lint and search: `!system status` sets the fields and `_unless`, a broken `_unless` keeps the rule and is named, `!search` and `!system lint` read the formula
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!system status def default goad
+!system status must_target_source default goad true
+!system status must_target_source_unless default goad "entity[self].mk_goad > 0"
+!match new ts ts 10 10
+!match use ts
+!ent add bard Bard 20 2 2 10 team=blue footprint_w=2 footprint_h=2
+!ent add orc Orc 30 6 6 5 team=red
+!ent add rat Rat 5 8 8 3 team=blue
+!ent set_var orc actions.bite.target entity
+!ent set_var orc actions.bite.body "deal_damage(target, 1)"
+!status apply orc goad 1 3 source=bard
+!action orc bite rat
+?? (its `must_target_source_unless` formula failed:
+?? [target_source]
+!ent set_var orc mk_goad 1
+!action orc bite rat
+?? `Orc` used action `bite` on `Rat`.
+!search mk_goad
+?? status `goad` must_target_source_unless line 1
+!system status def default spite
+!system status cannot_target_source_unless default spite "get(self) == 1"
+!system lint default
+?? ⚠️ status `spite` cannot_target_source_unless: `get` is missing `key`
+Expected: HARNESS-ALLOWS-ERRORS. A system's status definition holds
+must_target_source and its `_unless`; a new match copies it. While the
+orc lacks `mk_goad` the `_unless` formula fails: the rule holds and the
+refusal names the error. Once the var exists and is above 0 the goad
+lifts. `!search` finds the `_unless` text in the match's copy of the
+definition, and `!system lint` reads the system's (a `_unless` calling `get`
+without its key is named).

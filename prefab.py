@@ -1089,6 +1089,12 @@ def _check_status_definition(entry: Dict[str, Any], name: str,
         for k in logic.ACTION_RESTRICTION_FIELDS:
             if k in entry and k.endswith("_tag"):
                 logic.check_tag_filter(entry[k])
+        for k in logic.ACTION_SOURCE_FIELDS:
+            v = entry.get(k)
+            if v not in (None, True, False) and not (
+                    isinstance(v, str) and v.strip().lower()
+                    in ("true", "all")):
+                logic.check_tag_filter(v)
     except VTTError as ex:
         raise VTTError(f"{who}: {ex}")
     # Per-level entries (#259): level specs, and the fields an entry may

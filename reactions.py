@@ -490,6 +490,20 @@ def reaction_target_check(m: Any, ex: Dict[str, Any], uid: str, act: Any,
     return (target, []) if good else (None, [(target, err)])
 
 
+def source_refusal(m: Any, uid: str, act: Any, via: Optional[str],
+                   target: Any) -> str:
+    """Why taunt or fear (#497) turns down reaction `act` of `uid` on its
+    own `target` (the unit the reaction runs as, as mount_routing decides),
+    "" when it doesn't: a list is refused whole, as target_condition
+    refuses it at the pick."""
+    from action import target_source_check
+    eff, mextra, ract = mount_routing(m, uid, act, via)
+    _now, dropped, lines = target_source_check(ract, eff, target, m,
+                                               mextra or None)
+    lines = lines or [ln for _t, ln in dropped]
+    return "\n".join(lines)
+
+
 def _target_text(tid: Any) -> str:
     return f"({tid.x},{tid.y})" if hasattr(tid, "x") else f"`{tid}`"
 
@@ -729,6 +743,8 @@ def _auto_picks(m: Any, ex: Dict[str, Any], uid: str, phase: str,
             if not ok:
                 continue
         if reaction_target_check(m, ex, uid, act, via, own_target)[1]:
+            continue
+        if source_refusal(m, uid, act, via, own_target):
             continue
         _pick(m, ex, uid, act, via, phase, target=own_target, auto=True)
         names.append(act.name)
@@ -1089,10 +1105,26 @@ def _reread(m: Any, ex: Dict[str, Any], act: Any,
         why = _target_valid(m, act, actor, t, extra)
         if why is not None:
             out.append(m.unit_tag(t) + f"⚠️ {_name(m, t)} drops out of "
-                       f"`{ex['name']}`: {why}.")
+                       f"`{ex['name']}`: {why.rstrip('.')}.")
             dropped.append(t)
             continue
         keep.append(t)
+    if keep and ttype in ("entity", "entity_list"):
+        # Taunt or fear (#497) the reactions gave the actor meanwhile: a
+        # source it may no longer target drops out, and when it must
+        # target a source it no longer does, every target does.
+        from action import target_source_check
+        now, gone, lines = target_source_check(
+            act, actor, keep[0] if ttype == "entity" else list(keep), m,
+            extra)
+        if lines:
+            gone = [(t, lines[0]) for t in keep]
+        for t, why in gone:
+            if t in keep:
+                out.append(m.unit_tag(t) + f"⚠️ {_name(m, t)} drops out of "
+                           f"`{ex['name']}`: {why.rstrip('.')}.")
+                dropped.append(t)
+                keep.remove(t)
     if ttype == "entity":
         ex["target"] = keep[0] if keep else None
     elif ttype == "entity_list":
@@ -2052,7 +2084,7 @@ def _sync(coro) -> Any:
 # The refusals use_action reports itself ("↳ use_action ..."): the engine's,
 # worded by its rules (formula.py).
 _ENGINE_REFUSALS = ("forbidden", "immune", "target_tags", "target_condition",
-                    "reaction", "condition")
+                    "reaction", "condition", "target_source")
 
 
 def _fail_line(m: Any, action: Any, why: Any) -> None:
@@ -2287,6 +2319,10 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
         # the window stays open for another try.
         raise VTTError(f"`{uid}` can't pick `{act.name}` there: "
                        + _refused_text(act, refused, m, uid) + ".")
+    why = source_refusal(m, uid, act, via, target)
+    if why:
+        # Taunt and fear (#497), judged at the pick the same way.
+        raise VTTError(f"`{uid}` can't pick `{act.name}` there: {why}")
     _pick(m, ex, uid, act, via, phase, target=target, args=args,
           answers=answers)
     _refresh_done(m, ex)

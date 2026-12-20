@@ -2872,6 +2872,26 @@ hardcodes**.
   one read path, level entries included).
   Innate or equipment restrictions are a permanent status. Checked in
   `run_action` (§7.6); `!system lint` covers the formulas.
+- **Taunt and fear** (#497, user design, 1532-1535):
+  `must_target_source` / `cannot_target_source`
+  (`logic.ACTION_SOURCE_FIELDS`, through `status_field`: instance,
+  definition, level entries), each a tag filter of the actions it
+  covers (`true` / `all` = every action, `action_source_covers`) with a
+  `<field>_unless` expression as above (`target` the unit or list the
+  action names; `STATUS_UNLESS_FIELDS` is every field with an
+  `_unless`). The rule's other end is the status's `__source`
+  (`Match.target_source_rules`): a status with none, or whose source
+  died, left or is a destroyed part, restricts nothing, and one landing
+  without a source warns (`_source_rule_note`). A unit counts as the
+  source when its body root is the source's (`is_target_source`: a
+  dragon's tail is the dragon). Read on the actor, its body root and a
+  mount action's rider and vehicle (`action_forbid_units`), for
+  `entity` / `entity_list` targets only (a reaction's own target too):
+  under `cannot` a single target that is a source is refused and a list
+  drops it (refused when none is left); under `must` a single target
+  must be a source and a list must keep one, any one source satisfying
+  every must. `!status must_target_source|cannot_target_source <name>
+  [<filter ...> | true | -]` and their `_unless`, level fields too.
 - **Statuses that carry behaviour** (#411, #412, 1298-1302): a
   definition's (instance's, level entry's) `passives` fire as the
   bearer's own (§7.2 "Held passives") and its `actions` are the
@@ -3172,7 +3192,19 @@ hardcodes**.
   info` names it). A target its `target_condition` turns down is refused
   in the action's `target_condition_message` when it has one (filled as
   condition_message plus {target}, `action.target_condition_text`; a
-  reaction's pick and halves too, #10, 1317).
+  reaction's pick and halves too, #10, 1317). `run_action` reads the
+  checks in order on what the last kept: `_restriction_refusal`, then
+  the target_condition (it was skipped once a list had dropped an
+  immune unit), then taunt and fear (§7.4, `action.
+  target_source_check` via `_target_source_refusal`: reason
+  `target_source`, `action_target_source_message_format` with {source}
+  a say() name marker, {rule}, {kind}). A reaction pick (`!react`, an
+  auto pick) is judged too (`reactions.source_refusal`, a list refused
+  whole), and the re-read drops a target the actor may no longer hit,
+  or every target when it must hit a source it no longer names, so a
+  reaction frightening the attacker cancels its attack. `!action list`
+  marks a steered action with 🎯, `!action info` with `Targets:`
+  (`_action_source_note`).
 - **Actor tag filters** (#356, 1369): `actor_requires_tags` /
   `actor_refuses_tags` (tag filters, §7.20) read against the ACTING
   unit's tags (`unit_tags`: own, granted, its body root's, engine tags),

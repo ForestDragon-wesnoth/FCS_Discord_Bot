@@ -664,6 +664,23 @@ def status_suppressed(inst: Any) -> bool:
     return isinstance(inst, dict) and inst.get(STATUS_SUPPRESSED_KEY) is True
 
 
+def action_source_covers(raw: Any, action_tags: List[str]) -> bool:
+    """Whether a #497 field's value covers an action with `action_tags`:
+    true (or the words true / all) covers every action, a tag filter the
+    actions whose tags match it; anything else, or a filter that doesn't
+    parse, none."""
+    if raw is True:
+        return True
+    if raw is None or raw is False or raw == "" or raw == []:
+        return False
+    if isinstance(raw, str) and raw.strip().lower() in ("true", "all"):
+        return True
+    try:
+        return bool(tag_filter_matches(list(action_tags), raw))
+    except VTTError:
+        return False
+
+
 def active_statuses(status: Any) -> Dict[str, Any]:
     """`status` (name -> instance) without its suppressed statuses (#340);
     the same dict when none is."""
@@ -685,6 +702,16 @@ ACTION_IMMUNE_FIELDS = ("immune_to_actions_with_tag",
                         "immune_to_actions_with_name")
 ACTION_RESTRICTION_FIELDS = ACTION_FORBID_FIELDS + ACTION_IMMUNE_FIELDS
 UNLESS_SUFFIX = "_unless"
+# Status fields steering the bearer's unit targets toward or away from
+# the unit that applied the status (#497: taunt, fear). Each holds a tag
+# filter of the actions it covers (true = every action) and, beside it, a
+# `<field>_unless` expression as the #234 lists have. Only `entity` and
+# `entity_list` targets are judged; a target counts as the source when
+# its body root is the source's. A status without a source, or whose
+# source died or left, restricts nothing.
+ACTION_SOURCE_FIELDS = ("must_target_source", "cannot_target_source")
+# Every status field with a `<field>_unless` expression beside it.
+STATUS_UNLESS_FIELDS = ACTION_RESTRICTION_FIELDS + ACTION_SOURCE_FIELDS
 
 # Per-level status data (#259): a status definition's `levels` dict holds
 # entries keyed by a level spec, exact (`3`) or from a level up (`3+`).
@@ -7643,6 +7670,22 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "from an entity_list target. Placeholders: {target}, {actor}, "
             "{action}, {status}, {unit} (the unit bearing the status), "
             "{matched}, {tags}, {field}. Empty = the default text."
+        ),
+    },
+    "action_target_source_message_format": {
+        "default": ("`{actor}` can't use `{action}` on `{target}`: {status} "
+                    "on `{unit}` {rule}."),
+        "schema": {"type": "str"},
+        "desc": (
+            "The refusal of an action whose unit target a status's "
+            "must_target_source / cannot_target_source turns down (#497: "
+            "taunt, fear), and the note naming a source dropped from an "
+            "entity_list target. Placeholders: {actor}, {action}, {target} "
+            "(the target, a list joined with commas), {status}, {unit} (the "
+            "unit bearing the status), {source} (the unit that applied it, "
+            "named as the channel's view sees it), {rule} (`makes it target "
+            "<source>` / `keeps it from targeting <source>`), {kind} (must / "
+            "cannot), {field}, {tags}. Empty = the default text."
         ),
     },
     "action_target_tags_message_format": {
@@ -32981,6 +33024,79 @@ class Match:
                      f"{hit['error']})")
         return text
 
+    def target_source_rules(self, unit_ids: List[str], action_name: str,
+                            action_tags: List[str], actor_id: Optional[str],
+                            target: Any = None) -> List[Dict[str, Any]]:
+        """The #497 rules the statuses of `unit_ids` put on the action's
+        unit targets: one dict per status and field (ACTION_SOURCE_FIELDS)
+        covering the action, whose source is in play and alive and whose
+        `<field>_unless` doesn't lift it, with `unit`, `status`, `field`,
+        `kind` (must / cannot), `source`, `root` (the source's body root,
+        which a target's body root must equal to count as the source) and
+        `error` (a broken _unless formula: the rule holds)."""
+        hits: List[Dict[str, Any]] = []
+        for uid in unit_ids:
+            e = self.entities.get(uid)
+            if e is None:
+                continue
+            for sname, inst in list(active_statuses(e.status).items()):
+                for fld in ACTION_SOURCE_FIELDS:
+                    if not action_source_covers(
+                            self.status_field(inst, sname, fld), action_tags):
+                        continue
+                    src = inst.get(STATUS_SOURCE_KEY) \
+                        if isinstance(inst, dict) else None
+                    su = self.entities.get(src) if isinstance(src, str) \
+                        else None
+                    if su is None or not su.is_alive or \
+                            self.status_source_lost(inst):
+                        continue
+                    lifted, err = self._restriction_lifted(
+                        inst, sname, fld, uid, action_name, action_tags,
+                        actor_id, target)
+                    if not lifted:
+                        hits.append({
+                            "unit": uid, "status": sname, "field": fld,
+                            "kind": ("must" if fld == "must_target_source"
+                                     else "cannot"),
+                            "source": su.id, "root": self.body_root(su).id,
+                            "error": err})
+                if uid not in self.entities:
+                    break
+        return hits
+
+    def is_target_source(self, tid: Any, hit: Dict[str, Any]) -> bool:
+        """Whether unit `tid` counts as the source of a #497 rule: its body
+        root is the source's (a dragon's tail is the dragon)."""
+        e = self.entities.get(tid) if isinstance(tid, str) else None
+        return e is not None and self.body_root(e).id == hit["root"]
+
+    def target_source_line(self, hit: Dict[str, Any], action_name: str,
+                           action_tags: List[str], actor_id: Optional[str],
+                           target: Any) -> str:
+        """One #497 rule as action_target_source_message_format words it."""
+        rule = "action_target_source_message_format"
+        fmt = str(self.rules.get(rule) or "") or RULES_REGISTRY[rule]["default"]
+        status = hit["status"]
+        u = self.entities.get(hit["unit"])
+        if u is not None and not self.presents_status(u, status):
+            status = "a status"
+        src = self.say_name(hit["source"])
+        fixed = {"actor": actor_id or "", "action": action_name,
+                 "target": (", ".join(str(t) for t in target)
+                            if isinstance(target, list) else str(target or "")),
+                 "status": status, "unit": hit["unit"], "source": src,
+                 "rule": (f"makes it target {src}" if hit["kind"] == "must"
+                          else f"keeps it from targeting {src}"),
+                 "kind": hit["kind"], "field": hit["field"],
+                 "tags": ", ".join(action_tags)}
+        text = self._MSG_FMT_RE.sub(
+            lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+        if hit["error"]:
+            text += (f" (its `{hit['field']}{UNLESS_SUFFIX}` formula failed: "
+                     f"{hit['error']})")
+        return text
+
     def _statuses_matching_tokens(self, e: "Entity", tokens: List[str],
                                   active: bool = False) -> List[str]:
         """Names of statuses currently on `e` that match ANY of `tokens`;
@@ -34039,6 +34155,7 @@ class Match:
                 before is not None
                 and (stack or self.status_stack_mode(name)) == "none"):
             warns = warns + self._stamp_team_status(e, name, source)
+            warns = warns + self._source_rule_note(e, name)
         if name in e.status:
             # max_level / max_duration (#116) before the comparison, so a
             # capped application that changes nothing fires nothing.
@@ -41652,6 +41769,23 @@ class Match:
                 f"of `{self.body_root(e).id}`: a part's team follows its "
                 f"body's, so it changes nothing."))
         return warns
+
+    def _source_rule_note(self, e: "Entity", name: str) -> List[str]:
+        """A taunt or fear (#497) that landed with no source steers no
+        target: a warning naming how to give it one."""
+        inst = e.status.get(name)
+        if not isinstance(inst, dict) or isinstance(
+                inst.get(STATUS_SOURCE_KEY), str):
+            return []
+        flds = [f for f in ACTION_SOURCE_FIELDS
+                if self.status_field(inst, name, f) not in
+                (None, False, "", [])]
+        if not flds:
+            return []
+        return [self.unit_tag(e.id) + (
+            f"⚠️ `{name}` on `{e.id}` has {' and '.join(flds)} but no "
+            f"source, so it steers no target: apply it with `source=<unit>` "
+            f"(an action's own status_apply names its user).")]
 
     def body_team(self, e: "Entity") -> Optional[str]:
         """The team of `e`'s body root (a body part's is its root's), as

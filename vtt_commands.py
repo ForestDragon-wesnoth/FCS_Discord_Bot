@@ -43,7 +43,7 @@ from formula_index import (_watcher_slots, _status_watchers, _status_passive_slo
                            _match_formula_slots, _function_or_none, _system_formula_slots, _status_level_formulas)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
-from logic import is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
+from logic import is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
 from formula import resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL
@@ -16440,7 +16440,7 @@ async def _system_status(ctx: ReplyContext, args: List[str],
                  else []) + [(f"its {h} hook", src)
                              for h, src in sorted(hooks.items())]
         progs += [(f"its {f}{UNLESS_SUFFIX}", sdef[f + UNLESS_SUFFIX])
-                  for f in ACTION_RESTRICTION_FIELDS
+                  for f in STATUS_UNLESS_FIELDS
                   if isinstance(sdef.get(f + UNLESS_SUFFIX), str)
                   and sdef[f + UNLESS_SUFFIX].strip()]
         progs += [(f"its {where}", src)
@@ -17304,6 +17304,10 @@ registry.annotate_sub(
         "forbids_actions_with_name_unless <system> <name> [<formula ...>] | "
         "immune_to_actions_with_tag_unless <system> <name> [<formula ...>] | "
         "immune_to_actions_with_name_unless <system> <name> [<formula ...>] | "
+        "must_target_source <system> <name> [<filter ...> | true] | "
+        "cannot_target_source <system> <name> [<filter ...> | true] | "
+        "must_target_source_unless <system> <name> [<formula ...>] | "
+        "cannot_target_source_unless <system> <name> [<formula ...>] | "
         "grants_unit_tags <system> <name> [<tag ...>] | "
         "cannot_affect_units_with_tag <system> <name> [<filter ...>] | "
         "glyph <system> <name> <glyph|clear> | "
@@ -33744,6 +33748,34 @@ for _sub in ACTION_RESTRICTION_FIELDS:
               f"clears it."))
 
 
+for _sub in ACTION_SOURCE_FIELDS:
+    _must = _sub.startswith("must")
+    registry.annotate_sub(
+        "status", _sub, usage=f"!status {_sub} <name> [<filter ...> | true]",
+        desc=(f"Taunt and fear (#497): while the bearer holds status "
+              f"`<name>`, its actions whose tags match the filter (`true` = "
+              f"every action) "
+              + ("must target the unit that applied the status: a single "
+                 "unit target must be it, a list must include it"
+                 if _must else
+                 "can't target the unit that applied the status: a single "
+                 "unit target is refused, a list drops it")
+              + ". Only `entity` / `entity_list` targets are judged, a "
+              "reaction's own target included; any part of the source's "
+              "body counts as the source. A status with no source, or whose "
+              "source died or left, restricts nothing. `-` or no filter "
+              "clears it."))
+    registry.annotate_sub(
+        "status", _sub + UNLESS_SUFFIX,
+        usage=f"!status {_sub}{UNLESS_SUFFIX} <name> [<formula ...>]",
+        desc=(f"An expression that lifts `{_sub}` while true: self = the "
+              f"bearer; actor, action_name, action_tags, target (the unit "
+              f"or list the action names) and status_name bound "
+              f"(`status_source(self, status_name)` reads the source). A "
+              f"formula that fails keeps the rule and the refusal names the "
+              f"error. No formula clears it."))
+
+
 _TICK_WHENS = ("turn_end", "turn_start", "round_start", "round_end",
                "source_turn_start", "source_turn_end", "never")
 _STACK_MODES = STACK_MODES
@@ -33757,8 +33789,9 @@ _STATUS_DEF_SUBS = {"def": 2, "rename": 3, "copy": 3, "remove": 2, "tick": 3,
                     "data": 4, "tags": 2,
                     "removes": 2, "blockedby": 2,
                     **{f: 2 for f in ACTION_RESTRICTION_FIELDS},
+                    **{f: 2 for f in ACTION_SOURCE_FIELDS},
                     **{f + UNLESS_SUFFIX: 2
-                       for f in ACTION_RESTRICTION_FIELDS},
+                       for f in STATUS_UNLESS_FIELDS},
                     GRANTS_UNIT_TAGS: 2, STATUS_UNIT_TAG_BLOCK: 2,
                     "level": 3, "resist_affects": 3, "resist_rounding": 3,
                     "on_transform": 3, "if_source_lost": 3,
@@ -33810,8 +33843,9 @@ _LEVEL_FIELD_SUBS = {"tick": "tick", "tick_when": "when", "when": "when",
                      TEAM_WRITE_FIELD: TEAM_WRITE_FIELD,
                      STATUS_DEATH_FIELD: STATUS_DEATH_FIELD,
                      **{f: f for f in ACTION_RESTRICTION_FIELDS},
+                     **{f: f for f in ACTION_SOURCE_FIELDS},
                      **{f + UNLESS_SUFFIX: f + UNLESS_SUFFIX
-                        for f in ACTION_RESTRICTION_FIELDS}}
+                        for f in STATUS_UNLESS_FIELDS}}
 _STATUS_LEVEL_USAGE = ("!status level <name> list | "
                        "!status level <name> <level> remove | "
                        "!status level <name> <level> unset <field> | "
@@ -34774,8 +34808,32 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         m.status_definitions[name][sub] = value
         return (f"`{name}` {sub} = {shown}")
 
+    if sub in ACTION_SOURCE_FIELDS:
+        # Taunt and fear (#497): the actions (a tag filter, or `true` for
+        # all) whose unit targets must / can't be the status's source.
+        if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
+            return ""
+        name = args[1]
+        if name not in m.status_definitions:
+            return Refusal(f"❌ No status definition `{name}`.")
+        raw = " ".join(args[2:]).strip()
+        if raw in ("", "-"):
+            if m.status_definitions[name].pop(sub, None) is None:
+                return Refusal(f"❌ `{name}` has no {sub}.")
+            return (f"Cleared `{name}` {sub}.")
+        if raw.lower() in ("true", "all"):
+            m.status_definitions[name][sub] = True
+            shown = "every action"
+        else:
+            value = check_tag_filter(raw)
+            m.status_definitions[name][sub] = value
+            shown = ("actions tagged " + ", ".join(value) + " (any of them)"
+                     if isinstance(value, list)
+                     else f"actions whose tags match `{value}`")
+        return (f"`{name}` {sub}: {shown}.")
+
     if sub.endswith(UNLESS_SUFFIX) and \
-            sub[:-len(UNLESS_SUFFIX)] in ACTION_RESTRICTION_FIELDS:
+            sub[:-len(UNLESS_SUFFIX)] in STATUS_UNLESS_FIELDS:
         # The expression lifting that one list while true (self = the
         # bearer); no formula clears it.
         if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
@@ -34907,6 +34965,8 @@ def _status_view_text(m: Match, e: Entity, sname: str) -> str:
            "immune_to_actions_with_tag|immune_to_actions_with_name|"
            "forbids_actions_with_tag_unless|forbids_actions_with_name_unless|"
            "immune_to_actions_with_tag_unless|immune_to_actions_with_name_unless|"
+           "must_target_source|cannot_target_source|"
+           "must_target_source_unless|cannot_target_source_unless|"
            "grants_unit_tags|cannot_affect_units_with_tag|"
            "resist|resist_affects|resist_rounding|on_transform|if_source_lost|"
            "team_while|team_priority|team_label|on_team_write|on_death|"
@@ -34965,8 +35025,10 @@ def _status_view_text(m: Match, e: Entity, sname: str) -> str:
         "`forbids_actions_with_tag|forbids_actions_with_name <name> <words>` "
         "forbid the bearer actions with those tags / names, "
         "`immune_to_actions_with_tag|immune_to_actions_with_name` keep "
-        "such actions off it; each takes a `<field>_unless <name> "
-        "<formula>` lifting it while true. "
+        "such actions off it; `must_target_source|cannot_target_source "
+        "<name> <filter|true>` make the bearer's actions target, or keep "
+        "them off, the unit that applied the status (taunt, fear); each "
+        "takes a `<field>_unless <name> <formula>` lifting it while true. "
         "Subcommands: def, remove, rename, copy, tick, hook, display, when, stack, maxlevel, maxduration, tick_priority, "
         "data, tags, removes, blockedby, the action restrictions, list, info, "
         "apply, force, dispel, transfer, sprite."
@@ -41300,10 +41362,12 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                     m, actor_id, act)) if x)
             note = (_action_list_note(m, actor_id, act) if notes_shown
                     else "")
+            aim = "" if disguised else _action_source_note(m, actor_id, act)
             lines.append(
                 f"- `{act.name}` (target: `{act.target_type}`, at "
                 f"`{container}`{tags}){desc}"
                 + (f" {note}" if note else "")
+                + (f" 🎯 {aim}" if aim else "")
                 + (f" 🚫 {forbid}" if forbid else "")
             )
     if mount_actions:
@@ -41324,10 +41388,12 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                 where = act.full_path
                 note = (_action_list_note(m, actor_id, act, actor.mounted_on)
                         if notes_shown else "")
+                aim = _action_source_note(m, actor_id, act, actor.mounted_on)
                 lines.append(
                     f"- `{act.name}` (target: `{act.target_type}`, at "
                     f"`{where}`{tags}){desc}"
                     + (f" {note}" if note else "")
+                    + (f" 🎯 {aim}" if aim else "")
                     + (f" 🚫 {forbid}" if forbid else "")
                 )
     await ctx.send("\n".join(lines + hidden_rows + notes))
@@ -41382,6 +41448,25 @@ def _action_tags_text(act: Any, private_in: Optional[Match] = None) -> str:
                  if src else "from the vars root")
         out.append(f"`{t}` ({where})")
     return ", ".join(out)
+
+
+def _action_source_note(m: Match, actor_id: str, act: Any,
+                        vehicle: Optional[str] = None) -> str:
+    """Taunt and fear (#497) on an action with a unit target now ("must
+    target Knight (taunt on `orc`)"), or ""."""
+    if act.target_type not in ("entity", "entity_list"):
+        return ""
+    eff, _act, mextra = _action_eval_actor(m, actor_id, act, vehicle)
+    mextra = mextra or {}
+    hits = m.target_source_rules(
+        m.action_forbid_units(eff, mextra.get("vehicle"),
+                              mextra.get("rider")),
+        act.name, act.tags, eff)
+    return "; ".join(dict.fromkeys(
+        ("must target " if h["kind"] == "must" else "can't target ")
+        + m.say_name(h["source"]) + f" ({h['status']} on `{h['unit']}`"
+        + (", its _unless formula failed" if h["error"] else "") + ")"
+        for h in hits))
 
 
 def _action_forbid_note(m: Match, actor_id: str, act: Any,
@@ -42256,6 +42341,9 @@ async def _action_info(
     forbid = "" if disguised else _action_forbid_note(m, actor_id, act)
     if forbid:
         lines.append(f"Forbidden:   {forbid}")
+    aim = "" if disguised else _action_source_note(m, actor_id, act)
+    if aim:
+        lines.append(f"Targets:     {aim}")
     for key, label in (("prepare", "Prepare:"), ("cost", "Cost:")):
         src = getattr(act, key)
         if src:
