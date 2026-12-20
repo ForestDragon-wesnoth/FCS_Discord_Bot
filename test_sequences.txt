@@ -58804,6 +58804,9 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 !zone hook add z1 on_enter "say('mk_zone')"
 !zone def new trap
 !zone def hook trap on_enter "say('mk_zdef')"
+!zone new z2
+!zone anchor z2 hero 1 "los=when:'mk_zlos' == ''"
+!status aura burn trap radius=1 "los=when:'mk_slos' == ''"
 !macro set m1 "eval \"say('mk_macro')\""
 !alias def sayit "eval say('mk_alias')"
 !table def t1 "mk_table:1, plain:1"
@@ -58811,7 +58814,7 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 !passive add rat pr on_turn_start "say('mk_corpse')"
 !ent kill rat
 !search mk_
-?? 🔎 `mk_` in match `fx`: 24 hit(s)
+?? 🔎 `mk_` in match `fx`: 26 hit(s)
 ?? - function `f1` line 1: `say('mk_func')`
 ?? - global passive `g1` line 1:
 ?? - team `red` passive `t1` line 1:
@@ -58831,6 +58834,8 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 ?? - tile (3,3) hook `on_enter` line 1:
 ?? - zone `z1` hook `on_enter` line 1:
 ?? - zone definition `trap` hook `on_enter` line 1:
+?? - zone `z2` anchor_los line 1: `'mk_zlos' == ''`
+?? - status `burn` aura los line 1:
 ?? - macro `m1` line 1:
 ?? - alias `sayit` line 1:
 ?? - table `t1` line 1:
@@ -58845,25 +58850,31 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 !system func def default sysf who "say('mk_system')"
 !search mk_system system
 ?? - system `default` function `sysf` line 1: `say('mk_system')`
+!system linekind set default lk "when:'mk_lkind' == ''"
+!search mk_lkind system
+?? - system `default` line kind `lk` line 1: `'mk_lkind' == ''`
 !search mk_item templates
 ?? - template `herotpl` passive `r1` (`equipped.ring`) line 1:
 !search mk_tile prefabs
 ?? - prefab `camp` tile (2,2) hook `on_enter` line 1:
 !search mk_ limit=3
-?? (+21 more)
+?? (+23 more)
 Expected: one formula, command or table text in each kind of place the
 match stores one: a `!func`, a global, team, unit and body-part passive,
 a unit action, held passives in an equipped item and in a bag (outside
 the passive_sources roots), a modifier record's value, the 2×2 ogre's
 seat condition and per-unit death condition, a round schedule, a
 watcher's condition and effect, a status definition's tick and hook, a
-tile's, a zone's and a zone definition's hooks, a macro, an alias, a
+tile's, a zone's and a zone definition's hooks, an aura's and a status
+aura's `when:` line kind (#479), a macro, an alias, a
 named table, a named selector's `where:` formula (#151) and a corpse's
-passive. `!search mk_` finds each once (24
+passive. `!search mk_` finds each once (26
 hits: the watcher's condition and effect and the status's tick and hook
-are separate slots), with the slot's label. A text search is case-sensitive unless
+are separate slots), with the slot's label; a `when:` line kind's slot
+holds the expression after `when:`. A text search is case-sensitive unless
 `i` follows. `system`, `templates` and `prefabs` widen the search to the
-system's library (an administrator), the saved template and the prefab.
+system's library (an administrator: a line kind of the line_kinds rule
+too), the saved template and the prefab.
 `limit=` caps a section and counts the rest.
 
 SCENARIO 1490 — !search by call, var and name: followed and unfollowed references
@@ -61526,3 +61537,222 @@ the cart placed at (5,3) runs down over two cells of the 2x2 ogre
 its on_enter fires on it (arrival_fires_enter_hooks on). A shape running off the map refuses the
 placement whole. Turning a placed shape keeps its cells, with a ⚠️;
 clearing the shape places one cell again.
+
+SCENARIO 1542 — Cone auras turn with their unit (#446)
+----------------------------------------------------------------------
+!match new ca ca 12 10
+!match use ca
+!ent add ogre Ogre 30 4 4 10 footprint_w=2 footprint_h=2
+!ent add hero Hero 20 9 4 5
+!zone new shield
+!zone glyph shield s
+!zone hook shield on_enter "say(f'{self} steps behind the shield')"
+!zone anchor shield ogre 3 euclidean shape=cone
+?? Anchored `shield` to `ogre` (radius 3, euclidean, a 90° cone to its front): 10 cell(s). It now follows `ogre` and turns with it.
+!assert "cell_in_zone(4, 6, 'shield') and cell_in_zone(3, 7, 'shield') and not cell_in_zone(4, 4, 'shield') and not cell_in_zone(6, 4, 'shield')"
+!ent face ogre right
+!assert "cell_in_zone(6, 4, 'shield') and cell_in_zone(7, 3, 'shield') and not cell_in_zone(4, 6, 'shield')"
+!ent move hero 1 left
+?? hero steps behind the shield
+!ent face ogre up
+!assert "not in_zone('hero', 'shield') and cell_in_zone(4, 3, 'shield')"
+!zone anchor shield ogre 3 square_radius shape=cone arc=180 toward=back
+?? a 180° cone to its back
+!assert "cell_in_zone(4, 6, 'shield') and cell_in_zone(2, 8, 'shield') and cell_in_zone(7, 6, 'shield') and not cell_in_zone(4, 3, 'shield')"
+!ent move ogre 1 right
+!assert "facing_of('ogre') == 'right' and cell_in_zone(4, 4, 'shield') and cell_in_zone(2, 5, 'shield') and not cell_in_zone(7, 4, 'shield')"
+!zone list
+?? aura→`ogre` r3 cone 180° back
+!part add ogre ogre_arm Arm 5 5
+!zone new armaura
+!zone anchor armaura ogre_arm 2 shape=cone toward=left
+!assert "cell_in_zone(6, 3, 'armaura') and not cell_in_zone(6, 6, 'armaura')"
+!ent face ogre left
+!assert "cell_in_zone(6, 6, 'armaura') and not cell_in_zone(6, 3, 'armaura')"
+!ent set_var ogre actions.brace.target none
+!ent set_var ogre actions.brace.body "zone_anchor('shield', self, 2, 'euclidean', shape='cone', arc=60)"
+!action ogre brace
+!assert "zone_cells('shield') == [[3, 4], [3, 5]]"
+!as restart
+!match use ca
+!zone list
+?? aura→`ogre` r2 cone 60° front
+!ent face ogre down
+!assert "zone_cells('shield') == [[5, 7], [6, 7]]"
+!zone anchor shield ogre 3 arc=90
+?? ❌ arc= and toward= shape a cone aura (shape=cone); a burst aura takes neither.
+!zone anchor shield ogre 3 shape=cone arc=0
+?? ❌ arc= takes degrees (above 0, at most 360), got 0.
+!zone anchor shield ogre 3 shape=cone toward=up
+?? ❌ toward= takes front, back, left or right
+!zone anchor shield ogre 3 shape=ring
+?? ❌ An aura's shape is burst or cone, got 'ring'.
+!zone anchor shield ogre 3 bogus=1
+?? ❌ Unexpected `bogus=1`
+!assert "zone_cells('shield') == [[5, 7], [6, 7]]"
+Expected: HARNESS-ALLOWS-ERRORS. `shape=cone` (#446) draws an aura as a
+cone from the edge of its unit's body, round-ended at the radius. The
+2×2 ogre facing down gets 10 cells below it; turned right, the cone
+points right (`!ent face` redraws it), and the hero stepping into it
+fires its on_enter. Turned up, the hero is left out with no hook (a
+redraw is quiet). `arc=180 toward=back` with square_radius covers the 18
+cells behind it (rows 6-8, columns 2-7 while it faces up); a walk turns
+it as well. A glued arm's cone (`toward=left`) points from the body it
+sits on and turns with it. The `brace` action re-anchors the shield as a
+60° cone of radius 2 (zone_anchor's shape= / arc=): from the edge
+midpoint of a body two cells tall, only the two cells straight ahead
+fall inside 30°. The settings survive a restart and keep turning the
+aura. Refusals: arc= on a burst, arc=0, a side other than
+front / back / left / right, an unknown shape, an unknown option.
+
+
+SCENARIO 1543 — Auras that stop at walls (#479)
+----------------------------------------------------------------------
+!match new wa wa 12 10
+!match use wa
+!ent add ogre Ogre 30 4 4 10 footprint_w=2 footprint_h=2
+!ent add hero Hero 20 9 4 5
+!tile set 7 4 opaque true
+!tile set 7 5 opaque true
+!zone new torch
+!zone anchor torch ogre 4 los
+?? stopped by sight
+!assert "cell_in_zone(7, 4, 'torch') and not cell_in_zone(8, 4, 'torch') and not in_zone('hero', 'torch') and cell_in_zone(8, 1, 'torch')"
+!dry !tile unset 7 4 opaque
+?? ~ zone `torch`:
+!assert "not in_zone('hero', 'torch')"
+!tile unset 7 4 opaque
+!assert "in_zone('hero', 'torch') and not cell_in_zone(8, 5, 'torch')"
+!undo command 1
+!assert "not in_zone('hero', 'torch')"
+!ent move ogre 1 up
+!assert "cell_in_zone(9, 3, 'torch') and not cell_in_zone(8, 4, 'torch') and not cell_in_zone(8, 5, 'torch')"
+!tile set 3 5 block true
+!zone new fence
+!zone anchor fence ogre 2 los=move
+!assert "cell_in_zone(3, 5, 'fence') and not cell_in_zone(2, 6, 'fence') and cell_in_zone(7, 4, 'fence')"
+!system linekind set default lead "when:tile_has(tile_x, tile_y, 'lead')"
+!zone new rad
+!zone anchor rad ogre 3 los=lead
+!assert "cell_in_zone(8, 3, 'rad') and cell_in_zone(7, 6, 'rad')"
+!tile set 6 5 lead true
+!assert "cell_in_zone(6, 5, 'rad') and not cell_in_zone(7, 6, 'rad') and cell_in_zone(8, 3, 'rad')"
+!zone list
+?? aura→`ogre` r3 los=lead
+!system linekind remove default lead
+!ent hp hero 19
+?? ⚠️ aura `rad` of `ogre`: its line check failed (No line kind `lead`
+!assert "cell_in_zone(7, 6, 'rad')"
+!zone anchor rad ogre 3 los=lead
+?? ❌ No line kind `lead`
+!zone anchor rad ogre 3 "los=when:nosuch(tile_x)"
+?? ❌ los=when: Function 'nosuch' is not allowed.
+Expected: HARNESS-ALLOWS-ERRORS. `los` on an aura (#479) keeps only the
+cells a line of sight reaches from its unit's body: the two opaque tiles
+east of the ogre are in the torch, the cells behind them aren't, and the
+hero there is outside it. `!dry` of opening (7,4) shows the torch
+growing from 77 to 79 cells and keeps nothing. Opening it for real
+redraws the torch in the same command (the hero is inside), and undoing
+it closes it again. A walk redraws it too. `los=move` stops at a cell
+that blocks a walk (the block tile at (3,5) is reached, the cell past it
+isn't). A named line kind (`lead`, a `when:` formula) passes the opaque
+walls and stops at the lead tile once it is set. With the kind removed
+from the line_kinds rule, the next command's redraw draws the aura
+without its line check, warning once; anchoring with a kind that doesn't
+exist, or a `when:` formula naming an unknown function, is refused.
+
+
+SCENARIO 1544 — A status aura shaped as a cone and stopped by walls grants a status (#446, #479)
+----------------------------------------------------------------------
+!match new sa sa 12 10
+!match use sa
+!ent add ogre Ogre 30 4 4 10 footprint_w=2 footprint_h=2 team=red
+!ent add hero Hero 20 9 4 5 team=blue
+!ent add rat Rat 5 4 8 1 team=blue
+!status def seen
+!zone def new gaze
+!zone def grant gaze seen
+!status def watch
+!status aura watch gaze radius=5 shape=cone toward=front los
+?? `watch` aura = zone of `gaze` radius 5 (square_radius), a 90° cone to its front, stopped by sight around each unit holding it.
+!tile set 7 4 opaque true
+!tile set 7 5 opaque true
+!status apply ogre watch
+!ent face ogre right
+!assert "not status_has('hero', 'seen') and not status_has('rat', 'seen')"
+!tile unset 7 4 opaque
+!assert "status_has('hero', 'seen')"
+!ent face ogre down
+!assert "not status_has('hero', 'seen') and status_has('rat', 'seen')"
+!status level watch 2 aura gaze radius=5 shape=cone arc=360 los
+!status apply ogre watch level=2 stack=replace
+!assert "status_has('hero', 'seen') and status_has('rat', 'seen')"
+!tile set 7 4 opaque true
+!assert "not status_has('hero', 'seen') and status_has('rat', 'seen')"
+!as restart
+!match use sa
+!zone list
+?? aura→`ogre` r5 cone 360° front los
+!status apply ogre watch level=1 stack=replace
+!assert "status_has('rat', 'seen') and not status_has('hero', 'seen')"
+!ent face ogre left
+!assert "not status_has('rat', 'seen')"
+!ent status ogre remove watch
+!zone list
+?? No zones in this match.
+Expected: HARNESS-ALLOWS-ERRORS. A status's aura takes shape= / arc= /
+toward= / los (#446, #479). `watch` makes a 90° gaze cone of radius 5,
+stopped by sight, whose zone definition grants `seen`: facing right,
+the wall hides the hero; opening the wall grants `seen` in the same
+command (the redraw runs before the grants settle); facing down, the
+hero loses it and the rat gains it. A level entry widens the cone to 360°
+at level 2, and closing the wall again takes `seen` from the hero. The
+aura's settings survive a restart; going back to level 1 restores the
+90° cone, turning left takes `seen` from the rat, and removing `watch`
+removes the zone.
+
+
+SCENARIO 1545 — The owner limit on redrawing auras that stop at walls (#479)
+----------------------------------------------------------------------
+!match new la la 14 10
+!match use la
+!ent add ogre Ogre 30 3 4 10 footprint_w=2 footprint_h=2
+!ent add elf Elf 20 10 4 5
+!tile set 7 4 opaque true
+!tile set 7 5 opaque true
+!zone new a1
+!zone anchor a1 ogre 4 los
+!zone new a2
+!zone anchor a2 elf 4 los
+!assert "not cell_in_zone(8, 4, 'a1') and not cell_in_zone(6, 4, 'a2')"
+!owner ceiling aura_line_checks 40
+?? ⚠️ 1 aura that stop at walls kept its cells this time: redrawing them would pass the owner limit aura_line_checks (40 lines). The next command redraws them first.
+!tile unset 7 4 opaque
+?? ⚠️ 1 aura that stop at walls kept its cells this time
+!assert "cell_in_zone(6, 4, 'a2') and not cell_in_zone(8, 4, 'a1')"
+!ent hp elf 19
+!assert "cell_in_zone(8, 4, 'a1') and cell_in_zone(6, 4, 'a2')"
+!owner ceiling aura_line_checks 0
+!tile set 7 4 opaque true
+?! ⚠️
+!assert "cell_in_zone(8, 4, 'a1') and cell_in_zone(6, 4, 'a2')"
+!ent move ogre 1 down
+!assert "not cell_in_zone(8, 4, 'a1') and cell_in_zone(6, 4, 'a2')"
+!owner ceiling aura_line_checks reset
+!ent hp elf 18
+?! ⚠️
+!assert "not cell_in_zone(6, 4, 'a2') and not cell_in_zone(8, 4, 'a1')"
+!prefab save camp 1 1 14 10
+!prefab stamp camp 1 1 mode=replace confirm
+!zone list
+?? aura→`ogre` r4 los
+!assert "not cell_in_zone(6, 4, 'a2') and cell_in_zone(7, 4, 'a2')"
+Expected: HARNESS-ALLOWS-ERRORS. The owner limit aura_line_checks (#479)
+bounds the lines one redraw after a command walks. At 40, each command
+redraws one of the two torches and warns about the other, which goes
+first after the next command: opening (7,4) redraws the elf's aura (it
+reaches (6,4)), and the ogre's catches up one command later. At 0 the
+auras redraw only when their unit moves (closing the wall leaves both
+as they were, the ogre's walk redraws its own). Back at the default,
+the elf's aura loses (6,4) after the next command. A prefab carries the
+auras with their line kind.

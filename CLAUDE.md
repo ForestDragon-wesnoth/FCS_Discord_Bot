@@ -4122,7 +4122,8 @@ hardcodes**.
   `cells_in_cone` (with `caster=`), `entities_in_area` /
   `entities_in_cone` (a unit counts when a line reaches one of its cells
   in the area), `has_los` / `raycast` / `first_opaque` /
-  `entities_on_los` / `entities_in_line_until`, and the shape grammar's
+  `entities_on_los` / `entities_in_line_until`, auras (`anchor_los`,
+  §7.12 "Shaped and occluded auras"), and the shape grammar's
   `los` word. A rect takes none (no centre).
 - **Shapes** (#594, 1538): one grammar for every area command
   (`vtt_commands._shape_split` / `_shape_cells`, `SHAPE_HELP`): `rect`,
@@ -4828,6 +4829,41 @@ and carried maps' handling; L71). Message and log conditionals nest
   that body reshapes (`_restamp_region_parts`). The binding is by id, so
   a suspended aura also resumes around a LATER unit that reuses the id
   (left as-is) (388-389, 519-520).
+- **Shaped and occluded auras** (#446, #479, user design, 1542-1545):
+  the zone fields `logic.AURA_FIELDS` (anchor, anchor_radius,
+  anchor_metric, anchor_los, anchor_shape, anchor_arc, anchor_toward;
+  reserved keys, saved by `Map._zone_to_dict`, cleared together by
+  unanchor, freeze and `!zone copy`). `!zone anchor <name> <eid>
+  [radius] [metric] [los] [los=<kind>] [shape=<burst|cone>] [arc=<deg>]
+  [toward=<front|back|left|right>]`, `zone_anchor(..., los=, shape=,
+  arc=, toward=)`, a status aura's `los` / `shape` / `arc` / `toward`
+  (`status_aura_spec`; `!status aura`, level entries, `!system status
+  aura`). `checked_aura_shape`: burst takes no arc / toward; a cone an
+  arc above 0 and at most 360 (default 90) and a side (default front).
+  `_stamp_anchored_zone` builds a burst as before or, for a cone
+  (`_aura_cone_cells`), `formula._cells_in_cone` from the body's box
+  edge (origin edge, round end, the aura's metric, the body left out)
+  toward the side of the facing of the unit the body turns with (a
+  region part's body); then with anchor_los keeps the cells a line of
+  that kind (#107) reaches from the body (`_aura_los_cells` ->
+  `los_keep`, the anchor as caster). A kind that can't be read (a
+  line_kinds entry gone, a `when:` error, sight_check_limit) draws the
+  whole shape with one ⚠️ per command (fail-open); `checked_aura_los`
+  refuses an unknown kind or a `when:` naming an unknown function when
+  it is set. A stamp touches the zone only when its cells changed
+  (returns whether). Redraws: a move or reshape (as before), a facing
+  change (`Entity.__setattr__` on `facing` -> `Match._unit_turned`: the
+  cone auras of the unit and its glued / region parts,
+  `_turn_followers`), and for an anchor_los aura once after each command
+  that changed the match (`Match.redraw_los_auras` in `_settle_after`
+  before the grants settle, also per `!dry` / `!simulate` step), at most
+  the owner limit `aura_line_checks` lines (20000; 0 = only on move /
+  turn / reshape), the rest waiting with a ⚠️ and going first next time
+  (`Match.aura_cursor`, saved, undo state). Every redraw is quiet. The
+  formula index reads a `when:` line kind in an aura, a status aura
+  (definition and level entries) and the line_kinds rule
+  (`formula_index._los_slot`: the slot holds the expression, the writer
+  puts `when:` back).
 - **Status auras** (#439, user design, 1408-1409): a status's `aura`
   field `{definition, radius, metric}` (`status_field`, so level entries
   set their own; `!status aura <name> <zone_def> [radius=] [metric=] |

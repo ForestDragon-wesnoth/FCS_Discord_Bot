@@ -34,7 +34,7 @@ from logic import (Match, RULES_REGISTRY, STATUS_UNLESS_FIELDS,
                    WATCHERS_KEY, LOOKS_KEY, SPRITE_EFFECTS_KEY,
                    OVERLAY_EFFECTS_KEY, TEMPLATE_ON_GIVE_KEY,
                    TEMPLATE_ON_SPAWN_KEY, STATUS_DEF_HOOKS, binding_kind,
-                   near_names)
+                   near_names, STATUS_AURA_FIELD)
 import formula as _formula
 from formula import normalize_body_source
 
@@ -434,6 +434,36 @@ def _w(setter: Optional[Setter], path: Tuple[str, ...]
     return lambda text, _p=path: setter(_p, text)
 
 
+def los_when(spec: Any) -> Optional[Tuple[str, str]]:
+    """A line kind (#107) holding a formula, `when:<expression>`, as
+    (prefix, expression): the text before the expression (written back in
+    front of a rewritten one) and the expression; None for any other
+    kind."""
+    if not isinstance(spec, str):
+        return None
+    lead = len(spec) - len(spec.lstrip())
+    if spec[lead:lead + 5].lower() != "when:":
+        return None
+    rest = spec[lead + 5:]
+    expr = rest.lstrip()
+    if not expr.strip():
+        return None
+    return spec[:len(spec) - len(expr)], expr
+
+
+def _los_slot(label: str, spec: Any, setter: Optional[Setter],
+              path: Tuple[str, ...]) -> Iterator["Slot"]:
+    """The slot of a `when:` line kind stored at `path` (#107, #479): its
+    expression, written back behind its `when:` prefix."""
+    got = los_when(spec)
+    if got is None:
+        return
+    prefix, expr = got
+    yield Slot(label, expr, "eval",
+               write=(None if setter is None else
+                      (lambda t, _p=path, _x=prefix: setter(_p, _x + t))))
+
+
 def set_in(node: Any, path: Tuple[str, ...], value: Any) -> None:
     """Set `value` at `path` inside nested dicts / lists."""
     for seg in path[:-1]:
@@ -726,6 +756,11 @@ def status_def_slots(label: str, sdef: Any,
         if _str(sdef.get(key)):
             yield Slot(f"{label} {key}", sdef[key], "eval",
                        write=_w(setter, (key,)))
+    # #479: its aura's line kind holding a formula.
+    aura = sdef.get(STATUS_AURA_FIELD)
+    if isinstance(aura, dict):
+        yield from _los_slot(f"{label} aura los", aura.get("los"), setter,
+                             (STATUS_AURA_FIELD, "los"))
     places: List[Tuple[str, Tuple[str, ...], Any]] = [("", (), sdef)]
     data = sdef.get("data")
     if isinstance(data, dict):
@@ -745,6 +780,10 @@ def status_def_slots(label: str, sdef: Any,
             if _str(ent.get(key)):
                 yield Slot(f"{lab} {key}", ent[key], "eval",
                            write=_w(setter, lp + (key,)))
+        if isinstance(ent.get(STATUS_AURA_FIELD), dict):
+            yield from _los_slot(f"{lab} aura los",
+                                 ent[STATUS_AURA_FIELD].get("los"), setter,
+                                 lp + (STATUS_AURA_FIELD, "los"))
         places.append((f"level {spec} ", lp, ent))
     for where, base, d in places:
         for pid, rec in sorted((d.get(PASSIVES_KEY) or {}).items()
@@ -794,6 +833,9 @@ def zone_slots(label: str, z: Any, setter: Optional[Setter]
     if _str(z.get("grant_condition")):
         yield Slot(f"{label} grant_condition", z["grant_condition"], "eval",
                    write=_w(setter, ("grant_condition",)))
+    # #479: an aura's line kind holding a formula.
+    yield from _los_slot(f"{label} anchor_los", z.get("anchor_los"), setter,
+                         ("anchor_los",))
 
     def sub(base: Tuple[str, ...]) -> Optional[Setter]:
         if setter is None:
@@ -1069,6 +1111,15 @@ def system_slots(mgr: Any, s: Any) -> Iterator[Slot]:
                    RULE_ATTR_ROOTS.get(k, frozenset()) if attr else
                    frozenset(), "attr" if attr else k in RULE_ATTR_ROOTS,
                    write=lambda t, _k=k: mgr.system_rule_write(s, _k, t))
+    # #107: the line kinds holding a formula (`when:<expression>`).
+    kinds = mgr.system_value(s, "line_kinds") or {}
+    for kname, kspec in sorted((kinds if isinstance(kinds, dict)
+                                else {}).items()):
+        def kset(p: Tuple[str, ...], t: str, _k: str = kname) -> None:
+            cur = dict(mgr.system_value(s, "line_kinds") or {})
+            cur[_k] = t
+            mgr.system_rule_write(s, "line_kinds", cur)
+        yield from _los_slot(f"line kind `{kname}`", kspec, kset, ())
     defaults = mgr.system_value(s, "default_entity_passives") or []
     for i, spec in enumerate(defaults if isinstance(defaults, list) else []):
         if not isinstance(spec, dict):

@@ -11368,10 +11368,54 @@ def checked_lifetime_when(path: Any, value: Any, zone: bool) -> None:
 # hooks deal; zone_owner_lost decides what the zone does when it goes.
 ZONE_OWNER_KEY = "owner"
 
+# An aura's binding (#446, #479): its unit, radius and metric, plus a cone
+# shape turning with the unit (anchor_shape cone, anchor_arc its full
+# angle, anchor_toward the side it points to) and a line kind its cells
+# must be reached by from the unit's body (anchor_los, #107).
+AURA_FIELDS = ("anchor", "anchor_radius", "anchor_metric", "anchor_los",
+               "anchor_shape", "anchor_arc", "anchor_toward")
+AURA_SHAPES = ("burst", "cone")
+AURA_TOWARD = {"front": 0.0, "right": 90.0, "back": 180.0, "left": 270.0}
+AURA_ARC_DEFAULT = 90
+
 ZONE_RESERVED_KEYS = frozenset({
-    "cells", "data", "hooks", "glyph",
-    "anchor", "anchor_radius", "anchor_metric", ZONE_OWNER_KEY,
+    "cells", "data", "hooks", "glyph", ZONE_OWNER_KEY, *AURA_FIELDS,
 })
+
+
+def checked_aura_shape(shape: Any = None, arc: Any = None,
+                       toward: Any = None
+                       ) -> Tuple[str, Optional[float], Optional[str]]:
+    """(shape, arc, toward) of an aura (#446), checked: `burst` (the
+    default) takes neither arc nor toward; `cone` takes an arc above 0 and
+    at most 360 degrees (default 90) and a side of its unit (front, back,
+    left, right; default front)."""
+    shape = "burst" if shape in (None, "") else str(shape).strip().lower()
+    if shape not in AURA_SHAPES:
+        raise VTTError(f"An aura's shape is burst or cone, got {shape!r}.")
+    if shape == "burst":
+        if arc is not None or toward is not None:
+            raise VTTError("arc= and toward= shape a cone aura (shape=cone); "
+                           "a burst aura takes neither.")
+        return "burst", None, None
+    if arc is None:
+        arc = AURA_ARC_DEFAULT
+    typed = arc
+    if isinstance(arc, str):
+        try:
+            arc = float(arc)
+        except ValueError:
+            arc = None
+    if isinstance(arc, bool) or not isinstance(arc, (int, float)) \
+            or not math.isfinite(arc) or not 0 < arc <= 360:
+        raise VTTError(f"arc= takes degrees (above 0, at most 360), got "
+                       f"{typed}.")
+    arc = int(arc) if float(arc).is_integer() else float(arc)
+    toward = "front" if toward in (None, "") else str(toward).strip().lower()
+    if toward not in AURA_TOWARD:
+        raise VTTError(f"toward= takes front, back, left or right (a side "
+                       f"of the aura's unit), got {toward!r}.")
+    return "cone", arc, toward
 
 # Var hooks distinguished from lifecycle hooks. Useful for code paths that
 # need to know whether to expect a var-event payload.
@@ -14113,6 +14157,15 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
                 "isn't counted. Past it the rest keep their count until "
                 "the next countdown, with a warning (X29).",
     },
+    "aura_line_checks": {
+        "default": 20000, "min": 0, "max": 10000000,
+        "desc": "How many lines (one per cell and body cell tried) the "
+                "redraw of the auras that stop at walls (#479, after each "
+                "command that changed the match) may walk. Past it the "
+                "rest keep their cells until the next command, which "
+                "redraws them first, with a warning. 0 = they redraw only "
+                "when their unit moves, turns or changes size.",
+    },
     "look_condition_reads": {
         "default": 2000, "min": 0, "max": 1000000,
         "desc": "How many `looks` conditions (#264, #402) one map render "
@@ -14725,6 +14778,16 @@ class Entity:
                         # detached or removed): its size (#197).
                         if old_parent:
                             m._spatial.notify(old_parent)
+            return
+        if name == "facing":
+            d = self.__dict__
+            old_facing = d.get("facing")
+            object.__setattr__(self, name, value)
+            m = d.get("_match")
+            if m is not None and "id" in d and old_facing is not None \
+                    and old_facing != value:
+                # #446: the cone auras pointing from it turn with it.
+                m._unit_turned(d["id"])
             return
         object.__setattr__(self, name, value)
         if name == "status":
@@ -16624,7 +16687,9 @@ ZONE_STATUS_AURA_KEY = "status_aura"
 
 
 def status_aura_spec(raw: Any) -> Optional[Dict[str, Any]]:
-    """A usable aura field ({definition, radius, metric}), else None."""
+    """A usable aura field ({definition, radius, metric, los, shape, arc,
+    toward}), else None. `los` a line kind (#107, read when the aura is
+    drawn), `shape` burst / cone with its arc and side (#446)."""
     if not isinstance(raw, dict):
         return None
     d = raw.get("definition")
@@ -16636,7 +16701,16 @@ def status_aura_spec(raw: Any) -> Optional[Dict[str, Any]]:
     metric = raw.get("metric", "square_radius")
     if metric not in AURA_METRICS:
         return None
-    return {"definition": d, "radius": r, "metric": metric}
+    los = raw.get("los")
+    try:
+        if parse_los_spec(los) is None:
+            los = None
+        shape, arc, toward = checked_aura_shape(
+            raw.get("shape"), raw.get("arc"), raw.get("toward"))
+    except VTTError:
+        return None
+    return {"definition": d, "radius": r, "metric": metric, "los": los,
+            "shape": shape, "arc": arc, "toward": toward}
 
 
 def line_span(x1: int, y1: int, x2: int, y2: int, width: int, height: int
@@ -17627,6 +17701,10 @@ class Map:
             out["anchor"] = z["anchor"]
             out["anchor_radius"] = int(z.get("anchor_radius", 0) or 0)
             out["anchor_metric"] = str(z.get("anchor_metric", "square_radius"))
+            for key in ("anchor_los", "anchor_shape", "anchor_arc",
+                        "anchor_toward"):
+                if z.get(key) not in (None, False, ""):
+                    out[key] = z[key]
         return out
 
     def _zone_from_dict(self, zdef: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -17689,6 +17767,25 @@ class Map:
                 z["anchor_radius"] = 0
             metric = str(zdef.get("anchor_metric", "square_radius"))
             z["anchor_metric"] = metric if metric in AURA_METRICS else "square_radius"
+            # #479 / #446: a line kind and a cone shape (a value this
+            # build can't read is dropped: the aura draws as a burst /
+            # without its line check).
+            los = zdef.get("anchor_los")
+            try:
+                if parse_los_spec(los) is not None:
+                    z["anchor_los"] = los
+            except VTTError:
+                pass
+            try:
+                shape, arc, toward = checked_aura_shape(
+                    zdef.get("anchor_shape"), zdef.get("anchor_arc"),
+                    zdef.get("anchor_toward"))
+            except VTTError:
+                shape = "burst"
+            if shape == "cone":
+                z["anchor_shape"] = "cone"
+                z["anchor_arc"] = arc
+                z["anchor_toward"] = toward
         return z
 
     def has_zone(self, name: str) -> bool:
@@ -19008,6 +19105,10 @@ class Match:
     # L83: where the next lifetime countdown starts reading formulas past
     # lifetime_formula_checks (saved, undone, as watcher_cursor).
     lifetime_cursor: int = 0
+    # #479: where the next redraw of the auras that stop at walls starts
+    # (past the owner limit aura_line_checks the rest wait for the next
+    # command and go first then).
+    aura_cursor: int = 0
 
     # Coordinate rulers: None = the map_coords rule, else this match's
     # override (`!map coords on|off|clear`). Serialized.
@@ -19446,6 +19547,43 @@ class Match:
             self._grant_dirty = True
         return log
 
+    @staticmethod
+    def _aura_spec_fields(spec: Dict[str, Any]) -> Dict[str, Any]:
+        """A status aura spec (status_aura_spec) as the zone fields an
+        aura made from it holds."""
+        out: Dict[str, Any] = {"anchor_radius": spec["radius"],
+                               "anchor_metric": spec["metric"]}
+        if spec.get("los") not in (None, False, ""):
+            out["anchor_los"] = spec["los"]
+        if spec.get("shape") == "cone":
+            out.update(anchor_shape="cone", anchor_arc=spec["arc"],
+                       anchor_toward=spec["toward"])
+        return out
+
+    @staticmethod
+    def _aura_binding(z: Dict[str, Any]) -> Tuple[Any, ...]:
+        """An aura's binding fields, for comparing two of them."""
+        return tuple(z.get(k) for k in AURA_FIELDS)
+
+    def _anchor_status_aura(self, zn: str, eid: str, spec: Dict[str, Any],
+                            mp: "Map", warn: bool) -> None:
+        """Anchor status aura zone `zn` to `eid` as `spec` says. A line
+        kind this match can't read (a line_kinds entry gone, a `when:`
+        formula naming a function it lacks) draws the aura without its
+        line check, with a warning once per command."""
+        try:
+            self.anchor_zone(zn, eid, spec["radius"], spec["metric"], mp,
+                             los=spec.get("los"), shape=spec.get("shape"),
+                             arc=spec.get("arc"), toward=spec.get("toward"))
+        except VTTError as ex:
+            if warn and warn_once(("aura_los", self.id, zn)):
+                self.surface_log(self.tag_lines(self.unit_tag(eid), [
+                    f"⚠️ aura `{zn}` of `{eid}`: {str(ex).rstrip('.')}. It "
+                    f"is drawn without its line check."]))
+            self.anchor_zone(zn, eid, spec["radius"], spec["metric"], mp,
+                             shape=spec.get("shape"), arc=spec.get("arc"),
+                             toward=spec.get("toward"))
+
     def _aura_zone_sig(self) -> Tuple[Any, ...]:
         out = []
         for mp in self.maps.values():
@@ -19500,19 +19638,17 @@ class Match:
                     z[ZONE_STATUS_AURA_KEY] = {"unit": e.id, "status": sname}
                     z[ZONE_OWNER_KEY] = e.id
                     mp.zone_changed(zn)
-                    self.anchor_zone(zn, e.id, spec["radius"],
-                                     spec["metric"], mp)
+                    self._anchor_status_aura(zn, e.id, spec, mp, warn)
                     inst[STATUS_AURA_KEY] = zn
                     e.mark_changed()
                     live[zn] = (mp, z)
                 else:
                     z = entry[1]
-                    if (z.get("anchor") != e.id
-                            or z.get("anchor_radius") != spec["radius"]
-                            or z.get("anchor_metric") != spec["metric"]):
+                    if self._aura_binding(z) != self._aura_binding(
+                            {"anchor": e.id, **self._aura_spec_fields(spec)}):
                         # A level whose entry changes the radius re-stamps.
-                        self.anchor_zone(zn, e.id, spec["radius"],
-                                         spec["metric"], entry[0])
+                        self._anchor_status_aura(zn, e.id, spec, entry[0],
+                                                 warn)
                 claimed.add(zn)
         for zn, (mp, _z) in live.items():
             if zn not in claimed and zn in mp.zones:
@@ -23170,20 +23306,26 @@ class Match:
             return max(dx, dy) + min(dx, dy) // 2 <= radius
         return max(dx, dy) <= radius   # square_radius (Chebyshev)
 
-    def _stamp_anchored_zone(self, name: str, mp: "Map") -> None:
+    def _stamp_anchored_zone(self, name: str, mp: "Map",
+                             lines: Optional[List[int]] = None) -> bool:
         """Recompute an anchored zone's cells (zone `name` on map `mp`) from
-        its anchor entity's current footprint + radius. No-op for a
-        non-anchored zone, or one whose anchor entity is gone or on another
-        map (the anchor-loss path handles that)."""
+        its anchor entity's current body: a burst of `anchor_radius` around
+        every body cell, or a cone (#446) from the body's edge toward
+        `anchor_toward` of its facing, `anchor_arc` wide, reaching the
+        radius; then, with `anchor_los` (#479), only the cells a line of
+        that kind reaches from the body. No-op for a non-anchored zone, or
+        one whose anchor entity is gone or on another map (the anchor-loss
+        path handles that). `lines` counts the lines walked. Returns
+        whether the cells changed."""
         z = mp.zones.get(name)
         if not isinstance(z, dict):
-            return
+            return False
         eid = z.get("anchor")
         if not eid:
-            return
+            return False
         e = self.entities.get(eid)
         if e is None or not e.is_alive or e.map != mp.name:
-            return
+            return False
         r = max(0, int(z.get("anchor_radius", 0) or 0))
         metric = str(z.get("anchor_metric", "square_radius"))
         new: Set[Tuple[int, int]] = set()
@@ -23195,15 +23337,169 @@ class Match:
                 and body.part_of not in seen:
             body = self.entities[body.part_of]
             seen.add(body.id)
-        for (fx, fy) in self.entity_cells(body):
-            for yy in range(max(1, fy - r), min(mp.grid_height, fy + r) + 1):
-                for xx in range(max(1, fx - r), min(mp.grid_width, fx + r) + 1):
-                    if (xx, yy) in new or (xx, yy) in mp.voids:
-                        continue
-                    if self._within_radius(fx, fy, xx, yy, r, metric):
-                        new.add((xx, yy))
+        body_cells = [(int(c[0]), int(c[1])) for c in self.entity_cells(body)]
+        if z.get("anchor_shape") == "cone":
+            new = self._aura_cone_cells(body, body_cells, r, metric,
+                                        z.get("anchor_arc"),
+                                        z.get("anchor_toward"), mp)
+        else:
+            for (fx, fy) in body_cells:
+                for yy in range(max(1, fy - r),
+                                min(mp.grid_height, fy + r) + 1):
+                    for xx in range(max(1, fx - r),
+                                    min(mp.grid_width, fx + r) + 1):
+                        if (xx, yy) in new or (xx, yy) in mp.voids:
+                            continue
+                        if self._within_radius(fx, fy, xx, yy, r, metric):
+                            new.add((xx, yy))
+        if z.get("anchor_los") not in (None, False, "") and new:
+            new = self._aura_los_cells(name, z["anchor_los"], eid, new,
+                                       body_cells, mp, lines)
+        if z.get("cells") == new:
+            return False
         z["cells"] = new
         mp.zone_touch(name)
+        return True
+
+    def _aura_cone_cells(self, body: "Entity",
+                         body_cells: List[Tuple[int, int]], r: int,
+                         metric: str, arc: Any, toward: Any, mp: "Map"
+                         ) -> Set[Tuple[int, int]]:
+        """#446: a cone aura's cells: from where the centreline leaves the
+        body's box (cone_edge_origin), toward `toward` of the facing of the
+        unit the body turns with (a region part's body), `arc` degrees wide
+        with a round end `r` away by `metric`. The body itself is left
+        out."""
+        from formula import _cells_in_cone, _DIRECTION_ANGLES
+        if not body_cells:
+            return set()
+        face, seen = body, {body.id}
+        while face.is_region_part and face.part_of in self.entities \
+                and face.part_of not in seen:
+            face = self.entities[face.part_of]
+            seen.add(face.id)
+        try:
+            _s, arc, toward = checked_aura_shape("cone", arc, toward)
+        except VTTError:
+            arc, toward = AURA_ARC_DEFAULT, "front"
+        center = (_DIRECTION_ANGLES.get(face.facing, 0.0)
+                  + AURA_TOWARD[toward]) % 360.0
+        xs = [c[0] for c in body_cells]
+        ys = [c[1] for c in body_cells]
+        rect = (min(xs), min(ys), max(xs) - min(xs) + 1,
+                max(ys) - min(ys) + 1)
+        got = _cells_in_cone(rect[0], rect[1], center, r,
+                             half_angle=float(arc) / 2.0, end="round",
+                             origin="edge", metric=metric,
+                             limit=mp.grid_width * mp.grid_height + 1,
+                             bounds=(mp.grid_width, mp.grid_height),
+                             body=set(body_cells), body_rect=rect)
+        return {(int(c[0]), int(c[1])) for c in got
+                if mp.in_bounds(int(c[0]), int(c[1]))}
+
+    def _aura_los_cells(self, name: str, spec: Any, eid: str,
+                        cells: Set[Tuple[int, int]],
+                        body_cells: List[Tuple[int, int]], mp: "Map",
+                        lines: Optional[List[int]]
+                        ) -> Set[Tuple[int, int]]:
+        """#479: the cells of aura `name` a line of kind `spec` reaches
+        from its unit's body (any body cell is enough; the cell that stops
+        a line is reached). A line kind that can't be read (a line_kinds
+        entry gone, a `when:` formula failing, sight_check_limit) leaves
+        every cell, with a warning once per command."""
+        try:
+            blocks = self.line_blocker(spec, eid, mp)
+            if blocks is None:
+                return cells
+            origin = body_cells[0] if body_cells else min(cells)
+            kept = self.los_keep(sorted(cells), origin, blocks, mp,
+                                 body=body_cells,
+                                 what=f"aura `{name}`'s anchor_los",
+                                 lines=lines)
+        except VTTError as ex:
+            if warn_once(("aura_los", self.id, name)):
+                self.surface_log(self.tag_lines(self.unit_tag(eid), [
+                    f"⚠️ aura `{name}` of `{eid}`: its line check failed "
+                    f"({str(ex).rstrip('.')}); it covers its whole shape "
+                    f"until that's fixed."]))
+            return cells
+        return {(int(c[0]), int(c[1])) for c in kept}
+
+    def _turn_followers(self, eid: str) -> Set[str]:
+        """`eid` and the glued and region parts whose auras turn with it
+        (a glued part's aura rings the body it sits on, a region part's
+        region turns with its body)."""
+        out, todo = {eid}, [eid]
+        while todo:
+            cur = todo.pop()
+            for p in self.entity_parts(cur):
+                if (p.is_glued_part or p.is_region_part) \
+                        and p.id not in out:
+                    out.add(p.id)
+                    todo.append(p.id)
+        return out
+
+    def _unit_turned(self, eid: str) -> None:
+        """#446: a unit whose facing changed redraws the cone auras that
+        point from it (its own, and its glued and region parts')."""
+        maps = getattr(self, "maps", None)
+        if not maps or eid not in self.entities:
+            return
+        ids: Optional[Set[str]] = None
+        for mp in list(maps.values()):
+            for name in [n for n, z in mp.zones.items()
+                         if isinstance(z, dict)
+                         and z.get("anchor_shape") == "cone"
+                         and z.get("anchor")]:
+                if ids is None:
+                    ids = self._turn_followers(eid)
+                if mp.zones[name].get("anchor") in ids:
+                    self._stamp_anchored_zone(name, mp)
+
+    def los_auras(self) -> List[Tuple["Map", str]]:
+        """(map, zone name) of every aura holding anchor_los (#479), maps
+        in order and names sorted."""
+        out = []
+        for mp in self.maps.values():
+            for name in sorted(mp.zones):
+                z = mp.zones[name]
+                if isinstance(z, dict) and z.get("anchor") \
+                        and z.get("anchor_los") not in (None, False, ""):
+                    out.append((mp, name))
+        return out
+
+    def redraw_los_auras(self) -> Tuple[List[str], bool]:
+        """#479: after a command that changed the match, redraw every aura
+        that stops at walls (a door closing, a wall placed, a tag set), up
+        to the owner limit aura_line_checks lines walked; the rest keep
+        their cells this time with a warning, and the next pass starts
+        with them (`aura_cursor`). Quiet: no enter / exit hooks. Returns
+        (warning lines, whether any aura's cells changed)."""
+        auras = self.los_auras()
+        limit = owner_limit("aura_line_checks")
+        if not auras or limit <= 0:
+            return [], False
+        k = self.aura_cursor % len(auras)
+        auras = auras[k:] + auras[:k]
+        lines = [0]
+        done = 0
+        changed = False
+        for mp, name in auras:
+            if lines[0] >= limit:
+                break
+            done += 1
+            if name in mp.zones and self._stamp_anchored_zone(name, mp,
+                                                              lines):
+                changed = True
+        self.aura_cursor = (k + done) % len(auras)
+        if done < len(auras):
+            left = len(auras) - done
+            return ([f"⚠️ {left} aura{'s' if left != 1 else ''} that stop "
+                     f"at walls kept {'their' if left != 1 else 'its'} "
+                     f"cells this time: redrawing them would pass the "
+                     f"owner limit aura_line_checks ({limit} lines). The "
+                     f"next command redraws them first."], changed)
+        return [], changed
 
     def _body_reshaped(self, e: "Entity", path: str) -> None:
         """After a write or delete of `e`'s footprint var: re-stamp the
@@ -26245,9 +26541,8 @@ class Match:
                          if isinstance(z, dict) and z.get("anchor") == eid]:
                 z = mp.zones[name]
                 if mode == "freeze":
-                    z.pop("anchor", None)
-                    z.pop("anchor_radius", None)
-                    z.pop("anchor_metric", None)
+                    for key in AURA_FIELDS:
+                        z.pop(key, None)
                 elif mode == "suspend":
                     # Inert but still bound: empty cells (no render/hooks/
                     # membership) while the anchor is dead; _restamp
@@ -26348,14 +26643,41 @@ class Match:
         anchor is harmless."""
         self._restamp_anchors_for(eid)
 
+    def checked_aura_los(self, raw: Any) -> Any:
+        """An aura's line kind (#479) as stored: None for none, True for
+        sight, else the spec's text. VTTError for text that isn't a line
+        kind, a line_kinds name this match lacks, or a `when:` formula
+        that doesn't compile here."""
+        p = self.line_kind_spec(raw)
+        if p is None:
+            return None
+        if raw is True or str(raw).strip().lower() in LOS_SIGHT_WORDS:
+            return True
+        text = str(raw).strip()
+        own = parse_los_spec(text)
+        if own is not None and own[0] == "when":
+            import formula as _f
+            try:
+                _f.validate_formula(own[1], mode="eval",
+                                    known_funcs=frozenset(
+                                        self.formula_functions))
+            except _f.FormulaError as ex:
+                raise VTTError(f"los=when: {ex}")
+        return text
+
     def anchor_zone(self, name: str, eid: str, radius: int = 0,
                     metric: str = "square_radius",
-                    mp: Optional["Map"] = None) -> int:
+                    mp: Optional["Map"] = None, *, los: Any = None,
+                    shape: Any = None, arc: Any = None,
+                    toward: Any = None) -> int:
         """Bind zone `name` (on map `mp`, None = the only map) to entity
         `eid` as an aura of `radius`, then stamp its cells immediately.
-        Returns the resulting cell count. Raises NotFound for an unknown
-        zone or entity, VTTError on a bad radius/metric or a unit on another
-        map. Re-anchoring an already-anchored zone just rebinds."""
+        `shape` cone (#446) points `toward` a side of the unit, `arc`
+        degrees wide; `los` (#479) a line kind its cells must be reached
+        by. Returns the resulting cell count. Raises NotFound for an
+        unknown zone or entity, VTTError on a bad radius / metric / shape /
+        line kind or a unit on another map. Re-anchoring an anchored zone
+        rebinds it with these settings."""
         mp = mp or self._zone_owner(name)
         z = mp._require_zone(name)
         if eid not in self.entities:
@@ -26370,10 +26692,20 @@ class Match:
             raise VTTError(
                 f"anchor: unknown metric '{metric}'. Use one of: "
                 f"{', '.join(AURA_METRICS)}.")
+        shape, arc, toward = checked_aura_shape(shape, arc, toward)
+        los = self.checked_aura_los(los)
         before = self.zone_cover_before(name, mp)
+        for key in AURA_FIELDS:
+            z.pop(key, None)
         z["anchor"] = eid
         z["anchor_radius"] = radius
         z["anchor_metric"] = metric
+        if los is not None:
+            z["anchor_los"] = los
+        if shape == "cone":
+            z["anchor_shape"] = "cone"
+            z["anchor_arc"] = arc
+            z["anchor_toward"] = toward
         mp.zone_changed(name)
         self._stamp_anchored_zone(name, mp)
         # An aura made (or a zone made one) appears over the units it now
@@ -26388,9 +26720,8 @@ class Match:
         mp = mp or self._zone_owner(name)
         z = mp._require_zone(name)
         was = bool(z.get("anchor"))
-        z.pop("anchor", None)
-        z.pop("anchor_radius", None)
-        z.pop("anchor_metric", None)
+        for key in AURA_FIELDS:
+            z.pop(key, None)
         mp.zone_changed(name)
         return was
 
@@ -26983,7 +27314,8 @@ class Match:
                  blocks: Callable[[int, int], bool], mp: "Map",
                  body: Optional[Iterable[Tuple[int, int]]] = None,
                  cell_of: Optional[Callable[[Any], Tuple[int, int]]] = None,
-                 what: str = "los=") -> List[Any]:
+                 what: str = "los=",
+                 lines: Optional[List[int]] = None) -> List[Any]:
         """#107: the items of an area (cells, or anything `cell_of` reads a
         cell from) a line reaches through `blocks`: from each cell of
         `body` (a caster's body on the map: any one is enough), else from
@@ -26999,6 +27331,8 @@ class Match:
         half = not (float(ox).is_integer() and float(oy).is_integer())
 
         def charge(c: Tuple[int, int], fx: float, fy: float) -> None:
+            if lines is not None:
+                lines[0] += 1
             steps[0] += int(max(abs(c[0] - fx), abs(c[1] - fy))) + 1
             if steps[0] > limit:
                 raise VTTError(
@@ -41416,6 +41750,7 @@ class Match:
             "watcher_state": copy.deepcopy(self.watcher_state),
             "watcher_cursor": self.watcher_cursor,
             "lifetime_cursor": self.lifetime_cursor,
+            "aura_cursor": self.aura_cursor,
             "outcome": copy.deepcopy(self.outcome),
             "team_data": copy.deepcopy(self.team_data),
             "team_passives": {
@@ -41757,6 +42092,9 @@ class Match:
         lc = d.get("lifetime_cursor", 0)
         m.lifetime_cursor = (lc if isinstance(lc, int)
                              and not isinstance(lc, bool) and lc >= 0 else 0)
+        ac = d.get("aura_cursor", 0)
+        m.aura_cursor = (ac if isinstance(ac, int)
+                         and not isinstance(ac, bool) and ac >= 0 else 0)
         wc = d.get("watcher_cursor", 0)
         m.watcher_cursor = (wc if isinstance(wc, int)
                             and not isinstance(wc, bool) and wc >= 0 else 0)
