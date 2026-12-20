@@ -31,17 +31,23 @@ vertical axis:
 
 ## 1. Settled (user calls)
 
-- **Optional.** A system rule switches it on (`height_mode`, off by
-  default; name open, Q1). Most of the user's systems don't need the
-  precision; with it off everything works as today and the height vars are
-  ordinary vars.
+- **Optional** (Q1). A system rule `height_mode`, off by default, switches
+  it on. Most of the user's systems don't need the precision; with it off
+  everything works as today and the height vars are ordinary vars.
 - **Continuous heights over the square grid.** Heights are plain numbers:
   analogue positions and box (or sphere) hitboxes, with no z grid of
   cells. The square grid stays fundamental (CLAUDE.md §1): a cell becomes
   a column.
-- **Metric by default.** A rule gives the length of a cell's side, default
-  1 metre (Q2). Feet are an option for porting a system that uses them
-  (D&D: 5 ft cells), never a default.
+- **Metric by default** (Q2). `cell_size` (default 1) and `length_unit`
+  (default `m`) give the length of a cell's side and its name. Feet are an
+  option for porting a system that uses them (D&D: 5 ft cells), never a
+  default.
+- **Absolute and relative height are both kept** (Q3). An absolute height
+  matters by itself: a plane flying level over a hill must not be bumped
+  up and down, and a rifleman in a valley and one on a mountain top differ
+  though both stand on the ground. So a unit has an absolute `z` and an
+  `altitude` above the floor under it, two separate values; how they are
+  kept is Q3a-Q3g.
 - **Sight lines never stop at units.** CLAUDE.md §8 rejects a
   `block_entities` flag on sight lines; a GM composes body blocking.
   Projectile rays are a separate question (Q9).
@@ -62,13 +68,13 @@ vertical axis:
 
 ## 3. Open questions
 
-Each has a recommendation; none is agreed.
+Each has a recommendation; agreed ones say so.
 
 ### The model
 
 1. **Switch.** A system rule `height_mode`, off by default. Later PRs add
-   their own rules where systems differ. Rec: yes.
-2. **Lengths.** Two system rules that work without `height_mode` too:
+   their own rules where systems differ. Agreed.
+2. **Lengths.** Agreed, with 2a-2c. Two system rules that work without `height_mode` too:
    `cell_size` (default 1, the length of a cell's side) and `length_unit`
    (default `m`, the name printed in replies, "3.5 m"). A D&D port sets
    `cell_size 5`, `length_unit ft`. Rec: yes.
@@ -81,16 +87,49 @@ Each has a recommendation; none is agreed.
    - 2c. `!dist` prints the length beside the cell count ("4 cells, 4 m";
      "4 cells, 20 ft" in a D&D port); formulas keep plain numbers. Rec:
      yes.
-3. **A unit's vertical position.**
-   - (a) An `altitude` var: height above the floor under the unit, 0 (the
-     default) on the ground. A walker crossing a hill stays at 0; a flyer
-     at altitude 4 stays 4 above the terrain. Absolute height = floor +
-     altitude.
-   - (b) An absolute `z` var the engine updates as grounded units walk.
-
-   Rec (a): nothing has to be kept in sync, and flying is an altitude above
-   0. The var names go through `VAR_NAME_RULES` like the other engine
-   vars.
+3. **A unit's vertical position.** Agreed (user): two values, an absolute
+   `z` (the bottom of the body; its top is z + body height) and an
+   `altitude` above the floor under it. A single altitude var would bump a
+   plane flying level over a hill and make a rifleman in a valley and one
+   on a mountain top both "altitude 0". Open:
+   - 3a. **Which is stored.** Rec: `z` is stored, as a position beside x
+     and y (read `entity[u].z`, saved with the unit, stripped from
+     templates as x / y are). `altitude` is derived: z minus the floor
+     under the body, written by the engine into a var named by an
+     `altitude_var` rule after every move or terrain change, as
+     `size_total` is kept, so var hooks, `!find altitude>0` and the
+     placeholders read it and the two never disagree. High-ground checks
+     compare z. The alternatives: storing both (they drift), or storing
+     altitude and deriving z (the engine then rewrites altitude on every
+     level flight: the same work turned around).
+   - 3b. **The floor under a multi-tile body:** the highest elevation among
+     its footprint cells (a tank half over a ledge rests on the ledge).
+     Rec: yes.
+   - 3c. **Who follows the terrain.** A unit on the floor (altitude 0)
+     walks with z following the floor (step heights and falls, Q16); a
+     unit above it keeps z, so the plane flies level and its altitude
+     shrinks over the hill; a step where the floor would rise above its z
+     blocks as a wall does (a walk or teleport refused, a push stopping
+     before it). A unit's `__terrain_follow` (true) keeps its altitude
+     instead (a helicopter hugging the ground). Rec: yes.
+   - 3d. **Changing height.** A direct write of `altitude` is refused (a
+     derived var), naming `set_z(eid, z)` / `set_altitude(eid, a)`: a
+     vertical move through the move path (on_entity_moved, move_kind
+     `vertical`), refused into terrain or another body (Q15). Commands:
+     `!ent tp <id> <x> <y> [z=<n> | altitude=<n>]` (the unit's own cell
+     lifts it in place). Rec: yes.
+   - 3e. **Arrivals.** Spawns, revives and teleports without a height land
+     at floor + the unit's altitude, so a template of a flyer (it keeps
+     altitude, z is stripped) spawns at its altitude anywhere. Rec: yes.
+   - 3f. **Gravity.** The engine knows no flight: a unit raised above the
+     floor stays there until something lowers it, and `on_fall` fires only
+     when a unit on the floor steps down past its step height. A non-flyer
+     knocked into the air falls by a GM passive. Rec: yes (a rule later if
+     every system composes the same passive).
+   - 3g. **Terrain edited under a unit.** A unit on the floor moves with it
+     (a rise lifts it, a drop past its step height fires `on_fall`); a unit
+     above keeps z, and one the new floor reaches is set on top of it
+     (altitude 0). Rec: yes.
 4. **Body height.** A `body_height` var, else the rule
    `default_body_height`. A multi-tile unit is one box: its footprint
    times its height. Rec: yes.
