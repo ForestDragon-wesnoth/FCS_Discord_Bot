@@ -4505,7 +4505,7 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
         "_status_event_depth", "_status_event_warned",
         "_damage_hook_depth", "_damage_hook_warned",
         "_grant_syncing", "_grant_dirty", "_grant_changes",
-        "_supp_judging", "_supp_dirty",
+        "_supp_judging", "_supp_dirty", "_team_syncing", "_team_dirty",
         "_held_passive_cache",
         "_grant_warned",
         "_action_depth", "_runtime_buffer",

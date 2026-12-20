@@ -4409,6 +4409,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # NOT silently flip is_hostile-keyed formulas (which often gate
     # heal/buff decisions on team identity, not target legality).
     "is_same_team", "is_hostile", "is_part_of_team", "is_attackable",
+    "home_team",
     # Spatial-query helpers. Both scan match.entities relative to a
     # reference entity, exclude the reference itself, consider only
     # ALIVE entities (matching occupancy/turn-order conventions), and
@@ -4926,6 +4927,7 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "corner_blocked", "has_los_corners",
     "exists", "is_alive", "cell_behind",
     "last_damage", "last_healing", "status_source", "status_held_by",
+    "home_team",
     "is_void", "void_cells", "zone_can_move",
     "status_active",
     "status_layers",
@@ -8099,6 +8101,31 @@ class FormulaEngine:
             # fire-off attack.
             return not _is_same_team(a_token, b_token)
 
+        def _home_team(eid_t: Any) -> Optional[str]:
+            """home_team(eid): the unit's own team (#344), the one it returns
+            to when the statuses changing its team (a charm, a possession)
+            end; its team when it holds none. A body part's is its body's,
+            a corpse's the one it died with. None for no team."""
+            from logic import HOME_TEAM_KEY as _HK, team_text as _tt
+            eid = _eid(eid_t)
+            e = match.entities.get(eid)
+            if e is not None:
+                return match.home_team(e)
+            found = match.find_corpse(eid)
+            if found is None:
+                raise FormulaError(f"home_team: unknown entity id '{eid}'.")
+            ent = found[2].get("entity") if isinstance(found[2], dict) \
+                else None
+            cv = ent.get("vars") if isinstance(ent, dict) else None
+            if not isinstance(cv, dict):
+                return None
+            vn = ent.get("var_names") if isinstance(
+                ent.get("var_names"), dict) else {}
+            tv = str(vn.get("team_var") or match.rules.get("team_var",
+                                                           "team"))
+            v = _tt(cv[_HK] if _HK in cv else cv.get(tv))
+            return None if v in (None, "") else str(v)
+
         def _is_part_of_team(a_token: Any, team: Any) -> bool:
             """is_part_of_team(eid, team): whether the unit's team (its body's,
             for a part) is `team`."""
@@ -8137,6 +8164,7 @@ class FormulaEngine:
             return _is_hostile(a_token, b_token)
 
         ns["is_same_team"]   = _is_same_team
+        ns["home_team"]      = _home_team
         ns["is_hostile"]     = _is_hostile
         ns["is_part_of_team"] = _is_part_of_team
         ns["is_attackable"]  = _is_attackable

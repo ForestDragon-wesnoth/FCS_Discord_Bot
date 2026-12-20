@@ -1888,7 +1888,13 @@ def _spawn_each(m: Match, mp: Map, pf: Dict[str, Any],
                 vars_.pop("__follows", None)
         Match._shift_snake_path_vars(vars_, x, y)
         if team is not None:
-            vars_[_var_name(d, pf, m, "team_var")] = str(team)
+            # A direct team write (#344): a unit arriving with team
+            # statuses takes it as its home team too.
+            st = d.get("status") if isinstance(d.get("status"), dict) else {}
+            note = m.spawn_team_write(d["id"], vars_, st, str(team),
+                                      _var_name(d, pf, m, "team_var"))
+            if note:
+                log.append(note)
         ne = Entity.from_dict(d)
         ne.map = None
         token = logic.PLACEMENT_IGNORE.set((vehicle,) if vehicle else ())

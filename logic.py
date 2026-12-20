@@ -233,7 +233,7 @@ STATUS_LINES_SKIP: "contextvars.ContextVar[frozenset]" = (
 # hook read as `removed_by`.
 STATUS_REMOVAL_CAUSES = ("expired", "dispel", "transfer", "removes",
                          "zone", "transform", "damage", "source",
-                         "removed")
+                         "team", "death", "removed")
 # Statuses that break on damage (#235, #25): a status (instance key, else
 # its definition at its level) with `removed_on_damage` true goes when its
 # bearer takes damage (removed_by `damage`); one with `break_at_damage: N`
@@ -250,6 +250,33 @@ STATUS_SOURCE_KEY = "__source"
 # a definition / instance / level-entry field, else the
 # status_default_if_source_lost rule.
 STATUS_SOURCE_LOST_MODES = ("keep", "remove")
+# Statuses that change their bearer's team while held (#344): a status
+# field (instance key, definition, level entry) naming the team, or
+# TEAM_SOURCE_WORD for the applier's team when the status lands (stored in
+# the instance as STATUS_SOURCE_TEAM_KEY). The unit's own allegiance waits
+# in HOME_TEAM_KEY while it holds any; the team var holds the effective
+# team: the held, unsuppressed team status with the highest
+# TEAM_PRIORITY_FIELD, ties by the latest application
+# (STATUS_TEAM_STAMP_KEY, a number counting up per unit). TEAM_LABEL_FIELD
+# names the effect in the team line ("charmed"); TEAM_WRITE_FIELD (else
+# the team_write_while_status rule) says what a direct write of the team
+# does to it: keep (it keeps deciding; the write sets the home team) or
+# remove (it goes, removed_by `team`).
+TEAM_WHILE_FIELD = "team_while"
+TEAM_SOURCE_WORD = "@source"
+TEAM_PRIORITY_FIELD = "team_priority"
+TEAM_LABEL_FIELD = "team_label"
+TEAM_LABEL_MAX = 60
+TEAM_WRITE_FIELD = "on_team_write"
+TEAM_WRITE_MODES = ("keep", "remove")
+HOME_TEAM_KEY = "__home_team"
+STATUS_TEAM_STAMP_KEY = "__team_at"
+STATUS_SOURCE_TEAM_KEY = "__source_team"
+# A status that ends at its bearer's death: a status field, else the
+# status_default_on_death rule; removed after the on_death passives,
+# before the corpse is made (removed_by `death`).
+STATUS_DEATH_FIELD = "on_death"
+STATUS_DEATH_MODES = ("keep", "remove")
 # Ticks on the applier's clock (#310): a definition's tick_when.
 SOURCE_TICK_WHENS = ("source_turn_start", "source_turn_end")
 # Every tick_when (and duration_when, #233) a status can name.
@@ -1422,6 +1449,11 @@ SIZE_SYNC_PASSES = 8
 SIZE_WARN_NAMES = 10
 SIZE_DERIVING: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
     "vtt_size_deriving", default=False)
+# Set while the engine writes a unit's team var from its team statuses or a
+# body part's from its body (#344): that write isn't a direct write (which
+# sets the home team and is refused on a body part).
+TEAM_DERIVING: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_team_deriving", default=False)
 
 
 # Template hooks (W22): the route a partial template's marker lands on a
@@ -1491,7 +1523,8 @@ def _outside_derivation():
     tracked, S17) and PLACEMENT_IGNORE (a stamped rider's spawn hooks can't
     place a unit on its vehicle's cell, S17)."""
     if not (SIZE_DERIVING.get() or TEMPLATE_TRACK_OFF.get()
-            or PLACEMENT_IGNORE.get() or TEMPLATE_ROUTE.get() is not None):
+            or PLACEMENT_IGNORE.get() or TEMPLATE_ROUTE.get() is not None
+            or TEAM_DERIVING.get()):
         yield
         return
     t1 = SIZE_DERIVING.set(False)
@@ -1499,9 +1532,12 @@ def _outside_derivation():
     t3 = PLACEMENT_IGNORE.set(())
     # A hook's own template writes name their own route (W22).
     t4 = TEMPLATE_ROUTE.set(None)
+    # A hook's team write is a direct one (#344).
+    t5 = TEAM_DERIVING.set(False)
     try:
         yield
     finally:
+        TEAM_DERIVING.reset(t5)
         TEMPLATE_ROUTE.reset(t4)
         PLACEMENT_IGNORE.reset(t3)
         TEMPLATE_TRACK_OFF.reset(t2)
@@ -4204,6 +4240,57 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "back; a transform keeps the unit, so it loses nothing."
         ),
     },
+    "status_default_on_death": {
+        "default": "keep",
+        "schema": {"type": "enum", "choices": ["keep", "remove"]},
+        "desc": (
+            "What a status does when its bearer dies, for statuses without "
+            "their own `on_death` (`!status on_death <name> "
+            "<keep|remove>`; an instance key or a level entry sets it "
+            "too): 'keep' (default) leaves it on the corpse, so a revive "
+            "brings it back; 'remove' takes it off after the on_death "
+            "passives (which still read it) and before the corpse is "
+            "made, removed_by `death`: its on_removed hooks fire, its loss "
+            "line stays quiet (the death line follows). A charm set to "
+            "remove lets the corpse lie on its home team. A destroyed body "
+            "part keeps its statuses (a heal brings the limb back); the "
+            "statuses of a dying unit's parts follow this too."
+        ),
+    },
+    "team_write_while_status": {
+        "default": "keep",
+        "schema": {"type": "enum", "choices": ["keep", "remove"]},
+        "desc": (
+            "What a direct write of the team var (`!ent set_var u team "
+            "red`, `entity[u].team = 'red'`, a spawn's `set.team=`, a "
+            "prefab stamp's team=) does to a unit holding statuses that "
+            "change its team (#344, a status's `team_while`), for "
+            "statuses without their own `on_team_write`. The team var "
+            "holds the effective team: the team of the deciding team "
+            "status (highest team_priority, then the latest application), "
+            "else the unit's home team, which a direct write always sets. "
+            "'keep' (default): the statuses stay and keep deciding the "
+            "team, with a ⚠️ naming the one that does; remove it to "
+            "change the team now. 'remove': the write removes them "
+            "(removed_by `team`), so the written team holds at once. "
+            "Without team statuses a write simply sets the team."
+        ),
+    },
+    "team_status_line_format": {
+        "default": ("{team} ({label}; will return to {returns_to} if the "
+                    "effect expires)"),
+        "schema": {"type": "str"},
+        "desc": (
+            "How a unit's team shows while a team status decides it "
+            "(#344): `!ent info`'s Team line and the `{team_status}` "
+            "placeholder (which is `{team}` otherwise). Placeholders: "
+            "{team} (the effective team), {home_team}, {returns_to} "
+            "(`team <home>`, or `no team`), {label} (the status's "
+            "team_label, else its name: charmed, possessed, bribed), "
+            "{status} (its name), {duration_text}. A view that can't see "
+            "the deciding status reads the plain team."
+        ),
+    },
     "status_definition_mode": {
         "default": "warn",
         "schema": {"type": "enum", "choices": ["off", "warn", "refuse"]},
@@ -5118,7 +5205,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "**{name}** (`{id}`)\\n"
             "HP: {hp}/{max_hp}   Position: ({x},{y}){?map_shown?} on "
             "{map_shown}{/?} facing {facing}"
-            "{?team?}   Team: {team}{/?}\\n"
+            "{?team?}   Team: {team_status}{/?}\\n"
             "{?statuses?}Status: {statuses}\\n{/?}"
             "{?tags?}Tags: {tags_sourced}\\n{/?}"
             "{?passives_csv?}Passives: {passives_csv}\\n{/?}"
@@ -5187,7 +5274,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     "entity_description_vitals_format": {
         "default": (
             "HP: {hp}/{max_hp}   Position: ({x},{y}){?map_shown?} on "
-            "{map_shown}{/?} facing {facing}{?team?}   Team: {team}{/?}"
+            "{map_shown}{/?} facing {facing}{?team?}   Team: {team_status}{/?}"
         ),
         "schema": {"type": "str"},
         "desc": "The description's vitals section (entity_info_format's "
@@ -12525,7 +12612,7 @@ ENGINE_UNIT_VAR_KEYS: "frozenset[str]" = frozenset("__" + k for k in (
     "passive_sources", "passive_sources_add", "modifier_sources",
     "modifier_sources_add", "roster_show", "source", "layers",
     "zone_grant", "zone_linger", "zone_lingering", "zone_spec",
-    "delete_when_empty"))
+    "delete_when_empty", "home_team"))
 
 # The fields of an action record that hold formulas (#371 reads them).
 ACTION_FORMULA_KEYS: "frozenset[str]" = frozenset({
@@ -14944,6 +15031,9 @@ class Entity:
         # The auras its statuses carry (#439), before the spawn hooks.
         if self.status:
             grant_log = grant_log + match.sync_status_auras()
+        # Its team from its team statuses, a part's from its body (#344).
+        if self.status or HOME_TEAM_KEY in self.vars or self.is_part:
+            grant_log = grant_log + match.sync_unit_team(self)
         # The partials it arrives holding, before a spawn hook gives it
         # more (a hook's give reports its own, #7).
         arrived = {(p, n) for p, n, _c in template_marker_list(self.vars)}
@@ -15545,6 +15635,14 @@ class Entity:
             # A container whose marker was measured inside another
             # container (copied out of it) is re-measured on its own.
             value = self._match.rebase_written(value)
+        # #344: a direct write of the team var sets the home team of a
+        # unit holding team statuses (and is refused on a body part).
+        if (self._match is not None and path == self._team_var_name()
+                and not TEAM_DERIVING.get()
+                and self.id in self._match.entities):
+            handled = self._match.direct_team_write(self, value)
+            if handled is not None:
+                return handled
 
         # Snapshot whether this is the top-level entry into a write/event
         # chain. We only drain the warning buffer at top-level exit so
@@ -15819,6 +15917,9 @@ class Entity:
         # handles that. This is the single chokepoint for "did this
         # write kill the entity?" — it covers hp damage, status writes,
         # arbitrary GM conditions, and writes via formulas/actions.
+        if (self._match is not None and path == self._team_var_name()
+                and self.id in self._match.entities and not self.is_part):
+            combined.extend(self._match.sync_part_teams(self))
         if (is_top_level_write and self._match is not None
                 and self.id in self._match.entities):
             combined.extend(self._match.check_death(self.id))
@@ -15862,6 +15963,13 @@ class Entity:
         old = _path_resolve(self.vars, path)
         if old is _MISSING:
             raise NotFound(f"Variable '{path}' not found on entity '{self.id}'.")
+        # #344: deleting the team var is a direct write of no team.
+        if (self._match is not None and path == self._team_var_name()
+                and not TEAM_DERIVING.get()
+                and self.id in self._match.entities):
+            handled = self._match.direct_team_write(self, None)
+            if handled is not None:
+                return handled
         if self._match is not None and not SIZE_DERIVING.get():
             num_v, text_v, total_v = self._match.size_names()
             if path.split(".", 1)[0] in (text_v, total_v) \
@@ -15928,6 +16036,9 @@ class Entity:
         # a var can change the death condition's verdict: e.g. removing
         # a 'protected' status that gated death). Top-level only;
         # skipped during in-flight death processing.
+        if (self._match is not None and path == self._team_var_name()
+                and self.id in self._match.entities and not self.is_part):
+            log.extend(self._match.sync_part_teams(self))
         if (is_top_level_write and self._match is not None
                 and self.id in self._match.entities):
             log.extend(self._match.check_death(self.id))
@@ -16149,7 +16260,7 @@ _SEGMENT_LINK_VARS = ("__segment", "__follows", "__seg_path", "__seg_last")
 # parts, a destroyed part's latch. A save writes them always; a resync of a
 # unit's whole vars keeps them.
 _ENGINE_STATE_VARS = _SEGMENT_LINK_VARS + ("__part_located", "__part_region",
-                                           "__part_destroyed")
+                                           "__part_destroyed", "__home_team")
 
 def glyph_of(v: Any) -> Any:
     """A stored glyph as text: a digit 0-9 that `!ent set_var` / `!tile set`
@@ -18756,6 +18867,10 @@ class Match:
     # asked to judge again (None, a set of unit ids, or "all").
     _supp_judging: bool = field(default=False, repr=False)
     _supp_dirty: Any = field(default=None, repr=False)
+    # Units whose team a team-status sync (#344) is settling, and those a
+    # nested request asked to settle again.
+    _team_syncing: Set[str] = field(default_factory=set, repr=False)
+    _team_dirty: Set[str] = field(default_factory=set, repr=False)
     # Held passives (#411, #208) parsed once: (source, id, record fields)
     # -> Passive. Runtime only; a record's text is its key.
     _held_passive_cache: Dict[Any, Any] = field(default_factory=dict,
@@ -20720,7 +20835,41 @@ class Match:
         if status_aura_spec(self.status_field(
                 inst, sname, STATUS_AURA_FIELD)) is not None:
             out += self.sync_status_auras()
+        if e.id in self.entities and self.status_team_of(sname, inst)[0]:
+            out += self.sync_unit_team(e)
         return out
+
+    def _end_statuses_at_death(self, e: "Entity") -> List[str]:
+        """Remove from a dying `e` and its body parts the statuses whose
+        `on_death` (else the status_default_on_death rule) is `remove`:
+        removed_by `death`, their on_removed hooks firing, no loss line
+        (the death line follows). A charm going this way returns the unit
+        to its home team before the corpse is made. Returns the log."""
+        rule = self.rules.get("status_default_on_death", "keep")
+        log: List[str] = []
+        units = [e] + [p for p in self.entity_part_subtree(e.id)
+                       if p.id in self.entities]
+        for u in units:
+            for sname in list(u.status):
+                inst = u.status.get(sname)
+                if not isinstance(inst, dict) or ZONE_GRANT_KEY in inst:
+                    continue
+                mode = self.status_field(inst, sname, STATUS_DEATH_FIELD)
+                if mode not in STATUS_DEATH_MODES:
+                    mode = rule
+                if mode != "remove":
+                    continue
+                before = copy.deepcopy(inst)
+                del u.status[sname]
+                tok = STATUS_LINES_QUIET.set(True)
+                try:
+                    log += self._emit_status_diff(u.id, sname, before, None,
+                                                  removed_by="death")
+                finally:
+                    STATUS_LINES_QUIET.reset(tok)
+                if e.id not in self.entities:
+                    return log
+        return log
 
     def strip_zone_grants(self, e: "Entity") -> None:
         """Drop the statuses a zone holds on `e` without hooks (a dying
@@ -23154,6 +23303,8 @@ class Match:
         self._rebuild_turn_order()
         if self.sizes_on():
             self.surface_log(self.sync_body_size(p))
+        # It and its own parts take the body's team (#344).
+        self.surface_log(self.sync_part_team(p) + self.sync_part_teams(p))
         return p
 
     def detach_part(self, part_id: str) -> "Entity":
@@ -23195,6 +23346,10 @@ class Match:
                 self.surface_log(self.sync_body_size(old_root))
             if p.id in self.entities:
                 self.surface_log(self.sync_body_size(p))
+        # Free again, it keeps the team it had as its home team; team
+        # statuses it holds decide again (#344).
+        if p.id in self.entities:
+            self.surface_log(self.sync_unit_team(p))
         return p
 
     def locate_part(self, part_id: str, x: int, y: int) -> "Entity":
@@ -33878,6 +34033,12 @@ class Match:
                 before is not None
                 and (stack or self.status_stack_mode(name)) == "none"):
             e.status[name][STATUS_SOURCE_KEY] = source
+        # #344: a team status that landed is the newest; `@source` takes
+        # its source's team now.
+        if name in e.status and not (
+                before is not None
+                and (stack or self.status_stack_mode(name)) == "none"):
+            warns = warns + self._stamp_team_status(e, name, source)
         if name in e.status:
             # max_level / max_duration (#116) before the comparison, so a
             # capped application that changes nothing fires nothing.
@@ -34614,6 +34775,14 @@ class Match:
                 v, status_name, STATUS_AURA_FIELD)) is not None
                for v in (before, after)):
             log.extend(self.sync_status_auras())
+        # A status giving a team (#344) decides the team var with the
+        # change.
+        holder = self.entities.get(entity_id)
+        if holder is not None and (
+                HOME_TEAM_KEY in holder.vars
+                or any(isinstance(v, dict) and self.status_team_of(
+                    status_name, v)[0] for v in (before, after))):
+            log.extend(self.sync_unit_team(holder))
         # Death-check chokepoint for status mutations. Death conditions
         # can reference statuses (status_has / status_get) — without
         # this, adding a 'doomed' status wouldn't trigger the death
@@ -35389,7 +35558,18 @@ class Match:
                 self.formula_functions.keys())
             if bad:
                 raise VTTError(f"{who}: {bad}")
-            e._set_path(path, value)
+            if path == team_v:
+                # A direct team write (#344): the home team of a unit
+                # arriving with team statuses.
+                t = team_text(value)
+                if t is None:
+                    raise VTTError(f"{who}: a team is text or a number.")
+                note = self.spawn_team_write(
+                    e.id, e.vars, e.status, None if t == "" else t)
+                if note:
+                    self.surface_log([note])
+            else:
+                e._set_path(path, value)
             self.track_template_change(e, path, deleted=False)
 
     def _plan_carried_maps(self, form: Dict[str, Any], new_id: str,
@@ -37117,6 +37297,10 @@ class Match:
             log = self.fire_hook("on_death", target_ids=[entity_id],
                                  extras={"killer": killer,
                                          "death_cause": cause_src})
+            # Statuses that end at their bearer's death (on_death), after
+            # the on_death passives read them, before the corpse is made.
+            if entity_id in self.entities:
+                log += self._end_statuses_at_death(e)
             # Re-check entity still exists — a paranoid on_death passive
             # could have already removed the entity, in which case the
             # corpse/delete step has nothing to do.
@@ -39039,6 +39223,11 @@ class Match:
         # and initiative; a GM who wants a slow form sets it explicitly after.
         if old_team is not None:
             new_vars[team_var] = old_team
+        # The unit's own team (#344) is identity too; the swapped statuses
+        # settle the team var below.
+        new_vars.pop(HOME_TEAM_KEY, None)
+        if HOME_TEAM_KEY in e.vars:
+            new_vars[HOME_TEAM_KEY] = copy.deepcopy(e.vars[HOME_TEAM_KEY])
         if old_init is not None:
             new_vars[turnorder_var] = old_init
         # A unit's place in a snake chain is identity too (like part_of,
@@ -39165,6 +39354,11 @@ class Match:
                 if part.id in self.entities:
                     log += self._transform_status_swap(
                         part, old, part.status, **swap)
+        # Its team from the statuses it holds now (#344); its new parts
+        # take its team.
+        if e.id in self.entities:
+            log += self.sync_unit_team(e)
+            log += self.sync_part_teams(e)
         if e.id in self.entities and TEMPLATE_ROUTE.get() != TEMPLATE_QUIET:
             log += self.template_change(e, old_marks,
                                         template_marker_list(e.vars), kind)
@@ -41175,6 +41369,289 @@ class Match:
         name = text_color_name(str(team))
         return name if name is not None and str(team) in TEXT_COLORS \
             else None
+
+    # ---- team statuses (#344) -----------------------------------------
+    def status_team_of(self, sname: str, inst: Any
+                       ) -> Tuple[bool, Optional[str]]:
+        """(gives a team, the team) for status `sname`'s instance `inst`:
+        its `team_while` (status_field) as team text, or TEAM_SOURCE_WORD
+        read from the team its source had when it landed (stored in the
+        instance; an application without a source gives no team). The
+        team may be None: a teamless source makes its bearer teamless."""
+        tw = self.status_field(inst, sname, TEAM_WHILE_FIELD)
+        if tw is None or tw == "" or tw is False:
+            return (False, None)
+        if tw == TEAM_SOURCE_WORD:
+            if isinstance(inst, dict) and STATUS_SOURCE_TEAM_KEY in inst:
+                v = team_text(inst[STATUS_SOURCE_TEAM_KEY])
+                return (True, None if v in (None, "") else str(v))
+            return (False, None)
+        t = team_text(tw)
+        return (True, str(tw) if t is None else t)
+
+    def team_statuses_in(self, status: Dict[str, Any]
+                         ) -> List[Tuple[str, Optional[str], Any, Any, bool]]:
+        """(status, team, priority, stamp, active) for each status of the
+        status dict `status` that gives a team; active = not suppressed."""
+        out: List[Tuple[str, Optional[str], Any, Any, bool]] = []
+        for sname, inst in (status or {}).items():
+            if not isinstance(inst, dict):
+                continue
+            gives, team = self.status_team_of(sname, inst)
+            if not gives:
+                continue
+            pr = _coerce_number(self.status_field(
+                inst, sname, TEAM_PRIORITY_FIELD))
+            st = _coerce_number(inst.get(STATUS_TEAM_STAMP_KEY))
+            out.append((sname, team, pr if pr is not None else 0,
+                        st if st is not None else 0,
+                        not status_suppressed(inst)))
+        return out
+
+    def deciding_team_status_in(self, status: Dict[str, Any]
+                                ) -> Optional[Tuple[str, Optional[str]]]:
+        """(status, team) of the team status that decides a team, among
+        the active ones of `status`: the highest team_priority, ties by
+        the latest application (gain order for equal stamps). None when
+        none is active."""
+        best: Optional[Tuple[Tuple[Any, Any], str, Optional[str]]] = None
+        for sname, team, pr, st, active in self.team_statuses_in(status):
+            if not active:
+                continue
+            if best is None or (pr, st) >= best[0]:
+                best = ((pr, st), sname, team)
+        return None if best is None else (best[1], best[2])
+
+    def deciding_team_status(self, e: "Entity"
+                             ) -> Optional[Tuple[str, Optional[str]]]:
+        """The team status deciding `e`'s team (None: its home team does).
+        A body part's team follows its body, so a part has none."""
+        if e.is_part:
+            return None
+        return self.deciding_team_status_in(e.status)
+
+    def home_team(self, e: "Entity") -> Optional[str]:
+        """`e`'s own team (#344): HOME_TEAM_KEY while it holds a team
+        status, else its team. A body part's is its body's."""
+        if e.is_part:
+            return self.home_team(self.body_root(e))
+        if HOME_TEAM_KEY in e.vars:
+            v = team_text(e.vars[HOME_TEAM_KEY])
+            return None if v in (None, "") else str(v)
+        return e.team
+
+    def _write_team_var(self, e: "Entity", want: Optional[str]) -> List[str]:
+        """Write `e`'s team var to `want` (None = no team) as the engine's
+        own write (TEAM_DERIVING): hooks, the turn order and team turns
+        follow as for any team write."""
+        team_var = e._team_var_name()
+        tok = TEAM_DERIVING.set(True)
+        try:
+            if want is None:
+                if team_var in e.vars:
+                    return e.remove_var(team_var)
+                return []
+            return e.write_var(team_var, want)
+        finally:
+            TEAM_DERIVING.reset(tok)
+
+    def sync_unit_team(self, e: Any) -> List[str]:
+        """Set `e`'s team var to its effective team (#344): the team of
+        the deciding team status, else its home team; keep the home team
+        in HOME_TEAM_KEY while it holds any team status (suppressed ones
+        too) and drop it with the last. A body part follows its body
+        (sync_part_team). A change its team hooks make settles again (at
+        most ZONE_GRANT_PASSES passes). Returns the log."""
+        if isinstance(e, str):
+            e = self.entities.get(e)
+        if e is None or e._match is not self or e.id not in self.entities:
+            return []
+        if e.is_part:
+            return self.sync_part_team(e)
+        if e.id in self._team_syncing:
+            self._team_dirty.add(e.id)
+            return []
+        if not e.status and HOME_TEAM_KEY not in e.vars:
+            return []
+        log: List[str] = []
+        self._team_syncing.add(e.id)
+        try:
+            for _i in range(ZONE_GRANT_PASSES):
+                self._team_dirty.discard(e.id)
+                held = self.team_statuses_in(e.status)
+                if not held and HOME_TEAM_KEY not in e.vars:
+                    break
+                if held and HOME_TEAM_KEY not in e.vars:
+                    e._set_path(HOME_TEAM_KEY, e.team)
+                home = self.home_team(e)
+                top = self.deciding_team_status_in(e.status)
+                want = top[1] if top is not None else home
+                if not held:
+                    e._del_path(HOME_TEAM_KEY)
+                if e.team != want:
+                    log += self._write_team_var(e, want)
+                    if e.id not in self.entities:
+                        break
+                    continue
+                if e.id not in self._team_dirty:
+                    break
+            else:
+                log.append(self.unit_tag(e.id)
+                           + f"⚠️ `{e.id}`'s team didn't settle after "
+                             f"{ZONE_GRANT_PASSES} passes (its team hooks "
+                             f"keep changing its team statuses).")
+        finally:
+            self._team_syncing.discard(e.id)
+            self._team_dirty.discard(e.id)
+        return log
+
+    def sync_all_teams(self) -> List[str]:
+        """sync_unit_team for every unit holding a status or a home team
+        (a team-status definition set, changed or cleared, #344)."""
+        log: List[str] = []
+        for eid in list(self.entities):
+            e = self.entities.get(eid)
+            if e is not None and not e.is_part and (
+                    e.status or HOME_TEAM_KEY in e.vars):
+                log += self.sync_unit_team(e)
+        return log
+
+    def sync_part_team(self, part: "Entity") -> List[str]:
+        """A body part's team var follows its body's (#344): written as
+        the engine's own write when they differ; a part keeps no home
+        team."""
+        if HOME_TEAM_KEY in part.vars:
+            part._del_path(HOME_TEAM_KEY)
+        want = self.body_team(part)
+        if part.team == want:
+            return []
+        return self._write_team_var(part, want)
+
+    def sync_part_teams(self, root: "Entity") -> List[str]:
+        """Every body part of `root` takes `root`'s team (#344)."""
+        log: List[str] = []
+        for p in self.entity_part_subtree(root.id):
+            if p.id in self.entities and p.is_part:
+                log += self.sync_part_team(p)
+        return log
+
+    def _team_write_mode(self, sname: str, inst: Any) -> str:
+        mode = self.status_field(inst, sname, TEAM_WRITE_FIELD)
+        if mode not in TEAM_WRITE_MODES:
+            mode = self.rules.get("team_write_while_status", "keep")
+        return mode if mode in TEAM_WRITE_MODES else "keep"
+
+    def _team_kept_note(self, uid: str, home: Optional[str],
+                        top: Tuple[str, Optional[str]]) -> str:
+        return (f"⚠️ `{uid}`'s home team is "
+                f"{'none' if home is None else home} now; its team stays "
+                f"{'none' if top[1] is None else top[1]} while it holds "
+                f"`{top[0]}`. Remove the status to change its team now.")
+
+    def direct_team_write(self, e: "Entity", value: Optional[str]
+                          ) -> Optional[List[str]]:
+        """A direct write (or delete, `value` None) of `e`'s team var
+        (#344): refused on a body part (its team follows its body's); on
+        a unit holding team statuses it sets the home team, removes the
+        statuses whose on_team_write (else team_write_while_status) is
+        `remove` (removed_by `team`) and settles the team, with a ⚠️ when
+        a kept status still decides it. None = an ordinary write (the
+        caller goes on)."""
+        if e.is_part:
+            root = self.body_root(e)
+            raise VTTError(
+                f"`{e.id}` is a body part of `{root.id}`: its team follows "
+                f"`{root.id}`'s. Set the team on `{root.id}`.")
+        held = self.team_statuses_in(e.status)
+        if not held:
+            if HOME_TEAM_KEY in e.vars:
+                e._del_path(HOME_TEAM_KEY)
+            return None
+        home = None if value in (None, "") else str(value)
+        e._set_path(HOME_TEAM_KEY, home)
+        log: List[str] = []
+        for sname, *_rest in held:
+            inst = e.status.get(sname)
+            if not isinstance(inst, dict) or \
+                    self._team_write_mode(sname, inst) != "remove":
+                continue
+            before = copy.deepcopy(inst)
+            del e.status[sname]
+            log += self._emit_status_diff(e.id, sname, before, None,
+                                          removed_by="team")
+            if e.id not in self.entities:
+                return log
+        log += self.sync_unit_team(e)
+        if e.id in self.entities:
+            top = self.deciding_team_status_in(e.status)
+            if top is not None and top[1] != home:
+                log.append(self.unit_tag(e.id)
+                           + self._team_kept_note(e.id, home, top))
+        return log
+
+    def spawn_team_write(self, uid: str, vars_: Dict[str, Any],
+                         status: Dict[str, Any], value: Optional[str],
+                         team_var: Optional[str] = None) -> Optional[str]:
+        """A direct team write on a unit not yet spawned (`set.team=`, a
+        prefab stamp's team=, #344): the team var and, while it holds team
+        statuses, the home team take `value`; statuses set to `remove`
+        are dropped (it hasn't arrived: no hooks). Returns the ⚠️ text
+        when a kept status still decides its team, else None; the spawn
+        settles its team var."""
+        team_var = team_var or str(self.rules.get("team_var", "team"))
+        if value is None:
+            vars_.pop(team_var, None)
+        else:
+            vars_[team_var] = value
+        held = self.team_statuses_in(status)
+        if not held:
+            vars_.pop(HOME_TEAM_KEY, None)
+            return None
+        vars_[HOME_TEAM_KEY] = value
+        for sname, *_rest in held:
+            inst = status.get(sname)
+            if isinstance(inst, dict) and \
+                    self._team_write_mode(sname, inst) == "remove":
+                del status[sname]
+        top = self.deciding_team_status_in(status)
+        if top is not None and top[1] != value:
+            return self._team_kept_note(uid, value, top)
+        return None
+
+    def _stamp_team_status(self, e: "Entity", name: str,
+                           source: Optional[str]) -> List[str]:
+        """An application of status `name` that landed on `e` (#344): a
+        team status takes the newest stamp on the unit (unless it holds
+        it already) and, for TEAM_SOURCE_WORD, the team its source has
+        now. Returns warnings."""
+        inst = e.status.get(name)
+        if not isinstance(inst, dict):
+            return []
+        tw = self.status_field(inst, name, TEAM_WHILE_FIELD)
+        if tw is None or tw == "" or tw is False:
+            return []
+        warns: List[str] = []
+        others = [_coerce_number(i.get(STATUS_TEAM_STAMP_KEY))
+                  for n, i in e.status.items()
+                  if n != name and isinstance(i, dict)]
+        top = max([o for o in others if o is not None], default=0)
+        cur = _coerce_number(inst.get(STATUS_TEAM_STAMP_KEY))
+        if cur is None or cur <= top:
+            inst[STATUS_TEAM_STAMP_KEY] = int(top) + 1
+        if tw == TEAM_SOURCE_WORD:
+            src = self.entities.get(source) if source else None
+            if src is not None:
+                inst[STATUS_SOURCE_TEAM_KEY] = self.body_team(src)
+            elif STATUS_SOURCE_TEAM_KEY not in inst:
+                warns.append(self.unit_tag(e.id) + (
+                    f"⚠️ `{name}` gives its source's team, but it reached "
+                    f"`{e.id}` without a source: it changes no team."))
+        if e.is_part:
+            warns.append(self.unit_tag(e.id) + (
+                f"⚠️ `{name}` gives a team, but `{e.id}` is a body part "
+                f"of `{self.body_root(e).id}`: a part's team follows its "
+                f"body's, so it changes nothing."))
+        return warns
 
     def body_team(self, e: "Entity") -> Optional[str]:
         """The team of `e`'s body root (a body part's is its root's), as

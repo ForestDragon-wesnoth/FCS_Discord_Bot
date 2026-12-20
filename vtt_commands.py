@@ -3,6 +3,10 @@
 from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
 from logic import STATUS_AURA_FIELD, AURA_METRICS, status_aura_spec
+from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
+                   TEAM_LABEL_FIELD, TEAM_LABEL_MAX, TEAM_WRITE_FIELD,
+                   TEAM_WRITE_MODES, STATUS_DEATH_FIELD, STATUS_DEATH_MODES,
+                   HOME_TEAM_KEY)
 from logic import held_arrivals as logic_held_arrivals, ID_RE
 from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
 from logic import _rel_get, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
@@ -4497,6 +4501,34 @@ def _entity_template_context(e: Entity,
                 pv = e._match.presented_vars(e, pov_team)
                 ctx["size"] = pv.get(size_n, "")
                 ctx["size_class"] = pv.get(size_t, "")
+    # #344: the unit's own team and the team line while a team status
+    # decides its team (`{team_status}` is `{team}` otherwise; a view that
+    # can't see the deciding status, or one a disguise fools, reads the
+    # plain team).
+    ctx["home_team"] = ctx["team"]
+    ctx["team_status"] = ctx["team"]
+    if dis is None and e._match is not None and not e.is_part:
+        m0 = e._match
+        home = m0.home_team(e)
+        top = m0.deciding_team_status(e)
+        # A view that can't see the deciding status reads the team alone:
+        # the home team would tell it the unit is under an effect.
+        if top is None or top[0] in status:
+            ctx["home_team"] = home or ""
+        if top is not None and top[0] in status:
+            inst = e.status.get(top[0])
+            label = m0.status_field(inst, top[0], TEAM_LABEL_FIELD)
+            du = inst.get("duration") if isinstance(inst, dict) else None
+            if isinstance(du, bool) or not isinstance(du, (int, float)):
+                du = None
+            ctx["team_status"] = _render_template(
+                str(m0.rules.get("team_status_line_format", "") or "{team}"),
+                {"team": ctx["team"], "home_team": home or "",
+                 "returns_to": f"team {home}" if home else "no team",
+                 "label": str(label) if label not in (None, "") else top[0],
+                 "status": top[0],
+                 "duration_text": ("" if du is None else
+                                   f" for {du} turn{'' if du == 1 else 's'}")})
     # A destroyed body part says so (#587): `{state}` and the
     # `{?destroyed?}...{/?}` conditional; a GM var of either name wins.
     destroyed = bool(e.is_part and e.vars.get("__part_destroyed"))
@@ -4525,6 +4557,8 @@ def _entity_template_context(e: Entity,
                            ("size", size_n), ("size_class", size_t)):
             if hidden(var):
                 ctx[alias] = text
+                if alias == "team":
+                    ctx["team_status"] = ctx["home_team"] = text
         # A hidden size number hides the body's total, and under `hide`
         # its category (private_size_display).
         mode = m.size_hidden(e, reader) if m.sizes_on() else None
@@ -17249,6 +17283,11 @@ registry.annotate_sub(
         "resist_rounding <system> <name> <floor|ceil|round|-> | "
         "on_transform <system> <name> <keep|drop|-> | "
         "if_source_lost <system> <name> <keep|remove|-> | "
+        "team_while <system> <name> <team|@source|-> | "
+        "team_priority <system> <name> <n|-> | "
+        "team_label <system> <name> <text ...|-> | "
+        "on_team_write <system> <name> <keep|remove|-> | "
+        "on_death <system> <name> <keep|remove|-> | "
         "removed_on_damage <system> <name> <on|off> | "
         "break_at_damage <system> <name> <n|-> | "
         "damage_filter <system> <name> [<filter ...>] | "
@@ -33431,6 +33470,57 @@ registry.annotate_sub(
           "definition's. A status records only its latest applier."),
 )
 registry.annotate_sub(
+    "status", "team_while",
+    usage="!status team_while <name> <team|@source|->",
+    desc=("#344: while a unit holds the status it counts as that team "
+          "(charm, possession, bribery): its team var holds the "
+          "effective team, so relations, POV, fog, the turn order and team "
+          "turns follow, and `home_team(eid)` reads its own. `@source` = "
+          "the team its source (the applier) has when it lands. Of several "
+          "team statuses the highest `team_priority` decides, ties by the "
+          "latest application; a suppressed one gives no team. When the "
+          "last goes, the unit returns to its home team. A direct write of "
+          "the team sets the home team (`on_team_write` / the "
+          "team_write_while_status rule say what it does to the status). "
+          "A body part's team follows its body's, so on a part it does "
+          "nothing."),
+)
+registry.annotate_sub(
+    "status", "team_priority",
+    usage="!status team_priority <name> <n|->",
+    desc=("#344: among the team statuses a unit holds, the highest "
+          "decides its team (default 0); ties go to the latest "
+          "application. A possession at 10 holds against a charm cast "
+          "later at 0. An instance key or a level entry sets it too."),
+)
+registry.annotate_sub(
+    "status", "team_label",
+    usage="!status team_label <name> <text ...|->",
+    desc=("#344: what the team line calls the effect while the status "
+          "decides the unit's team: charmed, mind-controlled, possessed, "
+          "bribed (default: the status's name). The line is the "
+          "team_status_line_format rule (`!ent info`, `{team_status}`)."),
+)
+registry.annotate_sub(
+    "status", "on_team_write",
+    usage="!status on_team_write <name> <keep|remove|->",
+    desc=("#344: what a direct write of the team (`!ent set_var u team "
+          "red`, a formula's `entity[u].team = ...`) does to the status: "
+          "`keep` (it keeps deciding the team; the write sets the home "
+          "team, with a ⚠️), `remove` (it goes, removed_by `team`). `-` = "
+          "the team_write_while_status rule."),
+)
+registry.annotate_sub(
+    "status", "on_death",
+    usage="!status on_death <name> <keep|remove|->",
+    desc=("What the status does when its bearer dies: `keep` leaves it on "
+          "the corpse (a revive brings it back), `remove` takes it off "
+          "after the on_death passives, before the corpse is made "
+          "(removed_by `death`; its on_removed hooks fire, no loss line). "
+          "`-` = the status_default_on_death rule. An instance key or a "
+          "level entry sets it too."),
+)
+registry.annotate_sub(
     "status", "glyph",
     usage="!status glyph <name> <glyph|clear>",
     desc=("#114: one character shown on the map in place of its bearer's "
@@ -33680,7 +33770,10 @@ _STATUS_DEF_SUBS = {"def": 2, "rename": 3, "copy": 3, "remove": 2, "tick": 3,
                     "break_at_damage": 3, "damage_filter": 2,
                     "tick_priority": 3, STATUS_AURA_FIELD: 3,
                     "suspended_while": 2, "suspended_by": 2,
-                    "suppressed_countdown": 3}
+                    "suppressed_countdown": 3,
+                    TEAM_WHILE_FIELD: 3, TEAM_PRIORITY_FIELD: 3,
+                    TEAM_LABEL_FIELD: 3, TEAM_WRITE_FIELD: 3,
+                    STATUS_DEATH_FIELD: 3}
 
 # `!status level` (#259): a level entry's field -> the `!status`
 # subcommand that edits that field of a definition (run on a scratch
@@ -33711,6 +33804,11 @@ _LEVEL_FIELD_SUBS = {"tick": "tick", "tick_when": "when", "when": "when",
                      "suspended_while": "suspended_while",
                      "suspended_by": "suspended_by",
                      "suppressed_countdown": "suppressed_countdown",
+                     TEAM_WHILE_FIELD: TEAM_WHILE_FIELD,
+                     TEAM_PRIORITY_FIELD: TEAM_PRIORITY_FIELD,
+                     TEAM_LABEL_FIELD: TEAM_LABEL_FIELD,
+                     TEAM_WRITE_FIELD: TEAM_WRITE_FIELD,
+                     STATUS_DEATH_FIELD: STATUS_DEATH_FIELD,
                      **{f: f for f in ACTION_RESTRICTION_FIELDS},
                      **{f + UNLESS_SUFFIX: f + UNLESS_SUFFIX
                         for f in ACTION_RESTRICTION_FIELDS}}
@@ -33892,6 +33990,9 @@ async def _status_def_sub(ctx: ReplyContext, args: List[str], m: Match,
     judge = getattr(m, "judge_suppression", None)
     if reply and judge is not None and m.entities:
         lines = judge(full=True)
+        # A team status (#344) set, changed or cleared settles the teams of
+        # its bearers.
+        lines += m.sync_all_teams()
         if lines:
             reply = "\n".join([reply] + lines)
     return reply
@@ -34362,9 +34463,69 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         return (f"`{name}` aura = zone of `{val}` radius {spec['radius']} "
                 f"({spec['metric']}) around each unit holding it." + note)
 
+    if sub == TEAM_WHILE_FIELD:
+        # #344: the team the bearer counts as while it holds the status.
+        if await return_help_if_not_enough_args(ctx, args, 3, "status", sub):
+            return ""
+        name, val = args[1], args[2]
+        if name not in m.status_definitions:
+            return Refusal(f"❌ No status definition `{name}`.")
+        _check_tail(args, 3, (), prefix.format(sub=sub)
+                    + " <name> <team|@source|->")
+        if val.lower() in ("-", "default", "clear", "none"):
+            m.status_definitions[name].pop(sub, None)
+            return f"`{name}` team_while cleared: it changes no team."
+        if val.lower() == TEAM_SOURCE_WORD:
+            m.status_definitions[name][sub] = TEAM_SOURCE_WORD
+            return (f"`{name}` team_while = @source: its bearer counts as "
+                    f"on the team its source has when it lands, until the "
+                    f"status goes.")
+        m.status_definitions[name][sub] = val
+        return (f"`{name}` team_while = {val}: its bearer counts as team "
+                f"{val} while it holds it, then returns to its home team.")
+
+    if sub == TEAM_PRIORITY_FIELD:
+        if await return_help_if_not_enough_args(ctx, args, 3, "status", sub):
+            return ""
+        name, val = args[1], args[2]
+        if name not in m.status_definitions:
+            return Refusal(f"❌ No status definition `{name}`.")
+        _check_tail(args, 3, (), prefix.format(sub=sub) + " <name> <n|->")
+        if val.lower() in ("-", "default", "clear"):
+            m.status_definitions[name].pop(sub, None)
+            return f"`{name}` team_priority cleared (0)."
+        try:
+            n = float(val)
+        except ValueError:
+            n = None
+        if n is None or not math.isfinite(n):
+            return Refusal("❌ team_priority must be a number (or `-`).")
+        m.status_definitions[name][sub] = int(n) if n == int(n) else n
+        return (f"`{name}` team_priority = {m.status_definitions[name][sub]}"
+                f": among a unit's team statuses the highest decides its "
+                f"team, ties by the latest application.")
+
+    if sub == TEAM_LABEL_FIELD:
+        if await return_help_if_not_enough_args(ctx, args, 3, "status", sub):
+            return ""
+        name = args[1]
+        if name not in m.status_definitions:
+            return Refusal(f"❌ No status definition `{name}`.")
+        text = " ".join(args[2:]).strip()
+        if text.lower() in ("-", "default", "clear"):
+            m.status_definitions[name].pop(sub, None)
+            return f"`{name}` team_label cleared (its name shows)."
+        if "\n" in text or len(text) > TEAM_LABEL_MAX:
+            return Refusal(f"❌ team_label is one line of at most "
+                           f"{TEAM_LABEL_MAX} characters.")
+        m.status_definitions[name][sub] = text
+        return (f"`{name}` team_label = \"{text}\" (the team line: "
+                f"\"Team: blue ({text}; ...)\").")
+
     if sub in ("resist_affects", "resist_rounding", "on_transform",
                "if_source_lost", "duration_mode", "duration_when",
-               "suppressed_countdown"):
+               "suppressed_countdown", TEAM_WRITE_FIELD,
+               STATUS_DEATH_FIELD):
         # #232: what resistance changes on this status, and how its result
         # rounds (over the status_resist_rounding rule); what a transform
         # does with it (keep / drop over the transform's flavor); `-`
@@ -34381,7 +34542,9 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
                    "if_source_lost": STATUS_SOURCE_LOST_MODES,
                    "duration_mode": STATUS_DURATION_MODES,
                    "duration_when": STATUS_TICK_WHENS,
-                   "suppressed_countdown": SUPPRESSED_COUNTDOWNS}[sub]
+                   "suppressed_countdown": SUPPRESSED_COUNTDOWNS,
+                   TEAM_WRITE_FIELD: TEAM_WRITE_MODES,
+                   STATUS_DEATH_FIELD: STATUS_DEATH_MODES}[sub]
         if val in ("-", "default", "clear"):
             m.status_definitions[name].pop(sub, None)
             return (f"`{name}` {sub} cleared ("
@@ -34398,7 +34561,11 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
                                         "down when the status ticks).",
                        "suppressed_countdown":
                            "the status_default_suppressed_countdown rule "
-                           "decides)."
+                           "decides).",
+                       TEAM_WRITE_FIELD: "the team_write_while_status "
+                                         "rule decides).",
+                       STATUS_DEATH_FIELD: "the status_default_on_death "
+                                           "rule decides)."
                        }[sub])
         if val not in choices:
             return Refusal(f"❌ {sub} must be one of: {', '.join(choices)} (or `-`).")
@@ -34742,6 +34909,7 @@ def _status_view_text(m: Match, e: Entity, sname: str) -> str:
            "immune_to_actions_with_tag_unless|immune_to_actions_with_name_unless|"
            "grants_unit_tags|cannot_affect_units_with_tag|"
            "resist|resist_affects|resist_rounding|on_transform|if_source_lost|"
+           "team_while|team_priority|team_label|on_team_write|on_death|"
            "removed_on_damage|break_at_damage|damage_filter|"
            "counter|dispel|transfer|sprite|level|list|info|"
            "apply|force> ..."),
@@ -34771,7 +34939,8 @@ def _status_view_text(m: Match, e: Entity, sname: str) -> str:
         "what the status does when it arrives, leaves or changes on a unit "
         "(self = the bearer; status_name, old_value, new_value and, on "
         "removal, removed_by: expired / dispel / transfer / removes / "
-        "zone / transform / damage / source / removed), or when an "
+        "zone / transform / damage / source / team / death / removed), "
+        "or when an "
         "application doesn't land (on_blocked: block_reason, "
         "status_applier, status_level_tried, status_duration_tried; not "
         "for a zone's grant), run after the on_status_* passives; no "
@@ -35306,6 +35475,11 @@ async def part_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             hp, maxhp = int(args[4]), int(args[5])
         except ValueError:
             return await refuse(ctx, "❌ hp and maxhp must be integers.")
+        team_v = str(m.rules.get("team_var", "team"))
+        if any(t.partition("=")[0] == team_v for t in args[6:]):
+            return await refuse(ctx, f"❌ A body part's team follows its "
+                                     f"body's (`{parent}`); leave "
+                                     f"`{team_v}=` out.")
         try:
             e, log = m.create_part(parent, part_id, name, hp, maxhp)
         except (NotFound, DuplicateId, VTTError) as ex:
@@ -35336,6 +35510,11 @@ async def part_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             hp, maxhp = int(args[4]), int(args[5])
         except ValueError:
             return await refuse(ctx, "❌ hp and maxhp must be integers.")
+        team_v = str(m.rules.get("team_var", "team"))
+        if any(t.partition("=")[0] == team_v for t in args[6:]):
+            return await refuse(ctx, f"❌ A body part's team follows its "
+                                     f"body's (`{head}`); leave "
+                                     f"`{team_v}=` out.")
         try:
             e, log = m.add_segment(head, seg_id, name, hp, maxhp)
         except (NotFound, DuplicateId, VTTError) as ex:
