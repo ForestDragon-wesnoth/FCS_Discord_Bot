@@ -2858,3 +2858,15 @@ watcher_unit_checks.
   bound no move kind; it binds `walk`, as CLAUDE.md said. Owner limits
   changed mid-game stay out of the journal: a replay can stop matching
   where one cut the work (documented as a known limitation).
+
+A walk checked the cells it ends on only before its first step, so a
+hook that dropped a unit there mid-walk (a dismounted rider, a summon, a
+move) left the two overlapping: a 3x3 horse's acid zone dismounted its
+2x2 rider beside it, and the horse's last step covered the rider. Fixed
+(user call: stop the walk short). Walks and group walks watch the unit
+index while they go; when a unit outside the walker's moving body
+changed, the next step checks the end again (a snake's segments as they
+would trail too) and stops at the furthest position short of it where
+the body fits, with a `🛑` line and the usual stop hooks there. A push
+or a pull stops in front of a unit that appears in its path, as its own
+check does when it begins. The replies count the steps taken.

@@ -15534,7 +15534,8 @@ class Entity:
     @_move_kind("walk")
     def move_dirs(self, moves: list[tuple[str, int]], *,
                   fire_hooks: bool = True,
-                  block_mode: Optional[str] = "walk") -> List[str]:
+                  block_mode: Optional[str] = "walk",
+                  taken: Optional[List[int]] = None) -> List[str]:
         """Walk through `moves` step by step.
 
         Tile hooks fire per intermediate cell — on_exit at the cell
@@ -15560,7 +15561,7 @@ class Entity:
         if mover is not self:
             return mover.move_dirs(moves, fire_hooks=fire_hooks,
                                    block_mode=block_mode,
-                                   move_kind=MOVE_KIND.get())
+                                   move_kind=MOVE_KIND.get(), taken=taken)
         allow_diag_move = bool(m.rules.get("allow_diagonal_movement", False))
         allow_diag_face = bool(m.rules.get("allow_diagonal_facing", False))
         mp = m.map_of(self)
@@ -15633,7 +15634,56 @@ class Entity:
         # unit moving itself turns with its steps (user call, L115). A
         # formula that wants the pushed unit turned calls set_facing.
         turns = MOVE_KIND.get() not in FORCED_MOVE_KINDS
-        for nx, ny, step_facing in step_path:
+        # Hooks may drop a unit on the walk's end (pass 56): watched, and
+        # the walk stops short of it (Match.walk_stop_short).
+        watch = m.walk_watch(self) if fire_hooks and step_path else None
+        try:
+            log.extend(self._walk_steps(m, step_path, placed, turns,
+                                        fire_hooks, watch))
+        finally:
+            if watch is not None:
+                m.walk_watch_end(watch)
+        if taken is not None:
+            taken.append(len(step_path))  # the steps a stop short left
+        if self._match is not m or self.id not in m.entities:
+            return log  # removed by the last step's hooks — no stop/moved hooks
+        if watch is not None and watch.get("left"):
+            return log  # a hook moved it off the path (its own hooks fired)
+        if fire_hooks and step_path:
+            # on_stop fires once per final footprint cell, even if no actual
+            # movement happened (zero-step move_dirs) — empty step_path
+            # means no transit and therefore no stop.
+            final_cells = m.entity_cells(self, self.x, self.y)
+            log.extend(m.fire_footprint_tile_stop(self.id, final_cells))
+            log.extend(m.fire_footprint_zone_stop(self.id, final_cells))
+            riders = m.carried_rider_cells(self.id)
+            if riders and self.id in m.entities:
+                log.extend(m.carry_riders(self.id, riders, True))
+            # on_entity_moved fires ONCE for the whole stepwise move,
+            # with from = origin and to = final position. Step-level
+            # observation is via tile on_enter/on_exit; on_entity_moved
+            # answers "did this entity move at all this command?"
+            log.extend(m.fire_entity_moved(
+                self.id, origin_x, origin_y, self.x, self.y,
+            ))
+        return log
+
+    def _walk_steps(self, m: "Match", step_path: List[Tuple[int, int, str]],
+                    placed: Tuple[Any, int, int], turns: bool,
+                    fire_hooks: bool, watch: Optional[Dict[str, Any]],
+                    extra: Tuple[str, ...] = ()) -> List[str]:
+        """The committing phase of a walk (move_dirs, each member of a
+        group walk): each step of `step_path` (cut short in place when the
+        walk stops short), firing the step hooks. Marks `watch["left"]`
+        when a hook moved the walker off its path. `extra`: units the end
+        check passes over (group members still to walk)."""
+        log: List[str] = []
+        if watch is not None:
+            watch["cells"] = m.walk_end_cells(self, step_path, not turns)
+            watch["all"] = True
+        i = 0
+        while i < len(step_path):
+            nx, ny, step_facing = step_path[i]
             # A hook on an earlier step (a lethal tile/zone, a passive) may
             # have removed the mover: stop. Walking on would move a detached
             # unit and fire the remaining cells' hooks for it — a corpse
@@ -15645,7 +15695,22 @@ class Entity:
             # stop and moved hooks. Walking on used to drag it back onto
             # the path, or onto the same coordinates of the new map.
             if (self.map, self.x, self.y) != placed:
+                if watch is not None:
+                    watch["left"] = True
                 return log
+            # Something else moved since the last step: is the end still
+            # free? Else walk on only as far as the body fits.
+            if watch is not None and m.walk_watch_moved(watch):
+                stop = m.walk_stop_short(self, step_path[i:], extra,
+                                         forced=not turns)
+                if stop is not None:
+                    log.append(m.walk_stop_line(self, stop, step_path[i:]))
+                    del step_path[i + stop[0]:]
+                    if stop[0] == 0:
+                        return log
+                    watch["cells"] = m.walk_end_cells(self, step_path[i:],
+                                                      not turns)
+                    watch["all"] = True
             step_from_x, step_from_y = self.x, self.y
             old_cells = m.entity_cells(self, step_from_x, step_from_y)
             new_cells = m.entity_cells(self, nx, ny)
@@ -15680,27 +15745,10 @@ class Entity:
                 log.extend(m.fire_entity_step(
                     self.id, step_from_x, step_from_y, nx, ny,
                 ))
-        if self._match is not m or self.id not in m.entities:
-            return log  # removed by the last step's hooks — no stop/moved hooks
-        if step_path and (self.map, self.x, self.y) != placed:
-            return log  # the last step's hooks moved it (their own hooks fired)
-        if fire_hooks and step_path:
-            # on_stop fires once per final footprint cell, even if no actual
-            # movement happened (zero-step move_dirs) — empty step_path
-            # means no transit and therefore no stop.
-            final_cells = m.entity_cells(self, self.x, self.y)
-            log.extend(m.fire_footprint_tile_stop(self.id, final_cells))
-            log.extend(m.fire_footprint_zone_stop(self.id, final_cells))
-            riders = m.carried_rider_cells(self.id)
-            if riders and self.id in m.entities:
-                log.extend(m.carry_riders(self.id, riders, True))
-            # on_entity_moved fires ONCE for the whole stepwise move,
-            # with from = origin and to = final position. Step-level
-            # observation is via tile on_enter/on_exit; on_entity_moved
-            # answers "did this entity move at all this command?"
-            log.extend(m.fire_entity_moved(
-                self.id, origin_x, origin_y, self.x, self.y,
-            ))
+            i += 1
+        if step_path and self._match is m and self.id in m.entities \
+                and (self.map, self.x, self.y) != placed and watch is not None:
+            watch["left"] = True  # the last step's hooks moved it
         return log
 
     # Stats/initiative (entity-owned)
@@ -23750,6 +23798,23 @@ class Match:
         chain = self.snake_segments(head.id)
         if not chain or not steps:
             return
+        final = self._snake_trail_positions(head, chain, steps)[-1]
+        occ = self._snake_trail_blocker(head, final, extra)
+        if occ is not None:
+            sg, cx, cy, who = occ
+            raise Occupied(
+                f"Segment `{sg.id}` of `{head.id}` would end on "
+                f"({cx},{cy}), {self.occupied_text(who)}.")
+
+    def _snake_trail_positions(self, head: "Entity", chain: List["Entity"],
+                               steps: List[Tuple[int, int, str]]
+                               ) -> List[List[Tuple["Entity", int, int]]]:
+        """Where `head`'s segments would stand after each step of `steps`
+        (index 0: where they stand now), simulated on the live units and
+        put back."""
+        out = [[(sg, sg.x, sg.y) for sg in chain]]
+        if not steps:
+            return out
         saved = [(u, u.x, u.y) for u in [head] + chain]
         kept = {k: copy.deepcopy(head.vars[k])
                 for k in ("__seg_last", "__seg_path") if k in head.vars}
@@ -23759,7 +23824,7 @@ class Match:
                 px, py = head.x, head.y
                 head.x, head.y = nx, ny
                 self._advance_snake(head.id, px, py)
-            final = [(sg, sg.x, sg.y) for sg in chain]
+                out.append([(sg, sg.x, sg.y) for sg in chain])
         finally:
             del self.surface_log
             for u, ux, uy in saved:
@@ -23769,18 +23834,176 @@ class Match:
                 head.mark_changed()
             head.vars.update(kept)
             head.mark_changed()
+        return out
+
+    def _snake_trail_blocker(self, head: "Entity",
+                             spots: List[Tuple["Entity", int, int]],
+                             extra: Tuple[str, ...] = ()
+                             ) -> Optional[Tuple["Entity", int, int, str]]:
+        """The first (segment, x, y, occupant) where a segment standing at
+        `spots` would cover another unit's cell, None when all are free."""
         ig = (self._occupancy_ignore(head, extra)
               + tuple(p.id for p in self.entity_part_subtree(head.id)))
         mp = self.map_of(head)
-        for sg, sx, sy in final:
+        for sg, sx, sy in spots:
             if sg.is_cell_stackable:
                 continue
             for cx, cy in self.entity_cells(sg, sx, sy):
                 occ = self.cell_occupant(cx, cy, ig, mp)
                 if occ is not None:
-                    raise Occupied(
-                        f"Segment `{sg.id}` of `{head.id}` would end on "
-                        f"({cx},{cy}), {self.occupied_text(occ)}.")
+                    return sg, cx, cy, occ
+        return None
+
+    # ---- a walk that stops short (pass 56, user call) -------------------
+    # A walk checks the cells it ends on before its first step; its hooks
+    # may then drop a unit there (a rider dismounted, a summon, a push).
+    # The walk watches the unit index while it goes: when a unit outside
+    # its moving body changed, the next step checks the end again, and a
+    # taken end makes the walk stop at the furthest cell short of it where
+    # the body fits, as a push halts in front of a wall.
+
+    def walk_watch(self, e: "Entity") -> Dict[str, Any]:
+        """Start watching the board for `e`'s walk: a listener on the unit
+        index (walk_watch_moved reads it)."""
+        seen: Set[str] = set()
+        self._spatial.listeners.append(seen)
+        return {"eid": e.id, "seen": seen, "sp": self._spatial,
+                "ents": self.entities, "force": False}
+
+    def walk_watch_end(self, w: Dict[str, Any]) -> None:
+        # By identity: list.remove compares by ==, and every empty set is
+        # equal (it took the size sweep's or UnitFlags' listener).
+        sp, seen = w["sp"], w["seen"]
+        sp.listeners = [l for l in sp.listeners if l is not seen]
+
+    def _carried_by(self, uid: str, eid: str) -> bool:
+        """Whether unit `uid` moves with `eid`'s body: `eid` itself, or a
+        rider or body part of it at any depth."""
+        seen: Set[str] = set()
+        cur = self.entities.get(uid)
+        while cur is not None and cur.id not in seen:
+            if cur.id == eid:
+                return True
+            seen.add(cur.id)
+            nxt = cur.mounted_on or cur.part_of
+            cur = self.entities.get(nxt) if nxt else None
+        return False
+
+    def walk_end_cells(self, e: "Entity", ahead: List[Tuple[int, int, str]],
+                       forced: bool) -> Set[Tuple[Any, int, int]]:
+        """The (map, x, y) cells a unit standing on would stop `e`'s walk
+        along `ahead`: its footprint at the end and a snake's segments
+        where they would end; a push or a pull (`forced`) every position
+        ahead too."""
+        mp = e.map
+        out: Set[Tuple[Any, int, int]] = set()
+        spots = ahead if forced else ahead[-1:]
+        for x, y, _f in spots:
+            out.update((mp, cx, cy) for cx, cy in self.entity_cells(e, x, y))
+        chain = self.snake_segments(e.id)
+        if chain and ahead:
+            for sg, sx, sy in self._snake_trail_positions(e, chain,
+                                                          ahead)[-1]:
+                out.update((mp, cx, cy)
+                           for cx, cy in self.entity_cells(sg, sx, sy))
+        return out
+
+    def walk_watch_moved(self, w: Dict[str, Any]) -> bool:
+        """True when a unit outside the walker's moving body (one a hook
+        placed, moved, spawned or took off the walker) stands on one of
+        the cells `w["cells"]` (walk_end_cells) since the last call, or
+        the board was rebuilt."""
+        hit = w["force"]
+        w["force"] = False
+        if w["sp"] is not self._spatial or w["ents"] is not self.entities:
+            self.walk_watch_end(w)
+            w["seen"] = set()
+            w["sp"], w["ents"] = self._spatial, self.entities
+            self._spatial.listeners.append(w["seen"])
+            return True
+        seen, cells = w["seen"], w.get("cells")
+        moved = w.setdefault("moved", set())
+        # New end cells (a new member of a group walk, a walk cut short)
+        # are tested against every unit touched since the watch began.
+        test = (moved | seen) if w.pop("all", False) else set(seen)
+        moved |= seen
+        seen.clear()
+        if not hit:
+            for uid in test:
+                u = self.entities.get(uid)
+                if u is None or self._carried_by(uid, w["eid"]):
+                    continue
+                if cells is None or any(
+                        (u.map, cx, cy) in cells
+                        for cx, cy in self.entity_cells(u)):
+                    hit = True
+                    break
+        return hit
+
+    def walk_stop_short(self, e: "Entity",
+                        ahead: List[Tuple[int, int, str]],
+                        extra: Tuple[str, ...] = (), forced: bool = False
+                        ) -> Optional[Tuple[int, str, Tuple[int, int], bool]]:
+        """None while the end of `e`'s walk (the steps `ahead`) is free:
+        its footprint, and a snake's segments as they would trail. Else
+        (steps to take, the unit in the way, the cell it holds, fits):
+        the furthest position short of the end where the body fits (0 =
+        where it stands), fits False when none does and the walk stops
+        where it stands all the same. `forced` (a push, a pull): every
+        position ahead must be free, as the push checked when it began,
+        and the move stops in front of the first that isn't."""
+        if not ahead:
+            return None
+        mp = self.map_of(e)
+        ig = self._occupancy_ignore(e, extra)
+        chain = self.snake_segments(e.id)
+        trail = (self._snake_trail_positions(e, chain, ahead)
+                 if chain else None)
+
+        def blocker(j: int) -> Optional[Tuple[str, Tuple[int, int]]]:
+            x, y = (e.x, e.y) if j == 0 else ahead[j - 1][:2]
+            if not e.is_cell_stackable:
+                for cx, cy in self.entity_cells(e, x, y):
+                    occ = self.cell_occupant(cx, cy, ig, mp)
+                    if occ is not None:
+                        return occ, (cx, cy)
+            if trail is not None:
+                hit = self._snake_trail_blocker(e, trail[j], extra)
+                if hit is not None:
+                    return hit[3], (hit[1], hit[2])
+            return None
+
+        if forced:
+            for j in range(1, len(ahead) + 1):
+                hit = blocker(j)
+                if hit is not None:
+                    return j - 1, hit[0], hit[1], blocker(j - 1) is None
+            return None
+        end = blocker(len(ahead))
+        if end is None:
+            return None
+        for j in range(len(ahead) - 1, -1, -1):
+            if blocker(j) is None:
+                return j, end[0], end[1], True
+        return 0, end[0], end[1], False
+
+    def walk_stop_line(self, e: "Entity", stop: Tuple[int, str,
+                       Tuple[int, int], bool],
+                       ahead: List[Tuple[int, int, str]]) -> str:
+        """The reply line of a walk stopping short, tagged as a line about
+        the walker."""
+        keep, occ, (cx, cy), fits = stop
+        x, y = (e.x, e.y) if keep == 0 else ahead[keep - 1][:2]
+        ex, ey = ahead[-1][:2]
+        who = self.occupied_text(occ)
+        if fits:
+            text = (f"🛑 `{e.id}` stops at ({x},{y}), short of ({ex},{ey}): "
+                    f"({cx},{cy}) is {who} now.")
+        else:
+            text = (f"⚠️ `{e.id}` stops at ({x},{y}), short of ({ex},{ey}): "
+                    f"({cx},{cy}) is {who} now, and no cell between had "
+                    f"room for it.")
+        return self.unit_tag(e.id) + text
 
     def _advance_snake_path(self, head: "Entity", chain: List["Entity"],
                             prev_x: int, prev_y: int) -> None:
@@ -29202,9 +29425,10 @@ class Match:
         # Delegate the actual commit to move_dirs (we've already proven
         # the path legal) so we inherit per-step hook firing for free.
         # block_mode=None: we already applied the push-mode block check.
+        taken: List[int] = []
         log = e.move_dirs([(canon, steps)], block_mode=None,
-                          move_kind=MOVE_KIND.get())
-        return steps, log
+                          move_kind=MOVE_KIND.get(), taken=taken)
+        return (taken[0] if taken else steps), log
 
     @_move_kind("pull")
     def pull_entity(self, eid: str, tx: int, ty: int, n: int = 1) -> Tuple[int, List[str]]:
@@ -29287,9 +29511,10 @@ class Match:
         if not moves:
             return 0, []
         # block_mode=None — push-mode block already applied per step above.
+        taken: List[int] = []
         log = e.move_dirs(moves, block_mode=None,
-                          move_kind=MOVE_KIND.get())
-        return len(moves), log
+                          move_kind=MOVE_KIND.get(), taken=taken)
+        return (taken[0] if taken else len(moves)), log
 
     @_move_kind("swap")
     def swap_entities(self, a: str, b: str) -> Tuple[bool, List[str]]:
@@ -45534,66 +45759,63 @@ class Match:
         # Geometric invariant (same shift vector for all members)
         # guarantees no intra-group collision; we still walk each
         # member's path one cell at a time so on_enter / on_exit fire
-        # per intermediate tile (same as single-entity move_dirs).
+        # per intermediate tile (same as single-entity move_dirs). A hook
+        # dropping a unit on a member's end makes that member stop short
+        # (Entity._walk_steps); the members after it check their ends
+        # before their first step, and pass over only the members still
+        # to walk.
         log: List[str] = []
-        for eid, path in plans.items():
-            # An earlier member's hooks may have removed this one (or it
-            # died on a previous step): skip / stop, like move_dirs.
-            e = self.entities.get(eid)
-            if e is None:
-                continue
-            origin_x, origin_y = e.x, e.y
-            placed = (e.map, e.x, e.y)
-            for nx, ny, facing in path:
-                if eid not in self.entities:
-                    break
-                # A hook moved it (a teleporter, a hatch onto another map):
-                # its walk ends there (see Entity.move_dirs).
-                if (e.map, e.x, e.y) != placed:
-                    break
-                # Footprint-aware per-step hooks (a multi-tile member must
-                # fire tile/zone hooks for EVERY covered cell it vacates /
-                # enters, not just its anchor) — identical to the anchor
-                # form for a 1×1 member, matching Entity.move_dirs.
-                step_from_x, step_from_y = e.x, e.y
-                old_cells = self.entity_cells(e, e.x, e.y)
-                new_cells = self.entity_cells(e, nx, ny)
-                riders = self.carried_rider_cells(eid) if fire_hooks else []
-                if fire_hooks:
-                    log.extend(self.fire_footprint_tile_exit(eid, old_cells, new_cells))
-                    log.extend(self.fire_footprint_zone_exit(eid, old_cells, new_cells))
-                e.facing = facing
-                e.move_to(nx, ny)
-                placed = (e.map, nx, ny)
-                if fire_hooks:
-                    log.extend(self.fire_footprint_tile_enter(eid, old_cells, new_cells))
-                    log.extend(self.fire_footprint_zone_enter(
-                        eid, old_cells, new_cells, False))
-                    if riders and eid in self.entities \
-                            and (e.map, e.x, e.y) == placed:
-                        log.extend(self.carry_riders(eid, riders, False))
-                    # Per-step entity hook, AFTER on_enter (so a passive sees
-                    # the just-entered tile's effect) — full parity with
-                    # single-entity move_dirs, which group move previously
-                    # lacked. Drives per-cell reactions and snake-trail follow.
-                    log.extend(self.fire_entity_step(
-                        eid, step_from_x, step_from_y, nx, ny,
-                    ))
-            if fire_hooks and path and eid in self.entities \
-                    and (e.map, e.x, e.y) == placed:
-                final_cells = self.entity_cells(e, e.x, e.y)
-                log.extend(self.fire_footprint_tile_stop(eid, final_cells))
-                log.extend(self.fire_footprint_zone_stop(eid, final_cells))
-                riders = self.carried_rider_cells(eid)
-                if riders and eid in self.entities:
-                    log.extend(self.carry_riders(eid, riders, True))
-                # on_entity_moved per group member, once per member
-                # (mirrors single-entity move_dirs semantics).
-                log.extend(self.fire_entity_moved(
-                    eid, origin_x, origin_y, e.x, e.y,
-                ))
+        walked: Set[str] = set()
+        # One watch for the whole group: what an earlier member's hooks
+        # (or its own walk) moved reads as a change at the next member's
+        # first step.
+        watch = (self.walk_watch(self.entities[members[0]])
+                 if fire_hooks else None)
+        try:
+            for eid, path in plans.items():
+                # An earlier member's hooks may have removed this one (or
+                # it died on a previous step): skip / stop, like move_dirs.
+                e = self.entities.get(eid)
+                if e is None:
+                    continue
+                origin_x, origin_y = e.x, e.y
+                if watch is not None:
+                    watch["eid"] = eid
+                    watch["left"] = False
+                extra = tuple(x for x in members
+                              if x not in walked and x != eid)
+                log.extend(e._walk_steps(self, path, (e.map, e.x, e.y), True,
+                                         fire_hooks, watch, extra))
+                walked.add(eid)
+                log.extend(self._group_member_stop(
+                    e, path, origin_x, origin_y, fire_hooks,
+                    watch is not None and watch.get("left")))
+        finally:
+            if watch is not None:
+                self.walk_watch_end(watch)
         total_steps = sum(max(1, int(n)) for _, n in moves)
         return len(members), total_steps, log
+
+    def _group_member_stop(self, e: "Entity", path: List[Tuple[int, int, str]],
+                           origin_x: int, origin_y: int, fire_hooks: bool,
+                           left: bool) -> List[str]:
+        """A group walk member's stop and moved hooks once its steps are
+        done (none when a hook removed it or moved it off its path)."""
+        log: List[str] = []
+        eid = e.id
+        if fire_hooks and path and eid in self.entities and not left:
+            final_cells = self.entity_cells(e, e.x, e.y)
+            log.extend(self.fire_footprint_tile_stop(eid, final_cells))
+            log.extend(self.fire_footprint_zone_stop(eid, final_cells))
+            riders = self.carried_rider_cells(eid)
+            if riders and eid in self.entities:
+                log.extend(self.carry_riders(eid, riders, True))
+            # on_entity_moved per group member, once per member
+            # (mirrors single-entity move_dirs semantics).
+            log.extend(self.fire_entity_moved(
+                eid, origin_x, origin_y, e.x, e.y,
+            ))
+        return log
 
     # ---- group teleport in formation (#604) -------------------------------
     @_move_kind("tp")

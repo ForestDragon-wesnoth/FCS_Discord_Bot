@@ -4011,6 +4011,30 @@ hardcodes**.
   from MOVE_KIND in `move_dirs`) keeps the unit's facing; a walk turns it
   each step; a formula turns a pushed unit with set_facing (user call,
   L115, 1445).
+- **Walks that stop short** (pass 56, user call, 1549): a walk checks the
+  cells it ends on before its first step; its hooks may then drop a unit
+  there. `move_dirs` (and each member of `move_group_dirs`, one watch for
+  the whole group) commits its steps in `Entity._walk_steps` under a
+  watch on the unit index (`Match.walk_watch`: a listener set, plus the
+  index and entities objects, so a rollback's rebuild counts too). A
+  touched unit that isn't the walker or carried by it (`_carried_by`:
+  a rider or part at any depth) and stands on the walk's end cells
+  (`walk_end_cells`: the footprint at the end, a snake's segments where
+  they would end, every position ahead for a push or a pull; tested
+  against every unit touched since the watch began when they change: a
+  new group member, a walk cut short) makes the next step check again
+  (`walk_stop_short`): a taken end (the footprint, a snake's segments as
+  they would trail, `_snake_trail_positions`) stops the walk at the
+  furthest position short of it where the body fits, else where it
+  stands; a push or a pull (`forced`) stops in front of the first unit
+  in its path, as its own check does. A `🛑` line names the cell and the
+  unit (`walk_stop_line`, tagged as about the walker; ⚠️ when no cell had
+  room), the stop and moved hooks fire where it stopped, and `taken=`
+  gives the steps taken (`!ent move` / push / pull replies). A walk
+  whose hooks move nothing onto those cells costs what it did (a
+  140-step walk past 2,000 units with a hook writing another unit each
+  step: same time). A listener set leaves `listeners` by identity
+  (`walk_watch_end`): `list.remove` took the size sweep's empty set.
 - **Group teleport** (#604, user design, 1360-1363): `!ent tp group:NAME
   <x> <y> [<map>] [near=<r>]` / `group_tp(group, x, y, map=None,
   near=None)` (mutating; returns [id, x, y(, map)] per member) through

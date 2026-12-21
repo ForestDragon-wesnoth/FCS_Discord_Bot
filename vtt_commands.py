@@ -19021,10 +19021,13 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
         total_steps = sum(max(1, int(n)) for _, n in moves)
         pre_map = m.entities[eid].map
+        taken: List[int] = []
         try:
-            hook_log = m.entities[eid].move_dirs(moves)
+            hook_log = m.entities[eid].move_dirs(moves, taken=taken)
         except VTTError as e:
             return await refuse(ctx, f"❌ {e}")
+        if taken and taken[0] < total_steps:
+            total_steps = taken[0]  # stopped short (the 🛑 line says why)
         e = m.entities.get(eid)
         if e is None:
             # A hook on the way (a lethal tile/zone on_enter) removed it.

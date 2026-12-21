@@ -61947,3 +61947,66 @@ alone (the ground is the mount's), and the hidden cargo gets nothing. A
 teleport out fires the riders' on_exit; a group walk (now `walk`, it bound
 no move kind before) carries them in again; a move to another map fires
 exit on the old map and enter on the new for each visible rider.
+
+SCENARIO 1549 — A walk stops short when a hook drops a unit on its end (pass 56, user call): a 3x3 mount, a snake, a group walk and a push
+------------------------------------------------------------------------
+!match new ws ws 16 12
+!match use ws
+!ent add horse Horse 30 2 2 10 footprint_w=3 footprint_h=3
+!ent set_var horse slots.saddle.capacity 2
+!ent set_var horse slots.saddle.region all
+!ent add hero Hero 20 8 8 5 footprint_w=2 footprint_h=2
+!ent add imp Imp 5 12 8 4
+!mount hero horse saddle
+!mount imp horse saddle
+!zone new acid
+!zone fill acid rect 7 1 9 4
+!zone hook acid on_enter "kill(self) if self == 'imp' else (dismount(self) if self == 'hero' else None)"
+!zone hook acid on_stop "say(f'{self} stops in the acid')"
+!ent move horse 5 right
+?? Moved `horse` 4 step(s) to (6,2)
+?? 🛑 `horse` stops at (6,2), short of (7,2): (9,3) is occupied by `hero` now.
+?? horse stops in the acid
+!assert "entity['horse'].x == 6 and [entity['hero'].x, entity['hero'].y] == [9, 3] and not is_alive('imp')"
+!assert "cell_entity(9, 3) == 'hero' and cell_entity(8, 3) == 'horse'"
+!ent add rock Rock 50 14 11 1
+!ent add w Worm 30 2 9 5
+!part segment w w1 W1 5 5
+!part segment w w2 W2 5 5
+!zone new pit
+!zone fill pit rect 6 9 6 9
+!zone hook pit on_enter "move_entity('rock', 7, 9) if self == 'w' else None"
+!ent move w 7 right
+?? 🛑 `w` stops at (6,9), short of (9,9): (7,9) is occupied by `rock` now.
+!assert "[entity['w'].x, entity['w1'].x, entity['w2'].x] == [6, 5, 4]"
+!ent tp rock 14 11
+!ent add a A 10 2 6 5
+!ent add b B 10 2 7 5
+!ent group new herd
+!ent group add herd a b
+!zone new trap
+!zone fill trap rect 5 6 5 6
+!zone hook trap on_enter "move_entity('rock', 9, 7)"
+!ent move group:herd 7 right
+?? 🛑 `b` stops at (8,7), short of (9,7): (9,7) is occupied by `rock` now.
+!assert "[entity['a'].x, entity['b'].x, entity['rock'].x, entity['rock'].y] == [9, 8, 9, 7]"
+!ent add p P 10 1 12 5
+!zone new gust
+!zone fill gust rect 4 12 4 12
+!zone hook gust on_enter "summon({'name': 'Wall', 'vars': {'hp': 9}}, 7, 12)"
+!ent push p right 7
+?? Pushed `p` 5 cell(s) to (6,12).
+?? 🛑 `p` stops at (6,12), short of (8,12): (7,12) is occupied by `wall` now.
+!assert "entity['p'].x == 6"
+Expected: a 3x3 horse carries the 2x2 hero and an imp; its walk of 5
+was checked before it began, and the acid's hooks dismount the hero
+beside it and kill the imp on the horse's step to (6,2). The hero landed
+on (9,3), inside the cells the horse would end on, so the horse stops
+where it stands (the furthest cell short of its end where its body
+fits), with a 🛑 line and the acid's on_stop; the reply counts the 4
+steps taken. A snake's walk stops where its last segment would have
+ended on the rock a pit's hook put there, the segments trailing behind.
+In a group walk the member walking second (b) finds the rock a's hook
+moved onto its end and stops a cell short. A push stops in front of a
+wall a gust's hook summoned in its path, as a push stops at any unit in
+its way, and the reply counts the 5 cells it moved.
