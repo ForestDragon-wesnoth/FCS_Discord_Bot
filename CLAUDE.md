@@ -1334,7 +1334,9 @@ descriptions (pass numbers point at `docs/audit_history.md`):
 - **Replay differential** (journal): run every scenario, export each
   match's journal, replay it into a fresh workspace, compare the final
   state hash and the replay's own divergence report (808/808 journals
-  matched when it shipped). Pair it with a memory-equals-disk check of
+  matched when it shipped; pass 56: all but three of 1545, each changing
+  an owner limit mid-scenario, which the journal doesn't carry). Pair it
+  with a memory-equals-disk check of
   the journals, system_history.json and audit.json after every command.
 - **Reload differential** (34, 35): the same random commands on a live
   manager and on a save/load copy taken mid-game, comparing every reply and
@@ -1939,7 +1941,8 @@ hardcodes**.
   `Entity.tp` tp, `move_dirs` / `move_group_dirs` walk, `push_entity` /
   `pull_entity` push / pull (their inner walk passes `move_kind=`),
   `swap_entities` swap, `move_to_map` map, `_zone_step_once` zone, a
-  rider ejected by its vehicle's fate carried, a landing unit `arrive`
+  rider ejected by its vehicle's fate or carried into a zone by its
+  moving vehicle (`carry_riders`, §7.10) carried, a landing unit `arrive`
   (#557); a redirected driver keeps
   the kind), is bound as `move_kind` in on_entity_moved / on_entity_step,
   the tile and zone hooks and the unit-side hooks. `fire_tile_hook` /
@@ -4329,7 +4332,16 @@ hardcodes**.
   `controls_movement`, `actions`. Links are the protected `mounted_on` /
   `mount_slot` fields; occupancy derived (`vehicle_riders`, `slot_occupants`).
   Moving the vehicle carries riders, nested (`_restamp_riders_for`); a
-  driver's own move moves the rig. Hidden riders are off the ground,
+  driver's own move moves the rig. A rider standing on the vehicle's cells
+  (a seat with a region, riders of riders too) gets the ZONE hooks of
+  where it is carried (pass 56, user call: as a zone moving or growing
+  over it does), move_kind `carried`: each moving verb (a walk per step,
+  a teleport, a swap, a move to another map, group walks and teleports)
+  takes `Match.carried_rider_cells` before the move and calls
+  `carry_riders` after the vehicle's own hooks (exit, enter, and stop
+  when the move ends); a walk carries the riders each step (they waited
+  at the start cell until it ended). Tile hooks stay the vehicle's (the
+  ground is under the mount; 1548). Hidden riders are off the ground,
   unrendered, unseen and grant no vision (`hidden_rider_grants_vision`).
   A vehicle's death (`Match._mount_vehicle_died`, after `_process_death`
   leaves its guard, before the map-vehicle handling): per rider in turn
@@ -5938,7 +5950,12 @@ and carried maps' handling; L71). Message and log conditionals nest
   prompts, replies collected, a fresh partial cache per entry) with the
   RNG restored, and reports the first
   entry whose state hash differs; the rebuilt match takes the recording as
-  its journal (`_REPLAYING`) (778-780).
+  its journal (`_REPLAYING`) (778-780). Known limitation (user call,
+  pass 56): the owner limits (`!owner ceiling`, bot-wide: watcher_unit_checks,
+  status_layer_limit, selector_formula_checks, lifetime_formula_checks,
+  aura_line_checks, ...) are no part of a journal, so a replay of a match
+  whose play met a limit changed since, or one replayed on another bot,
+  can stop matching where that limit cut the work.
 - **`!match rerun [<id>]`** (W19, user design, 1276): a match rebuilt
   from the CURRENT system and templates (`!match new` from the journal's
   creation state: name, size, system, owner, co-hosts, dice seed, uid),

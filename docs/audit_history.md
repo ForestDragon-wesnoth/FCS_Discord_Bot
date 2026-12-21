@@ -2849,3 +2849,12 @@ watcher_unit_checks.
   - **A body burst given a point** (1546): `burst 5 5 2 from=ogre`
     answered "Unknown metric `5`"; it is refused naming the form `burst
     from=ogre 2`.
+- Answered by the user, then built: a rider standing on its vehicle's
+  cells gets the zone hooks of where the vehicle carries it, move_kind
+  `carried` (1548; a zone moving or growing over it already fired them,
+  the vehicle's own walk didn't): `carry_riders` from every moving verb,
+  a walk carrying its riders each step (they waited at the start cell
+  until the walk ended). Tile hooks stay the vehicle's. A group walk
+  bound no move kind; it binds `walk`, as CLAUDE.md said. Owner limits
+  changed mid-game stay out of the journal: a replay can stop matching
+  where one cut the work (documented as a known limitation).

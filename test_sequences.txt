@@ -61884,3 +61884,66 @@ server template before the unit's copy of it, so the copy reads as back
 to the norm (`(unchanged)`, it read `changed actions.swing.body` with
 the unit rewritten first) and the replay, which applies the template's
 journal entries before the command, matches.
+
+SCENARIO 1548 — Riders carried into and out of zones get the zones' hooks (pass 56, user call): walks, teleports, group walks and a move to another map
+------------------------------------------------------------------------
+!match new rz rz 14 10
+!match use rz
+!map new two 10 10
+!ent add horse Horse 30 2 2 10 footprint_w=2 footprint_h=2 map=main
+!ent set_var horse slots.saddle.capacity 1
+!ent set_var horse slots.saddle.region front
+!ent set_var horse slots.saddle.controls_movement true
+!ent set_var horse slots.hold.capacity 1
+!ent add hero Hero 20 5 8 5 map=main
+!ent add imp Imp 5 6 8 4 map=main
+!ent set_var hero slots.shoulder.capacity 1
+!ent set_var hero slots.shoulder.region all
+!mount hero horse saddle
+!mount imp hero shoulder
+!ent add cargo Cargo 5 7 8 1 map=main
+!mount cargo horse hold
+!zone new mud map=main
+!zone fill mud rect 6 1 8 8 map=main
+!zone hook mud on_enter "say(f'{self} enters mud ({move_kind})')"
+!zone hook mud on_exit "say(f'{self} leaves mud ({move_kind})')"
+!zone hook mud on_stop "say(f'{self} stops in mud')"
+!tile hook 6 2 on_enter "say(f'{self} on the ground at (6,2)')" map=main
+!passive add imp seen on_zone_entered "entity[self].muddy = zone_name"
+!ent move hero 4 right
+?? hero enters mud (carried)
+?? imp enters mud (carried)
+?? hero stops in mud
+?? horse on the ground at (6,2)
+?! hero on the ground
+?! cargo
+!assert "entity['imp'].muddy == 'mud' and in_zone('hero', 'mud')"
+!ent tp horse 1 6
+?? hero leaves mud (carried)
+?? imp leaves mud (carried)
+!ent group new herd
+!ent group add herd horse
+!ent move group:herd 4 right
+?? horse enters mud (walk)
+?? hero enters mud (carried)
+?? hero stops in mud
+?? imp stops in mud
+!ent tp horse 7 7
+!zone new deck map=two
+!zone fill deck rect 1 1 4 4 map=two
+!zone hook deck on_enter "say(f'{self} boards the deck ({move_kind})')"
+!ent tp horse 2 2 two
+?? hero boards the deck (carried)
+?? imp boards the deck (carried)
+?! cargo boards
+Expected: the hero rides in the 2x2 horse's front seat (it drives) with
+an imp on its shoulder; cargo rides inside, hidden. Driving 4 steps right
+walks the horse into the mud: the horse gets the mud's on_enter (move_kind
+`walk`), and each rider standing on the horse's cells gets its own, with
+move_kind `carried`, the step its seat's cell enters (the hero, then the
+imp riding the hero), then on_stop when the walk ends; the imp's own
+on_zone_entered passive fires. The tile hook at (6,2) fires for the horse
+alone (the ground is the mount's), and the hidden cargo gets nothing. A
+teleport out fires the riders' on_exit; a group walk (now `walk`, it bound
+no move kind before) carries them in again; a move to another map fires
+exit on the old map and enter on the new for each visible rider.

@@ -15499,6 +15499,7 @@ class Entity:
         # change during a tp, so new_cells is just old_cells shifted).
         old_cells = m.entity_cells(self, old_x, old_y)
         new_cells = m.entity_cells(self, x, y)
+        riders = m.carried_rider_cells(self.id) if fire_hooks else []
         if fire_hooks and (old_x, old_y) != (x, y):
             # Skip on_exit when teleporting to the current footprint (no
             # actual move). Matches the intuition that "tp to where I
@@ -15515,6 +15516,9 @@ class Entity:
             # "lands" re-affirms its stop, matching on_stop's tile
             # semantics which fire even on a same-cell tp.)
             log.extend(m.fire_footprint_zone_enter(self.id, old_cells, new_cells, True))
+            # The riders standing on it get the zone hooks too.
+            if riders and self.id in m.entities:
+                log.extend(m.carry_riders(self.id, riders, True))
             # Entity-side movement event. Fires once per tp call (not
             # per step), AFTER the tile hooks so a passive observing
             # the move sees the final (x, y) and any side-effects the
@@ -15645,6 +15649,7 @@ class Entity:
             step_from_x, step_from_y = self.x, self.y
             old_cells = m.entity_cells(self, step_from_x, step_from_y)
             new_cells = m.entity_cells(self, nx, ny)
+            riders = m.carried_rider_cells(self.id) if fire_hooks else []
             if fire_hooks:
                 # Per-step, fire on_exit/on_cell_exit for the cells the
                 # footprint vacates this step and the boundary on_exit for
@@ -15661,6 +15666,11 @@ class Entity:
                 log.extend(m.fire_footprint_tile_enter(self.id, old_cells, new_cells))
                 log.extend(m.fire_footprint_zone_enter(
                     self.id, old_cells, new_cells, False))
+                # Its riders come along this step (they waited at the start
+                # cell until the walk ended) with their zone hooks.
+                if riders and self.id in m.entities \
+                        and (self.map, self.x, self.y) == placed:
+                    log.extend(m.carry_riders(self.id, riders, False))
                 # Per-step entity hook: fires AFTER on_enter so
                 # passives see whatever the just-entered tile already
                 # applied (e.g. a damage tile's hp delta) on top of
@@ -15681,6 +15691,9 @@ class Entity:
             final_cells = m.entity_cells(self, self.x, self.y)
             log.extend(m.fire_footprint_tile_stop(self.id, final_cells))
             log.extend(m.fire_footprint_zone_stop(self.id, final_cells))
+            riders = m.carried_rider_cells(self.id)
+            if riders and self.id in m.entities:
+                log.extend(m.carry_riders(self.id, riders, True))
             # on_entity_moved fires ONCE for the whole stepwise move,
             # with from = origin and to = final position. Step-level
             # observation is via tile on_enter/on_exit; on_entity_moved
@@ -24429,6 +24442,70 @@ class Match:
                 self._restamp_parts_for(rider.id)
                 self._restamp_riders_for(rider.id)
 
+    def carried_rider_cells(self, vid: str
+                            ) -> List[Tuple[str, str, List[Tuple[int, int]]]]:
+        """The riders vehicle `vid` carries that stand on its cells (a seat
+        with a region, alive; riders of riders too), each with its map and
+        cells, taken before the vehicle moves, for carry_riders."""
+        out: List[Tuple[str, str, List[Tuple[int, int]]]] = []
+        todo, seen = [vid], set()
+        while todo:
+            v = todo.pop(0)
+            if v in seen:
+                continue
+            seen.add(v)
+            for r in self.vehicle_riders(v):
+                todo.append(r.id)
+                if r.is_alive and not r.is_hidden_rider:
+                    out.append((r.id, r.map, list(self.entity_cells(r))))
+        return out
+
+    def carry_riders(self, vid: str,
+                     before: List[Tuple[str, str, List[Tuple[int, int]]]],
+                     final: bool) -> List[str]:
+        """After vehicle `vid` moved (a step of a walk, a teleport, a swap, a
+        move to another map): its riders go to their seats' new cells, and
+        each rider standing on its cells (`before`, from carried_rider_cells)
+        gets the zone hooks a unit moving from its old cells to its new ones
+        gets, with move_kind `carried`: on_cell_exit / on_exit, on_enter /
+        on_cell_enter, and with `final` on_stop / on_cell_stop (a zone moving
+        or growing over a rider already fired them; pass 56, user call).
+        Tiles are the ground the vehicle stands on: their hooks stay the
+        vehicle's."""
+        if vid in self.entities:
+            self._restamp_riders_for(vid)
+        log: List[str] = []
+        tok = MOVE_KIND.set("carried")
+        try:
+            for rid, mname, old in before:
+                r = self.entities.get(rid)
+                if (r is None or not r.is_alive or not r.is_mounted
+                        or r.is_hidden_rider):
+                    continue
+                omp, nmp = self.maps.get(mname), self.map_of(r)
+                new = list(self.entity_cells(r))
+                same = omp is nmp
+                if same and set(old) == set(new):
+                    if final:
+                        log.extend(self.fire_footprint_zone_stop(
+                            rid, new, nmp))
+                    continue
+                if omp is not None:
+                    log.extend(self.fire_footprint_zone_exit(
+                        rid, old, new if same else [], omp))
+                r = self.entities.get(rid)
+                if r is None or not r.is_alive or not r.is_mounted:
+                    continue
+                nmp = self.map_of(r)
+                if (omp is nmp) != same:
+                    continue        # a hook moved it to another map
+                new = list(self.entity_cells(r))
+                log.extend(self.fire_footprint_zone_enter(
+                    rid, old if same else [], new, final, nmp))
+        finally:
+            MOVE_KIND.reset(tok)
+        return log
+
     def _detach_rider(self, rider: "Entity") -> List[str]:
         """Clear a rider's mount link and fire on_dismounted. Does NOT move
         the rider (callers place it). Returns hook log."""
@@ -29292,6 +29369,8 @@ class Match:
         a_new = self.entity_cells(ea, bx, by)
         b_old = self.entity_cells(eb, bx, by)
         b_new = self.entity_cells(eb, ax, ay)
+        a_riders = self.carried_rider_cells(a)
+        b_riders = self.carried_rider_cells(b)
         # Fire exit-side hooks at CURRENT positions before any state change,
         # so passives observe each entity still standing on its old cells.
         log += self.fire_footprint_tile_exit(a, a_old, a_new)
@@ -29309,6 +29388,9 @@ class Match:
         log += self.fire_footprint_tile_enter(b, b_old, b_new)
         log += self.fire_footprint_tile_stop(b, b_new)
         log += self.fire_footprint_zone_enter(b, b_old, b_new, True)
+        for vid, riders in ((a, a_riders), (b, b_riders)):
+            if riders and vid in self.entities:
+                log += self.carry_riders(vid, riders, True)
         log += self.fire_entity_moved(a, ax, ay, bx, by)
         log += self.fire_entity_moved(b, bx, by, ax, ay)
         return True, log
@@ -35998,6 +36080,7 @@ class Match:
         log: List[str] = []
         old_x, old_y = e.x, e.y
         old_cells = self.entity_cells(e)
+        riders = self.carried_rider_cells(e.id) if fire_hooks else []
         if fire_hooks:
             log.extend(self.fire_footprint_tile_exit(e.id, old_cells, [], src))
             log.extend(self.fire_footprint_zone_exit(e.id, old_cells, [], src))
@@ -36026,6 +36109,8 @@ class Match:
             log.extend(self.fire_footprint_tile_stop(e.id, new_cells, dest))
             log.extend(self.fire_footprint_zone_enter(e.id, [], new_cells,
                                                       True, dest))
+            if riders and e.id in self.entities:
+                log.extend(self.carry_riders(e.id, riders, True))
         if e.id not in self.entities:
             return log
         log.extend(self.fire_entity_moved(e.id, old_x, old_y, x, y,
@@ -45341,6 +45426,7 @@ class Match:
             members = [eid for eid in members if eid not in roots]
         return members
 
+    @_move_kind("walk")
     def move_group_dirs(
         self, group_name: str, moves: List[Tuple[str, int]],
         *, fire_hooks: bool = True,
@@ -45472,6 +45558,7 @@ class Match:
                 step_from_x, step_from_y = e.x, e.y
                 old_cells = self.entity_cells(e, e.x, e.y)
                 new_cells = self.entity_cells(e, nx, ny)
+                riders = self.carried_rider_cells(eid) if fire_hooks else []
                 if fire_hooks:
                     log.extend(self.fire_footprint_tile_exit(eid, old_cells, new_cells))
                     log.extend(self.fire_footprint_zone_exit(eid, old_cells, new_cells))
@@ -45482,6 +45569,9 @@ class Match:
                     log.extend(self.fire_footprint_tile_enter(eid, old_cells, new_cells))
                     log.extend(self.fire_footprint_zone_enter(
                         eid, old_cells, new_cells, False))
+                    if riders and eid in self.entities \
+                            and (e.map, e.x, e.y) == placed:
+                        log.extend(self.carry_riders(eid, riders, False))
                     # Per-step entity hook, AFTER on_enter (so a passive sees
                     # the just-entered tile's effect) — full parity with
                     # single-entity move_dirs, which group move previously
@@ -45494,6 +45584,9 @@ class Match:
                 final_cells = self.entity_cells(e, e.x, e.y)
                 log.extend(self.fire_footprint_tile_stop(eid, final_cells))
                 log.extend(self.fire_footprint_zone_stop(eid, final_cells))
+                riders = self.carried_rider_cells(eid)
+                if riders and eid in self.entities:
+                    log.extend(self.carry_riders(eid, riders, True))
                 # on_entity_moved per group member, once per member
                 # (mirrors single-entity move_dirs semantics).
                 log.extend(self.fire_entity_moved(
@@ -45723,6 +45816,7 @@ class Match:
         new_cells = self.entity_cells(e, x, y)
         if (old_x, old_y) == (x, y):
             return log
+        riders = self.carried_rider_cells(e.id) if fire_hooks else []
         if fire_hooks:
             log.extend(self.fire_footprint_tile_exit(e.id, old_cells, new_cells))
             log.extend(self.fire_footprint_zone_exit(e.id, old_cells, new_cells))
@@ -45734,6 +45828,8 @@ class Match:
             log.extend(self.fire_footprint_tile_stop(e.id, new_cells))
             log.extend(self.fire_footprint_zone_enter(e.id, old_cells,
                                                       new_cells, True))
+            if riders and e.id in self.entities:
+                log.extend(self.carry_riders(e.id, riders, True))
             if e.id in self.entities:
                 log.extend(self.fire_entity_moved(e.id, old_x, old_y, x, y))
         return log
