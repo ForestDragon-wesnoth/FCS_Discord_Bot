@@ -11423,7 +11423,7 @@ class FormulaEngine:
             set=None): spawn the server's saved template `name` (`!template
             save`) at exactly (x, y), with its body parts.
             Its id is the template name (`guardsman`, then `guardsman2`,
-            ...), or `id` (refused when taken). `args` is a dict of the
+            ...; `mk2`, then `mk2_2`), or `id` (refused when taken). `args` is a dict of the
             spawn args the template declares (`!template arg`); a template
             with on_spawn code runs it on the new unit, and a fail() there
             takes the spawn back. `set` overrides the template's values for

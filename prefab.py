@@ -1245,9 +1245,9 @@ def _mint(base: str, taken: Set[str]) -> str:
             and not logic.unreachable_id(base):
         return base
     n = 2
-    while f"{base}{n}" in taken:
+    while logic.numbered_id(base, n) in taken:
         n += 1
-    return f"{base}{n}"
+    return logic.numbered_id(base, n)
 
 
 def _keep_or_mint(oid: str, taken: Set[str]) -> str:
@@ -1259,9 +1259,10 @@ def _keep_or_mint(oid: str, taken: Set[str]) -> str:
 
 
 def _id_base(oid: str) -> str:
-    """The minting base of a saved id: its trailing digits dropped (`orc3`
-    stamps as `orc`, `orc2`, ...)."""
-    base = re.sub(r"\d+$", "", oid)
+    """The minting base of a saved id: its counter dropped (`orc3` stamps as
+    `orc`, `orc2`, ...; `herot2_3` as `herot2`, `herot2_2`, ...; `orc_3` as
+    `orc`, where it stamped as `orc_`)."""
+    base = re.sub(r"[_-]?\d+$", "", oid)
     return base or oid
 
 
@@ -1374,7 +1375,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
     # New ids: a unit keeps its saved id while that is free; a part named
     # after its root takes the root's new id as its prefix (`orc_head` of
     # `orc` -> `orc2_head`); anything else mints from its saved id without
-    # trailing digits (`orc3` -> `orc`, `orc2`, ...).
+    # its counter (`orc3` -> `orc`, `orc2`, ...).
     victim_ids: Set[str] = set()
     for v in victims:
         victim_ids |= {u.id for u in _body_tree(m, m.entities[v])}
@@ -1517,7 +1518,7 @@ def assign_ids(units: List[Dict[str, Any]], idmap: Dict[str, str],
     """New ids for saved unit dicts, into `idmap`: a unit keeps its saved
     id while that is free; a part named after its root takes the root's
     new id as its prefix (`orc_head` of `orc` -> `orc2_head`); anything
-    else mints from its saved id without trailing digits (`orc3` -> `orc`,
+    else mints from its saved id without its counter (`orc3` -> `orc`,
     `orc2`, ...). `minted` collects the ids given."""
     by_old = {u["id"]: u for u in units}
 

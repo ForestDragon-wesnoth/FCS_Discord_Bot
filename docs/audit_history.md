@@ -2920,3 +2920,9 @@ extra turns and `!turn reset` (clean).
     text. A `repeat` whose count couldn't be read (or was negative)
     skipped its block and ran the lines after it; it stops the macro, as
     a bad `if` or `let` does.
+
+After the pass (user call): an id minted from a name ending in a digit
+takes `_` before its counter (`mk2`, `mk2_2`; it was `mk22`, which read
+as a copy of `mk`), for units, clones, prefab stamps and zones
+(`numbered_id`, 1553). A prefab stamp drops such a counter whole, so a
+saved `orc_1` stamps as `orc` (it stamped as `orc_`).

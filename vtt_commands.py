@@ -43,7 +43,7 @@ from formula_index import (_watcher_slots, _status_watchers, _status_passive_slo
                            _match_formula_slots, _function_or_none, _system_formula_slots, _status_level_formulas)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
-from logic import is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
+from logic import is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
 from formula import resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL
@@ -10632,7 +10632,8 @@ def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
         "ENTITY template is a unit as JSON — vars (current hp included), "
         "statuses, passives, clamps, facing and its body-part tree — without an "
         "id or position; its NAME is the id spawned units take (`guardsman`, "
-        "`guardsman2`, ...). A PARTIAL template is a reusable container (an "
+        "`guardsman2`, ...; `mk2`, `mk2_2`, ... for a name ending in a "
+        "digit). A PARTIAL template is a reusable container (an "
         "`axe_common` item, an `orc_base` statblock) that units and templates "
         "reference: a unit holds a full copy plus a record of what it changed, "
         "and saving the unit stores only those changes. `save <unit> [name] "
@@ -10937,7 +10938,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             msg = (f"💾 {verb} template `{name}` from `{e.id}`"
                    + (f" with {len(parts)} body part(s)" if parts else "")
                    + f". `!template spawn {name} <x> <y>` makes `{name}`, "
-                     f"`{name}2`, ...")
+                     f"`{numbered_id(name, 2)}`, ...")
         return await ctx.send("\n".join([msg] + carried_lines
                                         + [f"⚠️ {n}" for n in notes]
                                         + more))
@@ -19315,7 +19316,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # !ent clone <src> <new_id> <x> <y> [<x> <y> ...]
         # One coordinate pair clones to a single cell with id <new_id>
         # (the original behavior). Multiple pairs clone once per cell,
-        # auto-numbering the ids <new_id>1, <new_id>2, ... — handy for
+        # auto-numbering the ids <new_id>1, <new_id>2, ... (orc2_1, orc2_2
+        # for a new_id ending in a digit: numbered_id) — handy for
         # dropping a squad of identical mooks without retyping !ent add.
         # All-or-nothing: every target cell and every generated id is
         # validated before any clone is created.
@@ -19393,7 +19395,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         seen_cells = set()
         seen_ids = set()
         for i, (x, y) in enumerate(pairs, start=1):
-            cid = new_id_base if single else f"{new_id_base}{i}"
+            cid = new_id_base if single else numbered_id(new_id_base, i)
             if cid in taken_ids or cid in seen_ids:
                 return await refuse(ctx,
                     f"❌ entity id `{cid}` already exists (or is "
@@ -20269,7 +20271,8 @@ registry.annotate_sub(
         "Copy <id> to one or more cells. Without coordinates the copy lands "
         "on the free cell nearest <id>'s body where its whole body fits "
         "(as a dismount: rings outward); `count=<n>` makes n copies that "
-        "way (ids <new_id>1, <new_id>2, ...), `near=<r>` keeps them within "
+        "way (ids <new_id>1, <new_id>2, ..., or orc2_1, orc2_2, ... for a "
+        "<new_id> ending in a digit), `near=<r>` keeps them within "
         "r cells of the source, all or nothing. "
         "With a single x y pair, the copy "
         "gets id <new_id> (the original behavior). With multiple pairs, "

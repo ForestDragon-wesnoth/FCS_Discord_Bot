@@ -1535,7 +1535,13 @@ hardcodes**.
   rider, Python keywords, True / None) are refused at creation
   (`Entity.__post_init__`) and as template names; `mint_entity_id` skips
   them. A digits-only id works: `entity[123]` reads unit "123". Ids that
-  aren't identifiers (`orc-1`) are read with `entity['orc-1']`.
+  aren't identifiers (`orc-1`) are read with `entity['orc-1']`. Counters
+  go on through `logic.numbered_id(base, n)`: `orc2`, and `mk2_2` for a
+  base ending in a digit (user call: `mk22` read as a copy of `mk`; a
+  digits-only base keeps the plain counter, since `entity[2_2]` is the
+  number 22), at every site that numbers ids: `mint_entity_id` (summons,
+  template spawns, parts), `!ent clone` with several copies, prefab
+  stamps, zone names (1553).
 - **`default_entity_vars`** (`!defvar`) fills MISSING vars at spawn, before
   vital validation; `!ent add` / template values win.
 - **Var schemas** (#192, 1518-1520): the system library `var_schemas`
@@ -3632,7 +3638,8 @@ hardcodes**.
   the candidates) or a unit id no unit holds (the lookups' NotFound
   wordings, `_UNIT_MISS_RES`) offers the names at least
   `suggestion_similarity` % close (difflib, default 75, 0 = off), at most
-  3; ids equal apart from digits never suggest each other; unit candidates
+  3; ids equal apart from digits (and a minted `_<n>` counter,
+  `logic._digitless`) never suggest each other; unit candidates
   are what the channel's view shows (`_refuse_with_suggestions`). A typed
   top-level command on a surface with `offer_suggestions` asks the typer
   (Discord `_SuggestView` buttons + No, only the typer; the CLI / GUI
@@ -4856,7 +4863,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   through to the definition's data when the zone's data lacks them
   (`zone_data_spec`, as a tile reads its template's). A zone without a
   name taken from a definition gets one minted like unit ids
-  (`Match.mint_zone_name`: `poison_cloud`, `poison_cloud2`). Rename takes
+  (`Match.mint_zone_name`: `poison_cloud`, `poison_cloud2`; `fire2`,
+  `fire2_2`). Rename takes
   the zones along; deleting a used definition needs `confirm` (the
   warning names the zones and `!undo command`) and detaches them (`def`
   cleared, their own data stays), so a later definition of the name takes
@@ -6068,7 +6076,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   `{role: part}` dict is accepted, each a direct part named
   `<unit>_<role>` at its x / y offset like a listed one.
 - **Name = id prefix** (user call, "for now"): template `guardsman` spawns
-  `guardsman`, `guardsman2`, ... with parts `guardsman2_head`. A chosen
+  `guardsman`, `guardsman2`, ... with parts `guardsman2_head` (`mk2`,
+  `mk2_2`, ... for a name ending in a digit, §7.1). A chosen
   id (W24, 1319): `!template spawn ... id=<id>`, `summon_template(...,
   id=)` / `summon_template_near(..., id=)` (`summon_entity(exact_id=)`,
   `logic.checked_new_unit_id`: an id word, not reserved, not taken by a
@@ -6433,7 +6442,9 @@ design is `docs/zones_prefabs_design.md` §5-§9) (908-915).
   rectangles, facings (two steps per 90°), footprint W / H swap, snake
   trail vars. GM data keeps its directional words.
 - **Ids:** a saved id is kept while the match has it free, else minted
-  from it without trailing digits (`orc3` -> `orc`, `orc2`); a part named
+  from it without its counter (`orc3` -> `orc`, `orc2`; `mk2_3` -> `mk2`,
+  `mk2_2`; `_id_base`, which can't tell a name's own digit from a counter,
+  so a taken `mk2` stamps as `mk`); a part named
   `<root>_<x>` follows its root's new id; ids a replace removes are free.
   `part_of`, `mounted_on`, `__follows` and aura anchors are remapped; GM
   vars holding ids stay as written. A zone name clash mints a new name

@@ -12847,6 +12847,22 @@ def warn_once(key: Any) -> bool:
     return True
 
 
+def numbered_id(base: str, n: int) -> str:
+    """`base` with the counter `n`, as every minted id is numbered: `orc2`,
+    and `herot2_2` for a base that ends in a digit (`herot22` read as a
+    copy of `herot`; user call). A base of digits alone keeps the plain
+    counter: a formula reads `entity[2_2]` as the number 22."""
+    if base[-1:].isdigit() and not base.replace("_", "").isdigit():
+        return f"{base}_{n}"
+    return f"{base}{n}"
+
+
+def _digitless(name: str) -> str:
+    """`name` without its digits, a minted id's counter (`_2` of
+    `herot2_2`, numbered_id) going with them."""
+    return re.sub(r"\d", "", re.sub(r"(?<=\d)_\d+$", "", name))
+
+
 def near_names(token: str, pool: Any, threshold: int,
                most: int = 3) -> List[str]:
     """The names of `pool` at least `threshold`% similar to `token`
@@ -12857,11 +12873,11 @@ def near_names(token: str, pool: Any, threshold: int,
     if threshold <= 0:
         return []
     low = str(token).lower()
-    bare = re.sub(r"\d", "", low)
+    bare = _digitless(low)
     scored = []
     for name in dict.fromkeys(str(p) for p in pool):
         nl = name.lower()
-        if nl == low or re.sub(r"\d", "", nl) == bare:
+        if nl == low or _digitless(nl) == bare:
             continue
         r = _dl.SequenceMatcher(None, low, nl).ratio() * 100
         if r >= threshold:
@@ -20321,14 +20337,14 @@ class Match:
 
     def mint_zone_name(self, base: str) -> str:
         """A zone name no map uses, minted like unit ids: `base`, `base2`,
-        `base3`, ..."""
+        `base3`, ... (`fire2`, `fire2_2`, ...: numbered_id)."""
         taken = set(self.zone_names())
         if base not in taken:
             return base
         i = 2
-        while f"{base}{i}" in taken:
+        while numbered_id(base, i) in taken:
             i += 1
-        return f"{base}{i}"
+        return numbered_id(base, i)
 
     def create_zone_from_def(self, name: Optional[str], definition: str,
                              mp: Optional["Map"] = None) -> str:
@@ -37787,9 +37803,10 @@ class Match:
     def mint_entity_id(self, prefix: str,
                        also: Optional[Set[str]] = None) -> str:
         """Return an id not currently in use, derived from `prefix`.
-        `prefix` itself if free, else prefix2, prefix3, ... A corpse's id
-        is taken, so a summoned skeleton becomes `skeleton2` while a
-        `skeleton` corpse lies around.
+        `prefix` itself if free, else prefix2, prefix3, ... (`herot2`,
+        `herot2_2`, ... for a prefix ending in a digit: numbered_id). A
+        corpse's id is taken, so a summoned skeleton becomes `skeleton2`
+        while a `skeleton` corpse lies around.
         Prefix is sanitized to a reasonable id token (whitespace/dots
         stripped) and lower-cased; falls back to 'summon' if empty.
         `also`: ids to treat as taken too (minted for units not spawned
@@ -37806,9 +37823,9 @@ class Match:
                 and not unreachable_id(base)):
             return base
         n = 2
-        while taken(f"{base}{n}"):
+        while taken(numbered_id(base, n)):
             n += 1
-        return f"{base}{n}"
+        return numbered_id(base, n)
 
     @template_routed("summon")
     @_holds_arrivals

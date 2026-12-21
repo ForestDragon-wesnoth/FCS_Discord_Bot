@@ -25614,9 +25614,9 @@ SCENARIO 830 — Snapshots and live forms carry the part subtree and segments
 !assert "parts('ogre2') == ['ogre2_claw'] and parts('ogre2_claw') == ['nail2']"
 !assert "entity[ogre2_claw].x == 6 and entity[ogre2_claw].y == 8"
 !eval "summon(entity_snapshot('worm'), 8, 8)"
-!assert "parts('worm2') == ['w12', 'w22'] and [entity[w12].x, entity[w12].y, entity[w22].x, entity[w22].y] == [8, 7, 7, 7]"
+!assert "parts('worm2') == ['w1_2', 'w2_2'] and [entity[w1_2].x, entity[w1_2].y, entity[w2_2].x, entity[w2_2].y] == [8, 7, 7, 7]"
 !ent move worm2 1 down
-!assert "[entity[w12].x, entity[w12].y, entity[w22].x, entity[w22].y] == [8, 8, 8, 7]"
+!assert "[entity[w1_2].x, entity[w1_2].y, entity[w2_2].x, entity[w2_2].y] == [8, 8, 8, 7]"
 !ent add x X 4 8 4
 !ent store_entity_into_var ogre x form
 !ent transform x form st
@@ -25630,7 +25630,7 @@ Expected: `!ent transform hero hero` keeps hero's arm `arm` at its cell
 offsets from the anchor, so a summoned ogre comes with its claw and the
 claw's nail, the claw one cell right of the new ogre. A part id under
 the unit's (`ogre_claw`) follows the new unit's (`ogre2_claw`); another
-id is kept, or minted anew when taken (`nail2`, `w12`, `w22`). A summoned
+id is kept, or minted anew when taken (`nail2`, `w1_2`, `w2_2`). A summoned
 worm brings both segments, trailing behind it as the original's do, and
 moves as one. `store_entity_into_var`
 stores the same form, so transforming X into it gives X the claw at its
@@ -33475,8 +33475,8 @@ SCENARIO 990 — A partial built on another partial, pins and force deletes keep
 !assert "entity[orc2].health == 7 and not var_has('orc2', 'hp')"
 !system set default hp_var hp
 !template spawn orc2 8 8
-!assert "entity[orc22].hp == 7 and not var_has('orc22', 'health')"
-!template refs orc22
+!assert "entity[orc2_2].hp == 7 and not var_has('orc2_2', 'health')"
+!template refs orc2_2
 ?? ← `mid` (unchanged)
 !system set default hp_var health
 !template delete base force
@@ -45409,7 +45409,7 @@ SCENARIO 1234 — `!ent clone` without coordinates finds a cell for the body and
 !assert "abs(entity[big2_big_arm].x - entity[big2].x) == 2 and entity[big2_big_arm].y == entity[big2].y"
 !ent clone big big4 count=2 near=6
 ?? 2 copies
-!assert "exists('big41_big_arm') and exists('big42_big_arm')"
+!assert "exists('big4_1_big_arm') and exists('big4_2_big_arm')"
 !ent clone big big5 count=40 near=1
 ?? ❌
 HARNESS-ALLOWS-ERRORS
@@ -57808,7 +57808,7 @@ SCENARIO 1473 — Nested carried maps in a prefab (#509): a ship's deck holds a 
 !map attach cabin rowboat_with_a_rather_long_id_123456 as=captains_cabin
 !prefab save longboat 1 8 1 8
 !prefab stamp longboat 12 8 map=main
-?? ❌ Prefab `longboat`: map `cabin`, which `rowboat_with_a_rather_long_id_123456` carries as `captains_cabin`, would be rebuilt as `rowboat_with_a_rather_long_id__captains_cabin` (45 characters)
+?? ❌ Prefab `longboat`: map `cabin`, which `rowboat_with_a_rather_long_id_123456` carries as `captains_cabin`, would be rebuilt as `rowboat_with_a_rather_long_id_captains_cabin` (44 characters)
 ?? past the 40 a map name may hold
 !assert "len(maps()) == 6"
 !prefab stamp fleet 6 1 map=main
@@ -62162,3 +62162,60 @@ parentheses (`if $(entity[hero].hp) < 19` was refused as a bad `$()`
 argument); a `$(` inside a string literal stays text. A `repeat` whose
 count can't be read stops the macro, as a bad `if` or `let` does (it
 skipped the block and ran the lines after it).
+
+SCENARIO 1553 — a name ending in a digit takes `_` before its counter: templates, summons, clones, stamps, zones
+------------------------------------------------------------------------
+!match new nu nu 24 14
+!match use nu
+!ent add src Golem 20 1 1 5 footprint_w=2 footprint_h=2
+!part add src src_core Core 5 5
+!template save src mk2
+?? `!template spawn mk2 <x> <y>` makes `mk2`, `mk2_2`, ...
+!ent remove src
+!template spawn mk2 1 1
+!template spawn mk2 4 1
+?? Spawned `mk2_2` from template `mk2` at (4,1) with 1 body part(s).
+!template spawn mk2 7 1 count=2
+?? `mk2_3` (7,1), `mk2_4` (9,1)
+!assert "part_of('mk2_2_core') == 'mk2_2' and part_of('mk2_core') == 'mk2'"
+!eval "summon_template('mk2', 13, 1)"
+?? 'mk2_5'
+!eval "summon({'name': 'Rat', 'vars': {'hp': 5, 'max_hp': 5, 'initiative': 1}}, 20, 1)"
+!eval "summon({'name': 'Rat', 'vars': {'hp': 5, 'max_hp': 5, 'initiative': 1}}, 21, 1)"
+?? 'rat2'
+!ent clone rat ogre2 count=2
+?? `ogre2_1`
+?? `ogre2_2`
+!ent clone rat ogre count=2
+?? `ogre1`
+?? `ogre2`
+!ent remove mk2_3
+!ent info mk3
+?! Did you mean
+!prefab save p1 4 1 5 2
+!prefab stamp p1 1 10
+?? Stamped prefab `p1` at (1,10): `mk2_3`.
+!ent add orc_1 Orc 5 20 10 1
+!prefab save p2 20 10 20 10
+!prefab stamp p2 22 10
+?? Stamped prefab `p2` at (22,10): `orc`.
+!assert "part_of('mk2_3_core') == 'mk2_3'"
+!eval "summon({'name': '7', 'vars': {'hp': 5, 'max_hp': 5, 'initiative': 1}}, 23, 14)"
+!eval "summon({'name': '7', 'vars': {'hp': 6, 'max_hp': 6, 'initiative': 1}}, 24, 14)"
+?? '72'
+!assert "entity[72].hp == 6"
+!zone def new fire2
+!zone new def=fire2
+!zone new def=fire2
+?? Created empty zone `fire2_2` of definition `fire2`
+Expected: a counter added to a name that ends in a digit gets `_` before
+it, so units of template `mk2` are `mk2`, `mk2_2`, `mk2_3` (they were
+`mk2`, `mk22`, `mk23`, which read as copies of `mk`), their body parts
+following (`mk2_2_core`). Summons, `!ent clone ... count=` (`ogre2_1`,
+`ogre2_2`), prefab stamps and zones made from a definition number the same
+way; other names keep the plain counter (`rat2`, `ogre1`), and so does a
+name of digits alone (`7`, `72`: `entity[7_2]` is the number 72). A stamp
+drops such a counter as it drops `orc3`'s: a saved `mk2_2` that is taken becomes
+the next free `mk2_<n>`, and a saved `orc_1` stamps as `orc` (it stamped as
+`orc_`). Ids that differ only in their counter still never suggest each
+other (`mk3` offers no `mk2_2`).
