@@ -3446,11 +3446,15 @@ hardcodes**.
   `macro_repeat_limit`, `macro_step_limit` (counts
   dispatches AND loop iterations, shared by nested runs through
   `mgr._macro_budget`), `macro_recursion_limit`; an `if` whose condition
-  can't be read stops the macro; one undo step
+  can't be read stops the macro, as does a `repeat` whose count can't be
+  read or is negative (pass 57: it skipped the block and ran on); one
+  undo step
   (425-426, 544-546, 555-556, 817). The interpreter (`_parse_macro`,
   `_exec_macro`, `_run_script`, a `_Script` per run) reads (line, text)
   pairs, shared with `!run`. `let <name> = <formula>` (#355, 1506; read-only
-  like an `if`, a `$( )` around it accepted) is read once where it stands
+  like an `if`; `$( ... )` written around a `let`, `if` / `elif` or
+  `repeat` formula or pieces of it reads as parentheses, a `$(` inside a
+  string literal staying text, `_strip_dollar`, 1552) is read once where it stands
   and pasted as text into later lines as `$name` / `${name}` (`_let_text`:
   text as is, lists and dicts one word, formula literals), shadowing a
   named arg, unseen by a nested macro run; `stop [text]` ends the macro,
@@ -4035,6 +4039,11 @@ hardcodes**.
   140-step walk past 2,000 units with a hook writing another unit each
   step: same time). A listener set leaves `listeners` by identity
   (`walk_watch_end`): `list.remove` took the size sweep's empty set.
+  A hook that changes the walker's footprint (pass 57, 1550) makes the
+  next step judge the rest of the path for the new body
+  (`walk_stop_short(rejudge=<block mode>)`: each position on the map,
+  clear of units and not blocking that mode), so a body grown mid-walk
+  stops before a unit, the map's edge or a blocking tile.
 - **Group teleport** (#604, user design, 1360-1363): `!ent tp group:NAME
   <x> <y> [<map>] [near=<r>]` / `group_tp(group, x, y, map=None,
   near=None)` (mutating; returns [id, x, y(, map)] per member) through
@@ -7259,7 +7268,7 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   rewritten by span, quotes kept (`_literal_edit`: a mention whose text
   isn't exactly the quoted name is left), a function's parameter default
   naming it too; command text (macros, aliases) as a whole word, listed
-  apart; each result re-parsed before it is stored. The reply lists what
+  apart; each result compiled before it is stored (`rewrite_problem`). The reply lists what
   was rewritten, what was left as written (a quoted mention outside a
   known position, text that can't be written), data values equal to the
   old name (possible matches, never rewritten) and the unfollowed count.
@@ -7281,13 +7290,21 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   undo step, silent (`_var_rename_units`: no var hooks; clamps follow,
   a partial marker records the move, corpses through new records), a
   unit already holding the new path per `var_name_collision` (refuse
-  refuses the whole rename). Formulas: `entity[...]` paths at or under
+  refuses the whole rename), each moved value held to the var schemas
+  (refused whole, 1551); the unit path lists naming it follow
+  (`_UNIT_PATH_LISTS`: `__private_vars`, `__team_private_vars`,
+  `__transform_keep_vars`, every `__<rule>` / `__<rule>_add` of the
+  `var_roots` rules), and a corpse's stored parts are renamed with it.
+  Formulas: `entity[...]` paths at or under
   the old one and the var functions' literal paths (`plan_var_rename`;
   store and `source.` roots left alone), whole words in command text;
   computed paths counted. `system` (`systems` capability) also renames
-  the system's default vars, default clamps, private_vars /
-  team_private_vars and the description var lists (`_var_rename_system`,
-  then `refresh_match_rules`), else names them (a private var renamed
+  the system's default vars, default clamps and the rules naming var
+  paths (`_VAR_LIST_RULES`: private_vars / team_private_vars, the
+  description var lists, transform_keep_vars, action_container_paths,
+  turnorder_tiebreak_var, the `var_roots` sources rules), its var
+  schemas (their bounds too) and var labels (`_var_rename_system`, then
+  `refresh_match_rules`), else names them (a private var renamed
   without them is public until they follow). Saved templates / prefabs
   whose units hold the old path are named, never moved
   (`_library_vars_holding`). Refused: an engine var (named with its
@@ -7299,7 +7316,13 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   after, with it the rewrite: one undo step per match (the channel's
   through `_snapshot_by_args`, every other through `_note_other_match`),
   one `!system undo` step for the system, templates / prefabs to the
-  trash. A formula that would no longer parse is left and named.
+  trash. A rewrite that wouldn't compile as its slot runs it
+  (`formula_index.compile_problem` / `rewrite_problem`: the slot's mode,
+  parameters and action mode through `FormulaEngine._prepare`, a
+  command's `$()` pieces and `!eval` bodies; only when the old text
+  compiled, else only parsing is judged) is left and named (pass 57,
+  1552: `replace=__read` stored formulas the engine refuses); the
+  renames judge their rewrites the same way.
   Refused: `call:` / `var:` / `name:` queries (the renames), `i`,
   `confirm` alone, a replacement equal to the text.
 - **Prefabs:** `prefab._used_funcs` reads calls and function values
@@ -7331,8 +7354,9 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
 - **`!template usedby <partial>`** (#370, 1500, `_usedby_text`):
   templates and prefabs built on it, directly or through another
   partial (`_partial_closure`), and for a host outside a team view the
-  units and corpses holding it in the matches they host
-  (`_live_holders`, `_held_partials`); a player read. `!template refs
+  units and corpses holding it in the matches they host, a corpse's
+  stored parts included (`_live_holders`, `_held_partials`); a player
+  read. `!template refs
   all [<partial>]` (#613, host read) lists the units of the channel's
   match whose copy a resync would change (`Match.resync_preview`: what
   `resync_container` would write, through `_resync_target`, compared

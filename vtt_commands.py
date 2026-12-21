@@ -9954,6 +9954,16 @@ def _live_holders(mgr: MatchManager, m: Match, name: str,
         held = _held_partials((c.get("entity") or {}).get("vars"), closure)
         if held:
             corpses.append(_holder_line(cid, held, name, corpse=True))
+        # The body parts the corpse holds (pass 57: a dead creature's
+        # limb holding the partial went unnamed).
+        for pd in c.get("parts") or []:
+            if not isinstance(pd, dict):
+                continue
+            held = _held_partials(pd.get("vars"), closure)
+            if held:
+                corpses.append(_holder_line(
+                    f"{cid}` part `{pd.get('id', '?')}", held, name,
+                    corpse=True))
     return units, corpses
 
 
@@ -38840,17 +38850,78 @@ def _macro_active_match(ctx, mgr):
 
 
 def _strip_dollar(expr: str) -> str:
-    """`$( ... )` around a whole `let` expression is accepted (#355)."""
+    """A control-flow formula (`let`, `if` / `elif`, `repeat`) is a formula
+    already, so a `$( ... )` written around it or around pieces of it, as
+    on a command line, is read as plain parentheses (#355; pass 57: `if
+    $(entity[hero].hp) < 18` was refused as a bad `$()` argument). Only a
+    `$(` outside string literals counts, and `$(` is never formula syntax,
+    so nothing else changes; an unclosed one is left for the formula's
+    own syntax error."""
     e = expr.strip()
-    if e.startswith("$(") and e.endswith(")"):
-        inner, depth = e[2:-1], 0
-        for ch in inner:
-            depth += {"(": 1, ")": -1}.get(ch, 0)
-            if depth < 0:
+    if "$(" not in e:
+        return e
+    drop: List[int] = []            # the `$` of each piece outside quotes
+    i, quote = 0, ""
+    while i < len(e):
+        c = e[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "$" and e.startswith("$(", i):
+            depth, j, q = 0, i + 1, ""
+            while j < len(e):
+                d = e[j]
+                if q:
+                    if d == "\\":
+                        j += 2
+                        continue
+                    if d == q:
+                        q = ""
+                elif d in "'\"":
+                    q = d
+                elif d == "(":
+                    depth += 1
+                elif d == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if j >= len(e):
                 return e
-        if depth == 0:
-            return inner.strip()
-    return e
+            drop.append(i)
+        i += 1
+    if len(drop) == 1 and drop[0] == 0 and _paren_end(e, 1) == len(e) - 1:
+        return e[2:-1].strip()
+    gone = set(drop)
+    return "".join(ch for k, ch in enumerate(e) if k not in gone)
+
+
+def _paren_end(e: str, start: int) -> int:
+    """The index of the `)` closing the `(` at `start`, quotes ignored."""
+    depth, j, q = 0, start, ""
+    while j < len(e):
+        d = e[j]
+        if q:
+            if d == "\\":
+                j += 2
+                continue
+            if d == q:
+                q = ""
+        elif d in "'\"":
+            q = d
+        elif d == "(":
+            depth += 1
+        elif d == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return -1
 
 
 async def _exec_macro(nodes, ctx, mgr, sc: "_Script",
@@ -38887,7 +38958,8 @@ async def _exec_macro(nodes, ctx, mgr, sc: "_Script",
             m = _macro_active_match(ctx, mgr)
             ran = False
             for cond, block, num in branches:
-                csrc = _macro_subst(cond, sc.mac_args, loop_idx, sc.lets)
+                csrc = _strip_dollar(_macro_subst(cond, sc.mac_args,
+                                                  loop_idx, sc.lets))
                 # A condition that can't be read stops the macro: running
                 # the other branch instead turned a typo into a game effect
                 # (a heal macro's `if true` killed the unit).
@@ -38913,22 +38985,24 @@ async def _exec_macro(nodes, ctx, mgr, sc: "_Script",
                     return ASSERT_STOP
         elif kind == "repeat":
             m = _macro_active_match(ctx, mgr)
-            csrc = _macro_subst(node[1], sc.mac_args, loop_idx, sc.lets)
+            csrc = _strip_dollar(_macro_subst(node[1], sc.mac_args,
+                                              loop_idx, sc.lets))
+            # A count that can't be read stops the macro, as an `if`
+            # condition or a `let` does (pass 57: it skipped the block and
+            # ran the lines after it, which counted on the loop).
             if m is None:
-                continue
+                raise _MacroError(f"no active match to read the `repeat` "
+                                  f"count `{csrc[:50]}`", sc.where(node[3]))
             try:
                 count = int(_macro_eval_readonly(csrc, m, sc.label))
             except (FormulaError, ValueError, TypeError) as ex:
-                await refuse(ctx, Refusal(f"bad `repeat` count "
-                                          f"`{csrc[:50]}`: {ex}",
-                                          (sc.where(node[3]),)))
-                continue
+                raise _MacroError(f"bad `repeat` count `{csrc[:50]}`: {ex} "
+                                  f"(the macro stops here)", sc.where(node[3]))
             if count < 0:
                 # A negative count used to run the block zero times silently.
-                await refuse(ctx, Refusal(f"`repeat` count `{csrc[:50]}` "
-                                          f"is {count}; it can't be "
-                                          f"negative.", (sc.where(node[3]),)))
-                continue
+                raise _MacroError(f"`repeat` count `{csrc[:50]}` is {count}; "
+                                  f"it can't be negative (the macro stops "
+                                  f"here)", sc.where(node[3]))
             cap = int(m.rules.get("macro_repeat_limit", 1000))
             if count > cap:
                 await ctx.send(f"⚠️ {sc.where(node[3])}: repeat {count} "
@@ -44185,7 +44259,45 @@ def _clamp_dict_moved(cd: Dict[str, Any], old: str,
 
 _VAR_LIST_RULES = ("private_vars", "team_private_vars",
                    "entity_description_shown_vars",
-                   "entity_description_hidden_vars")
+                   "entity_description_hidden_vars", "transform_keep_vars",
+                   "action_container_paths", "turnorder_tiebreak_var") + tuple(
+    r for r, spec in RULES_REGISTRY.items()
+    if (spec.get("schema") or {}).get("var_roots"))
+# A unit's own lists of var paths (its private marks, its source roots,
+# the vars a transform keeps): `!var rename` moves their entries with the
+# var on that unit (pass 57: a renamed var left `__private_vars` naming the
+# old path, so it read as public).
+_UNIT_PATH_LISTS = ("__private_vars", "__team_private_vars",
+                    "__transform_keep_vars") + tuple(
+    f"__{r}{tail}" for r, spec in RULES_REGISTRY.items()
+    if (spec.get("schema") or {}).get("var_roots") for tail in ("", "_add"))
+
+
+def _path_list_moved(value: Any, old: str, new: str) -> Any:
+    """A list of var paths (a list, or comma text) with `old` renamed;
+    the value itself when nothing in it names `old`."""
+    if isinstance(value, list):
+        moved = [_path_moved(w, old, new) for w in value]
+        return moved if moved != value else value
+    if isinstance(value, str):
+        words = [w.strip() for w in value.split(",")]
+        moved = [_path_moved(w, old, new) for w in words]
+        return ", ".join(w for w in moved if w) if moved != words else value
+    return value
+
+
+def _unit_path_lists_moved(vars_: Dict[str, Any], old: str,
+                           new: str) -> List[str]:
+    """Rename `old` in a unit's own path lists (_UNIT_PATH_LISTS) in
+    place; the keys changed."""
+    out = []
+    for key in _UNIT_PATH_LISTS:
+        if key in vars_:
+            moved = _path_list_moved(vars_[key], old, new)
+            if moved is not vars_[key]:
+                vars_[key] = moved
+                out.append(key)
+    return out
 
 
 def _var_rename_units(m: Match, old: str, new: str
@@ -44215,14 +44327,41 @@ def _var_rename_units(m: Match, old: str, new: str
             continue
         if clash:
             notes.append(f"`{eid}`: `{old}` replaced the `{new}` it had.")
-        plan.append((e, jcopy(value)))
+        # The var schemas (#192) hold the moved value at its new path, as
+        # any write (pass 57: a rename stored 99 under `max=10`).
+        try:
+            value = m.schema_checked(f"`{eid}`", e.vars, new, jcopy(value),
+                                     about=eid)
+        except VTTError as ex:
+            raise VTTError(f"{ex} Nothing was renamed.")
+        plan.append((e, value))
     corpses: List[Any] = []
+
+    def bodies_of(rec: Any) -> List[Dict[str, Any]]:
+        """A corpse record's bodies: the unit and the parts it holds."""
+        if not isinstance(rec, dict):
+            return []
+        return [b for b in [rec.get("entity")] + list(rec.get("parts") or [])
+                if isinstance(b, dict) and isinstance(b.get("vars"), dict)]
     for mp in m.maps.values():
         for cid, rec in sorted(mp.corpses.items()):
-            ent = rec.get("entity") if isinstance(rec, dict) else None
-            vars_ = ent.get("vars") if isinstance(ent, dict) else None
-            if isinstance(vars_, dict) and _rel_get(vars_, old)[0]:
-                corpses.append((mp, cid))
+            holding = [b for b in bodies_of(rec) if _rel_get(b["vars"], old)[0]]
+            if not holding:
+                continue
+            if mode == "refuse" and any(_rel_get(b["vars"], new)[0]
+                                        for b in holding):
+                raise VTTError(
+                    f"The corpse `{cid}` already has a var `{new}`: moving "
+                    f"its `{old}` there would overwrite it "
+                    f"(var_name_collision is refuse). Nothing was renamed.")
+            for b in holding:
+                try:
+                    m.schema_checked(f"`{b.get('id', cid)}` (a corpse)",
+                                     b["vars"], new,
+                                     jcopy(_rel_get(b["vars"], old)[1]))
+                except VTTError as ex:
+                    raise VTTError(f"{ex} Nothing was renamed.")
+            corpses.append((mp, cid))
     moved: List[str] = []
     for e, value in plan:
         _rel_del(e.vars, old)
@@ -44231,26 +44370,35 @@ def _var_rename_units(m: Match, old: str, new: str
             e.clamps = {_path_moved(p, old, new): ClampSpec.from_dict(
                 _clamp_dict_moved(c.to_dict(), old, new))
                 for p, c in e.clamps.items()}
+        lists = _unit_path_lists_moved(e.vars, old, new)
         e.mark_changed()
         m.track_template_change(e, old, deleted=True)
         m.track_template_change(e, new, deleted=False)
+        for key in lists:
+            m.track_template_change(e, key, deleted=False)
         moved.append(f"`{e.id}`")
     done_c: List[str] = []
     for mp, cid in corpses:
         rec = jcopy(mp.corpses[cid])
-        vars_ = rec["entity"]["vars"]
-        found, value = _rel_get(vars_, old)
-        if _rel_get(vars_, new)[0] and mode == "existing":
-            continue
-        _rel_del(vars_, old)
-        _rel_set(vars_, new, value)
-        cl = rec["entity"].get("clamps")
-        if isinstance(cl, dict):
-            rec["entity"]["clamps"] = {
-                _path_moved(p, old, new): _clamp_dict_moved(c, old, new)
-                if isinstance(c, dict) else c for p, c in cl.items()}
-        mp.corpses[cid] = rec
-        done_c.append(f"`{cid}`")
+        changed = False
+        for body in bodies_of(rec):
+            vars_ = body["vars"]
+            found, value = _rel_get(vars_, old)
+            if not found or (_rel_get(vars_, new)[0]
+                             and mode == "existing"):
+                continue
+            _rel_del(vars_, old)
+            _rel_set(vars_, new, value)
+            _unit_path_lists_moved(vars_, old, new)
+            cl = body.get("clamps")
+            if isinstance(cl, dict):
+                body["clamps"] = {
+                    _path_moved(p, old, new): _clamp_dict_moved(c, old, new)
+                    if isinstance(c, dict) else c for p, c in cl.items()}
+            changed = True
+        if changed:
+            mp.corpses[cid] = rec
+            done_c.append(f"`{cid}`")
     return moved, done_c, notes
 
 
@@ -44278,13 +44426,26 @@ def _var_rename_system(mgr: MatchManager, s: Any, old: str, new: str,
         out.append("default_clamps")
     for rule in _VAR_LIST_RULES:
         raw = str(mgr.system_value(s, rule) or "")
-        words = [w.strip() for w in raw.split(",")]
-        moved = [_path_moved(w, old, new) for w in words]
-        if moved != words:
+        moved = _path_list_moved(raw, old, new)
+        if moved is not raw:
             if write:
-                mgr.system_rule_write(s, rule, ", ".join(
-                    w for w in moved if w))
+                mgr.system_rule_write(s, rule, moved)
             out.append(rule)
+    # The var schemas (#192) and labels name paths too (a schema's bounds
+    # may be var paths): left behind, the renamed var lost its schema.
+    for kind in ("var_schemas", "var_labels"):
+        lib = mgr.system_library(s, kind) or {}
+        moved_lib: Dict[str, Any] = {}
+        for k, v in lib.items():
+            if kind == "var_schemas" and isinstance(v, dict):
+                v2 = {f: (_path_moved(b, old, new) if f in ("min", "max")
+                          else b) for f, b in v.items()}
+                v = v2 if v2 != v else v
+            moved_lib[_path_moved(k, old, new)] = v
+        if moved_lib != lib:
+            if write:
+                mgr.system_library_write(s, kind, moved_lib)
+            out.append(f"{kind} library")
     return out
 
 

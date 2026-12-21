@@ -15639,7 +15639,8 @@ class Entity:
         watch = m.walk_watch(self) if fire_hooks and step_path else None
         try:
             log.extend(self._walk_steps(m, step_path, placed, turns,
-                                        fire_hooks, watch))
+                                        fire_hooks, watch,
+                                        block_mode=block_mode))
         finally:
             if watch is not None:
                 m.walk_watch_end(watch)
@@ -15671,7 +15672,8 @@ class Entity:
     def _walk_steps(self, m: "Match", step_path: List[Tuple[int, int, str]],
                     placed: Tuple[Any, int, int], turns: bool,
                     fire_hooks: bool, watch: Optional[Dict[str, Any]],
-                    extra: Tuple[str, ...] = ()) -> List[str]:
+                    extra: Tuple[str, ...] = (),
+                    block_mode: Optional[str] = "walk") -> List[str]:
         """The committing phase of a walk (move_dirs, each member of a
         group walk): each step of `step_path` (cut short in place when the
         walk stops short), firing the step hooks. Marks `watch["left"]`
@@ -15681,6 +15683,7 @@ class Entity:
         if watch is not None:
             watch["cells"] = m.walk_end_cells(self, step_path, not turns)
             watch["all"] = True
+            fp = m.entity_footprint(self)
         i = 0
         while i < len(step_path):
             nx, ny, step_facing = step_path[i]
@@ -15700,9 +15703,21 @@ class Entity:
                 return log
             # Something else moved since the last step: is the end still
             # free? Else walk on only as far as the body fits.
-            if watch is not None and m.walk_watch_moved(watch):
+            # A hook that changed the body's size: every step ahead is
+            # judged again (the edge, blocking), as phase 1 judged it.
+            reshaped = (watch is not None
+                        and m.entity_footprint(self) != fp)
+            if watch is not None and (m.walk_watch_moved(watch) or reshaped):
+                mode = block_mode or ("push" if not turns else "")
                 stop = m.walk_stop_short(self, step_path[i:], extra,
-                                         forced=not turns)
+                                         forced=not turns,
+                                         rejudge=mode if reshaped else None)
+                if reshaped:
+                    fp = m.entity_footprint(self)
+                    if stop is None:
+                        watch["cells"] = m.walk_end_cells(
+                            self, step_path[i:], not turns)
+                        watch["all"] = True
                 if stop is not None:
                     log.append(m.walk_stop_line(self, stop, step_path[i:]))
                     del step_path[i + stop[0]:]
@@ -23942,16 +23957,21 @@ class Match:
 
     def walk_stop_short(self, e: "Entity",
                         ahead: List[Tuple[int, int, str]],
-                        extra: Tuple[str, ...] = (), forced: bool = False
-                        ) -> Optional[Tuple[int, str, Tuple[int, int], bool]]:
+                        extra: Tuple[str, ...] = (), forced: bool = False,
+                        rejudge: Optional[str] = None
+                        ) -> Optional[Tuple[int, str, bool]]:
         """None while the end of `e`'s walk (the steps `ahead`) is free:
         its footprint, and a snake's segments as they would trail. Else
-        (steps to take, the unit in the way, the cell it holds, fits):
-        the furthest position short of the end where the body fits (0 =
-        where it stands), fits False when none does and the walk stops
-        where it stands all the same. `forced` (a push, a pull): every
+        (steps to take, why, fits): the furthest position short of the end
+        where the body fits (0 = where it stands), fits False when none
+        does and the walk stops where it stands all the same; `why` names
+        the cell and what holds it. `forced` (a push, a pull): every
         position ahead must be free, as the push checked when it began,
-        and the move stops in front of the first that isn't."""
+        and the move stops in front of the first that isn't. `rejudge`
+        (the body changed size since the walk was checked): every step
+        ahead is judged again for the map's edge and, unless it is "",
+        for blocking in that mode, and the walk stops before the first
+        that fails, as a push halts at a wall."""
         if not ahead:
             return None
         mp = self.map_of(e)
@@ -23960,49 +23980,76 @@ class Match:
         trail = (self._snake_trail_positions(e, chain, ahead)
                  if chain else None)
 
-        def blocker(j: int) -> Optional[Tuple[str, Tuple[int, int]]]:
-            x, y = (e.x, e.y) if j == 0 else ahead[j - 1][:2]
+        def at(j: int) -> Tuple[int, int]:
+            return (e.x, e.y) if j == 0 else ahead[j - 1][:2]
+
+        def blocker(j: int) -> Optional[str]:
+            x, y = at(j)
             if not e.is_cell_stackable:
                 for cx, cy in self.entity_cells(e, x, y):
                     occ = self.cell_occupant(cx, cy, ig, mp)
                     if occ is not None:
-                        return occ, (cx, cy)
+                        return f"({cx},{cy}) is {self.occupied_text(occ)} now"
             if trail is not None:
                 hit = self._snake_trail_blocker(e, trail[j], extra)
                 if hit is not None:
-                    return hit[3], (hit[1], hit[2])
+                    return (f"({hit[1]},{hit[2]}) is "
+                            f"{self.occupied_text(hit[3])} now")
             return None
 
-        if forced:
+        def path_stop(j: int) -> Optional[str]:
+            """Why step j (1-based) can't be taken by the body as it is."""
+            (px, py), (x, y) = at(j - 1), at(j)
+            dx, dy = x - px, y - py
+            canon = _VECTOR_TO_DIRECTION.get((dx, dy))
+            for cx, cy in self.entity_cells(e, x, y):
+                if not mp.in_bounds(cx, cy):
+                    return f"({cx},{cy}) {mp.off_text(cx, cy)}"
+                if rejudge and canon and self._check_block(
+                        e.id, cx, cy, rejudge, step=(canon, dx, dy)):
+                    return f"({cx},{cy}) blocks `{e.id}`"
+            return None
+
+        reach, why = len(ahead), None
+        if rejudge is not None:
             for j in range(1, len(ahead) + 1):
+                why = path_stop(j)
+                if why is not None:
+                    reach = j - 1
+                    break
+        if forced:
+            for j in range(1, reach + 1):
                 hit = blocker(j)
                 if hit is not None:
-                    return j - 1, hit[0], hit[1], blocker(j - 1) is None
-            return None
-        end = blocker(len(ahead))
-        if end is None:
-            return None
-        for j in range(len(ahead) - 1, -1, -1):
+                    return j - 1, hit, blocker(j - 1) is None
+            if reach == len(ahead):
+                return None
+            return reach, why, blocker(reach) is None
+        if reach == len(ahead):
+            end = blocker(reach)
+            if end is None:
+                return None
+            why, top = end, reach - 1
+        else:
+            top = reach
+        for j in range(top, -1, -1):
             if blocker(j) is None:
-                return j, end[0], end[1], True
-        return 0, end[0], end[1], False
+                return j, why, True
+        return 0, why, False
 
-    def walk_stop_line(self, e: "Entity", stop: Tuple[int, str,
-                       Tuple[int, int], bool],
+    def walk_stop_line(self, e: "Entity", stop: Tuple[int, str, bool],
                        ahead: List[Tuple[int, int, str]]) -> str:
         """The reply line of a walk stopping short, tagged as a line about
         the walker."""
-        keep, occ, (cx, cy), fits = stop
+        keep, why, fits = stop
         x, y = (e.x, e.y) if keep == 0 else ahead[keep - 1][:2]
         ex, ey = ahead[-1][:2]
-        who = self.occupied_text(occ)
         if fits:
             text = (f"🛑 `{e.id}` stops at ({x},{y}), short of ({ex},{ey}): "
-                    f"({cx},{cy}) is {who} now.")
+                    f"{why}.")
         else:
             text = (f"⚠️ `{e.id}` stops at ({x},{y}), short of ({ex},{ey}): "
-                    f"({cx},{cy}) is {who} now, and no cell between had "
-                    f"room for it.")
+                    f"{why}, and no cell between had room for it.")
         return self.unit_tag(e.id) + text
 
     def _advance_snake_path(self, head: "Entity", chain: List["Entity"],

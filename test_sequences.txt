@@ -21663,7 +21663,7 @@ SCENARIO 750 — History, macro and usage replies say what happened
 ?? ❌ Unknown list kind 'nope'.
 !macro set m "repeat -1\nent hp a -1\nend"
 !macro run m
-?? `repeat` count `-1` is -1; it can't be negative.
+?? `repeat` count `-1` is -1; it can't be negative (the macro stops here)
 !assert "entity[a].hp == 19"
 !map mode pdf
 ?? ❌ Usage: `!map mode text|image|default`.
@@ -21673,8 +21673,8 @@ says it replaced the old save (it said "Saved" either way). `!history
 import` refuses a word other than `as <name>` after the path (it ignored
 it). An unknown `!history list` kind and the usage refusals of `!map` /
 `!match fog` subcommands now carry ❌ like every other refusal. A macro's
-`repeat` with a negative count is refused (it ran the block zero times
-and replied nothing).
+`repeat` with a negative count is refused and stops the macro (it ran
+the block zero times and replied nothing).
 
 SCENARIO 751 — List targets merge repeats; macro args past those given; unused answers
 ----------------------------------------------------------------------
@@ -59340,7 +59340,7 @@ HARNESS-ALLOWS-ERRORS
 ?? `strength(u)` → entity[u].stats.str * 2
 !search "* 2" replace="* ("
 ?? ⚠️ Left as written (1):
-?? - function `strength` line 1: `entity[u].stats.str * 2` — the replacement wouldn't parse
+?? - function `strength` line 1: `entity[u].stats.str * 2` — the replacement wouldn't parse ('(' was never closed)
 !search call:strength replace=x
 ?? ❌ `replace=` takes plain text: a name is renamed with its own command, which also renames the thing itself (`!func rename`, `!status rename`, `!var rename`, `!zone rename`, ...).
 !search stats i replace=x
@@ -62010,3 +62010,155 @@ In a group walk the member walking second (b) finds the rock a's hook
 moved onto its end and stops a cell short. A push stops in front of a
 wall a gust's hook summoned in its path, as a push stops at any unit in
 its way, and the reply counts the 5 cells it moved.
+
+SCENARIO 1550 — A walk or push whose hooks grow the walker's body stops where the new body fits (pass 57)
+------------------------------------------------------------------------
+!match new gw gw 12 6
+!match use gw
+!ent add w Walker 10 1 2 5
+!ent add r Rock 50 7 3 1
+!zone new swell
+!zone fill swell rect 3 1 3 6
+!zone hook swell on_enter "entity[self].footprint_w = 2"
+!zone hook swell on_cell_enter "entity[self].footprint_h = 2"
+!ent move w 5 right
+?? Moved `w` 4 step(s) to (5,2)
+?? 🛑 `w` stops at (5,2), short of (6,2): (7,3) is occupied by `r` now.
+!assert "[entity['w'].x, entity['w'].y, footprint_width('w'), footprint_height('w'), cell_entity(7, 3)] == [5, 2, 2, 2, 'r']"
+!ent add v Vine 10 1 5 4
+!zone new sprout
+!zone fill sprout rect 2 5 2 5
+!zone hook sprout on_enter "entity[self].footprint_w = 3"
+!ent move v 10 right
+?? 🛑 `v` stops at (10,5), short of (11,5): (13,5) outside 12x6.
+!assert "[entity['v'].x, footprint_width('v')] == [10, 3]"
+!ent add s Slug 10 1 6 3
+!zone new goo
+!zone fill goo rect 2 6 2 6
+!zone hook goo on_enter "entity[self].footprint_w = 3"
+!tile set 9 6 block true
+!ent move s 7 right
+?? 🛑 `s` stops at (6,6), short of (8,6): (9,6) blocks `s`.
+!assert "entity['s'].x == 6"
+!ent add p Puff 10 1 1 2
+!zone new gust
+!zone fill gust rect 2 1 2 1
+!zone hook gust on_cell_enter "entity[self].footprint_w = 3"
+!ent push p right 10
+?? Pushed `p` 9 cell(s) to (10,1).
+?? 🛑 `p` stops at (10,1), short of (11,1): (13,1) outside 12x6.
+!assert "[entity['p'].x, footprint_width('p')] == [10, 3]"
+Expected: a walk checks its whole path for the body it has when it
+starts, so a hook that grows the walker mid-walk could take it past a
+unit, off the map or onto a blocking tile. Now a step after the body
+changed shape judges the rest of the path for the new body, as a hook
+dropping a unit there does (1549): the 1x1 walker grown to 2x2 stops at
+(5,2), since at (6,2) it would cover the rock at (7,3); a vine grown 3
+wide stops at the map's edge; a slug grown 3 wide stops before the
+blocking tile at (9,6); a push stops the grown puff at the edge. Each
+stop prints its 🛑 line and the reply counts the steps taken.
+
+SCENARIO 1551 — `!var rename` follows per-unit path lists, the system's rules and libraries, corpse parts and var schemas (pass 57)
+------------------------------------------------------------------------
+!match new vr vr 12 8
+!match use vr
+!match bind pov=red
+!ent add hero Hero 20 2 2 5 team=blue secret=7 stats.str=5 stats.cap=8 gear.ring.modifiers.m1.stat=str gear.ring.modifiers.m1.op=add gear.ring.modifiers.m1.value=2
+!eval "var_set('hero', '__private_vars', ['secret'])"
+!eval "var_set('hero', '__modifier_sources', ['gear'])"
+!as player ann
+!ent info hero
+?! secret
+!as host
+!var rename secret hidden
+!as player ann
+!ent info hero
+?! hidden
+!as host
+!match unbind
+!match use vr
+!assert "var_get('hero', '__private_vars') == ['hidden']"
+!var rename gear kit
+!assert "var_get('hero', '__modifier_sources') == ['kit'] and apply_mods('hero', 'str', 5) == 7"
+!system schema set default stats.str int min=1 max=stats.cap
+!system labels set default stats.str Strength
+!system set default turnorder_tiebreak_var stats.str
+!var rename stats attrs
+?? ⚠️ System `default` still names `stats` in `turnorder_tiebreak_var`, `var_schemas library`, `var_labels library` (add `system` to rename it there).
+!var rename attrs stats
+!var rename stats attrs system
+?? 🔁 System `default`: renamed in `turnorder_tiebreak_var`, `var_schemas library`, `var_labels library`.
+!system schema list default
+?? `attrs.str`: int min=1 max=attrs.cap
+!system labels list default
+?? `attrs.str` (path): Strength
+!assert "rule_get('turnorder_tiebreak_var') == 'attrs.str'"
+!ent set_var hero attrs.str 99
+?? ❌ `hero`.attrs.str must be a whole number at most 8 (`attrs.cap`) (var schema `attrs.str`), got 99.
+!ent add ogre Ogre 30 6 4 3 footprint_w=2 footprint_h=2 loot=3 attrs.str=4 attrs.cap=8
+!part add ogre ogre_arm Arm 10 10 loot=1
+!template import axe '{"kind": "partial", "data": {"damage": 5}}'
+!template give axe ogre_arm gear.axe
+!ent kill ogre
+!template usedby axe
+?? - `ogre` part `ogre_arm` (corpse): `gear.axe`
+!var rename loot spoils
+?? on 0 unit(s) and 1 corpse(s)
+!ent revive ogre
+!assert "var_get('ogre_arm', 'spoils') == 1 and var_get('ogre', 'spoils') == 3"
+!ent set_var hero bonus 99
+!var rename bonus attrs.str
+?? ❌ `hero`.attrs.str must be a whole number at most 8 (`attrs.cap`) (var schema `attrs.str`), got 99. Nothing was renamed.
+!assert "var_get('hero', 'bonus') == 99 and var_get('hero', 'attrs.str') == 5"
+Expected: HARNESS-ALLOWS-ERRORS. `!var rename` moved a var but left the
+path lists naming it: a unit's `__private_vars` kept `secret`, so the
+renamed `hidden` showed to players (it stays hidden now), and its
+`__modifier_sources` kept `gear`, so the ring's +2 stopped counting
+(the lists `__team_private_vars`, `__transform_keep_vars` and every
+`__<rule>` / `__<rule>_add` of the sources rules follow too). The
+system's rules that name var paths (the sources rules,
+turnorder_tiebreak_var, transform_keep_vars, action_container_paths,
+the description lists, private_vars) and its var schemas (bounds
+included) and labels follow with `system`, and are named without it.
+A corpse's stored parts are renamed with it (the arm's `loot` is
+`spoils` after the revive), and `!template usedby` lists a corpse part
+holding the partial. A rename that would store a value its var schema
+refuses is refused whole.
+
+SCENARIO 1552 — `!search replace=` leaves formulas that wouldn't compile; macro control flow reads `$( )` pieces and stops on a bad `repeat` (pass 57)
+------------------------------------------------------------------------
+!match new sr sr 10 6
+!match use sr
+!ent add hero Hero 20 2 2 5
+!func def dmg x "x * 2"
+!passive add hero p1 on_turn_start "say(dmg(3))"
+!macro set m1 "!eval dmg(4)"
+!search dmg replace=__read confirm
+?? 🔁 Replaced `dmg` with `__read` in 0 stored text(s).
+?? - `hero` passive `p1` line 1: `say(dmg(3))` — the replacement wouldn't compile: `__read` isn't a name a formula can use (names starting with `__` are the engine's).
+?? - macro `m1` line 1: `!eval dmg(4)` — the replacement wouldn't compile
+!passive list hero
+?? `p1` (on_turn_start): `say(dmg(3))`
+!macro show m1
+?? 1 | !eval dmg(4)
+!search dmg replace=dmg2 confirm
+?? 🔁 Replaced `dmg` with `dmg2` in 2 stored text(s):
+!macro set m2 "let n = $(entity[hero].hp - 18)\nrepeat $n\nent hp hero -1\nend\nif $(entity[hero].hp) < 19 and \"$(\" != ''\nent set_var hero note low\nend"
+!macro run m2
+!assert "entity['hero'].hp == 18 and entity['hero'].note == 'low'"
+!macro set m3 "repeat $(entity[hero].zz)\nent hp hero -1\nend\nent set_var hero after yes"
+!macro run m3
+?? ❌ macro `m3` line 1: bad `repeat` count `entity[hero].zz`
+?? (the macro stops here)
+!assert "entity['hero'].hp == 18 and not var_has('hero', 'after')"
+Expected: HARNESS-ALLOWS-ERRORS. `!search ... replace=` re-checked only
+that a rewritten formula parses, so `replace=__read` stored
+`say(__read(3))` and the macro line `!eval __read(4)`, which the engine
+refuses when they run. Each rewrite is now compiled as its slot runs it
+(a macro's `$()` pieces and `!eval` bodies too) and one that wouldn't is
+left as written with the reason. A macro's `let`, `if` / `elif` and
+`repeat` read `$( ... )` written around a formula or pieces of it as
+parentheses (`if $(entity[hero].hp) < 19` was refused as a bad `$()`
+argument); a `$(` inside a string literal stays text. A `repeat` whose
+count can't be read stops the macro, as a bad `if` or `let` does (it
+skipped the block and ran the lines after it).

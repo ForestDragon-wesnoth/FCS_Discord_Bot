@@ -2870,3 +2870,53 @@ would trail too) and stops at the furthest position short of it where
 the body fits, with a `🛑` line and the usual stop hooks there. A push
 or a pull stops in front of a unit that appears in its path, as its own
 check does when it begins. The replies count the steps taken.
+
+## Pass 57 (by hand: the walk stop-short code, the formula index tools, the scripting bundle, var schemas)
+
+By hand: an adversarial read of pass 56's walk watch and carried riders
+(hidden riders, riders of riders, a rider killed or dismounted
+mid-walk, group walks with a member's hook moving another member, a
+snake, the 140-step walk past 2,000 units for cost); `!var rename`
+against private vars, modifier sources, partial-template markers,
+corpses with stored parts, system rules and libraries and var schemas;
+`!search replace=` and the rewriting renames against names a formula
+can't use and macro command text; `!template usedby / refs all /
+resync all` on parts, nested partials and corpses; Tab completion under
+a team view (clean); var schemas through set_vars, corpses, var_copy,
+transforms, templates, clones and the container helpers (clean); macro
+and `!run` control flow (`let`, `repeat`, `if`, `stop`, `fail`, cues,
+stepped macros, positions of refused lines); system library renames
+across a three-level chain with hides and `!system undo` (clean); group
+extra turns and `!turn reset` (clean).
+  - **A body grown mid-walk** (1550): a hook that widened the walker
+    (`footprint_w` from a zone's on_enter) let it end overlapping a unit,
+    past the map's edge or on a blocking tile, since the path had been
+    checked for the old body. The next step after a reshape judges the
+    rest of the path for the new body (`walk_stop_short(rejudge=)`), and
+    the walk or push stops where it fits with its `🛑` line.
+  - **`!var rename` left path lists behind** (1551): a unit's
+    `__private_vars` kept the old name, so a renamed private var showed to
+    players; `__modifier_sources` and the other source overrides kept it,
+    so a renamed container stopped giving its modifiers. The unit lists,
+    the system rules naming var paths (sources, tiebreak, transform keep,
+    action containers), var schemas (bounds too) and var labels follow
+    now (the system's with `system`, named without it).
+  - **`!var rename` skipped corpse parts and var schemas** (1551): a
+    corpse's stored body parts kept the old path (a revived arm had
+    neither), and a rename onto a schema'd path stored a value the schema
+    refuses. Both are covered; the schema refusal refuses the whole
+    rename. `!template usedby` now lists a corpse's stored parts holding
+    the partial.
+  - **`!search replace=` stored formulas that don't compile** (1552): only
+    parsing was checked, so `replace=__read` stored `say(__read(3))` and a
+    macro line `!eval __read(4)`, refused when they run. Each rewrite is
+    compiled as its slot runs it (`compile_problem`), the macro's `$()`
+    pieces and `!eval` bodies too; the rewriting renames use the same
+    check.
+  - **Macro control flow and `$( )`** (1552): `if $(entity[hero].hp) <
+    18` was refused as a bad `$()` argument (only a `let` took a `$( )`
+    around its whole formula). `let`, `if` / `elif` and `repeat` read
+    `$( ... )` pieces as parentheses, a `$(` in a string literal staying
+    text. A `repeat` whose count couldn't be read (or was negative)
+    skipped its block and ran the lines after it; it stops the macro, as
+    a bad `if` or `let` does.

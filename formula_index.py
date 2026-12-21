@@ -2904,9 +2904,9 @@ def plan_rename(slots: List[Slot], kind: str, old: str, new: str,
         new_text = apply_edits(text, edits)
         if new_text == text:
             continue
-        if sl.mode in ("eval", "exec") and a.error is None and analyze(
-                new_text, sl.mode, sl.params, sl.func_params).error:
-            left.append(hit(sl, 1, (0, 0), "the rewrite wouldn't parse"))
+        why = rewrite_problem(sl, new_text)
+        if why is not None:
+            left.append(hit(sl, 1, (0, 0), f"the rewrite {why}"))
             continue
         if sl.write is None:
             left.append(hit(sl, 1, (0, 0), "can't be rewritten here"))
@@ -2980,9 +2980,9 @@ def plan_var_rename(slots: List[Slot], old: str, new: str,
         new_text = apply_edits(text, edits)
         if new_text == text:
             continue
-        if sl.mode in ("eval", "exec") and a.error is None and analyze(
-                new_text, sl.mode, sl.params, sl.func_params).error:
-            left.append(hit(sl, 1, (0, 0), "the rewrite wouldn't parse"))
+        why = rewrite_problem(sl, new_text)
+        if why is not None:
+            left.append(hit(sl, 1, (0, 0), f"the rewrite {why}"))
             continue
         if sl.write is None:
             left.append(hit(sl, 1, (0, 0), "can't be rewritten here"))
@@ -2990,6 +2990,88 @@ def plan_var_rename(slots: List[Slot], old: str, new: str,
         rewrites.append(Rewrite(sl, new_text, _changed_lines(text, new_text),
                                 ww))
     return RenamePlan(rewrites, left, unf, [])
+
+
+def compile_problem(text: str, sl: Slot) -> Optional[str]:
+    """Why the formula engine would refuse `text` stored in `sl`, judged
+    on its own: names and calls it can't know about here (a `!func`
+    defined later, a hook's binding) pass, so what is left is what no
+    context makes legal (a `__` engine name, disallowed syntax, a syntax
+    error). None when it compiles, or for text that isn't a formula."""
+    if not isinstance(text, str):
+        return None
+    if sl.mode == "command":
+        # A macro line's `$()` pieces and `!eval` programs.
+        for src, mode in _command_formulas(text):
+            why = compile_problem(src, sl._replace(mode=mode, params=frozenset(),
+                                                   action_mode=False))
+            if why is not None:
+                return why
+        return None
+    if sl.mode not in ("eval", "exec"):
+        return None
+    src = normalize_body_source(text)
+    try:
+        tree = ast.parse(src, mode=sl.mode)
+    except SyntaxError as ex:
+        return f"wouldn't parse ({ex.msg})"
+    calls, names, roots = set(), set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            calls.add(node.func.id)
+        elif isinstance(node, ast.Attribute):
+            base = node.value
+            while isinstance(base, ast.Attribute):
+                base = base.value
+            if isinstance(base, ast.Name):
+                roots.add(base.id)
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+    clean = lambda ids: frozenset(i for i in ids if not i.startswith("__"))
+    try:
+        _formula.FormulaEngine._prepare(
+            src, sl.mode, known_funcs=clean(calls),
+            known_params=clean(names - calls) | frozenset(sl.params)
+            | clean(roots),
+            action_mode=bool(sl.action_mode), attr_roots=clean(roots))
+    except Exception as ex:  # noqa: BLE001 - every refusal is a reason
+        return "wouldn't compile: " + str(ex).split("\n")[0]
+    return None
+
+
+def rewrite_problem(sl: Slot, new_text: str) -> Optional[str]:
+    """Why a rewrite of `sl`'s text to `new_text` must be left: it
+    compiled (compile_problem) and the new text doesn't; or, for a text
+    that didn't compile here, it parsed and the new text doesn't."""
+    if compile_problem(sl.text, sl) is None:
+        return compile_problem(new_text, sl)
+    if sl.mode in ("eval", "exec") and analyze(
+            sl.text, sl.mode, sl.params, sl.func_params).error is None \
+            and analyze(new_text, sl.mode, sl.params,
+                        sl.func_params).error:
+        return "wouldn't parse"
+    return None
+
+
+def _command_formulas(text: str) -> List[Tuple[str, str]]:
+    """The formulas in command text (macro lines, alias expansions): each
+    `$()` piece as an expression, an `!eval` line's program; holes (`$1`,
+    `${name}`) read as identifiers, as _analyze_command reads them."""
+    out: List[Tuple[str, str]] = []
+    for raw in text.split("\n"):
+        line = _HOLE_RE.sub(lambda mo: "_" + "x" * (len(mo.group(0)) - 1),
+                            raw)
+        for a, b in _formula._dollar_spans(line):
+            out.append((line[a + 2:b - 1], "eval"))
+        stripped = line.lstrip().lstrip("!")
+        if stripped.startswith("eval ") and "$(" not in line:
+            body = stripped[5:].strip()
+            if body[:1] in "'\"" and body.endswith(body[:1]) and len(body) > 1:
+                body = body[1:-1]
+            if body.startswith("--"):
+                continue    # --as / --trace options before the formula
+            out.append((body, "exec"))
+    return out
 
 
 def plan_replace(slots: List[Slot], needle: str, new: str) -> RenamePlan:
@@ -3004,13 +3086,12 @@ def plan_replace(slots: List[Slot], needle: str, new: str) -> RenamePlan:
         new_text = sl.text.replace(needle, new)
         if new_text == sl.text:
             continue
-        if sl.mode in ("eval", "exec") and _analysis(sl).error is None \
-                and analyze(new_text, sl.mode, sl.params,
-                            sl.func_params).error:
+        why = rewrite_problem(sl, new_text)
+        if why is not None:
             line = normalize_body_source(
                 sl.text[:sl.text.index(needle)]).count("\n") + 1
             left.append(Hit(sl.where, line, line_text(sl.text, line).strip(),
-                            (0, 0), True, "the replacement wouldn't parse"))
+                            (0, 0), True, f"the replacement {why}"))
             continue
         if sl.write is None:
             left.append(Hit(sl.where, 1, "", (0, 0), True,
