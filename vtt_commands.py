@@ -1333,18 +1333,25 @@ class CommandRegistry:
                     and self._resolve_alias(name, args, mgr, ctx)[0].lower()
                     not in ("again", "as", "server")):
                 _remember_command(mgr, ctx, name, args)
+            follow = False
             try:
                 result = await self._run(name, args, ctx, mgr)
                 # X41: only after a command that may change a match (a
                 # read moves no team).
-                if outer and not _DRY_ACTIVE.get() \
-                        and _changes_match(name, args):
-                    await _follow_team_bindings(ctx, mgr)
+                follow = (outer and not _DRY_ACTIVE.get()
+                          and _changes_match(name, args))
             finally:
                 if outer:
                     _record_server_changes(mgr, ctx, name, args, pre_text,
                                            pre_matches, _AUDIT_NOTES.get())
-                    _journal_after(mgr)
+                    # After the journal's entries (a `systems` entry's hash
+                    # is the edit's): what a binding's move changes is
+                    # stored as the state it left.
+                    try:
+                        if follow:
+                            await _follow_team_bindings(ctx, mgr)
+                    finally:
+                        _journal_after(mgr)
             await _flush_formula_log(ctx)
             if outer:
                 await _post_window_elsewhere(ctx, mgr)
@@ -3026,6 +3033,13 @@ def _journal_systems(mgr: MatchManager, ctx: ReplyContext,
             continue                # it already holds these (a replay)
         m.journal.add({"kind": "systems", "at": _now_iso(),
                        "by": COMMAND_USER.get() or "", "uid": ctx_user(ctx),
+                       "ch": ctx.channel_key,
+                       # Whether the command's channel showed this match:
+                       # then the command's settling (end_turn() and
+                       # side_auto_end, the watcher poll) ran on it before
+                       # the hash, and a replay runs it too.
+                       "here": mgr.active_by_channel.get(ctx.channel_key)
+                       == mid,
                        "cmd": [name] + list(args),
                        "system_name": m.system_name,
                        "systems": now,
@@ -14048,6 +14062,13 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                 if verbose:
                     out.append(journal_entry_text(e))
             elif kind == "systems":
+                # The match before the edit, as the command's settling
+                # judged what it changed (a rule alone changes no undo
+                # state, so an occluded aura isn't redrawn for it).
+                sys_pre = (m.to_dict(include_history=False)
+                           if int(m.rules.get(
+                               "autosave_command_retention_turns", 10)) != 0
+                           else None)
                 for sn, d in (e.get("systems") or {}).items():
                     mgr.systems[sn] = GameSystem.from_dict(copy.deepcopy(d))
                 if e.get("system_name") in mgr.systems:
@@ -14059,14 +14080,13 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                 # J20: the edit's command settled the match after it (the
                 # suppression judgement, the watcher poll) before the entry
                 # took its hash; the replay settles the same way and checks.
-                try:
-                    if m.suppress_trigger_names():
-                        m.judge_suppression()
-                    if m.has_watchers():
-                        m.fire_watchers()
-                    _release_holds(m)
-                except VTTError:
-                    pass
+                # A match the command's channel showed also went through
+                # the command's end_turn() / side_auto_end settle and the
+                # rest of the dispatcher's settling (a side the edit made
+                # done passed); one it didn't show only took the rules.
+                if e.get("here", True):
+                    await _replay_system_settle(ctx, mgr, mid, e, sys_pre)
+                m = mgr.matches.get(mid) or m
                 _take_formula_log()
                 if (first_off is None and e.get("hash")
                         and state_hash(m.to_dict(include_history=False))
@@ -14086,6 +14106,38 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
             continue
         break
     return {"ran": ran, "off": first_off}
+
+
+async def _replay_system_settle(ctx: ReplyContext, mgr: MatchManager,
+                                mid: str, e: Dict[str, Any],
+                                pre: Optional[Dict[str, Any]]) -> None:
+    """A replayed `systems` entry of a match the command's channel showed:
+    the settling the dispatcher ran after the edit, in its order (a
+    reaction window left unanswered, end_turn() and side_auto_end, the
+    end-of-command settling, the watcher poll, held deaths), in the
+    command's channel as its author."""
+    cmd = [str(w) for w in (e.get("cmd") or ["system"])]
+    rctx = _ReplayCtx(ctx, str(e.get("ch") or ctx.channel_key),
+                      e.get("uid"), str(e.get("by") or ""))
+    with _channel_pointed_at(mgr, rctx.channel_key, mid):
+        try:
+            await _close_unanswered_window(rctx, mgr, cmd[0], cmd[1:])
+            await _settle_end_turn(rctx, mgr, True)
+            await _settle_after(rctx, mgr, cmd[0], cmd[1:], mid, pre,
+                                set())
+            m = mgr.matches.get(mid)
+            if m is not None and m.has_watchers():
+                fired = getattr(m, "_watchers_fired", 0)
+                m.fire_watchers()
+                if getattr(m, "_watchers_fired", 0) != fired:
+                    if m._grants_present():
+                        m.surface_log(m.sync_zone_grants())
+                    await _close_unanswered_window(rctx, mgr, cmd[0],
+                                                   cmd[1:])
+                    await _settle_end_turn(rctx, mgr, True)
+            _release_holds(mgr.matches.get(mid))
+        except VTTError:
+            pass
 
 
 class _HolderCtx:
@@ -21161,6 +21213,12 @@ async def _follow_team_bindings(ctx: ReplyContext,
             continue
         m.unbind_channel(ck)
         dest.bind_channel(ck, label=meta.get("label"), pov=team)
+        # Both matches changed after their journal entries were taken: the
+        # storage commit stores what moved (_journal_outside).
+        handled = getattr(mgr, "_journal_handled", None)
+        if handled is not None:
+            handled.discard(m.id)
+            handled.discard(dest.id)
         if "follow" in meta:
             dest.bound_channels[ck]["follow"] = meta["follow"]
         if mgr.active_by_channel.get(ck) in (m.id, None):
@@ -22138,6 +22196,12 @@ def _preview_cells(ctx, m, toks: List[str],
             raise VTTError("`cover` measures a burst from a point (a cell, "
                            "a grid line x.5 or a unit's id), not from a "
                            "whole body.")
+        if len(toks) > 3 and toks[3].lower() not in _DIST_METRICS:
+            # `burst 5 5 2 from=ogre`: from= takes the point's place.
+            raise VTTError(f"`burst from=<eid> <r> [metric]` measures from "
+                           f"the unit's whole body, so it takes no point: "
+                           f"`burst from={origin} {toks[-1] if len(toks) > 1 else '<r>'}`"
+                           f" or `burst <x> <y> <r>`.")
         r = _preview_num(toks, 1, "the radius")
         metric = _default_metric(m)
         if len(toks) > 2:
@@ -25216,6 +25280,10 @@ def _selector_notes(m: Match, selectors, pov: Optional[str] = None
     notes: List[str] = []
     for _neg, alts in selectors:
         for kind, key, val in alts:
+            if kind == "named" and isinstance(val, _NamedSet):
+                notes.extend(n.replace("⚠️ ", f"⚠️ `@{key}`: ", 1)
+                             for n in _selector_notes(m, val.preds, pov))
+                continue
             if kind == "where" and isinstance(val, _WhereState) \
                     and val.errors:
                 notes.append(
@@ -25253,7 +25321,13 @@ def selector_words(m: Match, name: str) -> List[str]:
         hint = (" Did you mean " + ", ".join(f"`@{c}`" for c in close)
                 + "?") if close else " `!selector list` names them."
         raise VTTError(f"No selector `@{name}`.{hint}")
-    return split_command_line(entry_body(entry))
+    return selector_split(entry_body(entry))
+
+
+def selector_split(text: str) -> List[str]:
+    """A named selector's stored text back into its words, split as
+    `!find`'s arguments are (a quoted first word stays one word)."""
+    return split_command_args("find", text)
 
 
 class _NamedSet:
@@ -25261,10 +25335,14 @@ class _NamedSet:
     on first need (a query over the living never reads them, so a word
     that refuses corpses, `action:`, refuses only `!find dead @x`)."""
 
-    def __init__(self, units: "frozenset[str]", corpse_fn: Callable[[], Any]):
+    def __init__(self, units: "frozenset[str]", corpse_fn: Callable[[], Any],
+                 preds: Any = None):
         self.units = units
         self._corpse_fn = corpse_fn
         self._corpses: Optional["frozenset[str]"] = None
+        # The selector's own words as bound, so the query's notes name a
+        # `where:` that failed inside it (_selector_notes).
+        self.preds = preds or []
 
     def corpses(self) -> "frozenset[str]":
         if self._corpses is None:
@@ -25315,7 +25393,7 @@ def _bind_find_named(ctx: ReplyContext, m: Match, selectors) -> list:
                                                   preds, pov)]
             finally:
                 _NAMED_SELECTORS.reset(tok2)
-        return _NamedSet(units, corpses)
+        return _NamedSet(units, corpses, preds)
 
     out = []
     for neg, alts in selectors:
@@ -39479,10 +39557,18 @@ _SELECTOR_LISTING_WORDS = ("show:", "sort:", "sum:", "avg:", "min:", "max:")
 
 def selector_text(words: List[str]) -> str:
     """Selector words as stored: a word holding spaces quoted, so the
-    stored text splits back into the same words."""
-    return " ".join(shlex.quote(w) if (not w or any(c.isspace() for c in w)
-                                       or any(c in w for c in "\"'"))
-                    else w for w in words)
+    stored text splits back into the same words (selector_split). A
+    `where:` word keeps its formula in double quotes, as it is typed
+    (`where:"entity[self].hp > 1"`), where the formula holds none."""
+    def one(w: str) -> str:
+        if w and not any(c.isspace() for c in w) \
+                and not any(c in w for c in "\"'"):
+            return w
+        mo = re.match(r"(!?where:)(.*)$", w, re.DOTALL)
+        if mo and '"' not in mo.group(2) and "\\" not in mo.group(2):
+            return mo.group(1) + '"' + mo.group(2) + '"'
+        return shlex.quote(w)
+    return " ".join(one(w) for w in words)
 
 
 def check_selector_text(name: str, words: List[str],
@@ -42368,8 +42454,8 @@ def _check_imported_libraries(sname: str, d: Dict[str, Any]) -> None:
     sels = lib("selectors")
     for sname, body in sels.items():
         try:
-            words = split_command_line(entry_text("selectors", "selector",
-                                                  sname, body))
+            words = selector_split(entry_text("selectors", "selector",
+                                              sname, body))
             check_selector_text(sname, words, sels)
         except (VTTError, ValueError) as ex:
             raise VTTError(f"{own}: selector `{sname}`: {ex}")
@@ -43870,6 +43956,12 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
     # (#151): a bare word of that spelling may be a unit or anything.
     plan = formula_index.plan_rename(slots, kind, old, new, funcs,
                                      whole_word=kind != "selector")
+    # The server templates first: a unit's copy of a partial rewritten
+    # after it reads as back to the norm (the journal replays the
+    # templates' entries before the command, so a replay agrees).
+    tpl_left: List[Any] = []
+    tpl_done, tpl_listed = _fi_rewrite_library(
+        ctx, mgr, kind, old, new, _fi_templates_opt(args), left=tpl_left)
     log = formula_index.apply_plan(plan)
     if system is not None and any(
             rw.slot.where.startswith(("rule `", "default passive `"))
@@ -43885,9 +43977,6 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
                                              lib)
             elif fname in m.formula_functions:
                 m.formula_functions[fname].defaults[p] = new
-    tpl_left: List[Any] = []
-    tpl_done, tpl_listed = _fi_rewrite_library(
-        ctx, mgr, kind, old, new, _fi_templates_opt(args), left=tpl_left)
     plan.left.extend(h for h in tpl_left if h.certain)
     data: List[str] = []
     if m is not None and system is None and kind not in ("function",):

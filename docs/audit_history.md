@@ -2788,3 +2788,64 @@ reproduced on `b2fb4b7` before the fix. Scenarios 1381-1398.
   source ends at once under if_source_lost remove (1401); a host's
   `!foreach` in a team-view channel skips hidden units unless
   pov_host_names_hidden (1402).
+
+## Pass 56 (by hand: team statuses, taunt and fear, line kinds, shapes, auras, spawns, named selectors; the replay differential over the whole suite)
+
+By hand: charm and home teams through template save / spawn, revive,
+transform, replace, revert, status rename and a cleared `team_while`;
+taunt and fear on a 2x2 source with a located tail, list and location
+targets, a source transferred to another match; cone and occluded auras on
+a 2x2 body through turns (diagonals too), undo, transform, a cross-map
+move, prefab stamps, `!map copy` and death; line kinds without a caster,
+with bad filters, `when:` errors, voids and huge sizes; shaped zone
+placement at the map's edge and every facing; grow and shrink with hooks,
+undo and auras; zone spawns with located parts, `fit=anchor`, auras and
+another map; spawn overrides against var schemas; zone listings under fog
+naming a hidden anchor (clean). A command fuzzer over the newest commands
+(16 seeds, ~5,000 commands) found the first bug below. The replay
+differential (every scenario's journals exported and replayed into a fresh
+server under the same id) over all 1545 scenarios found the journal bugs;
+what remains are owner limits changed mid-scenario with `!owner ceiling`
+(1433, 1439, 1545), which the journal doesn't carry, like
+watcher_unit_checks.
+  - **Named selector with a quoted word** (1546): `selector_words` split
+    the stored text as a command line, whose first word is the command
+    root, so `!selector def x where:"..."` then `!find @x` answered
+    "💥 No closing quotation". The text is now stored with each word
+    quoted only where needed (`selector_text`) and read back with
+    `!find`'s splitter (`selector_split`, also in the system import
+    check). A `where:` failing inside a named selector printed no ⚠️;
+    `_selector_notes` now reads the selector's own words
+    (`_NamedSet.preds`). The formula index reads every quoted form of a
+    `where:` word.
+  - **`__home_team` written by hand** (1546): a GM write or delete of the
+    engine's home team was accepted: deleting it mid-charm lost the home
+    team, writing it on a unit with no team status left a stray key that
+    changed the team at the next status change. `write_var`,
+    `remove_var` and spawn overrides refuse it naming the team var.
+  - **A system edit's settling missing from the journal** (1547): `!system`
+    commands are journaled as `systems` entries only, and the hash such an
+    entry takes includes what the command's settling did afterwards
+    (side_auto_end passing a side, an unanswered window closing, the
+    end-of-command settling, the watcher poll). The replay applied the
+    rules alone and stopped matching (1428, 1429). The entry records the
+    command's channel and whether it showed the match (`ch`, `here`); a
+    replay of such an entry runs the same settling in that channel
+    (`_replay_system_settle`), `_settle_after` judged against the state
+    before the edit (a rule alone redraws no occluded aura; running it
+    unconditionally broke 1543's replay).
+  - **A binding's follow lost from the journal** (1547): the move of a
+    binding following its team (#634) ran after the command's journal
+    entry, and the storage commit's outside-state check skipped matches
+    already handled, so the move was never stored and the next entry
+    stopped matching (1469). It now runs after the journal's entries and
+    the server-wide record, and takes the two matches it changes out of
+    the handled set; `_journal_after` still runs if it raises.
+  - **Rename rewrite order** (1547): `!status rename ... templates=yes`
+    rewrote the unit's copy of a partial before the template, so the copy
+    kept an override equal to the new base, and a replay (template entries
+    first) left none (1493). `_rename_rewrite` now rewrites the templates
+    first; the unit's copy reads as back to the norm.
+  - **A body burst given a point** (1546): `burst 5 5 2 from=ogre`
+    answered "Unknown metric `5`"; it is refused naming the form `burst
+    from=ogre 2`.

@@ -61756,3 +61756,131 @@ auras redraw only when their unit moves (closing the wall leaves both
 as they were, the ogre's walk redraws its own). Back at the default,
 the elf's aura loses (6,4) after the next command. A prefab carries the
 auras with their line kind.
+
+SCENARIO 1546 — Pass 56 fixes: a named selector holding a quoted `where:`, its failures named, `__home_team` kept by the engine, a body burst given a point
+------------------------------------------------------------------------
+!match new ps ps 12 10
+!match use ps
+!ent add ogre Ogre 40 4 4 10 footprint_w=2 footprint_h=2 team=red
+!ent add hero Hero 20 9 4 5 team=blue
+!ent add rat Rat 5 9 8 3 team=red
+!selector def tough where:"entity[self].hp > 15"
+!selector show tough
+?? where:"entity[self].hp > 15"
+!find @tough ids
+?? ogre
+?? hero
+?! rat
+!selector def risky where:"entity[self].hp / (entity[self].hp - 40) > 0"
+!find @risky ids
+?? ⚠️ `@risky`:
+!selector def mixed team=red where:"entity[self].hp > 15"
+!foreach @mixed ; ent hp $id 39
+!assert "entity['ogre'].hp == 39 and entity['rat'].hp == 5 and entity['hero'].hp == 20"
+!status def charm
+!status team_while charm blue
+!status apply ogre charm
+!assert "entity['ogre'].team == 'blue' and home_team('ogre') == 'red'"
+!ent set_var ogre __home_team blue
+?? the engine keeps it (on `ogre`)
+!ent unset_var ogre __home_team
+?? the engine keeps it (on `ogre`)
+!assert "home_team('ogre') == 'red'"
+!ent set_var ogre team green
+!assert "home_team('ogre') == 'green' and entity['ogre'].team == 'blue'"
+!template save rat ratt
+!template spawn ratt 1 9 set.__home_team=blue
+?? the engine keeps it
+!status dispel ogre charm 1
+!assert "entity['ogre'].team == 'green'"
+!map preview burst 5 5 2 from=ogre
+?? takes no point: `burst from=ogre 2`
+!map preview burst from=ogre 2
+Expected: a named selector stored with a quoted `where:` formula keeps
+the quotes (`!selector show` prints `where:"entity[self].hp > 15"`) and
+reads back as one word: `!find @tough` lists the 2x2 ogre and the hero
+(it answered "💥 No closing quotation" before, its words split as a
+command line). A `where:` failing inside a named selector is named with
+the selector (`⚠️ `@risky`: `where:` failed on 1 candidate ...`), as a
+typed one is; a sweep over a named selector mixing words acts on the
+red ogre alone. `__home_team` is the engine's: writing or deleting it is
+refused naming the team var, so the charmed ogre keeps `red` as its home
+until its team var is written (`green`, while the charm keeps it blue);
+a spawn override `set.__home_team=` is refused the same way. Dispelling
+the charm returns the ogre to `green`. `burst 5 5 2 from=ogre` is refused
+naming the form `burst from=ogre 2`, which previews the burst from the
+whole 2x2 body.
+
+SCENARIO 1547 — Pass 56 fixes: journals that replay a side passed by a system edit, a binding that followed its team, and a rename rewriting a template and a unit
+------------------------------------------------------------------------
+!match new js js 10 8
+!match use js
+!system set default turn_mode team
+!ent add hero Hero 20 1 1 15 team=blue
+!ent add ogre Ogre 40 5 5 12 footprint_w=2 footprint_h=2 team=red
+!turn next
+!turn done hero
+!system set default side_auto_end true
+?? ⏭ side_auto_end: every unit of `blue` is done.
+!turn
+!match journal export js.json
+?file copy saves/js.json ../rp/saves/js.json
+!as server rp
+!match replay js.json
+?? ✅ The state matched the recording after every command.
+!assert "current_team() == 'red'"
+!as server local
+!system unset default side_auto_end
+!system unset default turn_mode
+!match new town Town 8 6
+!match new keep Keep 8 6
+!match use keep
+!match link town
+!match use town
+!ent add hero Hero 20 2 2 9 footprint_w=2 footprint_h=2 team=party
+!ent add orc Orc 10 6 5 3 team=foes
+!as channel partyc
+!match use town
+!match bind pov=party follow=team
+!as channel CLI
+!match use town
+!eval "transfer_entity('hero', 'keep', 2, 2)"
+!match channels town
+?! partyc
+!ent hp orc 5
+!match journal export town.json
+?file copy saves/town.json ../rp2/saves/town.json
+!as server rp2
+!match replay town.json
+?? ✅ The state matched the recording after every command.
+!as server local
+!match new rn rn 10 8
+!match use rn
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2
+!status def burn
+!ent set_var ogre gear.axe.actions.swing.target entity
+!ent set_var ogre gear.axe.actions.swing.body "status_apply(target, 'burn')"
+!template save ogre axe path=gear.axe
+!template give axe ogre bag.axe
+!status rename burn fire templates=yes
+?? 🔁 Rewrote server templates / prefabs
+!template refs ogre
+?? `bag.axe` ← `axe` (unchanged)
+!match journal export rn.json
+?file copy saves/rn.json ../rp3/saves/rn.json
+!as server rp3
+!match replay rn.json
+?? ✅ The state matched the recording after every command.
+!as server local
+Expected: `!system set default side_auto_end true` passes blue's side
+(its only unit is done), and the journal's `systems` entry records it: a
+replay in another server runs the edit's settling (the command's channel
+showed the match, so `here` is set) and matches the recording, ending on
+red's turn; it stopped matching at #7 before. A party binding following
+its team out of `town` is stored in town's journal (the move came after
+the command's entry and was lost), so the replay matches through the
+next command. `!status rename burn fire templates=yes` rewrites the
+server template before the unit's copy of it, so the copy reads as back
+to the norm (`(unchanged)`, it read `changed actions.swing.body` with
+the unit rewritten first) and the replay, which applies the template's
+journal entries before the command, matches.

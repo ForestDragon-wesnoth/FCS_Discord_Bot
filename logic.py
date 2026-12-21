@@ -270,6 +270,16 @@ TEAM_LABEL_MAX = 60
 TEAM_WRITE_FIELD = "on_team_write"
 TEAM_WRITE_MODES = ("keep", "remove")
 HOME_TEAM_KEY = "__home_team"
+
+
+def home_team_write_error(uid: Optional[str], team_var: str) -> str:
+    """The refusal of a write or delete of HOME_TEAM_KEY: the engine keeps
+    it, from the team var (#344)."""
+    on = f" (on `{uid}`)" if uid else ""
+    return (f"`{HOME_TEAM_KEY}` is the team a unit returns to when its "
+            f"team statuses end, and the engine keeps it{on}. Write the "
+            f"team var `{team_var}`: while a team status decides the team, "
+            f"that sets the home team.")
 STATUS_TEAM_STAMP_KEY = "__team_at"
 STATUS_SOURCE_TEAM_KEY = "__source_team"
 # A status that ends at its bearer's death: a status field, else the
@@ -15828,6 +15838,9 @@ class Entity:
                 raise VTTError(
                     f"`{seg0}` is derived from `{num_v}`: "
                     f"write the size number there (on `{self.id}`).")
+            if seg0 == HOME_TEAM_KEY:
+                raise VTTError(home_team_write_error(self.id,
+                                                     self._team_var_name()))
             if path == "__size_total_mode" and value not in (
                     "body", "sum", "max"):
                 raise VTTError(
@@ -16228,6 +16241,10 @@ class Entity:
             handled = self._match.direct_team_write(self, None)
             if handled is not None:
                 return handled
+        if self._match is not None and \
+                path.split(".", 1)[0] == HOME_TEAM_KEY:
+            raise VTTError(home_team_write_error(self.id,
+                                                 self._team_var_name()))
         if self._match is not None and not SIZE_DERIVING.get():
             num_v, text_v, total_v = self._match.size_names()
             if path.split(".", 1)[0] in (text_v, total_v) \
@@ -36571,6 +36588,9 @@ class Match:
             if segs[0] in (text_v, total_v):
                 raise VTTError(f"{who}: `{segs[0]}` is derived from "
                                f"`{num_v}`; set the size number there.")
+            if segs[0] == HOME_TEAM_KEY:
+                raise VTTError(f"{who}: " + home_team_write_error(
+                    None, team_v))
             value = _own_value(value)
             check_live_markers(value, who)
             check_no_value_ancestor(e.vars, path, who)

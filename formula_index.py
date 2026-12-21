@@ -2242,6 +2242,14 @@ _SELECTOR_COMMANDS = frozenset({"find", "foreach", "action", "react",
                                 "ent", "selector"})
 
 
+# A `where:` word of a selector's text (#151, #552): its formula in
+# double or single quotes after `where:`, the whole word single-quoted
+# (shlex), or a formula without spaces or quotes.
+_SELECTOR_WHERE_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s|!]))where:(?:\"([^\"]*)\"|'([^']*)'|"
+    r"([^\s\"'|]+))|(?:(?<=^)|(?<=\s))'!?where:([^']*)'")
+
+
 def _analyze_selector(text: str) -> Analysis:
     """A named selector's words (#151): its `@name` words and each
     `where:` formula, read as an expression."""
@@ -2253,9 +2261,9 @@ def _analyze_selector(text: str) -> Analysis:
         a, b = mo.span(1)
         refs.append(Ref("selector", mo.group(1), (a, b),
                         text.count("\n", 0, a) + 1, "text"))
-    for mo in re.finditer(r"where:(?:\"([^\"]*)\"|'([^']*)')", text):
-        inner = mo.group(1) if mo.group(1) is not None else mo.group(2)
-        at = mo.start(1) if mo.group(1) is not None else mo.start(2)
+    for mo in _SELECTOR_WHERE_RE.finditer(text):
+        g = next(i for i in (1, 2, 3, 4) if mo.group(i) is not None)
+        inner, at = mo.group(g), mo.start(g)
         got = analyze(inner, "eval")
         if got.error:
             continue

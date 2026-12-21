@@ -2764,7 +2764,9 @@ hardcodes**.
   a caster charmed later doesn't drag its victims along). Three layers
   (user call): the HOME team (`__home_team`, `HOME_TEAM_KEY`, kept only
   while the unit holds a team status, suppressed ones included; an
-  `_ENGINE_STATE_VARS` entry), the team statuses, and the EFFECTIVE team
+  `_ENGINE_STATE_VARS` entry; a write or delete of it, `set.` spawn
+  overrides too, is refused naming the team var, `home_team_write_error`,
+  pass 56), the team statuses, and the EFFECTIVE team
   in the team var: the active (not suppressed) team status with the
   highest `team_priority` (default 0), ties by the latest application
   (`__team_at`, a per-unit counter `apply_status` stamps on every
@@ -3479,7 +3481,12 @@ hardcodes**.
   matches, `!match sync selectors`, `!system selector`), edited with
   `!selector def|list|show|describe|remove|rename` (`check_selector_text`
   refuses listing words, `cells:`, `dead` / `all` and a selector naming
-  itself). `@name` is a `!find` word (kind `named`; `!@name`, `|`
+  itself). The text is stored with each word quoted only where it must
+  be (`selector_text`: a `where:` formula as `where:"..."` when it holds
+  no `"` or `\`) and read back with `!find`'s splitter (`selector_split`;
+  a quoted first word was taken as a command root and crashed, pass 56).
+  A `where:` failing inside `@name` is named in the query's ⚠️ with the
+  selector (`_NamedSet.preds`). `@name` is a `!find` word (kind `named`; `!@name`, `|`
   alternatives) in `!find`, `!foreach` and list targets
   (`action.selector_word`): `_bind_find_named` reads the selector's words
   once per query through the query's view as a sub-query (`_NamedSet`:
@@ -5699,8 +5706,10 @@ and carried maps' handling; L71). Message and log conditionals nest
 - **Bindings that follow their team** (#634, 1469): `!match bind
   pov=<team> follow=team|off|default` (the binding's `follow`) or the rule
   `binding_follows_team` (read on the binding's match). After each
-  top-level command (`_follow_team_bindings`, before the journal's after
-  state), a following binding whose team (body teams) has no living unit
+  top-level command (`_follow_team_bindings`, after the command's journal
+  entries and the server-wide record; the matches it moves a binding
+  between leave `_journal_handled`, so the storage commit stores what
+  moved as their state, `_journal_outside`), a following binding whose team (body teams) has no living unit
   left in its match, and living units in exactly one other match that
   links this one (`link_trusts`: its hosts' consent), is bound there with
   the same view and label, the channel's active match moves with it, and
@@ -5911,7 +5920,13 @@ and carried maps' handling; L71). Message and log conditionals nest
   found it changed between, or a change made from a channel showing
   another match, found from the
   storage commit's `last_changed`), `systems` (the chain after a
-  server-wide edit, when it differs from the last recorded), `template`
+  server-wide edit, when it differs from the last recorded, with the
+  command's channel `ch` and `here`: whether that channel showed the
+  match; a replay of a `here` entry runs the command's settling after
+  the rules, `_replay_system_settle`: an unanswered window, end_turn() /
+  side_auto_end, `_settle_after` judged against the state before the
+  edit, the watcher poll, held deaths; pass 56: a side the edit passed
+  was lost), `template`
   (every library save / rename / delete). A journal starts before a
   match's first command (`_journal_before`) or when the match is created;
   a full segment starts the next from the state then and the one before is
@@ -7208,7 +7223,9 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   known position, text that can't be written), data values equal to the
   old name (possible matches, never rewritten) and the unfollowed count.
   `templates=yes` also rewrites the server templates and prefabs the
-  caller may edit (old versions to the trash), else they are listed. A
+  caller may edit (old versions to the trash), before the match, so a
+  unit's copy of a rewritten partial reads as back to the norm and a
+  journal replay (template entries first) agrees; else they are listed. A
   system rename names the matches keeping their own copies until
   `!match sync`; a rewrite of a system rule refreshes its matches' rules.
   A differential over the suite's 23 renames found every hit the old
