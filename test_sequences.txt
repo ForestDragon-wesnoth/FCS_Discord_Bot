@@ -63837,3 +63837,286 @@ away.) The wing has a cell of its own and is measured there. nearest_cell
 gives the body's cell the distance is measured to, and a burst measured from
 the head covers what one from the dragon does. A blast of radius 1 at the
 hero's cell reaches the dragon, so the head takes it and the wing doesn't.
+
+SCENARIO 1592 — A move ends where its exit hooks leave the unit: seated by one, sent elsewhere, its landing cell taken, a swap partner gone, a big body over two portal cells, a death on the way to another map
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new sh Hooks 12 12
+!match use sh
+!ent add horse Horse 20 8 8 3
+!ent set_var horse slots.saddle.capacity 1
+!ent add hero Hero 10 2 2 9
+!tile hook 2 2 on_exit "mount(self, 'horse', 'saddle')"
+!ent move hero 3 right
+?? 0 step(s) to (8,8)
+!assert "mount_of('hero') == 'horse' and entity[hero].x == 8 and entity[hero].y == 8"
+!mount dismount hero 4 4
+!tile hook 4 4 on_exit "move_entity(self, 10, 2)\nmatch.exits = match_var_get('exits', 0) + 1"
+!ent tp hero 4 9
+?? `hero` is at (10,2) after the triggered effects, not at (4,9).
+!assert "entity[hero].x == 10 and entity[hero].y == 2 and match_var_get('exits') == 1"
+!ent add rat Rat 5 6 6 4
+!tile hook 6 6 on_exit "move_entity('horse', 6, 9)"
+!ent tp rat 6 9
+?? 🛑 `rat` stays at (6,6)
+!assert "entity[rat].y == 6 and cell_entity(6, 9) == 'horse'"
+!ent add cat Cat 5 1 11 4
+!tile hook 1 11 on_exit "remove_entity('rat')"
+!ent swap cat rat
+?? `cat` and `rat` didn't swap.
+!assert "entity[cat].x == 1 and entity[cat].y == 11 and not exists('rat')"
+!ent add ogre Ogre 30 1 5 4 footprint_w=2 footprint_h=2
+!tile hook 4 5 on_enter "move_entity(self, 9, 4)\nmatch.jumps = match_var_get('jumps', 0) + 1"
+!tile hook 4 6 on_enter "move_entity(self, 9, 4)\nmatch.jumps = match_var_get('jumps', 0) + 1"
+!ent move ogre 5 right
+?? 2 step(s) to (9,4)
+!assert "entity[ogre].x == 9 and entity[ogre].y == 4 and match_var_get('jumps') == 1"
+!map new cave 6 6
+!ent add wolf Wolf 8 1 1 2 map=main
+!tile hook 1 1 on_exit "kill(self)" map=main
+!zone new den map=main
+!zone cell add den 1 1
+!zone hook den on_exit "match.howls = match_var_get('howls', 0) + 1"
+!ent tp wolf 3 3 cave
+?? was then removed by a triggered effect
+!assert "corpse_cell('wolf') == [1, 1, 'main'] and match_var_get('howls', 0) == 0"
+
+Expected: the walk that a hook turned into a ride ends in the saddle with 0
+steps taken (the hero used to walk on, still seated). The hero's teleport ends
+where the exit hook sent it, and that hook runs once (it set itself off 16
+times). The rat's landing cell is taken by the horse its own hook moved, so it
+stays, with a line saying why (both stood on it). The cat has nobody left to
+swap with and stays. The ogre covers two portal cells at once and jumps once.
+The wolf dies on its way out of `main`: its corpse lies there and the den's
+exit hook doesn't run for a dead wolf.
+
+SCENARIO 1593 — Seats: a dismount onto a taken cell, seat mates placed anew, hooks that throw the rider off or destroy the vehicle, unknown slots
+----------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new st Seats 12 12
+!match use st
+!ent add cart Cart 40 4 4 5 footprint_w=2 footprint_h=2
+!ent set_var cart slots.bench.capacity 2
+!ent set_var cart slots.bench.region front
+!ent set_var cart slots.hold.capacity 2
+!ent add ann Ann 10 1 1 9
+!ent add bob Bob 10 1 2 8
+!ent add cid Cid 10 1 3 7
+!ent add post Post 10 9 9 1
+!mount cid cart hold
+!mount dismount cid 9 9
+?? already occupied
+!assert "mount_of('cid') == 'cart'"
+!mount ann cart bench
+!mount bob cart bench
+!assert "entity[ann].x == 5 and entity[ann].y == 5 and entity[bob].x == 4 and entity[bob].y == 5"
+!mount dismount ann 1 1
+!assert "entity[bob].x == 5 and entity[bob].y == 5"
+!ent set_var cart slots.bench.region back
+!assert "entity[bob].y == 4"
+!assert "slot_capacity('cart', 'bench') == 2"
+!passive add ann bail on_mounted "dismount(self)"
+!mount ann cart bench
+?? `ann` started to mount; after the triggered effects it stands at
+!assert "mount_of('ann') == ''"
+!eval "match.seated = mount('ann', 'cart', 'bench')"
+!assert "match_var_get('seated') == False"
+!passive remove ann bail
+!passive add ann doom on_mounted "remove_entity('cart')"
+!mount ann cart bench
+?! mounted `cart` in slot
+!assert "not exists('cart') and mount_of('ann') == '' and mount_of('bob') == '' and mount_of('cid') == ''"
+!ent add cart Crate 5 11 11 1
+!assert "riders('cart') == []"
+
+Expected: cid rides hidden in the hold and can't be put down on the post's
+cell (both ended up there). Two riders share the front bench; when ann steps
+down bob slides to the first place, and a bench moved to the back takes him
+along at once. A rider thrown off by its own boarding hook is reported where
+it stands, and `mount()` answers False. When the boarding hook destroys the
+cart, everyone on it gets off, and a new unit named `cart` carries nobody.
+
+SCENARIO 1594 — A slot that doesn't exist is named
+--------------------------------------------------
+
+HARNESS-ALLOWS-ERRORS (two misspelled slots on purpose)
+
+!match new sl Slots 8 8
+!match use sl
+!ent add cart Cart 40 4 4 5
+!ent set_var cart slots.bench.capacity 2
+!ent set_var cart slots.hold.capacity 1
+!ent add post Post 10 6 6 1
+!eval "slot_capacity('cart', 'benhc')"
+?? slot_capacity: `cart` has no slot `benhc` (slots: `bench`, `hold`).
+!eval "slot_free('post', 'bench')"
+?? slot_free: `post` has no slot `bench` (slots: none).
+
+Expected: a misspelled slot is refused with the slots the unit has (it read
+as an empty slot).
+
+SCENARIO 1595 — Copies whose arrival hooks move or remove them: a template with parts, a clone, a snake missing a segment
+------------------------------------------------------------------------------------------------------------------------
+
+!match new cp Copies 14 14
+!match use cp
+!ent add dragon Dragon 30 2 2 5
+!part add dragon head Head 10 10
+!part add dragon wing Wing 5 5
+!part locate wing 4 2
+!template save dragon wyrm
+!gpassive add gate on_entity_spawned "move_entity(self, 12, 12) if self == 'wyrm' else None"
+!template spawn wyrm 8 8
+?? at (12,12)
+!assert "entity[wyrm].x == 12 and entity[wyrm_wing].x == 14 and entity[wyrm_wing].y == 12 and part_of('wyrm_head') == 'wyrm'"
+!gpassive remove gate
+!gpassive add gate on_entity_spawned "remove_entity(self)"
+!ent clone dragon drake 8 8
+?? (gone on arrival)
+!assert "not exists('drake') and not exists('drake_wing') and not exists('drake_head')"
+!template spawn wyrm 8 4 id=wisp
+?? (gone on arrival)
+!assert "not exists('wisp') and not exists('wisp_wing') and not exists('wisp_head')"
+!ent add moth Moth 1 7 7 1
+?? (gone on arrival)
+!gpassive remove gate
+!ent add worm Worm 10 2 10 4
+!part segment worm s1 S1 5 5
+!part segment worm s2 S2 5 5
+!part segment worm s3 S3 5 5
+!gpassive add cull on_entity_spawned "remove_entity(self) if self == 'asp_s2' else None"
+!ent clone worm asp 9 5
+!assert "entity[asp_s1].__follows == 'asp' and entity[asp_s3].__follows == 'asp_s1' and not exists('asp_s2')"
+!ent move asp 2 up
+!assert "exists('asp_s3')"
+
+Expected: the wyrm's hook moves it to (12,12) before its parts exist, and
+they are made around where it stands now. A clone, a template spawn and an
+added unit that remove themselves on arrival bring no parts, and each reply
+says the unit is gone. When a snake's copy loses its middle segment on
+arrival, the last one follows the one ahead of it (it followed the lost id).
+
+SCENARIO 1596 — Riders kept on a wreck: a revive takes them back to their seats, a wreck that is gone lets them go
+----------------------------------------------------------------------------------------------------------------
+
+!match new wr Wreck 14 14
+!match use wr
+!ent add cart Cart 20 4 4 5 footprint_w=2 footprint_h=2
+!ent set_var cart slots.bench.capacity 2
+!ent set_var cart slots.bench.region front
+!ent set_var cart __mount_on_vehicle_death keep
+!ent add ann Ann 10 1 1 9
+!ent add bob Bob 10 1 2 8
+!mount ann cart bench
+!mount bob cart bench
+!ent kill cart
+!ent revive cart
+!assert "mount_of('ann') == 'cart' and mount_of('bob') == 'cart' and entity[ann].x == 5 and entity[ann].y == 5 and entity[bob].x == 4"
+!ent kill cart
+!corpse remove cart
+!assert "mount_of('ann') == '' and mount_of('bob') == ''"
+!ent add cart Barrel 5 12 2 1
+!assert "riders('cart') == [] and mount_of('ann') == ''"
+!ent tp cart 12 6
+!assert "entity[ann].x != 12 and entity[bob].x != 12"
+
+Expected: the riders stay with the wreck and sit on the bench again once the
+cart is revived. When the wreck is removed they are free units, so a barrel
+later given the id `cart` has no riders and pulls nobody along (it took both
+with it).
+
+SCENARIO 1597 — ATB: the unit whose bar fills first is removed by the hook on its own charge
+-------------------------------------------------------------------------------------------
+
+!match new at Bars 10 10
+!match use at
+!system set default turn_mode atb
+!system set default atb_charge_formula "entity[self].speed"
+!ent add fast Fast 10 1 1 5 speed=30
+!ent add slow Slow 10 3 3 5 speed=10
+!ent add mid Mid 10 5 5 5 speed=20
+!passive add fast fuse on_var_written "remove_entity(self) if entity[self].atb_charge >= 100 else None" target=atb_charge
+!turn next
+?? passive `fast.fuse` fired on `fast`
+!assert "not exists('fast') and current_id() == 'mid'"
+!turn next
+!assert "current_id() in ['mid', 'slow']"
+
+Expected: `fast` fills its bar first, and the hook watching that bar removes
+it, so the turn goes to `mid`, whose bar fills next (the turn went to a unit
+that had left). The hook's line shows.
+
+SCENARIO 1598 — Hooks that multiply: hook_chain_limit, a damage step that deals damage, a kill effect that kills, a death effect that revives and kills
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ch Chains 12 12
+!match use ch
+!ent add hero Hero 1000 5 5 5 a=0
+!gpassive add twice on_var_changed "entity[self].a = entity[self].a + 1\nentity[self].a = entity[self].a + 1" target=a
+!system set default hook_chain_limit 40
+!ent set_var hero a 1
+?? Hooks set off 40 more in one chain (hook_chain_limit)
+!assert "entity[hero].a == 83"
+!system unset default hook_chain_limit
+!ent set_var hero a 1
+?? Hooks set off 1000 more in one chain
+!gpassive remove twice
+!damage step add echo side=defender "deal_damage(defender, 1)\ndeal_damage(defender, 1)"
+!system set default hook_chain_limit 60
+!ent damage hero 5
+?? damage step `echo` was passed over: steps dealing damage nested 16 deep
+!damage step edit echo filter="not echo" formula="deal_damage(defender, 1, packet_tags='echo')"
+!ent set_var hero hp 100
+!ent damage hero 5
+?! was passed over
+!assert "entity[hero].hp == 94"
+!damage step remove echo
+!system set default default_kill_function_effects "entity[self].hp = 0\nkill(self)"
+!ent add rat Rat 5 1 1 1
+!ent kill rat
+!assert "has_corpse('rat')"
+!system unset default default_kill_function_effects
+!ent add cat Cat 5 1 3 1
+!ent kill cat
+!ent add horse Horse 10 8 8 3 footprint_w=2 footprint_h=2
+!ent set_var horse slots.saddle.capacity 1
+!mount hero horse saddle
+!system set default mount_death_effect "for q in all_corpses():\n  revive(q)\n  kill(q)"
+!ent damage horse 50
+?? hook_chain_limit
+!assert "entity[hero].hp == 94 and entity[hero].x > 0 and mount_of('hero') == ''"
+
+Expected: a passive writing the var it watches twice doubles at every level
+and never ended (64 levels deep): now 40 hooks past the first run (each of
+the 41 writes twice, 1 + 82), then one warning. By default the limit is 1000.
+A damage step that deals damage sets itself off, 16 deep at most; tagging its
+packet and filtering that tag out makes it run once (5 + 1). `kill(self)` in
+the kill effects does nothing more. A death effect that revives and kills
+every corpse, the horse's too, stops at the limit (a unit it revived last
+stays up, its kill() refused), and the rider gets off unhurt.
+
+SCENARIO 1599 — A replace stamp leaves an aura whole; step_ functions have a help entry
+--------------------------------------------------------------------------------------
+
+!match new pf Stamps 12 12
+!match use pf
+!prefab save spot 9 9 10 10
+!ent add mage Mage 10 10 5 3
+!zone new glow
+!zone add glow 10 5
+!zone anchor glow mage 4
+!assert "zone_size('glow') == 63"
+!zone new mud
+!zone add mud 10 8
+!zone hook mud on_enter "match.mud = 1"
+!prefab stamp spot 10 8 mode=replace confirm
+!assert "zone_size('glow') == 63 and not zone_exists('mud')"
+!ent move mage 1 left
+!assert "zone_size('glow') == 72"
+!help function step_reduce
+?? takes n off the matched components as a whole
+
+Expected: a replace stamp clears its rectangle: the mud there goes, and the
+mage's aura keeps the cells it had in the rectangle, since they follow the
+mage (it had a hole until the mage's next move). The step helpers explain
+themselves in `!help function`.

@@ -384,6 +384,7 @@ passives still fire.)
 """
 from __future__ import annotations
 import ast
+import gc
 import inspect
 import keyword as _pykeyword
 import copy
@@ -401,6 +402,16 @@ from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURR
 from logic import segment_pieces as _segment_pieces
 from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
+from logic import HOOK_SPENT, run_in_hook_chain
+
+# Every evaluation builds a namespace of closures that refer to each other,
+# so only the garbage collector frees it. At Python's default (a collection
+# every 700 new objects) one evaluation set off several, each rescanning the
+# namespaces of the formulas it is nested in: a chain of nested hooks spent
+# two thirds of its time there. One evaluation leaves a few thousand objects,
+# so 10,000 collects every few evaluations.
+if 0 < gc.get_threshold()[0] < 10000:
+    gc.set_threshold(10000, *gc.get_threshold()[1:])
 
 
 class FormulaError(VTTError):
@@ -11744,7 +11755,11 @@ class FormulaEngine:
             False if there was no such entity to begin with."""
             # Effects-formula run + unconditional death pipeline live in
             # Match.kill_entity (shared with the !ent kill command).
-            killed, _log = match.kill_entity(_eid(eid_t))
+            eid = _eid(eid_t)
+            got = run_in_hook_chain(match, lambda: match.kill_entity(eid))
+            if got is HOOK_SPENT:
+                return False
+            killed, _log = got
             match.surface_log(_log)
             return killed
 

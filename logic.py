@@ -1176,6 +1176,52 @@ def _move_hook_warning(log: List[str], match_id: str, kind: str,
     print(f"⚠️ [{where or '?'}] {text}")
 
 
+# The chain of hook formulas under way: {"n": runs set off by the first,
+# "warned": whether its ⚠️ was printed}; None outside any hook.
+HOOK_CHAIN: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = \
+    contextvars.ContextVar("vtt_hook_chain", default=None)
+HOOK_SPENT = object()
+
+
+# The exits under way: (match id, unit id, ("tile", map, x, y) or ("zone",
+# map, name)). A unit leaves a cell or a zone once: an exit hook that moves
+# it doesn't set itself off again.
+EXITS_UNDER_WAY: "contextvars.ContextVar[frozenset]" = \
+    contextvars.ContextVar("vtt_exits_under_way", default=frozenset())
+
+
+def run_in_hook_chain(m: Optional["Match"], run: Callable[[], Any]) -> Any:
+    """Run one hook's formula, `run()`. The first of a chain runs as it is;
+    one set off while it runs counts against hook_chain_limit, and past it
+    returns HOOK_SPENT without running (one ⚠️ per chain)."""
+    chain = HOOK_CHAIN.get()
+    if chain is None:
+        token = HOOK_CHAIN.set({"n": 0, "warned": False})
+        try:
+            return run()
+        finally:
+            HOOK_CHAIN.reset(token)
+    try:
+        limit = int(m.rules.get("hook_chain_limit", 1000)) if m else 1000
+    except (TypeError, ValueError):
+        limit = 1000
+    if chain["n"] >= limit:
+        if not chain["warned"] and m is not None:
+            chain["warned"] = True
+            text = (f"Hooks set off {chain['n']} more in one chain "
+                    f"(hook_chain_limit): the later ones of the chain didn't "
+                    f"run. A hook that sets itself off more than once "
+                    f"multiplies at every level.")
+            m.surface_log([f"⚠️ {text}"])
+            ws = CURRENT_WORKSPACE.get()
+            where = "/".join(str(x) for x in (
+                getattr(ws, "guild_key", None), m.id) if x)
+            print(f"⚠️ [{where or '?'}] {text}")
+        return HOOK_SPENT
+    chain["n"] += 1
+    return run()
+
+
 @contextlib.contextmanager
 def move_hook_level(rules: Dict[str, Any], log: List[str],
                     match_id: str = "", move: bool = False):
@@ -2825,6 +2871,12 @@ VAR_READER: "contextvars.ContextVar[Optional[VarReader]]" = (
 # `death_cause` and the death line names them (#515).
 PACKET_WRITE: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = (
     contextvars.ContextVar("vtt_packet_write", default=None))
+# The units whose default_kill_function_effects formula is running (match
+# id, unit id, id() of the Entity): a kill() of one of them from there does
+# nothing more. A unit revived meanwhile is another Entity, killed anew.
+KILL_EFFECTS_OF: "contextvars.ContextVar[frozenset]" = \
+    contextvars.ContextVar("kill_effects_of", default=frozenset())
+
 PACKET_KILLER: "contextvars.ContextVar[Optional[Tuple[Any, ...]]]" = (
     contextvars.ContextVar("vtt_packet_killer", default=None))
 # (match id, killer id) while a death's pipeline runs (its on_death and
@@ -5147,6 +5199,25 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "moves fire no hooks, with one warning in the reply and on the "
             "bot's console. A chain of single moves (a conveyor line, a "
             "knockback pushing the next unit) makes one move per hop."
+        ),
+    },
+    "hook_chain_limit": {
+        "default": 1000,
+        "schema": {"type": "int", "min": 1, "max": 1000000, "ceiling": True},
+        "desc": (
+            "Max hook formulas in one chain: a passive, a tile / zone hook, "
+            "a status hook, an event handler, a damage step, a vehicle's "
+            "death effect or a kill() in a formula, and every one "
+            "of them it sets off in turn. The recursion limits "
+            "(var_hook_recursion_limit, status_hook_recursion_limit, "
+            "event_recursion_limit, ...) bound how deep a chain nests, but a "
+            "hook that sets itself off twice doubles the work at every level "
+            "(an on_var_changed passive writing two vars never ended, with "
+            "the bot frozen for every server). Past this count the chain's "
+            "later hooks don't run (what set them off still applies), with "
+            "one warning in the reply and on the bot's console. Hooks one "
+            "after another (a round's hooks on 500 units) are chains of "
+            "their own."
         ),
     },
     "death_chain_limit": {
@@ -8406,7 +8477,10 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "hits back): past it, packets still apply but fire no "
             "on_damage_* / on_healing_* hooks, with one warning. Tag the "
             "returned damage (`thorns`) and skip packets carrying it to "
-            "stop a loop at once."
+            "stop a loop at once. A damage step that deals damage itself "
+            "nests the same way: past the limit the packet's steps are "
+            "passed over (give the step a filter its own packet doesn't "
+            "match)."
         ),
     },
     "reaction_window_expiry_seconds": {
@@ -12421,8 +12495,11 @@ def _run_passive_body(engine, p: "Passive", ctx, m: Optional["Match"],
                                                    attr_bindings=binds))
             if not fast:
                 return "skip", ""
-        result = engine.eval_program(p.formula, ctx, action_bindings=binds,
-                                     attr_roots=PASSIVE_DATA_ROOTS)
+        result = run_in_hook_chain(m, lambda: engine.eval_program(
+            p.formula, ctx, action_bindings=binds,
+            attr_roots=PASSIVE_DATA_ROOTS))
+        if result is HOOK_SPENT:
+            return "skip", ""
         if result is None:
             return "fired", f"⚙️ {label} fired{on} ({when})"
         return ("result",
@@ -23180,8 +23257,9 @@ class Match:
     def _run_map_vehicle_program(self, src: str, target: Optional[str],
                                  extras: Dict[str, Any], what: str
                                  ) -> List[str]:
-        """Run a nested-map program (a death effect, a wreck formula);
-        an error becomes a ⚠️ line."""
+        """Run a nested-map program (a death effect, a wreck formula) as
+        one of the hooks of its chain (hook_chain_limit); an error becomes
+        a ⚠️ line."""
         if not src.strip():
             return []
         from formula import FormulaEngine, EvalCtx, FormulaError
@@ -23189,7 +23267,7 @@ class Match:
         ctx = EvalCtx(this=self.current_entity_id(), target=target,
                       extras=extras)
         try:
-            engine.eval_program(src, ctx)
+            run_in_hook_chain(self, lambda: engine.eval_program(src, ctx))
         except FormulaError as ex:
             return [f"⚠️ {what} failed: {ex}"]
         return []
@@ -33739,6 +33817,22 @@ class Match:
         """_fire_tile_hook, then for a movement hook the unit's own
         on_tile_entered / on_tile_exited / on_tile_stopped passives (#386),
         per cell, whether or not the tile holds a hook."""
+        if when == "on_exit" and entity_id:
+            mp = self._map_for(mp, self.entities.get(entity_id))
+            key = (self.id, entity_id, ("tile", mp.name, x, y))
+            if key in EXITS_UNDER_WAY.get():
+                return []
+            tok = EXITS_UNDER_WAY.set(EXITS_UNDER_WAY.get() | {key})
+            try:
+                return self._tile_hook_and_side(when, entity_id, x, y, mp,
+                                                extra)
+            finally:
+                EXITS_UNDER_WAY.reset(tok)
+        return self._tile_hook_and_side(when, entity_id, x, y, mp, extra)
+
+    def _tile_hook_and_side(self, when: str, entity_id: Optional[str],
+                            x: int, y: int, mp: Optional["Map"],
+                            extra: Optional[Dict[str, Any]]) -> List[str]:
         log = self._fire_tile_hook(when, entity_id, x, y, mp, extra)
         side = UNIT_TILE_HOOKS.get(when)
         if side and entity_id:
@@ -33870,7 +33964,10 @@ class Match:
         _seen = lambda t: self.tile_visible_to(x, y, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
-            result = engine.eval_program(formula_src, ctx)
+            result = run_in_hook_chain(
+                self, lambda: engine.eval_program(formula_src, ctx))
+            if result is HOOK_SPENT:
+                return []
         except FormulaError as ex:
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
@@ -33938,6 +34035,26 @@ class Match:
         crossing) the unit's own on_zone_entered / on_zone_exited /
         on_zone_stopped passives (#386), whether or not the zone holds a
         hook."""
+        if when in ("on_exit", "on_cell_exit") and entity_id:
+            mp = self._map_for(mp, self.entities.get(entity_id))
+            key = (self.id, entity_id,
+                   ("zone", mp.name, name) if when == "on_exit"
+                   else ("zone", mp.name, name, x, y))
+            if key in EXITS_UNDER_WAY.get():
+                return []
+            tok = EXITS_UNDER_WAY.set(EXITS_UNDER_WAY.get() | {key})
+            try:
+                return self._zone_hook_and_side(when, name, entity_id, x, y,
+                                                mp, extra)
+            finally:
+                EXITS_UNDER_WAY.reset(tok)
+        return self._zone_hook_and_side(when, name, entity_id, x, y, mp,
+                                        extra)
+
+    def _zone_hook_and_side(self, when: str, name: str,
+                            entity_id: Optional[str], x: int, y: int,
+                            mp: Optional["Map"],
+                            extra: Optional[Dict[str, Any]]) -> List[str]:
         log = self._fire_zone_hook(when, name, entity_id, x, y, mp, extra)
         side = UNIT_ZONE_HOOKS.get(when)
         if side and entity_id:
@@ -33996,7 +34113,10 @@ class Match:
         _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
-            result = engine.eval_program(formula_src, ctx)
+            result = run_in_hook_chain(
+                self, lambda: engine.eval_program(formula_src, ctx))
+            if result is HOOK_SPENT:
+                return []
         except FormulaError as ex:
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
@@ -34469,7 +34589,10 @@ class Match:
         _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
-            result = engine.eval_program(formula_src, ctx)
+            result = run_in_hook_chain(
+                self, lambda: engine.eval_program(formula_src, ctx))
+            if result is HOOK_SPENT:
+                return []
         except FormulaError as ex:
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
@@ -40051,9 +40174,12 @@ class Match:
         the `!ent kill` command."""
         if eid not in self.entities:
             return False, []
-        if eid in self._dying_ids:
-            # Its death is under way (a kill from its own on_death, or
-            # from the on_death of a unit it killed): it dies once.
+        if eid in self._dying_ids \
+                or (self.id, eid, id(self.entities[eid])) \
+                in KILL_EFFECTS_OF.get():
+            # Its death is under way (a kill from its own on_death, from the
+            # on_death of a unit it killed or from its own kill effects,
+            # which used to call themselves to Python's limit): it dies once.
             return True, []
         # The unit as it stands: a death the effects trip (and a revive a
         # vehicle-death effect or hook runs after it) leaves another object
@@ -40084,6 +40210,8 @@ class Match:
             from formula import FormulaEngine, EvalCtx, FormulaError
             engine = FormulaEngine(self)
             k_ctx = EvalCtx(this=self.current_entity_id(), target=eid)
+            tok = KILL_EFFECTS_OF.set(KILL_EFFECTS_OF.get()
+                                      | {(self.id, eid, id(before))})
             try:
                 engine.eval_program(effects, k_ctx)
             except FormulaError as ex:
@@ -40094,6 +40222,8 @@ class Match:
                 self.surface_log([self.unit_tag(eid)
                                   + f"⚠️ default_kill_function_effects for "
                                     f"`{eid}` failed: {ex}"])
+            finally:
+                KILL_EFFECTS_OF.reset(tok)
         # The effects formula (or a side-effect passive) may have already
         # tripped natural death and removed the entity; only run the
         # pipeline if it's still present.
@@ -41077,7 +41207,7 @@ class Match:
             # state (matching on_death's "see settled state" contract).
             # Skipped silently when the rule is empty.
             effects = str(self.rules.get("default_revive_function_effects", "")).strip()
-            if effects:
+            if effects and self.entities.get(e.id) is e:
                 from formula import FormulaEngine, EvalCtx, FormulaError
                 engine = FormulaEngine(self)
                 r_ctx = EvalCtx(this=self.current_entity_id(), target=e.id)

@@ -6301,6 +6301,17 @@ def _on_map(m: "Match", mp: "Map") -> str:
     return f" on `{mp.name}`" if len(m.maps) > 1 else ""
 
 
+def _stands_at(m: "Match", eid: str, x: int, y: int, mp: "Map") -> str:
+    """` at (x,y) on `<map>`` for the reply of a command that just made
+    unit `eid`: where it stands after its arrival's hooks; for one they
+    killed or removed, that (`x`, `y`, `mp`: where it was put)."""
+    e = m.entities.get(eid)
+    if e is not None:
+        return f" at ({e.x},{e.y}){_on_map(m, m.maps.get(e.map) or mp)}"
+    fate = "died on arrival" if m.find_corpse(eid) else "gone on arrival"
+    return f" at ({x},{y}){_on_map(m, mp)} ({fate})"
+
+
 async def _fan_out(ctx: ReplyContext, handler, mgr: "MatchManager",
                    args: List[str], maps: List["Map"]) -> None:
     """Run a per-map edit once for each map, each under a `Map <name>:`
@@ -11723,8 +11734,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 + ([_built_maps_line(m, built)] if built else []) + log))
         new_id = ids[0]
         e = m.entities.get(new_id)
-        where = (f" at ({e.x},{e.y}){_on_map(m, smp)}" if e is not None
-                 else "")
+        where = (_stands_at(m, new_id, e.x, e.y, smp) if e is not None
+                 else " (died on arrival)" if m.find_corpse(new_id)
+                 else " (gone on arrival)")
         parts = m.entity_part_subtree(new_id) if e is not None else []
         lines = [f"✨ Spawned `{new_id}` from template `{name}`{where}"
                  + (f" with {len(parts)} body part(s)" if parts else "")
@@ -18505,9 +18517,10 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         initial_vars.update(extra_vars)
         e = Entity(id=eid, name=name, x=x, y=y, vars=initial_vars)
         _, spawn_log = e.spawn(m, x, y, map_name=amp.name)
-        # spawn_block_mode nearest (#556) may have moved it.
-        x, y = e.x, e.y
-        msg = f"Added `{name}` with id `{eid}` at ({x},{y}){_on_map(m, amp)}."
+        # Where it stands: spawn_block_mode nearest (#556) or a hook of its
+        # arrival may have moved or removed it.
+        msg = f"Added `{name}` with id `{eid}`" \
+              f"{_stands_at(m, eid, e.x, e.y, amp)}."
         if extra_vars:
             msg += " Vars: " + ", ".join(
                 f"{k}={_clip(repr(v), 30)}" for k, v in extra_vars.items()) \
@@ -18704,11 +18717,12 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         new_id = _call_function(m, mgr, "summon_from", [path, x, y],
                                 {"map": mapspec, "id_prefix": prefix},
                                 self_id=holder)
-        if new_id in m.entities:
-            x, y = m.entities[new_id].x, m.entities[new_id].y
-        lines = [f"Spawned `{new_id}` at ({x},{y})"
-                 f"{_on_map(m, m.map_of(m.entities[new_id])) if new_id in m.entities else ''} "
-                 f"from `{holder}` vars.{path}."]
+        where = (_stands_at(m, new_id, x, y,
+                            m.map_of(m.entities[new_id]))
+                 if new_id in m.entities
+                 else " (died on arrival)" if m.find_corpse(new_id)
+                 else " (gone on arrival)")
+        lines = [f"Spawned `{new_id}`{where} from `{holder}` vars.{path}."]
         m._pull_surfaced(lines)
         return await ctx.send("\n".join(lines))
 
@@ -19271,7 +19285,11 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             new_id, hook_log = m.revive_corpse(cid)
         except VTTError as e:
             return await refuse(ctx, f"❌ {e}")
-        msg = f"Revived corpse `{cid}` as `{new_id}`."
+        msg = f"Revived corpse `{cid}` as `{new_id}`"
+        if new_id not in m.entities:
+            msg += (" (died again at once)" if m.find_corpse(new_id)
+                    else " (gone on arrival)")
+        msg += "."
         if hook_log:
             msg = msg + "\n" + "\n".join(hook_log)
         return await ctx.send(msg)
@@ -19649,14 +19667,18 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await refuse(ctx, f"❌ {ex} — nothing was cloned.")
         # Where each copy stands (spawn_block_mode nearest, #556, may
         # have moved one).
-        plan = [(cid, m.entities[cid].x, m.entities[cid].y)
-                if cid in m.entities else (cid, px, py)
-                for cid, px, py in placed_plan]
+        plan = placed_plan
         if single:
             cid, x, y = plan[0]
-            msg = f"Cloned `{src_id}` → `{cid}` at ({x},{y}){_on_map(m, cmap)}."
+            msg = f"Cloned `{src_id}` → `{cid}`" \
+                  f"{_stands_at(m, cid, x, y, cmap)}."
         else:
-            placed = ", ".join(f"`{cid}`@({x},{y})" for cid, x, y in plan)
+            def spot(i: str) -> str:
+                if i in m.entities:
+                    return f"`{i}`@({m.entities[i].x},{m.entities[i].y})"
+                return (f"`{i}` (died on arrival)" if m.find_corpse(i)
+                        else f"`{i}` (gone on arrival)")
+            placed = ", ".join(spot(cid) for cid, _x, _y in plan)
             msg = (f"Cloned `{src_id}` → {len(plan)} copies"
                    f"{_on_map(m, cmap)}: {placed}.")
         built = [mp.name for c, _x, _y in plan

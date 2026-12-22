@@ -111,6 +111,10 @@ PACKET_EXCHANGE: "contextvars.ContextVar[Optional[Tuple[str, int]]]" = (
 
 # The step being run: its matched components, the whole packet and the
 # kind, for the step_ helpers. None outside a step.
+# How many step formulas are under way inside one another (a step dealing
+# damage runs that packet's steps).
+STEP_DEPTH: "contextvars.ContextVar[int]" = contextvars.ContextVar(
+    "vtt_damage_step_depth", default=0)
 STEP_FRAME: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = (
     contextvars.ContextVar("vtt_damage_step", default=None))
 
@@ -407,6 +411,15 @@ def _step_error(ex: BaseException) -> str:
     return msg if msg else type(ex).__name__
 
 
+def hook_depth_limit(m: Any) -> int:
+    """damage_hook_recursion_limit: how deep packets dealt from damage /
+    healing hooks, and those dealt from steps, nest."""
+    try:
+        return int(m.rules.get("damage_hook_recursion_limit", 16))
+    except (TypeError, ValueError):
+        return 16
+
+
 def _run_step(m: Any, kind: str, name: str, step: Dict[str, Any],
               comps: List[Dict[str, Any]], packet: Dict[str, Any],
               trace: Optional[List[Dict[str, Any]]],
@@ -432,6 +445,13 @@ def _run_step(m: Any, kind: str, name: str, step: Dict[str, Any],
                           "status": "error", "error": str(ex)})
         return comps
     before = jcopy(comps)
+    depth = STEP_DEPTH.get()
+    if matched and depth >= hook_depth_limit(m):
+        notes.append(f"⚠️ {info['noun']} step `{name}` was passed over: steps "
+                     f"dealing {info['noun']} nested {depth} deep "
+                     f"(damage_hook_recursion_limit). Tag the packet a step "
+                     f"deals and give the step a filter without that tag.")
+        matched = []
     if not matched:
         if trace is not None:
             trace.append({"step": name, "side": side, "filter": flt,
@@ -458,13 +478,17 @@ def _run_step(m: Any, kind: str, name: str, step: Dict[str, Any],
                       for c in comps],
         "incoming": _step_incoming(m, packet["target"]),
     }
+    from logic import run_in_hook_chain
     token = STEP_FRAME.set(frame)
+    depth_tok = STEP_DEPTH.set(depth + 1)
     try:
-        FormulaEngine(m).eval_program(
+        # A step dealing damage sets off steps in turn: hook_chain_limit
+        # (past it this one is passed over).
+        run_in_hook_chain(m, lambda: FormulaEngine(m).eval_program(
             step["formula"],
             EvalCtx(this=m.current_entity_id(), target=self_id,
                     extras=extras),
-            action_mode=True, action_bindings={})
+            action_mode=True, action_bindings={}))
     except (FormulaError, VTTError, AttributeError, TypeError,
             ValueError, ZeroDivisionError) as ex:
         comps[:] = saved
@@ -477,6 +501,7 @@ def _run_step(m: Any, kind: str, name: str, step: Dict[str, Any],
         return comps
     finally:
         STEP_FRAME.reset(token)
+        STEP_DEPTH.reset(depth_tok)
     if trace is not None:
         trace.append({"step": name, "side": side, "filter": flt,
                       "status": "ran", "before": before,
@@ -1446,10 +1471,7 @@ def _fire_hooks(m: Any, kind: str, result: Dict[str, Any]) -> None:
     from these hooks nests one deeper, and past the limit packets fire no
     hooks (one warning per chain)."""
     log: List[str] = result["log"]
-    try:
-        limit = int(m.rules.get("damage_hook_recursion_limit", 16))
-    except (TypeError, ValueError):
-        limit = 16
+    limit = hook_depth_limit(m)
     if m._damage_hook_depth >= limit:
         if not m._damage_hook_warned:
             m._damage_hook_warned = True
