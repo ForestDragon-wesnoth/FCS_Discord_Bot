@@ -52008,7 +52008,7 @@ SCENARIO 1363 — group_tp: a recall action, a portal hook, the return value, re
 !zone def hook portal on_enter "if self == 'hero':\n  group_tp('party', 2, 2, map='main')"
 !zone place portal 5 5 map=vault
 !ent tp hero 5 5
-?? Teleported `hero` to (5,5)
+?? `hero` is at (5,6) on `main` after the triggered effects, not at (5,5).
 !assert "map_of('hero') == 'main' and map_of('elf') == 'main' and entity[hero].x == 5 and entity[hero].y == 6 and entity[ogre].x == 2 and entity[ogre].y == 3"
 !ent info $(group_tp('party', 4, 4)) short
 ?? banned in a $() inline argument

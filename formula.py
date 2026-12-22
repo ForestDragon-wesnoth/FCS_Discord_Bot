@@ -8004,8 +8004,10 @@ class FormulaEngine:
             occupancy validated, tile hooks + on_entity_moved fire). A map
             (map=, or a coordinate's third element) other than the unit's
             moves its whole body there (parts, riders, segments, auras;
-            on_entity_changed_map fires too). Returns the cell, [x, y, map]
-            after a change of maps; raises FormulaError on validation
+            on_entity_changed_map fires too). Returns the cell it stands on
+            once the hooks ran (the cell asked for unless one of them moved
+            it; also for a unit they removed), [x, y, map] after a change of
+            maps; raises FormulaError on validation
             failure, so check first: in_bounds(x, y), cell_entity(x, y) ==
             '', cell_blocked(eid, x, y, 'tp') — or ask free_cell_near for a
             cell that fits."""
@@ -8039,13 +8041,19 @@ class FormulaEngine:
                 except VTTError as ex:
                     raise FormulaError(f"move_entity: {ex}")
                 self._note_affected(eid)
-                return [x, y, dest.name]
+                return ([e.x, e.y, e.map] if match.entities.get(e.id) is e
+                        else [x, y, dest.name])
+            was_on = e.map
             try:
+                mover = e._mount_move_redirect()
                 match.surface_log(e.tp(x, y))
             except (_OutOfBounds, _Occupied) as ex:
                 raise FormulaError(str(ex))
             self._note_affected(eid)
-            return (x, y)
+            if match.entities.get(mover.id) is not mover:
+                return (x, y)
+            return ((mover.x, mover.y) if mover.map == was_on
+                    else [mover.x, mover.y, mover.map])
 
         def _group_tp(group: Any, x: Any, y: Any = None, map: Any = None,
                       near: Any = None) -> list:
@@ -12885,12 +12893,14 @@ class FormulaEngine:
         def _mount(rider: Any, vehicle: Any, slot: Any) -> bool:
             """mount(rider, vehicle, slot): board `rider` into the vehicle's
             slot (validated — capacity, condition, no cycle). Raises on
-            failure. Returns True."""
+            failure. Returns whether it sits there afterwards: True, unless
+            a mount hook unseated it, moved it or killed it."""
+            rid, vid = _eid(rider), _eid(vehicle)
             try:
-                match.surface_log(match.mount_entity(_eid(rider), _eid(vehicle), str(slot)))
+                match.surface_log(match.mount_entity(rid, vid, str(slot)))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
-            return True
+            return match.sits_in(rid, vid, str(slot))
 
         def _dismount(rider: Any, x: Any = None, y: Any = None) -> bool:
             """dismount(rider [,x,y]): disembark a rider to (x,y) or the
@@ -12905,12 +12915,16 @@ class FormulaEngine:
 
         def _switch_slot(rider: Any, slot: Any) -> bool:
             """switch_slot(rider, slot): move a mounted rider to another slot
-            of the same vehicle (validated). Raises on failure. True."""
+            of the same vehicle (validated). Raises on failure. Returns
+            whether it sits there afterwards, as mount() does."""
+            rid = _eid(rider)
+            e = match.entities.get(rid)
+            vid = e.mounted_on if e is not None else None
             try:
-                match.surface_log(match.switch_slot(_eid(rider), str(slot)))
+                match.surface_log(match.switch_slot(rid, str(slot)))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
-            return True
+            return match.sits_in(rid, str(vid), str(slot))
 
         def _is_mounted(eid: Any) -> bool:
             """is_mounted(eid): True iff the entity is riding a vehicle."""
@@ -12941,14 +12955,31 @@ class FormulaEngine:
             Loopable."""
             return [e.id for e in match.slot_occupants(_eid(vehicle), str(slot))]
 
+        def _known_vehicle(vehicle: Any, slot: Any, fn: str) -> str:
+            """The vehicle's id; a missing unit or a slot it doesn't have is
+            refused (a mistyped slot read as a free seat of capacity 1)."""
+            vid = _eid(vehicle)
+            if vid not in match.entities:
+                raise FormulaError(f"{fn}: no entity `{vid}`.")
+            slots = match.vehicle_slots(vid)
+            if str(slot) not in slots:
+                raise FormulaError(
+                    f"{fn}: `{vid}` has no slot `{slot}` (slots: "
+                    + (", ".join(f"`{n}`" for n in slots) or "none") + ").")
+            return vid
+
         def _slot_capacity(vehicle: Any, slot: Any) -> float:
-            """slot_capacity(vehicle, slot): the slot's numeric budget."""
-            return match.slot_capacity(_eid(vehicle), str(slot))
+            """slot_capacity(vehicle, slot): the slot's numeric budget. A
+            slot the vehicle doesn't have is refused."""
+            return match.slot_capacity(_known_vehicle(vehicle, slot,
+                                                      "slot_capacity"),
+                                       str(slot))
 
         def _slot_free(vehicle: Any, slot: Any) -> float:
             """slot_free(vehicle, slot): remaining budget (capacity minus
-            what current occupants consume)."""
-            vid, s = _eid(vehicle), str(slot)
+            what current occupants consume). A slot the vehicle doesn't
+            have is refused."""
+            vid, s = _known_vehicle(vehicle, slot, "slot_free"), str(slot)
             return match.slot_capacity(vid, s) - match.slot_used_capacity(vid, s)
 
         def _can_mount(rider: Any, vehicle: Any, slot: Any) -> bool:
@@ -14179,7 +14210,9 @@ class FormulaEngine:
         ns["last_damage"] = _last_damage
         ns["last_healing"] = _last_healing
 
-        def _step_fn(name: str, doc: str):
+        def _step_fn(name: str):
+            """The step helper of damage.py under its formula name; its
+            docstring there is its `!help function` entry."""
             import damage as _damage
             impl = getattr(_damage, name)
 
@@ -14188,30 +14221,12 @@ class FormulaEngine:
                     return impl(*a, **k)
                 except VTTError as ex:
                     raise FormulaError(f"{name}: {ex}")
-            call.__doc__ = doc
+            call.__doc__ = impl.__doc__
             call.__wrapped__ = impl
             return call
-        for _sn, _sd in (
-                ("step_scale", "step_scale(factor): multiply the amount of "
-                 "each component the damage / healing step matched."),
-                ("step_add", "step_add(n): add n to each matched "
-                 "component's amount (a negative n takes it off each)."),
-                ("step_reduce", "step_reduce(n): take n off the matched "
-                 "components as a whole, in order, until n is used up "
-                 "(armor once per hit); returns what it took."),
-                ("step_mods", "step_mods(stat): fold each matched component "
-                 "through the step's unit's modifiers for `stat` "
-                 "(apply_mods), with the component's tags, the packet's "
-                 "and its pool:<var> tag."),
-                ("step_move", "step_move(pool): move the matched components "
-                 "to another pool (a var path or @hp)."),
-                ("step_new", "step_new(amount, pool=None, tags=None): add a "
-                 "component to the packet (the step's matched ones too)."),
-                ("step_drop", "step_drop(): remove the matched components "
-                 "from the packet."),
-                ("step_total", "step_total(): the matched components' "
-                 "amounts summed.")):
-            ns[_sn] = _step_fn(_sn, _sd)
+        for _sn in ("step_scale", "step_add", "step_reduce", "step_mods",
+                    "step_move", "step_new", "step_drop", "step_total"):
+            ns[_sn] = _step_fn(_sn)
 
         def _turn_index() -> int:
             """turn_index(): the 0-based position of the acting entity

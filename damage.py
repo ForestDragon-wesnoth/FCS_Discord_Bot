@@ -1520,6 +1520,8 @@ def frame() -> Dict[str, Any]:
 
 
 def step_scale(f: Any) -> None:
+    """step_scale(factor): multiplies every matched component's amount by
+    `factor` (0.5 halves the hit, 0 cancels it)."""
     fr = frame()
     k = _number(f, "step_scale(factor)")
     for c in fr["matched"]:
@@ -1527,6 +1529,8 @@ def step_scale(f: Any) -> None:
 
 
 def step_add(n: Any) -> None:
+    """step_add(n): adds n to EACH matched component's amount (a negative n
+    takes it off each; step_reduce takes n off them as a whole)."""
     fr = frame()
     k = _number(n, "step_add(n)")
     for c in fr["matched"]:
@@ -1534,8 +1538,9 @@ def step_add(n: Any) -> None:
 
 
 def step_reduce(n: Any) -> float:
-    """Takes n off the matched components as a whole, in order, until n is
-    used up (never below 0); returns what it took."""
+    """step_reduce(n): takes n off the matched components as a whole, in
+    order, until n is used up (never below 0; armor once per hit); returns
+    what it took."""
     fr = frame()
     left = _number(n, "step_reduce(n)")
     if left <= 0:
@@ -1552,10 +1557,13 @@ def step_reduce(n: Any) -> float:
 
 
 def step_total() -> float:
+    """step_total(): the sum of the matched components' amounts."""
     return sum(c["amount"] for c in frame()["matched"])
 
 
 def step_move(pool: Any) -> None:
+    """step_move(pool): sends every matched component to another pool: a var
+    path of the target, or `@<var rule>`."""
     fr = frame()
     p = resolve_pool(fr["m"], pool, fr["kind"])
     for c in fr["matched"]:
@@ -1563,6 +1571,9 @@ def step_move(pool: Any) -> None:
 
 
 def step_new(amount: Any, pool: Any = None, tags: Any = None) -> None:
+    """step_new(amount, pool=None, tags=None): adds a component to the packet
+    (the default pool when none is named); the step's later helpers act on it
+    too."""
     fr = frame()
     comp = build_components(fr["m"], fr["kind"],
                             [{"amount": _number(amount, "step_new(amount)"),
@@ -1574,6 +1585,7 @@ def step_new(amount: Any, pool: Any = None, tags: Any = None) -> None:
 
 
 def step_drop() -> None:
+    """step_drop(): takes every matched component out of the packet."""
     fr = frame()
     gone = {id(c) for c in fr["matched"]}
     fr["comps"][:] = [c for c in fr["comps"] if id(c) not in gone]
@@ -1581,8 +1593,9 @@ def step_drop() -> None:
 
 
 def step_mods(stat: Any) -> None:
-    """Each matched component folded through the step's unit's modifiers
-    for `stat`, with the component's filter tags (apply_mods)."""
+    """step_mods(stat): folds each matched component's amount through the
+    step's unit's modifiers for `stat` (as apply_mods), with the component's
+    tags, the packet's and its `pool:<var>` tag."""
     fr = frame()
     if not isinstance(stat, str) or not stat:
         raise VTTError("step_mods(stat): stat is a name.")

@@ -10531,16 +10531,16 @@ def _no_turn_order_text(ctx: ReplyContext, m: Match) -> str:
 
 
 def _clone_spot(m: Match, src: Entity, mp: "Map",
-                near: Optional[int]) -> Optional[Tuple[int, int]]:
+                near: Optional[int],
+                located: List[Entity]) -> Optional[Tuple[int, int]]:
     """Where `!ent clone` without coordinates puts a copy of `src` (#590):
     the anchor nearest the source's body centre (rings outward, ties by y
     then x, as a dismount) where its whole footprint is on map `mp`, clear
     of every unit (the source's own body included) and not tp-blocked;
-    with `near`, within that many cells of the source's body."""
+    with `near`, within that many cells of the source's body. `located`:
+    the source's parts on cells of their own."""
     w, h = m.entity_footprint(src)
     avoid = set(m.entity_cells(src)) if src.map == mp.name else set()
-    located = [p for p in m.entity_part_subtree(src.id)
-               if p.id != src.id and p.vars.get("__part_located")]
     for p in located:
         if p.map == mp.name:
             avoid.update(m.entity_cells(p))
@@ -19106,10 +19106,20 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # The unit's own map unless one is named (tier 2 of the hierarchy).
         tmp = _one_map(ctx, m, mapspec, unit=m.entities[eid])
         before = m.entities[eid].map
+        # A driver's move takes its vehicle: what lands on (x, y).
+        mover = m.entities[eid]._mount_move_redirect()
         hook_log = m.entities[eid].tp(x, y, map_name=tmp.name)
-        msg = (f"Teleported `{eid}` to ({x},{y})"
-               + (f" on map `{tmp.name}` (from `{before}`)."
-                  if tmp.name != before else "."))
+        if m.entities.get(mover.id) is not mover:
+            msg = (f"Teleported `{eid}`; `{mover.id}` was then removed by a "
+                   f"triggered effect.")
+        elif (mover.x, mover.y, mover.map) != (x, y, tmp.name):
+            msg = (f"`{mover.id}` is at ({mover.x},{mover.y})"
+                   + _on_map(m, m.map_of(mover))
+                   + f" after the triggered effects, not at ({x},{y}).")
+        else:
+            msg = (f"Teleported `{eid}` to ({x},{y})"
+                   + (f" on map `{tmp.name}` (from `{before}`)."
+                      if tmp.name != before else "."))
         if hook_log:
             msg = msg + "\n" + "\n".join(hook_log)
         return await ctx.send(msg)
@@ -19253,6 +19263,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         except VTTError as e:
             return await refuse(ctx, f"❌ {e}")
         if not swapped:
+            if hook_log:     # its exit hooks fired and stopped it
+                return await ctx.send(f"`{aid}` and `{bid}` didn't swap.\n"
+                                      + "\n".join(hook_log))
             return await ctx.send(
                 f"No swap: `{aid}` and `{bid}` already share a cell."
             )
@@ -19550,13 +19563,22 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             _SAVING_TO_LIBRARY.reset(tok)
         pre_clone = m.to_dict(include_history=False)
         surfaced = m._surface_mark()
+        # The WHOLE part subtree (parents before children) so a multi-part
+        # creature keeps its limbs, as it stands now: a copy's spawn hooks
+        # may change or remove the source before the last copy is made.
+        whole = [src] + m.entity_part_subtree(src_id)
+        bodies = [(u.id, u.to_dict(), u.is_located_part, u.x - src.x,
+                   u.y - src.y, u.facing) for u in whole]
+        order = [b[0] for b in bodies]
+        located = [u for u in whole[1:] if u.vars.get("__part_located")]
+        src_init = src.initiative
         placed_plan: List[Tuple[str, int, int]] = []
         try:
             # Arrival hooks (#557) once every copy stands.
             with m.held_arrivals(logs):
                 for cid, x, y in plan:
                     if auto_place:
-                        spot = _clone_spot(m, src, cmap, clone_near)
+                        spot = _clone_spot(m, src, cmap, clone_near, located)
                         if spot is None:
                             raise VTTError(
                                 f"no free cell fits `{src_id}`'s body"
@@ -19565,18 +19587,11 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                 + f" for `{cid}`")
                         x, y = spot
                     placed_plan.append((cid, x, y))
-                    # Clone the WHOLE part subtree (parents before children) so a
-                    # multi-part creature keeps its limbs, remapping part_of / __follows
-                    # onto the new ids and STRIPPING the mount link (a clone is never
-                    # auto-mounted — it would bypass slot capacity / on_mounted). Mirror
-                    # of MatchManager.copy_entity, but same-match with clone's id-naming.
-                    order = [src_id]
-                    k = 0
-                    while k < len(order):
-                        pid = order[k]; k += 1
-                        for child in m.entities.values():
-                            if child.part_of == pid and child.id not in order:
-                                order.append(child.id)
+                    # The copy's part_of / __follows are remapped onto the new
+                    # ids and the mount link is STRIPPED (a clone is never
+                    # auto-mounted — it would bypass slot capacity / on_mounted).
+                    # Mirror of MatchManager.copy_entity, but same-match with
+                    # clone's id-naming.
                     # `taken` = ids already live (+ corpses); NOT the planned cid, which
                     # the planning phase validated unique and the root must take. Each
                     # created clone joins m.entities, so a later plan entry sees it.
@@ -19609,9 +19624,12 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     with m.planned_ids(set(idmap.values())
                                        | set(map_ids.values())):
                         map_names = {r.get("name"): n for r, n in map_plan}
-                        for oid in order:
-                            oe = m.entities[oid]
-                            payload = oe.to_dict()
+                        follows = {
+                            idmap[b[0]]: idmap.get(
+                                (b[1].get("vars") or {}).get("__follows"))
+                            for b in bodies}
+                        for oid, body, is_loc, dx, dy, face in bodies:
+                            payload = copy.deepcopy(body)
                             payload["id"] = idmap[oid]
                             if map_names:
                                 # Stored [x, y, map] values naming a carried
@@ -19630,19 +19648,22 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                 payload.pop("part_of", None)  # root clone is standalone
                             elif payload.get("part_of") in idmap:
                                 payload["part_of"] = idmap[payload["part_of"]]
+                                if payload["part_of"] not in m.entities:
+                                    continue  # a spawn hook removed its body
                             fol = (payload.get("vars") or {}).get("__follows")
                             if fol in idmap:
-                                payload["vars"]["__follows"] = idmap[fol]
-                            if oid == src_id or not oe.is_located_part:
+                                payload["vars"]["__follows"] = m.live_follow(
+                                    idmap[fol], follows)
+                            if oid == src_id or not is_loc:
                                 px, py = x, y
                             else:  # a located part keeps its offset from the anchor
-                                px, py = x + (oe.x - src.x), y + (oe.y - src.y)
+                                px, py = x + dx, y + dy
                             clone = Entity.from_dict(payload)
                             with template_route("clone"):
                                 _, spawn_log = clone.spawn(
-                                    m, px, py, initiative=(src.initiative if oid == src_id else None),
+                                    m, px, py, initiative=(src_init if oid == src_id else None),
                                     map_name=cmap.name)
-                            clone.facing = oe.facing
+                            clone.facing = face
                             logs.extend(spawn_log)
                             if oid == src_id:
                                 # spawn_block_mode nearest may have moved it
@@ -41134,6 +41155,17 @@ def _assert_detail(m: Match, src: str, self_id: Optional[str]) -> str:
 # and rolls back on failure.
 
 
+def _seat_not_kept(m: Match, rid: str, did: str) -> str:
+    """The reply's first line when a mount / switch ended with the rider out
+    of the seat it asked for: its mount hooks killed, moved or reseated it."""
+    e = m.entities.get(rid)
+    if e is None:
+        return f"`{rid}` {did}, and was then removed by a triggered effect."
+    where = (f"it rides `{e.mounted_on}` in slot `{e.mount_slot}`"
+             if e.is_mounted else f"it stands at ({e.x},{e.y})")
+    return f"`{rid}` {did}; after the triggered effects {where}."
+
+
 @registry.command(
     "mount",
     usage=(
@@ -41269,8 +41301,14 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         except (VTTError, NotFound) as ex:
             return await refuse(ctx, f"❌ {ex}")
         r_e = m.entities.get(rid)
-        msg = (f"`{rid}` dismounted to ({r_e.x},{r_e.y})." if r_e is not None
-               else f"`{rid}` dismounted, and was then removed by a triggered effect.")
+        if r_e is None:
+            msg = (f"`{rid}` dismounted, and was then removed by a triggered "
+                   f"effect.")
+        elif r_e.is_mounted:
+            msg = (f"`{rid}` dismounted; a triggered effect seated it on "
+                   f"`{r_e.mounted_on}` in slot `{r_e.mount_slot}`.")
+        else:
+            msg = f"`{rid}` dismounted to ({r_e.x},{r_e.y})."
         if log:
             msg += "\n" + "\n".join(l for l in log if l)
         return await ctx.send(msg)
@@ -41279,11 +41317,14 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 3, "mount", "switch"):
             return
         rid = _resolve_eid(m, args[1])
+        vid = m.entities[rid].mounted_on if rid in m.entities else None
         try:
             log = m.switch_slot(rid, args[2])
         except (VTTError, NotFound) as ex:
             return await refuse(ctx, f"❌ {ex}")
-        msg = f"`{rid}` switched to slot `{args[2]}`."
+        msg = (f"`{rid}` switched to slot `{args[2]}`."
+               if m.sits_in(rid, vid, args[2])
+               else _seat_not_kept(m, rid, "left its slot"))
         if log:
             msg += "\n" + "\n".join(l for l in log if l)
         return await ctx.send(msg)
@@ -41312,7 +41353,9 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         log = m.mount_entity(rid, vid, slot)
     except (VTTError, NotFound) as ex:
         return await refuse(ctx, f"❌ {ex}")
-    msg = f"`{rid}` mounted `{vid}` in slot `{slot}`."
+    msg = (f"`{rid}` mounted `{vid}` in slot `{slot}`."
+           if m.sits_in(rid, vid, slot)
+           else _seat_not_kept(m, rid, "started to mount"))
     if log:
         msg += "\n" + "\n".join(l for l in log if l)
     return await ctx.send(msg)

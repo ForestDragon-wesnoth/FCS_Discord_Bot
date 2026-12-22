@@ -15551,6 +15551,9 @@ class Entity:
         # A removed snake segment closes the chain behind it, or the next
         # segment would keep following an id that no longer exists.
         m._splice_out_segment(self)
+        # The riders sharing its seat (a mounted unit leaving).
+        seat = self.mounted_on
+        seat_mates = m.carried_rider_cells(seat) if seat else []
         if self.id in m.entities:
             del m.entities[self.id]
         # Its damage records go with it (a later unit under the id starts
@@ -15614,6 +15617,17 @@ class Entity:
                 log.extend(part.remove(despawn=despawn,
                                        defer_riders=defer_riders))
         self._match = None
+        # A hook of the removal seated someone on it again: no vehicle holds
+        # them now (a link to the gone id would latch onto a later unit).
+        if not defer_riders:
+            for rider in m.vehicle_riders(self.id):
+                mp_r = m.maps.get(rider.map)
+                if mp_r is not None:
+                    log.extend(m._eject_rider(
+                        rider, mp_r,
+                        (self.x, self.y) + m.entity_footprint(self)))
+        if seat:
+            log.extend(m._reseat_others(seat, seat_mates, self.id))
         m._rebuild_turn_order()
         # Its status auras (#439) go with it, whatever the anchor-loss rule
         # keeps of an ordinary aura; a revive makes them again.
@@ -15670,30 +15684,28 @@ class Entity:
             # Skip on_exit when teleporting to the current footprint (no
             # actual move). Matches the intuition that "tp to where I
             # am" is a no-op rather than a fire-and-reverse cycle.
+            mark = m.move_mark(self)
             log.extend(m.fire_footprint_tile_exit(self.id, old_cells, new_cells))
             log.extend(m.fire_footprint_zone_exit(self.id, old_cells, new_cells))
+            if m.move_settled(self, mark):
+                return log       # a hook decided where it is
+            try:
+                # The hooks may have put a unit there, or resized the body.
+                m._validate_placement(self, x, y, None)
+            except VTTError as ex:
+                log.append(m.move_stays_line(self, ex))
+                return log
+            new_cells = m.entity_cells(self, x, y)
+        # A tp is a single, final step; zone enter + stop fire here. (For a
+        # same-cell tp, fire_footprint_zone_enter still fires on_stop /
+        # on_cell_stop for the standing-on zones: a tp that "lands"
+        # re-affirms its stop, as on_stop's tile semantics do.) The
+        # entity-side on_entity_moved comes last, once per call, skipped when
+        # the position didn't change.
         self.move_to(x, y)
         if fire_hooks:
-            log.extend(m.fire_footprint_tile_enter(self.id, old_cells, new_cells))
-            log.extend(m.fire_footprint_tile_stop(self.id, new_cells))
-            # A tp is a single, final step; zone enter + stop fire here.
-            # (For a same-cell tp, fire_footprint_zone_enter still fires
-            # on_stop/on_cell_stop for the standing-on zones — a tp that
-            # "lands" re-affirms its stop, matching on_stop's tile
-            # semantics which fire even on a same-cell tp.)
-            log.extend(m.fire_footprint_zone_enter(self.id, old_cells, new_cells, True))
-            # The riders standing on it get the zone hooks too.
-            if riders and self.id in m.entities:
-                log.extend(m.carry_riders(self.id, riders, True))
-            # Entity-side movement event. Fires once per tp call (not
-            # per step), AFTER the tile hooks so a passive observing
-            # the move sees the final (x, y) and any side-effects the
-            # tile hooks already applied. Skip when the position
-            # didn't actually change.
-            if (old_x, old_y) != (x, y):
-                log.extend(m.fire_entity_moved(
-                    self.id, old_x, old_y, x, y,
-                ))
+            log.extend(m._landing_hooks(self, old_x, old_y, old_cells,
+                                        new_cells, riders))
         return log
 
     # Stepwise move (final cell must be free; rotate per step)
@@ -15795,7 +15807,7 @@ class Entity:
         # phase 1 already proved the whole path is legal.
         log: List[str] = []
         origin_x, origin_y = self.x, self.y
-        placed = (self.map, self.x, self.y)
+        placed = m.move_mark(self)
         # A forced move (a push or a pull) keeps the unit's facing: only a
         # unit moving itself turns with its steps (user call, L115). A
         # formula that wants the pushed unit turned calls set_facing.
@@ -15836,7 +15848,7 @@ class Entity:
         return log
 
     def _walk_steps(self, m: "Match", step_path: List[Tuple[int, int, str]],
-                    placed: Tuple[Any, int, int], turns: bool,
+                    placed: Tuple[Any, ...], turns: bool,
                     fire_hooks: bool, watch: Optional[Dict[str, Any]],
                     extra: Tuple[str, ...] = (),
                     block_mode: Optional[str] = "walk") -> List[str]:
@@ -15846,52 +15858,57 @@ class Entity:
         when a hook moved the walker off its path. `extra`: units the end
         check passes over (group members still to walk)."""
         log: List[str] = []
+        fp = m.entity_footprint(self)
         if watch is not None:
             watch["cells"] = m.walk_end_cells(self, step_path, not turns)
             watch["all"] = True
-            fp = m.entity_footprint(self)
+
+        def stopped_short(i: int) -> bool:
+            """Something moved onto the walk's end, or the body's size
+            changed, since the last look: cut the steps from `i` on to those
+            the body still fits; True when none is left. (A resized body has
+            every step ahead judged again (the edge, blocking), as phase 1
+            judged it.)"""
+            nonlocal fp
+            if watch is None:
+                return False
+            reshaped = m.entity_footprint(self) != fp
+            if not (m.walk_watch_moved(watch) or reshaped):
+                return False
+            mode = block_mode or ("push" if not turns else "")
+            stop = m.walk_stop_short(self, step_path[i:], extra,
+                                     forced=not turns,
+                                     rejudge=mode if reshaped else None)
+            if reshaped:
+                fp = m.entity_footprint(self)
+            if stop is not None:
+                log.append(m.walk_stop_line(self, stop, step_path[i:]))
+                del step_path[i + stop[0]:]
+                if stop[0] == 0:
+                    return True
+            if reshaped or stop is not None:
+                watch["cells"] = m.walk_end_cells(self, step_path[i:],
+                                                  not turns)
+                watch["all"] = True
+            return False
+
         i = 0
         while i < len(step_path):
             nx, ny, step_facing = step_path[i]
-            # A hook on an earlier step (a lethal tile/zone, a passive) may
-            # have removed the mover: stop. Walking on would move a detached
-            # unit and fire the remaining cells' hooks for it — a corpse
-            # tripping traps down the rest of the path.
-            if self._match is not m or self.id not in m.entities:
-                return log
-            # A hook moved it (a teleporter, a hatch onto another map): the
-            # walk ends where the hook put it, and that move fired its own
-            # stop and moved hooks. Walking on used to drag it back onto
-            # the path, or onto the same coordinates of the new map.
-            if (self.map, self.x, self.y) != placed:
+            # A hook on an earlier step may have removed the mover (a lethal
+            # tile / zone, a passive), moved it (a teleporter, a hatch onto
+            # another map), seated it on a vehicle or made it part of a body:
+            # the walk ends where the hook left it (that move fired its own
+            # stop and moved hooks). Walking on used to drag it back onto the
+            # path, or fire the rest of the path's hooks for a corpse.
+            if m.move_settled(self, placed):
                 if watch is not None:
                     watch["left"] = True
                 return log
             # Something else moved since the last step: is the end still
             # free? Else walk on only as far as the body fits.
-            # A hook that changed the body's size: every step ahead is
-            # judged again (the edge, blocking), as phase 1 judged it.
-            reshaped = (watch is not None
-                        and m.entity_footprint(self) != fp)
-            if watch is not None and (m.walk_watch_moved(watch) or reshaped):
-                mode = block_mode or ("push" if not turns else "")
-                stop = m.walk_stop_short(self, step_path[i:], extra,
-                                         forced=not turns,
-                                         rejudge=mode if reshaped else None)
-                if reshaped:
-                    fp = m.entity_footprint(self)
-                    if stop is None:
-                        watch["cells"] = m.walk_end_cells(
-                            self, step_path[i:], not turns)
-                        watch["all"] = True
-                if stop is not None:
-                    log.append(m.walk_stop_line(self, stop, step_path[i:]))
-                    del step_path[i + stop[0]:]
-                    if stop[0] == 0:
-                        return log
-                    watch["cells"] = m.walk_end_cells(self, step_path[i:],
-                                                      not turns)
-                    watch["all"] = True
+            if stopped_short(i):
+                return log
             step_from_x, step_from_y = self.x, self.y
             old_cells = m.entity_cells(self, step_from_x, step_from_y)
             new_cells = m.entity_cells(self, nx, ny)
@@ -15902,20 +15919,30 @@ class Entity:
                 # zones it fully leaves.
                 log.extend(m.fire_footprint_tile_exit(self.id, old_cells, new_cells))
                 log.extend(m.fire_footprint_zone_exit(self.id, old_cells, new_cells))
+                # Those hooks decide as an arrival's do (they used to be
+                # overruled by the step: a unit an exit hook seated walked
+                # off its seat).
+                if m.move_settled(self, placed):
+                    if watch is not None:
+                        watch["left"] = True
+                    return log
+                if stopped_short(i):
+                    return log
+                new_cells = m.entity_cells(self, nx, ny)
             if turns:
                 m.turn_unit(self, step_facing)
             self.move_to(nx, ny)
-            placed = (self.map, nx, ny)
+            placed = m.move_mark(self)
             if fire_hooks:
                 # on_enter/on_cell_enter for the newly-covered cells; the
                 # stop hooks fire once after the loop at the final cells.
                 log.extend(m.fire_footprint_tile_enter(self.id, old_cells, new_cells))
-                log.extend(m.fire_footprint_zone_enter(
-                    self.id, old_cells, new_cells, False))
+                if not m.move_settled(self, placed):
+                    log.extend(m.fire_footprint_zone_enter(
+                        self.id, old_cells, new_cells, False))
                 # Its riders come along this step (they waited at the start
                 # cell until the walk ended) with their zone hooks.
-                if riders and self.id in m.entities \
-                        and (self.map, self.x, self.y) == placed:
+                if riders and not m.move_settled(self, placed):
                     log.extend(m.carry_riders(self.id, riders, False))
                 # Per-step entity hook: fires AFTER on_enter so
                 # passives see whatever the just-entered tile already
@@ -15923,12 +15950,12 @@ class Entity:
                 # the position change. Same binding shape as
                 # on_entity_moved (from_x/from_y/to_x/to_y) so a
                 # passive body can swap hooks without rewriting refs.
-                log.extend(m.fire_entity_step(
-                    self.id, step_from_x, step_from_y, nx, ny,
-                ))
+                if not m.move_settled(self, placed):
+                    log.extend(m.fire_entity_step(
+                        self.id, step_from_x, step_from_y, nx, ny,
+                    ))
             i += 1
-        if step_path and self._match is m and self.id in m.entities \
-                and (self.map, self.x, self.y) != placed and watch is not None:
+        if step_path and m.move_settled(self, placed) and watch is not None:
             watch["left"] = True  # the last step's hooks moved it
         return log
 
@@ -16318,12 +16345,13 @@ class Entity:
             # What the hooks surface reads after the grant's lines, which
             # the caller passes on (L59: a give inside a spawn hook printed
             # the hooks' lines before "gains").
-            mark = self._match._surface_mark() if grant_lines else None
-            hook_log = self._match.template_change(
+            m = self._match       # a hook may take the unit out of it
+            mark = m._surface_mark() if grant_lines else None
+            hook_log = m.template_change(
                 self, template_marker_list(old_post_attempt, path),
                 template_marker_list(stored, path), route or "write",
                 "replace")
-            combined += self._match._take_surfaced(mark) + hook_log
+            combined += m._take_surfaced(mark) + hook_log
         # verbosity 'detailed': annotate a DESTRUCTIVE write — one that
         # replaced an existing subtree, so `inventory = 5` over a populated
         # dict silently drops its keys. NOTE _diff_subtree collapses a
@@ -16519,11 +16547,12 @@ class Entity:
         if (self._match is not None and route != TEMPLATE_QUIET
                 and isinstance(old, dict) and self.id in self._match.entities):
             # The hooks' surfaced lines read after the grant's (L59).
-            mark = self._match._surface_mark() if grant_lines else None
-            hook_log = self._match.template_change(
+            m = self._match       # a hook may take the unit out of it
+            mark = m._surface_mark() if grant_lines else None
+            hook_log = m.template_change(
                 self, template_marker_list(old, path), [],
                 route or "delete", "move" if route == "move" else "delete")
-            log += self._match._take_surfaced(mark) + hook_log
+            log += m._take_surfaced(mark) + hook_log
         # Removing the init or team var also dirties turn order — same
         # policy gate as write_var above. Initiative being removed means
         # the entity drops out of turn_order entirely (since
@@ -23948,7 +23977,11 @@ class Match:
     def _body_reshaped(self, e: "Entity", path: str) -> None:
         """After a write or delete of `e`'s footprint var: re-stamp the
         auras anchored to it and re-seat its riders, which follow the
-        body's cells (a move does the same through fire_entity_moved)."""
+        body's cells (a move does the same through fire_entity_moved). A
+        write to its `slots` re-seats its riders too (a seat's region)."""
+        if path.split(".", 1)[0] == "slots" and e.id in self.entities:
+            self._restamp_riders_for(e.id)
+            return
         if "." in path or path not in (
                 self.rules.get("footprint_width_var", "footprint_w"),
                 self.rules.get("footprint_height_var", "footprint_h")):
@@ -24063,6 +24096,18 @@ class Match:
                 self._restamp_riders_for(e.id)
 
     # ---------- snake / segmented bodies ----------
+    def live_follow(self, fol: Optional[str],
+                    follows: Dict[str, Any]) -> Optional[str]:
+        """The unit a copied segment follows: `fol`, or where a spawn hook
+        already removed that one, the nearest one ahead still here
+        (`follows`: new id -> the new id it follows)."""
+        seen: Set[Any] = set()
+        while fol is not None and fol not in self.entities \
+                and fol not in seen:
+            seen.add(fol)
+            fol = follows.get(fol)
+        return fol
+
     def _splice_out_segment(self, seg: "Entity") -> None:
         """Close a snake's chain around `seg` (being removed or detached):
         whatever followed it now follows what it followed, so the body stays
@@ -25117,6 +25162,52 @@ class Match:
                     out.append((r.id, r.map, list(self.entity_cells(r))))
         return out
 
+    # ---- hooks that decide a move under way --------------------------------
+    def move_mark(self, e: "Entity") -> Tuple[Any, ...]:
+        """Where `e` is and whether it sits on something (a seat, a body it
+        is glued to or a region of), for move_settled."""
+        return (e.map, e.x, e.y, bool(e.mounted_on),
+                e.is_glued_part or e.is_region_part)
+
+    def move_settled(self, e: "Entity", mark: Tuple[Any, ...]) -> bool:
+        """Whether hooks decided where `e` is since `mark` (move_mark): it
+        died or left the match, was moved, was seated on a vehicle or taken
+        off one, or became part of a body. The move under way ends there: a
+        move ends where a hook put the mover."""
+        return (self.entities.get(e.id) is not e
+                or self.move_mark(e) != mark)
+
+    def move_stays_line(self, e: "Entity", why: Any) -> str:
+        """The reply line of a move its own exit hooks made impossible."""
+        return self.unit_line(
+            e.id, f"🛑 `{e.id}` stays at ({e.x},{e.y}): its move can't go on "
+                  f"after its exit hooks ({str(why).rstrip('.')}).")
+
+    def _landing_hooks(self, e: "Entity", old_x: int, old_y: int,
+                       old_cells: List[Tuple[int, int]],
+                       new_cells: List[Tuple[int, int]],
+                       riders: List[Any]) -> List[str]:
+        """The hooks of `e` landing from (old_x, old_y) where it stands now
+        in one move (a teleport, a swap): tile enter / stop, zone enter /
+        stop, its riders' zone hooks, on_entity_moved. Each only while the
+        hooks before it left the unit there."""
+        log: List[str] = []
+        mark = self.move_mark(e)
+        for fire in (
+                lambda: self.fire_footprint_tile_enter(e.id, old_cells,
+                                                       new_cells),
+                lambda: self.fire_footprint_tile_stop(e.id, new_cells),
+                lambda: self.fire_footprint_zone_enter(e.id, old_cells,
+                                                       new_cells, True),
+                lambda: (self.carry_riders(e.id, riders, True)
+                         if riders else [])):
+            log.extend(fire())
+            if self.move_settled(e, mark):
+                return log
+        if (old_x, old_y) != (e.x, e.y):
+            log.extend(self.fire_entity_moved(e.id, old_x, old_y, e.x, e.y))
+        return log
+
     def carry_riders(self, vid: str,
                      before: List[Tuple[str, str, List[Tuple[int, int]]]],
                      final: bool) -> List[str]:
@@ -25163,6 +25254,26 @@ class Match:
             MOVE_KIND.reset(tok)
         return log
 
+    def _reseat_others(self, vid: Optional[str],
+                       before: List[Tuple[str, str, List[Tuple[int, int]]]],
+                       skip: str) -> List[str]:
+        """Rider `skip` took or left a seat of `vid`: riders sharing a seat
+        spread over its cells, so the others may change places. Each goes to
+        its cell; one standing on the vehicle that changed cells (`before`,
+        from carried_rider_cells) gets the zone hooks of it, as when the
+        vehicle carries it."""
+        if vid is None or vid not in self.entities:
+            return []
+        self._restamp_riders_for(vid)
+        moved = []
+        for rid, mname, old in before:
+            r = self.entities.get(rid)
+            if r is not None and rid != skip and r.is_mounted \
+                    and not r.is_hidden_rider \
+                    and set(self.entity_cells(r)) != set(old):
+                moved.append((rid, mname, old))
+        return self.carry_riders(vid, moved, True) if moved else []
+
     def _detach_rider(self, rider: "Entity") -> List[str]:
         """Clear a rider's mount link and fire on_dismounted. Does NOT move
         the rider (callers place it). Returns hook log."""
@@ -25171,6 +25282,53 @@ class Match:
         rider.mount_slot = None
         log = self.fire_hook("on_dismounted", target_ids=[rider.id],
                              extras={"vehicle": vid, "slot": slot})
+        return log
+
+    def _left_its_seat(self, rider: "Entity", ox: int, oy: int,
+                       veh: Optional["Entity"] = None) -> bool:
+        """Whether the hooks of a dismount (`rider` stood at (ox, oy) before
+        them) already settled where `rider` is: it died or left, they seated
+        it again, or they moved it. The dismount then ends there."""
+        return (self.entities.get(rider.id) is not rider
+                or bool(rider.mounted_on)
+                or (rider.x, rider.y) != (ox, oy)
+                or (veh is not None and veh._match is self
+                    and rider.map != veh.map))
+
+    def sits_in(self, rider_id: str, vid: str, slot: str) -> bool:
+        """Whether `rider_id` rides `vid` in `slot` now (hooks can unseat a
+        rider the moment it boards)."""
+        e = self.entities.get(rider_id)
+        return (e is not None and e.is_mounted and e.mounted_on == vid
+                and e.mount_slot == slot)
+
+    def _reseat(self, rider: "Entity", vid: str, slot: str) -> List[str]:
+        """Leave the seat `rider` has (on_dismounted) before taking `slot` of
+        `vid`. The hooks can undo the ground the boarding stood on: a rider
+        that died or left, or that they seated elsewhere, stays as they left
+        it; one the slot no longer takes (its vehicle is gone, the seat is
+        taken) stands on the free cell nearest the vehicle it left. Returns
+        the log; the rider is ready to be seated when its `mounted_on` is
+        None and `can_mount` holds, which the ⚠️ line says otherwise."""
+        old = rider.mounted_on
+        ox, oy = rider.x, rider.y
+        log = self._detach_rider(rider)
+        if self.entities.get(rider.id) is not rider or rider.mounted_on:
+            return log
+        ok, reason = self.can_mount(rider.id, vid, slot)
+        if ok:
+            return log
+        log.append(self.unit_line(
+            rider.id, f"⚠️ `{rider.id}` doesn't take slot `{slot}` of `{vid}` "
+                      f"after its on_dismounted hooks: {reason}"))
+        veh = self.entities.get(old) if old else None
+        if veh is not None and (rider.x, rider.y) == (ox, oy) \
+                and rider.map == veh.map:
+            spot = self._find_dismount_cell(rider, veh)
+            if spot is not None:
+                rider.move_to(*spot)
+                log.extend(self.fire_entity_moved(rider.id, ox, oy, *spot))
+        self._rebuild_turn_order()
         return log
 
     def mount_entity(self, rider_id: str, vid: str, slot: str) -> List[str]:
@@ -25182,9 +25340,16 @@ class Match:
             raise VTTError(reason)
         rider = self.entities[rider_id]
         log: List[str] = []
+        left = rider.mounted_on
+        was = {v: self.carried_rider_cells(v) for v in (left, vid)
+               if v and v in self.entities}
         if rider.mounted_on and not (rider.mounted_on == vid
                                      and rider.mount_slot == slot):
-            log.extend(self._detach_rider(rider))
+            log.extend(self._reseat(rider, vid, slot))
+            if self.entities.get(rider_id) is not rider or rider.mounted_on \
+                    or not self.can_mount(rider_id, vid, slot)[0]:
+                return log + self._reseat_others(left, was.get(left) or [],
+                                                 rider_id)
         rider.mounted_on = vid
         rider.mount_slot = slot
         cx, cy = self.rider_cell(vid, rider)
@@ -25197,6 +25362,8 @@ class Match:
         # Occupancy changed (rider left the ground); rebuild turn order so a
         # large rider no longer blocks, etc. (the rider keeps its initiative).
         self._rebuild_turn_order()
+        for v, before in was.items():
+            log.extend(self._reseat_others(v, before, rider_id))
         log.extend(self.fire_hook("on_mounted", target_ids=[rider_id],
                                   extras={"vehicle": vid, "slot": slot}))
         return log
@@ -25214,7 +25381,11 @@ class Match:
         ok, reason = self.can_mount(rider_id, vid, new_slot)
         if not ok:
             raise VTTError(reason)
-        log = self._detach_rider(rider)   # fires on_dismounted (old slot)
+        was = self.carried_rider_cells(vid)
+        log = self._reseat(rider, vid, new_slot)  # on_dismounted (old slot)
+        if self.entities.get(rider_id) is not rider or rider.mounted_on \
+                or not self.can_mount(rider_id, vid, new_slot)[0]:
+            return log + self._reseat_others(vid, was, rider_id)
         rider.mounted_on = vid
         rider.mount_slot = new_slot
         cx, cy = self.rider_cell(vid, rider)
@@ -25222,6 +25393,7 @@ class Match:
         self._restamp_anchors_for(rider_id)
         self._restamp_parts_for(rider_id)
         self._restamp_riders_for(rider_id)
+        log.extend(self._reseat_others(vid, was, rider_id))
         log.extend(self.fire_hook("on_mounted", target_ids=[rider_id],
                                   extras={"vehicle": vid, "slot": new_slot}))
         return log
@@ -25235,11 +25407,21 @@ class Match:
         rider = self.entities.get(rider_id)
         if rider is None or not rider.is_mounted:
             raise VTTError(f"'{rider_id}' isn't riding anything.")
+        vid = rider.mounted_on
+        was = self.carried_rider_cells(vid)
+        log = self._dismount(rider, x, y)
+        return log + self._reseat_others(vid, was, rider_id)
+
+    def _dismount(self, rider: "Entity", x: Optional[int],
+                  y: Optional[int]) -> List[str]:
+        """dismount_entity's own work: the drop cell, the hooks, the move."""
+        rider_id = rider.id
         veh = self.entities.get(rider.mounted_on)
         # Resolve the drop cell FIRST (rider still mounted, so it's excluded
         # from occupancy and can't block itself) — only commit if it fits.
         if x is not None and y is not None:
-            self._validate_placement(rider, int(x), int(y), None)
+            self._validate_placement(rider, int(x), int(y), None,
+                                     standing=True)
             dest = (int(x), int(y))
         else:
             dest = self._find_dismount_cell(rider, veh)
@@ -25248,6 +25430,22 @@ class Match:
                     f"no free cell to dismount '{rider_id}' near the vehicle.")
         ox, oy = rider.x, rider.y
         log = self._detach_rider(rider)
+        if self._left_its_seat(rider, ox, oy, veh):
+            self._rebuild_turn_order()
+            return log
+        try:
+            # A hook may have put a unit there meanwhile.
+            self._validate_placement(rider, *dest, None)
+        except VTTError:
+            dest = self._find_dismount_cell(
+                rider, veh if veh is not None and veh.id in self.entities
+                else None)
+            if dest is None:
+                log.append(self.unit_line(
+                    rider.id, f"⚠️ No free cell fits `{rider.id}` near its "
+                              f"vehicle; it stays at ({ox},{oy})."))
+                self._rebuild_turn_order()
+                return log
         rider.move_to(*dest)
         self._rebuild_turn_order()
         log.extend(self.fire_entity_moved(rider_id, ox, oy, dest[0], dest[1]))
@@ -25588,8 +25786,9 @@ class Match:
         map `mp` nearest the vehicle body `box` (x, y, w, h), its own riders
         carried; with no room it stays where it is, with a ⚠️."""
         vid = rider.mounted_on
+        ox, oy, was_on = rider.x, rider.y, rider.map
         log = self._detach_rider(rider)
-        if rider.id not in self.entities:
+        if rider.map != was_on or self._left_its_seat(rider, ox, oy):
             return log
         spot = self._eject_spot(rider, mp, box)
         if spot is None:
@@ -27301,7 +27500,8 @@ class Match:
                     # part heal).
                     z["cells"] = set()
                 else:
-                    del mp.zones[name]
+                    self.delete_zone(name)
+                    continue
                 mp.zone_touch(name)
 
     # ---- zone owners (#358) ------------------------------------------------
@@ -29648,7 +29848,8 @@ class Match:
 
     def _validate_placement(self, e: "Entity", ax: int, ay: int,
                             mode: Optional[str],
-                            mp: Optional["Map"] = None) -> None:
+                            mp: Optional["Map"] = None,
+                            standing: bool = False) -> None:
         """Validate that `e` can occupy the footprint anchored at
         (ax, ay): every cell in bounds, none occupied by another entity
         (skipped when `e` is stackable), and — when `mode` is not None —
@@ -29657,9 +29858,11 @@ class Match:
         cell. `e`'s own footprint is always ignored for occupancy, so a
         large entity stepping forward doesn't collide with the cells it
         is vacating. Shared by tp / move_dirs / spawn / summon. `mp` is the
-        map the footprint lands on (None = the unit's own)."""
+        map the footprint lands on (None = the unit's own). `standing`: `e`
+        is about to stand on the ground there (a dismount), so a rider
+        hidden in its vehicle is checked like any unit."""
         mp = mp or self.map_of(e)
-        if e.mounted_on and e.mounted_on in self.entities:
+        if not standing and e.mounted_on and e.mounted_on in self.entities:
             sd = self.slot_def(e.mounted_on, e.mount_slot)
             if not (isinstance(sd, dict)
                     and str(sd.get("region", "")).strip()):
@@ -30021,37 +30224,10 @@ class Match:
         # except the two being swapped (they vacate each other). Checked
         # before any hook fires — all-or-nothing. Block (swap mode) is
         # checked per covered cell.
-        pair = (a, b)
         if ea.map != eb.map:
             raise VTTError(
                 f"swap: `{a}` and `{b}` are on different maps.")
-        mp = self.map_of(ea)
-        for mover, mx, my in ((ea, bx, by), (eb, ax, ay)):
-            for cx, cy in self.entity_cells(mover, mx, my):
-                if not mp.in_bounds(cx, cy):
-                    raise OutOfBounds(
-                        f"swap: ({cx},{cy}) outside "
-                        f"{mp.size_text()} for `{mover.id}`")
-            if not mover.is_cell_stackable:
-                ig = self._occupancy_ignore(mover, extra=pair)
-                for cx, cy in self.entity_cells(mover, mx, my):
-                    if self.cell_occupant(cx, cy, ig, mp) is not None:
-                        raise Occupied(
-                            f"swap: cell ({cx},{cy}) occupied — `{mover.id}` "
-                            f"doesn't fit at the swap target")
-            for cx, cy in self.entity_cells(mover, mx, my):
-                if self._check_block(mover.id, cx, cy, "swap"):
-                    raise Blocked(f"Cell ({cx},{cy}) blocks `{mover.id}`")
-        # The two new footprints must not overlap either: with unequal sizes
-        # a partner's new anchor can fall inside the other's new body.
-        if not (ea.is_cell_stackable or eb.is_cell_stackable):
-            both = set(self.entity_cells(ea, bx, by)) & set(
-                self.entity_cells(eb, ax, ay))
-            if both:
-                cx, cy = min(both, key=lambda c: (c[1], c[0]))
-                raise Occupied(
-                    f"swap: `{a}` and `{b}` would both cover ({cx},{cy}) — "
-                    f"they don't fit at each other's places")
+        self._check_swap_fits(ea, eb, True)
         log: List[str] = []
         # Footprint cell sets for each partner at its old and new anchor.
         a_old = self.entity_cells(ea, ax, ay)
@@ -30062,27 +30238,82 @@ class Match:
         b_riders = self.carried_rider_cells(b)
         # Fire exit-side hooks at CURRENT positions before any state change,
         # so passives observe each entity still standing on its old cells.
-        log += self.fire_footprint_tile_exit(a, a_old, a_new)
-        log += self.fire_footprint_zone_exit(a, a_old, a_new)
-        log += self.fire_footprint_tile_exit(b, b_old, b_new)
-        log += self.fire_footprint_zone_exit(b, b_old, b_new)
+        marks = {e.id: self.move_mark(e) for e in (ea, eb)}
+        for e, old, new in ((ea, a_old, a_new), (eb, b_old, b_new)):
+            for fire in (self.fire_footprint_tile_exit,
+                         self.fire_footprint_zone_exit):
+                if not self.move_settled(e, marks[e.id]):
+                    log += fire(e.id, old, new)
+        # The hooks may have removed a partner, moved it, resized it or put a
+        # unit in the way: then nobody swaps.
+        out = [e.id for e in (ea, eb) if self.move_settled(e, marks[e.id])]
+        why = (f"`{out[0]}` {'left the match' if out[0] not in self.entities else 'was moved'}"
+               if out else "")
+        if not out:
+            try:
+                self._check_swap_fits(ea, eb, False)
+            except VTTError as ex:
+                why = str(ex).rstrip(".")
+        if why:
+            log.append(f"🛑 `{a}` and `{b}` don't swap: {why} after the exit "
+                       f"hooks.")
+            return False, log
+        a_new = self.entity_cells(ea, bx, by)
+        b_new = self.entity_cells(eb, ax, ay)
         # Atomic swap via direct move_to (bypasses is_occupied — required,
         # since A and B occupy each other's target cells until done).
         ea.move_to(bx, by)
         eb.move_to(ax, ay)
-        # Each swap partner's move is a single, final step — enter + stop.
-        log += self.fire_footprint_tile_enter(a, a_old, a_new)
-        log += self.fire_footprint_tile_stop(a, a_new)
-        log += self.fire_footprint_zone_enter(a, a_old, a_new, True)
-        log += self.fire_footprint_tile_enter(b, b_old, b_new)
-        log += self.fire_footprint_tile_stop(b, b_new)
-        log += self.fire_footprint_zone_enter(b, b_old, b_new, True)
-        for vid, riders in ((a, a_riders), (b, b_riders)):
-            if riders and vid in self.entities:
-                log += self.carry_riders(vid, riders, True)
-        log += self.fire_entity_moved(a, ax, ay, bx, by)
-        log += self.fire_entity_moved(b, bx, by, ax, ay)
+        # Each partner carries its body along at once (parts, riders, auras),
+        # so a hook of the first reads the second whole where it stands.
+        marks = {e.id: self.move_mark(e) for e in (ea, eb)}
+        for e in (ea, eb):
+            self._restamp_carried(e.id)
+        # Each swap partner's move is a single, final step: enter + stop, its
+        # riders' zone hooks, on_entity_moved; none once a hook (its own or
+        # the other's) removed it or moved it on.
+        for e, old, new, riders, ox, oy in (
+                (ea, a_old, a_new, a_riders, ax, ay),
+                (eb, b_old, b_new, b_riders, bx, by)):
+            if not self.move_settled(e, marks[e.id]):
+                log += self._landing_hooks(e, ox, oy, old, new, riders)
         return True, log
+
+    def _check_swap_fits(self, ea: "Entity", eb: "Entity",
+                         blocks: bool) -> None:
+        """Whether `ea` and `eb` fit at each other's anchors: in bounds,
+        clear of every unit but the two (they vacate each other) and of each
+        other's new body, and with `blocks` no cell blocking a swap. Raises
+        naming the cell."""
+        a, b = ea.id, eb.id
+        mp = self.map_of(ea)
+        for mover, mx, my in ((ea, eb.x, eb.y), (eb, ea.x, ea.y)):
+            for cx, cy in self.entity_cells(mover, mx, my):
+                if not mp.in_bounds(cx, cy):
+                    raise OutOfBounds(
+                        f"swap: ({cx},{cy}) outside "
+                        f"{mp.size_text()} for `{mover.id}`")
+            if not mover.is_cell_stackable:
+                ig = self._occupancy_ignore(mover, extra=(a, b))
+                for cx, cy in self.entity_cells(mover, mx, my):
+                    if self.cell_occupant(cx, cy, ig, mp) is not None:
+                        raise Occupied(
+                            f"swap: cell ({cx},{cy}) occupied — `{mover.id}` "
+                            f"doesn't fit at the swap target")
+            if blocks:
+                for cx, cy in self.entity_cells(mover, mx, my):
+                    if self._check_block(mover.id, cx, cy, "swap"):
+                        raise Blocked(f"Cell ({cx},{cy}) blocks `{mover.id}`")
+        # The two new footprints must not overlap either: with unequal sizes
+        # a partner's new anchor can fall inside the other's new body.
+        if not (ea.is_cell_stackable or eb.is_cell_stackable):
+            both = set(self.entity_cells(ea, eb.x, eb.y)) & set(
+                self.entity_cells(eb, ea.x, ea.y))
+            if both:
+                cx, cy = min(both, key=lambda c: (c[1], c[0]))
+                raise Occupied(
+                    f"swap: `{a}` and `{b}` would both cover ({cx},{cy}) — "
+                    f"they don't fit at each other's places")
 
     # ------------- turns -------------
 
@@ -37048,31 +37279,18 @@ class Match:
         return out
 
     @_move_kind("map")
-    def move_to_map(self, e: "Entity", x: int, y: int, map_name: str, *,
-                    fire_hooks: bool = True) -> List[str]:
-        """Move unit `e` to (x, y) of another map, with its whole body:
-        parts (a located part keeps its offset from the anchor; snake
-        segments are laid behind the head), riders and the auras anchored
-        to any of them. All or nothing: the body's footprint and every
-        located part's cell must fit (in bounds, free, not tp-blocked) on
-        the destination. Exit hooks fire on the old map, enter / stop hooks
-        on the new one, then on_entity_moved and on_entity_changed_map
-        (from_map / to_map bound)."""
-        dest = self.get_map(map_name)
-        src = self.map_of(e)
-        if dest is src:
-            return e.tp(x, y, fire_hooks=fire_hooks)
-        if e.part_of:
-            # A part (a located limb, a snake segment) is on its body's
-            # map: the body moves and takes it along.
-            root = self.body_root(e)
-            raise VTTError(
-                f"`{e.id}` is a body part of `{root.id}`: move `{root.id}` "
-                f"to another map to take it along.")
+    def _map_move_plan(self, e: "Entity", x: int, y: int, dest: "Map",
+                       mode: Optional[str]
+                       ) -> Tuple[List["Entity"], List["Entity"],
+                                  Dict[str, Tuple[int, int]]]:
+        """What moving `e` to (x, y) of map `dest` takes along: (its whole
+        carried body, the located parts in it, their landing anchors).
+        Raises when the footprint, a located part or a snake segment has no
+        room there, or (`mode` "tp") a cell blocks a teleport."""
         body = self.carried_body(e)
         ids = tuple(u.id for u in body)
         self.check_map_nesting(body, dest, f"Moving `{e.id}`")
-        self._validate_placement(e, x, y, "tp", dest)
+        self._validate_placement(e, x, y, mode, dest)
         # Every snake segment needs a cell on the destination too (all or
         # nothing, like the located parts below).
         for head in [u for u in body if self.snake_segments(u.id)]:
@@ -37098,18 +37316,53 @@ class Match:
                         cx, cy, ids, dest) is not None:
                     raise Occupied(f"part `{p.id}` would land on ({cx},{cy}) "
                                    f"of map `{dest.name}`, which is taken.")
+        return body, located, offsets
+
+    def move_to_map(self, e: "Entity", x: int, y: int, map_name: str, *,
+                    fire_hooks: bool = True) -> List[str]:
+        """Move unit `e` to (x, y) of another map, with its whole body:
+        parts (a located part keeps its offset from the anchor; snake
+        segments are laid behind the head), riders and the auras anchored
+        to any of them. All or nothing: the body's footprint and every
+        located part's cell must fit (in bounds, free, not tp-blocked) on
+        the destination. Exit hooks fire on the old map, enter / stop hooks
+        on the new one, then on_entity_moved and on_entity_changed_map
+        (from_map / to_map bound)."""
+        dest = self.get_map(map_name)
+        src = self.map_of(e)
+        if dest is src:
+            return e.tp(x, y, fire_hooks=fire_hooks)
+        if e.part_of:
+            # A part (a located limb, a snake segment) is on its body's
+            # map: the body moves and takes it along.
+            root = self.body_root(e)
+            raise VTTError(
+                f"`{e.id}` is a body part of `{root.id}`: move `{root.id}` "
+                f"to another map to take it along.")
+        body, located, offsets = self._map_move_plan(e, x, y, dest, "tp")
         log: List[str] = []
         old_x, old_y = e.x, e.y
         old_cells = self.entity_cells(e)
         riders = self.carried_rider_cells(e.id) if fire_hooks else []
         if fire_hooks:
+            mark = self.move_mark(e)
             log.extend(self.fire_footprint_tile_exit(e.id, old_cells, [], src))
             log.extend(self.fire_footprint_zone_exit(e.id, old_cells, [], src))
-            if e.id not in self.entities:
+            if self.move_settled(e, mark):
+                return log
+            # The hooks may have changed what it carries, filled the landing
+            # or taken the map itself away (its carrier died).
+            try:
+                if self.maps.get(dest.name) is not dest:
+                    raise NotFound(f"map `{dest.name}` is gone")
+                body, located, offsets = self._map_move_plan(e, x, y, dest,
+                                                             None)
+            except VTTError as ex:
+                log.append(self.move_stays_line(e, ex))
                 return log
         # Auras anchored to anything in the body move to the new map (zone
         # names are unique across the match, so they can't clash).
-        moving = set(ids)
+        moving = {u.id for u in body}
         for zname in [n for n, z in src.zones.items()
                       if isinstance(z, dict) and z.get("anchor") in moving]:
             dest.zones[zname] = src.zones.pop(zname)
@@ -37125,22 +37378,54 @@ class Match:
             p.move_to(*offsets[p.id])
         e.move_to(x, y)
         new_cells = self.entity_cells(e)
+        # The whole body stands on the new map before any hook there reads
+        # or stops it.
+        self._restamp_carried(e.id)
+        mark = self.move_mark(e)
         if fire_hooks:
-            log.extend(self.fire_footprint_tile_enter(e.id, [], new_cells, dest))
-            log.extend(self.fire_footprint_tile_stop(e.id, new_cells, dest))
-            log.extend(self.fire_footprint_zone_enter(e.id, [], new_cells,
-                                                      True, dest))
-            if riders and e.id in self.entities:
-                log.extend(self.carry_riders(e.id, riders, True))
-        if e.id not in self.entities:
-            return log
+            for fire in (
+                    lambda: self.fire_footprint_tile_enter(e.id, [],
+                                                           new_cells, dest),
+                    lambda: self.fire_footprint_tile_stop(e.id, new_cells,
+                                                          dest),
+                    lambda: self.fire_footprint_zone_enter(
+                        e.id, [], new_cells, True, dest),
+                    lambda: (self.carry_riders(e.id, riders, True)
+                             if riders else [])):
+                log.extend(fire())
+                if self.move_settled(e, mark):
+                    return log
         log.extend(self.fire_entity_moved(e.id, old_x, old_y, x, y,
                                           from_map=src.name))
-        if fire_hooks and e.id in self.entities:
+        if fire_hooks and self.entities.get(e.id) is e \
+                and e.map == dest.name:
             log.extend(self.fire_hook(
                 "on_entity_changed_map", target_ids=[e.id],
                 extras={"from_map": src.name, "to_map": dest.name}))
         return log
+
+    def _restamp_carried(self, entity_id: str) -> None:
+        """Everything a unit that just moved carries goes where it belongs:
+        a snake's body, its auras, glued and region parts, riders, and what
+        those carry. No hooks."""
+        e = self.entities[entity_id]
+        snake = self.is_snake_head(entity_id)
+        if snake:
+            last = e.vars.get("__seg_last")
+            if not (isinstance(last, list) and len(last) == 2
+                    and last[0] == e.x and last[1] == e.y):
+                self._resettle_snake(entity_id)
+        self._restamp_anchors_for(entity_id)
+        # Glue attached body parts to the parent's new cell (before
+        # on_entity_moved passives fire, so they observe the moved parts).
+        self._restamp_parts_for(entity_id)
+        # Carry mounted riders along with the vehicle (each to its slot's
+        # cell — region cell for a visible slot, the anchor otherwise). Like
+        # the part/anchor restamp, this just moves cells; it does NOT fire
+        # the riders' own movement hooks (they're carried, not walking).
+        self._restamp_riders_for(entity_id)
+        if snake:
+            self._restamp_segments(entity_id)
 
     def fire_entity_moved(
         self, entity_id: str,
@@ -37169,23 +37454,7 @@ class Match:
         # leaves __seg_last stale, so re-lay the body straight behind the
         # head. First, so the parts glued to a segment, its riders and its
         # auras follow the segment's new cell below.
-        snake = self.is_snake_head(entity_id)
-        if snake:
-            last = e.vars.get("__seg_last")
-            if not (isinstance(last, list) and len(last) == 2
-                    and last[0] == e.x and last[1] == e.y):
-                self._resettle_snake(entity_id)
-        self._restamp_anchors_for(entity_id)
-        # Glue attached body parts to the parent's new cell (before
-        # on_entity_moved passives fire, so they observe the moved parts).
-        self._restamp_parts_for(entity_id)
-        # Carry mounted riders along with the vehicle (each to its slot's
-        # cell — region cell for a visible slot, the anchor otherwise). Like
-        # the part/anchor restamp, this just moves cells; it does NOT fire
-        # the riders' own movement hooks (they're carried, not walking).
-        self._restamp_riders_for(entity_id)
-        if snake:
-            self._restamp_segments(entity_id)
+        self._restamp_carried(entity_id)
         # Status-granting zones (#136) follow the move and the auras it
         # carried, before the passives observe it.
         log: List[str] = self.sync_zone_grants(self.grant_scope(entity_id))
@@ -38749,15 +39018,17 @@ class Match:
             pprefix = (ptc.get("id") or pvars.get(name_var)
                        or ptc.get("name") or f"{new_id}_part")
             pid = self.mint_entity_id(str(pprefix))
+            if self.entities.get(new_id) is not e:
+                break       # its spawn hooks removed the unit: no parts
             ptc["id"] = pid
-            ptc["x"] = place_x
-            ptc["y"] = place_y
+            ptc["x"] = e.x
+            ptc["y"] = e.y
             ptc["part_of"] = new_id
             if "name" not in ptc:
                 ptc["name"] = str(pvars.get(name_var, pid))
             try:
                 pe = Entity.from_dict(ptc)
-                _, plog = pe.spawn(self, place_x, place_y, map_name=mp.name)
+                _, plog = pe.spawn(self, e.x, e.y, map_name=e.map)
                 if ptc.get("facing") in FACING_VECTORS \
                         and pe.id in self.entities \
                         and self.part_turns_with_body(pe):
@@ -38785,6 +39056,8 @@ class Match:
         for role, st in seg_items:
             if not isinstance(st, dict):
                 continue
+            if self.entities.get(new_id) is not e:
+                break
             svars = copy.deepcopy(st.get("vars", {}) or {})
             if role is not None and name_var not in svars:
                 svars[name_var] = role
@@ -41163,6 +41436,7 @@ class Match:
         # Spawn parents before children: a part whose part_of points at another
         # part in this list waits until that part has spawned.
         pending = list(part_list)
+        base_x, base_y, base_map = parent.x, parent.y, parent.map
 
         def _place(d: Dict[str, Any], relocate: bool) -> bool:
             """Spawn one part. True = done (spawned or dropped); False = a
@@ -41172,8 +41446,17 @@ class Match:
             po = d.get("part_of")
             new_po = idmap[po] if po in own_ids else parent.id
             located = bool((d.get("vars") or {}).get("__part_located"))
-            px = int(d.get("x", parent.x)) if located else parent.x
-            py = int(d.get("y", parent.y)) if located else parent.y
+            # Where its body stands now: a spawn hook may have moved it, or
+            # detached the part this one is glued to. A located part goes to
+            # its own cell, on another map at its offset from the anchor.
+            body = self.entities[new_po]
+            on_map = parent.map if located else body.map
+            if not located:
+                px, py = body.x, body.y
+            else:
+                px, py = int(d["x"]), int(d["y"])
+                if parent.map != base_map:
+                    px, py = px + parent.x - base_x, py + parent.y - base_y
             spec = {k: v for k, v in d.items() if k not in ("__nid", "parts")}
             spec["id"] = d["__nid"]
             spec["part_of"] = new_po
@@ -41184,7 +41467,7 @@ class Match:
             try:
                 pe = Entity.from_dict(spec)
                 try:
-                    _, slog = pe.spawn(self, px, py, map_name=parent.map)
+                    _, slog = pe.spawn(self, px, py, map_name=on_map)
                 except VTTError as ex:
                     # A located part (a snake segment, a turret on its own
                     # cell) whose stored cell is now taken or off-grid goes
@@ -41235,9 +41518,17 @@ class Match:
         relocate = False
         guard = 0
         while pending and guard <= 2 * len(part_list) + 2:
+            if self.entities.get(parent.id) is not parent:
+                # A hook of the body (its spawn, a part's) removed the unit:
+                # the parts left would hang on an id that is gone.
+                log.append(f"⚠️ {len(pending)} part(s) of `{parent.id}` "
+                           f"weren't made: it left the match meanwhile.")
+                break
             guard += 1
             progressed = False
             for d in list(pending):
+                if self.entities.get(parent.id) is not parent:
+                    break
                 po = d.get("part_of")
                 if po in own_ids and idmap.get(po) not in self.entities:
                     # Its parent part isn't spawned yet. In the last phase a
@@ -41519,6 +41810,14 @@ class Match:
             e.clamps = new_clamps
             # The statuses swap once the new body stands (below).
             e.var_names = new_names
+            # Riders a hook seated since the check, on seats the new form
+            # doesn't have.
+            for rider in self.vehicle_riders(e.id):
+                if self.slot_def(e.id, rider.mount_slot) is None:
+                    log += self._eject_rider(
+                        rider, self.map_of(e),
+                        (e.x, e.y) + self.entity_footprint(e))
+            self._restamp_riders_for(e.id)
             # facing is identity — preserved (not taken from the statblock).
             if eject_to is not None:
                 log.append(eject_note)
@@ -46713,7 +47012,7 @@ class Match:
                     watch["left"] = False
                 extra = tuple(x for x in members
                               if x not in walked and x != eid)
-                log.extend(e._walk_steps(self, path, (e.map, e.x, e.y), True,
+                log.extend(e._walk_steps(self, path, self.move_mark(e), True,
                                          fire_hooks, watch, extra))
                 walked.add(eid)
                 log.extend(self._group_member_stop(
@@ -46934,8 +47233,8 @@ class Match:
                 else:
                     log.extend(self._group_tp_one(e, ax, ay, dest, ignore,
                                                   fire_hooks))
-                if eid in self.entities:
-                    moved.append((eid, ax, ay))
+                if self.entities.get(eid) is e:
+                    moved.append((eid, e.x, e.y))
         except VTTError as ex:
             from action import _rollback_match
             _rollback_match(self, None, pre)
@@ -46953,14 +47252,16 @@ class Match:
         """One member of a group teleport on its own map (Entity.tp's hook
         order), its landing checked again against the units that stay: an
         earlier member's hook may have put one there."""
-        for cx, cy in self.entity_cells(e, x, y):
-            if not mp.in_bounds(cx, cy):
-                raise OutOfBounds(f"({cx},{cy}) {mp.off_text(cx, cy)}")
-            if not e.is_cell_stackable:
-                occ = self.cell_occupant(cx, cy, ignore, mp)
-                if occ is not None:
-                    raise Occupied(f"`{e.id}` would land on ({cx},{cy}), "
-                                   f"{self.occupied_text(occ)}")
+        def lands() -> None:
+            for cx, cy in self.entity_cells(e, x, y):
+                if not mp.in_bounds(cx, cy):
+                    raise OutOfBounds(f"({cx},{cy}) {mp.off_text(cx, cy)}")
+                if not e.is_cell_stackable:
+                    occ = self.cell_occupant(cx, cy, ignore, mp)
+                    if occ is not None:
+                        raise Occupied(f"`{e.id}` would land on ({cx},{cy}), "
+                                       f"{self.occupied_text(occ)}")
+        lands()
         log: List[str] = []
         old_x, old_y = e.x, e.y
         old_cells = self.entity_cells(e, old_x, old_y)
@@ -46969,20 +47270,17 @@ class Match:
             return log
         riders = self.carried_rider_cells(e.id) if fire_hooks else []
         if fire_hooks:
+            mark = self.move_mark(e)
             log.extend(self.fire_footprint_tile_exit(e.id, old_cells, new_cells))
             log.extend(self.fire_footprint_zone_exit(e.id, old_cells, new_cells))
-            if e.id not in self.entities:
+            if self.move_settled(e, mark):
                 return log
+            lands()              # its own exit hooks may have changed that
+            new_cells = self.entity_cells(e, x, y)
         e.move_to(x, y)
         if fire_hooks:
-            log.extend(self.fire_footprint_tile_enter(e.id, old_cells, new_cells))
-            log.extend(self.fire_footprint_tile_stop(e.id, new_cells))
-            log.extend(self.fire_footprint_zone_enter(e.id, old_cells,
-                                                      new_cells, True))
-            if riders and e.id in self.entities:
-                log.extend(self.carry_riders(e.id, riders, True))
-            if e.id in self.entities:
-                log.extend(self.fire_entity_moved(e.id, old_x, old_y, x, y))
+            log.extend(self._landing_hooks(e, old_x, old_y, old_cells,
+                                           new_cells, riders))
         return log
 
     def _surface_mark(self) -> Tuple[Optional[List[str]], int]:
@@ -49804,9 +50102,11 @@ class MatchManager:
                       tx: int, ty: int, log: List[str],
                       dmap: str) -> None:
         """copy_entity's spawn pass: each unit of the body (parents first)
-        into `dest`, anchored at (tx, ty) of its map `dmap`."""
-        for oid in order:
-            oe = src.entities[oid]
+        into `dest`, anchored at (tx, ty) of its map `dmap`. A part whose
+        body a spawn hook removed meanwhile isn't made."""
+        follows = {idmap[oid]: idmap.get(src.entities[oid].vars.get(
+            "__follows")) for oid in order}
+        for oid, oe in [(oid, src.entities[oid]) for oid in order]:
             # A unit arriving in another match has used nothing there, and
             # its passives and the traps it met keep nothing of it there.
             ne = Entity.from_dict(dict(
@@ -49833,11 +50133,13 @@ class MatchManager:
             ne.status = without_zone_grants(ne.status)
             if ne.part_of:
                 ne.part_of = idmap.get(ne.part_of, ne.part_of)
+                if ne.part_of not in dest.entities:
+                    continue
             # Segment chains: remap the `__follows` back-pointer (an entity id)
             # like part_of, so a copied/transferred snake keeps its chain.
             fol = ne.vars.get("__follows")
             if fol in idmap:
-                ne.vars["__follows"] = idmap[fol]
+                ne.vars["__follows"] = dest.live_follow(idmap[fol], follows)
                 ne.mark_changed()
             elif fol is not None:
                 # Points outside the copied body: it would dangle in the

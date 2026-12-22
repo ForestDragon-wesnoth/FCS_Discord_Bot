@@ -1744,7 +1744,8 @@ def _clear_rect(m: Match, mp: Map, x: int, y: int, w: int, h: int,
                 victims: List[str], log: List[str]) -> None:
     """A replace stamp's clearing: the victims despawned, tile data and
     corpses of the rectangle wiped, zones lose their cells there (a zone
-    left without cells is removed, unless it is an aura)."""
+    left without cells is removed). An aura keeps its cells: they follow
+    the unit it is anchored to, which outlived the clearing."""
     for v in victims:
         if v not in m.entities:
             continue
@@ -1761,14 +1762,16 @@ def _clear_rect(m: Match, mp: Map, x: int, y: int, w: int, h: int,
                 m.corpses_gone([cid])
     for zname in list(mp.zones):
         z = mp.zones[zname]
+        if z.get("anchor"):
+            continue
         cells = z.get("cells") or set()
         keep = {c for c in cells
                 if not (x <= c[0] < x + w and y <= c[1] < y + h)}
         if keep != cells:
             z["cells"] = keep
-            if not keep and not z.get("anchor"):
-                del mp.zones[zname]
             mp.zone_touch(zname)
+            if not keep:
+                m.delete_zone(zname)
 
 
 def _merge_definitions(m: Match, pf: Dict[str, Any],
