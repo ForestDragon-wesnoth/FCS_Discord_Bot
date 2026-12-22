@@ -302,7 +302,7 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
     if records:
         data["maps"] = records
     if "zones" in kinds:
-        for zname, z in sorted(mp.zones.items()):
+        for zname, z in mp.zones.items():
             if not isinstance(z, dict):
                 continue
             cells = [c for c in z.get("cells") or () if inside(*c)]
@@ -2002,7 +2002,7 @@ def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
                  namer: Optional[Any] = None) -> List[str]:
     made: List[str] = []
     missing: Set[str] = set()
-    for zname, zd in sorted((pf.get("zones") or {}).items()):
+    for zname, zd in (pf.get("zones") or {}).items():
         z = mp._zone_from_dict(dict(zd, cells=[]))
         if z is None:
             continue

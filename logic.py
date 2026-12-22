@@ -1355,7 +1355,26 @@ UNIT_LINE_TAG = "\u2063"
 # The characters the reply markers are built from (UNIT_LINE_TAG and the
 # unit-choice / group marks), taken out of GM-written formats.
 _MARKER_CHARS = {0x2063: None, 0x2064: None, 0x2065: None, 0x2066: None,
-                 0x2067: None}
+                 0x2067: None, 0x2068: None}
+# A line break inside one marked line. The reply filter reads a reply line by
+# line, so a message format of two lines showed its second one, which carried
+# no tag, to every view, and a marker across the break showed its own text.
+# A marked line's breaks travel as this character (soft_breaks); the filter
+# puts them back once it has judged the whole line.
+SOFT_BREAK = "\u2068"
+
+
+def soft_breaks(text: str) -> str:
+    """`text` as one marked line (SOFT_BREAK)."""
+    return str(text).replace("\r\n", "\n").replace("\n", SOFT_BREAK)
+
+
+def display_name_text(name: Any) -> Any:
+    """A unit's display name as it is stored: without the reply markers'
+    characters (a break stays: a name sprite draws its lines)."""
+    return name.translate(_MARKER_CHARS) if isinstance(name, str) else name
+
+
 UNIT_LINE_RE = re.compile("\u2063([^|\u2063]*)\\|([^|\u2063]*)\\|(-?\\d+)\\|(-?\\d+)\\|([^|\u2063]*)\u2063")
 
 # say() lines (#215) carry more markers, each read and stripped by the same
@@ -1510,7 +1529,7 @@ def say_plain_text(text: str) -> str:
     text = VIEW_PIECE_RE.sub("", text)
     text = resolve_unit_choice(text, lambda _m, _u: True)
     text = join_group_pieces(text, lambda _m, _u: True) or ""
-    return UNIT_LINE_RE.sub("", text)
+    return UNIT_LINE_RE.sub("", text).replace(SOFT_BREAK, "\n")
 
 
 def join_dice_rolls(line: str, shown: Any) -> Optional[str]:
@@ -14902,6 +14921,8 @@ class Entity:
                 # #446: the cone auras pointing from it turn with it.
                 m._unit_turned(d["id"])
             return
+        if name == "name":
+            value = display_name_text(value)
         object.__setattr__(self, name, value)
         if name == "status":
             m = self.__dict__.get("_match")
@@ -17507,15 +17528,17 @@ class Map:
         return out
 
     def ser_zones(self) -> Dict[str, Any]:
-        """The `zones` of to_dict (name -> zone, sorted by name), cached:
-        only the zones marked since the last call are serialized again."""
+        """The `zones` of to_dict (name -> zone, in the order they were
+        made: of two zones on one draw layer the later one draws on top),
+        cached: only the zones marked since the last call are serialized
+        again."""
         zones = self.zones
         out = self._zser_out
         ch = zones.changed
         if out is None or ch is None:
             cache = {n: self._zone_to_dict(z) for n, z in zones.items()}
             object.__setattr__(self, "_zser", cache)
-            out = {n: cache[n] for n in sorted(cache)}
+            out = dict(cache)
         elif ch:
             cache = self._zser
             for n in ch:
@@ -17524,12 +17547,12 @@ class Map:
                     cache.pop(n, None)
                 else:
                     cache[n] = self._zone_to_dict(z)
-            out = {n: cache[n] for n in sorted(cache)}
+            out = {n: cache[n] for n in zones}
         zones.changed = set()
         object.__setattr__(self, "_zser_out", out)
         if SPATIAL_CHECK:
             self._check_cached("zones", out, {
-                n: self._zone_to_dict(z) for n, z in sorted(zones.items())})
+                n: self._zone_to_dict(z) for n, z in zones.items()})
         return out
 
     def _runs_ser(self, kind: str) -> Any:
@@ -24806,8 +24829,9 @@ class Match:
         cell is projected onto the owner's forward / right axes from the
         footprint center; the region selects by sign (full 8-way). `all` /
         empty = every cell; `center` = the center cell(s), falling back to ALL
-        on an even (no-true-center) footprint. Always returns at least the
-        owner's anchor. Shared by region body parts and vehicle slots."""
+        on an even (no-true-center) footprint; a side no cell lies on, the
+        cells reaching furthest toward it. Never empty. Shared by region body
+        parts and vehicle slots."""
         region = str(region or "").strip().lower()
         cells = self.entity_cells(owner)
         if not region or region == "all":
@@ -24829,7 +24853,19 @@ class Match:
             rgt = dx * (-fdy) + dy * fdx
             if self._region_match(region, fwd, rgt, eps):
                 sel.append((gx, gy))
-        return sel if sel else [(owner.x, owner.y)]
+        if sel:
+            return sel
+        # No cell lies on that side (the front of a body one cell deep): the
+        # cells reaching furthest toward it, all of them on a tie. The anchor
+        # stood in before, which is another end of the body at each facing.
+        toward_fwd = ("front" in region) - ("back" in region)
+        toward_rgt = ("right" in region) - ("left" in region)
+        reach = [(toward_fwd * ((gx - ccx) * fdx + (gy - ccy) * fdy)
+                  + toward_rgt * ((gx - ccx) * (-fdy) + (gy - ccy) * fdx))
+                 for gx, gy in cells]
+        far = max(reach, default=0) - eps
+        return [c for c, r in zip(cells, reach) if r >= far] \
+            or [(owner.x, owner.y)]
 
     def part_region_cells(self, p: "Entity") -> List[Tuple[int, int]]:
         """The parent-footprint cells a region part occupies, facing-aware
@@ -24983,7 +25019,10 @@ class Match:
     def rider_cell(self, vid: str, rider: "Entity") -> Tuple[int, int]:
         """Where a rider sits: a representative cell of its slot's region (for
         a visible slot — multiple visible occupants spread across the region's
-        cells by index), else the vehicle's anchor (hidden inside)."""
+        cells by index), else the vehicle's anchor (hidden inside). The seats
+        run front to back, each row from the vehicle's left, so its riders
+        keep their places when it turns (in map order, two riders on a
+        wagon's front swapped sides when it turned round)."""
         veh = self.entities.get(vid)
         if veh is None:
             return (rider.x, rider.y)
@@ -24997,6 +25036,9 @@ class Match:
                     idx = [e.id for e in occ].index(rider.id)
                 except ValueError:
                     idx = 0
+                fdx, fdy = FACING_VECTORS.get(veh.facing, (0, -1))
+                cells = sorted(cells, key=lambda c: (
+                    -(c[0] * fdx + c[1] * fdy), c[1] * fdx - c[0] * fdy))
                 return cells[idx % len(cells)]
         return (veh.x, veh.y)
 
@@ -28045,26 +28087,25 @@ class Match:
         return out
 
     def los_line_prefix(self, cells: List[Tuple[int, int]],
+                        start: Tuple[int, int], end: Tuple[int, int],
                         blocks: Callable[[int, int], bool], mp: "Map"
                         ) -> List[Tuple[int, int]]:
-        """#107: a thin line's cells (from its start, line_cells order) up
-        to and including the first that stops it: a cell `blocks` says
-        stops it, or the cell before a corner its two flanking cells close
-        (los_corner_mode), as raycast stops a beam."""
-        if len(cells) < 2:
-            return list(cells)
-        (x1, y1), (x2, y2) = cells[0], cells[-1]
-        last, blocked, blocker = self._los_stop(None, x1, y1, x2, y2, mp,
-                                                blocks)
+        """#107: the on-map cells of the thin line from `start` to `end`
+        (from its start, line_cells order) up to and including the first
+        that stops it: a cell `blocks` says stops it, or the cell before a
+        corner its two flanking cells close (los_corner_mode), as raycast
+        stops a beam. The ends are given apart: `cells` leaves out one that
+        is a void or off the map, and the line between the cells left is
+        another line. So may the cell that stops it be."""
+        x1, y1 = start
+        last, blocked, blocker = self._los_stop(None, x1, y1, end[0], end[1],
+                                                mp, blocks)
         if not blocked:
             return list(cells)
-        stop = blocker if blocker is not None else last
-        out = []
-        for c in cells:
-            out.append(c)
-            if tuple(c) == tuple(stop):
-                break
-        return out
+        sx, sy = blocker if blocker is not None else last
+        # Each step takes the walk further from its start on both axes.
+        far = abs(sx - x1) + abs(sy - y1)
+        return [c for c in cells if abs(c[0] - x1) + abs(c[1] - y1) <= far]
 
     # ---- combined vision (range and/or LOS) -------------------------
     def _member_sees(self, e: "Entity", x: int, y: int, mp: "Map", *,
@@ -29795,8 +29836,13 @@ class Match:
         """Forced movement TOWARD a point: step `eid` up to `n` cells
         toward (tx, ty), stopping at the first blocked cell (off-grid,
         or — for a non-stackable mover — an occupied cell) or once the
-        entity reaches the target cell. Returns (cells_actually_moved,
+        body covers the target cell. Returns (cells_actually_moved,
         hook_log).
+
+        The heading is measured from the BODY, as every distance is: an
+        axis the body already spans the point on needs no step (measured
+        from the anchor, a 3x3 ogre hooked from straight ahead of its
+        middle row drifted sideways while it came).
 
         The point-directed twin of push_entity: where push walks a FIXED
         direction away, pull recomputes a heading toward the target each
@@ -29836,16 +29882,20 @@ class Match:
         # stops the drag (you can't be pulled THROUGH a body), mirroring
         # push_entity's "stops at the first blocker" rule.
         x, y = e.x, e.y
+        w, h = self.entity_footprint(e)
         moves: List[Tuple[str, int]] = []
         for _ in range(n):
-            if (x, y) == (tx, ty):
+            # What is left on each axis from the body's near side.
+            gx = min(tx - x, 0) or max(tx - (x + w - 1), 0)
+            gy = min(ty - y, 0) or max(ty - (y + h - 1), 0)
+            if not gx and not gy:
                 break
-            sx = (tx > x) - (tx < x)   # sign of remaining x delta
-            sy = (ty > y) - (ty < y)
+            sx = (gx > 0) - (gx < 0)
+            sy = (gy > 0) - (gy < 0)
             if sx != 0 and sy != 0 and not allow_diag:
                 # Collapse the diagonal to the dominant axis; ties favor
                 # horizontal so the behavior is deterministic.
-                if abs(tx - x) >= abs(ty - y):
+                if abs(gx) >= abs(gy):
                     sy = 0
                 else:
                     sx = 0
@@ -36889,7 +36939,7 @@ class Match:
                 hidden.append(t)
         mark = (f"{UNIT_LINE_TAG}${self.id}|{STATUS_HIDE_SEP.join(hidden)}"
                 f"{UNIT_LINE_TAG}" if hidden else "")
-        return [self.unit_tag(eid) + mark + text]
+        return [self.unit_tag(eid) + mark + soft_breaks(text)]
 
     def _line_teams(self) -> List[str]:
         """The team views a line may be read under: every unit's body
@@ -39477,7 +39527,8 @@ class Match:
         text = self.render_unit_message(fmt, eid, name, x, y, unit_vars,
                                         part_of=part_of, extra=extra)
         self.surface_log([f"{UNIT_LINE_TAG}{self.id}|{eid}|{x}|{y}|"
-                          f"{map_name or ''}{UNIT_LINE_TAG}{text}"])
+                          f"{map_name or ''}{UNIT_LINE_TAG}"
+                          f"{soft_breaks(text)}"])
 
     def render_unit_message(self, fmt: str, eid: str, name: str, x: Any,
                             y: Any, unit_vars: Dict[str, Any],
@@ -39675,7 +39726,7 @@ class Match:
         if e is None:
             return text
         return (f"{UNIT_LINE_TAG}{self.id}|{eid}|{e.x}|{e.y}|{e.map or ''}"
-                f"{UNIT_LINE_TAG}{text}")
+                f"{UNIT_LINE_TAG}{soft_breaks(text)}")
 
     def kill_entity(self, eid: str) -> Tuple[bool, List[str]]:
         """Unconditionally kill `eid`, bypassing the death CONDITION so
@@ -46847,14 +46898,17 @@ class Match:
                 # A unit that left without a corpse: the name it had (V37:
                 # it read as its raw id); the filter judges its last cell.
                 name = gone[0]
-                name = str(name).replace(UNIT_LINE_TAG, "")
-                return f"{UNIT_LINE_TAG}#{self.id}|{eid}|{name}{UNIT_LINE_TAG}"
+                return self._name_marker(eid, name)
             # A corpse record keeps the unit under `entity` (Y9: its
             # top-level `name` doesn't exist, so a dead unit read by id).
             rec = loc[2] if isinstance(loc[2], dict) else {}
             ent = rec.get("entity")
             name = ent.get("name", eid) if isinstance(ent, dict) else eid
-        name = str(name).replace(UNIT_LINE_TAG, "")
+        return self._name_marker(eid, name)
+
+    def _name_marker(self, eid: str, name: Any) -> str:
+        """The SAY_NAME_RE marker of unit `eid`, called `name`."""
+        name = soft_breaks(str(name).translate(_MARKER_CHARS))
         return f"{UNIT_LINE_TAG}#{self.id}|{eid}|{name}{UNIT_LINE_TAG}"
 
     def action_actor_gone_line(self, actor_id: str, action_name: str,
@@ -46968,10 +47022,10 @@ class Match:
                 f"{UNIT_LINE_TAG}" for o, t in shown)
         else:
             rolls_text = DICE_ROLL_SEP.join(t for _o, t in shown)
-        return (fmt.replace("{rolls}", rolls_text)
-                .replace("{actor_name}", self.say_name(actor_id))
-                .replace("{actor}", actor_id)
-                .replace("{action}", action_name))
+        return soft_breaks(fmt.replace("{rolls}", rolls_text)
+                           .replace("{actor_name}", self.say_name(actor_id))
+                           .replace("{actor}", actor_id)
+                           .replace("{action}", action_name))
 
     def say_tag(self, about: Optional[str]) -> str:
         """The tag a say() line about unit or corpse `about` starts with
@@ -47004,9 +47058,11 @@ class Match:
             self.surface_log(self.private_lines([text]))
             return
         if team is not None:
-            line = f"{UNIT_LINE_TAG}@{str(team).replace(UNIT_LINE_TAG, '')}{UNIT_LINE_TAG}{text}"
+            line = (f"{UNIT_LINE_TAG}@{str(team).replace(UNIT_LINE_TAG, '')}"
+                    f"{UNIT_LINE_TAG}{soft_breaks(text)}")
         else:
-            line = (self.say_tag(about) if about != "" else "") + text
+            line = (self.say_tag(about) if about != "" else "") \
+                + soft_breaks(text)
             self.log_event("say", message=say_plain_text(text))
         self.surface_log([line])
 

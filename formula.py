@@ -7336,7 +7336,10 @@ class FormulaEngine:
                 return _los_apply(res, (sx, sy), setup, "cells_in_line")
             blocks, lmp, _body = setup
             return [tuple(c) for c in self._match.los_line_prefix(
-                [tuple(c) for c in res], blocks, lmp)]
+                [tuple(c) for c in res], (sx, sy),
+                (_coord_int(kw.get("x2"), "cells_in_line", "x2"),
+                 _coord_int(kw.get("y2"), "cells_in_line", "y2")),
+                blocks, lmp)]
 
         def _cone_call(fn: Any, fname: str, a: tuple, k: dict) -> Any:
             """cells_in_cone / entities_in_cone with the source body
@@ -8200,10 +8203,11 @@ class FormulaEngine:
         def _pull_entity(eid_t: Any, x: Any, y: Any, n: Any = 1) -> int:
             """pull_entity(eid, x, y, n=1): drag `eid` up to `n` cells
             TOWARD the point (x, y), stopping at the first blocked cell
-            (off-grid or occupied) or once it reaches the target cell.
+            (off-grid or occupied) or once its body covers the cell.
             Returns the NUMBER of cells actually moved (0..n). The point-
             directed twin of push_entity — the heading recomputes each
-            step so the path curves toward (x, y); honors
+            step, from the side of the body nearest the point, so the path
+            curves toward (x, y); honors
             allow_diagonal_movement the same way. Per-step tile hooks and
             the final on_stop / on_entity_moved fire as for a stepwise
             move. Raises FormulaError on a non-int coord/n or unknown
@@ -8719,8 +8723,12 @@ class FormulaEngine:
                 o = _require_e(origin, "cell_behind")
                 if o.map != e.map:
                     return None
-                ocx, ocy = match.body_center(o)
-                ox, oy = float(ocx), float(ocy)
+                if o.is_region_part:
+                    ocx, ocy = match.body_center(o)
+                    ox, oy = float(ocx), float(ocy)
+                else:   # exact: an even body's middle lies on a grid line
+                    w, h = match.entity_footprint(o)
+                    ox, oy = o.x + (w - 1) / 2, o.y + (h - 1) / 2
             cells = match.entity_cells(e)
             xs = [c[0] for c in cells]
             ys = [c[1] for c in cells]
@@ -8737,7 +8745,7 @@ class FormulaEngine:
                     return hi + 1
                 if d < 0:
                     return lo - 1
-                return int(min(max(round(o), lo), hi))
+                return int(min(max(math.floor(o), lo), hi))
             bx, by = along(dx, ox, x0, x1), along(dy, oy, y0, y1)
             if not mp.in_bounds(bx, by):
                 return None

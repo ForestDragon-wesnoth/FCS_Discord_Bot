@@ -52,7 +52,7 @@ import re
 import contextvars
 from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from logic import (Lines, VTTError, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
+from logic import (Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
                    ACTIONS_USED_MAX,
                    check_tag_filter, tag_filter_matches, tag_filter_empty,
                    RULES_REGISTRY)
@@ -3667,9 +3667,9 @@ async def _run_action_impl(
                     # stopped on that. The action ends here as a success:
                     # what it did stays, the lines so far print, and one
                     # line says why it stopped. A fail() still rolls back.
-                    line = match.action_actor_gone_line(
+                    line = soft_breaks(match.action_actor_gone_line(
                         actor_id, action.name, actor_name_at_start,
-                        str(err))
+                        str(err)))
                     if line:
                         match.surface_log(match.tag_lines(
                             actor_tag_at_start, [line]))

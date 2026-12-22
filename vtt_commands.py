@@ -34,7 +34,7 @@ from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY
                    folder_within)
 from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
 from logic import var_schema_path_problem, parse_var_schema, checked_var_schema, var_schema_text, schema_check, SchemaSet, schema_problem_text
-from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
+from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
@@ -19040,7 +19040,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         new_name = " ".join(args[2:])
         m.entities[eid].name = new_name
         m._rebuild_turn_order()
-        return await ctx.send(f"Renamed `{eid}` to **{new_name}**.")
+        return await ctx.send(
+            f"Renamed `{eid}` to **{m.entities[eid].name}**.")
 
     # !ent status <id> <action> [args...]
     # Statuses now carry their own data dicts. Actions:
@@ -20286,9 +20287,10 @@ registry.annotate_sub(
     usage="!ent pull <id> <x> <y> [n]",
     desc=(
         "Forced movement TOWARD a point: drag <id> up to n cells (default "
-        "1) toward (x,y), stopping at the first wall/occupied cell or on "
-        "reaching the target. The point-directed twin of !ent push — the "
-        "heading recomputes each step, so the path curves toward (x,y). "
+        "1) toward (x,y), stopping at the first wall/occupied cell or once "
+        "its body covers (x,y). The point-directed twin of !ent push — the "
+        "heading recomputes each step, from the side of the body nearest "
+        "the point, so the path curves toward (x,y). "
         "Honors 'allow_diagonal_movement'. Walks cell by cell, firing "
         "per-step tile hooks. Command equivalent of the pull_entity() "
         "formula primitive."
@@ -21545,7 +21547,7 @@ def _filter_unit_lines_now(text: str, ctx: ReplyContext,
                             int(mo.group(3)), int(mo.group(4)),
                             mo.group(5)):
             out.append(UNIT_LINE_RE.sub("", line))
-    return "\n".join(out)
+    return "\n".join(out).replace(SOFT_BREAK, "\n")
 
 
 class _UnitLineCtx:
@@ -21567,7 +21569,8 @@ class _UnitLineCtx:
 
     async def send(self, message: Any = None, *a: Any, **k: Any) -> Any:
         inner = object.__getattribute__(self, "_inner")
-        if isinstance(message, str) and UNIT_LINE_TAG in message:
+        if isinstance(message, str) and (UNIT_LINE_TAG in message
+                                         or SOFT_BREAK in message):
             kind = type(message)
             message = _filter_unit_lines(
                 message, inner, object.__getattribute__(self, "_mgr"))
@@ -22430,7 +22433,8 @@ def _preview_cells(ctx, m, toks: List[str],
                                     limit=limit, bounds=bounds, **cov))
         desc = f"line ({x1},{y1}) to ({x2},{y2})" + (
             f" width {width:g}" if width is not None else "")
-        info.update(origin=(x1, y1), caster=occupant(x1, y1),
+        info.update(origin=(x1, y1), end=(x2, y2),
+                    caster=occupant(x1, y1),
                     ordered=[tuple(c) for c in cells],
                     thin=width is None and shares is None)
     elif shape == "rect":
@@ -22645,7 +22649,8 @@ def _shape_los(m, mp: "Map", cells: List[Tuple[int, int]],
         body = list(m.cone_source(mp, ce.x, ce.y, caster)[0])
     if info.get("shape") == "line" and info.get("thin"):
         keep = set(m.los_line_prefix(
-            [c for c in info["ordered"] if mp.in_rect(*c)], blocks, mp))
+            [c for c in info["ordered"] if mp.in_rect(*c)], (ox, oy),
+            info["end"], blocks, mp))
         return [c for c in cells if c in keep]
     return m.los_keep(list(cells), (ox, oy), blocks, mp, body,
                       what="`los`")
@@ -24244,11 +24249,11 @@ async def say_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return mt.group(0)
     text = _SAY_UNIT_RE.sub(_name, text)
     if team is None:
-        line = m.say_tag(None) + text
+        line = m.say_tag(None) + soft_breaks(text)
         m.log_event("say", message=say_plain_text(text))
     else:
         line = (f"{UNIT_LINE_TAG}@{team.replace(UNIT_LINE_TAG, '')}"
-                f"{UNIT_LINE_TAG}{text}")
+                f"{UNIT_LINE_TAG}{soft_breaks(text)}")
     here = ctx.channel_key
     posts = getattr(mgr, "_window_posts", None)
     if posts is None:
@@ -26656,8 +26661,9 @@ async def dist_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     "reveal_fog",
     usage=("!reveal_fog <team> <all | at <x> <y> <r> | rect <x1> <y1> <x2> <y2> "
            "| around <eid> <r> | cone <x> <y> <dir> <length> [half_angle] "
-           "[end=<round|flat>] [origin=<cell|edge>] [metric=<m>] [from=<eid>] "
-           "| line <x1> <y1> <x2> <y2> | <shape ...> | clear> [turns=N] "
+           "[los] [end=<round|flat>] [origin=<cell|edge>] [metric=<m>] "
+           "[from=<eid>] | line <x1> <y1> <x2> <y2> [los] [width=<n>] "
+           "| <shape ...> | clear> [turns=N] "
            "[map=<map>] | !reveal_fog list"),
     desc=(
         "Reveal fogged cells to a TEAM independent of unit vision (a scout "

@@ -632,7 +632,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-61 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-62 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -1314,8 +1314,8 @@ Every class below shipped at least once and was fixed in an audit pass
   (`scene_for_png`) and only draws pixels.
 - **POV leaks.** Any reply naming units, positions, vars or events can leak
   what a fogged team shouldn't see: listings, `!ent info`, `!dist`, `!find`,
-  diffs, logs, camera centering, corpses lying in a cell. See §7 "Access,
-  POV".
+  diffs, logs, camera centering, corpses lying in a cell, the second line
+  of a tagged message (`soft_breaks`, §7.11). See §7 "Access, POV".
 - **Type-blind equality.** Python's `==` takes 1, 1.0 and True (0, 0.0,
   False) for one value, and the engine reads them differently: a type
   change compared with `==` was no undo step, no journal entry, no var
@@ -1504,6 +1504,27 @@ descriptions (pass numbers point at `docs/audit_history.md`):
   scenario with its numbers replaced by huge, negative or odd ones.
 - **Commands named in texts** (61): every `` `!command` `` in the code's
   strings and the docs parsed against the registry's usage strings.
+- **Board symmetry** (62): a random board (walls, blocking tiles, voids,
+  multi-tile bodies, region parts, seats, auras) and its twin turned or
+  mirrored, built by commands; every spatial formula and movement command
+  on both must give turned answers, and a turned prefab stamp the twin.
+  Leave out what a tie decides by row and even bodies' centre cells.
+- **Oracles from the docs** (62): modifier folds, resistance folds and
+  damage packets written again from the rule texts, compared with the
+  engine on random data; one shape text through shape_cells, `!zone fill`,
+  `!map preview`, `!reveal_fog`, `!foreach` and `!tile clear`.
+- **Odd names** (62): every unit's name gets a suffix (`{hp}`, backticks,
+  `$id`, a line break, the marker characters, ...); with it taken out,
+  every reply of the suite reads as before.
+- **Commands that change nothing, between every two** (62): `!store save`
+  + `load`, a manual save restored, a map or system renamed there and
+  back.
+- **Suite on another board** (62): a second empty map in each match
+  (`map=main` added where asked), and 800 filler units, zones and tiles
+  beside the scenario's own, timing each command.
+- **Hash seeds** (62): replies and states equal under two values of
+  PYTHONHASHSEED (nothing follows a set's order).
+- **Soak** (62): one match for thousands of commands, watching what grows.
 - **Usage drift** (doc 2, W3): after every commit + journal write of every
   scenario, the server's usage counter equals its folder's bytes on disk.
 - **Whole-suite variants** (58, 59): every scenario run again with its
@@ -4188,7 +4209,9 @@ hardcodes**.
   never gated. A forced move (push, pull: `logic.FORCED_MOVE_KINDS`, read
   from MOVE_KIND in `move_dirs`) keeps the unit's facing; a walk turns it
   each step; a formula turns a pushed unit with set_facing (user call,
-  L115, 1445).
+  L115, 1445). A pull (`pull_entity`) steers by the body's side nearest the
+  point, each axis its body spans the point on needing no step, and stops
+  once the body covers it (1583).
 - **Walks that stop short** (pass 56, user call, 1549): a walk checks the
   cells it ends on before its first step; its hooks may then drop a unit
   there. `move_dirs` (and each member of `move_group_dirs`, one watch for
@@ -4340,7 +4363,8 @@ hardcodes**.
   in its body (any one is enough), else from the origin; a half-cell
   origin walks `corner_line_blocked`; the cell that stops a line is
   reached; charged to sight_check_limit. `los_line_prefix` cuts a thin
-  line at its blocker. On `cells_in_burst` / `cells_in_line` /
+  line at its blocker, traced between the line's own ends (a cell list
+  leaves out a void or off-map end, 1587). On `cells_in_burst` / `cells_in_line` /
   `cells_in_cone` (with `caster=`), `entities_in_area` /
   `entities_in_cone` (a unit counts when a line reaches one of its cells
   in the area), `has_los` / `raycast` / `first_opaque` /
@@ -4434,8 +4458,8 @@ hardcodes**.
   (each cell once, first met first), `cells_minus(a, *others)`,
   `cells_intersect(a, *others)` (a cell naming its map is its own cell);
   `cell_toward(x, y, dir, n=1)` (pure); `cell_behind(target, origin)`
-  (origin a unit's body centre or a cell; the cell past the target's body
-  on the far side, measured by the body's ranges, None off the map or from
+  (origin the exact middle of a unit's body or a cell; the cell past the
+  target's body on the far side, measured by the body's ranges, None off the map or from
   inside the body). `!map preview burst from=<eid> <r>` measures from
   every cell of the body (`_body_burst_cells`). `!dist` and `!map preview
   <burst|cone|line|rect>` show the same geometry. Block conditions also
@@ -4487,7 +4511,9 @@ hardcodes**.
   vision, enumerators, roster unless `roster_glued_parts` / `__roster_show`),
   LOCATED (`__part_located`: own cell, renders, occupies, targetable),
   REGION (`__part_region`: a facing-aware region of the parent's footprint —
-  front / back / left / right / center / all / corners; drawn over the parent
+  front / back / left / right / center / all / corners; a side no cell lies
+  on, as the front of a body one cell deep, is the cells reaching furthest
+  toward it, `region_cells_of`, 1584; drawn over the parent
   only with a custom glyph, `part_custom_glyph_priority`). 0/0 parts are
   indestructible pass-throughs (`is_indestructible`).
 - **Damage:** a damage packet on a part (deal_damage, `damage_part(part,
@@ -4537,7 +4563,9 @@ hardcodes**.
   592).
 - **Mounts:** a vehicle is any unit with a `slots` var; a slot has
   `capacity`, `cost` (formula), `condition` (formula, fail-open), `region`
-  (where the rider is drawn and targeted; none = hidden inside),
+  (where the rider is drawn and targeted; none = hidden inside; several
+  riders spread over its cells front to back and from the vehicle's left,
+  so each keeps its place as it turns, `rider_cell`, 1584),
   `controls_movement`, `actions`. Links are the protected `mounted_on` /
   `mount_slot` fields; occupancy derived (`vehicle_riders`, `slot_occupants`).
   Moving the vehicle carries riders, nested (`_restamp_riders_for`); a
@@ -4600,7 +4628,12 @@ hardcodes**.
   deleted) and strips the tag from the rest. Turn-start deaths read
   "⏭ The turn passes ..." with the death line pulled in before it
   (`_pull_surfaced`). A new line about one unit should be tagged the same
-  way; turn-flow lines name no unit (769). A death line names what killed
+  way, its text through `logic.soft_breaks`: the filter reads a reply line
+  by line, so a format of two lines showed the second to every view, and a
+  marker across a break showed its own text; a marked line's breaks travel
+  as SOFT_BREAK until the filter has judged it whole (1585). A unit's name
+  is stored without the marker characters (`display_name_text`).
+  Turn-flow lines name no unit (769). A death line names what killed
   (#515, 1378): `Match.kill_credit(eid)` gives (killer, source), the
   dealer and source of the packet whose death check runs
   (`PACKET_KILLER` = (match, target, dealer, source); its target or its
@@ -4915,7 +4948,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   `sprite_layer_zone` (25), a tile's `sprite_layer` data else
   `sprite_layer_tile` (50) (`Match.zone_draw_layer` /
   `tile_draw_layer`). Text maps show each cell's highest layer; a tie
-  goes to a tile, then to the zone made later (the scene's stable sort);
+  goes to a tile, then to the zone made later (the scene's stable sort;
+  every saved form keeps the zones in the order they were made, undo diffs
+  and prefabs too, 1586);
   a colour without a glyph tints the cell when it is the highest colour
   there. A parity harness (3,000 random boards, 38,764 cells) matched.
 - **Lifetimes** (#117, #404, user design: rounds by default; 1351): a
@@ -6024,7 +6059,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   full state; every other autosave a diff against the autosave before it
   by sequence (`state_diff`: top-level fields whole, units by id, maps by
   name, tiles by cell, zones by name, the event log as entries appended and
-  trimmed, `"o"` the unit order when units came or went), a full one at
+  trimmed, `"o"` the order of the units, or of a map's zones, when some
+  came or went), a full one at
   least every `autosave_full_snapshot_interval` (100, owner ceiling 1000);
   a round autosave is a diff too unless `autosave_round_snapshot_mode` is
   `full` (user call: diff by default, round retention unlimited). A

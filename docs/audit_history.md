@@ -3168,3 +3168,48 @@ Fixed while rebuilding it (1581-1582):
     and after a command that moved only the aura redraw's cursor. Found by
     comparing the two after every command of the suite; no command leaves
     them apart now.
+
+## Pass 62 (boards turned round, oracles from the docs, odd names, no-op commands between every two)
+
+New angles, each a way to know the right answer without the engine: a board
+and its turned or mirrored twin (about 80,000 spatial questions and 13,000
+moves, body parts, seats, auras, zones and prefab stamps included); modifier
+folds, resistance folds and damage packets written again from the rule texts;
+one shape text through every command that takes shapes; the suite with every
+unit's name made odd, with a second map in each match, on a board with 800
+more units, under two hash seeds, and with a save and load (or a restore, or a
+rename there and back) between every two commands; one match for 6,500
+commands, watching what grows.
+
+Fixed:
+  - **A two-line message leaked to views that can't see its unit** (1585):
+    the reply filter reads line by line and only the first line carried the
+    tag, so the second line of a death, damage or status format, or of
+    say_to(), showed everywhere. A marker with a break inside (a name typed
+    over two lines, a `{breakdown}` section) printed itself, unit id
+    included, or showed what only hosts read.
+  - **Zones came back in name order** (1586) from every saved form: an undo,
+    a formula taken back, a restart, a clone, a prefab. Of two zones on one
+    draw layer the one made later draws on top, so the board changed its
+    look.
+  - **Pulls steered by the anchor** (1583): a 3x3 body pulled from straight
+    ahead of its middle drifted sideways, and went on after its body covered
+    the point. cell_behind rounded an even-sized origin's middle down.
+  - **Regions on thin bodies** (1584): a region no cell lay on fell back to
+    the top-left cell, the bow at one facing and the stern at another. Riders
+    sharing a seat swapped sides when the vehicle turned round.
+  - **Sight checks of a line from a void or off-map cell** (1587) traced the
+    line between the cells left and could pass beside a wall; a void stopping
+    a `los=move` line inside its list stopped nothing. `!reveal_fog` refused
+    `los` after a cone's half angle or a line.
+
+Checked clean: the damage pipeline (3,675 packets), resistance (4,045 folds)
+and modifiers (6,852) against their oracles; the second map (every difference
+a map's name or a formula asking which map); hash seeds; the soak (only the
+journal, the round saves and the board's own things grow, each to its limit);
+the crowded board: what takes over a second there reads a formula per unit or
+per tile (2-3 ms each: visibility conditions, `each` watchers, `where:`),
+the namespace cost already listed under "Large match state"; the journal
+replays (the three known owner-limit cases, and 1575's damaged journal). Not
+restored by a save and load, by design: approval requests, a reaction
+window's age.

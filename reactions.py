@@ -40,7 +40,7 @@ import dataclasses
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from logic import (refuse, Refusal, Lines, COMMAND_USER, APPROVED_BY, VTTError, UnitFlags, jcopy, _own_value,
+from logic import (refuse, Refusal, Lines, soft_breaks, COMMAND_USER, APPROVED_BY, VTTError, UnitFlags, jcopy, _own_value,
                    tag_filter_matches, ACTION_IMMUNE_FIELDS,
                    ACTION_FORBID_FIELDS, FORMULA_TEXT_HIDDEN,
                    JOURNAL_AS_STATE)
@@ -885,7 +885,7 @@ def _incoming_lines(m: Any, ex: Dict[str, Any]) -> List[str]:
                 "incoming": " and ".join(
                     bits[k] for k in ("damage", "healing") if k in bits)})
         if line.strip():
-            out.append(m.unit_tag(uid) + line)
+            out.append(m.unit_tag(uid) + soft_breaks(line))
     return out
 
 

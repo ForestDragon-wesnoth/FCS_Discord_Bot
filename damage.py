@@ -36,7 +36,7 @@ import math
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from logic import (VTTError, NotFound, jcopy, check_tag, check_tag_filter,
+from logic import (VTTError, NotFound, jcopy, soft_breaks, check_tag, check_tag_filter,
                    tag_filter_matches, VAR_NAME_RULES, _check_var_path_rule,
                    _dict_path_get, view_piece, group_piece)
 
@@ -1234,7 +1234,7 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
     text = m.render_unit_message(fmt, e.id, e.name, e.x, e.y, e.vars,
                                  part_of=e.part_of or "", extra=extra)
     result["line"] = text
-    m.surface_log([m.unit_tag(e.id) + text])
+    m.surface_log([m.unit_tag(e.id) + soft_breaks(text)])
 
 
 def _source_text(m: Any, result: Dict[str, Any], about: str) -> str:
@@ -1396,8 +1396,9 @@ def _group_line(m: Any, kind: str, fr: Dict[str, Any],
         gfmt, "", hidden_name, "", "", {},
         extra={"actor": hidden_name, "action": "",
                "targets": GROUP_TARGETS_MARK, "count": GROUP_COUNT_MARK})
-    return (unit_choice(m.id, fr["actor"], seen, hidden)
-            + GROUP_TARGETS_OPEN + "".join(pieces) + GROUP_TARGETS_OPEN)
+    return soft_breaks(
+        unit_choice(m.id, fr["actor"], seen, hidden)
+        + GROUP_TARGETS_OPEN + "".join(pieces) + GROUP_TARGETS_OPEN)
 
 
 def _log_packet(m: Any, kind: str, result: Dict[str, Any]) -> None:

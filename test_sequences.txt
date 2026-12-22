@@ -61957,12 +61957,12 @@ SCENARIO 1549 — A walk stops short when a hook drops a unit on its end (pass 5
 !match new ws ws 16 12
 !match use ws
 !ent add horse Horse 30 2 2 10 footprint_w=3 footprint_h=3
-!ent set_var horse slots.saddle.capacity 2
-!ent set_var horse slots.saddle.region all
+!ent set_var horse slots.saddle.region back_left
+!ent set_var horse slots.croup.region left
 !ent add hero Hero 20 8 8 5 footprint_w=2 footprint_h=2
 !ent add imp Imp 5 12 8 4
 !mount hero horse saddle
-!mount imp horse saddle
+!mount imp horse croup
 !zone new acid
 !zone fill acid rect 7 1 9 4
 !zone hook acid on_enter "kill(self) if self == 'imp' else (dismount(self) if self == 'hero' else None)"
@@ -63453,3 +63453,189 @@ Expected:
 - A server whose systems.json isn't there (a stop during its first save, no
   match yet) gets the file with its next save. The bot took it for written,
   and the start after the first match locked the server.
+
+SCENARIO 1583 — Pulling a big body: the drag goes by the body's nearest side (a 3x3 ogre hooked from straight ahead comes straight), stops once the body covers the point, and cell_behind reads an even-sized origin at its true middle
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new pb Pull 14 10
+!match use pb
+!system set default allow_diagonal_movement true
+!ent add ogre Ogre 30 8 4 5 footprint_w=3 footprint_h=3
+!ent add hook Hook 10 2 5 4
+!ent pull ogre 2 5 3
+?? Pulled `ogre` 3 cell(s) toward (2,5) to (5,4).
+!assert "[entity[ogre].x, entity[ogre].y] == [5, 4]"
+!ent pull ogre 2 5 9
+!assert "[entity[ogre].x, entity[ogre].y] == [3, 4] and entity_distance('ogre', 'hook') == 1"
+!ent pull ogre 10 6 9
+!assert "[entity[ogre].x, entity[ogre].y] == [8, 4] and occupies('ogre', 10, 6)"
+!eval "pull_entity('ogre', 9, 5, 4)"
+?? = `0`
+!ent pull ogre 13 9 2
+!assert "[entity[ogre].x, entity[ogre].y] == [10, 6]"
+!ent add cart Cart 10 5 1 2 footprint_w=2
+!ent add wall Wall 10 3 3 1 footprint_w=3
+!assert "cell_behind('wall', 'cart') == [2, 4]"
+!assert "cell_behind('wall', [5, 1]) == [5, 4] and cell_behind('wall', [6, 1]) == [2, 4]"
+
+Expected: the hook stands level with the ogre's middle row, so each step of
+the pull is straight to the left: from (8,4) to (5,4), then to (3,4), beside
+the hook, where the hook's own cell stops it. (Measured from the ogre's
+top-left cell, it was a row off, and the ogre drifted down on the way.) A
+point ahead of the ogre stops the drag once its body covers it, so a pull
+toward a cell it already covers moves it 0 cells; a point past its corner
+pulls it diagonally. The cart covers (5,1) and (6,1): its middle lies on the
+line between them, right of the wall's last cell, so the cell behind the wall
+is past its lower left corner. (Its middle was rounded down to (5,1), level
+with the wall, and the answer was straight below.)
+
+SCENARIO 1584 — Regions and seats on thin bodies: the front of a body one cell deep is its whole front edge, and riders keep their places when the vehicle turns
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new rs Seats 12 10
+!match use rs
+!ent add boat Boat 40 3 3 5 footprint_h=3
+!part add boat bow Bow 5 5
+!part region bow front
+!part add boat rail Rail 5 5
+!part region rail left
+!ent face boat up
+!assert "footprint_cells('bow') == [[3, 3]] and footprint_cells('rail') == [[3, 3], [3, 4], [3, 5]]"
+!ent face boat down
+!assert "footprint_cells('bow') == [[3, 5]] and footprint_cells('rail') == [[3, 3], [3, 4], [3, 5]]"
+!ent face boat right
+!assert "footprint_cells('bow') == [[3, 3], [3, 4], [3, 5]] and footprint_cells('rail') == [[3, 3]]"
+!ent face boat left
+!assert "footprint_cells('rail') == [[3, 5]]"
+!ent add wagon Wagon 40 7 4 4 footprint_w=2 footprint_h=2
+!ent set_var wagon slots.bench.capacity 2
+!ent set_var wagon slots.bench.region front
+!ent add ann Ann 10 1 9 3
+!ent add bob Bob 10 2 9 2
+!mount ann wagon bench
+!mount bob wagon bench
+!ent face wagon up
+!assert "[[entity[ann].x, entity[ann].y], [entity[bob].x, entity[bob].y]] == [[7, 4], [8, 4]]"
+!ent face wagon down
+!assert "[[entity[ann].x, entity[ann].y], [entity[bob].x, entity[bob].y]] == [[8, 5], [7, 5]]"
+!ent face wagon right
+!assert "[[entity[ann].x, entity[ann].y], [entity[bob].x, entity[bob].y]] == [[8, 4], [8, 5]]"
+
+Expected: a boat 1 wide and 3 long. Its bow follows the facing: the end cell
+it faces, or the whole side when it lies across. No cell lies left of a body
+1 wide, so its left rail runs along all of it; lying across, the rail is the
+end on its left. (A region no cell matched used to fall back to the body's
+top-left cell, which is the bow at one facing and the stern at another.) On
+the wagon Ann sits front left and Bob front right at every facing. (The seats
+were given out in map order, so the two swapped sides when it turned round.)
+
+SCENARIO 1585 — A message format of two lines, and a name of two lines: a channel that can't see the unit reads neither line, and names stay names
+--------------------------------------------------------------------------------------------------------------------------------------------------
+!match new ml Lines 12 6
+!match use ml
+!system set default death_message_format "💀 {name} falls\nThe earth shakes under {id}."
+!system set default status_gained_message_format "{name} gains {status}\nMark on {id}"
+!system set default damage_message_format "{name} is hit for {amounts}\nBlood on {id}{?breakdown?}\n({breakdown}){/?}"
+!system set default damage_breakdown_visibility hosts
+!ent add scout Scout 10 1 1 5 team=blue fog_vision_radius=2
+!ent add spy Spy 10 11 5 4 team=red
+!ent rename spy "Red\nBaron"
+!status def burn
+!match fog on
+!eval "deal_damage('spy', 2)"
+?? Blood on spy
+?? (2
+!eval "say('{n} waits', n='spy', about=None)"
+?? Baron waits
+?! #ml|
+!match bind pov=blue
+!eval "deal_damage('spy', 1)"
+?! Blood on
+?! Baron
+!eval "status_apply('spy', 'burn')"
+?! Mark on
+!eval "say('{n} waits', n='spy', about=None)"
+?? someone waits
+?! Baron
+!eval "say_to('red', 'one\\ntwo')"
+?! two
+!eval "kill('spy')"
+?! earth
+!eval "deal_damage('scout', 1)"
+?? Blood on scout
+?! (1
+
+Expected: in the open channel each message prints both its lines. In blue's
+channel, which can't see the spy, neither line shows: before, only the first
+line carried the mark that hides it, and "Blood on spy" or "The earth shakes
+under spy." told blue what happened. A name typed over two lines stays inside
+its marker, so blue reads `someone` and the open channel both lines of the
+name (it printed the marker with the unit's id). Blue's own scout's message
+shows both lines without the breakdown, which only hosts read.
+
+SCENARIO 1586 — Zones keep the order they were made in through a formula taken back, an undo, a restart, a clone and a prefab: of two on one draw layer the later one draws on top
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new zo Order 6 3
+!match use zo
+!zone new water
+!zone fill water 1 1 3 1
+!zone glyph water W
+!zone new bridge
+!zone fill bridge 2 1 4 1
+!zone glyph bridge B
+!map
+?? 1 W B B B . .
+!ent add a A 5 6 3 1
+!eval "entity[a].hp = 3\nfire_nothing = entity[a].nope"
+?? Nothing was changed
+!map
+?? 1 W B B B . .
+!undo command 1 confirm
+!map
+?? 1 W B B B . .
+!as restart
+!match use zo
+!map
+?? 1 W B B B . .
+!match clone zo2
+!match use zo2
+!map
+?? 1 W B B B . .
+!match use zo
+!prefab save ford 1 1 6 3
+!map new ford2 from=ford
+!map ford2
+?? 1 W B B B . .
+
+Expected: the bridge was made after the water, so it draws over it, and it
+still does after a formula that is taken back, an undo, a restart, in a
+clone and in a prefab's copy. (The
+saved form listed zones by name, so `water` came back after `bridge` and
+covered it.)
+
+SCENARIO 1587 — A line's sight check starts and ends where the line does: from a void cell, across a void under los=move, and `los` on !reveal_fog's cone and line
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new lv Voids 12 8
+!match use lv
+!tile set 7 4 opaque true
+!eval "cells_in_line(5, 5, 12, 3, los='sight')"
+?? = `[[5, 5], [6, 5], [7, 5], [7, 4]]`
+!map void add 5 5
+!eval "cells_in_line(5, 5, 12, 3, los='sight')"
+?? = `[[6, 5], [7, 5], [7, 4]]`
+!eval "shape_cells('line 5 5 12 3 los')"
+?? = `[[6, 5], [7, 4], [7, 5]]`
+!map void add 4 1
+!assert "cells_in_line(1, 1, 9, 1, los='move') == [[1, 1], [2, 1], [3, 1]]"
+!assert "len(cells_in_line(1, 1, 9, 1, los='sight')) == 8"
+!reveal_fog red line 5 5 12 3 los
+?? Revealed 3 cell(s) to team `red`
+!reveal_fog red cone 5 5 right 6 30 los
+?? Revealed
+!reveal_fog red line 1 1 9 1 los=move turns=2
+?? Revealed 3 cell(s) to team `red` for 2 round(s)
+
+Expected: the wall at (7,4) stops the line from (5,5) whether its first cell
+exists or not. (A void or off-map end was dropped before the check, which
+then traced the line between the cells left: one that passed beside the
+wall.) A void stops a move line, and nothing past it counts. !reveal_fog
+takes `los` after a cone's half angle and after a line, as every other area
+command does.
