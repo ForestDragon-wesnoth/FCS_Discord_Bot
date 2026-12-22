@@ -2926,3 +2926,84 @@ takes `_` before its counter (`mk2`, `mk2_2`; it was `mk22`, which read
 as a copy of `mk`), for units, clones, prefab stamps and zones
 (`numbered_id`, 1553). A prefab stamp drops such a counter whole, so a
 saved `orc_1` stamps as `orc` (it stamped as `orc_`).
+
+## Pass 58 (the whole suite through variants, and metamorphic checks at every scenario's end)
+
+The regression says a scenario still does what it did. This pass ran every
+scenario again with its commands changed and compared: each command under
+`!dry` and `!simulate` first (nothing may change), under `!batch strict` and
+inside a nested batch (same reply, same state), with a restart before it,
+and every live object against its reloaded copy. At each scenario's end:
+`!match clone`, system export / import, prefab save + stamp, template save +
+spawn, `!map copy` and a rename there and back, each compared with the
+original. Plus a new formula-text leak probe and a formula fuzzer.
+  - **Looks lost on save** (1554): a zone's `looks` and `sprite_effects`, a
+    zone definition's `looks` and a team colour given as [r,g,b] or with
+    `ascii=` were left out of the saved form, so a restart, an undo, a
+    rollback or a prefab lost them.
+  - **Renames left references behind** (1555): `!status rename` missed
+    item grants, `suspended_by`, immunities and resistances in
+    definitions, level entries and instances, its aura zone (deleted and
+    made anew, with its data lost and enter hooks fired) and the data its
+    passives and watchers keep; zone definition and tile template renames
+    missed `expires_into`; a system's rename reported the references in its
+    other libraries without saving them and left inheriting systems behind;
+    `!func rename` dropped the description. A macro line holding `$(` as
+    text refused every rename after it had half happened.
+  - **Dry runs that weren't** (1556): `!dry` / `!simulate` ran `!var rename
+    ... system`, `templates=yes` renames and a confirmed `!search ...
+    replace=` over the system or the libraries for real. A choice menu
+    posted from a dry run, a simulation or a strict batch acted for real
+    when clicked, and let a strict batch go on. A warning said once stayed
+    spent after the run was put back.
+  - **Macro errors in containers** (1556): one inside `!batch` / `!foreach`
+    escaped as a crash that undid the whole batch. A one-line `!batch`,
+    `!dry` or `!simulate` lost the quotes of a raw JSON argument.
+  - **Prefabs** (1557): a rider of a rider couldn't be stamped or shown, a
+    unit standing on a wreck was left out without a note, `layered_sum`
+    statuses were refused, and a `unit` schema refused a reference to a
+    unit of the same stamp.
+  - **Formula text** (1558): `move_block`, `suspended_while`,
+    `__done_condition`, an action's `cooldown`, `when:` line kinds and
+    stack-group picks were readable under `formula_text_visibility host`.
+Left as they are, by design: approvals, offers and `!again` don't survive a
+restart, and a rerun line rolls new dice.
+
+## Pass 59 (more variants, round trips, leftovers, leak and oracle detectors, a crash fuzzer over argument counts)
+
+Variants: every command undone for real and redone, three runs of the
+suite under 20 random rule values per scenario, every unit made 2x2, every
+command opened and typed by a player. Round trips on every unit of every
+scenario: clone, copy to another match, transform + revert, resize + back;
+and each unit, zone, map or status removed, then the state scanned for its
+name. The POV leak and existence-oracle detectors (rebuilt: 76,000 commands
+with the default access, 74,000 with every command opened) and a random
+command fuzzer (56,000 commands on the fixed code, none crashing; it finds
+the crashes below on the code before).
+  - **What a hidden passenger carries was outside** (1560): their region
+    parts and the units riding them were drawn on the vehicle, targeted
+    there, given zone hooks and shown to enemy views. `is_hidden_rider`
+    follows the carrying chain.
+  - **A big hidden passenger blocked map edits** (1561): a resize or a void
+    beside the vehicle was refused for, or killed, a rider whose own body
+    would have reached past it.
+  - **Clones and copies brought history** (1559): the per-unit data of
+    their passives, and a clone the statuses a zone, tile or item held on
+    the source. A copy or transfer turned toward the new map's centre.
+  - **A transform flattened layers** (1562): level 3 for 2 turns and level
+    1 for 5 arrived as level 3 for 5.
+  - **A stamped zone's cooldown never ran down** (1563): it counted on the
+    turns of the saved unit's old id.
+  - **Renames said nothing of saved data** (1564): templates and prefabs
+    holding the old name bring it back; they are listed.
+  - **Imports skipped look checks** (1565): a system file's zone looks,
+    effects and shapes were stored unread.
+  - **Crashes on a missing name** (1566): `!status action | action_tags |
+    passive | effect | overlay_effect` alone and `!zone map=<map>` alone.
+    The old fuzzers always typed something after a subcommand. `!map shape
+    <map>` without a mask took the name's last letter as the mask.
+  - **`!turn roll`** (1567): refused `@name` selectors, dropped the
+    query's warnings and read past a player's view, its count included.
+    The formula hint "`x` is a unit" confirmed a hidden unit's id.
+Not observable but cleaned up: a removed unit's done mark in a side waiting
+behind an extra turn, and its latest own turn.
