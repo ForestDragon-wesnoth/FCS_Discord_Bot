@@ -64262,3 +64262,199 @@ What the zone gives is recorded in the status either way (run under
 FCS_SPATIAL_CHECK=1: the record changed without its saved copy following, so
 a save kept the old one), a restart and an undo keep the level, and walking
 out ends the haze.
+
+
+SCENARIO 1603 — A var removed silently keeps every check a removal has
+----------------------------------------------------------------------
+
+!match new g Game 12 12
+!match use g
+!ent add horse Horse 10 2 2 5 footprint_w=2 inv={}
+!zone new aura
+!zone anchor aura horse 1
+!gpassive add seen on_var_removed "entity[self].seen = 1"
+!ent unset_var_silent horse size_text
+?? ❌ `size_text` is derived from `size_num`
+!ent unset_var_silent horse hp
+?? ❌ Cannot remove vital var 'hp'
+!assert "zone_size('aura') == 12"
+!ent unset_var_silent horse footprint_w
+!assert "zone_size('aura') == 9 and not var_has('horse', 'seen')"
+
+Expected: the silent removal fires no var hook, and otherwise removes as
+`!ent unset_var` does: a derived size and a vital are refused, and the aura
+is laid out again around the smaller body (it kept the old body's ring, and
+took the derived size away).
+
+
+SCENARIO 1604 — A strict batch that stops says which server-wide changes stay
+-----------------------------------------------------------------------------
+
+!match new g Game 12 12
+!match new h Other 12 12
+!match use g
+!ent add horse Horse 10 2 2 5
+!batch strict system describe default "abc" ; template save horse ; ent hp horse 3 ; assert "False"
+?? ⚠️ Server-wide changes stay: changes to the systems (`!system undo` takes them back); template `horse` saved.
+!assert "entity[horse].hp == 10 and has_template('horse')"
+!batch strict match remove h confirm ; assert "False"
+?! Server-wide changes stay
+!server audit
+?! deleted match `h`
+!match list
+?? `h`
+
+Expected (HARNESS-ALLOWS-ASSERT-FAIL): the match is as it was; the system's description and the saved
+template stay, and the reply says so (it said the lines were undone). A
+match the batch deleted is back, so the audit doesn't list it as deleted.
+
+
+SCENARIO 1605 — Map edits and undo replies count what the channel can't see
+---------------------------------------------------------------------------
+
+!match new g Game 12 12
+!match use g
+!system set default map_void_occupied_mode kill
+!system set default map_resize_shrink_mode kill
+!ent add hero Hero 10 2 2 5 team=red fog_vision_radius=2
+!ent add ogre Ogre 10 3 2 4 team=blue
+!ent add spy Spy 10 9 9 9 team=blue
+!ent add imp Imp 10 9 8 7 team=blue
+!ent add dead Dead 5 10 8 1 team=blue
+!ent add dead2 Dead2 5 2 3 1 team=blue
+!ent kill dead
+!ent kill dead2
+!zone new vault
+!zone cell add vault 9 9
+!zone new den
+!zone cell add den 2 2
+!prefab save camp 1 1 9 9 only=units
+!match fog on
+!match bind g pov=red
+!map void add rect 1 2 12 12
+?? kills `hero`, `ogre`, 2 units this channel's view can't see
+?? drops the corpses of `dead2`, 1 unit this channel's view can't see
+?? cuts cells from zones `den`, 1 zone this channel's view can't see
+!map copy main two
+?? `den` → `den_two`. (1 more this channel's view can't see.)
+?! vault
+!prefab stamp camp 1 1 map=main
+?? `hero`, `ogre`, 2 units this channel's view can't see stand(s)
+!prefab stamp camp 1 1 mode=replace map=main
+?? deleting units `hero`, `ogre`, 2 units this channel's view can't see
+?! spy
+!turn next
+!undo turn 1
+?? someone's turn began
+?! spy
+!system set default turnorder_change_policy deferred
+!passive add spy fast on_turn_start "entity[self].initiative = 1"
+!passive add hero fast on_turn_end "entity[self].initiative = 1"
+!passive add imp fast on_turn_start "entity[self].initiative = 30"
+!turn next
+?! imp
+!turn next
+!turn next
+?? ⏳ turn order change deferred (`hero`.initiative: 5 → 1)
+!map resize 8 8 map=main
+?? killed 2 units this channel's view can't see
+?! spy
+
+Expected: in the red players' channel the confirm prompts, refusals and
+replies of map edits and stamps name the units, corpses and zones red sees
+and count the rest; the undo reply says someone's turn; the deferred
+turn-order line of a hidden unit doesn't show, the hero's does.
+
+
+SCENARIO 1606 — What holds a body together survives raw var edits
+-----------------------------------------------------------------
+
+!match new g Game 12 12
+!match use g
+!ent add dragon Dragon 30 4 4 10 footprint_w=2 footprint_h=2
+!part add dragon claw Claw 8 8
+!part locate claw 7 4
+!part add dragon head Head 8 8
+!ent add worm Worm 30 4 8 10
+!part segment worm s1 S1 5 5
+!ent set_var claw sharp 3
+!eval "[var_clear('claw'), var_clear('s1')]"
+!assert "entity[claw].x == 7 and not var_has('claw', 'sharp') and var_get('s1', '__follows') == 'worm'"
+!ent set_var head __part_located true
+?? ❌ Writing '__part_located' on `head`: `!part locate head <x> <y>` gives a part a cell of its own.
+!ent set_var head __part_region sideways
+?? unknown region 'sideways'
+!ent unset_var claw __part_located
+!assert "[entity[claw].x, entity[claw].y] == [4, 4] and entities_at(7, 4) == []"
+?tab "!part region claw f"
+?? candidates: front  front_left  front_right
+
+Expected: clearing all of a part's vars leaves its place and a segment's
+link; a glued part can't become a second occupant of its body's cell by a
+raw write; a part that loses its own cell goes back onto its body (it stayed
+where it stood, glued). Tab offers the regions (it offered none).
+
+
+SCENARIO 1607 — Keywords the help shows work, and a renamed zone is followed into random_cell()
+-----------------------------------------------------------------------------------------------
+
+!match new g Game 12 12
+!match use g
+!ent add hero Hero 5 6 6 1
+!zone new vault
+!zone cell add vault 3 3
+!assert "join(list=['a', 'b'], sep='-') == 'a-b' and slice(list=[1, 2, 3], start=1, end=2) == [2]"
+!assert "take(list=[1, 2, 3], n=1) == [1] and replace(text='abc', old='b', new='x') == 'axc'"
+!assert "random_cell(zone='vault') == [3, 3] and random_cell(x1=2, y1=2, x2=2, y2=2) == [2, 2]"
+!assert "random_free_cell('vault', eid='hero') == [3, 3]"
+!func def f - "random_cell('vault')"
+!func def f2 - "random_free_cell('vault', 'hero')"
+!search name:zone:vault
+?? 2 hit(s)
+!zone rename vault crypt
+?? 🔁 Rewrote 2 stored formula(s)
+!eval "[f(), f2()]"
+?? = `[[3, 3], [3, 3]]`
+
+Expected: the list and text helpers and the random cells take the names
+`!help function` shows as keywords; the formula index knows the first word
+of random_cell() and random_free_cell() as a zone (it read it as a map), so
+the rename rewrites them.
+
+
+SCENARIO 1608 — Stray words behind an alternation, options before a subcommand, Tab after a full form
+-----------------------------------------------------------------------------------------------------
+
+!match new g Game 12 12
+!match use g
+!ent add hero Hero 5 2 2 5 team=red
+!tile def new lava
+!turn grant hero 2 junk
+?? ❌ Unexpected `junk`
+!turn grant list junk
+?? ❌ Unexpected `junk`
+!assert "extra_turn_queue() == []"
+!list as=red full
+?? Preview: team `red`'s view
+!map as=red main
+?? Preview: team `red`'s view
+!ent damage hero 2 radius=2
+?? ❌ `radius=` goes with `spread`
+!remind 3 hello
+?tab "!remind remove "
+?? candidates: 1
+?tab "!action list hero "
+?? candidates: (none)
+?tab "!map legend "
+?? candidates: off  on
+?tab "!ent damage hero 3 sp"
+?? candidates: spread  spread=
+?tab "!tile find "
+?? candidates: lava
+?tab "!tile hook 2 2 on_ex"
+?? candidates: on_exit  on_expire
+
+Expected (HARNESS-ALLOWS-ERRORS): words past the end of `!turn grant <id> [n]` are refused (a bare
+`|` in the usage took one word each, so the grant ran); an option may stand
+before the subcommand or flag it goes with; Tab offers only the words the
+command takes at that place.
