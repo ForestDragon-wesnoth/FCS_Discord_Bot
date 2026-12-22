@@ -49811,10 +49811,11 @@ _TRACE_FILE_RE = re.compile(r'File "([^"]+)"')
 # An absolute path in an error message (an OSError names the file it
 # failed on): an admin reading the log mustn't learn the host's folders, so
 # only its last part stays (`…/history`).
-_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)[^\s'\"]*")
+# A slash inside a word is no path ("Input/output error").
+_ABS_PATH_RE = re.compile(r"(?<![\w.…])(?:[A-Za-z]:[\\/]|/)[^\s'\"]*")
 
 
-def _redact_paths(text: str) -> str:
+def redact_paths(text: str) -> str:
     return _ABS_PATH_RE.sub(
         lambda mt: "…/" + os.path.basename(mt.group(0).rstrip("/\\"))
         if len(mt.group(0)) > 1 else mt.group(0), text)
@@ -49883,7 +49884,7 @@ class CrashLog:
             type(exc), exc, exc.__traceback__))
         # File names only: an admin reading the log mustn't learn the
         # host's folders.
-        trace = _redact_paths(_TRACE_FILE_RE.sub(
+        trace = redact_paths(_TRACE_FILE_RE.sub(
             lambda mt: f'File "{os.path.basename(mt.group(1))}"', trace))
         if len(trace) > _CRASH_TRACE_MAX:
             trace = "...\n" + trace[-_CRASH_TRACE_MAX:]
@@ -49897,7 +49898,7 @@ class CrashLog:
             "user_name": c.get("user_name"),
             "command": (c.get("command") or "")[:_CRASH_TEXT_MAX],
             "where": where[:_CRASH_TEXT_MAX],
-            "error": _redact_paths(
+            "error": redact_paths(
                 f"{type(exc).__name__}: {exc}")[:_CRASH_TEXT_MAX],
             "trace": trace,
         })

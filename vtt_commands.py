@@ -34,7 +34,7 @@ from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY
                    folder_within)
 from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
 from logic import var_schema_path_problem, parse_var_schema, checked_var_schema, var_schema_text, schema_check, SchemaSet, schema_problem_text
-from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
+from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
@@ -1687,7 +1687,11 @@ class CommandRegistry:
                                    else jpre, pre_pending)
             note += _crash_left_note(mgr, pre_active_mid,
                                      MATCHES_TOUCHED.get() or set())
-            await ctx.send(f"💥 Unexpected error{ref}: {e}{note}")
+            # An OSError names the host's file it failed on (the error log
+            # keeps its last part).
+            text = (e.strerror or redact_paths(str(e))
+                    if isinstance(e, OSError) else e)
+            await ctx.send(f"💥 Unexpected error{ref}: {text}{note}")
         finally:
             if touched_token is not None:
                 MATCHES_TOUCHED.reset(touched_token)
@@ -2397,10 +2401,13 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
         # the old one's state must not be written over what was loaded.
         return
     try:
-        msgs = st.commit(mgr)
-        if handled is not None:
-            _journal_outside(mgr, handled,
-                             st.last_changed.get(mgr.guild_key) or set())
+        try:
+            msgs = st.commit(mgr)
+        finally:
+            # A disk refusing the save doesn't take back what changed.
+            if handled is not None:
+                _journal_outside(mgr, handled,
+                                 st.last_changed.get(mgr.guild_key) or set())
         st.write_journals(mgr)
         # The matches a surface with live boards still has to redraw (a
         # transfer changes one no channel here shows).
@@ -11275,12 +11282,10 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _reserve_template_room(mgr, [after[d] for d in deps])
         notes = []
         st = storage_of(mgr)
-        if old is not None:
-            if st is not None and st.trash_template(mgr, new_name):
-                notes.append(f"The `{new_name}` it replaced is kept 24 hours "
-                             f"(`!template restore {new_name}`).")
-        if st is not None:
-            st.rename_template_file(mgr, name, new_name)
+        if st is not None and st.rename_template_file(mgr, name, new_name) \
+                and old is not None:
+            notes.append(f"The `{new_name}` it replaced is kept 24 hours "
+                         f"(`!template restore {new_name}`).")
         before = _lib_renamed(mgr, "templates", name, new_name)
         mgr.templates[new_name] = mgr.templates.pop(name)
         if old is not None and before != mgr.lib_folder("templates",
@@ -11307,7 +11312,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             [f"🏷️ Renamed template `{name}` to `{new_name}`"
              + (" (replacing the old one)." if old is not None else ".")
              + ("" if _is_partial(mgr.templates[new_name]) else
-                f" New spawns are `{new_name}`, `{new_name}2`, ...")] + notes))
+                f" New spawns are `{new_name}`, `{numbered_id(new_name, 2)}`, ...")] + notes))
 
     if sub in ("delete", "del", "rm", "remove"):
         if await return_help_if_not_enough_args(ctx, args, 2, "template", "remove"):
@@ -11413,12 +11418,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 inline_roots(mgr.templates[d]), inline)
         _reserve_template_room(mgr, list(inlined.values()))
         st = storage_of(mgr)
-        kept = st is not None and st.trash_template(mgr, name)
-        del mgr.templates[name]
-        _lib_removed(ctx, mgr, "templates", name)
-        invalidate_partial_cache()
-        _template_changed(mgr, name, "deleted")
         notes = []
+        # The dependents first: a disk refusing one of them then leaves the
+        # partial they still reference in place.
         for d, new in inlined.items():
             dt = mgr.templates[d]
             _v, more = _store_template(
@@ -11426,6 +11428,12 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 saver=(dt.get("saved_by"), dt.get("saved_by_name")),
                 check_saver=False)
             notes += [n for n in more if "previous version" not in n]
+        kept = (st is not None
+                and st.trash_template(mgr, name) is not None)
+        del mgr.templates[name]
+        _lib_removed(ctx, mgr, "templates", name)
+        invalidate_partial_cache()
+        _template_changed(mgr, name, "deleted")
         if deps:
             notes.append(f"Wrote `{name}`'s contents into "
                          f"{', '.join(f'`{d}`' for d in deps)} in place of the "
@@ -13524,13 +13532,9 @@ _RERUN_OTHER_MATCH = {("ent", "transfer"), ("ent", "copy"),
 def _rerun_handover(mgr: MatchManager, before: Match, after: Match) -> None:
     """A match taking over another's id (a rerun, its undo): its undo
     snapshots number on from the one it replaces, so none takes a sequence
-    whose file on disk is the other's, and the journal files are written
-    afresh (storage appends to a segment it thinks it has written)."""
+    whose file on disk is the other's (the journal's files follow the
+    Journal object, storage._write_journal_files)."""
     after.history._seq = max(after.history._seq, before.history._seq)
-    st = storage_of(mgr)
-    jw = getattr(st, "_jwritten", None) if st is not None else None
-    if isinstance(jw, dict):
-        jw.get(mgr.guild_key, {}).pop(before.id, None)
 
 
 def _rerun_trash_dir(mgr: MatchManager, kind: str = "reruns"
