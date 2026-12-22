@@ -2087,7 +2087,9 @@ hardcodes**.
 - **Player-facing lines** (#215, user design, 1083-1088): `say(text, ...,
   about=, private=False, name=value)` and `print` (the same function)
   and `say_to(team, text, ...)`, mutating (refused in `$()`: a player's
-  argument could forge lines). Fields as `fmt()`; a value that is a unit
+  argument could forge lines). Fields as `fmt()`; in a text without a
+  {0}-style field the positional values follow it, spaces between, as
+  Python's print (user call, 1570: they were dropped). A value that is a unit
   or corpse id becomes a name marker (`Match.say_name`, `logic.
   SAY_NAME_RE`) which the reply filter (`vtt_commands._filter_unit_lines`)
   prints as the channel's view sees the unit: its disguise's name to a
@@ -5020,7 +5022,24 @@ and carried maps' handling; L71). Message and log conditionals nest
   `duration` (the linger of the zone it held the status from, the one
   whose level it took: `_grant_source`, user call, L42) and `__zone_lingering` (counted down by the GM's tick; a zone
   covering it again takes it back). A status without the marker is the
-  unit's own: never taken over or removed. A held grant follows its zones (L40, user call, 992): the instance
+  unit's own: never taken over or removed. **What is applied beside a
+  grant is the unit's own** (user call, 1568-1569): while a grant holds a
+  status (or its linger runs), the instance also keeps what the unit would
+  hold without it, `ZONE_OWN_KEY` (`__zone_own`: level, duration, layers,
+  the data that part came with; `ZONE_LEVEL_KEY` the grant's own level).
+  `apply_status` stacks an application onto both
+  (`_stack_application`, the one stacking step), countdowns
+  (`tick_own_part`, from counters, automatic durations and layer ticks),
+  direct writes (`_emit_status_diff(written=True)`,
+  `_own_follows_write`) and layer edits act on both, and
+  `_compose_grant` rebuilds the shown status from the grant's part and
+  the own one when the grant changes. A grant letting go leaves the own
+  part (`status_without_grant`: a status change, no removal), as do a
+  clone, snapshot, template, transfer and corpse; `if_source_lost`
+  remove and a `replace` transform take only the own part
+  (`drop_own_part`). Property checked over 2,800 random sequences in
+  every stack mode: leaving gives what the same commands give a unit the
+  zone never touched. A held grant follows its zones (L40, user call, 992): the instance
   records what they give (`ZONE_SPEC_KEY`: the highest level among them
   and that zone's data, `_grant_spec`), and when that changes (a walk
   into a higher zone, a grant edit) `_update_zone_grant` sets the level
@@ -7284,7 +7303,9 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   working copy the caller stores. A slot without a writer (None) is
   listed as left as written. The older lint generators
   (`_match_formula_slots`, `_system_formula_slots`, moved here from
-  vtt_commands.py, labels unchanged) come first; `walk_data` adds what
+  vtt_commands.py, labels unchanged) come first (carried maps of a
+  template or prefab through `_saved_area_slots`, a corpse's parts through
+  `corpse_slots`, 1573); `walk_data` adds what
   they never read: actions, held passives and watchers outside the
   scanned roots, modifier records, looks and sprite-effect conditions,
   mount seats, hooks, `__death_condition` / `__done_condition`, colour
@@ -7356,9 +7377,14 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   A differential over the suite's 23 renames found every hit the old
   quoted-text scan found. A rename of a status, zone definition or tile
   template also names the server templates and prefabs whose saved data
-  (statuses, grants, immunities, zones, tiles) holds the old name, left as
-  saved like `!var rename`'s (`_library_data_naming`; a prefab carrying
-  its own definition isn't listed; 1564).
+  (statuses, grants, immunities, zones, tiles) holds the old name
+  (`_library_data_naming`; a prefab carrying its own definition isn't
+  listed; 1564), and `templates=yes` moves it there (user call, 1571:
+  `_SavedNamesMove` over `_saved_bodies` / `_saved_areas`, carried maps
+  and a prefab's own definitions included). `_fi_rewrite_library(data=)`
+  reads every entry first, then stores, partials before what is built on
+  them; one that can't be stored is listed and the rest go on. A journal
+  replay or rerun leaves the libraries alone (`_ReplayCtx.is_replay`).
 - **`!func rename <name> <new_name> [templates=yes]`** (#492, 1493) and
   `!system func rename <system> <name> <new_name>`: calls, the name
   handed to map_with / filter_with / sort_by, a recursive call, macro
@@ -7385,9 +7411,17 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   schemas (their bounds too) and var labels (`_var_rename_system`, then
   `refresh_match_rules`), else names them (a private var renamed
   without them is public until they follow). Saved templates / prefabs
-  whose units hold the old path are named, never moved
-  (`_library_vars_holding`). Refused: an engine var (named with its
-  rule), x / y / name / map, a `__` key, a new path inside the old.
+  whose units hold the old path are named (`_library_vars_holding`), and
+  `templates=yes` moves the var there (user call, 1572, `_SavedVarsMove`:
+  each saved unit read whole against the library as it was, moved with
+  its marker's tracking, saved again as what differs). A partial's data
+  moves where its place is known (`_partial_var_homes`: a unit's whole
+  vars, or its `path`); any other is named. A unit or template that
+  removed the var keeps it removed (`_removal_moved`). The library goes
+  first, as a journal replay meets it. Refused: an engine var (named with
+  its rule), x / y / name / map, a `__` key, a new path inside the old, a
+  new path under a var holding a plain value (1572: it was replaced by a
+  dict).
 - **`!search <text> replace=<new> [confirm]`** (#493, 1496-1497,
   `_search_replace`, `plan_replace`): plain text, every occurrence, in
   the search's scope (the match, `system`, `templates`, `prefabs`,

@@ -13634,6 +13634,16 @@ ZONE_LINGERING_KEY = "__zone_lingering"
 # the instance when it changes (L40: a unit walking from a level-1 zone into
 # a level-3 one, or a grant edit, reaches the units already inside).
 ZONE_SPEC_KEY = "__zone_spec"
+# The level the grant itself brought (after resistance), and beside it what
+# the unit would hold without the grant (user call): every application that
+# lands while a zone, tile or item holds the status, or while its linger
+# runs, is stacked onto that part too (its level, duration, layers and the
+# data it came with), a countdown runs on both, and it is what stays when
+# the grant lets go.
+ZONE_LEVEL_KEY = "__zone_level"
+ZONE_OWN_KEY = "__zone_own"
+ZONE_HELD_KEYS = (ZONE_GRANT_KEY, ZONE_LINGER_KEY, ZONE_LINGERING_KEY,
+                  ZONE_SPEC_KEY, ZONE_LEVEL_KEY, ZONE_OWN_KEY)
 # Passes one sync makes at most when the status hooks it fires move units
 # (each move asks for another pass).
 ZONE_GRANT_PASSES = 8
@@ -13678,8 +13688,7 @@ def check_zone_grant(status: Any, entry: Any) -> Dict[str, Any]:
         if not isinstance(data, dict):
             raise VTTError(f"grant `{status}`: data must be a dict.")
         bad = sorted(k for k in data if str(k) in (
-            "level", ZONE_GRANT_KEY, ZONE_LINGER_KEY, ZONE_LINGERING_KEY,
-            ZONE_SPEC_KEY))
+            "level",) + ZONE_HELD_KEYS)
         if bad:
             raise VTTError(f"grant `{status}`: data can't set "
                            f"{', '.join(bad)} (`level` is its own field).")
@@ -13690,27 +13699,62 @@ def check_zone_grant(status: Any, entry: Any) -> Dict[str, Any]:
     return out
 
 
+def status_without_grant(inst: Any) -> Optional[Dict[str, Any]]:
+    """What stays of a grant-held status instance once the grant lets go:
+    the unit's own part (ZONE_OWN_KEY: its level, duration and layers)
+    with the instance's other data, the grant's data out; None when the
+    status is the grant's alone. A lingering one is its own already: only
+    the markers go."""
+    if not isinstance(inst, dict):
+        return inst
+    own = inst.get(ZONE_OWN_KEY)
+    if ZONE_GRANT_KEY not in inst:
+        return {k: v for k, v in inst.items()
+                if k not in (ZONE_OWN_KEY, ZONE_LEVEL_KEY)}
+    if not isinstance(own, dict):
+        return None
+    spec = inst.get(ZONE_SPEC_KEY)
+    granted = spec.get("data") if isinstance(spec, dict) else None
+    granted = granted if isinstance(granted, dict) else {}
+    extent = ("level", "duration", STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY)
+    out = {k: v for k, v in inst.items()
+           if k not in ZONE_HELD_KEYS and k not in extent
+           and k not in granted}
+    for k, v in own.items():
+        # Data written since stays; the grant's keys go back to its own.
+        if k in extent or k not in out:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
 def drop_zone_held(status: Any) -> Any:
-    """A unit dict's `status` without the statuses a zone, tile or item
-    holds: a clone gets its own where it stands and for what it carries."""
+    """A unit dict's `status` without what a zone, tile or item holds: a
+    clone gets its own where it stands and for what it carries. The unit's
+    own part of such a status stays."""
     if not isinstance(status, dict):
         return status
-    return {k: v for k, v in status.items()
-            if not (isinstance(v, dict) and ZONE_GRANT_KEY in v)}
+    out = {}
+    for k, v in status.items():
+        left = status_without_grant(v)
+        if left is not None or v is None:
+            out[k] = left
+    return out
 
 
 def without_zone_grants(status: Any) -> Any:
     """A unit dict's `status` without the statuses a zone holds (a lingering
-    one stays: it is the unit's own now). Library saves and snapshots leave
-    them out: the zone holds them, and it gives them back where it covers
-    the unit. The rest lose who applied them (STATUS_SOURCE_KEY, #227): a
-    unit id that means nothing to the unit made from the dict."""
+    one stays: it is the unit's own now, as does the unit's own part of a
+    held one). Library saves and snapshots leave them out: the zone holds
+    them, and it gives them back where it covers the unit. The rest lose
+    who applied them (STATUS_SOURCE_KEY, #227): a unit id that means
+    nothing to the unit made from the dict."""
     if not isinstance(status, dict):
         return status
     out = {}
     for k, v in status.items():
         if isinstance(v, dict):
-            if ZONE_GRANT_KEY in v:
+            v = status_without_grant(v)
+            if v is None:
                 continue
             # Who applied it, and the aura zone a status made (#439): a
             # unit made from the dict makes its own.
@@ -20930,6 +20974,15 @@ class Match:
             elif isinstance(held, list) and held:
                 out.append(f"`{eid}` holds `{sname}` from grants: "
                            + ", ".join(f"`{h}`" for h in held) + ".")
+                own = inst.get(ZONE_OWN_KEY)
+                if isinstance(own, dict):
+                    lays = self._own_layers(own)
+                    out.append(
+                        "Applied beside them, and kept when they let go: "
+                        + ", ".join(f"level {lv} " + (
+                            "(permanent)" if du is None else
+                            f"for {du} turn{'' if du == 1 else 's'}")
+                            for lv, du in lays) + ".")
             else:
                 out.append(f"`{eid}` holds `{sname}` as its own status "
                            f"(applied, not granted): grants never take it "
@@ -21265,16 +21318,34 @@ class Match:
             before = copy.deepcopy(inst)
             self._grant_changes += 1
             linger = inst.get(ZONE_LINGER_KEY)
+            left = status_without_grant(inst)
             if isinstance(linger, int) and not isinstance(linger, bool) \
                     and linger > 0:
-                after = {k: v for k, v in inst.items()
-                         if k not in (ZONE_GRANT_KEY, ZONE_LINGER_KEY,
-                                      ZONE_SPEC_KEY)}
-                after["duration"] = linger
+                if left is not None:
+                    # The unit's own part goes on, and the grant's level
+                    # lasts `linger` turns beside it.
+                    after = self._stack_application(
+                        sname, copy.deepcopy(left),
+                        inst.get(ZONE_LEVEL_KEY), linger)
+                    after[ZONE_OWN_KEY] = copy.deepcopy(inst[ZONE_OWN_KEY])
+                    if ZONE_LEVEL_KEY in inst:
+                        after[ZONE_LEVEL_KEY] = inst[ZONE_LEVEL_KEY]
+                else:
+                    after = {k: v for k, v in inst.items()
+                             if k not in (ZONE_GRANT_KEY, ZONE_LINGER_KEY,
+                                          ZONE_SPEC_KEY)}
+                    after["duration"] = linger
                 after[ZONE_LINGERING_KEY] = True
                 e.status[sname] = after
                 log += self._emit_status_diff(eid, sname, before,
                                               copy.deepcopy(after))
+            elif left is not None:
+                # Only the grant's own part goes (user call): what was
+                # applied on top of it stays, as it would have landed
+                # without the zone.
+                e.status[sname] = left
+                log += self._emit_status_diff(eid, sname, before,
+                                              copy.deepcopy(left))
             else:
                 del e.status[sname]
                 srcs = [str(z) for z in (before.get(ZONE_GRANT_KEY) or ())]
@@ -21302,6 +21373,9 @@ class Match:
                 self._grant_changes += 1
                 inst.pop(ZONE_LINGERING_KEY, None)
                 inst.pop("duration", None)
+                if isinstance(inst.get(ZONE_OWN_KEY), dict):
+                    self._compose_grant(sname, inst,
+                                        inst.get(ZONE_LEVEL_KEY, 1))
                 inst[ZONE_GRANT_KEY] = list(zones)
                 if linger:
                     inst[ZONE_LINGER_KEY] = linger
@@ -21384,9 +21458,12 @@ class Match:
             if self.resist_affects(sname, new_lv) in ("level", "both"):
                 fold = self.resist_fold(e.id, sname, new_lv, level=new_lv)
                 new_lv = fold["value"] if fold["applies"] else \
-                    self.status_level(inst)
-            if not self._grant_layer_level(inst, sname, sdef, old, new_lv):
+                    inst.get(ZONE_LEVEL_KEY, self.status_level(inst))
+            if isinstance(inst.get(ZONE_OWN_KEY), dict):
+                self._compose_grant(sname, inst, new_lv)
+            elif not self._grant_layer_level(inst, sname, sdef, old, new_lv):
                 inst["level"] = self._cap_status_level(sdef, new_lv)
+            inst[ZONE_LEVEL_KEY] = new_lv
         inst[ZONE_SPEC_KEY] = copy.deepcopy(spec)
         self._grant_changes += 1
         after = copy.deepcopy(inst)
@@ -21406,7 +21483,8 @@ class Match:
         if kind is None or not isinstance(old, dict) \
                 or old.get("level") is None:
             return False
-        at = [i for i, x in enumerate(layers) if x[0] == old.get("level")]
+        gave = inst.get(ZONE_LEVEL_KEY, old.get("level"))
+        at = [i for i, x in enumerate(layers) if x[0] == gave]
         if not at:
             return False
         perm = [i for i in at if layers[i][1] is None]
@@ -21420,6 +21498,109 @@ class Match:
             write_status_layers(
                 inst, status_layer_front([[cap(a), b] for a, b in layers]))
         return True
+
+    def _compose_grant(self, name: str, inst: Dict[str, Any],
+                       level: Any) -> None:
+        """Rebuild grant-held `inst`'s level, duration and layers: the
+        grant's part, permanent at `level`, with the unit's own part
+        (ZONE_OWN_KEY) applied onto it layer by layer."""
+        own = inst.get(ZONE_OWN_KEY)
+        for k in ("duration", STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY):
+            inst.pop(k, None)
+        sdef = self.status_definitions.get(name) or {}
+        inst["level"] = self._cap_status_level(sdef, level)
+        spec = inst.get(ZONE_SPEC_KEY)
+        given = spec.get("data") if isinstance(spec, dict) else None
+        if isinstance(given, dict) and "duration" in given:
+            inst["duration"] = given["duration"]    # the grant's own data
+        if inst["level"] != level and \
+                self.status_stack_mode(name) == "layered_sum":
+            write_sum_layers(inst, [[level, inst.get("duration")]],
+                             lambda v: self._cap_status_level(sdef, v))
+        if isinstance(own, dict):
+            for lv, du in self._own_layers(own):
+                self._stack_application(name, inst, lv, du)
+
+    def drop_own_part(self, eid: str, name: str) -> List[str]:
+        """Take the unit's own part out of a grant-held status: what the
+        grant gives stays. Returns the hook log."""
+        e = self.entities[eid]
+        inst = e.status[name]
+        before = copy.deepcopy(inst)
+        for k in (ZONE_OWN_KEY, STATUS_SOURCE_KEY, STATUS_TEAM_STAMP_KEY,
+                  STATUS_SOURCE_TEAM_KEY):
+            inst.pop(k, None)
+        self._compose_grant(name, inst, inst.get(ZONE_LEVEL_KEY, 1))
+        return self._emit_status_diff(eid, name, before, copy.deepcopy(inst))
+
+    @staticmethod
+    def _own_layers(own: Dict[str, Any]) -> List[List[Any]]:
+        """The [level, duration] layers of a held status's own part (one
+        when it stores none)."""
+        _kind, layers = stored_status_layers(own)
+        if layers is not None:
+            return [list(x) for x in layers]
+        return [[_coerce_number(own.get("level", 1)) or 1,
+                 _coerce_number(own.get("duration"))]]
+
+    def _write_own_layers(self, name: str, inst: Dict[str, Any],
+                          layers: List[List[Any]]) -> None:
+        """Store `layers` as held `inst`'s own part (none left: it goes)."""
+        own = inst.get(ZONE_OWN_KEY)
+        if not layers or not isinstance(own, dict):
+            inst.pop(ZONE_OWN_KEY, None)
+            return
+        sdef = self.status_definitions.get(name) or {}
+        if stored_status_layers(own)[0] == "layered_sum" or \
+                self.status_stack_mode(name) == "layered_sum":
+            write_sum_layers(own, layers,
+                             lambda v: self._cap_status_level(sdef, v))
+        else:
+            write_status_layers(own, status_layer_front(layers))
+
+    def tick_own_part(self, eid: str, name: str, delta: Any) -> None:
+        """A duration countdown of a held (or lingering) status runs on
+        the unit's own part beside the grant too: it may be hidden under
+        the grant's level, or the status permanent while the grant holds
+        it. No status event of its own."""
+        e = self.entities.get(eid)
+        inst = e.status.get(name) if e is not None else None
+        own = inst.get(ZONE_OWN_KEY) if isinstance(inst, dict) else None
+        if not isinstance(own, dict):
+            return
+        left = []
+        for lv, du in self._own_layers(own):
+            if du is not None:
+                du = du + delta
+                if du == int(du):
+                    du = int(du)
+                if du <= 0:
+                    continue
+            left.append([lv, du])
+        self._write_own_layers(name, inst, left)
+        e.mark_changed()
+
+    def _own_follows_write(self, name: str, before: Any,
+                           inst: Dict[str, Any]) -> None:
+        """A direct write of a held status's level or duration (status_set,
+        `!ent status set`, a counter) acts on the unit's own part too: its
+        level moves by the difference, its duration is trimmed to one
+        written shorter."""
+        own = inst.get(ZONE_OWN_KEY)
+        if not isinstance(own, dict) or not isinstance(before, dict):
+            return
+        a, b = (_coerce_number(before.get("level", 1)),
+                _coerce_number(inst.get("level", 1)))
+        layers = self._own_layers(own)
+        if a is not None and b is not None and a != b:
+            top = 0 if stored_status_layers(own)[0] != "layered_sum" else -1
+            layers = _shift_layer_level(layers, top, b - a)
+        du = _coerce_number(inst.get("duration"))
+        if du is not None and not same_value(before.get("duration"),
+                                             inst.get("duration")):
+            layers = [[lv, du if d is None or d > du else d]
+                      for lv, d in layers]
+        self._write_own_layers(name, inst, layers)
 
     # ---- suppressed statuses (#340) ----------------------------------
     def suppress_trigger_names(self) -> Set[str]:
@@ -21607,7 +21788,8 @@ class Match:
         for u in units:
             for sname in list(u.status):
                 inst = u.status.get(sname)
-                if not isinstance(inst, dict) or ZONE_GRANT_KEY in inst:
+                if not isinstance(inst, dict) or (
+                        ZONE_GRANT_KEY in inst and ZONE_OWN_KEY not in inst):
                     continue
                 mode = self.status_field(inst, sname, STATUS_DEATH_FIELD)
                 if mode not in STATUS_DEATH_MODES:
@@ -21631,7 +21813,11 @@ class Match:
         unit: its corpse doesn't keep them)."""
         for sname in [n for n, i in e.status.items()
                       if isinstance(i, dict) and ZONE_GRANT_KEY in i]:
-            del e.status[sname]
+            left = status_without_grant(e.status[sname])
+            if left is None:
+                del e.status[sname]
+            else:
+                e.status[sname] = left      # the unit's own part
             e.mark_changed()
 
     def rekey_hook_unit_data(self, fn: Callable[[str], Optional[str]]
@@ -35000,6 +35186,7 @@ class Match:
         e = self.entities[eid]
         inst = e.status[name]
         before = copy.deepcopy(inst)
+        self.tick_own_part(eid, name, delta)
         kind, layers = stored_status_layers(inst)
         left = []
         for lv, du in layers or []:
@@ -35068,15 +35255,25 @@ class Match:
                 raise VTTError(f"a layer's {label} is a whole number from "
                                f"1, not `{v}`.")
         before = copy.deepcopy(inst)
-        if remove:
-            del layers[index]
-        else:
+
+        def edit(lays: List[List[Any]], i: int) -> None:
+            if remove:
+                del lays[i]
+                return
             if level is not None:
-                layers[index][0] = int(level)
+                lays[i][0] = int(level)
             if permanent:
-                layers[index][1] = None
+                lays[i][1] = None
             elif duration is not None:
-                layers[index][1] = int(duration)
+                lays[i][1] = int(duration)
+        # The same layer of the unit's own part beside a grant.
+        own = inst.get(ZONE_OWN_KEY)
+        if isinstance(own, dict):
+            mine = self._own_layers(own)
+            if layers[index] in mine:
+                edit(mine, mine.index(layers[index]))
+                self._write_own_layers(name, inst, mine)
+        edit(layers, index)
         if not layers:
             del e.status[name]
             return self._emit_status_diff(eid, name, before, None,
@@ -35480,6 +35677,8 @@ class Match:
         # duration, per the definition's resist_affects; a result below 1
         # doesn't apply. A forced application skips all of it.
         warns: List[str] = []
+        given_level = new_level
+        lv_folded = False
         if not force:
             if self.status_tag_block(e, name, new_level):
                 return blocked("tag")
@@ -35509,12 +35708,96 @@ class Match:
                 if not fold["applies"]:
                     return blocked("immune" if fold.get("immune")
                                    else "resisted", warns)
+            lv_folded = lv_fold is not None
             if lv_fold is not None and lv_fold["steps"]:
                 new_level = lv_fold["value"]
             if du_fold is not None and du_fold["steps"]:
                 new_duration = du_fold["value"]
         before = copy.deepcopy(e.status.get(name))
-        if name not in e.status:
+        cur = e.status.get(name)
+        # Held by a grant (or lingering after one): the application also
+        # lands on the unit's own part, which stays when the grant goes.
+        beside = (isinstance(cur, dict) and (
+            ZONE_GRANT_KEY in cur or ZONE_LINGERING_KEY in cur)
+            and (stack or self.status_stack_mode(name)) != "none")
+        own = None
+        if beside:
+            own = copy.deepcopy(cur.get(ZONE_OWN_KEY))
+            own_lv = self._own_part_level(
+                e, name, own, new_level, given_level, force, rounding,
+                stack, lv_folded)
+            if own_lv is not False:
+                own_seed = ({k: v for k, v in seed_data.items()
+                             if k not in ZONE_HELD_KEYS}
+                            if isinstance(seed_data, dict) else None)
+                own = self._stack_application(
+                    name, own if isinstance(own, dict) else None, own_lv,
+                    new_duration, own_seed, stack)
+                self._cap_status_dict(name, own)
+        e.status[name] = self._stack_application(
+            name, cur, new_level, new_duration, seed_data, stack)
+        if isinstance(own, dict):
+            e.status[name][ZONE_OWN_KEY] = own
+            e.mark_changed()
+        if source is not None and name in e.status and not (
+                before is not None
+                and (stack or self.status_stack_mode(name)) == "none"):
+            e.status[name][STATUS_SOURCE_KEY] = source
+        # #344: a team status that landed is the newest; `@source` takes
+        # its source's team now.
+        if name in e.status and not (
+                before is not None
+                and (stack or self.status_stack_mode(name)) == "none"):
+            warns = warns + self._stamp_team_status(e, name, source)
+            warns = warns + self._source_rule_note(e, name)
+        if name in e.status:
+            # max_level / max_duration (#116) before the comparison, so a
+            # capped application that changes nothing fires nothing.
+            self._cap_live_status(eid, name, None)
+        after = copy.deepcopy(e.status.get(name))
+        # (What only the unit's own part beside a grant holds is no change
+        # of the status it shows.)
+        shown = lambda d: ({k: v for k, v in d.items() if k != ZONE_OWN_KEY}
+                           if isinstance(d, dict) else d)
+        log = ([] if shown(before) == shown(after)
+               else self._emit_status_diff(eid, name, before, after))
+        # removes: an accepted application clears the statuses this one
+        # cancels (burn removes freeze). Fires even on a no-change refresh
+        # so re-applying still purges the opposite. Tokens are names or
+        # `tag:<x>`; the status itself is never self-removed.
+        # L97 (user call): a status that arrives suppressed (judged at the
+        # end of its status change above) gives nothing, its `removes`
+        # included; a later resume doesn't run it either.
+        arrived_off = name in e.status and status_suppressed(e.status[name])
+        for other in ([] if arrived_off else self._statuses_matching_tokens(
+                e, self._token_list(sdef.get("removes")))):
+            if other == name or other not in e.status:
+                continue
+            ob = copy.deepcopy(e.status[other])
+            del e.status[other]
+            log = log + self._emit_status_diff(eid, other, ob, None,
+                                               removed_by="removes")
+        # A source already lost (a destroyed body part named as source=)
+        # can't be lost again later: a status that ends with its source
+        # ends now (removed_by `source`).
+        if eid in self.entities and name in e.status and \
+                source is not None and self.status_source_lost(
+                    e.status[name]):
+            log = log + self.end_sourced_statuses([(eid, name)])
+        return warns + log
+
+    def _stack_application(self, name: str, inst: Optional[Dict[str, Any]],
+                           new_level: Optional[int],
+                           new_duration: Optional[int],
+                           seed_data: Optional[Dict[str, Any]] = None,
+                           stack: Optional[str] = None) -> Dict[str, Any]:
+        """One application of status `name` (its level and duration after
+        resistance) onto instance `inst` in place, by its stack mode (or
+        this application's own `stack`); None = the first application,
+        which makes the instance from `seed_data`, else the definition's
+        data. Returns the instance. No events."""
+        sdef = self.status_definitions.get(name) or {}
+        if inst is None:
             if isinstance(seed_data, dict):
                 inst = copy.deepcopy(seed_data)
             else:
@@ -35527,15 +35810,15 @@ class Match:
                 inst["duration"] = new_duration
             inst.pop(STATUS_LAYERS_KEY, None)
             inst.pop(STATUS_SUM_LAYERS_KEY, None)
+            if ZONE_GRANT_KEY in inst:
+                inst[ZONE_LEVEL_KEY] = seed_lv      # what the grant brought
             if inst["level"] != seed_lv and \
                     self.status_stack_mode(name) == "layered_sum":
                 # A layer max_level caps stays whole (#625).
                 write_sum_layers(
                     inst, [[seed_lv, inst.get("duration")]],
                     lambda v: self._cap_status_level(sdef, v))
-            e.status[name] = inst
         else:
-            inst = e.status[name]
             # Stored layers follow the definition's mode first (a mode
             # changed since they were written, #625).
             self._cap_status_dict(name, inst)
@@ -35631,48 +35914,26 @@ class Match:
                     front = status_layer_front(layers + [[lv, du]])
                     if front != layers:
                         write_status_layers(inst, front)
-        if source is not None and name in e.status and not (
-                before is not None
-                and (stack or self.status_stack_mode(name)) == "none"):
-            e.status[name][STATUS_SOURCE_KEY] = source
-        # #344: a team status that landed is the newest; `@source` takes
-        # its source's team now.
-        if name in e.status and not (
-                before is not None
-                and (stack or self.status_stack_mode(name)) == "none"):
-            warns = warns + self._stamp_team_status(e, name, source)
-            warns = warns + self._source_rule_note(e, name)
-        if name in e.status:
-            # max_level / max_duration (#116) before the comparison, so a
-            # capped application that changes nothing fires nothing.
-            self._cap_live_status(eid, name, None)
-        after = copy.deepcopy(e.status.get(name))
-        log = ([] if before == after
-               else self._emit_status_diff(eid, name, before, after))
-        # removes: an accepted application clears the statuses this one
-        # cancels (burn removes freeze). Fires even on a no-change refresh
-        # so re-applying still purges the opposite. Tokens are names or
-        # `tag:<x>`; the status itself is never self-removed.
-        # L97 (user call): a status that arrives suppressed (judged at the
-        # end of its status change above) gives nothing, its `removes`
-        # included; a later resume doesn't run it either.
-        arrived_off = name in e.status and status_suppressed(e.status[name])
-        for other in ([] if arrived_off else self._statuses_matching_tokens(
-                e, self._token_list(sdef.get("removes")))):
-            if other == name or other not in e.status:
-                continue
-            ob = copy.deepcopy(e.status[other])
-            del e.status[other]
-            log = log + self._emit_status_diff(eid, other, ob, None,
-                                               removed_by="removes")
-        # A source already lost (a destroyed body part named as source=)
-        # can't be lost again later: a status that ends with its source
-        # ends now (removed_by `source`).
-        if eid in self.entities and name in e.status and \
-                source is not None and self.status_source_lost(
-                    e.status[name]):
-            log = log + self.end_sourced_statuses([(eid, name)])
-        return warns + log
+        return inst
+
+    def _own_part_level(self, e: "Entity", name: str, own: Any,
+                        folded: Optional[int], given: Optional[int],
+                        force: bool, rounding: Optional[str],
+                        stack: Optional[str], was_folded: bool) -> Any:
+        """The level an application brings to a held status's own part:
+        `folded` (after resistance) where the held one was resisted too;
+        else, when the own part starts with it, `given` resisted now (a
+        `refresh` onto the grant sets no level, so nothing was folded).
+        False when it is resisted whole."""
+        if force or was_folded or isinstance(own, dict):
+            return folded
+        if self.resist_affects(name, given or 1) not in ("level", "both"):
+            return folded
+        fold = self.resist_fold(e.id, name, given if given is not None else 1,
+                                rounding=rounding, level=given or 1)
+        if not fold["applies"]:
+            return False
+        return fold["value"] if fold["steps"] else folded
 
     @staticmethod
     def _layer_default_level(sdef: Dict[str, Any]) -> Any:
@@ -35784,6 +36045,11 @@ class Match:
         if from_eid == to_eid or name not in src.status:
             return False, []
         inst = copy.deepcopy(src.status[name])
+        gone = inst
+        # Of a status a zone, tile or item holds, the unit's own part moves
+        # (the grant gives its part again).
+        if ZONE_OWN_KEY in inst:
+            inst = status_without_grant(inst)
         _kind, stored = stored_status_layers(inst)
         if stored is not None:
             # Each layer moves as its own application (#625), oldest first
@@ -35800,7 +36066,7 @@ class Match:
         moves = [[whole(a), whole(b)] for a, b in moves]
         # Leave the source first (it's moving regardless of whether it sticks).
         del src.status[name]
-        log = self._emit_status_diff(from_eid, name, inst, None,
+        log = self._emit_status_diff(from_eid, name, gone, None,
                                      removed_by="transfer")
         # The source's on_status_removed hook could have removed the dest.
         if to_eid not in self.entities:
@@ -36109,6 +36375,7 @@ class Match:
             return []
         if stored_status_layers(inst)[0] is not None:
             return self.tick_status_layers(eid, name, delta)[1]
+        self.tick_own_part(eid, name, delta)
         dur = self.status_field(inst, name, "duration")
         if isinstance(dur, bool) or not isinstance(dur, (int, float)):
             return []
@@ -36185,8 +36452,14 @@ class Match:
         """Whether status `sname` on `e` has a duration (instance, then
         definition and level entries): a defined status without a tick of
         its own runs status_tick_formula only then (Y2)."""
-        dur = self.status_field(e.status.get(sname), sname, "duration")
-        return isinstance(dur, (int, float)) and not isinstance(dur, bool)
+        inst = e.status.get(sname)
+        dur = self.status_field(inst, sname, "duration")
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+            return True
+        # Held by a grant: the unit's own part beside it may count down.
+        own = inst.get(ZONE_OWN_KEY) if isinstance(inst, dict) else None
+        return isinstance(own, dict) and any(
+            du is not None for _lv, du in self._own_layers(own))
 
     def _ticks_on_extra_turn(self, inst: Any, sname: str) -> bool:
         """Whether status `sname` ticks during an extra turn: its
@@ -36303,9 +36576,13 @@ class Match:
     def _emit_status_diff(
         self, entity_id: str, status_name: str,
         before: Any, after: Any, removed_by: Optional[str] = None,
+        written: bool = False,
     ) -> List[str]:
         """Compare a status's data before vs after a mutation and fire
         the right lifecycle event (or none if data is unchanged).
+        `written`: the change is a direct write of the instance
+        (status_set, `!ent status set`), which the unit's own part beside
+        a grant follows (_own_follows_write).
 
         before / after are the data dicts at status[name] (None if the
         status wasn't / isn't present). Used by every mutation site
@@ -36327,6 +36604,10 @@ class Match:
         holder = self.entities.get(entity_id)
         if holder is not None:
             holder.mark_changed()
+            live = holder.status.get(status_name) if written else None
+            if isinstance(live, dict) and ZONE_OWN_KEY in live:
+                self._own_follows_write(status_name, before, live)
+                after = copy.deepcopy(live)
         if after is not None:
             after = self._cap_live_status(entity_id, status_name, after)
         if before is None and after is not None:
@@ -38623,6 +38904,10 @@ class Match:
                     not self.removes_with_source(inst, sname):
                 continue
             before = copy.deepcopy(inst)
+            if ZONE_GRANT_KEY in inst and ZONE_OWN_KEY in inst:
+                # The grant holding it goes on without what was applied.
+                log.extend(self.drop_own_part(oid, sname))
+                continue
             del o.status[sname]
             log.extend(self._emit_status_diff(oid, sname, before, None,
                                               removed_by="source"))
@@ -41083,6 +41368,14 @@ class Match:
                 lost.append(f"{n} ({why})")
                 log += self._emit_status_diff(u.id, n, before, None,
                                               removed_by="transform")
+        if mode == "replace":
+            # A grant's status stays; what was applied beside it goes.
+            for n, inst in old.items():
+                if n not in gone and u.id in self.entities and \
+                        self.status_field(inst, n, "on_transform") != "keep" \
+                        and isinstance(u.status.get(n), dict) and \
+                        ZONE_OWN_KEY in u.status[n]:
+                    log += self.drop_own_part(u.id, n)
         for n, inst in form.items():
             if u.id not in self.entities:
                 break

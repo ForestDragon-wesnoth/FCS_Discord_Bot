@@ -1609,7 +1609,8 @@ class StatusSourceProxy:
         inst[attr] = owned
         if m is not None:
             m.surface_log(m._emit_status_diff(
-                e.id, self._status, before, copy.deepcopy(inst)))
+                e.id, self._status, before, copy.deepcopy(inst),
+                written=attr in ("level", "duration")))
 
 
 class ZoneSourceProxy:

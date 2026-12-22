@@ -1,7 +1,7 @@
 ## vtt_commands.py (framework‑agnostic commands + registry)
 # vtt_commands.py
 from __future__ import annotations
-from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Protocol, Any, Set, Tuple
 from logic import STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, UNIT_HISTORY_KEYS, drop_zone_held, zone_draw_fields, zone_action_fields, checked_zone_shape, turn_zone_shape
 from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    TEAM_LABEL_FIELD, TEAM_LABEL_MAX, TEAM_WRITE_FIELD,
@@ -9,7 +9,7 @@ from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    HOME_TEAM_KEY)
 from logic import held_arrivals as logic_held_arrivals, ID_RE
 from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
-from logic import _rel_get, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
+from logic import _rel_get, _rel_set, _rel_del, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
 from logic import Refusal, refuse, is_refusal, Lines, REFUSAL_PREFIXES
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
@@ -13257,6 +13257,8 @@ class _ReplayCtx:
     flags are set per entry (the lower of the recorded author's and the
     replayer's), never passed through."""
 
+    is_replay = True
+
     def __init__(self, inner: ReplyContext, channel_key: str,
                  user_id: Optional[str], user_name: str):
         self._inner = inner
@@ -18196,7 +18198,9 @@ async def _ent_status_body(ctx: ReplyContext, args: List[str],
                 cur = cur[key]
             cur[parts_path[-1]] = value
             after = copy.deepcopy(e.status[name])
-            event_log = m._emit_status_diff(eid, name, before, after)
+            event_log = m._emit_status_diff(
+                eid, name, before, after,
+                written=parts_path[0] in ("level", "duration"))
             # What is stored now: a level is held to max_level, and the
             # status hooks the change fired may have changed it again.
             stored: Any = (m.entities[eid].status.get(name)
@@ -36724,7 +36728,10 @@ registry.annotate_sub(
         "duration of n, counted down by the status's own tick like any "
         "duration, and a zone takes it back if the unit returns first. A "
         "status the unit got some other way is never taken over or "
-        "removed. Who receives it: `!zone grant_bodies` and the "
+        "removed, and what is applied on top of a granted one (a burn 3 "
+        "for 4 turns on the lava's burn 1) is the unit's own: it counts "
+        "down beside the grant and stays when the zone lets go (`!status "
+        "why` shows both). Who receives it: `!zone grant_bodies` and the "
         "zone_status_grant_bodies rule (a body's root once, or every unit "
         "with a cell inside), `!zone grant_condition` (an expression with "
         "self = the unit). USE A GRANT for a state that holds while a unit "
@@ -43930,14 +43937,25 @@ def _fi_rewrite_library(ctx: ReplyContext, mgr: MatchManager, kind: str,
                         plan_fn: Any = None,
                         libs: Tuple[str, ...] = ("templates", "prefabs"),
                         rows: Optional[List[str]] = None,
-                        left: Optional[List[Any]] = None
+                        left: Optional[List[Any]] = None,
+                        data: Any = None
                         ) -> Tuple[List[str], List[str]]:
     """The server templates and prefabs naming `kind` `old`: rewritten
     (with `write`, those the caller may edit; the old version goes to the
     trash) or listed. Returns (rewritten lines, listed lines); `rows`
-    collects each changed line, before and after (a replace's preview)."""
+    collects each changed line, before and after (a replace's preview).
+    `data` (with `write`): the entries' saved data follows too. Its
+    `prepare(works)` sees every entry's working copy, formulas rewritten,
+    before one is stored, and gives the order to store them in;
+    `move(lib, name, work)` moves one entry's data and returns how many
+    places it changed."""
     done: List[str] = []
     listed: List[str] = []
+    if write and getattr(ctx, "is_replay", False):
+        # A journal's entries put the templates in the state each command
+        # met; the libraries of the server replaying it stay as they are.
+        return done, listed
+    todo: List[Tuple[str, str, Any, Any, int]] = []
     plan_fn = plan_fn or (lambda slots: formula_index.plan_rename(
         slots, kind, old, new))
     for lib, store in (("templates", mgr.templates), ("prefabs",
@@ -43956,6 +43974,9 @@ def _fi_rewrite_library(ctx: ReplyContext, mgr: MatchManager, kind: str,
             if left is not None:
                 left += plan.left
             if not plan.rewrites:
+                if data is not None and write \
+                        and _template_saver_ok(ctx, entry, lib):
+                    todo.append((lib, name, entry, work, 0))
                 continue
             noun = "template" if lib == "templates" else "prefab"
             may = _template_saver_ok(ctx, entry, lib)
@@ -43967,17 +43988,30 @@ def _fi_rewrite_library(ctx: ReplyContext, mgr: MatchManager, kind: str,
                               f"{len(plan.rewrites)} formula(s){why}")
                 continue
             formula_index.apply_plan(plan)
+            todo.append((lib, name, entry, work, len(plan.rewrites)))
+    if data is not None and todo:
+        todo = data.prepare(todo)
+    for lib, name, entry, work, n in todo:
+        noun = "template" if lib == "templates" else "prefab"
+        try:
+            k = data.move(lib, name, work) if data is not None else 0
+            if not n and not k:
+                continue
             saver = (entry.get("saved_by"), entry.get("saved_by_name"))
             if lib == "templates":
                 _store_template(ctx, mgr, name, work, saver=saver,
                                 check_saver=False)
-                _template_changed(mgr, name, "edited")
             else:
                 _store_prefab(ctx, mgr, name, work, saver=saver,
                               check_saver=False)
-                _prefab_changed(mgr, name, "edited")
-            done.append(f"- {noun} `{name}`: {len(plan.rewrites)} "
-                        f"formula(s)")
+        except VTTError as ex:
+            # The match's own rename is done: one entry that can't be
+            # stored is named, and the others go on.
+            listed.append(f"- {noun} `{name}`: left as it was ({ex})")
+            continue
+        bits = ([f"{n} formula(s)"] if n else []) + (
+            [f"{k} {data.word}"] if k else [])
+        done.append(f"- {noun} `{name}`: " + ", ".join(bits))
     return done, listed
 
 
@@ -44178,8 +44212,18 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
     # after it reads as back to the norm (the journal replays the
     # templates' entries before the command, so a replay agrees).
     tpl_left: List[Any] = []
+    with_library = _fi_templates_opt(args)
     tpl_done, tpl_listed = _fi_rewrite_library(
-        ctx, mgr, kind, old, new, _fi_templates_opt(args), left=tpl_left)
+        ctx, mgr, kind, old, new, with_library, left=tpl_left,
+        data=_SavedNamesMove(kind, old, new))
+    if with_library and kind == "status" and m is not None \
+            and system is None:
+        # A unit's copy of a partial whose data moved with it is back to
+        # the norm (the unit was renamed before the partial).
+        for e in m.entities.values():
+            for path in Match._rename_status_refs(jcopy(e.vars), new,
+                                                  "\0", ""):
+                m.track_template_change(e, path, deleted=False)
     log = formula_index.apply_plan(plan)
     if system is not None and any(
             rw.slot.where.startswith(("rule `", "default passive `"))
@@ -44220,7 +44264,11 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
     if held:
         log.append(f"⚠️ Server templates / prefabs whose saved data names "
                    f"`{old}`, left as saved (what they make brings the old "
-                   f"name; re-save them after the rename):")
+                   f"name; "
+                   + ("saved by someone else, or already holding the new "
+                      "name beside it" if with_library else
+                      "`templates=yes` moves it in those you may edit")
+                   + "):")
         log += _fi_capped([f"- {h}" for h in held], limit)
     if log:
         text = "\n".join([text] + log) if text else "\n".join(log)
@@ -44241,6 +44289,173 @@ _DATA_NAME_KEYS = {
     "tile_template": ((), (), ("_template", "expires_into"),
                       "tile_templates"),
 }
+
+
+def _saved_areas(entry: Any) -> Iterator[Dict[str, Any]]:
+    """A prefab, or an entity template, and every carried map's record
+    inside it (#509), nested ones included."""
+    if not isinstance(entry, dict):
+        return
+    yield entry
+    for rec in entry.get("maps") or []:
+        yield from _saved_areas(rec)
+
+
+def _saved_bodies(entry: Any) -> Iterator[Dict[str, Any]]:
+    """Every unit dict an entity template or a prefab holds: the unit and
+    its parts, a prefab's units and corpses (their parts too), and those
+    on the maps its units carry."""
+    for area in _saved_areas(entry):
+        tops = [u for u in area.get("units") or [] if isinstance(u, dict)]
+        if area is entry and "vars" in entry and entry.get("kind") not in (
+                "partial", "prefab"):
+            tops.append(entry)
+        for c in area.get("corpses") or []:
+            rec = c[3] if isinstance(c, list) and len(c) > 3 else None
+            if isinstance(rec, dict):
+                tops += [b for b in [rec.get("entity")]
+                         + list(rec.get("parts") or [])
+                         if isinstance(b, dict)]
+        for top in tops:
+            yield top
+            parts = top.get("parts")
+            for p in (parts.values() if isinstance(parts, dict)
+                      else parts if isinstance(parts, list) else []):
+                if isinstance(p, dict):
+                    yield p
+
+
+class _SavedNamesMove:
+    """`templates=yes` on a rename of a status, zone definition or tile
+    template: what a saved template's or prefab's data names it with
+    follows (user call), as in the match (Match.rename_status,
+    rename_zone_def, rename_tile_template), a definition the prefab
+    carries under the name included."""
+
+    word = "name(s) in the saved data"
+
+    def __init__(self, kind: str, old: str, new: str) -> None:
+        self.kind, self.old, self.new = kind, old, new
+
+    def prepare(self, todo: List[Any]) -> List[Any]:
+        return todo
+
+    def _keyed(self, d: Any) -> bool:
+        """The key `old` of dict `d` renamed in place (its order kept)."""
+        if not isinstance(d, dict) or self.old not in d or self.new in d:
+            return False
+        items = [(self.new if k == self.old else k, v) for k, v in d.items()]
+        d.clear()
+        d.update(items)
+        return True
+
+    def _removed(self, node: Any) -> int:
+        """A partial reference's `__removed` paths naming the status under
+        `grants` / `status_resist`."""
+        n = 0
+        if not isinstance(node, dict):
+            return n
+        gone = node.get(TEMPLATE_REMOVED)
+        if isinstance(gone, list):
+            out = []
+            for p in gone:
+                segs = str(p).split(".")
+                for i in range(1, len(segs)):
+                    if segs[i] == self.old and segs[i - 1] in (
+                            "grants",) + Match._STATUS_KEYED_VARS:
+                        segs[i] = self.new
+                out.append(".".join(segs))
+            if out != gone:
+                node[TEMPLATE_REMOVED] = out
+                n += 1
+        return n + sum(self._removed(v) for v in node.values())
+
+    def move(self, lib: str, name: str, work: Dict[str, Any]) -> int:
+        old, new, kind = self.old, self.new, self.kind
+        if kind not in _DATA_NAME_KEYS:
+            return 0
+        n = 0
+        if kind == "status" and work.get("kind") == "partial":
+            n += len(Match._rename_status_refs(work.get("data"), old, new,
+                                               ""))
+            n += self._removed(work.get("data"))
+        for body in _saved_bodies(work):
+            st = body.get("status")
+            insts = [i for i in st.values() if isinstance(i, dict)] \
+                if isinstance(st, dict) else []
+            if kind == "status":
+                n += self._keyed(st)
+                n += sum(Match._rename_status_fields(i, old, new)
+                         for i in insts)
+                n += len(Match._rename_status_refs(body.get("vars"), old,
+                                                   new, ""))
+                n += self._removed(body.get("vars"))
+            elif kind == "zone_def":
+                n += sum(Match._rename_aura_def(i, old, new) for i in insts)
+        for area in _saved_areas(work):
+            zones = area.get("zones")
+            for z in zones.values() if isinstance(zones, dict) else []:
+                if not isinstance(z, dict):
+                    continue
+                if kind == "status":
+                    n += Match._rename_grant(z, old, new)
+                elif kind == "zone_def":
+                    if z.get("def") == old:
+                        z["def"] = new
+                        n += 1
+                    n += Match._rename_expires_into(z.get("data"), old, new)
+            for t in area.get("tiles") or []:
+                d = t[2] if isinstance(t, list) and len(t) > 2 else None
+                if not isinstance(d, dict):
+                    continue
+                if kind == "status":
+                    n += Match._rename_grant(d, old, new)
+                elif kind == "tile_template":
+                    if d.get("_template") == old:
+                        d["_template"] = new
+                        n += 1
+                    n += Match._rename_expires_into(d, old, new)
+            if kind == "tile_template" and "role" in area \
+                    and isinstance(area.get("vars"), dict):
+                gvar = str((area.get("map_var_names") or {}).get(
+                    "map_ground_var")
+                    or RULES_REGISTRY["map_ground_var"]["default"])
+                if area["vars"].get(gvar) == old:
+                    area["vars"][gvar] = new
+                    n += 1
+        defs = work.get("definitions")
+        if not isinstance(defs, dict):
+            return n
+        n += self._keyed(defs.get(_DATA_NAME_KEYS[kind][3]))
+
+        def entries(library: str) -> List[Dict[str, Any]]:
+            d = defs.get(library)
+            return [x for x in d.values() if isinstance(x, dict)] \
+                if isinstance(d, dict) else []
+        if kind == "tile_template":
+            for name_, d in (defs.get("tile_templates") or {}).items():
+                if name_ == new and isinstance(d, dict) \
+                        and d.get("name") == old:
+                    d["name"] = new
+        for d in entries("status_definitions"):
+            if kind == "status":
+                n += Match._rename_status_def(d, old, new)
+            elif kind == "zone_def":
+                levels = d.get("levels")
+                n += sum(Match._rename_aura_def(r, old, new) for r in [d] + (
+                    list(levels.values()) if isinstance(levels, dict)
+                    else []))
+        for d in entries("zone_definitions"):
+            if kind == "status":
+                n += Match._rename_grant(d, old, new)
+            elif kind == "zone_def":
+                n += Match._rename_expires_into(d.get("data"), old, new)
+        for d in entries("tile_templates"):
+            if kind == "status":
+                n += Match._rename_grant(d, old, new)
+            elif kind == "tile_template":
+                n += Match._rename_expires_into(d.get("data"), old, new)
+        return n
 
 
 def _library_data_naming(ctx: ReplyContext, mgr: MatchManager, kind: str,
@@ -44501,20 +44716,233 @@ def _unit_path_lists_moved(vars_: Dict[str, Any], old: str,
     return out
 
 
-def _var_rename_units(m: Match, old: str, new: str
+def _first_missing(vars_: Any, path: str) -> str:
+    """The shortest part of `path` the vars lack (`a` for `a.z` without an
+    `a`)."""
+    segs = path.split(".")
+    for i in range(1, len(segs)):
+        if not _path_in(vars_, ".".join(segs[:i])):
+            return ".".join(segs[:i])
+    return path
+
+
+def _removal_moved(m: Match, e: Entity, old: str, new: str) -> None:
+    """`e` lacks the var `old` a partial template gave it, and the partial
+    holds it as `new` now: the marker records `new` as removed, and drops
+    a removal of `old` the partial has nothing at any more."""
+    m.track_template_change(e, _first_missing(e.vars, new), deleted=True)
+    segs = old.split(".")
+    node: Any = e.vars
+    for i in range(len(segs)):
+        mk = node.get(TEMPLATE_MARKER) if isinstance(node, dict) else None
+        rel = ".".join(segs[i:])
+        if isinstance(mk, dict) and rel in (mk.get("removed") or []):
+            try:
+                base = m._container_base(e.vars, ".".join(segs[:i]),
+                                         m.unit_names_for(e.var_names))
+            except VTTError:
+                return
+            if not _rel_get(base, rel)[0]:
+                mk["removed"] = [p for p in mk["removed"] if p != rel]
+                e.mark_changed()
+        node = node.get(segs[i]) if isinstance(node, dict) else None
+
+
+def _marked_above(vars_: Any, path: str) -> bool:
+    """Whether a container above `path` in live vars is built from a
+    partial template."""
+    node = vars_
+    for seg in path.split("."):
+        if not isinstance(node, dict):
+            return False
+        if isinstance(node.get(TEMPLATE_MARKER), dict):
+            return True
+        node = node.get(seg)
+    return False
+
+
+class _SavedVarsMove:
+    """`templates=yes` on `!var rename`: the var moves in the saved units of
+    the templates and prefabs too (user call), as on a unit in play: a
+    template built on a partial is read whole, moved, and saved again as
+    what differs from its partials. A partial's data follows where its
+    place is known: a partial a saved or living unit holds as its whole
+    vars, and one whose `path` (`!template path`) holds the var."""
+
+    word = "saved unit(s)"
+
+    def __init__(self, mgr: MatchManager, m: Match, old: str,
+                 new: str) -> None:
+        self.mgr, self.old, self.new = mgr, old, new
+        self.mode = str(m.rules.get("var_name_collision", "tracked"))
+        self.scratch = Match(
+            id="_library", name="", maps=default_maps(1, 1),
+            system_name=m.system_name,
+            rules=dict(m.rules, template_pinning=False))
+        self.homes = _partial_var_homes(mgr, m, old, new)
+        self.bodies: Dict[Tuple[str, str], Any] = {}
+
+    def prepare(self, todo: List[Any]) -> List[Any]:
+        """Read every entry whole against the library as it is, before a
+        partial changes; the partials are stored first, inner ones before
+        those built on them."""
+        for lib, name, _entry, work, _n in todo:
+            try:
+                self.bodies[(lib, name)] = self._read(name, work)
+            except VTTError as ex:
+                self.bodies[(lib, name)] = ex
+
+        def depth(name: str, seen: Tuple[str, ...] = ()) -> int:
+            tpl = self.mgr.templates.get(name)
+            if name in seen or not isinstance(tpl, dict):
+                return 0
+            return 1 + max([depth(r, seen + (name,))
+                            for r in template_refs_of(tpl)] or [0])
+        return sorted(todo, key=lambda t: (
+            (0, depth(t[1])) if t[0] == "templates" and _is_partial(t[3])
+            else (1, 0)))
+
+    def _read(self, name: str, work: Dict[str, Any]) -> List[Any]:
+        """(holder, its key, old path, new path, live vars, var names) of
+        each saved vars dict that holds the var, or that a partial it is
+        built on may bring it (one the unit removed must stay removed
+        under its new name)."""
+        sc, out = self.scratch, []
+        if _is_partial(work):
+            places = [(work, "data", o, n) for o, n in
+                      self.homes.get(name, ())]
+        else:
+            places = [(b, "vars", self.old, self.new)
+                      for b in _saved_bodies(work)]
+        top = work.get("var_names")
+        for holder, key, old, new in places:
+            data = holder.get(key)
+            if not isinstance(data, dict):
+                continue
+            own = holder.get("var_names") or top
+            names = sc.unit_names_for(own) if own or key == "vars" else None
+            live = sc.template_materialize(data, names=names)
+            if _rel_get(live, old)[0] or _marked_above(live, new):
+                out.append((holder, key, old, new, live, own or {}))
+        return out
+
+    def move(self, lib: str, name: str, work: Dict[str, Any]) -> int:
+        found = self.bodies.get((lib, name))
+        if isinstance(found, VTTError):
+            raise found
+        n = 0
+        for holder, key, old, new, live, own in found or ():
+            e = Entity(name="saved", x=1, y=1, id="saved_unit")
+            e.vars, e.var_names = live, own
+            holds, value = _rel_get(live, old)
+            clash = _rel_get(live, new)[0]
+            if not holds:
+                if not clash:
+                    _removal_moved(self.scratch, e, old, new)
+            else:
+                if clash and self.mode == "existing":
+                    continue
+                if clash and self.mode == "refuse":
+                    raise VTTError(f"it already has a var `{new}` "
+                                   f"(var_name_collision is refuse)")
+                check_no_value_ancestor(live, new, "its")
+                _rel_del(live, old)
+                _rel_set(live, new, value)
+                lists = _unit_path_lists_moved(live, old, new)
+                self.scratch.track_template_change(e, old, deleted=True)
+                for p in [new] + lists:
+                    self.scratch.track_template_change(e, p, deleted=False)
+            tok = _SAVING_TO_LIBRARY.set(True)
+            try:
+                saved = self.scratch.template_file_form(
+                    live, unit_vars=key == "vars")
+            finally:
+                _SAVING_TO_LIBRARY.reset(tok)
+            changed = not same_value(saved, holder[key])
+            holder[key] = saved
+            cl = holder.get("clamps")
+            if holds and key == "vars" and isinstance(cl, dict):
+                moved = {_path_moved(p, old, new):
+                         _clamp_dict_moved(c, old, new)
+                         if isinstance(c, dict) else c for p, c in cl.items()}
+                changed = changed or moved != cl
+                holder["clamps"] = moved
+            n += changed
+        return n
+
+
+def _partial_var_homes(mgr: MatchManager, m: Match, old: str, new: str
+                       ) -> Dict[str, List[Tuple[str, str]]]:
+    """Which partials hold the var path `old` at a place that is known, and
+    under which path of their own data: partial -> [(old, new)]. A partial
+    that is a unit's whole vars (of a saved unit, of a unit in match `m`,
+    or one built on such a partial, or under it) holds it as it is written;
+    one
+    with a `path` (where `!template give` puts it) holds what lies under
+    that path."""
+    roots: Set[str] = set()
+    for store in (mgr.templates, mgr.prefabs):
+        for entry in store.values():
+            for body in _saved_bodies(entry):
+                ref = (body.get("vars") or {}).get(TEMPLATE_MARKER) \
+                    if isinstance(body.get("vars"), dict) else None
+                if isinstance(ref, str):
+                    roots.add(ref)
+    for e in m.entities.values():
+        mk = e.vars.get(TEMPLATE_MARKER)
+        if isinstance(mk, dict) and isinstance(mk.get("name"), str):
+            roots.add(mk["name"])
+    # The partial such a one is built on, and those built on it.
+    built_on: Dict[str, str] = {}
+    for name, tpl in mgr.templates.items():
+        data = tpl.get("data") if isinstance(tpl, dict) else None
+        ref = data.get(TEMPLATE_MARKER) if isinstance(data, dict) else None
+        if isinstance(ref, str):
+            built_on[name] = ref
+    more = True
+    while more:
+        more = False
+        for name, ref in built_on.items():
+            if (name in roots) != (ref in roots):
+                roots |= {name, ref}
+                more = True
+    out: Dict[str, List[Tuple[str, str]]] = {}
+    for name, tpl in mgr.templates.items():
+        if not isinstance(tpl, dict) or not _is_partial(tpl):
+            continue
+        at = tpl.get("path")
+        if name in roots:
+            out[name] = [(old, new)]
+        elif isinstance(at, str) and old.startswith(at + ".") \
+                and new.startswith(at + "."):
+            out[name] = [(old[len(at) + 1:], new[len(at) + 1:])]
+    return out
+
+
+def _var_rename_units(m: Match, old: str, new: str,
+                      before: Any = None
                       ) -> Tuple[List[str], List[str], List[str]]:
     """Move var `old` to `new` on every unit, part and corpse of `m`
     holding it, silently (no var hooks), with their clamps; a partial
     template's marker records the move (as sync_var_names does). Returns
     (units moved, corpses moved, notes). var_name_collision decides a
-    unit already holding `new` (refuse raises before anything moves)."""
-    from logic import _rel_get, _rel_set, _rel_del
+    unit already holding `new` (refuse raises before anything moves).
+    `before` runs once every check has passed, before the first unit
+    moves (the server templates, `templates=yes`: a unit's copy of a
+    partial that moved with it is then back to the norm, as a journal
+    replay, which meets the templates first, has it)."""
     mode = str(m.rules.get("var_name_collision", "tracked"))
     plan: List[Any] = []
     notes: List[str] = []
+    # Units that removed the var a partial gave them: it stays removed
+    # under its new name once the partial has moved.
+    without: List[Any] = []
     for eid, e in sorted(m.entities.items()):
         found, value = _rel_get(e.vars, old)
         if not found:
+            if before is not None and _marked_above(e.vars, new) \
+                    and not _rel_get(e.vars, new)[0]:
+                without.append(e)
             continue
         clash, _v = _rel_get(e.vars, new)
         if clash and mode == "refuse":
@@ -44522,6 +44950,10 @@ def _var_rename_units(m: Match, old: str, new: str
                            f"`{old}` there would overwrite it "
                            f"(var_name_collision is refuse). Nothing was "
                            f"renamed.")
+        try:
+            check_no_value_ancestor(e.vars, new, f"`{eid}`:")
+        except VTTError as ex:
+            raise VTTError(f"{ex} Nothing was renamed.")
         if clash and mode == "existing":
             notes.append(f"`{eid}`: kept its existing `{new}`; `{old}` "
                          f"stays.")
@@ -44557,12 +44989,18 @@ def _var_rename_units(m: Match, old: str, new: str
                     f"(var_name_collision is refuse). Nothing was renamed.")
             for b in holding:
                 try:
+                    check_no_value_ancestor(
+                        b["vars"], new, f"`{b.get('id', cid)}` (a corpse):")
                     m.schema_checked(f"`{b.get('id', cid)}` (a corpse)",
                                      b["vars"], new,
                                      jcopy(_rel_get(b["vars"], old)[1]))
                 except VTTError as ex:
                     raise VTTError(f"{ex} Nothing was renamed.")
             corpses.append((mp, cid))
+    if before is not None:
+        before()
+    for e in without:
+        _removal_moved(m, e, old, new)
     moved: List[str] = []
     for e, value in plan:
         _rel_del(e.vars, old)
@@ -44669,9 +45107,11 @@ def _var_rename_system(mgr: MatchManager, s: Any, old: str, new: str,
         "`system` (an administrator) also renames it in the channel "
         "system's default vars, default clamps and the private / "
         "description var lists; without it those are named. "
-        "`templates=yes` rewrites the formulas of the server templates "
-        "and prefabs you may edit (their saved vars are named, not "
-        "moved). An engine var (hp, team, ... the var-name rules) is "
+        "`templates=yes` also moves it in the server templates and "
+        "prefabs you may edit: their formulas, their saved units' vars "
+        "and clamps, and a partial's data where its place is known (a "
+        "unit's whole vars, or its `path`, `!template path`); without it "
+        "those are named. An engine var (hp, team, ... the var-name rules) is "
         "renamed with its rule."
     ),
 )
@@ -44716,7 +45156,18 @@ async def var_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         raise VTTError("`system` needs a server administrator (or the "
                        "`systems` capability).")
     s = mgr.systems.get(m.system_name)
-    moved, corpses, notes = _var_rename_units(m, old, new)
+    tpl_done: List[str] = []
+    tpl_listed: List[str] = []
+    with_library = _fi_templates_opt(args)
+
+    def library() -> None:
+        done, listed = _fi_rewrite_library(
+            ctx, mgr, "var_path", old, new, with_library,
+            plan_fn=lambda sl: formula_index.plan_var_rename(sl, old, new),
+            data=_SavedVarsMove(mgr, m, old, new) if with_library else None)
+        tpl_done.extend(done)
+        tpl_listed.extend(listed)
+    moved, corpses, notes = _var_rename_units(m, old, new, before=library)
     slots = list(formula_index.match_slots(m))
     plan = formula_index.plan_var_rename(slots, old, new)
     log = formula_index.apply_plan(plan)
@@ -44724,9 +45175,6 @@ async def var_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                  if s is not None else [])
     if sys_lines and use_system:
         mgr.refresh_match_rules(s.name)
-    tpl_done, tpl_listed = _fi_rewrite_library(
-        ctx, mgr, "var_path", old, new, _fi_templates_opt(args),
-        plan_fn=lambda sl: formula_index.plan_var_rename(sl, old, new))
     limit = int(m.rules.get("search_result_limit", 50))
     out = [f"Renamed var `{old}` to `{new}` on {len(moved)} unit(s)"
            + (f" and {len(corpses)} corpse(s)" if corpses else "") + "."]
@@ -44745,11 +45193,14 @@ async def var_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                             tpl_listed, [])
     if rep:
         out.append(rep.replace("naming var", "naming var path"))
-    held = _library_vars_holding(ctx, mgr, old)
+    held = _library_vars_holding(ctx, mgr, m, old, new)
     if held:
         out.append(f"⚠️ Server templates / prefabs whose saved units hold "
                    f"`{old}`, left as saved (a spawn brings the old name; "
-                   f"re-save them from a renamed unit):")
+                   + ("saved by someone else, or already holding the new "
+                      "one" if with_library else
+                      "`templates=yes` moves it in those you may edit")
+                   + "):")
         out += _fi_capped([f"- {h}" for h in held], limit)
     await ctx.send("\n".join(out + log))
 
@@ -44762,28 +45213,32 @@ def _path_in(node: Any, path: str) -> bool:
     return True
 
 
-def _library_vars_holding(ctx: ReplyContext, mgr: MatchManager,
-                          path: str) -> List[str]:
-    """The entity templates (their units and parts) and prefabs (their
-    units and corpses) whose saved vars hold `path` (`!var rename`
-    names them; a partial's data is given at a path of the GM's
-    choosing, so it isn't judged)."""
+def _library_vars_holding(ctx: ReplyContext, mgr: MatchManager, m: Match,
+                          path: str, new: str) -> List[str]:
+    """The entity templates (their units and parts), partials (where the
+    place of their data is known, _partial_var_homes) and prefabs (their
+    units and corpses) whose saved vars hold `path`; `!var rename` names
+    those it leaves."""
     out: List[str] = []
+    homes = _partial_var_homes(mgr, m, path, new)
     for name, tpl in sorted(mgr.templates.items()):
-        if not isinstance(tpl, dict) or tpl.get("kind") == "partial" \
-                or _template_hidden(ctx, mgr, tpl):
+        if not isinstance(tpl, dict) or _template_hidden(ctx, mgr, tpl):
             continue
-        bodies = [tpl] + [p for p in (tpl.get("parts") or [])
-                          if isinstance(p, dict)]
-        if any(_path_in(b.get("vars"), path) for b in bodies):
+        if _is_partial(tpl):
+            hit = any(_path_in(tpl.get("data"), o)
+                      for o, _n in homes.get(name, ()))
+            if not hit and name not in homes \
+                    and _path_in(tpl.get("data"), path):
+                out.append(f"template `{name}` (a partial no unit is built "
+                           f"from, and without a `path`: where its data "
+                           f"goes isn't known)")
+        else:
+            hit = any(_path_in(b.get("vars"), path)
+                      for b in _saved_bodies(tpl))
+        if hit:
             out.append(f"template `{name}`")
     for name, pf in sorted(mgr.prefabs.items()):
-        units = [u for u in (pf.get("units") or []) if isinstance(u, dict)]
-        for c in pf.get("corpses") or []:
-            rec = c[3] if isinstance(c, list) and len(c) > 3 else None
-            if isinstance(rec, dict) and isinstance(rec.get("entity"), dict):
-                units.append(rec["entity"])
-        if any(_path_in(u.get("vars"), path) for u in units):
+        if any(_path_in(u.get("vars"), path) for u in _saved_bodies(pf)):
             out.append(f"prefab `{name}`")
     return out
 

@@ -8937,8 +8937,9 @@ class FormulaEngine:
                 cur = cur[k]
             cur[keys[-1]] = owned
             after = copy.deepcopy(e.status[name])
-            match.surface_log(match._emit_status_diff(eid, name, before,
-                                                      after))
+            match.surface_log(match._emit_status_diff(
+                eid, name, before, after,
+                written=keys[0] in ("level", "duration")))
             self._note_affected(eid)
             # What is stored (a level is held to the definition's max_level).
             inst = e.status.get(name) if eid in match.entities else None
@@ -9539,6 +9540,9 @@ class FormulaEngine:
                 match.surface_log(log)
                 self._note_affected(eid)
                 return left
+            if field == "duration" and not absolute:
+                # What the unit holds beside a grant counts down too.
+                match.tick_own_part(eid, name, amount)
             # The current value reads through the level entries (user call,
             # S14): a level entry's `duration: 5` or `charges: 3` counts down
             # from 5 / 3, and the result is the instance's own key from then
@@ -12157,6 +12161,18 @@ class FormulaEngine:
             pos = tuple(_say_value(a) for a in args)
             try:
                 out = _fmt(t, *pos, _limit=size_limit, **kw)
+                if pos and not any((m.group(1) or "")[:1].isdigit()
+                                   for m in _FMT_FIELD.finditer(t)):
+                    # No {0}-style field asks for them, so the values
+                    # follow the text as print's do (user call: they were
+                    # dropped without a word).
+                    out = " ".join(
+                        [out] * bool(out) + [_text_of(v, size_limit, "fmt")
+                                             for v in pos])
+                    if len(out) > size_limit:
+                        raise FormulaError(
+                            f"fmt(...): the text is longer than "
+                            f"formula_size_limit ({size_limit}).")
             except FormulaError as ex:
                 raise FormulaError(str(ex).replace("fmt(...)", f"{fname}(...)"))
             return out
@@ -12166,8 +12182,10 @@ class FormulaEngine:
             """say(text, ..., about=<unit>, private=False, name=value, ...):
             add a line to the reply of the command that set the formula off
             (actions, passives, ticks, tile and zone hooks, watchers,
-            schedules). {name} / {0} fields are filled as fmt() fills them; a
-            value that is a unit's id prints its name as each channel's view
+            schedules). {name} / {0} fields are filled as fmt() fills them;
+            in a text without a {0}-style field the values after it follow
+            it, spaces between (say('hp is', entity[self].hp)); a value
+            that is a unit's id prints its name as each channel's view
             sees it (a disguise's name to a view it fools), a list of ids
             each name. {self} is the formula's unit. The line is about
             `self` (a channel whose view can't see that unit drops it, as it

@@ -314,6 +314,8 @@ def _system_formula_slots(rule_value: Callable[[str], Any],
             yield (f"tile template `{tname}` {key}",
                    _dict(tdef.get("data")).get(key), "eval", frozenset(),
                    False)
+        yield (f"tile template `{tname}` grant_condition",
+               tdef.get("grant_condition"), "eval", frozenset(), False)
     for fname, fdef in sorted(_dict(library("formula_functions")).items()):
         fn = _function_or_none(fdef)
         if fn is not None:
@@ -891,6 +893,28 @@ def tile_data_slots(label: str, data: Any, setter: Optional[Setter]
                          setter=setter, root_tag=None)
 
 
+def tile_template_dict_slots(label: str, tdef: Any,
+                             setter: Optional[Setter]) -> Iterator[Slot]:
+    """A tile template's saved dict (a system's library, a prefab's
+    definitions): its hooks and grant_condition beside its data."""
+    if not isinstance(tdef, dict):
+        return
+    hooks = tdef.get("hooks")
+    for when, src in sorted((hooks if isinstance(hooks, dict)
+                             else {}).items()):
+        if _str(src):
+            yield Slot(f"{label} hook `{when}`", src, "exec",
+                       write=_w(setter, ("hooks", str(when))),
+                       hooks=("tile:" + binding_kind(str(when)),))
+    if _str(tdef.get("grant_condition")):
+        yield Slot(f"{label} grant_condition", tdef["grant_condition"],
+                   "eval", write=_w(setter, ("grant_condition",)))
+    data = tdef.get("data")
+    yield from tile_data_slots(
+        label, data if isinstance(data, dict) else {},
+        None if setter is None else (lambda p, t: setter(("data",) + p, t)))
+
+
 def _entry_text(v: Any) -> str:
     """A macro's / alias's / table's text (a record's body, #273)."""
     if isinstance(v, dict):
@@ -989,10 +1013,9 @@ def match_slots(m: Match) -> Iterator[Slot]:
             lambda p, t, _d=dname: set_in(m.zone_definitions[_d], p, t))
     for mp in m.maps.values():
         for cid, rec in sorted(mp.corpses.items()):
-            ent = rec.get("entity") if isinstance(rec, dict) else None
-            if isinstance(ent, dict):
-                yield from _entity_dict_slots(
-                    f"corpse `{cid}`", ent, _corpse_writer(mp, cid))
+            if isinstance(rec, dict):
+                yield from corpse_slots(f"corpse `{cid}`", rec,
+                                        _corpse_writer(mp, cid))
         yield from walk_data(f"map `{mp.name}` var", mp.vars,
                              setter=lambda p, t, _mp=mp: m.map_var_write(
                                  _mp, ".".join(p), t), root_tag=None)
@@ -1046,13 +1069,13 @@ def _tile_template_slots(label: str, tpl: Any) -> Iterator[Slot]:
 
 
 def _corpse_writer(mp: Any, cid: str) -> Setter:
-    """Write into a corpse's snapshot: a new record laid in the old one's
-    place (records are shared with saved states)."""
+    """Write into a corpse's record: a new one laid in the old one's place
+    (records are shared with saved states)."""
     import copy as _copy
 
     def write(p: Tuple[str, ...], text: str) -> None:
         rec = _copy.deepcopy(mp.corpses[cid])
-        set_in(rec["entity"], p, text)
+        set_in(rec, p, text)
         mp.corpses[cid] = rec
     return write
 
@@ -1148,29 +1171,9 @@ def system_slots(mgr: Any, s: Any) -> Iterator[Slot]:
         yield from passive_record_slots(
             f"default passive `{spec.get('id')}`", spec, (), dset)
     for tname, tdef in sorted(library("tile_templates").items()):
-        if isinstance(tdef, dict):
-            setter = lib_setter("tile_templates", tname)
-            hooks = tdef.get("hooks")
-            for when, src in sorted((hooks if isinstance(hooks, dict)
-                                     else {}).items()):
-                if _str(src):
-                    yield Slot(f"tile template `{tname}` hook `{when}`", src,
-                               "exec", write=_w(setter, ("hooks", str(when))),
-                               hooks=("tile:" + binding_kind(str(when)),))
-            data = tdef.get("data") if isinstance(tdef.get("data"),
-                                                  dict) else {}
-
-            def dsub(p: Tuple[str, ...], t: str, _st=setter) -> None:
-                _st(("data",) + p, t)
-            for key in ("block", "opaque", "grant_condition"):
-                if _str(data.get(key)):
-                    yield Slot(f"tile template `{tname}` {key}", data[key],
-                               "eval", write=_w(dsub, (key,)))
-            yield from walk_data(f"tile template `{tname}`",
-                                 {k: v for k, v in data.items()
-                                  if k not in ("hooks", "block", "opaque",
-                                               "grant_condition")},
-                                 setter=dsub, root_tag=None)
+        yield from tile_template_dict_slots(
+            f"tile template `{tname}`", tdef,
+            lib_setter("tile_templates", tname))
     for fname, fdef in sorted(library("formula_functions").items()):
         fn = _function_or_none(fdef)
         if fn is not None:
@@ -1224,6 +1227,70 @@ def template_slots(name: str, tpl: Any,
         yield from walk_data(owner, tpl.get("data") or {}, setter=sub)
     else:
         yield from _entity_dict_slots(owner, tpl, setter)
+        yield from _carried_map_slots(
+            owner, tpl.get("maps"), None if setter is None else
+            (lambda p, t: setter(("maps",) + p, t)))
+
+
+def _saved_area_slots(owner: str, rec: Any,
+                      setter: Optional[Setter] = None) -> Iterator[Slot]:
+    """The formulas of a saved area: a prefab's units, tiles, zones and
+    corpses, or a carried map's record (#509), the maps its units carry
+    included. `setter` paths start at the record."""
+    if not isinstance(rec, dict):
+        return
+
+    def sub(base: Tuple[str, ...]) -> Optional[Setter]:
+        if setter is None:
+            return None
+        return lambda p, t: setter(base + p, t)
+    for i, ent in enumerate(rec.get("units") or []):
+        eid = ent.get("id", i) if isinstance(ent, dict) else i
+        yield from _entity_dict_slots(f"{owner} unit `{eid}`", ent,
+                                      sub(("units", str(i))))
+    for i, tile in enumerate(rec.get("tiles") or []):
+        if isinstance(tile, list) and len(tile) >= 3:
+            yield from tile_data_slots(
+                f"{owner} tile ({tile[0]},{tile[1]})", tile[2],
+                sub(("tiles", str(i), "2")))
+    zones = rec.get("zones")
+    for zname, z in sorted(zones.items() if isinstance(zones, dict) else []):
+        yield from zone_slots(f"{owner} zone `{zname}`", z,
+                              sub(("zones", str(zname))))
+    for i, c in enumerate(rec.get("corpses") or []):
+        if isinstance(c, list) and len(c) >= 4 and isinstance(c[3], dict):
+            yield from corpse_slots(f"{owner} corpse `{c[2]}`", c[3],
+                                    sub(("corpses", str(i), "3")))
+    if isinstance(rec.get("vars"), dict) and "role" in rec:
+        yield from walk_data(f"{owner} vars", rec["vars"],
+                             setter=sub(("vars",)), root_tag=None)
+    yield from _carried_map_slots(owner, rec.get("maps"), sub(("maps",)))
+
+
+def _carried_map_slots(owner: str, recs: Any, setter: Optional[Setter]
+                       ) -> Iterator[Slot]:
+    for i, rec in enumerate(recs if isinstance(recs, list) else []):
+        if isinstance(rec, dict):
+            yield from _saved_area_slots(
+                f"{owner} map `{rec.get('role') or rec.get('name')}`", rec,
+                None if setter is None else
+                (lambda p, t, _i=str(i): setter((_i,) + p, t)))
+
+
+def corpse_slots(owner: str, rec: Dict[str, Any],
+                 setter: Optional[Setter]) -> Iterator[Slot]:
+    """The formulas of a corpse's record: the body and the parts it
+    holds. `setter` paths start at the record."""
+    yield from _entity_dict_slots(
+        owner, rec.get("entity"),
+        None if setter is None else
+        (lambda p, t: setter(("entity",) + p, t)))
+    for i, part in enumerate(rec.get("parts") or []):
+        if isinstance(part, dict):
+            yield from _entity_dict_slots(
+                f"{owner} part `{part.get('id', i)}`", part,
+                None if setter is None else
+                (lambda p, t, _i=str(i): setter(("parts", _i) + p, t)))
 
 
 def prefab_slots(name: str, pf: Any,
@@ -1238,24 +1305,7 @@ def prefab_slots(name: str, pf: Any,
         if setter is None:
             return None
         return lambda p, t: setter(base + p, t)
-    for i, ent in enumerate(pf.get("units") or []):
-        eid = ent.get("id", i) if isinstance(ent, dict) else i
-        yield from _entity_dict_slots(f"{owner} unit `{eid}`", ent,
-                                      sub(("units", str(i))))
-    for i, rec in enumerate(pf.get("tiles") or []):
-        if isinstance(rec, list) and len(rec) >= 3:
-            yield from tile_data_slots(f"{owner} tile ({rec[0]},{rec[1]})",
-                                       rec[2], sub(("tiles", str(i), "2")))
-    zones = pf.get("zones")
-    for zname, z in sorted(zones.items() if isinstance(zones, dict) else []):
-        yield from zone_slots(f"{owner} zone `{zname}`", z,
-                              sub(("zones", str(zname))))
-    for i, rec in enumerate(pf.get("corpses") or []):
-        if isinstance(rec, list) and len(rec) >= 4 and isinstance(rec[3],
-                                                                   dict):
-            yield from _entity_dict_slots(
-                f"{owner} corpse `{rec[2]}`", rec[3].get("entity"),
-                sub(("corpses", str(i), "3", "entity")))
+    yield from _saved_area_slots(owner, pf, setter)
     defs = pf.get("definitions") or {}
     if isinstance(defs, dict):
         for fname, fdef in sorted((defs.get("formula_functions") or {}).items()
@@ -1283,19 +1333,9 @@ def prefab_slots(name: str, pf: Any,
         for tname, tdef in sorted((defs.get("tile_templates") or {}).items()
                                   if isinstance(defs.get("tile_templates"),
                                                 dict) else []):
-            if isinstance(tdef, dict):
-                base = sub(("definitions", "tile_templates", str(tname)))
-
-                def tset(p: Tuple[str, ...], t: str,
-                         _b: Optional[Setter] = base) -> None:
-                    if _b is not None:
-                        _b(p if p[:1] == ("hooks",) else ("data",) + p, t)
-                yield from tile_data_slots(
-                    f"{owner} tile template `{tname}`",
-                    {**(tdef.get("data") or {}),
-                     **({"hooks": tdef["hooks"]} if tdef.get("hooks")
-                        else {})},
-                    tset if base is not None else None)
+            yield from tile_template_dict_slots(
+                f"{owner} tile template `{tname}`", tdef,
+                sub(("definitions", "tile_templates", str(tname))))
 
 
 # ---------------------------------------------------------------------------
@@ -2549,9 +2589,13 @@ def match_data_stores(m: Match) -> Iterator[Tuple[str, Any]]:
         yield f"`{eid}` var", e.vars
     for mp in m.maps.values():
         for cid, rec in sorted(mp.corpses.items()):
-            ent = rec.get("entity") if isinstance(rec, dict) else None
-            if isinstance(ent, dict):
-                yield f"corpse `{cid}` var", ent.get("vars") or {}
+            if not isinstance(rec, dict):
+                continue
+            for ent in [rec.get("entity")] + list(rec.get("parts") or []):
+                if isinstance(ent, dict):
+                    what = ("" if ent is rec.get("entity") else
+                            f" part `{ent.get('id')}`")
+                    yield f"corpse `{cid}`{what} var", ent.get("vars") or {}
         yield f"map `{mp.name}` var", mp.vars
         for (x, y), tile in sorted(mp.tiles.items()):
             if isinstance(tile, dict):

@@ -48962,7 +48962,7 @@ SCENARIO 1304 — Tile grants from a system, on a body with a part, lingering, a
 ?? Hero gains slowed level 2.
 !ent move hero 1 right
 !ent status hero list
-?? - `slowed` (__zone_lingering=True, duration=1, level=2)
+?? - `slowed` (__zone_level=2, __zone_lingering=True, duration=1, level=2)
 !status rename slowed mired
 !tile def info marsh
 ?? "mired": {
@@ -59275,7 +59275,7 @@ HARNESS-ALLOWS-ERRORS
 !var rename stats.str stats.might
 ?? `gob`: kept its existing `stats.might`; `stats.str` stays.
 ?? ⚠️ System `vs` still names `stats.str` in `default_entity_vars`, `private_vars` (add `system` to rename it there).
-?? ⚠️ Server templates / prefabs whose saved units hold `stats.str`, left as saved (a spawn brings the old name; re-save them from a renamed unit):
+?? ⚠️ Server templates / prefabs whose saved units hold `stats.str`, left as saved (a spawn brings the old name; `templates=yes` moves it in those you may edit):
 ?? - template `ogretpl`
 !assert "entity[gob].stats.str == 4 and entity[gob].stats.might == 1"
 !assert "entity[ogre].stats.might == 7"
@@ -62794,3 +62794,279 @@ missing, one matching only hidden units matches none, and rolling the
 whole order rolls everyone while the reply counts the units red sees. A
 formula hint doesn't confirm a hidden unit's id. A host's roll still
 reaches the hidden units; in this channel the reply says nothing of them.
+
+SCENARIO 1568 — Leaving a granting zone takes only what the zone gave: a stronger application on top of it stays
+-----------------------------------------------------------------------------------------------------------------
+
+!match new og60 Own 12 8
+!match use og60
+!status def burn60
+!status tick burn60 "status_counter_add(self, 'burn60', -1)"
+!zone def new lava60
+!zone def grant lava60 burn60 level=1
+!zone place lava60 3 3 name=pool60
+!ent add ogre Ogre 30 3 3 5 footprint_w=2
+!status apply ogre burn60 3 duration=4
+!status layers ogre burn60
+?? 1. level 3, 4 turns
+?? 2. level 1, permanent
+!status why ogre burn60
+?? Applied beside them, and kept when they let go: level 3 for 4 turns.
+!turn next
+!turn next
+!status why ogre burn60
+?? level 3 for 3 turns.
+!ent tp ogre 7 6
+?! loses burn60
+!status layers ogre burn60
+?? `ogre`'s `burn60`: level 3, duration 3 (highest level first):
+!assert "len(status_held_by('ogre', 'burn60')) == 0"
+!ent remove ogre
+!ent add imp Imp 10 3 3 5
+!zone def grant lava60 burn60 level=5
+!status apply imp burn60 2 duration=2
+!assert "status_level('imp', 'burn60') == 5"
+!turn next
+!turn next
+!status why imp burn60
+?? level 2 for 1 turn.
+!turn next
+!status why imp burn60
+?! Applied beside them
+!ent tp imp 7 6
+?? Imp loses burn60.
+!assert "not status_has('imp', 'burn60')"
+!ent add elf Elf 10 9 2 4
+!ent set_var elf equipped.ring.grants.burn60 {"level":1,"linger":2}
+!status apply elf burn60 4 duration=6
+!ent unset_var elf equipped.ring
+!status layers elf burn60
+?? 1. level 4, 6 turns
+!assert "len(status_layers('elf', 'burn60')) == 1"
+
+Expected: the bolt's burn 3 for 4 turns lands on the lava's burn 1. The
+2x1 ogre burns at 3 with the lava's permanent 1 under it, both count
+down, and stepping out leaves the bolt's burn with the turns it has left.
+It used to lose the whole burn. An application weaker than the zone's
+(burn 2 under a lava of 5) is kept out of sight, counts down there, and
+once it has run out leaving the zone ends the status. An item's grant
+follows the same rule, its linger included.
+
+SCENARIO 1569 — A grant and what was applied beside it, per stack mode, through a transform, a lost source and a corpse
+-----------------------------------------------------------------------------------------------------------------------
+
+!match new og61 Own 14 8
+!match use og61
+!status def sum61
+!status stack sum61 layered_sum
+!status def add61
+!status stack add61 add_level
+!status def hex61
+!status if_source_lost hex61 remove
+!zone def new mire61
+!zone def grant mire61 sum61 level=2
+!zone def grant mire61 add61 level=2
+!zone def grant mire61 hex61 level=1
+!zone place mire61 3 3 name=mire
+!ent add mage Mage 10 10 3 4 team=red
+!ent add ogre Ogre 30 3 3 5 footprint_w=2 team=blue
+!status apply ogre sum61 3 duration=4
+!status apply ogre add61 3 duration=4
+!status apply ogre hex61 3 duration=5 source=mage
+!assert "status_level('ogre', 'sum61') == 5 and status_level('ogre', 'add61') == 5"
+!assert "status_level('ogre', 'hex61') == 3"
+!ent kill mage
+?? Ogre's hex61 is now level 1 (was 3).
+!status why ogre hex61
+?! Applied beside them
+!ent add wolf Wolf 20 10 6 2
+!ent replace ogre wolf form.old
+!assert "status_level('ogre', 'sum61') == 2 and status_level('ogre', 'add61') == 2"
+!ent revert ogre form.old
+!assert "status_level('ogre', 'sum61') == 5"
+!ent tp ogre 7 6
+!assert "status_level('ogre', 'sum61') == 3 and status_duration('ogre', 'sum61') == 4"
+!assert "status_level('ogre', 'add61') == 3 and status_duration('ogre', 'add61') == 4"
+!assert "not status_has('ogre', 'hex61')"
+!ent add imp Imp 10 3 3 1
+!status apply imp sum61 1 duration=3
+!ent clone imp imp2 9 2
+!assert "status_level('imp2', 'sum61') == 1 and status_duration('imp2', 'sum61') == 3"
+!ent kill imp
+!assert "corpse_status_get('imp', 'sum61', 'level') == 1"
+!as restart
+!match use og61
+!assert "status_level('ogre', 'sum61') == 3"
+
+Expected: under layered_sum and add_level the zone's 2 and the spell's 3
+show as 5, and stepping out leaves 3 for its own 4 turns. When the caster
+of a hex that ends with its source dies, only the caster's part ends: the
+mire goes on holding level 1. A `!ent replace` drops what was applied and
+keeps what the zone holds, and reverting brings it back. A clone and a
+corpse take the unit's own part and none of the zone's.
+
+SCENARIO 1570 — say() and print() put values after a text without {0} fields
+----------------------------------------------------------------------------
+
+!match new sy60 Say 10 8
+!match use sy60
+!ent add ogre Ogre 30 3 3 5 footprint_w=2
+!ent add elf Elf 12 6 6 3
+!eval --as ogre "say('hp is', entity[self].hp)"
+?? hp is 30
+!eval --as ogre "print('{self} against', 'elf', 1.5, ['ogre', 'elf'])"
+?? Ogre against Elf 1.5 Ogre, Elf
+!eval --as ogre "print('{0} only', 'elf', 1.5)"
+?? Elf only
+?! 1.5
+!eval --as ogre "say('{n} left', 'elf', n=2)"
+?? 2 left Elf
+!eval --as ogre "say_to('red', 'secret', 3)"
+?? secret 3
+!match rename sy60 sy61
+!log 3
+?? Ogre against Elf 1.5 Ogre, Elf
+!help function say
+?? the values after it follow
+
+Expected: `say('hp is', x)` reads as Python's print does; the value used
+to be dropped without a word. A unit id among the values prints as its
+name for each view, as in a field. A text with a {0}-style field places
+its values itself.
+
+SCENARIO 1571 — `templates=yes` on a rename moves what saved templates and prefabs hold under the old name
+----------------------------------------------------------------------------------------------------------
+
+!match new tm60 Moves 12 10
+!match use tm60
+!status def burn62
+!status def wet62
+!status removes wet62 burn62
+!zone def new lava62
+!zone def grant lava62 burn62 level=1
+!ent add ogre Ogre 30 3 3 5 footprint_w=2
+!ent set_var ogre equipped.ring.grants.burn62.level 2
+!template save ogre ring62 path=equipped.ring
+!ent set_var ogre status_immune "wet62, ice62"
+!part add ogre ogre_head Head 5 5
+!status apply ogre_head burn62 2 duration=4
+!template save ogre ogre62
+!ent add gob Gob 10 8 6 5
+!template give ring62 gob equipped.ring
+!ent set_var gob equipped.ring.grants.burn62.level 5
+!template save gob gob62
+!ent add ship Ship 50 6 8 1
+!map new deck62 4 4
+!map attach deck62 ship as=deck
+!zone place lava62 2 2 name=brazier map=deck62
+!template save ship ship62
+!zone place lava62 10 9 name=pool62 map=main
+!prefab save room62 1 1 12 10 map=main
+!status rename burn62 sear62
+?? ⚠️ Server templates / prefabs whose saved data names `burn62`, left as saved (what they make brings the old name; `templates=yes` moves it in those you may edit):
+?? - template `ring62`
+!undo command 1
+!status rename burn62 sear62 templates=yes
+?? - template `ring62`: 1 name(s) in the saved data
+?? - template `ogre62`: 2 name(s) in the saved data
+?? - prefab `room62`:
+?! left as saved
+!template refs gob
+?? - `equipped.ring` ← `ring62`: changed `grants`
+!zone def rename lava62 magma62 templates=yes
+?? - template `ship62`: 1 name(s) in the saved data
+?? - prefab `room62`:
+!template spawn gob62 2 7 map=main
+!assert "status_level('gob62', 'sear62') == 5"
+!template spawn ogre62 5 1 map=main
+!assert "status_level('ogre62_head', 'sear62') == 2"
+!template spawn ship62 9 2 map=main
+!assert "zone_def_of(get(zone_names(map='ship62_deck'), 0)) == 'magma62'"
+!prefab show room62
+?? status `sear62`
+?! burn62
+!template trash ring62
+?? ring62
+
+Expected: without `templates=yes` the saved entries are named and left.
+With it a unit's statuses, an item's grants, a partial's data and what a
+template changed of it, a part's status, the zones of a carried map and
+the definitions a prefab carries all take the new name, so what they make
+matches the match. The old versions stay in the trash.
+
+SCENARIO 1572 — `!var rename ... templates=yes` moves the var in saved units and in a whole-vars partial
+--------------------------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new tv60 Moves 12 10
+!match use tv60
+!ent add orc Orc 20 3 3 5 footprint_w=2
+!ent set_var orc stats.str 3
+!ent set_var orc stats.dex 1
+!clamp add orc stats.str max=9
+!template save orc base63 path=.
+!template import orc63 {"name": "Orc", "vars": {"__template": "base63", "stats": {"dex": 4}}}
+!template import brute63 {"name": "Brute", "vars": {"__template": "base63", "stats": {"str": 7}}}
+!template import meek63 {"name": "Meek", "vars": {"__template": "base63", "__removed": ["stats.str"]}}
+!template save orc own63
+!template spawn brute63 7 3
+!ent add rank Rank 5 9 9 1 rank=3 stats.str=2
+!var rename stats.str rank.str templates=yes
+?? ❌ `rank`: value at 'rank' is int, not a dict — cannot set a nested key under it without clobbering. Nothing was renamed.
+!assert "entity[rank].rank == 3 and entity[orc].stats.str == 3"
+!var rename stats.str stats.might templates=yes
+?? - template `base63`: 1 saved unit(s)
+?? - template `brute63`: 1 saved unit(s)
+?? - template `own63`: 1 saved unit(s)
+?! left as saved
+!template show brute63 compact
+?? "stats":{"might":7}
+!template refs brute63
+?? changed `stats.might`
+!template spawn orc63 7 6 id=third
+!assert "entity[third].stats.might == 3 and entity[third].stats.dex == 4"
+!template spawn meek63 2 7
+!template show meek63 compact
+?? "__removed":["stats.might"]
+!assert "var_keys('meek63', 'stats') == ['dex']"
+!template show own63 compact
+?? "stats.might":{"max":9
+
+Expected: the partial every orc is built on moves its data, so a
+template that inherits the var gets it under the new name, one that
+changed it keeps its change, and one that removed it still lacks it. A
+path under a var holding a plain number is refused before anything moves:
+the rename used to replace the 3 with a dict.
+
+SCENARIO 1573 — `!search` and renames read the formulas on carried maps, in a corpse's parts and in a system tile's grant_condition
+------------------------------------------------------------------------------------------------------------------------------------
+
+!match new fi60 Index 10 8
+!match use fi60
+!status def burn64
+!ent add ship Ship 50 6 6 1
+!map new hold64 4 4
+!map attach hold64 ship as=hold
+!tile set 2 2 hooks.on_enter "status_apply(self, 'burn64', 1)" map=hold64
+!template save ship ship64
+!ent add ogre Ogre 5 3 3 1 footprint_w=2 map=main
+!part add ogre ogre_arm Arm 5 5
+!ent set_var ogre_arm actions.jab.body "status_apply(target, 'burn64', 1)"
+!ent kill ogre
+!system tile new default mud64
+!system tile grant default mud64 burn64
+!system tile grant_condition default mud64 "not status_has(self, 'burn64')"
+!search name:status:burn64 templates system
+?? template `ship64` map `hold` tile
+?? corpse `ogre` part `ogre_arm`
+?? tile template `mud64` grant_condition
+!status rename burn64 sear64 templates=yes
+?? corpse `ogre` part `ogre_arm`
+?? - template `ship64`: 1 formula(s)
+!ent revive ogre
+!ent get ogre_arm actions.jab.body
+?? sear64
+
+Expected: the search lists all three, and the rename rewrites the two
+outside the system. They were read by none of the index's tools, so a
+rename left them calling a status that no longer exists.

@@ -3008,3 +3008,21 @@ the crashes below on the code before).
     The formula hint "`x` is a unit" confirmed a hidden unit's id.
 Not observable but cleaned up: a removed unit's done mark in a side waiting
 behind an extra turn, and its latest own turn.
+
+Built after the pass (user calls on its three questions):
+  - **What is applied beside a grant stays when the grant lets go**
+    (1568-1569): leaving lava took a stronger burn applied on top of it.
+    Checked as a property: 2,800 random sequences of applications,
+    countdowns, zone entries, exits and grant edits in every stack mode,
+    resistances and caps included, each compared with a unit no zone
+    touched.
+  - **`say()` / `print()` append values without a field** (1570).
+  - **`templates=yes` moves saved data** (1571-1572). Property: every
+    template expands to what it expanded to before with the name or path
+    moved (8,207 templates for a status rename, 0 differences; 9,035 for a
+    var rename, 4, each a variant built on a partial with a `path` of its
+    own, which follows its base).
+Found on the way: `!var rename` onto a path under a plain value replaced the
+value with a dict (1572); the formula index never read a carried map's
+formulas, a corpse part's, or a system tile template's grant_condition
+(1573).
