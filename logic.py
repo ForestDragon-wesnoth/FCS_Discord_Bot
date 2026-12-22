@@ -18757,6 +18757,8 @@ class UnitFlags:
     # A container under the unit's passive_sources roots holds `passives`
     # (#208; a status's are read through its few statuses, #411).
     HELD_PASSIVES = 32
+    # A status instance of the unit holds an `aura` of its own (#439).
+    STATUS_AURAS = 64
 
     def __init__(self) -> None:
         self.flags: Dict[str, int] = {}
@@ -18765,7 +18767,8 @@ class UnitFlags:
                                              self.REACTIONS: set(),
                                              self.HELD_GRANTS: set(),
                                              self.TEAM_RECORDS: set(),
-                                             self.HELD_PASSIVES: set()}
+                                             self.HELD_PASSIVES: set(),
+                                             self.STATUS_AURAS: set()}
         self.changed: Set[str] = set()
         self.ctx: Any = None
 
@@ -18787,6 +18790,8 @@ class UnitFlags:
                     f |= self.WATCHERS
                 if ZONE_GRANT_KEY in inst:
                     f |= self.ZONE_GRANT
+                if STATUS_AURA_FIELD in inst:
+                    f |= self.STATUS_AURAS
         if _holds_reaction(e.vars):
             f |= self.REACTIONS
         if match._holds_held_grants(e):
@@ -18815,7 +18820,8 @@ class UnitFlags:
             self.flags[eid] = f
 
     def ensure(self, match: "Match") -> None:
-        if match._spatial.listeners.count(self.changed) == 0:
+        # By identity: another listener's empty set equals this one.
+        if not any(s is self.changed for s in match._spatial.listeners):
             match._spatial.listeners.append(self.changed)
             self.ctx = None
         ctx = (id(match.entities), match.rules.get("watcher_sources"),
@@ -19681,9 +19687,9 @@ class Match:
             self.rekey_hook_unit_data(lambda k: None if k == key else k)
 
     def status_auras_possible(self) -> bool:
-        """Whether any status definition (or level entry) holds an aura
-        field, or any zone is a status's aura: else sync_status_auras has
-        nothing to do."""
+        """Whether any status definition (or level entry) or status
+        instance holds an aura field, or any zone is a status's aura: else
+        sync_status_auras has nothing to do."""
         for d in self.status_definitions.values():
             if not isinstance(d, dict):
                 continue
@@ -19694,6 +19700,8 @@ class Match:
                     isinstance(v, dict) and STATUS_AURA_FIELD in v
                     for v in levels.values()):
                 return True
+        if self._uflags.holders_of(self, UnitFlags.STATUS_AURAS):
+            return True
         return any(isinstance(z.get(ZONE_STATUS_AURA_KEY), dict)
                    for mp in self.maps.values() for z in mp.zones.values())
 

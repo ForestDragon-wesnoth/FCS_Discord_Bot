@@ -63110,3 +63110,249 @@ Expected: `!zone cell add`, `!zone fill` and `!zone shift` refuse an aura,
 whose cells come from its anchor; their formula twins edited it until the
 next move undid it. `!ent var_add` and `!ent clear_var` reach a corpse's
 vars, as var_add() and var_clear() do.
+
+SCENARIO 1575 — A match that takes over another's id leaves none of its files
+---------------------------------------------------------------------------
+!match new m Board 6 6
+!match use m
+!ent add old Old 9 1 1 3
+!turn next
+!ent hp old 5
+!match new q Q 4 4
+!match use q
+!batch match remove m confirm ; match new m Fresh 5 5 ; match use m ; ent add fresh Fresh 7 2 2 3 footprint_w=2 footprint_h=2 ; turn next ; ent hp fresh 6
+!match use m
+!undo turn 1 confirm
+!list
+?? Fresh (fresh)
+?! Old
+!map list
+?? 5x5
+!system set default command_journal_limit 4
+!ent hp fresh 5
+!ent hp fresh 4
+!ent hp fresh 3
+!ent hp fresh 2
+!ent hp fresh 1
+?file list matches/m/journal
+!match new r Again 6 6
+!match use r
+!ent add hero Hero 9 1 1 3
+!system set default command_journal_limit 200
+!ent hp hero 9
+!ent hp hero 7
+!ent hp hero 6
+!system set default command_journal_limit 3
+!ent hp hero 8
+!match rerun
+?file list matches/r/journal
+?! 2.json
+!system set default command_journal_limit 200
+!as restart
+!match use r
+!ent hp hero 6
+?file corrupt matches/r/journal/1.jsonl
+!as restart
+!match use r
+!ent hp hero 5
+!ent hp hero 4
+!as restart
+!match use r
+!match journal 3
+?? `!ent hp hero 4`
+?? `!ent hp hero 5`
+!assert "entity[hero].hp == 4"
+
+Expected:
+- A match deleted and made again under its id in ONE command starts its undo
+  history from 1 again: undoing a turn restores the new board, where the old
+  match's snapshot file was read before.
+- `!match rerun` replaces the journal's files with its own: a second segment of
+  the old journal stayed, and a restart read it after the new one.
+- A journal file cut off in the middle of its last entry (a stop during the
+  save) loses that entry alone; the entries after it are kept across later
+  restarts.
+
+SCENARIO 1576 — A side held by a stun passes the turn on, as a unit does
+---------------------------------------------------------------------------
+!match new m Board 10 10
+!match use m
+!system set default turn_mode team
+!system set default status_default_duration_mode auto
+!status def stun
+!status data stun skips_turn true
+!ent add ogre Ogre 20 1 1 5 footprint_w=2 footprint_h=2 team=red
+!ent add gob Gob 5 5 1 6 team=blue
+!status apply gob stun
+!turn set red
+!turn next
+?? It is now **red**'s turn
+?? `blue`'s turn passes
+!turn next
+?? It is now **red**'s turn
+?! every side is skippable
+!eval "[own_turns('gob'), own_turns('gob', acted=True), own_turns('ogre')]"
+?? [3, 0, 3]
+!ent status gob remove stun
+!ent remove gob
+!status apply ogre stun duration=3
+!turn next
+?? It is now **red**'s turn
+!assert "not status_has('ogre', 'stun') and round_number() == 6"
+
+Expected:
+- Red opens the round, jumping over blue, which is stunned. `!turn next` meets
+  blue twice, at the end of round 1 and as the first side of round 2, and goes
+  back to red. Two passes in a match of two sides counted as "every side" and
+  left the turn on blue.
+- A turn a stun passes over counts as begun for its unit: own_turns('gob') is 3,
+  0 of them acted.
+- A side alone in the match runs its stun down round after round in one
+  `!turn next`, as a unit alone does.
+
+SCENARIO 1577 — !turn set starts a turn as !turn next does, also as the first one
+---------------------------------------------------------------------------
+!match new m Board 10 10
+!match use m
+!match var set log []
+!status def burn
+!status when burn turn_start
+!status tick burn "match_var_set('log', match_var_get('log') + ['tick'])"
+!status def stun
+!status data stun skips_turn true
+!gpassive add g on_turn_start "match_var_set('log', match_var_get('log') + [self])"
+!ent add ogre Ogre 20 1 1 5 footprint_w=2 footprint_h=2
+!ent add gob Gob 5 5 1 3
+!system set default initiative_roll_formula "entity[self].initiative"
+!system set default initiative_reroll_each_round true
+!status apply gob stun
+!turn set gob
+?? It is now `gob`'s turn
+!assert "current_id() == 'gob' and round_number() == 1"
+!ent status gob remove stun
+!status apply ogre burn
+!status apply gob burn
+!match var set log []
+!turn next
+!turn set gob
+!assert "match_var_get('log') == ['ogre', 'tick', 'gob', 'tick']"
+!system set default turn_mode atb
+!match var set log []
+!turn set ogre
+!assert "match_var_get('log') == ['ogre', 'tick']"
+
+Expected:
+- Before the first turn, `!turn set gob` opens round 1 with gob, though the
+  round's initiative roll puts ogre on top and gob is stunned.
+- A turn's start runs the on_turn_start passives, then the turn_start ticks,
+  whoever starts it: `!turn next`, `!turn set` or ATB (the last two ran the
+  ticks first).
+
+SCENARIO 1578 — The forecast knows stunned sides, split groups and jumped sides
+---------------------------------------------------------------------------
+!match new m Board 10 10
+!match use m
+!system set default turn_mode team
+!system set default turnorder_change_policy deferred
+!status def stun
+!status data stun skips_turn true
+!status visibility stun "pov_team == 'red'"
+!ent add ogre Ogre 20 1 1 5 footprint_w=2 footprint_h=2 team=red
+!ent add gob Gob 5 5 1 4 team=blue
+!ent add elf Elf 9 7 1 3 team=green
+!ent add dog Dog 9 9 1 2 team=gold
+!turn next
+!status apply gob stun
+!turn forecast 4
+?? 1. **blue** — skipped (stun)
+!eval "next_turns(4)"
+?? ['green', 'gold', 'red']
+!as view blue
+!turn forecast 4
+?? 1. **blue**
+?! stun
+!turn next
+?? `gob`'s turn skipped.
+?! (stun)
+!undo command 1 confirm
+!as view red
+!status apply gob stun
+!turn next
+?? `gob`'s turn skipped (stun).
+!as view full
+!undo command 1 confirm
+!turn set green
+!eval "next_turns(2)"
+?? ['gold', 'blue']
+!turn next
+?? It is now **gold**'s turn
+!turn grant elf,dog
+!turn forecast 3
+!system set default turn_mode unit
+!turn grant ogre,gob
+!ent set_var gob team red
+!turn grant ogre,gob
+!ent set_var gob team blue
+!turn forecast 5
+
+Expected:
+- A side none of whose units can act is marked skipped in the forecast
+  (turn_forecast_skips `next`: its next turn only) and next_turns() leaves it
+  out; the forecast listed it as acting.
+- A status hidden from a view isn't named to it, in the forecast or in the line
+  saying a turn was skipped.
+- Under `deferred`, a side `!turn set` jumped over (blue) acts after the sides
+  ahead (gold), as a unit does in unit mode.
+- A queued group turn whose units are on two teams by now is listed as the turns
+  it will split into.
+
+SCENARIO 1579 — A wide line across a big map costs its own cells
+---------------------------------------------------------------------------
+!match new m Board 500 500
+!match use m
+!ent add gun Gun 10 1 1 5
+!ent add ogre Ogre 20 250 251 3 footprint_w=2 footprint_h=2
+!ent add far Far 5 480 20 1
+!eval --as gun "len(cells_in_line(1, 1, 500, 500, width=5))"
+?! over the formula_cell_limit
+!eval --as gun "entities_in_line_until(1, 1, 500, 500, 3, viewer='gun', width=5)"
+?? ['gun', 'ogre']
+!eval --as gun "entities_on_los(1, 1, 500, 500, width=5)"
+?? ['ogre']
+!tile set 200 200 opaque true
+!tile set 201 200 opaque true
+!tile set 200 201 opaque true
+!tile set 199 200 opaque true
+!tile set 200 199 opaque true
+!eval --as gun "entities_in_line_until(1, 1, 500, 500, 3, viewer='gun', width=1)"
+?? ['gun']
+
+Expected:
+- A strip five cells wide from corner to corner of a 500x500 map holds a few
+  thousand cells, and is charged for those (it was charged for its bounding
+  box, the whole map, and refused).
+- The searches judge only the cells that hold a unit, so a very wide strip no
+  longer stalls the bot.
+
+SCENARIO 1580 — One unit's status can carry an aura of its own
+---------------------------------------------------------------------------
+!match new m Board 10 10
+!match use m
+!zone def new fire
+!status def rage
+!ent add ogre Ogre 20 4 4 5 footprint_w=2 footprint_h=2
+!ent add gob Gob 5 1 1 3
+!status apply ogre rage
+!status apply gob rage
+!ent status ogre set rage aura.definition fire
+!ent status ogre set rage aura.radius 1
+!assert "zone_size('fire') == 16 and zone_owner('fire') == 'ogre'"
+!ent move ogre 1 right
+!assert "cell_in_zone(7, 6, 'fire') and not cell_in_zone(3, 3, 'fire')"
+!ent status ogre unset rage aura
+!assert "not zone_exists('fire')"
+
+Expected:
+- An aura set on one unit's instance of a status gives that unit alone the zone,
+  around its whole 2x2 body. It worked only while some status definition of
+  the match had an aura too.
