@@ -287,6 +287,23 @@ wording. `!as` lines and `?file` / `?pick` / `?choose` lines are played; a
 view (`!as view`) becomes the channel's binding. When a fix can't show in a
 scenario, make sure this script fails without it.
 
+**The files on disk** have theirs: after a change to `storage.py`,
+`match_history.py`, `journal.py`, or to what a match, system, template or
+prefab saves, run
+
+```bash
+python run_disk.py
+```
+
+It plays every scenario on a data folder where some writes, renames and
+deletes are refused or cut short, or the process stops at one, then loads
+the folder afresh and compares it with memory (about a minute; nothing to
+install). Between the scenario's commands it types disk-heavy ones
+(templates, prefabs, undo, clones, reruns). A finding comes back with
+`run_disk.py <number> --seed <seed>`; `-v` prints every failure. Try a few
+seeds: a rare one takes several runs. A new command that writes a file goes
+into its `_storage_command` pool.
+
 ### Don't trust your own scenario expected-text
 
 You'll write Expected prose from your mental model and sometimes be wrong (the
@@ -465,7 +482,9 @@ Each of these was learned from a shipped bug.
   `_JOURNAL_STATE_ROOTS` / `_JOURNAL_STATE_SUBS`, so the command journal
   stores the state it left instead of a command a replay can't redo; a
   read of a server library journals don't carry goes through a recorded
-  read instead (`logic.prefab_read`, §7.16).
+  read instead (`logic.prefab_read`, §7.16). One that puts a whole match
+  back (a restore, a rerun's undo) records it with `_journal_returned`; a
+  crash after an approved request, `_journal_catch_up` (1582).
   Anything a match state names (a generated name, an id) comes from the
   match RNG or a saved counter, never `uuid` / the clock, or every replay
   of it diverges (`sched_<n>` came from uuid). Re-run the replay
@@ -578,8 +597,8 @@ back, load the schema with `ToolSearch` before calling
   routing, approval / resume buttons, auto-update boards, image posts),
   `cli.py` (REPL), `gui.py` (tkinter canvas over the scene model),
     `run_scenarios.py` (the harness), `run_discord.py` (the scenarios through
-  the Discord adapter on a fake server, §2). All of them are live code that
-  features touch.
+  the Discord adapter on a fake server, §2), `run_disk.py` (the scenarios on
+  a failing disk, §2). All of them are live code that features touch.
 - **Surface capabilities are optional ctx attributes**, read with
   `getattr`, so the engine stays surface-agnostic and the harness exercises
   the fallback: `supports_color`, `viewport_capable`, `message_limit`,
@@ -802,8 +821,10 @@ plus `data/bot_settings.json` (owner limits + rule ceilings), `data/errors.json`
   with `_written`, the text last written); removed matches / snapshots are
   deleted. Each file is atomic (temp + rename); no journal (user-accepted:
   a crash can leave two files of one command a command apart). New files
-  are written (history index last) before old ones are deleted
-  (`_apply_plan`), so a stop between leaves extra files, never an index
+  are written before old ones are deleted (`_apply_plan`), systems.json
+  first, workspace.json after the matches, the history indexes last, so a
+  stop between leaves extra files, never a match without its system (which
+  locks the server), a channel showing a match that isn't there, or an index
   naming missing snapshots. A snapshot whose file is missing or
   unreadable leaves its history with a console note (at load, in a commit,
   across the `persist_undo_history` switch; `MatchHistory.discard`) instead
@@ -817,7 +838,15 @@ plus `data/bot_settings.json` (owner limits + rule ceilings), `data/errors.json`
   appended (`Journal.torn`, also found at load: the torn entry alone is
   lost); a template write puts the new file in place before the old one
   leaves (the trash gets a copy); a load deletes half-written temp files
-  (`_sweep_temp`). The journal files follow the Journal OBJECT
+  (`_sweep_temp`; the trash's and those beside the server folders at
+  startup, `_sweep_root`), and one the disk won't delete now goes with the
+  next save (`logic.STRAY_TEMP_FILES`). A snapshot's file names its own
+  base first, and a load believes it over the index
+  (`Snapshot.follow_file`): a merge on prune rewrites the file before the
+  index, and a stop between applied the merged diff to the wrong base
+  (1581). A file that isn't there at load is recorded as unwritten
+  (`_remember`), so the next save writes it (1582). `!match rerun` and
+  `!match remove` are refused when the trash can't take the copy. The journal files follow the Journal OBJECT
   (`_jfiles`) and a snapshot without a `path` is always written, so a
   match taking over an id (a rerun, removed and made again in one
   command) keeps none of the other's files (1575). A crash reply names no
@@ -1456,11 +1485,11 @@ descriptions (pass numbers point at `docs/audit_history.md`):
 - **Big-map timing** (40): per-command time after whole-map tiles, reveals
   and explored fog on 500x500, and far-off coordinates (10⁹) in every
   placement search.
-- **Disk faults** (61): random commands while every write, rename and
-  delete of the server's folder fails at random, or the process "dies" at
-  the n-th file operation (writes cut short included), under roomy and
-  tight storage limits; then a fresh load compared with memory (state,
-  undo states, journals, libraries, usage counter).
+- **Disk faults** (61): kept in the repo as `run_disk.py` (§2).
+- **Journal in step** (61): after every command of every scenario, each
+  match's state hash equals the one its journal recorded last
+  (`Journal.last_state_hash`); a command that changes the match after its
+  entry is written, or outside any, shows at once.
 - **Twins** (61): two ways of saying the same thing must play the same.
   Team turns with a side per unit against unit turns; a status field in
   the definition, a level entry and an instance; a zone's own fields and

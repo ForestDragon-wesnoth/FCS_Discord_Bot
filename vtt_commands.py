@@ -2720,20 +2720,25 @@ def _journal_outside(mgr: MatchManager, handled: set, changed: set) -> None:
     """A journaled match the command changed without it being the channel's
     match (a unit transferred in, a batch line that switched matches) gets
     its state stored: no command of its own replays that change."""
-    label = getattr(mgr, "_journal_label", None) or ["?"]
     for mid in sorted(changed - handled):
-        m = mgr.matches.get(mid)
-        if m is None or m.journal is None or mid == _REPLAYING.get():
-            continue
-        post = m.to_dict(include_history=False)
-        if state_hash(post, m) == m.journal.last_state_hash():
-            continue    # only what an undo leaves alone moved (the RNG)
-        m.journal.add_state({"kind": "state", "at": _now_iso(),
-                             "by": getattr(mgr, "_journal_by", "") or "",
-                             "cmd": list(label), "outside": True,
-                             "rng": [effective_seed(m), m.rng_position(),
-                                     m.rng_position()],
-                             "hash": state_hash(post, m)}, post)
+        _journal_catch_up(mgr, mgr.matches.get(mid))
+
+
+def _journal_catch_up(mgr: MatchManager, m: Optional[Match]) -> None:
+    """Store `m`'s state in its journal where the state recorded last is
+    another."""
+    if m is None or m.journal is None or m.id == _REPLAYING.get():
+        return
+    post = m.to_dict(include_history=False)
+    if state_hash(post, m) == m.journal.last_state_hash():
+        return      # only what an undo leaves alone moved (the RNG)
+    m.journal.add_state({"kind": "state", "at": _now_iso(),
+                         "by": getattr(mgr, "_journal_by", "") or "",
+                         "cmd": list(getattr(mgr, "_journal_label", None)
+                                     or ["?"]), "outside": True,
+                         "rng": [effective_seed(m), m.rng_position(),
+                                 m.rng_position()],
+                         "hash": state_hash(post, m)}, post)
 
 
 # Whether this asyncio task holds its manager's command lock (see run()).
@@ -10235,6 +10240,8 @@ def _crash_rollback(mgr: MatchManager, mid: Optional[str],
         # earlier in the command stays, and the match must follow it).
         if m.system_name in mgr.systems:
             mgr.apply_system_rules(m, sync_defaults=True)
+        # A request the command approved has an entry of its own by now.
+        _journal_catch_up(mgr, m)
     except Exception:   # noqa: BLE001 - the crash is already reported
         return ""
     back = [rid for rid in (pre_pending or {})
@@ -13696,6 +13703,7 @@ async def _match_trash_cmd(ctx: ReplyContext, args: List[str],
         m.journal = j
     mgr.matches[mid] = m
     mgr.apply_system_rules(m)
+    _journal_returned(mgr, ctx, m, ["match", "restore", mid])
     handled = getattr(mgr, "_journal_handled", None)
     if handled is not None:
         handled.add(mid)
@@ -13931,7 +13939,12 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
     if mid not in mgr.matches:
         mgr.matches[mid] = old
         raise VTTError(f"The rerun deleted `{mid}`; the old match stays.")
-    kept_note = _rerun_keep(mgr, old)
+    try:
+        kept_note = _rerun_keep(mgr, old)
+    except VTTError:
+        # Without the copy `!match rerun undo` has nothing to put back.
+        mgr.matches[mid] = old
+        raise
     _RERUN_FRESH.set(id(mgr.matches[mid]))
     audit_note(f"!match rerun {mid}: rebuilt from system `{sysname}` "
                     f"and its journal ({ran} command(s))")
@@ -13959,6 +13972,28 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
     await ctx.send("\n".join(out))
 
 
+def _journal_returned(mgr: MatchManager, ctx: ReplyContext, m: Match,
+                      cmd: List[str]) -> None:
+    """J19: a match put back from the trash comes back under today's rules
+    (a var-name rule changed meanwhile renames vars) and, restored, without
+    its channels: both are journaled, chain and state, so a replay goes on
+    from what the server holds."""
+    if m.journal is None or m.system_name not in mgr.systems:
+        return
+    now = chain_systems(mgr, m)
+    if now != _journal_known_systems(m.journal):
+        m.journal.add({"kind": "systems", "at": _now_iso(),
+                       "by": COMMAND_USER.get() or "",
+                       "uid": ctx_user(ctx), "cmd": list(cmd),
+                       "system_name": m.system_name, "systems": now})
+    post = m.to_dict(include_history=False)
+    m.journal.add_state({"kind": "state", "at": _now_iso(),
+                         "by": COMMAND_USER.get() or "", "cmd": list(cmd),
+                         "rng": [effective_seed(m), m.rng_position(),
+                                 m.rng_position()],
+                         "hash": state_hash(post, m)}, post)
+
+
 async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
                             m: Optional[Match]):
     rec, path = _rerun_kept(mgr, mid)
@@ -13983,26 +14018,7 @@ async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
         _rerun_handover(mgr, m, old)
     mgr.matches[mid] = old
     mgr.apply_system_rules(old)
-    if old.journal is not None and old.system_name in mgr.systems:
-        # J19: the restore under today's rules (a var-name rule changed
-        # meanwhile renames vars) is journaled, chain and state, so a
-        # replay goes on from what the server holds.
-        now = chain_systems(mgr, old)
-        if now != _journal_known_systems(old.journal):
-            old.journal.add({"kind": "systems", "at": _now_iso(),
-                             "by": COMMAND_USER.get() or "",
-                             "uid": ctx_user(ctx),
-                             "cmd": ["match", "rerun", "undo", mid],
-                             "system_name": old.system_name,
-                             "systems": now})
-        post = old.to_dict(include_history=False)
-        old.journal.add_state({"kind": "state", "at": _now_iso(),
-                               "by": COMMAND_USER.get() or "",
-                               "cmd": ["match", "rerun", "undo", mid],
-                               "rng": [effective_seed(old),
-                                       old.rng_position(),
-                                       old.rng_position()],
-                               "hash": state_hash(post, old)}, post)
+    _journal_returned(mgr, ctx, old, ["match", "rerun", "undo", mid])
     handled = getattr(mgr, "_journal_handled", None)
     if handled is not None:
         handled.add(mid)

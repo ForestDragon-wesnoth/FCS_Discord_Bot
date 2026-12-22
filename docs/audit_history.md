@@ -3140,3 +3140,31 @@ in five places; 3,193 commands named in texts; the sandbox around zone
 targets and the engine's proxies. After the fixes a failing disk leaves two
 things: the command that met the fault says so, and a server at its storage
 limit can end a few percent over it after two faults in a row.
+
+The disk harness is kept as `run_disk.py` (user call), rebuilt on the whole
+suite: every scenario's own commands meet the faults, with storage-heavy ones
+mixed in. A full run is about 37,000 commands, 1,100 refusals and 1,300 stops
+in a minute; a fifth of it gives 681 findings on the code before this pass and
+69 on the code before the fixes below. Seeds 4-8 are clean after them.
+
+Fixed while rebuilding it (1581-1582):
+  - **An undo step applied twice:** pruning a step merges its changes into the
+    next one's file, which then builds on an earlier step. A stop before the
+    index followed left the index naming the old base, and an undo restored a
+    board with a change in it twice.
+  - **A new server locked:** its first save wrote the match before
+    systems.json, and a stop between made the next start lock the server. A
+    server that had lost the race once never wrote systems.json again, since
+    a load took every file for written.
+  - **A channel without its match:** workspace.json went out before the match
+    it names.
+  - **`!match rerun` with a trash that refuses** crashed after replacing the
+    match and left the new journal on the old board. It is refused now, as
+    `!match remove` is, and changes nothing.
+  - Half-written files in the trash and beside the server folders stayed for
+    good; those the disk wouldn't delete went uncounted until a restart.
+  - **The journal behind the match:** after a crash in a batch that had
+    approved a request (a replay stopped matching), after `!match restore`,
+    and after a command that moved only the aura redraw's cursor. Found by
+    comparing the two after every command of the suite; no command leaves
+    them apart now.

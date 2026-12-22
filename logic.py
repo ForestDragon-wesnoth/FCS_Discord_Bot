@@ -10619,6 +10619,12 @@ def write_json_file(path: str, data: Any) -> None:
     write_text_file(path, json_text(data))
 
 
+# Temp files of all-or-nothing writes that failed and that the disk wouldn't
+# delete either: the next save of their server tries again
+# (storage._retry_removals). A start sweeps those of an earlier run.
+STRAY_TEMP_FILES: Set[str] = set()
+
+
 def write_text_file(path: str, text: str) -> None:
     """Write `text` to `path` all-or-nothing: it goes to a temp file beside
     the target, then is moved over it. json.dump straight into the target
@@ -10634,8 +10640,10 @@ def write_text_file(path: str, text: str) -> None:
     except OSError as e:
         try:
             os.remove(tmp)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError:
+            STRAY_TEMP_FILES.add(tmp)
         raise VTTError(f"the file couldn't be written ({e.strerror or e}).")
 
 
@@ -23860,7 +23868,8 @@ class Match:
         to the owner limit aura_line_checks lines walked; the rest keep
         their cells this time with a warning, and the next pass starts
         with them (`aura_cursor`). Quiet: no enter / exit hooks. Returns
-        (warning lines, whether any aura's cells changed)."""
+        (warning lines, whether the match changed: an aura's cells or the
+        cursor)."""
         auras = self.los_auras()
         limit = owner_limit("aura_line_checks")
         if not auras or limit <= 0:
@@ -23877,7 +23886,10 @@ class Match:
             if name in mp.zones and self._stamp_anchored_zone(name, mp,
                                                               lines):
                 changed = True
-        self.aura_cursor = (k + done) % len(auras)
+        cursor = (k + done) % len(auras)
+        if cursor != self.aura_cursor:
+            self.aura_cursor = cursor
+            changed = True
         if done < len(auras):
             left = len(auras) - done
             return ([f"⚠️ {left} aura{'s' if left != 1 else ''} that stop "

@@ -63356,3 +63356,100 @@ Expected:
 - An aura set on one unit's instance of a status gives that unit alone the zone,
   around its whole 2x2 body. It worked only while some status definition of
   the match had an aura too.
+
+SCENARIO 1581 — A save cut short between an undo step's file and the index
+---------------------------------------------------------------------------
+!match new pm PM 8 6
+!match use pm
+!system set default autosave_command_retention_max 2
+!system set default autosave_round_retention 1
+!ent add a A 20 1 1 5 footprint_w=2 footprint_h=2
+!turn next
+!ent hp a -1
+!ent hp a -2
+!ent hp a -3
+?file copy matches/pm/history/index.json old/index.json
+?file copy matches/pm/history/5.json old/5.json
+!ent hp a -4
+!as restart
+?file delete matches/pm/history/7.json
+?file move old/5.json matches/pm/history/5.json
+?file move old/index.json matches/pm/history/index.json
+!as restart
+!match use pm
+!turn next
+!undo command 1 confirm
+!log 3
+?? spawned at (1,1)
+!assert "entity[a].hp == 17"
+!ent hp a -5
+!ent hp a -6
+!undo command 2 confirm
+!log 4
+?? showing 3 of 3
+!assert "entity[a].hp == 17"
+
+Expected:
+- The files are put as a stop leaves them: `!ent hp a -4` pruned the step before
+  `-2`, so the step before `-3` was written anew, building on an earlier one,
+  and the index still says what it built on before.
+- A start believes the step's own file. It believed the index, and the undo
+  brought back a board where the first hit was logged twice.
+- Pruning older steps afterwards (`!turn next`) keeps the step right too.
+
+SCENARIO 1582 — Journals and the systems file after a restore, a crash and a first save that stopped
+---------------------------------------------------------------------------
+!match new js Js 10 8
+!match use js
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2
+!as channel red
+!match use js
+!match bind pov=red
+!as channel CLI
+!ent hp ogre -3
+!match remove js confirm
+!match restore js
+!as restart
+!match use js
+!match journal 2
+?? stored state after `!match restore js`
+!ent hp ogre -4
+!match journal export js.json
+?file copy saves/js.json ../rj/saves/js.json
+!as server rj
+!match replay js.json
+?? ✅ The state matched the recording after every command.
+!assert "entity[ogre].hp == 23"
+!as server local
+!as player bob
+!ent set_var ogre gold 5
+!as host
+!batch approve r1 ; as crash boom
+!assert "not var_has('ogre', 'gold')"
+!ent hp ogre -1
+!match journal export jc.json
+?file copy saves/jc.json ../rc/saves/jc.json
+!as server rc
+!match replay jc.json
+?? ✅ The state matched the recording after every command.
+!assert "entity[ogre].hp == 22 and not var_has('ogre', 'gold')"
+!as server fresh
+!system set default corpse_line_format gone
+?file delete systems.json
+!as restart
+!match new a A 5 5
+?file list
+?? systems.json
+!as restart
+!match use a
+
+Expected:
+- A match brought back from the trash comes back bound to no channel, and its
+  journal records that as the restore's doing; the next start found the
+  journal behind the match and noted it as `(loaded from disk)`.
+- A batch that approves a request and then crashes takes the approved change
+  back; the journal records the state after it (the approved command has an
+  entry of its own).
+- A server whose systems.json isn't there (a stop during its first save, no
+  match yet) gets the file with its next save. The bot took it for written,
+  and the start after the first match locked the server.
