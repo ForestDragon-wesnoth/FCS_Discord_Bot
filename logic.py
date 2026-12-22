@@ -15886,6 +15886,7 @@ class Entity:
             if m.move_settled(self, placed):
                 if watch is not None:
                     watch["left"] = True
+                del step_path[i:]       # the steps it didn't take
                 return log
             # Something else moved since the last step: is the end still
             # free? Else walk on only as far as the body fits.
@@ -15907,6 +15908,7 @@ class Entity:
                 if m.move_settled(self, placed):
                     if watch is not None:
                         watch["left"] = True
+                    del step_path[i:]
                     return log
                 if stopped_short(i):
                     return log
@@ -23673,7 +23675,6 @@ class Match:
                                  for cid in mp.corpse_ids_at(*c))
         for cid in dropped_corpses:
             mp.take_corpse(cid)
-        self.corpses_gone(dropped_corpses)
         dropped_tiles = 0
         for c in added:
             cell = mp.tiles.pop(c, None)
@@ -23701,6 +23702,9 @@ class Match:
         mp.runs_changed("explored")
         mp.runs_changed("fog_reveals")
         mp.voids = set(target)
+        # Once the map has its new shape: a rider kept on a wreck that went
+        # looks for a cell here.
+        self.corpses_gone(dropped_corpses)
         return ({"added": len(added), "removed": len(removed),
                  "killed": killed, "dropped_tiles": dropped_tiles,
                  "dropped_corpses": dropped_corpses,
@@ -27523,11 +27527,37 @@ class Match:
     def corpses_gone(self, cids: Any) -> None:
         """L91: corpses left the match (removed, a map deleted or cut, a
         stamp's replace): the zones their units owned no longer name an
-        id nobody holds."""
+        id nobody holds, and the riders kept on a wreck
+        (mount_on_vehicle_death keep) are off it."""
         for cid in cids:
             cid = str(cid)
             if cid not in self.entities and self.find_corpse(cid) is None:
                 self._release_owned_zones(cid, corpse_kept=False)
+        for r in [e for e in self.entities.values() if e.mounted_on]:
+            if self.entities.get(r.id) is r and r.mounted_on \
+                    and not self.id_taken(r.mounted_on):
+                self.surface_log(self._off_the_wreck(r))
+
+    def _off_the_wreck(self, r: "Entity") -> List[str]:
+        """A rider kept on a wreck that is gone: its link goes
+        (on_dismounted), and where riders shared a cell it takes the free
+        cell nearest its own."""
+        log = self._detach_rider(r)
+        if self.entities.get(r.id) is not r or r.mounted_on:
+            return log
+        mp = self.map_of(r)
+        ig = self._occupancy_ignore(r)
+        if all(mp.in_bounds(cx, cy) and (
+                r.is_cell_stackable
+                or self.cell_occupant(cx, cy, ig, mp) is None)
+               for cx, cy in self.entity_cells(r)):
+            return log
+        spot = self._nearest_fit_cell(r, r.x, r.y, mp)
+        if spot is not None:
+            ox, oy = r.x, r.y
+            r.move_to(*spot)
+            log = log + self.fire_entity_moved(r.id, ox, oy, *spot)
+        return log
 
     def forget_unit_focus(self, eid: str) -> None:
         """Drop every user's `!ent focus` naming unit `eid` (L72)."""
@@ -32924,21 +32954,21 @@ class Match:
         thr = self._atb_threshold_value()
         src = str(self.rules.get("atb_reset_formula", "")).strip()
 
-        def _builtin():
+        def _builtin() -> List[str]:
             cur = self._atb_charge(e)
-            e.write_var(cvar, self._atb_clean_num(cur - thr))
+            return e.write_var(cvar, self._atb_clean_num(cur - thr))
 
         if not src:
-            _builtin()
-            return []
+            return _builtin()
         from formula import FormulaEngine, EvalCtx, FormulaError
         try:
             FormulaEngine(self).eval_program(
                 src, EvalCtx(this=e.id, target=e.id))
         except FormulaError as ex:
-            _builtin()
+            if self.entities.get(e.id) is not e:
+                return []        # what it wrote removed the unit
             return [f"⚠️ atb_reset_formula failed for `{e.id}` ({ex}); "
-                    f"subtracted threshold instead."]
+                    f"subtracted threshold instead."] + _builtin()
         return []
 
     def _atb_select(self, log: List[str]) -> Optional[str]:
@@ -32951,36 +32981,48 @@ class Match:
         ATB); skip handling lives in _atb_next_turn."""
         cvar = str(self.rules.get("atb_charge_var", "atb_charge"))
         thr = self._atb_threshold_value()
-        entries = []  # (time_to_fill, eid, rate)
-        for eid in list(self.turn_order):
-            e = self.entities.get(eid)
-            if e is None or not e.is_alive:
-                continue
-            rate = self._atb_charge_rate(e)
-            if rate <= 0:
-                continue
-            cur = self._atb_charge(e, log)
-            entries.append((max(0.0, (thr - cur) / rate), eid, rate))
-        if not entries:
-            log.append("⚠️ ATB: no entity has a positive charge rate — "
-                       "no one can act.")
-            return None
-        # Soonest fills; ties broken by higher rate, then id (stable).
-        entries.sort(key=lambda t: (t[0], -t[2], t[1]))
-        min_time = entries[0][0]
-        if min_time > 0:
-            for (_t, eid, rate) in entries:
-                e = self.entities[eid]
-                e.write_var(cvar, self._atb_clean_num(
-                    self._atb_charge(e) + rate * min_time))
-        actor = entries[0][1]
-        try:
-            self.active_index = self.turn_order.index(actor)
-        except ValueError:
-            self.active_index = 0
-        # Taking (or skipping) a turn spends the bar.
-        log.extend(self._atb_reset_actor(self.entities[actor]))
-        return actor
+        while True:
+            entries = []  # (time_to_fill, eid, rate)
+            for eid in list(self.turn_order):
+                e = self.entities.get(eid)
+                if e is None or not e.is_alive:
+                    continue
+                rate = self._atb_charge_rate(e)
+                if rate <= 0:
+                    continue
+                cur = self._atb_charge(e, log)
+                entries.append((max(0.0, (thr - cur) / rate), eid, rate))
+            if not entries:
+                log.append("⚠️ ATB: no entity has a positive charge rate — "
+                           "no one can act.")
+                return None
+            # Soonest fills; ties broken by higher rate, then id (stable).
+            entries.sort(key=lambda t: (t[0], -t[2], t[1]))
+            min_time = entries[0][0]
+            if min_time > 0:
+                for (_t, eid, rate) in entries:
+                    # A var hook on an earlier bar may have removed this one.
+                    e = self.entities.get(eid)
+                    if e is not None:
+                        log.extend(e.write_var(cvar, self._atb_clean_num(
+                            self._atb_charge(e) + rate * min_time)))
+            actor = entries[0][1]
+            if not self._can_act_now(actor):
+                continue        # the next unit, from the bars as they stand
+            try:
+                self.active_index = self.turn_order.index(actor)
+            except ValueError:
+                self.active_index = 0
+            # Taking (or skipping) a turn spends the bar.
+            log.extend(self._atb_reset_actor(self.entities[actor]))
+            if self._can_act_now(actor):
+                return actor
+
+    def _can_act_now(self, eid: str) -> bool:
+        """Whether the unit just picked to act is still in the match, alive
+        (a hook on its charge bar may have ended it)."""
+        e = self.entities.get(eid)
+        return e is not None and e.is_alive
 
     def _atb_turn_phase(self, eid: str, when: str, act: bool) -> List[str]:
         """Fire one turn-phase surface for the ATB actor (active_index must
@@ -37295,6 +37337,9 @@ class Match:
         for zname in [n for n, z in src.zones.items()
                       if isinstance(z, dict) and z.get("anchor") in moving]:
             dest.zones[zname] = src.zones.pop(zname)
+            # The old map's cells mean nothing here; the aura is stamped anew
+            # below (a unit moved while it dies stamps none).
+            dest.zones[zname]["cells"] = set()
             src.zone_touch(zname)
             dest.zone_touch(zname)
         for u in body:
@@ -41101,6 +41146,16 @@ class Match:
             except VTTError as ex:
                 death_log.append(f"⚠️ `{e.id}` doesn't carry map `{name}` "
                                  f"again: {ex}")
+        # The riders kept on the wreck are aboard again: each on its seat's
+        # cell of where the vehicle stands now, or off it when it left for
+        # another map or the seat is gone.
+        for vid in [i for i in back if i in self.entities]:
+            for r in self.vehicle_riders(vid):
+                if r.map != self.entities[vid].map \
+                        or self.slot_def(vid, r.mount_slot) is None:
+                    r.mounted_on = None
+                    r.mount_slot = None
+            self._restamp_riders_for(vid)
         return e.id, spawn_log + revive_log + death_log
 
     # ---------- polymorph / transform (identity-preserving statblock swap) -----
@@ -41361,7 +41416,7 @@ class Match:
         # Spawn parents before children: a part whose part_of points at another
         # part in this list waits until that part has spawned.
         pending = list(part_list)
-        base_x, base_y, base_map = parent.x, parent.y, parent.map
+        base_x, base_y = parent.x, parent.y
 
         def _place(d: Dict[str, Any], relocate: bool) -> bool:
             """Spawn one part. True = done (spawned or dropped); False = a
@@ -41372,16 +41427,15 @@ class Match:
             new_po = idmap[po] if po in own_ids else parent.id
             located = bool((d.get("vars") or {}).get("__part_located"))
             # Where its body stands now: a spawn hook may have moved it, or
-            # detached the part this one is glued to. A located part goes to
-            # its own cell, on another map at its offset from the anchor.
+            # detached the part this one is glued to. A located part keeps
+            # its offset from the anchor.
             body = self.entities[new_po]
             on_map = parent.map if located else body.map
             if not located:
                 px, py = body.x, body.y
             else:
-                px, py = int(d["x"]), int(d["y"])
-                if parent.map != base_map:
-                    px, py = px + parent.x - base_x, py + parent.y - base_y
+                px = int(d["x"]) + parent.x - base_x
+                py = int(d["y"]) + parent.y - base_y
             spec = {k: v for k, v in d.items() if k not in ("__nid", "parts")}
             spec["id"] = d["__nid"]
             spec["part_of"] = new_po
@@ -50019,10 +50073,17 @@ class MatchManager:
             # transferred path-mode snake re-lays at its new location, not the
             # source's (same delta the anchor moves by).
             Match._shift_snake_path_vars(ne.vars, tx - e.x, ty - e.y)
-            if oid == e.id or not oe.is_located_part:
+            if oid == e.id:
                 px, py = tx, ty
-            else:  # a located part keeps its offset from the anchor
-                px, py = tx + (oe.x - e.x), ty + (oe.y - e.y)
+            else:
+                # Where its body stands now (a spawn hook may have moved
+                # it); a located part keeps its offset from the anchor.
+                root = dest.entities.get(idmap[e.id])
+                on = root if oe.is_located_part and root is not None \
+                    else dest.entities[ne.part_of]
+                px, py, dmap = on.x, on.y, on.map
+                if oe.is_located_part:
+                    px, py = px + (oe.x - e.x), py + (oe.y - e.y)
             _, slog = ne.spawn(dest, px, py, map_name=dmap)
             log.extend(slog)
             # It faces as it did (a spawn turns it the

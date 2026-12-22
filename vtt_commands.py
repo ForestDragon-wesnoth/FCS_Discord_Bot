@@ -19617,15 +19617,21 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                             if fol in idmap:
                                 payload["vars"]["__follows"] = m.live_follow(
                                     idmap[fol], follows)
-                            if oid == src_id or not is_loc:
-                                px, py = x, y
-                            else:  # a located part keeps its offset from the anchor
-                                px, py = x + dx, y + dy
+                            px, py, on_map = x, y, cmap.name
+                            if oid != src_id:
+                                # Where its body stands now (a spawn hook may
+                                # have moved it); a located part keeps its
+                                # offset from the anchor.
+                                on = (m.entities.get(cid) if is_loc else None
+                                      ) or m.entities[payload["part_of"]]
+                                px, py, on_map = on.x, on.y, on.map
+                                if is_loc:
+                                    px, py = px + dx, py + dy
                             clone = Entity.from_dict(payload)
                             with template_route("clone"):
                                 _, spawn_log = clone.spawn(
                                     m, px, py, initiative=(src_init if oid == src_id else None),
-                                    map_name=cmap.name)
+                                    map_name=on_map)
                             clone.facing = face
                             logs.extend(spawn_log)
                             if oid == src_id:
