@@ -575,9 +575,21 @@ back, load the schema with `ToolSearch` before calling
   does it touch the queue, and a refused answer leaves everything as it
   was with one console line. A post the channel refuses (Missing
   Permissions) is no crash (`DiscordCtxWrapper._post`, D11): the command
-  keeps its effect and the console names the channel once.
+  keeps its effect and the console names the channel once. Every post goes
+  through it or falls back on it (boards, approval and resume requests, the adapter's own
+  notices, `_notice`). The boards follow the matches: `_refresh_boards`
+  redraws those of the command's match, of every other match the last
+  commits changed (`mgr.matches_to_redraw`, filled by `persist_workspace`
+  while a board is up) and of a match whose rules changed, and a board
+  whose match is gone says so. A pan redraws every map of the channel (a
+  map board and a state board share the camera), a board turned on again
+  replaces the old one, and a click on a former board never takes the live
+  one's place (`_BoardView._is_board`). A click that changes state outside a command
+  (a held command's Cancel) runs under `vtt_commands.holding_click_change`
+  (the lock, the journal, the commit). A menu can outlive an idle unload,
+  so its click acts on `_live_mgr(mgr)`, the server's manager now.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-54 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-60 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -1363,7 +1375,22 @@ descriptions (pass numbers point at `docs/audit_history.md`):
   fresh workspaces after every command and compare every match, history index
   and snapshot state, channel pointers and systems.
 - **Command-vs-formula parity** (35): each operation as `!command` and as its
-  formula function on identical boards; compare end states.
+  formula function on identical boards; compare end states. Kept as a table
+  of (command, formula) pairs, it also gives the chaos harness its moves
+  (60).
+- **Grant property** (60): random applications, countdowns, zone entries and
+  exits and grant edits in every stack mode; after leaving, the status
+  equals the one of a unit the zone never touched.
+- **Library rewrite property** (60): random nested templates before and
+  after a `templates=yes` rename; each expands to what it did, with the name
+  or path moved.
+- **Fake Discord** (60): real discord.py unpacked in a scratch folder, with
+  fake channels, messages and interactions that hold Discord's limits (2000
+  characters, 25 options, 45-character labels, one answer per click); the
+  whole suite run through the adapter with random clicks, expired buttons,
+  refused posts and overlapping messages, and every board compared with a
+  fresh render after each command. Prove it on the code before a fix: it
+  must fail there.
 - **Model-based undo** (30): random mutations + `undo command N`, checking each
   lands on the state recorded N commands back, under several retention caps.
 - **Template round-trip fuzzers** (37): random writes / deletes / gives /
@@ -3330,9 +3357,9 @@ hardcodes**.
   `_gate_decision` lets through) and `APPROVED_BY`, so the requester's
   pick isn't queued again and the next choice of the action carries the
   approval; a replay sets MENU_APPROVAL for an entry with `approved_by`.
-  A button or menu acts on the match it was posted for (`_run_as_click`
-  under `_channel_pointed_at`, the harness's `?choose` too) and refuses
-  once that match is gone (L134). A private_choice action's answers stay
+  A button or menu (a "did you mean" pick too) acts on the match it was
+  posted for (`_run_as_click` under `_channel_pointed_at`, the harness's
+  `?choose` too) and refuses once that match is gone (L134). A private_choice action's answers stay
   out of the undo labels other readers see (L145, user call, 1488): the
   dispatch marks the command (`PRIVATE_ANSWER_CMD`), its undo step keeps
   a second label with `answer=???` (`Snapshot.hidden_label`, saved with
@@ -3649,7 +3676,8 @@ hardcodes**.
   usage form the words pick (`[level]`) may be given as `level=2`, never a
   key the form takes as an option itself or a literal flag
   (`_FLAG_WORDS`); a later slot named while an earlier one stays empty, or
-  a slot given both ways, is refused. `!zone hook <name> <when> <formula>`
+  a slot given both ways, is refused. `!status apply|force` read `level=`
+  and `duration=` themselves, each usable alone (1374). `!zone hook <name> <when> <formula>`
   / `!tile hook <x> <y> <when> <formula>` set a hook without `add` (the
   bare name / cell lists them); `!mount <rider> <vehicle>` takes a
   vehicle's only seat; `!prefab save <name>` without a rectangle saves the
@@ -4586,7 +4614,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   formats over the snapshot (`_corpse_description`,
   `_corpse_read_context`; vars through `corpse_reader_vars`). Writes
   (`Match.corpse_var_set` / `corpse_var_del`; `!ent set_var` /
-  `unset_var`, `var_move` / `var_copy` with either end a corpse,
+  `unset_var`, `var_add`, `clear_var`, `var_move` / `var_copy` with either
+  end a corpse,
   `corpse_var_set` / `corpse_var_del`): store checks only (whole-number
   vitals that can't be deleted, text team, checked tags, no reserved or
   derived size var, a footprint still on the map), no clamps, var hooks
@@ -4891,7 +4920,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   on_cell_stop on the units the call newly covered (`_zone_stop_hooks`).
   Every hook re-checks the zone and the unit (ghost firing). The moves
   count in the move-hook chain (`move_hook_level`, the recursion and
-  event limits). `zone_shift` stays the clipping, hook-free translate.
+  event limits). `zone_shift` stays the clipping, hook-free translate; it
+  and `zone_add_cell` / `zone_remove_cell` / `zone_fill` refuse an aura, as
+  their commands do (`Match.aura_cells_refusal`, 1574).
 - **`!zone copy <name> [<new_name>] [<dx> <dy>] [map=]`** (#605, 1189): a
   new zone with the source's cells moved (off-map ones dropped; none left
   refused), data, hooks, look, tags, grants and `def`; an aura's anchor

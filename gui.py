@@ -558,11 +558,17 @@ class GuiApp:
         self._update_map_pick(m, pov, listed, mp)
         # A redraw is a read: its formulas may not write (L70).
         from formula import READ_ONLY_EVAL
+        from logic import VAR_READER, VarReader
         rtoken = READ_ONLY_EVAL.set("map")
+        # Under a team's view a private var (a unit's `legend` label) stays
+        # unread, as in the `!map` reply.
+        vtoken = VAR_READER.set(VarReader(team=pov, host=True)
+                                if pov is not None else None)
         try:
             scene = m.render_scene(pov_team=pov, hidden_layers=hidden,
                                    legend=legend, mp=mp)
         finally:
+            VAR_READER.reset(vtoken)
             READ_ONLY_EVAL.reset(rtoken)
         if coords is not None:
             scene["coords"] = coords

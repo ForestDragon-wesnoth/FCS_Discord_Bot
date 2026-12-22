@@ -19712,6 +19712,21 @@ class Match:
                 f"it can't be {verb}; it follows the status (change the "
                 f"status's `aura`, or remove the status from `{unit}`).")
 
+    def aura_cells_refusal(self, name: str) -> Optional[str]:
+        """L90: an anchored zone (an aura) takes its cells from its anchor,
+        so a shift, a fill or a single cell added or removed would be
+        undone at the next stamp. Why it is refused (the commands and
+        their formula twins), None for any other zone."""
+        why = self.status_aura_refusal(name, "reshaped")
+        if why:
+            return why
+        z = self.find_zone(name)
+        if isinstance(z, dict) and z.get("anchor"):
+            return (f"Zone `{name}` is an aura of `{z['anchor']}`: its "
+                    f"cells follow its anchor (`!zone unanchor {name}` "
+                    f"first).")
+        return None
+
     def sync_status_auras(self, warn: bool = True) -> List[str]:
         """#439: every living unit holding a status whose aura field
         (status_field: instance, definition, level entries) is usable holds

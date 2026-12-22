@@ -12616,6 +12616,14 @@ class FormulaEngine:
                 raise FormulaError(why)
             return zn
 
+        def _plain_zone(zn: str) -> str:
+            """A zone whose cells may be edited: an aura's follow its
+            anchor, so the commands' twins refuse it as they do."""
+            why = match.aura_cells_refusal(zn)
+            if why:
+                raise FormulaError(why)
+            return zn
+
         def _delete_zone(name: Any) -> bool:
             """delete_zone(name): remove a zone entirely. Returns True iff
             it existed."""
@@ -12633,7 +12641,7 @@ class FormulaEngine:
             needed). Returns True iff newly added. Off-grid raises."""
             xi, yi = _zone_xy(x, y, "zone_add_cell")
             try:
-                return match.zone_add_cell(_aura_zone(_zone_name(name, "zone_add_cell"), "reshaped"), xi, yi)
+                return match.zone_add_cell(_plain_zone(_zone_name(name, "zone_add_cell")), xi, yi)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -12642,7 +12650,7 @@ class FormulaEngine:
             it was present."""
             xi, yi = _zone_xy(x, y, "zone_remove_cell")
             try:
-                return match.zone_remove_cell(_aura_zone(_zone_name(name, "zone_remove_cell"), "reshaped"), xi, yi)
+                return match.zone_remove_cell(_plain_zone(_zone_name(name, "zone_remove_cell")), xi, yi)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -12653,7 +12661,7 @@ class FormulaEngine:
             ax, ay = _zone_xy(x1, y1, "zone_fill")
             bx, by = _zone_xy(x2, y2, "zone_fill")
             try:
-                return match.zone_fill_rect(_aura_zone(_zone_name(name, "zone_fill"), "reshaped"), ax, ay, bx, by)
+                return match.zone_fill_rect(_plain_zone(_zone_name(name, "zone_fill")), ax, ay, bx, by)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -12663,7 +12671,7 @@ class FormulaEngine:
             count retained. The 'gas cloud drifts' primitive."""
             ddx, ddy = _zone_xy(dx, dy, "zone_shift")
             try:
-                return match.zone_shift(_aura_zone(_zone_name(name, "zone_shift"), "reshaped"), ddx, ddy)
+                return match.zone_shift(_plain_zone(_zone_name(name, "zone_shift")), ddx, ddy)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 

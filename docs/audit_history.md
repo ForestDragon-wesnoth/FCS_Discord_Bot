@@ -3026,3 +3026,50 @@ Found on the way: `!var rename` onto a path under a plain value replaced the
 value with a dict (1572); the formula index never read a carried map's
 formulas, a corpse part's, or a system tile template's grant_condition
 (1573).
+
+## Pass 60 (the Discord adapter under a fake Discord, Tab, twins, chaos)
+
+The first pass to run the Discord adapter as a whole: real discord.py with
+fake channels, messages and interactions holding Discord's own limits, the
+scenario suite typed through it with random clicks, expired buttons, posts
+the channel refuses and overlapping messages, a map and a roster board on
+every match, each board on screen compared with a fresh render after every
+command and click. The last run: 31,992 commands, 1,290 clicks and 67,664
+board comparisons with 0 findings; the same run on the code before the
+fixes reports 510 (stale boards, boards of removed matches, 26 crashes).
+
+Fixed (adapter; no scenario can reach it):
+  - **Boards stale after another channel's command:** a transfer into a
+    board's match, or a system edit, redrew only the boards of the match the
+    command ran on. A board of a removed match stayed on screen.
+  - **Two boards, one camera:** a map board and a state board in one channel
+    share it, and panning one left the other behind until the next command.
+  - **A former map board took over:** `!map autoupdate on` a second time left
+    the first board's arrows, and a click on it made the new board stop
+    updating. The new board replaces the old one now, and a click on a board
+    turned off leaves the live one alone.
+  - **Channels the bot can't post in:** `!map autoupdate on`, a player's
+    queued request and the adapter's own notices (a line with an open quote)
+    crashed there. A notice quoting a long pasted line passed 2,000
+    characters and failed too.
+  - **Cancel on a held command** was never saved: after a restart the command
+    was held again.
+  - **A "did you mean" pick** ran on whatever match the channel showed by
+    then.
+  - **An answered private choice** opened a dead menu again.
+  - **A menu outliving an idle unload** changed a copy of the server that was
+    never saved.
+
+Fixed (engine):
+  - The GUI's canvas read private `legend` labels under `!as view`.
+  - `zone_add_cell`, `zone_remove_cell`, `zone_fill` and `zone_shift` edited
+    an aura until its next move undid it; `!ent var_add` / `clear_var`
+    refused a corpse their functions reach (1574).
+  - `!status apply <unit> <status> duration=4` was refused for want of a
+    level (1374).
+
+Checked clean: 96,000 Tab completions over the suite's own lines (no crash,
+none slow, no name a view hides); the journal replay differential, all but
+the three scenarios that change an owner limit midway; 8,100 command and
+formula pairs on equal boards; 6,600 steps of stateful chaos with 1,125
+exact undos under the spatial check.

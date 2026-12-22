@@ -52644,7 +52644,10 @@ SCENARIO 1374 — Optional slots by name, zone hooks name-first, a vehicle's onl
 !status apply gob burn level=2 duration=3
 !assert "status_level('gob', 'burn') == 2 and status_duration('gob', 'burn') == 3"
 !status apply gob burn duration=4
-?? `duration=` needs `level` before it
+!assert "status_level('gob', 'burn') == 2 and status_duration('gob', 'burn') == 4"
+!zone new mist
+!zone anchor mist gob metric=manhattan
+?? `metric=` needs `radius` before it
 !status apply gob burn level=2 4
 ?? `level` is given twice
 !zone new gas
@@ -52667,9 +52670,10 @@ SCENARIO 1374 — Optional slots by name, zone hooks name-first, a vehicle's onl
 !prefab show whole text
 ?? 8x6
 
-Expected: `level=` / `duration=` fill the optional slots of `!status
-apply` by name; a later slot named while an earlier one stays empty is
-refused, as is a slot given both ways. `!zone hook <name> <when>
+Expected: `!status apply` takes its level and duration by name, each
+alone too; elsewhere a later optional slot named while an earlier one
+stays empty is refused (an aura's metric without its radius), as is a slot
+given both ways. `!zone hook <name> <when>
 <formula>` sets a hook without `add`, and `!zone hook <name>` lists them.
 `!mount imp cart` picks the cart's only seat (the 2x2 cart), and is
 refused once the cart has two. `!prefab save <name>` with no rectangle
@@ -63070,3 +63074,39 @@ SCENARIO 1573 — `!search` and renames read the formulas on carried maps, in a 
 Expected: the search lists all three, and the rename rewrites the two
 outside the system. They were read by none of the index's tools, so a
 rename left them calling a status that no longer exists.
+
+SCENARIO 1574 — An aura's cells can't be edited by a formula either, and a corpse's vars take `!ent var_add` / `clear_var` (pass 60)
+------------------------------------------------------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new pa60 Parity 12 10
+!match use pa60
+!ent add ogre Ogre 30 3 3 5 footprint_w=2
+!zone new mist
+!zone anchor mist ogre 1
+!eval "zone_add_cell('mist', 9, 9)"
+?? is an aura of `ogre`: its cells follow its anchor
+!eval "zone_shift('mist', 1, 1)"
+?? its cells follow its anchor
+!eval "zone_fill('mist', 1, 1, 9, 9)"
+?? its cells follow its anchor
+!assert "zone_size('mist') == 12"
+!zone unanchor mist
+!eval "zone_add_cell('mist', 9, 9)"
+!assert "cell_in_zone(9, 9, 'mist')"
+!ent set_var ogre bag.gem 2
+!ent kill ogre
+!ent var_add ogre bag.gem 3
+?? Corpse `ogre` vars.bag.gem: 2 -> 5
+!ent clear_var ogre bag
+?? removed `gem`; the container stays, empty
+!assert "corpse_has('ogre', 'bag') and not corpse_has('ogre', 'bag.gem')"
+!undo command 1
+!assert "corpse_var('ogre', 'bag.gem') == 5"
+!ent revive ogre
+!assert "entity[ogre].bag.gem == 5"
+
+Expected: `!zone cell add`, `!zone fill` and `!zone shift` refuse an aura,
+whose cells come from its anchor; their formula twins edited it until the
+next move undid it. `!ent var_add` and `!ent clear_var` reach a corpse's
+vars, as var_add() and var_clear() do.

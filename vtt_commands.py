@@ -2402,6 +2402,11 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
             _journal_outside(mgr, handled,
                              st.last_changed.get(mgr.guild_key) or set())
         st.write_journals(mgr)
+        # The matches a surface with live boards still has to redraw (a
+        # transfer changes one no channel here shows).
+        redraw = getattr(mgr, "matches_to_redraw", None)
+        if redraw is not None:
+            redraw |= st.last_changed.get(mgr.guild_key) or set()
     except Exception as ex:  # noqa: BLE001 - a disk error must not crash a command
         print(f"⚠️ [{mgr.guild_key}] saving to disk failed: {ex!r}")
         # A disk that keeps failing is one entry, counting the repeats,
@@ -2727,6 +2732,18 @@ def _journal_outside(mgr: MatchManager, handled: set, changed: set) -> None:
 # Whether this asyncio task holds its manager's command lock (see run()).
 _HOLDS_COMMAND_LOCK: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
     "vtt_holds_command_lock", default=False)
+
+
+@contextlib.asynccontextmanager
+async def holding_click_change(mgr: MatchManager,
+                               ctx: Optional[ReplyContext] = None):
+    """holding_command_lock for a click that changes a match without
+    running a command (a held command dropped): the matches it changed go
+    into their journals as a stored state, so a replay goes on from it."""
+    async with holding_command_lock(mgr, ctx):
+        if getattr(mgr, "_journal_handled", None) is None:
+            mgr._journal_handled = set()
+        yield
 
 
 @contextlib.asynccontextmanager
@@ -3449,14 +3466,9 @@ def _refuse_anchored_edit(m: "Match", name: str) -> None:
     """L90: an anchored zone (an aura) takes its cells from its anchor:
     `!zone shift`, `!zone cell add|remove` and `!zone fill` are refused,
     as zone_move refuses it (they reshaped it until the next move)."""
-    why = m.status_aura_refusal(name, "reshaped")
+    why = m.aura_cells_refusal(name)
     if why:
         raise VTTError(why)
-    z = m.find_zone(name)
-    if isinstance(z, dict) and z.get("anchor"):
-        raise VTTError(f"Zone `{name}` is an aura of `{z['anchor']}`: its "
-                       f"cells follow its anchor (`!zone unanchor {name}` "
-                       f"first).")
 
 
 def _check_action_name(aname: str) -> None:
@@ -18628,6 +18640,27 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             now = m.store_write(*sref, path, cur + delta)
             return await ctx.send(f"{m.store_label(*sref)} `{path}`: "
                                   f"{cur!r} -> {now!r}")
+        cid = _typed_corpse(ctx, m, args[1])
+        if cid is not None:
+            # A corpse's vars, as var_add() reaches them.
+            path = str(args[2])
+            check_store_path(path, "var path")
+            delta = _parse_scalar(args[3])
+            if isinstance(delta, bool) or not isinstance(
+                    delta, (int, float)) or not math.isfinite(delta):
+                raise VTTError("`<n>` must be a number (negative to "
+                               "subtract).")
+            found, cur = _resolve_dotted_var(m.corpse_vars_of(cid) or {},
+                                             path)
+            if not found:
+                cur = 0
+            elif isinstance(cur, bool) or not isinstance(cur, (int, float)):
+                raise VTTError(f"Corpse `{cid}` vars.{path} holds {cur!r}, "
+                               f"which isn't a number to add to.")
+            m.corpse_var_set(cid, path, cur + delta)
+            now = _resolve_dotted_var(m.corpse_vars_of(cid) or {}, path)[1]
+            return await ctx.send(f"Corpse `{cid}` vars.{path}: {cur!r} -> "
+                                  f"{now!r}")
         eid = _resolve_eid(m, args[1])
         if eid not in m.entities:
             raise NotFound(f"Entity '{args[1]}' not found.")
@@ -18751,6 +18784,26 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await ctx.send(
                 f"Cleared {label} `{path}`: removed "
                 + (", ".join(f"`{k}`" for k in removed) if removed
+                   else "nothing (it was empty)")
+                + "; the container stays, empty.")
+        cid = _typed_corpse(ctx, m, args[1])
+        if cid is not None:
+            path = str(args[2])
+            check_store_path(path, "var path")
+            found, cur = _resolve_dotted_var(m.corpse_vars_of(cid) or {},
+                                             path)
+            if not found:
+                raise NotFound(f"Corpse `{cid}` has no var at `{path}`.")
+            if not isinstance(cur, dict):
+                raise VTTError(f"Corpse `{cid}` vars.{path} holds {cur!r}, "
+                               f"not a container: `!ent unset_var {cid} "
+                               f"{path}` deletes it.")
+            gone = [str(k) for k in list(cur)]
+            for k in gone:
+                m.corpse_var_del(cid, f"{path}.{k}")
+            return await ctx.send(
+                f"Cleared corpse `{cid}` vars.{path}: removed "
+                + (", ".join(f"`{k}`" for k in gone) if gone
                    else "nothing (it was empty)")
                 + "; the container stays, empty.")
         eid = _resolve_eid(m, args[1])
@@ -21688,7 +21741,8 @@ def _query_unit_or_corpse(ctx: ReplyContext, m: "Match", token: str
 
 # The `!ent` subcommands whose first id may name a corpse.
 _ENT_CORPSE_SUBS = frozenset({"info", "get", "set_var", "unset_var", "tp",
-                              "var_move", "var_copy"})
+                              "var_add", "clear_var", "var_move",
+                              "var_copy"})
 # The `!ent` container commands that take a store in a unit's place (#436:
 # `team:<t>`, `zone:<name>`, `map:<name>`, `match`).
 _ENT_STORE_SUBS = frozenset({"var_add", "clear_var", "var_move", "var_copy"})
@@ -33972,8 +34026,8 @@ for _sub, _usage in (
         ("sprite", "!status sprite <name> <key|clear> [opacity=<n>] [tint=<color>] [layer=<n>]"),
         ("list", "!status list"),
         ("info", "!status info <name>"),
-        ("apply", "!status apply <eid> <name> [level] [duration] [rounding=<floor|ceil|round>] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]"),
-        ("force", "!status force <eid> <name> [level] [duration] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]")):
+        ("apply", "!status apply <eid> <name> [level] [duration] [level=<n>] [duration=<n>] [rounding=<floor|ceil|round>] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]"),
+        ("force", "!status force <eid> <name> [level] [duration] [level=<n>] [duration=<n>] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]")):
     registry.annotate_sub("status", _sub, usage=_usage)
 registry.annotate_sub(
     "status", "layers",
@@ -35986,8 +36040,17 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         source = None
         stack = None
         rest_args = []
+        # `duration=4` without a level is an application at the default
+        # one, so both keys are read here and not moved into the words.
+        named: Dict[str, str] = {}
         for a in args:
             k, eq, v = a.partition("=")
+            if eq and k.lower() in ("level", "duration"):
+                if k.lower() in named:
+                    return await refuse(ctx,
+                                        f"❌ `{k.lower()}=` is given twice.")
+                named[k.lower()] = v
+                continue
             if eq and k.lower() == "rounding":
                 if v not in RESIST_ROUNDINGS:
                     return await refuse(ctx,
@@ -36015,16 +36078,23 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         eid = _resolve_eid(m, args[1])
         name = args[2]
         level = duration = None
-        if len(args) >= 4:
+        for i, key in ((3, "level"), (4, "duration")):
+            word = args[i] if len(args) > i else None
+            if word is not None and key in named:
+                return await refuse(
+                    ctx, f"❌ `{key}` is given twice: as `{key}=` and as the "
+                         f"word `{word}`.")
+            word = named.get(key, word)
+            if word is None:
+                continue
             try:
-                level = int(args[3])
+                number = int(word)
             except ValueError:
-                return await refuse(ctx, "❌ level must be an integer.")
-        if len(args) >= 5:
-            try:
-                duration = int(args[4])
-            except ValueError:
-                return await refuse(ctx, "❌ duration must be an integer.")
+                return await refuse(ctx, f"❌ {key} must be an integer.")
+            if key == "level":
+                level = number
+            else:
+                duration = number
         # A negative level or duration used to be applied as given.
         for label, v in (("level", level), ("duration", duration)):
             if v is not None and v < 0:
