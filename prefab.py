@@ -1413,12 +1413,13 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
         victims, gone_corpses = replace_victims(m, mp, x, y, W, H)
         if (victims or gone_corpses) and not confirm:
             bits = []
+            unseen = m.unseen_names(victims, gone_corpses)
             if victims:
-                bits.append("units " + ", ".join(f"`{v}`" for v in victims)
+                bits.append("units " + m.view_names_text(victims, unseen)
                             + " (with their parts and riders)")
             if gone_corpses:
-                bits.append("the corpses of "
-                            + ", ".join(f"`{c}`" for c in gone_corpses))
+                bits.append("the corpses of " + m.view_names_text(
+                    gone_corpses, unseen))
             raise NeedsConfirm(
                 f"A replace stamp of `{name}` at ({x},{y}) clears its "
                 f"{W}x{H} rectangle first, deleting " + " and ".join(bits)
@@ -1492,7 +1493,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
                             blockers.append(occ)
     if blockers:
         raise VTTError(f"Prefab `{name}` can't be stamped at ({x},{y}): "
-                       + ", ".join(f"`{b}`" for b in blockers)
+                       + m.units_named_text(blockers)
                        + " stand(s) where its units go. Move them, stamp "
                          "elsewhere, or use `mode=replace`.")
     inner_units = sum(len(r.get("units") or []) for r, _n in plan)
@@ -1514,6 +1515,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
                 + " already exist. Choose another prefix, or rename or "
                   "remove them.")
 
+    unseen = m.unseen_names(victims)
     pre = m.to_dict(include_history=False)
     log: List[str] = []
     notes: List[str] = []
@@ -1571,7 +1573,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
         planning.__exit__(None, None, None)
     return {"units": roots, "all_units": all_units, "zones": new_zones,
             "renamed": renamed, "log": log, "notes": notes,
-            "removed": victims, "size": (W, H), "maps": made_maps}
+            "removed": victims, "unseen": unseen, "size": (W, H), "maps": made_maps}
 
 
 def assign_ids(units: List[Dict[str, Any]], idmap: Dict[str, str],

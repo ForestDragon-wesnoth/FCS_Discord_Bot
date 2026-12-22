@@ -2545,6 +2545,10 @@ _IMPL_NAME_RE = re.compile(
     r"(?:FormulaEngine\._namespace\.<locals>\.)?(?<![A-Za-z0-9_])"
     r"_([a-z][a-z0-9_]*)\(\)")
 
+# A wrapper without a name of its own.
+_IMPL_LAMBDA_RE = re.compile(
+    r"FormulaEngine\._namespace(?:\.<locals>\.[\w<>]+)+\(\)")
+
 
 def _runtime_msg(e: BaseException) -> str:
     """A Python exception's message as a formula author should read it: a
@@ -2552,6 +2556,7 @@ def _runtime_msg(e: BaseException) -> str:
     arguments`, not the private `FormulaEngine._namespace.<locals>.
     _slot_capacity()` it is implemented as."""
     msg = _IMPL_NAME_RE.sub(r"\1()", str(e))
+    msg = _IMPL_LAMBDA_RE.sub("the function", msg)
     if re.search(r"cannot convert float (infinity|NaN) to integer", msg):
         # 1e309 or float('nan') where a cell, a radius or a count goes.
         return ("a number is infinite or NaN where a whole number goes "
@@ -7467,19 +7472,21 @@ class FormulaEngine:
             "cells_in_line": _wrapping(_cells_in_line, lambda *a, **k: _line_call(a, k)),
             "cells_in_cone": _declared(_wrapping(_cells_in_cone, lambda *a, **k: _cone_call(lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(), **k2), "cells_in_cone", a, k)), _CONE_ARGS, ("caster", "los")),
             "cells_in_rect": _wrapping(_cells_in_rect, lambda *a, **k: _cells_in_rect(*a, limit=cell_limit, bounds=_grid(), cover_default=_cover_unit(), **k)),
-            "range": lambda *a: _charge(_range(*a, limit=size_limit),
-                                        "range"),
-            "each": lambda v: _charge(_each(v, limit=size_limit), "each"),
-            "parse_moves": lambda v: _charge(
-                _parse_moves(v, limit=size_limit), "parse_moves"),
+            "range": lambda *a, **k: _charge(_range(*a, limit=size_limit, **k),
+                                             "range"),
+            "each": lambda *a, **k: _charge(_each(*a, limit=size_limit, **k),
+                                            "each"),
+            "parse_moves": lambda *a, **k: _charge(
+                _parse_moves(*a, limit=size_limit, **k), "parse_moves"),
             # The list helpers build lists too (#205).
-            **{n: (lambda f, n: lambda *a: _charge(f(*a), n))(_ALLOWED_FUNCS[n], n)
+            **{n: (lambda f, n: lambda *a, **k: _charge(f(*a, **k), n))(
+                _ALLOWED_FUNCS[n], n)
                for n in ("take", "drop", "slice", "remove_at", "insert_at",
                          "reverse", "flatten", "zip", "cells_union",
                          "cells_minus", "cells_intersect", "items",
                          "roll_dice")},
-            "replace": lambda *a: _replace(*a, limit=size_limit),
-            "join": lambda *a: _join(*a, limit=size_limit),
+            "replace": lambda *a, **k: _replace(*a, limit=size_limit, **k),
+            "join": lambda *a, **k: _join(*a, limit=size_limit, **k),
             "str": lambda *a: (_text_of(a[0], size_limit) if len(a) == 1
                                else str(*a)),
             "fmt": lambda *a, **k: _fmt(*a, _limit=size_limit, **k),
@@ -10598,9 +10605,10 @@ class FormulaEngine:
             no-op (return 0). Empty path = clear ALL top-level vars,
             which the engine refuses on vital paths (initiative /
             team_var / hp_var) at the remove_var layer; those will
-            simply be skipped and not counted as removed. `eid` may be a
-            corpse or a store (#436, as var_move); a team's or map's
-            clamps stay."""
+            simply be skipped and not counted as removed, as are the vars
+            that hold a body together (a part's place, a snake's links).
+            `eid` may be a corpse or a store (#436, as var_move); a team's
+            or map's clamps stay."""
             if not isinstance(path, str):
                 raise FormulaError("var_clear(eid, path): path must be a string.")
             eid, e = _var_end(eid_t, "var_clear")
@@ -10623,7 +10631,9 @@ class FormulaEngine:
             # "you lost item X" event pattern). Iterate a snapshot of
             # keys so a passive that mutates vars during fire doesn't
             # invalidate the iterator.
-            children = list(cur.keys())
+            from logic import _ENGINE_STATE_VARS
+            children = [k for k in cur if path or _is_store(e)
+                        or k not in _ENGINE_STATE_VARS]
             removed = 0
             for k in children:
                 child_path = f"{path}.{k}" if path else k
@@ -15912,18 +15922,36 @@ class FormulaEngine:
                              for c in cells]
             return list(_active_rng().choice(pool)) if pool else None
 
-        def _random_cell(*args: Any, map: Any = None) -> Any:
+        def _area_words(args: tuple, zone: Any, corners: tuple) -> tuple:
+            """The area of random_cell / random_free_cell given by name
+            (zone=, x1=, y1=, x2=, y2=) as the positional words."""
+            if zone is not None:
+                return (zone,) + args
+            if any(c is not None for c in corners):
+                given = list(args)
+                return tuple(c if c is not None else
+                             (given.pop(0) if given else None)
+                             for c in corners) + tuple(given)
+            return args
+
+        def _random_cell(*args: Any, map: Any = None, zone: Any = None,
+                         x1: Any = None, y1: Any = None, x2: Any = None,
+                         y2: Any = None) -> Any:
             """random_cell(zone) / random_cell(x1, y1, x2, y2): a random cell
             of the zone or rectangle (clipped to the map) as [x, y], or None
             when it has no cell on the map. `map=` a map name, a list of
             them or 'all' picks across those maps (each eligible cell
             equally likely), as [x, y, map]. Uses the match RNG
             (random_seed, choose() replay)."""
+            args = _area_words(args, zone, (x1, y1, x2, y2))
             return _scatter("random_cell", args, map, lambda: sorted(
                 _area_cells("random_cell", args), key=lambda c: (c[1], c[0])))
 
         def _random_free_cell(*args: Any, fit: Any = "body",
-                              map: Any = None) -> Any:
+                              map: Any = None, eid: Any = None,
+                              zone: Any = None, x1: Any = None,
+                              y1: Any = None, x2: Any = None,
+                              y2: Any = None) -> Any:
             """random_free_cell(zone[, eid], fit='body') /
             random_free_cell(x1, y1, x2, y2[, eid], fit='body'): a random spot
             in the area where the unit could stand (its whole body on the map,
@@ -15936,8 +15964,11 @@ class FormulaEngine:
             them or 'all' picks across those maps (each spot equally
             likely), as [x, y, map]. Uses the match RNG."""
             e = None
+            args = _area_words(args, zone, (x1, y1, x2, y2))
             area_args = args
-            if len(args) in (2, 5):
+            if eid is not None:
+                _, e = _resolve_entity(eid, "random_free_cell")
+            elif len(args) in (2, 5):
                 area_args = args[:-1]
                 _, e = _resolve_entity(args[-1], "random_free_cell")
             if not isinstance(fit, str):

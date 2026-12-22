@@ -26,13 +26,15 @@ import logic
 import formula
 from vtt_commands import (registry, _usage_tokens, _split_top, _usage_tails,
                           _is_option_group, _is_variadic, _OPTION_WORD,
-                          _SUB_ALIASES, _query_pov, _pov_hides, _MAP_LAYERS,
+                          _SUB_ALIASES, _FLAG_WORDS, _query_pov,
+                          _TEMPLATE_EDIT_FIELDS, _pov_hides, _MAP_LAYERS,
                           _ENT_CORPSE_SUBS,
                           _view_pov)
 
 # Placeholder names whose words are free values (numbers, formulas, text,
 # new names): nothing to offer.
 _FREE_SLOTS = {
+    "half_angle", "new_pid", "dy_or_n",
     "x", "y", "x1", "y1", "x2", "y2", "n", "value", "formula", "body", "dice",
     "hp", "maxhp", "w", "h", "number", "delay", "delta", "level", "duration", "count",
     "r", "radius", "dx", "dy", "expansion", "params", "spec", "json", "text", "mask",
@@ -57,6 +59,7 @@ _FREE_SLOTS = {
 }
 # Placeholders that name a unit.
 _ENTITY_SLOTS = {
+    "attacker", "defender", "giver", "receiver",
     "eid", "id", "unit", "entity_id", "part_id", "rider", "vehicle", "parent",
     "a", "b", "id1", "id2", "src_id", "dest_id", "head", "seg_id", "target",
     "from", "to", "part",
@@ -69,8 +72,7 @@ _NEW_NAME = {("ent", "add", "id"), ("match", "new", "id"),
              ("part", "add", "name"), ("part", "segment", "name"),
              ("prefab", "save", "name"), ("prefab", "import", "name")}
 _DIRECTIONS = sorted(logic.ALLOWED_DIRECTIONS)
-_REGIONS = sorted(logic.Entity._PART_REGIONS) if hasattr(
-    logic.Entity, "_PART_REGIONS") else []
+_REGIONS = sorted(logic.Match._PART_REGIONS)
 # A runaway guard for the grammar walk (usage strings are small; this only
 # bounds a pathological one).
 _WALK_BUDGET = 20000
@@ -88,6 +90,10 @@ def _bare(word: str, in_group: bool) -> tuple:
     known placeholder name (`<eid | x y>`, `[name]`) is a slot."""
     if word.endswith("..."):
         return ("star", _bare(word[:-3], True))
+    if "|" in word and all(re.fullmatch(r"[A-Za-z_]\w*", w)
+                           for w in word.split("|")):
+        # `on|off` without brackets: either word.
+        return ("alt", [("lit", w.lower()) for w in word.split("|")])
     if in_group and (word in _FREE_SLOTS or word in _ENTITY_SLOTS
                      or word in _KIND_SLOTS
                      or not re.fullmatch(r"[A-Za-z_][\w:-]*", word)):
@@ -111,8 +117,15 @@ def _parse_seq(text: str, in_group: bool) -> tuple:
             continue
         if _is_option_group(tok) and re.match(r"\[?[A-Za-z_]", tok):
             body = tok[1:-1] if tok.startswith("[") else tok
-            keys = [w.split("=", 1)[0] for w in _usage_tokens(body) if "=" in w]
+            keys = [w.split("=", 1)[0].rsplit("|", 1)[-1]
+                    for w in _usage_tokens(body) if "=" in w]
             nodes.append(("keys", keys))
+            # `[spread|spread=<mode>]`: the bare flag beside the option.
+            nodes += [("opt", ("lit", f.lower())) for f in re.findall(
+                r"^\[(\w+)\|\w+=", tok)]
+            continue
+        if tok[0] == "[" and tok[1:-1] in _FLAG_WORDS:
+            nodes.append(("opt", ("lit", tok[1:-1])))      # `[confirm]`
             continue
         if tok[0] in "<[" and tok[-1] in ">]":
             inner = tok[1:-1].strip()
@@ -151,6 +164,13 @@ def _parse_seq(text: str, in_group: bool) -> tuple:
 # matched (an action like `promote`, a kind like `tiles`); no placeholder is
 # named this.
 _LAST_LIT = " lit"
+
+
+def _lead(node: tuple) -> tuple:
+    """The node a form starts with."""
+    while node[0] == "seq" and node[1]:
+        node = node[1][0]
+    return node
 
 
 class _Walk:
@@ -194,7 +214,15 @@ class _Walk:
                                lambda e, b2: go(e, idx + 1, b2))
             go(i, 0, binds)
         elif kind == "alt":
-            for s in node[1]:
+            forms = node[1]
+            if i < n:
+                # A typed literal (`!action list`, `layer list`) rules out
+                # the alternatives whose placeholder it would fill, as in
+                # the stray-word check.
+                led = [f for f in forms
+                       if _lead(f) == ("lit", self.words[i].lower())]
+                forms = led or forms
+            for s in forms:
                 self.visit(s, i, binds, k)
         elif kind == "opt":
             k(i, binds)
@@ -232,6 +260,11 @@ def _grammar(root: str) -> Optional[tuple]:
 def _match(mgr, ctx):
     mid = mgr.get_active_for_channel(getattr(ctx, "channel_key", None))
     return mgr.matches.get(mid) if mid else None
+
+
+def _acts_host(ctx, m) -> bool:
+    from vtt_commands import _acts_as_host
+    return _acts_as_host(ctx, m)
 
 
 def _entity_ids(mgr, ctx) -> List[str]:
@@ -418,6 +451,11 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     if (root, sub, slot) in _NEW_NAME or not re.fullmatch(
             r"[A-Za-z_][\w.,: -]*", slot):
         return []                      # a new name, or `=n` / `+n`
+    if root == "remind" and slot == "id":
+        # The secret ones are listed to a host in a channel without a view.
+        host = m is not None and _view(m, ctx) is None and _acts_host(ctx, m)
+        return [str(r.get("id")) for r in (m.reminders if m else [])
+                if host or not r.get("secret")]
     if (root in ("approve", "deny") and slot == "id") or slot == "request id":
         return sorted(m.pending_requests) if m is not None else []
     if slot == "capability":
@@ -460,7 +498,14 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     if slot in ("path", "var.path", "key", "stash_path", "dest_path",
                 "template_ref"):
         if root == "template" and slot == "path" and "name" in binds:
-            return _var_paths(_template_tree(mgr, binds.get("name")), word)
+            name = binds.get("name")
+            got = _var_paths(_template_tree(mgr, name), word)
+            if sub in ("set", "unset") and (
+                    (getattr(mgr, "templates", {}) or {}).get(name)
+                    or {}).get("kind") != "partial":
+                got = [p for p in got if p.split(".", 1)[0]
+                       in _TEMPLATE_EDIT_FIELDS]
+            return got
         # Under a team view, only what that view's reads show: its own
         # team's data (team_data_visibility), no match vars (a host's
         # read), the data of zones it can see.
@@ -537,6 +582,10 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return _entity_ids(mgr, ctx)
     if slot == "corpse_id":
         return _corpse_ids(mgr, ctx)
+    if slot == "prefix" and root == "prefab":
+        return sorted(getattr(mgr, "prefabs", {}) or {})
+    if slot == "template" and root == "tile":
+        return sorted(m.tile_templates) if m is not None else []
     if slot in ("template", "template_ref") or (
             root == "template" and slot in ("other", "prefix")):
         return _readable_template_names(mgr, ctx)
@@ -575,6 +624,11 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     if slot == "team":
         return _teams(mgr, ctx)
     if slot in ("when", "hook_name"):
+        of = root if root != "system" else sub
+        if of == "tile":
+            return sorted(logic.TILE_HOOK_NAMES)
+        if of == "zone":
+            return sorted(logic.ZONE_HOOK_NAMES) + ["event:"]
         names = sorted(logic.HOOK_NAMES) + ["event:"]
         if slot == "when" and "," in word:
             # A passive listing several hooks (#489): complete the word
@@ -760,7 +814,8 @@ _KIND_SLOTS = {"name", "template", "template_ref", "partial", "system", "map",
                "dest_match", "rule", "function", "team", "when", "hook_name", "dir",
                "region", "layers", "cmd", "command", "subcommand", "token",
                "slot", "corpse_id", "key", "path", "sub", "definition",
-               "prefab", "tag", "filter", "facing", "step", "folder"}
+               "prefab", "tag", "filter", "facing", "step", "folder",
+               "prefix"}
 
 
 # Placeholders _slot_names answers by an explicit case (beside the three
@@ -784,17 +839,28 @@ def _slot_drift() -> List[str]:
         elif node[0] in ("opt", "star"):
             slots_of(node[1], out)
     names: Set[str] = set()
+    bare: List[str] = []
     for root, meta in registry._help.items():
         tails = list(_usage_tails(meta.get("usage") or "", root))
         for sub in (meta.get("subs") or {}).values():
             tails += _usage_tails(sub.get("usage") or "", root)
         for t in tails:
             slots_of(_parse_seq(t, False), names)
+            if "|" in _usage_tokens(t):
+                # Alternatives outside brackets: the stray-word check would
+                # read each `|` as a word the command takes.
+                bare.append(f"`!{root} {t}`: `|` outside `<...>`")
+            bare.extend(
+                f"[{w}] of `!{root} {t[:40]}`"
+                for w in re.findall(r"\[([a-z_]\w*)\]", t)
+                if w not in _FLAG_WORDS and w not in _FREE_SLOTS
+                and w not in _ENTITY_SLOTS and w not in _KIND_SLOTS
+                and w not in _CASE_SLOTS)
     known = _FREE_SLOTS | _ENTITY_SLOTS | _KIND_SLOTS | _CASE_SLOTS
     # `=n`, `+n`, `key>=<value`, `sort:<var>`: values, not names
     # (_slot_names answers nothing for a placeholder that isn't a word).
     return sorted(n for n in names if n not in known
-                  and re.fullmatch(r"[A-Za-z_][\w.,: -]*", n))
+                  and re.fullmatch(r"[A-Za-z_][\w.,: -]*", n)) + bare
 
 
 _DRIFT = _slot_drift()
@@ -803,7 +869,8 @@ if _DRIFT:
         "completion.py: usage placeholder(s) " + ", ".join(_DRIFT)
         + " complete from no decided source: add each to _FREE_SLOTS "
           "(numbers, text, new names), _ENTITY_SLOTS, or a case in "
-          "_slot_names listed in _CASE_SLOTS.")
+          "_slot_names listed in _CASE_SLOTS (a bracketed literal flag to "
+          "vtt_commands._FLAG_WORDS).")
 
 
 # ---- the entry point -------------------------------------------------------
@@ -864,8 +931,7 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
                                                      "list"):
         # `full` (omniscient, or private vars too) is for hosts: a player
         # is refused it, so it isn't offered (L46).
-        from vtt_commands import _acts_as_host
-        if not _acts_as_host(ctx, m):
+        if not _acts_host(ctx, m):
             out.discard("full")
     if root == "map" and not args and m is not None:
         out |= set(_map_names(m, ctx))   # `!map <name>` renders that map

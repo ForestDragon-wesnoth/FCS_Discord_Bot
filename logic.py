@@ -9513,6 +9513,13 @@ def _coerce_vital_value(v: Any) -> Optional[int]:
     return None
 
 
+def brief_value(v: Any, limit: int = 80) -> str:
+    """A value as a refusal quotes it: its repr, cut (a unit snapshot or an
+    item written over a vital filled the reply with its whole dict)."""
+    t = repr(v)
+    return t if len(t) <= limit else t[:limit].rstrip() + " ..."
+
+
 def team_text(v: Any) -> Any:
     """A team var's value as the text the engine compares: a number or bool
     becomes text (`1`, `1.0` and "1" are one team; True is "true"), None and
@@ -10814,13 +10821,13 @@ def checked_unit_vars(vars_: Any, vitals: Iterable[str], where: str,
         coerced = _coerce_vital_value(out[k])
         if coerced is None:
             raise VTTError(f"{where}: vital var '{k}' must be a finite "
-                           f"whole number, got {out[k]!r}.")
+                           f"whole number, got {brief_value(out[k])}.")
         out[k] = coerced
     if team_var and team_var in out:
         t = team_text(out[team_var])
         if t is None:
             raise VTTError(f"{where}: team var '{team_var}' must be text or "
-                           f"a number, got {out[team_var]!r}.")
+                           f"a number, got {brief_value(out[team_var])}.")
         out[team_var] = t
     if tags_var:
         out = checked_tag_vars("", out, tags_var, where)
@@ -16129,8 +16136,8 @@ class Entity:
                 coerced = _coerce_vital_value(value)
                 if coerced is None:
                     raise VTTError(
-                        f"Vital var '{seg0}' must be a finite number, got {value!r} "
-                        f"on `{self.id}`.")
+                        f"Vital var '{seg0}' must be a finite number, got "
+                        f"{brief_value(value)} on `{self.id}`.")
                 value = coerced
             elif seg0 == self._team_var_name():
                 if "." in path:
@@ -16141,7 +16148,7 @@ class Entity:
                 if t is None:
                     raise VTTError(
                         f"Team var '{seg0}' must be text or a number, got "
-                        f"{value!r} on `{self.id}`.")
+                        f"{brief_value(value)} on `{self.id}`.")
                 value = t
         size_named = None
         if self._match is not None:
@@ -16206,6 +16213,8 @@ class Entity:
             bad = held_passive_write_problem(
                 path, value, self._match._effective_passive_sources(self),
                 self._match.formula_functions.keys())
+            if bad is None and path in PART_MODE_VARS and self.is_part:
+                bad = self._match.part_mode_problem(self, path, value)
             if bad:
                 raise VTTError(f"Writing '{path}' on `{self.id}`: {bad}")
             # #192: the system's var schemas.
@@ -16437,22 +16446,19 @@ class Entity:
                 if ev.key == init_var:
                     self._match._mark_turn_order_dirty(
                         f"`{self.id}`.{init_var}: "
-                        f"{ev.old_value!r} → {ev.new_value!r}"
-                    )
+                        f"{ev.old_value!r} → {ev.new_value!r}", self.id)
                     break
                 if ev.key == team_var:
                     self._match._mark_turn_order_dirty(
                         f"`{self.id}`.{team_var}: "
-                        f"{ev.old_value!r} → {ev.new_value!r}"
-                    )
+                        f"{ev.old_value!r} → {ev.new_value!r}", self.id)
                     break
                 tb = str(self._match.rules.get("turnorder_tiebreak_var", "")
                          or "")
                 if tb and (ev.key == tb or tb.startswith(ev.key + ".")):
                     self._match._mark_turn_order_dirty(
                         f"`{self.id}`.{ev.key}: "
-                        f"{ev.old_value!r} → {ev.new_value!r}"
-                    )
+                        f"{ev.old_value!r} → {ev.new_value!r}", self.id)
                     break
         # Drain accumulated warnings ONLY at top-level. Nested writes
         # (from passive formulas) accumulate warnings on the match but
@@ -16510,12 +16516,13 @@ class Entity:
             combined.extend(self._match.check_death(self.id))
         return combined
 
-    def remove_var(self, path: str, *, allow_protected: bool = False) -> List[str]:
+    def remove_var(self, path: str, *, allow_protected: bool = False,
+                   quiet: bool = False) -> List[str]:
         """Remove the var at `path`, firing on_var_removed (plus on_var_written).
 
         Returns log lines from any passives that fired. Raises NotFound if
-        the path doesn't exist. For removal that bypasses events entirely,
-        use remove_var_silent.
+        the path doesn't exist. `quiet` (remove_var_silent) fires no hooks
+        for the removed value.
 
         VITAL vars (the hp / max_hp / initiative var names) are PROTECTED here:
         removing one raises VTTError, since the engine assumes they always
@@ -16574,7 +16581,7 @@ class Entity:
         if self._match is not None:
             self._match.track_template_change(self, path, deleted=True)
             self._match._body_reshaped(self, path)
-        events = _diff_subtree(path, old, _MISSING)
+        events = [] if quiet else _diff_subtree(path, old, _MISSING)
         with _outside_derivation():
             log = self._fire_var_events(events)
         if self._match is not None and self.id in self._match.entities \
@@ -16588,7 +16595,7 @@ class Entity:
             grant_lines = []
         # Template hooks (W22): the partials' markers the deleted value held.
         route = TEMPLATE_ROUTE.get()
-        if (self._match is not None and route != TEMPLATE_QUIET
+        if (self._match is not None and route != TEMPLATE_QUIET and not quiet
                 and isinstance(old, dict) and self.id in self._match.entities):
             # The hooks' surfaced lines read after the grant's (L59).
             m = self._match       # a hook may take the unit out of it
@@ -16607,18 +16614,16 @@ class Entity:
             team_var = self._match.rules.get("team_var", "team")
             if path == init_var:
                 self._match._mark_turn_order_dirty(
-                    f"`{self.id}`.{init_var} removed (was {old!r})"
-                )
+                    f"`{self.id}`.{init_var} removed (was {old!r})", self.id)
             elif path == team_var:
                 self._match._mark_turn_order_dirty(
-                    f"`{self.id}`.{team_var} removed (was {old!r})"
-                )
+                    f"`{self.id}`.{team_var} removed (was {old!r})", self.id)
             else:
                 tb = str(self._match.rules.get("turnorder_tiebreak_var", "")
                          or "")
                 if tb and (path == tb or tb.startswith(path + ".")):
                     self._match._mark_turn_order_dirty(
-                        f"`{self.id}`.{path} removed (was {old!r})")
+                        f"`{self.id}`.{path} removed (was {old!r})", self.id)
         if is_top_level_write and self._match is not None and self._match._var_event_warnings:
             log.extend(self._match._var_event_warnings)
             self._match._var_event_warnings = []
@@ -16634,18 +16639,14 @@ class Entity:
             log.extend(self._match.check_death(self.id))
         return log
 
-    def remove_var_silent(self, path: str) -> None:
-        """Remove the var at `path` without firing any hooks. The escape
-        hatch for cleanup operations where cascading effects would be
-        unwanted. No log lines returned (none generated)."""
-        if self._match is not None:
-            private_scan_forget(self._match, self.id)
-            self._match._spatial.touch(self.id)
-        if not path:
-            raise VTTError("Variable path cannot be empty.")
-        if _path_resolve(self.vars, path) is _MISSING:
-            raise NotFound(f"Variable '{path}' not found on entity '{self.id}'.")
-        self._del_path(path)
+    def remove_var_silent(self, path: str) -> List[str]:
+        """Remove the var at `path` firing no var or template hook for it,
+        for cleanups whose cascading effects would be unwanted. Everything
+        else a removal does happens (remove_var): its refusals (vitals,
+        derived sizes, template markers, the home team), the record a
+        partial template keeps, auras and parts laid out again, sizes, held
+        grants, the turn order, the death check. Returns their lines."""
+        return self.remove_var(path, quiet=True)
 
     # ---- internal: raw path-walk helpers (no event firing) ----
     # These are called by write_var/remove_var AFTER the diff is computed.
@@ -16845,6 +16846,10 @@ _SEGMENT_LINK_VARS = ("__segment", "__follows", "__seg_path", "__seg_last")
 # unit's whole vars keeps them.
 _ENGINE_STATE_VARS = _SEGMENT_LINK_VARS + ("__part_located", "__part_region",
                                            "__part_destroyed", "__home_team")
+
+# The two of them that say how a body part sits on its body.
+PART_MODE_VARS = ("__part_located", "__part_region")
+
 
 def glyph_of(v: Any) -> Any:
     """A stored glyph as text: a digit 0-9 that `!ent set_var` / `!tile set`
@@ -22162,13 +22167,39 @@ class Match:
         """`a`, `b` for a refusal listing units, naming only those the
         running command's view sees and counting the rest (L140: a map
         edit opened to players named the hidden units in its way)."""
+        return self.view_names_text(ids, self.unseen_names(units=ids))
+
+    def unseen_names(self, units: Iterable[str] = (),
+                     corpses: Iterable[str] = (),
+                     zones: Iterable[str] = ()) -> Set[str]:
+        """The names among these the running command's view can't see. Taken
+        before an edit that removes them, since nothing tells afterwards."""
         pov = self.command_pov()
-        seen = [i for i in ids if pov is None or i not in self.entities
-                or self.entity_visible_to(i, pov)]
-        bits = [f"`{i}`" for i in seen]
-        hidden = len(ids) - len(seen)
+        if pov is None:
+            return set()
+        out = {i for i in units if i in self.entities
+               and not self.entity_visible_to(i, pov)}
+        for cid in corpses:
+            loc = self.find_corpse(cid)
+            if loc is not None and not self.corpse_visible_to(
+                    cid, loc[2], loc[0], loc[1], pov, loc[3]):
+                out.add(cid)
+        for name in zones:
+            mp = self.zone_map(name)
+            if mp is not None and not self.zone_visible_to(name, pov, mp):
+                out.add(name)
+        return out
+
+    @staticmethod
+    def view_names_text(names: Iterable[str], unseen: Set[str],
+                        noun: str = "unit") -> str:
+        """`a`, `b` naming what isn't in `unseen` (unseen_names) and counting
+        the rest."""
+        names = list(names)
+        bits = [f"`{n}`" for n in names if n not in unseen]
+        hidden = len(names) - len(bits)
         if hidden:
-            bits.append(f"{hidden} unit{'' if hidden == 1 else 's'} this "
+            bits.append(f"{hidden} {noun}{'' if hidden == 1 else 's'} this "
                         f"channel's view can't see")
         return ", ".join(bits)
 
@@ -23537,6 +23568,9 @@ class Match:
                                  for cx, cy in self.standing_cells(e)))
         log: List[str] = []
         killed: List[str] = []
+        unseen = self.unseen_names(cut, [
+            str(cid) for cid, c in mp.corpses.items()
+            if not in_new(_corpse_cell(c)[0] + ox, _corpse_cell(c)[1] + oy)])
         if cut:
             mode = str(self.rules.get("map_resize_shrink_mode", "block"))
             if mode != "kill":
@@ -23673,7 +23707,7 @@ class Match:
         self.restamp_all_anchors(mp)
         return ({"offset": (ox, oy), "anchor": key, "killed": killed,
                  "dropped_tiles": dropped_tiles,
-                 "dropped_corpses": dropped_corpses,
+                 "dropped_corpses": dropped_corpses, "unseen": unseen,
                  "clipped_zone_cells": clipped_cells}, log)
 
 
@@ -23721,21 +23755,22 @@ class Match:
         lost_zones = sorted(name for name, z in mp.zones.items()
                             if not z.get("anchor")
                             and any(c in added for c in z.get("cells", ())))
+        unseen = self.unseen_names(roots + cut, lost_corpses, lost_zones)
         if (roots or lost_tiles or lost_corpses or lost_zones) \
                 and not confirm:
             bits = []
             if roots:
-                bits.append("kills " + ", ".join(f"`{i}`" for i in roots)
+                bits.append("kills " + self.view_names_text(roots, unseen)
                             + " (map_void_occupied_mode kill)")
             if lost_tiles:
                 bits.append(f"drops the tile data of {len(lost_tiles)} "
                             f"cell(s)")
             if lost_corpses:
-                bits.append("drops the corpses of "
-                            + ", ".join(f"`{c}`" for c in lost_corpses))
+                bits.append("drops the corpses of " + self.view_names_text(
+                    lost_corpses, unseen))
             if lost_zones:
-                bits.append("cuts cells from zones "
-                            + ", ".join(f"`{z}`" for z in lost_zones))
+                bits.append("cuts cells from zones " + self.view_names_text(
+                    lost_zones, unseen, "zone"))
             raise NeedsConfirm(
                 f"Voiding {len(added)} cell(s) of map `{mp.name}` "
                 + ", ".join(bits)
@@ -23795,7 +23830,7 @@ class Match:
         self.corpses_gone(dropped_corpses)
         return ({"added": len(added), "removed": len(removed),
                  "killed": killed, "dropped_tiles": dropped_tiles,
-                 "dropped_corpses": dropped_corpses,
+                 "dropped_corpses": dropped_corpses, "unseen": unseen,
                  "clipped_zone_cells": clipped}, log)
 
     def void_blocks_sight(self, mp: "Map") -> bool:
@@ -24021,6 +24056,16 @@ class Match:
         body's cells (a move does the same through fire_entity_moved). A
         write to its `slots` re-seats its riders too (a seat's region)."""
         if path.split(".", 1)[0] == "slots" and e.id in self.entities:
+            self._restamp_riders_for(e.id)
+            return
+        if path in PART_MODE_VARS and e.is_part and e.id in self.entities:
+            # A part that lost its own cell goes back onto its body.
+            body = self.entities.get(e.part_of)
+            if body is not None and not e.is_located_part \
+                    and (e.x, e.y, e.map) != (body.x, body.y, body.map):
+                self._face_like_body(e)
+                self._restamp_parts_for(e.part_of)
+            self._restamp_anchors_for(e.id)
             self._restamp_riders_for(e.id)
             return
         if "." in path or path not in (
@@ -24933,6 +24978,23 @@ class Match:
         self._restamp_parts_for(p.part_of)        # snap anchor to the parent
         self._restamp_anchors_for(p.id)           # L88: its ring follows
         return p
+
+    def part_mode_problem(self, p: "Entity", path: str,
+                          value: Any) -> Optional[str]:
+        """Why body part `p`'s PART_MODE_VARS var can't be written to `value`
+        directly: a cell of its own takes a free one (`!part locate`), a
+        region is one of _PART_REGIONS."""
+        if path == "__part_located":
+            if value and not p.is_located_part:
+                return (f"`!part locate {p.id} <x> <y>` gives a part a cell "
+                        f"of its own.")
+            return None
+        if value in (None, "", False):
+            return None
+        if str(value).strip().lower() not in self._PART_REGIONS:
+            return (f"unknown region {brief_value(value)}. Use one of: "
+                    f"{', '.join(sorted(self._PART_REGIONS))}.")
+        return None
 
     @staticmethod
     def _region_match(region: str, fwd: float, rgt: float, eps: float) -> bool:
@@ -31118,12 +31180,14 @@ class Match:
                 return j
         return None
 
-    def _mark_turn_order_dirty(self, reason: str) -> None:
+    def _mark_turn_order_dirty(self, reason: str,
+                               eid: Optional[str] = None) -> None:
         """Called when a value change (turnorder_var, team_var, the
         tiebreak var, a turnorder_* rule) wants a re-sort. Under 'live'
         this re-sorts inline. Under 'deferred' mid-round it sets the dirty
         flag and queues a warning on _var_event_warnings so the GM sees
-        WHICH change is being held until round end.
+        WHICH change is being held until round end, tagged as a line about
+        unit `eid` (a view that can't see the unit drops it).
 
         Membership changes (spawn / remove / death / revive) call
         _rebuild_turn_order directly; under 'deferred' that places only
@@ -31144,8 +31208,9 @@ class Match:
             # mid-round may already have marked the order for the round
             # end, so "first change this round" can't pick the wording.
             self._var_event_warnings.append(
-                f"⏳ turn order change deferred ({reason}). "
-                f"New order takes effect at round end.")
+                (self.unit_tag(eid) if eid else "")
+                + f"⏳ turn order change deferred ({reason}). "
+                  f"New order takes effect at round end.")
             self._turn_order_dirty = True
             return
         # 'live': re-sort now (the turn advance passes over units that
@@ -42509,6 +42574,7 @@ class Match:
             if not self._var_event_warned and self.var_warn_verbosity() != "off":
                 self._var_event_warned = True
                 self._var_event_warnings.append(
+                    self.unit_tag(entity_id) +
                     f"⚠️ var-hook recursion limit ({limit}) reached on event "
                     f"`{ev.kind}` for `{entity_id}.{ev.key}`; suppressing "
                     f"further hook firing for this chain. Check for infinite "
@@ -42610,6 +42676,7 @@ class Match:
                     and self.var_warn_verbosity() != "off":
                 self._var_event_warned = True
                 self._var_event_warnings.append(
+                    self.unit_tag(eid) +
                     f"⚠️ var-hook recursion limit ({limit}) reached on "
                     f"`{hook}` for `{eid}.{path or '(root)'}`; suppressing "
                     f"further hook firing for this chain.")
@@ -42684,6 +42751,7 @@ class Match:
             if not self._var_event_warned and self.var_warn_verbosity() != "off":
                 self._var_event_warned = True
                 self._var_event_warnings.append(
+                    self.unit_tag(entity_id) +
                     f"⚠️ var-hook recursion limit ({limit}) reached on "
                     f"on_var_write_attempt for `{entity_id}.{path}`; "
                     f"suppressing further hook firing for this chain."

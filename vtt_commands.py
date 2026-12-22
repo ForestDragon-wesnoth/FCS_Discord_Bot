@@ -3908,14 +3908,36 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
                   "linekind", "schema")]
 
 
+def _names_form(name: str, word: str) -> bool:
+    """Whether `word` is a subcommand of `name` or a flag its root usage
+    names (`[full]`)."""
+    meta = registry._help.get(name) or {}
+    if registry._raw_args.get(name) or not meta:
+        return False
+    mgr = CURRENT_WORKSPACE.get()
+    if name == "map" and mgr is not None and any(
+            word == n.lower() for m in mgr.matches.values() for n in m.maps):
+        return True                  # `!map as=red cave` renders that map
+    return (word in (meta.get("subs") or {}) or (name, word) in _SUB_ALIASES
+            or (word in _FLAG_WORDS and any(
+                f"[{word}]" in _usage_tokens(t)
+                for t in _usage_tails(meta.get("usage") or "", name))))
+
+
 def _canonical_sub(name: str, args: List[str]) -> List[str]:
     """`args` with an alias subcommand word replaced by its canonical one
     (_SUB_ALIASES; #561: `!match delete` runs `!match remove`), and the
     alias words deeper in (_NESTED_ALIASES: `!map var del` runs `!map var
     unset`), so the handlers, the access tables and the usage strings
-    read one word."""
+    read one word. Options typed before the subcommand (or before a flag of
+    the root, `!list as=red full`) go behind it."""
     if not args:
         return args
+    if name != "find" and _OPTION_WORD.match(str(args[0])):
+        i = next((i for i, a in enumerate(args)
+                  if not _OPTION_WORD.match(str(a))), None)
+        if i is not None and _names_form(name, str(args[i]).lower()):
+            args = [args[i]] + list(args[:i]) + list(args[i + 1:])
     canon = _SUB_ALIASES.get((name, str(args[0]).lower()))
     if canon is not None:
         args = [canon] + list(args[1:])
@@ -4073,7 +4095,8 @@ _FLAG_WORDS = frozenset({
     "always", "compact", "confirm", "diff", "drop", "each", "expanded",
     "face", "force", "free", "full", "list", "los", "move", "once",
     "overwrite", "quiet", "reapply", "reset", "short", "strict", "trust",
-    "verbose", "dealt", "given", "side"})
+    "verbose", "dealt", "given", "side", "preview", "off", "cover",
+    "blocked", "i", "system", "templates", "prefabs", "server", "spread"})
 
 
 def _slot_keywords(registry: "CommandRegistry", name: str,
@@ -8870,7 +8893,7 @@ _BACKUP_ROWS = 25
 
 
 registry.annotate_sub("server", "backups",
-                      usage="!server backups [file] | restore <n>",
+                      usage="!server backups [[file] | restore <n>]",
                       desc="The dated copies of this server's critical files "
                            "(systems, workspace, system undo history, audit "
                            "log), taken each time one changes and kept for "
@@ -12214,7 +12237,7 @@ for _subs, _usage, _desc in (
          "A partial template's default var path, where a give without a "
          "path puts it (`ammo.frost`). No path shows it, `-` clears it. Its "
          "saver or an administrator."),
-        (("arg",), "!template arg <name> list | add <arg> [default=<value>] [type=<number|text|bool|unit|any>] [description=<text>] | remove <arg>",
+        (("arg",), "!template arg <name> <list | add <arg> [default=<value>] [type=<number|text|bool|unit|any>] [description=<text>] | remove <arg>>",
          "The args a partial template's give takes (`!template give <name> "
          "<unit> amount=4`), read by its on_give code as `args.<arg>`, or "
          "an entity template's spawn (`!template spawn <name> <x> <y> "
@@ -12771,8 +12794,8 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                  + (f"; zones {', '.join(f'`{z}`' for z in res['zones'])}"
                     if res["zones"] else "") + "."]
         if res["removed"]:
-            lines.append("Cleared first: " + ", ".join(
-                f"`{v}`" for v in res["removed"]) + ".")
+            lines.append("Cleared first: " + m.view_names_text(
+                res["removed"], res["unseen"]) + ".")
         if res["renamed"]:
             lines.append("Zone names taken here, so renamed: " + ", ".join(
                 f"`{a}` → `{b}`" for a, b in res["renamed"].items()) + ".")
@@ -19918,17 +19941,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if eid not in m.entities:
             raise NotFound(f"Entity '{eid}' not found.")
         key_path = args[2]
-        e = m.entities[eid]
-        top_key = key_path.split(".")[0]
-        protected = e.protected_var_names()
-        if top_key in protected:
-            hp_var, max_hp_var, init_var = e._vital_var_names()
-            raise VTTError(
-                f"Cannot delete '{key_path}': '{top_key}' is a vital variable "
-                f"for the current game system (protected vars: {hp_var}, {max_hp_var}, {init_var})."
-            )
-        e.remove_var_silent(key_path)
-        return await ctx.send(f"Deleted (silent) `{eid}` vars.{key_path}")
+        log = m.entities[eid].remove_var_silent(key_path)
+        return await ctx.send("\n".join(
+            [f"Deleted (silent) `{eid}` vars.{key_path}"] + log))
 
     # ---- !ent action <id> <name> [target] [k=v...] ----
     # Alias form for !action <id> <name> [...]. Routes through the
@@ -20617,7 +20632,7 @@ registry.annotate_sub(
     ),
 )
 
-@registry.command("turn", usage="!turn | !turn next | ...", desc="See/advance/set/etc. turns", snapshot=False)
+@registry.command("turn", usage="!turn | !turn next", desc="See/advance/set/etc. turns", snapshot=False)
 async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     m = active_match(mgr, ctx)
     if not args and m._team_turns():
@@ -20926,7 +20941,7 @@ def _grant_target(m: Match, word: str) -> Any:
 def _turn_grant(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
     """`!turn grant <id> [n] | list | clear [id]` (#224)."""
     if not rest:
-        raise VTTError("Usage: `!turn grant <id> [n] | list | clear [id]`.")
+        raise VTTError("Usage: `!turn grant <<id> [n] | list | clear [id]>`.")
     word = rest[0].lower()
     if word == "list":
         pov = _query_pov(ctx, m)
@@ -21178,7 +21193,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "turn", "grant",
-    usage="!turn grant <id> [n] | list | clear [id]",
+    usage="!turn grant <<id> [n] | list | clear [id]>",
     desc=("Extra turns: give unit <id> [n] (default 1) extra turns. They "
           "run right after the turn under way ends (before the first turn, "
           "after the first), queued in grant order, then play goes on "
@@ -23090,14 +23105,15 @@ def _shape_text(mp: "Map") -> str:
 def _void_summary(m: "Match", mp: "Map", res: Dict[str, Any]) -> List[str]:
     lines = []
     if res["killed"]:
-        lines.append("Killed " + ", ".join(f"`{i}`" for i in res["killed"])
+        lines.append("Killed " + m.view_names_text(res["killed"],
+                                                   res["unseen"])
                      + " (map_void_occupied_mode kill).")
     if res["dropped_tiles"]:
         lines.append(f"Dropped the tile data of {res['dropped_tiles']} "
                      f"cell(s).")
     if res["dropped_corpses"]:
-        lines.append("Dropped the corpses of " + ", ".join(
-            f"`{c}`" for c in res["dropped_corpses"]) + ".")
+        lines.append("Dropped the corpses of " + m.view_names_text(
+            res["dropped_corpses"], res["unseen"]) + ".")
     if res["clipped_zone_cells"]:
         lines.append(f"Cut {res['clipped_zone_cells']} zone cell(s).")
     return lines
@@ -23501,17 +23517,22 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         _check_tail(args, 3, (), "!map copy <name> <new_name>")
         if len(args) < 3:
             raise VTTError("Usage: `!map copy <name> <new_name>`.")
-        auras = sorted(z for z, d in m.get_map(args[1]).zones.items()
-                       if d.get("anchor"))
+        zones = m.get_map(args[1]).zones
+        auras = sorted(z for z, d in zones.items() if d.get("anchor"))
+        unseen = m.unseen_names(zones=list(zones))
         mp, renamed = m.copy_map(args[1], args[2])
         msg = (f"Copied map `{args[1]}` to `{mp.name}` ({mp.size_text()}): "
                f"terrain, zones and map vars; units and corpses stay behind.")
         if auras:
             msg += ("\nAuras stay with their units: "
-                    + ", ".join(f"`{z}`" for z in auras) + ".")
+                    + m.view_names_text(auras, unseen, "aura") + ".")
         if renamed:
             msg += "\nZones renamed (zone names are unique across the match): " \
-                + ", ".join(f"`{a}` → `{b}`" for a, b in renamed.items()) + "."
+                + ", ".join(f"`{a}` → `{b}`" for a, b in renamed.items()
+                            if a not in unseen) + "."
+            hidden = sum(1 for a in renamed if a in unseen)
+            if hidden:
+                msg += (f" ({hidden} more this channel's view can't see.)")
         return await ctx.send(msg)
     if sub == "attach":
         role = None
@@ -24056,12 +24077,13 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                f"(anchor {summary['anchor']}).")
         notes: List[str] = []
         if summary["killed"]:
-            notes.append("killed " + ", ".join(f"`{i}`" for i in summary["killed"]))
+            notes.append("killed " + m.view_names_text(summary["killed"],
+                                                       summary["unseen"]))
         if summary["dropped_tiles"]:
             notes.append(f"dropped {summary['dropped_tiles']} tile cell(s)")
         if summary.get("dropped_corpses"):
-            notes.append("the corpses of " + ", ".join(
-                f"`{c}`" for c in summary["dropped_corpses"])
+            notes.append("the corpses of " + m.view_names_text(
+                summary["dropped_corpses"], summary["unseen"])
                 + " were on the cut cells and are gone")
         if summary["clipped_zone_cells"]:
             notes.append(f"clipped {summary['clipped_zone_cells']} zone cell(s)")
@@ -24369,7 +24391,7 @@ def _corpse_maps(ctx: ReplyContext, m: "Match", spec: Optional[str]
 
 @registry.command(
     "corpse",
-    usage="!corpse list [map=<map>|all] | info <id> [short] | get <id> <path> | set_var <id> <path> <value> | unset_var <id> <path> | tp <id> <x> <y> [<map>] | var_move <id> <path> <dest_id> [<dest_path>] | revive <id> | remove <id> [<id> ...] | clear [map=<map>|all]",
+    usage="!corpse list [map=<map>|all] | !corpse info <id> [short] | !corpse get <id> <path> | !corpse set_var <id> <path> <value> | !corpse unset_var <id> <path> | !corpse tp <id> <x> <y> [<map>] | !corpse var_move <id> <path> <dest_id> [<dest_path>] | !corpse revive <id> | !corpse remove <id> [<id> ...] | !corpse clear [map=<map>|all]",
     desc=(
         "Shorthands for the commands that act on corpses (W18): each form "
         "runs the `!ent` or `!find` form it is named after, so its checks, "
@@ -27701,7 +27723,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 more = await _offer_further(
                     ctx, m, "turn", n,
                     f"Nothing has changed since "
-                    f"{_snap_turn_name(snap)}'s turn began "
+                    f"{_snap_turn_name(snap, ctx, m)}'s turn began "
                     f"(round {snap.round_at_snapshot}): `!undo turn {n}` "
                     f"lands where the board is now.")
                 if more is None:
@@ -27721,7 +27743,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     else f"round {snap.round_at_snapshot}")
             return await ctx.send(
                 f"Undid {n} turn(s). Now at start of "
-                f"{_snap_turn_name(snap)}'s turn ({when})."
+                f"{_snap_turn_name(snap, ctx, rm or m)}'s turn ({when})."
                 + _bindings_suffix(notes)
             )
 
@@ -27988,7 +28010,7 @@ async def _offer_further(ctx, m: Match, kind: str, n: int,
     except (VTTError, IndexError, KeyError):
         await ctx.send(nothing + " There is no earlier one to go back to.")
         return None
-    where = (f"{_snap_turn_name(snap)}'s turn (round "
+    where = (f"{_snap_turn_name(snap, ctx, m)}'s turn (round "
              f"{snap.round_at_snapshot})" if kind == "turn"
              else f"round {snap.round_at_snapshot}")
     question = f"{nothing} Undo to the start of {where} instead?"
@@ -28220,12 +28242,20 @@ _DIFF_SKIP_KEYS = frozenset({
 })
 
 
-def _snap_turn_name(snap: Snapshot) -> str:
+def _snap_turn_name(snap: Snapshot, ctx: ReplyContext, m: Match) -> str:
     """Whose turn a snapshot was taken in, for undo replies: the acting
     unit, else under team turns the side (its state's side_key), else
-    `no-active`."""
+    `no-active`. A unit the channel's view can't see reads as the
+    say_hidden_unit_name text."""
+    pov = _query_pov(ctx, m)
+    unseen = str(m.rules.get("say_hidden_unit_name", "someone"))
+
+    def shown(uid: str) -> bool:
+        return pov is None or _dice_roll_shown(m, pov, m.id, uid)
+
     if snap.active_entity_id:
-        return str(snap.active_entity_id)
+        uid = str(snap.active_entity_id)
+        return uid if shown(uid) else unseen
     try:
         st = snap.state or {}
         key = str(st.get("side_key") or "")
@@ -28235,8 +28265,11 @@ def _snap_turn_name(snap: Snapshot) -> str:
         key, group, units = "", False, []
     if group:
         # A group extra turn (#653) names its units, in unit mode too.
-        return "the group of " + ", ".join(f"`{u}`" for u in units)
+        return "the group of " + ", ".join(
+            f"`{u}`" if shown(u) else unseen for u in units)
     if key:
+        if units and not any(shown(u) for u in units):
+            return f"a side of {unseen}"
         return f"side {key[2:]}"
     return "no-active"
 
@@ -32291,7 +32324,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "tile", "place_area",
-    usage="!tile place_area <template> <x1> <y1> <x2> <y2> [key=value ...] | <template> <shape ...> [key=value ...] [map=<map>]",
+    usage="!tile place_area <template> <<x1> <y1> <x2> <y2> | <shape ...>> [key=value ...] [map=<map>]",
     desc=(
         "Bulk-fill the inclusive rectangle between (x1,y1) and (x2,y2) "
         "with placements of <template>, or a shape's cells (#594; `!help "
@@ -34134,7 +34167,7 @@ for _sub, _usage in (
         ("blockedby", "!status blockedby <name> <tokens ...>"),
         ("resist", "!status resist <eid> <name> [level] [duration=<n>] [rounding=<floor|ceil|round>]"),
         ("counter", "!status counter <eid> <name> <add|set> <value> [field]"),
-        ("dispel", "!status dispel <eid> <token> [max]"),
+        ("dispel", "!status dispel <eid> <token> [count]"),
         ("transfer", "!status transfer <from> <to> <name>"),
         ("sprite", "!status sprite <name> <key|clear> [opacity=<n>] [tint=<color>] [layer=<n>]"),
         ("list", "!status list"),
@@ -34327,7 +34360,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "status", "action",
-    usage="!status action <name> " + STATUS_ACTION_USAGE,
+    usage=f"!status action <name> <{STATUS_ACTION_USAGE}>",
     desc=("#412: actions the status grants. While a unit holds it they are "
           "the unit's actions (`!action ogre frenzy`), listed at "
           "`status:<name>.actions.<action>`, with `source` = the status "
@@ -34349,7 +34382,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "status", "passive",
-    usage="!status passive <name> " + HELD_PASSIVE_USAGE,
+    usage=f"!status passive <name> <{HELD_PASSIVE_USAGE}>",
     desc=("#411: passives the status holds. While a unit holds the status "
           "they fire as the unit's own (self = the bearer, globals / team / "
           "own / held by priority), with `passive_source` = "
@@ -35792,7 +35825,7 @@ def _status_view_text(m: Match, e: Entity, sname: str) -> str:
         "rule) AND the target's resistance/immunity. `force` is the same but "
         "IGNORES resistance/immunity (the level/increment lands regardless; "
         "cross-status blocks still apply). Raw per-entity instance editing "
-        "stays on `!ent status`. `dispel <eid> <token> [max]` removes statuses "
+        "stays on `!ent status`. `dispel <eid> <token> [count]` removes statuses "
         "matching a name / `tag:<x>` / CSV (no undispellable guard); "
         "`transfer <from> <to> <name>` moves a status to another entity, "
         "re-applying through the destination's resistance/stacking (a "
@@ -36075,7 +36108,7 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"`{eid}.{sname}.{field}` = {new}{tail}")
 
     if sub == "dispel":
-        # !status dispel <eid> <token> [max]  — remove statuses matching a
+        # !status dispel <eid> <token> [count]  — remove statuses matching a
         # name / tag:<x> / CSV token (no undispellable guard).
         if await return_help_if_not_enough_args(ctx, args, 3, "status", "dispel"):
             return
@@ -37062,7 +37095,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "add",
-    usage="!zone add <name> <x> <y> | <name> <shape ...> [map=<map>]",
+    usage="!zone add <name> <<x> <y> | <shape ...>> [map=<map>]",
     desc=(
         "Add a single cell to a zone, creating the zone if it doesn't "
         "exist yet. Off-grid coordinates are rejected. No-op (reported) "
@@ -37084,7 +37117,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "fill",
-    usage="!zone fill <name> <x1> <y1> <x2> <y2> | <name> <shape ...> [map=<map>]",
+    usage="!zone fill <name> <<x1> <y1> <x2> <y2> | <shape ...>> [map=<map>]",
     desc=(
         "Add every in-bounds cell of the rectangle spanned by the two "
         "corners (in any order) to a zone, creating it if needed, or a "
@@ -38698,6 +38731,9 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     ctx, "batch", sum(1 for p in parts[i + 1:] if p))
         return
     snap = _snapshot_all_matches(mgr)
+    server_before = mgr.server_state_text()
+    audit = _AUDIT_NOTES.get()
+    noted = len(audit or ())
     watch = _ErrorWatchCtx(ctx)
     for i, sub in enumerate(parts):
         token = _STRICT_BATCH.set(True)
@@ -38722,11 +38758,23 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if sink is not None:
                 sink.clear()
             skipped = len(parts) - i - 1
+            if audit is not None:
+                # A match the batch deleted is back.
+                audit[noted:] = [t for t in audit[noted:]
+                                 if not t.startswith("deleted match ")]
+            stay = []
+            if mgr.server_state_text() != server_before:
+                stay.append("changes to the systems (`!system undo` takes "
+                            "them back)")
+            if len(audit or ()) > noted:
+                stay.append(", ".join(audit[noted:][:5]))
             await ctx.send(
                 f"⏹ strict batch stopped at line {i + 1} (`{sub[0]}`): it "
                 f"failed, so the {i} line(s) before it were undone"
                 + (f" and {skipped} line(s) were not run." if skipped
-                   else "."))
+                   else ".")
+                + (f"\n⚠️ Server-wide changes stay: {'; '.join(stay)}."
+                   if stay else ""))
             return ASSERT_STOP if result == ASSERT_STOP else None
 
 
@@ -41673,6 +41721,11 @@ def _packet_kwargs(ctx: ReplyContext, m: Match, tail: List[str],
             opts["message"] = val
             continue
         key = key.lower()
+        if key in ("fragments", "origin", "radius") and eq \
+                and "quiet" in allowed:
+            raise VTTError(f"`{key}=` goes with `spread` (the amount divided "
+                           f"over the body's parts): `!ent damage <id> "
+                           f"<amount> spread {t}`.")
         if not eq or key not in allowed:
             raise VTTError(f"Unexpected `{t}`: options are "
                            + ", ".join(f"`{k}=`" if k != "quiet" else
@@ -45881,7 +45934,7 @@ for _root, _sub, _usage in (
         ("match", "win", "!match win <clear | <winner> [reason ...]>"),
         ("match", "outcome", "!match outcome"),
         ("tile", "line", "!tile line <x1> <y1> <x2> <y2> <path> <value> [map=<map>]"),
-        ("tile", "fill", "!tile fill <x1> <y1> <x2> <y2> <path> <value> | <shape ...> <path> <value> [map=<map>]"),
+        ("tile", "fill", "!tile fill <<x1> <y1> <x2> <y2> | <shape ...>> <path> <value> [map=<map>]"),
         ("zone", "anchor", "!zone anchor <name> <eid> [radius] [metric] "
          + _AURA_OPTIONS_USAGE),
         ("zone", "unanchor", "!zone unanchor <name>"),

@@ -1262,6 +1262,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "zone_distance": {"zone": "zone"}, "zone_exists": {"name": "zone"},
     "zone_face": {"name": "zone"}, "zone_facing": {"name": "zone"},
     "zone_fill": {"name": "zone"},
+    "random_cell": {"zone": "zone"}, "random_free_cell": {"zone": "zone"},
     "zone_get": {"name": "zone", "path": None},
     "zone_grant": {"name": "zone", "status": "status"},
     "zone_grants": {"name": "zone"},
@@ -1406,7 +1407,15 @@ _AMBIGUOUS_PARAMS = frozenset({
 # signatures): cmd(<command line>).
 _BUILTIN_ARGS: Dict[str, List[Optional[str]]] = {"cmd": ["command"]}
 
+# Built-ins reading `*args` whose first word can name something: the kind
+# of parameter `zone` it fills when at most that many words are given
+# (random_free_cell(zone, eid); four or more are a rectangle).
+_LEADING_ZONE: Dict[str, int] = {"random_cell": 1, "random_free_cell": 2}
+
 _SIGNATURES: Optional[Dict[str, List[str]]] = None
+# Built-in function -> how many of its signatures() names a call fills by
+# position (the rest take a keyword: they stand after `*args`).
+_POSITIONAL_COUNT: Dict[str, int] = {}
 
 
 def signatures() -> Dict[str, List[str]]:
@@ -1428,13 +1437,14 @@ def signatures() -> Dict[str, List[str]]:
         fn = _formula._ALLOWED_FUNCS.get(name) or ns.get(name)
         raw = inspect.unwrap(fn) if callable(fn) else fn
         try:
-            out[name] = [p.name for p in
-                         inspect.signature(raw).parameters.values()
-                         if not p.name.startswith("_")
-                         and p.kind not in (p.VAR_POSITIONAL,
-                                            p.VAR_KEYWORD)]
+            params = [p for p in inspect.signature(raw).parameters.values()
+                      if not p.name.startswith("_")
+                      and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
         except (TypeError, ValueError):
-            out[name] = []
+            params = []
+        out[name] = [p.name for p in params]
+        _POSITIONAL_COUNT[name] = sum(
+            1 for p in params if p.kind != p.KEYWORD_ONLY)
     _SIGNATURES = out
     return out
 
@@ -1876,8 +1886,10 @@ class _Analyzer:
             params = sigs[fname]
             pairs: List[Tuple[str, ast.AST]] = []
             for i, arg in enumerate(node.args):
-                if i < len(params):
+                if i < _POSITIONAL_COUNT.get(fname, len(params)):
                     pairs.append((params[i], arg))
+            if 1 <= len(node.args) <= _LEADING_ZONE.get(fname, 0):
+                pairs.append(("zone", node.args[0]))
             for kw in node.keywords:
                 if kw.arg is not None:
                     pairs.append((kw.arg, kw.value))
