@@ -3034,9 +3034,10 @@ fake channels, messages and interactions holding Discord's own limits, the
 scenario suite typed through it with random clicks, expired buttons, posts
 the channel refuses and overlapping messages, a map and a roster board on
 every match, each board on screen compared with a fresh render after every
-command and click. The last run: 31,992 commands, 1,290 clicks and 67,664
-board comparisons with 0 findings; the same run on the code before the
-fixes reports 510 (stale boards, boards of removed matches, 26 crashes).
+command and click. It is kept as `run_discord.py` (user call): two full runs
+of 32,059 commands, about 2,000 clicks and 80,000 board comparisons each
+give 0 findings; a fifth of the scenarios on the code before the fixes gives
+148 (stale boards, boards of removed matches, crashes).
 
 Fixed (adapter; no scenario can reach it):
   - **Boards stale after another channel's command:** a transfer into a
@@ -3056,7 +3057,12 @@ Fixed (adapter; no scenario can reach it):
     was held again.
   - **A "did you mean" pick** ran on whatever match the channel showed by
     then.
-  - **An answered private choice** opened a dead menu again.
+    - **An answered private choice** opened a dead menu again.
+  - **Double clicks** on a "did you mean" button or on Yes ran the command
+    twice (an undo went back twice as far); found once the kept script
+    pressed buttons twice.
+  - **A click that came too late** (Discord takes no answer after 3 s) used a
+    choice menu up, though the console says to click again.
   - **A menu outliving an idle unload** changed a copy of the server that was
     never saved.
 

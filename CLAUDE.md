@@ -232,7 +232,8 @@ code. How the harness works (`run_scenarios.py`, scenarios in
   sent past `refuse()` (`💥 Unmarked refusal`, #583) ALWAYS. Before any
   scenario runs, it refuses to start while the code holds a `.send(` of a
   ❌ literal (`unmarked_send_sites`).
-- **What it doesn't.** Anything else. A scenario "passes" with a `❌` reply
+- **What it doesn't.** Anything else (the Discord adapter has its own check,
+  below). A scenario "passes" with a `❌` reply
   that means the opposite of what it should, so new scenarios check their end
   state with `!assert` (see 597-608) and their reply wording with `??` / `?!`
   lines right after the command (see 633-645).
@@ -266,6 +267,25 @@ code. How the harness works (`run_scenarios.py`, scenarios in
 - **Isolation.** Each scenario gets its own temp data folder (real storage
   commits) and a temp saves folder; `!as restart` reloads everything from
   disk as a bot restart would.
+
+**The Discord adapter** has its own check: after a change to
+`discord_commands.py`, to a surface capability it implements (§3) or to
+what a board shows, run
+
+```bash
+python run_discord.py
+```
+
+It types every scenario into a fake Discord server through the real
+adapter and discord.py's own views (about a minute; needs `pip install
+discord.py`, connects to nothing): boards on every match compared with a
+fresh drawing after each command, random clicks (some too late, some
+double), buttons that run out, posts the channel refuses, commands from two
+channels at once. A finding comes back with `run_discord.py <number> --seed
+<seed>`; `--images` draws image boards (Pillow, slow). It checks no reply
+wording. `!as` lines and `?file` / `?pick` / `?choose` lines are played; a
+view (`!as view`) becomes the channel's binding. When a fix can't show in a
+scenario, make sure this script fails without it.
 
 ### Don't trust your own scenario expected-text
 
@@ -557,8 +577,9 @@ back, load the schema with `ToolSearch` before calling
 - **Surfaces:** `bot.py` + `discord_commands.py` (Discord: per-server
   routing, approval / resume buttons, auto-update boards, image posts),
   `cli.py` (REPL), `gui.py` (tkinter canvas over the scene model),
-  `run_scenarios.py` (the harness). All of them are live code that features
-  touch.
+    `run_scenarios.py` (the harness), `run_discord.py` (the scenarios through
+  the Discord adapter on a fake server, §2). All of them are live code that
+  features touch.
 - **Surface capabilities are optional ctx attributes**, read with
   `getattr`, so the engine stays surface-agnostic and the harness exercises
   the fallback: `supports_color`, `viewport_capable`, `message_limit`,
@@ -587,7 +608,10 @@ back, load the schema with `ToolSearch` before calling
   one's place (`_BoardView._is_board`). A click that changes state outside a command
   (a held command's Cancel) runs under `vtt_commands.holding_click_change`
   (the lock, the journal, the commit). A menu can outlive an idle unload,
-  so its click acts on `_live_mgr(mgr)`, the server's manager now.
+  so its click acts on `_live_mgr(mgr)`, the server's manager now. A
+  question's buttons take one answer (`_first_answer`; a choice menu's
+  `_claim`, which gives the menu back when the click came too late): a
+  double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
 - **`docs/audit_history.md`**: the narratives of audit passes 2-60 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
@@ -1384,13 +1408,8 @@ descriptions (pass numbers point at `docs/audit_history.md`):
 - **Library rewrite property** (60): random nested templates before and
   after a `templates=yes` rename; each expands to what it did, with the name
   or path moved.
-- **Fake Discord** (60): real discord.py unpacked in a scratch folder, with
-  fake channels, messages and interactions that hold Discord's limits (2000
-  characters, 25 options, 45-character labels, one answer per click); the
-  whole suite run through the adapter with random clicks, expired buttons,
-  refused posts and overlapping messages, and every board compared with a
-  fresh render after each command. Prove it on the code before a fix: it
-  must fail there.
+- **Fake Discord** (60): kept in the repo as `run_discord.py` (§2). Extend it
+  there when the adapter gains a button, a form or a kind of post.
 - **Model-based undo** (30): random mutations + `undo command N`, checking each
   lands on the state recorded N commands back, under several retention caps.
 - **Template round-trip fuzzers** (37): random writes / deletes / gives /

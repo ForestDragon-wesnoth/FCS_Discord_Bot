@@ -794,6 +794,19 @@ async def _ack_click(interaction, what: str) -> bool:
     return False
 
 
+async def _first_answer(view, interaction) -> bool:
+    """Whether this click is the first to answer a question's buttons. A
+    double click arrives as two clicks, both answered before the buttons
+    are disabled, and each used to run the command (an undo went back
+    twice)."""
+    if getattr(view, "_answered", False):
+        await _click_reply(interaction, "This was already answered.",
+                           ephemeral=True)
+        return False
+    view._answered = True
+    return True
+
+
 async def _click_reply(interaction, text: str, ephemeral: bool = False):
     """A reply to a click, after `_ack_click` answered it (a follow-up),
     or before (the response)."""
@@ -1129,7 +1142,8 @@ class _SuggestView(discord.ui.View):
         async def pick(interaction):
             if not await _ack_click(interaction, "suggestion"):
                 return
-            if not await self._mine(interaction):
+            if not await self._mine(interaction) \
+                    or not await _first_answer(self, interaction):
                 return
             await self._disable(interaction)
             await _run_as_click(interaction, self._mgr, self._mid,
@@ -1139,7 +1153,8 @@ class _SuggestView(discord.ui.View):
     async def _no(self, interaction):
         if not await _ack_click(interaction, "No"):
             return
-        if not await self._mine(interaction):
+        if not await self._mine(interaction) \
+                or not await _first_answer(self, interaction):
             return
         await _click_reply(interaction, "Left as it is.", ephemeral=True)
         await self._disable(interaction)
@@ -1271,10 +1286,12 @@ class _ChoiceView(discord.ui.View):
                            ephemeral=True)
         return False
 
-    async def _claim(self, interaction) -> bool:
-        """Take the menu's one answer for this click, before any await:
-        False (with a reply only the clicker sees) when it may not answer
-        or the choice was already made."""
+    async def _claim(self, interaction, what: str) -> bool:
+        """Take the menu's one answer for this click, before any await,
+        and answer the click (`_ack_click`): False (with a reply only the
+        clicker sees) when it may not answer or the choice was already
+        made, and when the click came too late, which leaves the menu
+        open (it used to be used up by a click that did nothing)."""
         if not self._may(interaction):
             await _click_reply(interaction, "❌ This choice is for the "
                                "person who used the action (or a host).",
@@ -1285,6 +1302,9 @@ class _ChoiceView(discord.ui.View):
                                ephemeral=True)
             return False
         self._answered = True
+        if not await _ack_click(interaction, what):
+            self._answered = False
+            return False
         return True
 
     async def _page_to(self, interaction, page: int) -> None:
@@ -1304,9 +1324,7 @@ class _ChoiceView(discord.ui.View):
         await self._page_to(interaction, self._page + 1)
 
     async def _picked(self, interaction):
-        if not await self._claim(interaction):
-            return
-        if not await _ack_click(interaction, "choice"):
+        if not await self._claim(interaction, "choice"):
             return
         vals = (interaction.data or {}).get("values") or []
         try:
@@ -1350,9 +1368,7 @@ class _ChoiceView(discord.ui.View):
                                        ephemeral=True)
                     return
                 # A form opened before another answer came in (L147).
-                if not await view._claim(inter):
-                    return
-                if not await _ack_click(inter, "number"):
+                if not await view._claim(inter, "number"):
                     return
                 await view._run(inter, str(n))
 
@@ -1371,9 +1387,7 @@ class _ChoiceView(discord.ui.View):
                             approval=self._approval)
 
     async def _cancel(self, interaction):
-        if not await self._claim(interaction):
-            return
-        if not await _ack_click(interaction, "Cancel"):
+        if not await self._claim(interaction, "Cancel"):
             return
         await _click_reply(interaction, "Choice cancelled.", ephemeral=True)
         await self._disable()
@@ -1496,7 +1510,8 @@ class _ConfirmView(discord.ui.View):
     async def yes(self, interaction, button):
         if not await _ack_click(interaction, "Yes"):
             return
-        if not await self._mine(interaction):
+        if not await self._mine(interaction) \
+                or not await _first_answer(self, interaction):
             return
         m = self._mgr.matches.get(self._mid)
         stale = (vtt_commands.undo_offer_stale(m, self._stamp)
@@ -1526,7 +1541,8 @@ class _ConfirmView(discord.ui.View):
     async def no(self, interaction, button):
         if not await _ack_click(interaction, "No"):
             return
-        if not await self._mine(interaction):
+        if not await self._mine(interaction) \
+                or not await _first_answer(self, interaction):
             return
         await _click_reply(interaction, "Left as it is.", ephemeral=True)
         await self._disable(interaction)
