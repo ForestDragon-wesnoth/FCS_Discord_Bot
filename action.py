@@ -1972,11 +1972,12 @@ def tick_cooldowns(match: "Match", unit_ids: List[str],
                     if user in holders:
                         act.holder = user
                         zone_acts.append((user, act))
-                    elif user is not None and not (
-                            user in match.entities
-                            and match.entities[user].is_alive):
-                        # L94: its user died or left; the action counts at
-                        # every turn's phase, as an action held by no one.
+                    elif user not in match.entities \
+                            or not match.entities[user].is_alive:
+                        # L94: its user died or left, or none is recorded (a
+                        # stamped zone, a cooldown a formula set); the action
+                        # counts at every turn's phase, as an action held by
+                        # no one.
                         act.holder = None
                         zone_acts.append(("", act))
     if any(u == "" for u, _a in zone_acts):

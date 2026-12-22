@@ -107,10 +107,10 @@ def _rig_ids(m: Match, d: Dict[str, Any]) -> Tuple[str, ...]:
 
 
 def _hidden_rider(m: Match, u: Entity) -> bool:
-    """Whether `u` rides inside its vehicle (a slot with no region): off
-    the ground, carried with its vehicle."""
+    """Whether `u` rides inside its vehicle (a slot with no region), or is
+    carried by a unit that does: off the ground, carried with it."""
     try:
-        return bool(u.mounted_on) and bool(u.is_hidden_rider)
+        return bool(u.is_hidden_rider)
     except Exception:  # noqa: BLE001 - a malformed seat reads as visible
         return False
 
@@ -314,6 +314,8 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
             if not cells and not anchor and not whole_map:
                 continue
             zd = Map._zone_to_dict(z)
+            # Its actions' cooldown stamps are this match's clock (L73).
+            logic.strip_cooldown_stamps(zd)
             zd["cells"] = [[x - xa, y - ya] for (x, y) in sorted(cells)]
             # An owner (#358) goes only with its unit, or its corpse (a
             # dead crew unit's zone kept naming it in every copy, while
@@ -631,23 +633,7 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
             elif lib == "status_definitions":
                 _check_status_definition(entry, name, ename)
             elif lib == "zone_definitions":
-                logic.check_zone_def_name(ename)
-                _check_grant_condition(
-                    entry, f"{who}: zone definition `{ename}`")
-                logic.check_sprite_effects(
-                    entry.get(logic.SPRITE_EFFECTS_KEY),
-                    f"{who}: zone definition `{ename}`: "
-                    f"`{logic.SPRITE_EFFECTS_KEY}`")
-                _check_zone_looks(entry, f"{who}: zone definition "
-                                         f"`{ename}`")
-                if isinstance(entry, dict) and entry.get(
-                        logic.ZONE_SHAPE_KEY) is not None:
-                    try:
-                        logic.checked_zone_shape(entry[logic.ZONE_SHAPE_KEY])
-                    except VTTError as ex:
-                        raise VTTError(f"{who}: zone definition `{ename}`: "
-                                       f"{ex}")
-                entries[ename] = logic.normalize_zone_def(entry)
+                entries[ename] = _check_zone_definition(entry, ename, who)
     return d
 
 
@@ -901,9 +887,28 @@ def _check_grant_condition(z: Dict[str, Any], who: str) -> None:
                        f"({ex.msg}).")
 
 
+def _check_zone_definition(entry: Dict[str, Any], ename: str,
+                           who: str) -> Dict[str, Any]:
+    """A carried zone definition (a prefab's, an imported system's) in its
+    stored shape, holding what `!zone def` would store."""
+    logic.check_zone_def_name(ename)
+    where = f"{who}: zone definition `{ename}`"
+    _check_grant_condition(entry, where)
+    logic.check_sprite_effects(entry.get(logic.SPRITE_EFFECTS_KEY),
+                               f"{where}: `{logic.SPRITE_EFFECTS_KEY}`")
+    _check_zone_looks(entry, where)
+    if entry.get(logic.ZONE_SHAPE_KEY) is not None:
+        try:
+            logic.checked_zone_shape(entry[logic.ZONE_SHAPE_KEY])
+        except VTTError as ex:
+            raise VTTError(f"{where}: {ex}")
+    return logic.normalize_zone_def(entry)
+
+
 def _check_zone_looks(z: Dict[str, Any], who: str) -> None:
-    """A carried zone's / definition's `looks` (#264) is a list `!zone
-    looks` would take, its conditions parsing as expressions."""
+    """A carried zone's, zone definition's or tile template's `looks`
+    (#264) is a list `!zone looks` would take, its conditions parsing as
+    expressions."""
     looks = z.get(logic.LOOKS_KEY)
     if looks is None:
         return
@@ -1004,6 +1009,7 @@ def _check_tile_template(entry: Dict[str, Any], name: str,
         raise VTTError(f"{who}: grant_condition must be text.")
     logic.check_sprite_effects(data.get(logic.SPRITE_EFFECTS_KEY),
                                f"{who}: `{logic.SPRITE_EFFECTS_KEY}`")
+    _check_zone_looks(data, who)
     try:
         data = logic._own_value(data)
         if logic.FACING_FIELD in data:
@@ -2027,6 +2033,16 @@ def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
                 z["owner"] = owner
             else:
                 z.pop("owner", None)
+        # Whoever a running cooldown of its actions counts for (#338): the
+        # stamped unit under its new id, nobody when it isn't here.
+        acts = z["data"].get("action_data")
+        for rec in (acts.values() if isinstance(acts, dict) else ()):
+            if isinstance(rec, dict) and rec.get("cooldown_user"):
+                user = idmap.get(rec["cooldown_user"])
+                if user in m.entities:
+                    rec["cooldown_user"] = user
+                else:
+                    rec.pop("cooldown_user")
         mp.zones[new] = z
         mp.zone_touch(new)
         if anchor:

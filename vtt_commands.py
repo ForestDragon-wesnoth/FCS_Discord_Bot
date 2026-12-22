@@ -2,7 +2,7 @@
 # vtt_commands.py
 from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
-from logic import STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, zone_draw_fields, zone_action_fields, checked_zone_shape, turn_zone_shape
+from logic import STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, UNIT_HISTORY_KEYS, drop_zone_held, zone_draw_fields, zone_action_fields, checked_zone_shape, turn_zone_shape
 from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    TEAM_LABEL_FIELD, TEAM_LABEL_MAX, TEAM_WRITE_FIELD,
                    TEAM_WRITE_MODES, STATUS_DEATH_FIELD, STATUS_DEATH_MODES,
@@ -2380,6 +2380,7 @@ async def _flush_formula_log(ctx: ReplyContext) -> None:
     if lines:
         await ctx.send(Lines("\n".join(lines)))
 
+
 async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> None:
     """Write what the command just changed to disk (storage.Storage.commit),
     once per top-level command, and show what the commit reports: autosaves
@@ -2584,14 +2585,6 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager,
             return
         auto = _side_auto_end_due(m)
     await _settle_extra_turns(ctx, m)
-
-
-async def _flush_formula_log(ctx: ReplyContext) -> None:
-    """Send the lines formulas surfaced so far in this command, so a turn
-    pass's header follows them."""
-    pending = _take_formula_log()
-    if pending:
-        await ctx.send(Lines("\n".join(pending)))
 
 
 def _side_auto_end_due(m: Optional[Match]) -> bool:
@@ -8904,7 +8897,7 @@ _RAW_LOOKS_TAIL = re.compile(
     r"^(\s*(?:def\s+|zone\s+)?looks\s[^\[`]*?)((?:```[a-zA-Z]*\s*)?\[.*\]"
     r"(?:\s*```)?)(\s*'?(?:\s+\S+=\S+)*\s*)$", re.DOTALL)
 _RAW_SHAPE_TAIL = re.compile(
-    r"^\s*shape[ \t]+(\S+)[ \t]*(.*?\S.*?)(?:[ \t]+(confirm))?[ \t]*$",
+    r"^\s*shape[ \t]+(\S+)(?=\s)[ \t]*(.*?\S.*?)(?:[ \t]+(confirm))?[ \t]*$",
     re.IGNORECASE | re.DOTALL)
 _RAW_NEW_SHAPE_TAIL = re.compile(r"^\s*new[ \t]+(\S+)[ \t]+shape=(.*)$",
                                  re.IGNORECASE | re.DOTALL)
@@ -19547,7 +19540,10 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                             # Strip / remap relational fields.
                             payload.pop("mounted_on", None)
                             payload.pop("mount_slot", None)
-                            payload.pop("actions_seen", None)   # a new unit
+                            for k in UNIT_HISTORY_KEYS:   # a new unit
+                                payload.pop(k, None)
+                            payload["status"] = drop_zone_held(
+                                payload.get("status"))
                             if oid == src_id:
                                 payload.pop("part_of", None)  # root clone is standalone
                             elif payload.get("part_of") in idmap:
@@ -20667,10 +20663,16 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # the units a `!find` selector picks (default: the turn order).
         # L117: bare unit ids roll those units (one outside the order
         # too); the other words are a `!find` selector.
+        # A player's selector reads through the channel's view (as a
+        # sweep's); the count names only units that view shows.
         named: List[str] = []
         words: List[str] = []
+        notes: List[str] = []
+        view = _query_pov(ctx, m)
+        pov = None if _acts_as_host(ctx, m) else view
         for t in args[1:]:
-            if (":" not in t and not any(op in t for op in "=<>!")
+            if (":" not in t and not t.startswith("@")
+                    and not any(op in t for op in "=<>!")
                     and t not in ("dead", "all", "count", "ids")):
                 eid = _resolve_eid(m, t)
                 if eid not in m.entities:
@@ -20683,19 +20685,27 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 ctx, m, [_parse_find_selector(t) for t in words])
             with _selector_view(m, predicates):
                 ids = [e.id for e in m.entities_in_turn_order()
-                       if _find_match_entity(m, e, predicates, None)]
+                       if not _pov_hides(m, pov, e.id)
+                       and _find_match_entity(m, e, predicates, pov)]
+            notes = _selector_notes(m, predicates, pov)
             ids = named + [i for i in ids if i not in named]
         elif named:
             ids = named
         else:
             ids = list(m.turn_order)
         if not ids:
-            return await ctx.send("No units match; nothing rolled.")
+            return await ctx.send("\n".join(
+                notes + ["No units match; nothing rolled."]))
+        shown = {i for i in ids if not _pov_hides(m, view, i)}
         done, log = m.roll_initiative(ids)
-        head = (f"🎲 Rolled initiative for {len(done)} unit(s)"
-                if len(done) == len(ids) else
-                f"🎲 Rolled initiative for {len(done)} of {len(ids)} unit(s)")
-        lines = [head + (":" if done else ".")]
+        n = sum(1 for eid, _o, _n in done if eid in shown)
+        head = (f"🎲 Rolled initiative for {n} unit(s)"
+                if n == len(shown) else
+                f"🎲 Rolled initiative for {n} of {len(shown)} unit(s)")
+        if done and not shown:
+            head = ("🎲 Rolled initiative, for no unit this channel's view "
+                    "can see")
+        lines = notes + [head + (":" if n else ".")]
         for eid, old, new in done:
             lines.extend(m.tag_lines(m.unit_tag(eid), [
                 f"- `{eid}`: {old!r} -> {new!r}"]))
@@ -32232,11 +32242,11 @@ async def zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 
 async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    m = active_match(mgr, ctx) if args else None
+    args, mapspec = _pop_map_opt(args)
     if not args:
         title, body = registry.help_for(["zone"])
         return await ctx.send(f"**{title}**\n{body}")
-    m = active_match(mgr, ctx)
-    args, mapspec = _pop_map_opt(args)
     sub = args[0].lower()
 
     def _new_zone_map(name: str) -> Optional["Map"]:
@@ -34853,6 +34863,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
     if sub in ("effect", "overlay_effect"):
         # #624: the sprite effects a status draws on its bearer (effect)
         # or on its overlay sprite (overlay_effect).
+        if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
+            return ""
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
@@ -34872,6 +34884,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
 
     if sub == "action":
         # #412: actions the status grants its bearer while held.
+        if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
+            return ""
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
@@ -34932,6 +34946,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
     if sub == "action_tags":
         # #412: tags reaching every action the status grants (its
         # `action_tags`, as a container's).
+        if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
+            return ""
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
@@ -34949,6 +34965,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
 
     if sub == "passive":
         # #411: passives the status holds, firing as its bearer's own.
+        if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
+            return ""
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
@@ -42562,7 +42580,7 @@ def _check_imported_libraries(sname: str, d: Dict[str, Any]) -> None:
     allow it). Raises VTTError naming the entry; changes nothing."""
     import damage as _damage
     from prefab import (_check_tile_template, _check_formula_function,
-                        _check_status_definition, _check_grant_condition)
+                        _check_status_definition, _check_zone_definition)
     own = f"System `{sname}`"
 
     def lib(kind: str) -> Dict[str, Any]:
@@ -42588,9 +42606,8 @@ def _check_imported_libraries(sname: str, d: Dict[str, Any]) -> None:
         if not isinstance(entry, dict):
             raise VTTError(f"{own}: zone definition `{zname}` isn't an "
                            f"object.")
-        check_zone_def_name(zname)
-        _check_grant_condition(entry, f"{own}: zone definition `{zname}`")
-        lib("zone_definitions")[zname] = normalize_zone_def(entry)
+        lib("zone_definitions")[zname] = _check_zone_definition(
+            entry, zname, own)
     # A macro, alias or table is its text, or a {body, description}
     # record (#273).
     def entry_text(kind: str, what: str, name: str, v: Any) -> str:
@@ -44199,9 +44216,69 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
         if limit_m is not None else 50
     text = _fi_rename_report(what, old, new, plan, limit, tpl_done,
                              tpl_listed, data, tail)
+    held = _library_data_naming(ctx, mgr, kind, old)
+    if held:
+        log.append(f"⚠️ Server templates / prefabs whose saved data names "
+                   f"`{old}`, left as saved (what they make brings the old "
+                   f"name; re-save them after the rename):")
+        log += _fi_capped([f"- {h}" for h in held], limit)
     if log:
         text = "\n".join([text] + log) if text else "\n".join(log)
     return text
+
+
+# What a saved template's or prefab's data names a thing with, per kind of
+# rename: (keys whose dict is keyed by the name, keys holding comma lists
+# of names, keys holding the name itself, the prefab library that would
+# carry its own definition of it).
+_DATA_NAME_KEYS = {
+    "status": (("status", "status_resist", "grants"),
+               ("status_immune", "__status_immune", "__status_redirect",
+                "removes", "blocked_by", "suspended_by"), (),
+               "status_definitions"),
+    "zone_def": ((), (), ("def", "definition", "expires_into"),
+                 "zone_definitions"),
+    "tile_template": ((), (), ("_template", "expires_into"),
+                      "tile_templates"),
+}
+
+
+def _library_data_naming(ctx: ReplyContext, mgr: MatchManager, kind: str,
+                         name: str) -> List[str]:
+    """The templates and prefabs whose saved data (statuses, grants,
+    immunities, zones, tiles) names `name`, which a rename of it leaves
+    as saved. A prefab carrying its own definition of it is complete and
+    isn't listed."""
+    spec = _DATA_NAME_KEYS.get(kind)
+    if spec is None:
+        return []
+    keyed, listed, single, lib = spec
+
+    def names(node: Any) -> bool:
+        if isinstance(node, list):
+            return any(names(x) for x in node)
+        if not isinstance(node, dict):
+            return False
+        for k, v in node.items():
+            if k in keyed and isinstance(v, dict) and name in v:
+                return True
+            if k in listed and isinstance(v, (str, list)) and name in [
+                    str(t).strip()
+                    for t in (v if isinstance(v, list) else v.split(","))]:
+                return True
+            if k in single and v == name:
+                return True
+            if isinstance(v, (dict, list)) and names(v):
+                return True
+        return False
+    out = [f"template `{n}`" for n, tpl in sorted(mgr.templates.items())
+           if isinstance(tpl, dict) and not _template_hidden(ctx, mgr, tpl)
+           and names(tpl)]
+    out += [f"prefab `{n}`" for n, pf in sorted(mgr.prefabs.items())
+            if isinstance(pf, dict)
+            and name not in ((pf.get("definitions") or {}).get(lib) or {})
+            and names(pf)]
+    return out
 
 
 def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],

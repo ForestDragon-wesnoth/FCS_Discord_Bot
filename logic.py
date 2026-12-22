@@ -13690,6 +13690,15 @@ def check_zone_grant(status: Any, entry: Any) -> Dict[str, Any]:
     return out
 
 
+def drop_zone_held(status: Any) -> Any:
+    """A unit dict's `status` without the statuses a zone, tile or item
+    holds: a clone gets its own where it stands and for what it carries."""
+    if not isinstance(status, dict):
+        return status
+    return {k: v for k, v in status.items()
+            if not (isinstance(v, dict) and ZONE_GRANT_KEY in v)}
+
+
 def without_zone_grants(status: Any) -> Any:
     """A unit dict's `status` without the statuses a zone holds (a lingering
     one stays: it is the unit's own now). Library saves and snapshots leave
@@ -15089,22 +15098,36 @@ class Entity:
         hidden from the map, off the ground (no occupancy), and excluded
         from spatial targeting (the part-glued skip surface). A rider in a
         slot WITH a region (is_visible_rider) renders/targets at that
-        footprint cell instead."""
-        if not self.is_mounted:
-            return False
-        sd = self._match.slot_def(self.mounted_on, self.mount_slot)
-        return not (isinstance(sd, dict) and str(sd.get("region", "")).strip())
+        footprint cell instead. Whatever such a rider carries is inside
+        with it: its glued and region parts, and a unit seated on it,
+        however its seat reads (a passenger's arm and the imp on their
+        shoulder were drawn on the van and targeted). A located part keeps
+        its own cell outside."""
+        e: Optional["Entity"] = self
+        seen: Set[str] = set()
+        while e is not None and e.id not in seen:
+            seen.add(e.id)
+            if e.is_mounted:
+                sd = e._match.slot_def(e.mounted_on, e.mount_slot)
+                if not (isinstance(sd, dict)
+                        and str(sd.get("region", "")).strip()):
+                    return True
+                e = e._match.entities.get(e.mounted_on)
+            elif e.part_of and e._match is not None \
+                    and not e.is_located_part:
+                e = e._match.entities.get(e.part_of)
+            else:
+                return False
+        return False
 
     @property
     def is_visible_rider(self) -> bool:
         """A rider whose slot declares a `region` — shown and targetable at
         that facing-relative footprint cell of the vehicle (a gunner on top,
         a rider in the saddle), but still carried by the vehicle and not
-        blocking the ground."""
-        if not self.is_mounted:
-            return False
-        sd = self._match.slot_def(self.mounted_on, self.mount_slot)
-        return bool(isinstance(sd, dict) and str(sd.get("region", "")).strip())
+        blocking the ground. Not when what it rides is itself hidden
+        inside something."""
+        return self.is_mounted and not self.is_hidden_rider
 
     @property
     def is_cell_stackable(self) -> bool:
@@ -23171,7 +23194,7 @@ class Match:
         cut = sorted(e.id for e in self.entities.values()
                      if e.map == mp.name
                      and not all(in_new(cx + ox, cy + oy)
-                                 for cx, cy in self.entity_cells(e)))
+                                 for cx, cy in self.standing_cells(e)))
         log: List[str] = []
         killed: List[str] = []
         if cut:
@@ -23211,7 +23234,7 @@ class Match:
                 cut = sorted(e.id for e in self.entities.values()
                              if e.map == mp.name
                              and not all(in_new(cx + ox, cy + oy)
-                                         for cx, cy in self.entity_cells(e)))
+                                         for cx, cy in self.standing_cells(e)))
 
         # Shift survivors — each is in-bounds by construction (the off-grid
         # ones were just killed or we'd have raised).
@@ -23341,7 +23364,7 @@ class Match:
         def cut_ids() -> List[str]:
             return sorted(e.id for e in self.entities.values()
                           if e.map == mp.name
-                          and any(c in added for c in self.entity_cells(e)))
+                          and any(c in added for c in self.standing_cells(e)))
 
         cut = cut_ids()
         mode = str(self.rules.get("map_void_occupied_mode", "refuse"))
@@ -27051,6 +27074,7 @@ class Match:
         if any(r.get("unit") == eid for r in self.reaction_log):
             self.reaction_log = [r for r in self.reaction_log
                                  if r.get("unit") != eid]
+        self.own_turn_at.pop(eid, None)
         self.forget_unit_focus(eid)
 
     def _forget_stale_owner(self, eid: str) -> None:
@@ -29084,6 +29108,13 @@ class Match:
         w, h = self.entity_footprint(e)
         return [(ax + dx, ay + dy) for dy in range(h) for dx in range(w)]
 
+    def standing_cells(self, e: "Entity") -> List[Tuple[int, int]]:
+        """The cells `e` needs to exist (a resize, a void edit): its body's,
+        none for a rider hidden inside its vehicle, which is off the ground
+        and goes where the vehicle goes (L152's rule: at its own size it
+        reached past the map from a vehicle at the edge)."""
+        return [] if e.is_hidden_rider else self.entity_cells(e)
+
     def entity_occupies(self, e: "Entity", x: int, y: int) -> bool:
         """True iff (x, y) lies within `e`'s footprint at its current
         anchor — the membership test behind cell_occupant. A region part
@@ -29970,6 +30001,15 @@ class Match:
         pointer kept on the right unit; `turn_vacated` when it held the
         turn), its queued extra turns dropped and an extra turn under way
         ended. A removal and a destroyed body part (T10) call it."""
+        # A unit added later under the id starts neither done nor skipped
+        # (L153), whatever kind of turn the mark was made in.
+        if eid in self.side_done:
+            self.side_done = [u for u in self.side_done if u != eid]
+        if self.suspended_side:
+            for k in ("done", "skipped"):
+                if eid in (self.suspended_side.get(k) or []):
+                    self.suspended_side[k] = [
+                        u for u in self.suspended_side[k] if u != eid]
         if eid in self.turn_order and self._team_turns():
             # Team turns: the side's turn goes on without the unit; a side
             # left with nobody ends its turn by itself (end_turn()).
@@ -29985,8 +30025,6 @@ class Match:
             if eid in self.side_units:
                 self.side_units = [u for u in self.side_units if u != eid]
                 self.side_skipped = [u for u in self.side_skipped if u != eid]
-                # L153: a unit added later under the id starts not done.
-                self.side_done = [u for u in self.side_done if u != eid]
                 if not self.side_units and self.side_key \
                         and self.extra_turn is None:
                     self.end_turn_pending = True
@@ -30019,7 +30057,6 @@ class Match:
             # by itself once nobody of it is left.
             self.side_units = [u for u in self.side_units if u != eid]
             self.side_skipped = [u for u in self.side_skipped if u != eid]
-            self.side_done = [u for u in self.side_done if u != eid]
             if not self.side_units:
                 self.end_turn_pending = True
         # Extra turns (#224): a gone unit's queued extra turns go with it,
@@ -41060,16 +41097,23 @@ class Match:
                                               copy.deepcopy(new))
                 continue
             stacked.append(n)
-            lv = inst.get("level")
-            du = inst.get("duration")
+            # Each layer the form's status holds arrives as its own
+            # application, as in a transfer (as one lump, level 3 for 2
+            # turns and level 1 for 5 came as level 3 for 5).
+            _kind, layers = stored_status_layers(inst)
+            apps = layers if layers is not None else [
+                [inst.get("level"), inst.get("duration")]]
             try:
-                log += self.apply_status(
-                    u.id, n,
-                    lv if isinstance(lv, (int, float))
-                    and not isinstance(lv, bool) else None,
-                    du if isinstance(du, (int, float))
-                    and not isinstance(du, bool) else None,
-                    force=True)
+                for lv, du in apps:
+                    if u.id not in self.entities:
+                        break
+                    log += self.apply_status(
+                        u.id, n,
+                        lv if isinstance(lv, (int, float))
+                        and not isinstance(lv, bool) else None,
+                        du if isinstance(du, (int, float))
+                        and not isinstance(du, bool) else None,
+                        force=True)
             except VTTError as ex:
                 log.append(f"⚠️ `{u.id}`'s new form's `{n}` didn't stack: "
                            f"{ex}")
@@ -44948,6 +44992,7 @@ class Match:
         if bool(self.rules.get("part_custom_glyph_priority", True)) and "entities" not in hidden:
             for e in self.entities.values():
                 if not e.is_region_part or e.map != mp.name \
+                        or e.is_hidden_rider \
                         or not self.entity_has_custom_glyph(e):
                     continue
                 if not self.entity_visible_to(e.id, pov_team):
@@ -45113,7 +45158,7 @@ class Match:
             seen.add(e.id)
             if e.is_mounted and not e.is_visible_rider:
                 nxt = self.entities.get(e.mounted_on or "")
-            elif e.is_glued_part or (
+            elif e.is_glued_part or e.is_hidden_rider or (
                     e.is_region_part and not self.entity_has_custom_glyph(e)):
                 nxt = self.entities.get(e.part_of or "")
             else:
@@ -45533,7 +45578,8 @@ class Match:
             # Region parts with a custom sprite/glyph, over their parent.
             if bool(self.rules.get("part_custom_glyph_priority", True)):
                 for e in self.entities.values():
-                    if not e.is_region_part or e.map != mp.name:
+                    if not e.is_region_part or e.map != mp.name \
+                            or e.is_hidden_rider:
                         continue
                     if not (self.entity_has_custom_sprite(e)
                             or self.entity_has_custom_glyph(e)):
@@ -49093,9 +49139,11 @@ class MatchManager:
         into `dest`, anchored at (tx, ty) of its map `dmap`."""
         for oid in order:
             oe = src.entities[oid]
-            # A unit arriving in another match has used nothing there.
-            ne = Entity.from_dict(dict(oe.to_dict(), id=idmap[oid],
-                                       actions_seen={}))
+            # A unit arriving in another match has used nothing there, and
+            # its passives and the traps it met keep nothing of it there.
+            ne = Entity.from_dict(dict(
+                {k: v for k, v in oe.to_dict().items()
+                 if k not in UNIT_HISTORY_KEYS}, id=idmap[oid]))
             # Its cooldowns' "used this turn" stamps were the old match's
             # clock (L73).
             strip_cooldown_stamps(ne.vars)
@@ -49138,6 +49186,14 @@ class MatchManager:
                 px, py = tx + (oe.x - e.x), ty + (oe.y - e.y)
             _, slog = ne.spawn(dest, px, py, map_name=dmap)
             log.extend(slog)
+            # It faces as it did (a spawn turns it the
+            # spawn_face_toward_center way), its region parts and seats
+            # with it, as a clone, a revive and a stamp keep theirs.
+            if dest.entities.get(ne.id) is ne and ne.facing != oe.facing:
+                try:
+                    dest.set_entity_facing(ne, oe.facing)
+                except VTTError as ex:
+                    log.append(f"⚠️ `{ne.id}` keeps facing {ne.facing}: {ex}")
             if oid == e.id and (ne.x, ne.y) != (px, py):
                 # spawn_block_mode nearest moved it (#556): its located
                 # parts and trail follow where it landed.

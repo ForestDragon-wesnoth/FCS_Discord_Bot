@@ -519,14 +519,22 @@ def _code_only(src: str) -> str:
 
 def _known_unit(name: str, match: Any = None) -> bool:
     """`name` is the id of a unit (or a corpse) of `match`, else of any
-    match of the command's server."""
+    match of the command's server. One the running command's view can't
+    see isn't one (the hint would confirm it is there)."""
     matches = [match] if match is not None else []
     if not matches:
         mgr = CURRENT_WORKSPACE.get()
         matches = list(getattr(mgr, "matches", {}).values()) if mgr else []
     for m in matches:
         try:
-            if name in m.entities or m.find_corpse(name) is not None:
+            pov = m.command_pov()
+            e = m.entities.get(name)
+            if e is not None and (pov is None or m.own_team_unit(e, pov)
+                                  or m.entity_visible_to(name, pov)):
+                return True
+            c = m.find_corpse(name) if e is None else None
+            if c is not None and (pov is None or m.corpse_visible_to(
+                    name, c[2], c[0], c[1], pov, c[3])):
                 return True
         except Exception:
             continue
@@ -1262,7 +1270,7 @@ def _roll_odds(spec: Any, op: Any, n: Any, percent: Any = False) -> float:
     code as `!roll odds`), drawing nothing from the RNG; exploding dice give
     a near-exact figure. `chance(100 * roll_odds('2d6', '>=', 8))` rolls
     with those odds."""
-    if op not in _ODDS_TESTS:
+    if not isinstance(op, str) or op not in _ODDS_TESTS:
         raise FormulaError(
             f"roll_odds(spec, op, n): op is one of >= <= > < = == !=, got "
             f"{_echo(op)!r}.")

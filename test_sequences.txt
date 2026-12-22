@@ -62513,3 +62513,284 @@ Expected: a zone's move_block, a status's suspended_while, a unit's
 __done_condition, an action's cooldown expression and a `when:` line kind
 (an aura's, the line_kinds rule's) are GM formulas too: a player reads
 them as `(hidden)` wherever they show, a host in full.
+
+SCENARIO 1559 — A clone and a copy start without history or zone-held statuses, and a transfer keeps facing (pass 59)
+---------------------------------------------------------------------------------------------------------------------
+
+!match new ch59 Clones 12 10
+!match use ch59
+!status def burn
+!zone def new lava
+!zone def grant lava burn level=2
+!zone place lava 3 3 name=pool
+!zone cell add pool 4 3
+!zone cell add pool 3 4
+!zone cell add pool 4 4
+!ent add ogre Ogre 30 3 3 5 footprint_w=2 footprint_h=2
+!passive add ogre count on_turn_start "this_passive_unit.n = get(this_passive_unit, 'n', 0) + 1"
+!ent face ogre left
+!ent status ogre set calm level 1
+!turn next
+!assert "status_level('ogre', 'burn') == 2 and passive_get('ogre', 'count', 'n', 0, unit='ogre') == 1"
+!ent clone ogre twin 8 6
+!assert "status_level('twin', 'burn') == 0 and status_level('twin', 'calm') == 1"
+!assert "passive_get('twin', 'count', 'n', 0, unit='twin') == 0 and facing_of('twin') == 'left'"
+!match new ch59b Other 12 10
+!match use ch59
+!ent copy ogre ch59b 2 5
+!ent transfer twin ch59b 8 5
+!match use ch59b
+!assert "facing_of('ogre') == 'left' and facing_of('twin') == 'left'"
+!assert "status_level('ogre', 'burn') == 0 and passive_get('ogre', 'count', 'n', 0, unit='ogre') == 0"
+
+Expected: the lava holds the ogre's burn, so the clone standing clear of
+it arrives without one, and with the calm the ogre has of its own; its
+passive counts from zero. A copy or a transfer to another match brings
+the ogre facing left as it stood (it used to turn toward the middle of the
+new map) and leaves the counts of the old match behind.
+
+SCENARIO 1560 — Whatever a hidden passenger carries is inside the vehicle with them (pass 59)
+---------------------------------------------------------------------------------------------
+
+!match new hp59 Passengers 12 8
+!match use hp59
+!ent add van Van 40 4 3 0 footprint_w=3 footprint_h=2 glyph=V
+!ent set_var van slots.cabin.capacity 2
+!ent add hero Hero 20 9 6 5 glyph=H
+!ent set_var hero slots.shoulder.capacity 1
+!ent set_var hero slots.shoulder.region center
+!part add hero hero_arm Arm 6 6
+!part region hero_arm center
+!ent set_var hero_arm glyph a
+!ent add imp Imp 4 10 6 3 glyph=i
+!mount imp hero shoulder
+!zone new gas
+!zone cell add gas 7 4
+!zone hook gas on_enter "say('{self} breathes gas')"
+!map
+?? a
+!mount hero van cabin
+!map
+?! H
+?! i
+?! a
+!assert "len(entities_at(4, 3)) == 1 and nearest_entity('van') == ''"
+!eval --as van "len(entities_in_rect(1, 1, 8, 8))"
+?? = `1`
+!ent move van 2 right 1 down
+?? Van breathes gas
+?! Hero breathes gas
+?! Imp breathes gas
+!mount dismount hero
+!map
+?? a
+!assert "entities_at(entity['hero'].x, entity['hero'].y) != []"
+
+Expected: the hero in the cabin is off the map, and so are the hero's
+custom-drawn arm and the imp on the hero's shoulder (both used to be drawn
+on the van, could be targeted there, and got zone hooks as the van drove).
+Everyone shows again once the hero climbs out.
+
+SCENARIO 1561 — A passenger bigger than the van's last cells doesn't stop a resize or a void edit (pass 59)
+-----------------------------------------------------------------------------------------------------------
+
+!match new rz59 Resize 10 8
+!match use rz59
+!ent add van Van 40 8 3 0 glyph=V
+!ent set_var van slots.hold.capacity 1
+!ent add bear Bear 30 2 5 0 footprint_w=2 footprint_h=2
+!mount bear van hold
+!map resize 8 8
+?! cut
+!assert "grid_width() == 8 and mount_of('bear') == 'van' and entity['bear'].x == 8"
+!map new cave 10 8
+!ent tp van 5 5 cave
+!map void add 6 5 map=cave
+!assert "is_void(6, 5, map='cave') and mount_of('bear') == 'van'"
+!mount dismount bear
+!map void add rect 1 1 4 8 map=cave
+!ent info bear short
+
+Expected: a 2x2 bear in the hold of a one-cell van is off the ground, so
+the van's own cell decides whether the map can shrink or a cell beside it
+can turn into a void. Both used to be refused naming the bear.
+
+SCENARIO 1562 — A transform merges a layered status layer by layer (pass 59)
+----------------------------------------------------------------------------
+
+!match new tl59 Layers 10 8
+!match use tl59
+!status def burn
+!ent add wolf Wolf 20 7 3 5 footprint_w=2
+!status apply wolf burn 3 duration=2
+!status apply wolf burn 1 duration=5
+!ent add man Man 20 2 3 5
+!status apply man burn 1 duration=1
+!ent store_entity_into_var wolf man forms.wolf
+!ent transform man forms.wolf
+!status layers man burn
+?? 1. level 3, 2 turns
+!assert "status_layers('man', 'burn') == [[3, 2], [1, 5]]"
+!status counter man burn add -2
+!assert "status_level('man', 'burn') == 1 and status_duration('man', 'burn') == 3"
+
+Expected: the wolf form burns at level 3 for 2 turns, then level 1 for 3
+more, and so does the man who takes the form: each layer arrives as its
+own application (it used to arrive as level 3 for the whole 5 turns).
+
+SCENARIO 1563 — A stamped zone's running cooldown counts down for the stamped unit, or by itself (pass 59)
+----------------------------------------------------------------------------------------------------------
+
+!match new cd59 Cooldowns 14 8
+!match use cd59
+!zone new well
+!zone cell add well 3 3
+!zone action well drink body "heal(self, 2)"
+!zone action well drink cooldown 3
+!zone new altar
+!zone cell add altar 5 5
+!zone action altar pray body "heal(self, 1)"
+!zone action altar pray cooldown 2
+!ent add ana Ana 10 2 3 5 max_hp=20
+!ent add far Far 10 9 5 4 max_hp=20
+!action ana drink
+!ent tp far 6 5
+!action far pray
+!ent tp far 12 7
+!prefab save wells59 1 1 6 6
+!map new second 6 6
+!prefab stamp wells59 1 1 map=second
+!assert "zone_get('well2', 'action_data.drink.cooldown_user') == 'ana2'"
+!assert "zone_get('altar2', 'action_data.pray.cooldown_user', 'nobody') == 'nobody'"
+!turn next
+!turn next
+!turn next
+!assert "zone_get('altar2', 'action_data.pray.cooldown_left', 0) == 0"
+!assert "zone_get('well2', 'action_data.drink.cooldown_left') == 2"
+
+Expected: the well's cooldown counts on the turns of whoever drank, so in
+the stamp that is Ana's copy, `ana2`. Far, who prayed, wasn't in the
+rectangle: nobody is recorded for the stamped altar and its cooldown runs
+down on any turn (it used to stay on cooldown for good).
+
+SCENARIO 1564 — A rename names saved templates whose data holds the old name (pass 59)
+--------------------------------------------------------------------------------------
+
+!match new rn59 Renames 10 8
+!match use rn59
+!status def scald59
+!ent add cook Cook 10 5 3 5 footprint_w=2
+!status apply cook scald59 1
+!template save cook cook59
+!ent add plain Plain 10 3 6 5
+!template save plain plain59
+!status rename scald59 sear59
+?? saved data names `scald59`
+?? template `cook59`
+?! plain59
+!assert "status_has('cook', 'sear59')"
+!system tile new default slab59
+!match sync tiles
+!tile place slab59 8 7
+!prefab save floor59 8 7 9 7
+!system tile rename default slab59 flag59
+?? prefab `floor59`
+
+Expected: a template and a prefab keep the names they were saved with, so
+what they make later brings the old name. The rename used to say nothing
+about it; now it lists them, as `!var rename` does for a saved var path.
+
+SCENARIO 1565 — A system import checks zone looks as `!zone def` would (pass 59)
+--------------------------------------------------------------------------------
+
+!system new imp59
+!system zone new imp59 fog59
+!system export imp59 imp59.json
+?file set saves/imp59.json systems.0.zone_definitions.fog59.looks [{"glyph":"x","condition":"1 +"}]
+!system import imp59.json as=imp59b
+?? zone definition `fog59`
+!system list
+?! imp59b
+
+HARNESS-ALLOWS-ERRORS
+
+Expected: a look condition that doesn't parse refuses the import naming
+the definition, and no system is made. It used to be stored and to fail
+silently on every render.
+
+SCENARIO 1566 — A definition command without its name shows its help, and a map shape without a mask keeps the map's name (pass 59)
+-----------------------------------------------------------------------------------------------------------------------------------
+
+!match new hc59 Help 10 8
+!match use hc59
+!status action
+?? Help: status action
+!status action_tags
+?? Help: status action_tags
+!status passive
+?? Help: status passive
+!status effect
+?? Help: status effect
+!status overlay_effect
+?? Help: status overlay_effect
+!zone map=main
+?? Help: zone
+!map shape main
+?? Usage: `!map shape <map> <mask ...>`
+?! `mai`
+!map shape main ####
+!assert "is_void(5, 1) and not is_void(4, 1)"
+
+HARNESS-ALLOWS-ERRORS
+
+Expected: each of the first six commands answered with an unexpected
+error (ref n); they show their help now. `!map shape main` without a mask
+took the last letter of the name for the mask and said no map `mai`
+exists; it names what is missing.
+
+SCENARIO 1567 — `!turn roll` reads named selectors, prints the query's notes and keeps to a player's view (pass 59)
+-------------------------------------------------------------------------------------------------------------------
+
+!match new tr59 Rolls 20 12
+!match use tr59
+!system set default initiative_roll_formula "roll('1d20')"
+!ent add red1 Red1 10 2 2 9 team=red fog_vision_radius=4
+!ent add red2 Red2 10 4 2 8 team=red fog_vision_radius=4
+!ent add ogre Ogre 10 16 9 7 team=blue footprint_w=2 footprint_h=2
+!ent add imp Imp 10 15 9 6 team=blue
+!selector def reds team=red
+!turn roll @reds
+?? Rolled initiative for 2 unit(s)
+?! ogre
+!turn roll hp<max_hp
+?? To compare two vars use `where:`
+!match fog on
+!host access set turn all
+!host access set eval all
+!match bind pov=red
+!as player ana
+!turn roll near:ogre:60
+?? reference entity `ogre` not found
+!turn roll team=blue
+?? No units match; nothing rolled.
+!turn roll
+?? Rolled initiative for 2 unit(s)
+?! ogre
+!eval "ogre"
+?? Unknown identifier 'ogre'.
+?! is a unit
+!eval "red1"
+?? `red1` is a unit
+!as host
+!turn roll team=blue
+?? for no unit this channel's view can see
+
+HARNESS-ALLOWS-ERRORS
+
+Expected: `@reds` rolls the units the selector names (it was refused as an
+unknown unit), and a comparison with a var's name warns as `!find` does.
+Ana reads through the red view: a selector naming the ogre reads it as
+missing, one matching only hidden units matches none, and rolling the
+whole order rolls everyone while the reply counts the units red sees. A
+formula hint doesn't confirm a hidden unit's id. A host's roll still
+reaches the hidden units; in this channel the reply says nothing of them.
