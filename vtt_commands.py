@@ -20649,7 +20649,7 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return got
 
         lines = m.turn_why(eid, shows=lambda u: not _pov_hides(m, pov, u),
-                           read=_read)
+                           read=_read, pov=pov)
         if m._team_turns():
             lines = m.side_why(
                 eid, shows=lambda u: not _pov_hides(m, pov, u)) + lines
@@ -20887,6 +20887,20 @@ def _turn_grant(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         when = "after the first turn"
     return (f"⏩ `{eid}` gets {n} extra turn(s), {when} "
             f"({len(m.extra_turns)} queued in all).")
+
+
+def _forecast_skip(m: Match, pov: Optional[str], ent: Dict[str, Any]) -> str:
+    """The mark of a forecast turn its skips_turn statuses take, none when
+    the view can't see what holds one of its units."""
+    if not ent["skip"]:
+        return ""
+    held = [m.skips_seen(m.entities[u], pov) for u in ent["skip_units"]
+            if u in m.entities]
+    if not all(held):
+        return ""
+    return f" — skipped ({', '.join(sorted({n for x in held for n in x}))})"
+
+
 def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
     """`!turn forecast [n]`: Match.turn_forecast through the channel's
     view (turn_forecast_hidden_units)."""
@@ -20906,7 +20920,9 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         m.turn_forecast(n)                  # the same refusals
         n = owner_limit("turn_forecast_limit")
     if m._team_turns():
-        entries, notes = m.turn_forecast(want)
+        entries, notes = m.turn_forecast(n)
+        if want is not None and n != want:
+            notes = [x for x in notes if "turn_forecast_limit" not in x]
         lines: List[str] = []
         last_round = None
         k = 0
@@ -20933,11 +20949,14 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
                     " (extra)" if ent.get("extra") else "") + (
                     " (resumes)" if ent.get("resume") else "")
             if not ent["now"]:
+                if want is not None and k >= want:
+                    break
                 k += 1
             if ent["round"] is not None and ent["round"] != last_round:
                 last_round = ent["round"]
                 lines.append(f"— Round {last_round} —")
-            lines.append(f"{'➡️ now:' if ent['now'] else f'{k}.'} {label}")
+            lines.append(f"{'➡️ now:' if ent['now'] else f'{k}.'} {label}"
+                         + _forecast_skip(m, pov, ent))
         head = f"Turn forecast (team turns, {m._turn_policy()} side order):"
         return "\n".join([head, "\n".join(lines) or "(no turns to forecast)"]
                          + notes)
@@ -20966,7 +20985,8 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
                 last_round = ent["round"]
                 lines.append(f"— Round {last_round} —")
             mark = "➡️ now:" if ent["now"] else f"{k}."
-            lines.append(f"{mark} {label} (extra)")
+            lines.append(f"{mark} {label} (extra)"
+                         + _forecast_skip(m, pov, ent))
             continue
         e = m.entities.get(eid)
         if e is None:
@@ -20993,8 +21013,7 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         line = f"{mark} {_render_template(fmt, tctx)}"
         if ent.get("extra"):
             line += " (extra)"
-        if ent["skip"]:
-            line += f" — skipped ({', '.join(ent['skip'])})"
+        line += _forecast_skip(m, pov, ent)
         lines.append(line)
     head = "Turn forecast" + (" (ATB)" if atb else
                               f" ({m._turn_policy()} turn order)") + ":"

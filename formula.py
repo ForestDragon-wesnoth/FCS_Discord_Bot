@@ -2949,12 +2949,29 @@ def _strip_cells(ax: int, ay: int, bx: int, by: int, width: float,
     span = int(math.ceil(ln + 0.5 + hw)) + 1
     xs, ys = _clip_range(min(ax, bx) - span, max(ax, bx) + span,
                          min(ay, by) - span, max(ay, by) + span, bounds)
-    _cell_budget(len(xs) * len(ys), "cells_in_line", limit)
+    # Each column's rows the strip can touch (a cell's half diagonal past
+    # its edges): a long thin diagonal costs its cells, never its box.
+    cols: List[Tuple[int, int, int]] = []
+    for cx in xs:
+        lo_y, hi_y = float(ys.start), float(ys.stop - 1)
+        for c0, cy_, lo_v, hi_v in (
+                ((cx - ax) * ux, uy, lo_t - 1.0, hi_t + 1.0),
+                ((cx - ax) * nx, ny, -hw - 1.0, hw + 1.0)):
+            if abs(cy_) < 1e-12:
+                if not lo_v <= c0 <= hi_v:
+                    lo_y, hi_y = 1.0, 0.0
+                continue
+            v1, v2 = (lo_v - c0) / cy_ + ay, (hi_v - c0) / cy_ + ay
+            lo_y, hi_y = max(lo_y, min(v1, v2)), min(hi_y, max(v1, v2))
+        if lo_y <= hi_y:
+            cols.append((cx, math.ceil(lo_y), math.floor(hi_y)))
+    _cell_budget(sum(y1 - y0 + 1 for _c, y0, y1 in cols), "cells_in_line",
+                 limit)
     keyed = []
     shares: Dict[Tuple[int, int], float] = {}
     covering = unit is not None or thr is not None
-    for cx in xs:
-        for cy in ys:
+    for cx, y0, y1 in cols:
+        for cy in range(y0, y1 + 1):
             px, py = cx - ax, cy - ay
             t = px * ux + py * uy
             off = px * nx + py * ny
@@ -14878,6 +14895,20 @@ class FormulaEngine:
                 cx1, cy1, cx2, cy2, width, limit=cell_limit,
                 bounds=(lmp.grid_width, lmp.grid_height, lmp.voids))]
 
+        def _strip_lines(fname: str, x: int, y: int) -> Any:
+            """Counts the lines a strip search walks from (x, y), one per
+            cell holding a unit, against sight_check_limit."""
+            most = int(match.rules.get("sight_check_limit", 1000000))
+            walked = [0]
+
+            def charge(cell: Any) -> None:
+                walked[0] += max(abs(cell[0] - x), abs(cell[1] - y)) + 1
+                if walked[0] > most:
+                    raise FormulaError(
+                        f"{fname}(...): the lines of this strip walk more "
+                        f"than the sight_check_limit of {most} cells.")
+            return charge
+
         def _entities_in_line_ignorelos(x1: Any, y1: Any,
                                         x2: Any, y2: Any,
                                         width: Any = None) -> list:
@@ -14936,13 +14967,16 @@ class FormulaEngine:
             out: list = []
             seen: set = set(endpoint_ids)
             ends = ((cx1, cy1), (cx2, cy2))
+            charge = _strip_lines("entities_on_los", cx1, cy1)
             for cell in [c for c in _search_cells(
                              "entities_on_los", cx1, cy1, cx2, cy2, width,
                              lmp)
                          if c not in ends]:
                 ids = here.get(cell)
-                if not ids:
+                if not ids or seen.issuperset(ids):
                     continue
+                if width is not None:
+                    charge(cell)
                 if not match.has_los(vid, cx1, cy1, cell[0], cell[1], lmp,
                                      test):
                     continue
@@ -15109,8 +15143,15 @@ class FormulaEngine:
             here = _occupants(lmp)
             out: list = []
             seen: set = set()
+            charge = _strip_lines("entities_in_line_until", cx1, cy1)
             for cell in _search_cells("entities_in_line_until", cx1, cy1,
                                       cx2, cy2, width, lmp):
+                if width is not None:
+                    # Only a cell holding a unit not listed yet needs a line.
+                    ids = here.get(cell)
+                    if not ids or seen.issuperset(ids):
+                        continue
+                    charge(cell)
                 # With a viewer (or los=), stop the line at the first cell
                 # that blocks it (a wall halts the shot); the start cell
                 # never blocks. A strip judges each cell on its own line.
