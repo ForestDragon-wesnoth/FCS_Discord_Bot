@@ -3196,16 +3196,20 @@ async def _run_action_impl(
         # suppressed because match._action_depth > 0 (set below).
         # Use the CURRENT buffer (the replay loop swaps in a fresh one
         # per attempt, so reference it dynamically rather than capturing).
-        from vtt_commands import _GATE_LINES  # noqa: PLC0415
+        from vtt_commands import _GATE_LINES, _IN_SCRIPT  # noqa: PLC0415
         coro = registry.dispatch_no_snapshot(
             tokens[0], tokens[1:], match._runtime_buffer or buffer_ctx, mgr,
         )
         # The body is GM-written: its lines aren't a caller's typed lines,
         # even when the action ran from a batch (_GATE_LINES).
+        # A macro the body runs reports its own error there, also when a
+        # macro's line used the action (_IN_SCRIPT).
         gate_token = _GATE_LINES.set(False)
+        script_token = _IN_SCRIPT.set(False)
         try:
             result = _sync_dispatch_returning(coro)
         finally:
+            _IN_SCRIPT.reset(script_token)
             _GATE_LINES.reset(gate_token)
         # A failed `!assert` line stops the body like fail() does (rolled
         # back); the ❌ Assertion failed line is already in the buffer.

@@ -13564,6 +13564,23 @@ def turn_zone_shape(shape: List[List[int]],
     return out
 
 
+def zone_draw_fields(z: Any) -> Dict[str, Any]:
+    """The `looks` (#264) and `sprite_effects` (#624) a zone or zone
+    definition holds, copied: its look by state and its effects in images.
+    Every stored form of a zone goes through it (a save, an undo step, a
+    definition, a prefab); a malformed value is left out."""
+    out: Dict[str, Any] = {}
+    if not isinstance(z, dict):
+        return out
+    looks = z.get(LOOKS_KEY)
+    if looks and check_looks(looks) is None:
+        out[LOOKS_KEY] = jcopy(looks)
+    fx = z.get(SPRITE_EFFECTS_KEY)
+    if fx and isinstance(fx, (list, dict)):
+        out[SPRITE_EFFECTS_KEY] = jcopy(fx)
+    return out
+
+
 def normalize_zone_def(raw: Any) -> Dict[str, Any]:
     """A zone definition in its stored shape: `data` (a dict), `hooks` (zone
     hook name -> formula text), `tags` (a list) and the look fields that are
@@ -13581,8 +13598,7 @@ def normalize_zone_def(raw: Any) -> Dict[str, Any]:
     for key in ZONE_LOOK_FIELDS:
         if zone_look_value(key, raw.get(key)):
             out[key] = copy.deepcopy(raw[key])
-    if isinstance(raw.get(SPRITE_EFFECTS_KEY), (list, dict)):
-        out[SPRITE_EFFECTS_KEY] = copy.deepcopy(raw[SPRITE_EFFECTS_KEY])
+    out.update(zone_draw_fields(raw))
     out.update(zone_grant_fields(raw))
     out.update(zone_action_fields(raw))
     clamps = _store_clamps_from(raw.get("clamps"))
@@ -13621,6 +13637,16 @@ ZONE_SPEC_KEY = "__zone_spec"
 # Passes one sync makes at most when the status hooks it fires move units
 # (each move asks for another pass).
 ZONE_GRANT_PASSES = 8
+
+
+def _grant_shaped(status: str, entry: Any) -> bool:
+    """Whether `entry` reads as a grant of `status` (check_zone_grant): a
+    GM's own dict under a key `grants` isn't one."""
+    try:
+        check_zone_grant(status, entry)
+    except VTTError:
+        return False
+    return True
 
 
 def check_zone_grant(status: Any, entry: Any) -> Dict[str, Any]:
@@ -17790,6 +17816,7 @@ class Map:
         for key in ZONE_LOOK_FIELDS:
             if zone_look_value(key, z.get(key)):
                 out[key] = copy.deepcopy(z[key])
+        out.update(zone_draw_fields(z))
         if isinstance(z.get("def"), str) and z["def"]:
             out["def"] = z["def"]
         if z.get("tags"):
@@ -17843,6 +17870,7 @@ class Map:
         for key in ZONE_LOOK_FIELDS:
             if zone_look_value(key, zdef.get(key)):
                 z[key] = copy.deepcopy(zdef[key])
+        z.update(zone_draw_fields(zdef))
         # The zone definition it names (Match.zone_definitions; a name
         # without a definition is an orphan, as a tile's `_template`) and
         # its own tags.
@@ -20500,12 +20528,7 @@ class Match:
         # L89: a status aura naming the definition follows it (its zone
         # was made anew under no definition before: every holder lost it).
         def fix(holder: Any) -> bool:
-            a = holder.get(STATUS_AURA_FIELD) if isinstance(holder, dict) \
-                else None
-            if isinstance(a, dict) and a.get("definition") == old:
-                holder[STATUS_AURA_FIELD] = dict(a, definition=new)
-                return True
-            return False
+            return self._rename_aura_def(holder, old, new)
         for d in self.status_definitions.values():
             if not isinstance(d, dict):
                 continue
@@ -20515,7 +20538,25 @@ class Match:
         for e in self.entities.values():
             if any([fix(inst) for inst in e.status.values()]):
                 e.mark_changed()
+        # The zones and definitions that turn into it when they expire.
+        for d in self.zone_definitions.values():
+            self._rename_expires_into(d.get("data") if isinstance(d, dict)
+                                      else None, old, new)
+        for mp in self.maps.values():
+            for zname, z in mp.zones.items():
+                if isinstance(z, dict) and self._rename_expires_into(
+                        z.get("data"), old, new):
+                    mp.zone_changed(zname)
         return n
+
+    @staticmethod
+    def _rename_expires_into(data: Any, old: str, new: str) -> bool:
+        """`expires_into` naming `old` in a zone's or tile's data renamed;
+        whether it did."""
+        if isinstance(data, dict) and data.get(LIFETIME_INTO_KEY) == old:
+            data[LIFETIME_INTO_KEY] = new
+            return True
+        return False
 
     def statuses_with_aura_def(self, name: str) -> List[str]:
         """The status definitions (or their level entries) whose aura is
@@ -21624,6 +21665,8 @@ class Match:
         tpl.name = new
         self.tile_templates = {(new if k == old else k): v
                                for k, v in self.tile_templates.items()}
+        for t in self.tile_templates.values():
+            self._rename_expires_into(t.data, old, new)
         n = 0
         gvar = self.map_var_name("ground")
         for mp in self.maps.values():
@@ -21632,6 +21675,8 @@ class Match:
                     cell["_template"] = new
                     mp.tile_touch(*c)
                     n += 1
+                if self._rename_expires_into(cell, old, new):
+                    mp.tile_touch(*c)
             if mp.vars.get(gvar) == old:
                 # A map's ground (#472) follows the template too.
                 mp.vars[gvar] = new
@@ -33784,6 +33829,61 @@ class Match:
     _STATUS_TOKEN_VARS = ("status_immune", "__status_immune",
                           "__status_redirect")
     _STATUS_KEYED_VARS = ("status_resist",)
+    # Fields of a status (its definition, `data`, a level entry, an
+    # instance) that hold status tokens; status_resist is keyed by them.
+    _STATUS_TOKEN_FIELDS = ("removes", "blocked_by", "suspended_by",
+                            "status_immune")
+
+    @classmethod
+    def _rename_status_def(cls, sdef: Any, old: str, new: str) -> bool:
+        """Rename status `old` in every token field of a status definition:
+        its own, its data's and its level entries'."""
+        if not isinstance(sdef, dict):
+            return False
+        levels = sdef.get("levels")
+        recs = [sdef, sdef.get("data")] + (
+            list(levels.values()) if isinstance(levels, dict) else [])
+        return any([cls._rename_status_fields(r, old, new) for r in recs])
+
+    @staticmethod
+    def _rename_grant(holder: Any, old: str, new: str) -> bool:
+        """Rename status `old` in a zone's or tile's `grants` dict (of a
+        definition, a template or the thing itself)."""
+        g = holder.get(HELD_GRANTS_KEY) if isinstance(holder, dict) else None
+        if not isinstance(g, dict) or old not in g or new in g:
+            return False
+        holder[HELD_GRANTS_KEY] = {(new if k == old else k): v
+                                   for k, v in g.items()}
+        return True
+
+    @staticmethod
+    def _rename_aura_def(rec: Any, old: str, new: str) -> bool:
+        """Rename zone definition `old` in a status record's `aura`."""
+        a = rec.get(STATUS_AURA_FIELD) if isinstance(rec, dict) else None
+        if isinstance(a, dict) and a.get("definition") == old:
+            rec[STATUS_AURA_FIELD] = dict(a, definition=new)
+            return True
+        return False
+
+    @classmethod
+    def _rename_status_fields(cls, rec: Any, old: str, new: str) -> bool:
+        """Rename status `old` in the token fields of one status record,
+        in place; whether anything changed."""
+        if not isinstance(rec, dict):
+            return False
+        hit = False
+        for fld in cls._STATUS_TOKEN_FIELDS:
+            renamed = cls._rename_token(rec.get(fld), old, new)
+            if renamed != rec.get(fld):
+                rec[fld] = renamed
+                hit = True
+        for fld in cls._STATUS_KEYED_VARS:
+            d = rec.get(fld)
+            if isinstance(d, dict) and old in d and new not in d:
+                rec[fld] = {(new if k == old else k): v
+                            for k, v in d.items()}
+                hit = True
+        return hit
 
     @staticmethod
     def _rename_token(raw: Any, old: str, new: str) -> Any:
@@ -33801,9 +33901,12 @@ class Match:
     def rename_status(self, old: str, new: str) -> Dict[str, int]:
         """Rename status definition `old` to `new`, with its live instances
         (units, parts, corpses) and the references that name it: other
-        definitions' removes / blocked_by, and status_immune /
-        status_resist / __status_immune / __status_redirect anywhere in a
-        unit's vars. Formulas naming it as text are left as written (the
+        statuses' removes / blocked_by / suspended_by / status_immune /
+        status_resist (definitions, their data and level entries, live
+        instances), status_immune / status_resist / __status_immune /
+        __status_redirect and item grants anywhere in a unit's vars, zone
+        and tile grants, its aura zones, and the data its passives and
+        watchers keep. Formulas naming it as text are left as written (the
         caller lists them). No status hooks fire: nothing was gained or
         lost. Returns counts by kind."""
         if old not in self.status_definitions:
@@ -33822,19 +33925,30 @@ class Match:
             (new if k == old else k): v
             for k, v in self.status_definitions.items()}
         for sdef in self.status_definitions.values():
-            for fld in ("removes", "blocked_by"):
-                renamed = self._rename_token(sdef.get(fld), old, new)
-                if renamed != sdef.get(fld):
-                    sdef[fld] = renamed
-                    counts["definitions"] += 1
+            counts["definitions"] += self._rename_status_def(sdef, old, new)
 
         def rename_key(d: Dict[str, Any]) -> Dict[str, Any]:
             return {(new if k == old else k): v for k, v in d.items()}
+
+        # The data its passives keep per unit (`status:<name>:<id>`).
+        was, now = f"status:{old}:", f"status:{new}:"
+
+        def rename_passive_data(box: Any) -> bool:
+            keys = ([k for k in box if k.startswith(was)]
+                    if isinstance(box, dict) else [])
+            for k in keys:
+                box[now + k[len(was):]] = box.pop(k)
+            return bool(keys)
 
         for e in self.entities.values():
             if old in e.status:
                 e.status = rename_key(e.status)
                 counts["instances"] += 1
+            if any([self._rename_status_fields(inst, old, new)
+                    for inst in e.status.values()]
+                   + [rename_passive_data(e.passive_data)]):
+                e.mark_changed()
+            self._spatial.notify(e.id)
             for path in self._rename_status_refs(e.vars, old, new, ""):
                 counts["vars"] += 1
                 self.track_template_change(e, path, deleted=False)
@@ -33846,7 +33960,12 @@ class Match:
                     continue
                 st = body.get("status")
                 if isinstance(st, dict) and old in st and new not in st:
-                    body["status"] = rename_key(st)
+                    st = body["status"] = rename_key(st)
+                    hit = True
+                for inst in (st.values() if isinstance(st, dict) else ()):
+                    if self._rename_status_fields(inst, old, new):
+                        hit = True
+                if rename_passive_data(body.get("passive_data")):
                     hit = True
                 if self._rename_status_refs(body.get("vars"), old, new, ""):
                     hit = True
@@ -33857,10 +33976,7 @@ class Match:
         counts["zone grants"] = 0
         for z in ([z for mp in self.maps.values() for z in mp.zones.values()]
                   + list(self.zone_definitions.values())):
-            g = z.get("grants") if isinstance(z, dict) else None
-            if isinstance(g, dict) and old in g and new not in g:
-                z["grants"] = rename_key(g)
-                counts["zone grants"] += 1
+            counts["zone grants"] += self._rename_grant(z, old, new)
         # The tile templates and tiles granting it (#290).
         counts["tile grants"] = 0
         for tpl in self.tile_templates.values():
@@ -33875,11 +33991,39 @@ class Match:
                 if isinstance(g, dict) and old in g and new not in g:
                     mp.tile_set_path(x, y, HELD_GRANTS_KEY, rename_key(g))
                     counts["tile grants"] += 1
+        # Its aura zones (#439) stay its own: under the old name the next
+        # sync deleted each one and made it anew, losing its data and
+        # firing enter hooks.
         for mp in self.maps.values():
+            for z in mp.zones.values():
+                a = z.get(ZONE_STATUS_AURA_KEY) if isinstance(z, dict) \
+                    else None
+                if isinstance(a, dict) and a.get("status") == old:
+                    z[ZONE_STATUS_AURA_KEY] = dict(a, status=new)
             mp.zones.changed = None
+        # Its held watchers' edges ([holder, "status:<name>", watcher]).
+        src, dst = f"status:{old}", f"status:{new}"
+        state: Dict[str, Dict[str, Any]] = {}
+        for key, val in self.watcher_state.items():
+            try:
+                parts = json.loads(key)
+            except ValueError:
+                parts = None
+            if isinstance(parts, list) and len(parts) > 1 \
+                    and parts[1] == src:
+                parts[1] = dst
+                key = json.dumps(parts)
+            state[key] = val
+        self.watcher_state = state
+        # Its actions' entries in the use log (`status:<name>.actions.x`).
+        self.action_log = [
+            (dict(r, path=dst + r["path"][len(src):])
+             if str(r.get("path", "")).startswith(src + ".") else r)
+            for r in self.action_log]
         return counts
 
-    def _rename_status_refs(self, node: Any, old: str, new: str,
+    @classmethod
+    def _rename_status_refs(cls, node: Any, old: str, new: str,
                             prefix: str) -> List[str]:
         """Rename status `old` in the status-naming vars under `node` (in
         place); returns the dotted paths changed."""
@@ -33889,18 +34033,25 @@ class Match:
         for key in list(node):
             val = node[key]
             path = f"{prefix}{key}"
-            if key in self._STATUS_TOKEN_VARS:
-                renamed = self._rename_token(val, old, new)
+            if key in cls._STATUS_TOKEN_VARS:
+                renamed = cls._rename_token(val, old, new)
                 if renamed != val:
                     node[key] = renamed
                     changed.append(path)
-            elif key in self._STATUS_KEYED_VARS and isinstance(val, dict):
+            elif key in cls._STATUS_KEYED_VARS and isinstance(val, dict):
                 if old in val and new not in val:
                     node[key] = {(new if k == old else k): v
                                  for k, v in val.items()}
                     changed.append(path)
+            elif key == HELD_GRANTS_KEY and isinstance(val, dict) \
+                    and old in val and new not in val \
+                    and _grant_shaped(new, val[old]):
+                # An item's grants (W21): the holder loses nothing.
+                node[key] = {(new if k == old else k): v
+                             for k, v in val.items()}
+                changed.append(path)
             elif isinstance(val, dict) and key != TEMPLATE_MARKER:
-                changed += self._rename_status_refs(val, old, new, path + ".")
+                changed += cls._rename_status_refs(val, old, new, path + ".")
         return changed
 
     def remove_status_def(self, name: str) -> None:
@@ -38949,7 +39100,8 @@ class Match:
         return compiled
 
     def _schema_unit_known(self, v: str) -> bool:
-        return v in self.entities or self.find_corpse(v) is not None
+        return v in self.entities or self.find_corpse(v) is not None \
+            or v in self._planned_ids
 
     def schema_checked(self, owner: str, unit_vars: Any, path: str,
                        value: Any, about: Optional[str] = None) -> Any:
@@ -42164,7 +42316,7 @@ class Match:
             "access_limits": copy.deepcopy(self.access_limits),
             "unit_focus": dict(self.unit_focus),
             "bound_channels": copy.deepcopy(self.bound_channels),
-            "team_colors": dict(self.team_colors),
+            "team_colors": jcopy(self.team_colors),
             "color_enabled": bool(self.color_enabled),
             "channel_views": {
                 ck: {mn: [int(v[0]), int(v[1])] for mn, v in views.items()
@@ -42559,9 +42711,13 @@ class Match:
             for k, v in raw_bound.items() if isinstance(k, str)
         } if isinstance(raw_bound, dict) else {}
         raw_tc = d.get("team_colors", {})
+        # A colour is a name, `#rrggbb`, an [r, g, b] list or {color, ascii}
+        # (W27); keeping only text lost the others on every load, undo and
+        # rollback.
         m.team_colors = {
-            str(k): str(v) for k, v in raw_tc.items()
-            if isinstance(k, str) and isinstance(v, str)
+            str(k): jcopy(v) for k, v in raw_tc.items()
+            if isinstance(k, str) and color_ok(
+                v.get("color") if isinstance(v, dict) else v)
         } if isinstance(raw_tc, dict) else {}
         m.color_enabled = bool(d.get("color_enabled", True))
         raw_views = d.get("channel_views", {})
@@ -48406,6 +48562,79 @@ class MatchManager:
                 notes.append(f"`{x.name}`'s own `{old}` is its own `{new}` "
                              f"now.")
         return notes
+
+    def system_rename_refs(self, s: "GameSystem", kind: str, old: str,
+                           new: str) -> List[str]:
+        """After `s` renamed entry `old` of library `kind` to `new`: what
+        else names the entry follows, in `s`'s other libraries and in the
+        own entries of every system inheriting from it. A status is named
+        by other statuses (removes, blocked_by, suspended_by, immunities,
+        resistances), zone and tile grants and default unit vars; a zone
+        definition by a status's aura and `expires_into`; a tile template
+        by `expires_into` and a default map's ground. (A match's own
+        rename does the same: Match.rename_status, rename_zone_def,
+        rename_tile_template.) Returns a line per system changed."""
+        def grants_and_auras(lib: str, e: Any) -> bool:
+            if kind == "status_definitions":
+                if lib == "status_definitions":
+                    return Match._rename_status_def(e, old, new)
+                return Match._rename_grant(e, old, new)
+            into = Match._rename_expires_into(e.get("data"), old, new)
+            if kind == "zone_definitions" and lib == "status_definitions":
+                levels = e.get("levels")
+                recs = [e] + (list(levels.values())
+                              if isinstance(levels, dict) else [])
+                return any([Match._rename_aura_def(r, old, new)
+                            for r in recs])
+            return into
+        libs = {"status_definitions": ("status_definitions",
+                                       "zone_definitions", "tile_templates"),
+                "zone_definitions": ("zone_definitions",
+                                     "status_definitions"),
+                "tile_templates": ("tile_templates",)}.get(kind, ())
+        words = {"status_definitions": "status", "zone_definitions":
+                 "zone definition", "tile_templates": "tile template"}
+        out: List[str] = []
+        for x in sorted(self.systems.values(), key=lambda g: g.name):
+            if x is not s and s not in self.system_chain(x)[:-1]:
+                continue
+            bits: List[str] = []
+            for lib in libs:
+                entries = (self.system_library(x, lib) if x is s
+                           else copy.deepcopy(getattr(x, lib)))
+                hit = [n for n, e in entries.items() if isinstance(e, dict)
+                       and grants_and_auras(lib, e)]
+                if not hit:
+                    continue
+                if x is s:
+                    self.system_library_write(x, lib, entries)
+                else:
+                    setattr(x, lib, entries)
+                bits.append(f"{words[lib]} "
+                            + ", ".join(f"`{n}`" for n in sorted(hit)))
+            rules = False
+            if kind == "status_definitions" and \
+                    isinstance(x.settings.get("default_entity_vars"), dict):
+                dv = copy.deepcopy(x.settings["default_entity_vars"])
+                if Match._rename_status_refs(dv, old, new, ""):
+                    x.set("default_entity_vars", dv)
+                    bits.append("default unit vars")
+                    rules = True
+            gvar = str(self.system_value(x, "map_ground_var"))
+            if kind == "tile_templates" and \
+                    isinstance(x.settings.get("default_map_vars"), dict) \
+                    and x.settings["default_map_vars"].get(gvar) == old:
+                x.set("default_map_vars", dict(
+                    x.settings["default_map_vars"], **{gvar: new}))
+                bits.append("the default map ground")
+                rules = True
+            if rules:
+                self.refresh_match_rules(x.name)
+            if bits:
+                out.append(f"`{x.name}`: " + "; ".join(bits)
+                           + f" name{'' if len(bits) > 1 else 's'} "
+                             f"`{new}` now.")
+        return out
 
     def system_unset(self, s: "GameSystem", key: str,
                      entry: Optional[str] = None) -> bool:

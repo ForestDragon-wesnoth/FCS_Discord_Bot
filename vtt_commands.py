@@ -2,7 +2,7 @@
 # vtt_commands.py
 from __future__ import annotations
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
-from logic import STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, checked_zone_shape, turn_zone_shape
+from logic import STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, zone_draw_fields, zone_action_fields, checked_zone_shape, turn_zone_shape
 from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    TEAM_LABEL_FIELD, TEAM_LABEL_MAX, TEAM_WRITE_FIELD,
                    TEAM_WRITE_MODES, STATUS_DEATH_FIELD, STATUS_DEATH_MODES,
@@ -2917,6 +2917,17 @@ _DRY_ACTIVE: "contextvars.ContextVar[str]" = contextvars.ContextVar(
 # crash's note on what stays (W9). "" outside one.
 _SERVER_PRE_TEXT: "contextvars.ContextVar[str]" = contextvars.ContextVar(
     "vtt_server_pre_text", default="")
+# True while a line of a `!batch strict` runs.
+_STRICT_BATCH: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_strict_batch", default=False)
+
+
+def _may_offer() -> bool:
+    """Whether a menu or button may be posted for the command running now.
+    Under `!dry` / `!simulate` its click would act for real after the
+    rollback; in a strict batch the line waits for it while the next lines
+    run. There the refusal names the options (`answer=<option>`)."""
+    return not _DRY_ACTIVE.get() and not _STRICT_BATCH.get()
 
 _AUDIT_NOTES: "contextvars.ContextVar[Optional[List[str]]]" = \
     contextvars.ContextVar("vtt_audit_notes", default=None)
@@ -5556,20 +5567,14 @@ def _typed_unit_view(ctx: ReplyContext, mgr: MatchManager,
 # (every entry), block / opaque conditions, status ticks, passive formulas,
 # action bodies, watcher and slot conditions / effects / costs, and the
 # `<field>_unless` restriction formulas.
-_FORMULA_FIELD_KEYS = frozenset({"block", "opaque", "tick", "formula", "body",
-                                 "condition", "effect", "cost",
-                                 "visibility_condition",
-                                 # An action's other programs and a
-                                 # reaction's (#36).
-                                 "prepare", "affects", "target_condition",
-                                 "before", "after", "auto_when",
-                                 "grant_condition",
-                                 "death_effect", "__death_condition",
-                                 "__map_vehicle_death_effect",
-                                 "__mount_death_effect",
-                                 # A partial's give code, an entity
-                                 # template's spawn code (#627).
-                                 "on_give", "on_spawn", "list_note"})
+# One list with the formula index's (FIELD_MODES), so a new formula field
+# is hidden from the day it is indexed (move_block, suspended_while and
+# __done_condition were readable).
+_FORMULA_FIELD_KEYS = frozenset(formula_index.FIELD_MODES)
+# Fields holding a line kind (#107): text led by `when:` is an expression.
+_LINE_KIND_KEYS = frozenset({"los", "anchor_los", "line_kinds"})
+# The programs that mark a stored dict as an action.
+_ACTION_MARK_KEYS = ("body", "before", "after")
 
 
 def _hide_formula_at(path: str, value: Any, root: Any = None) -> Any:
@@ -5591,9 +5596,10 @@ def _hide_formula_at(path: str, value: Any, root: Any = None) -> Any:
             parent = parent[int(seg)]
         else:
             parent = None
-    # The parent's `stat` / `op` mark a modifier record; nothing else of
-    # it decides.
-    tree: Dict[str, Any] = {k: parent[k] for k in ("stat", "op")
+    # The parent's `stat` / `op` mark a modifier record, its body or
+    # halves an action; nothing else of it decides.
+    tree: Dict[str, Any] = {k: parent[k]
+                            for k in ("stat", "op", *_ACTION_MARK_KEYS)
                             if isinstance(parent, dict) and k in parent}
     tree[segs[-1]] = value
     for seg in reversed(segs[:-1]):
@@ -5622,20 +5628,28 @@ def _hide_formula_fields(value: Any) -> Any:
 
     def walk(v: Any, key: Optional[str] = None) -> Any:
         if isinstance(v, dict):
+            if key == "line_kinds":
+                return {k: walk(x, key) for k, x in v.items()}
             if key == "hooks":
                 return {k: formula_text(x) if isinstance(x, str) else walk(x)
                         for k, x in v.items()}
             # A modifier record's `value` may be a formula (`stat` + `op`
             # mark one).
             modifier = "stat" in v and "op" in v
-            return {k: (formula_text(x) if modifier and k == "value"
-                        and isinstance(x, str) else walk(x, k))
+            # An action's `cooldown` may be an expression (#22).
+            act = any(k in v for k in _ACTION_MARK_KEYS)
+            return {k: (formula_text(x) if isinstance(x, str)
+                        and ((modifier and k == "value")
+                             or (act and k == "cooldown")) else walk(x, k))
                     for k, x in v.items()}
         if isinstance(v, list):
             return [walk(x) for x in v]
         if isinstance(v, str) and key is not None and (
                 key in _FORMULA_FIELD_KEYS or key.endswith(UNLESS_SUFFIX)):
             return formula_text(v)
+        if isinstance(v, str) and key in _LINE_KIND_KEYS \
+                and v.strip().lower().startswith("when:"):
+            return "when:" + formula_text(v)
         return v
     return walk(value)
 
@@ -8929,14 +8943,31 @@ def _split_semicolons(text: str) -> List[str]:
     return pieces
 
 
+# `!simulate`'s own words (the run count and its `key=` options, a quoted
+# formula one word), then the command it runs.
+_SIMULATE_HEAD = re.compile(
+    r"""^\s*(\d+(?:\s+\w+=(?:"[^"]*"|'[^']*'"""
+    r"""|\$\((?:[^()]|\([^()]*\))*\)|[^\s"'])+)*)\s+(\S.*)$""",
+    re.DOTALL)
+
+
 def split_command_args(root: str, tail: str) -> List[str]:
     """A command's arguments from the text after its root word: shlex, except
     that `!template import <name> <json>` keeps the JSON as one argument (a
     surrounding ```json fence or single quotes are dropped) — also as a
     command inside `!batch` / `!foreach`, whose `;`-separated commands are
-    each split like a typed line."""
+    each split like a typed line, and as the command of a `!dry` or a
+    `!simulate`."""
     low = root.strip().lower()
-    if low in ("batch", "foreach") and re.search(r"(?:^|\s);(?:\s|$)", tail):
+    if low == "dry":
+        return split_command_line(tail.strip().lstrip("!"))
+    if low == "simulate":
+        mo = _SIMULATE_HEAD.match(tail)
+        if mo:
+            return _split_words(mo.group(1)) + split_command_line(
+                mo.group(2).lstrip("!"))
+    if low == "batch" or (low == "foreach" and re.search(
+            r"(?:^|\s);(?:\s|$)", tail)):
         out: List[str] = []
         for i, piece in enumerate(_split_semicolons(tail)):
             if i:
@@ -14894,7 +14925,7 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             hide = (f" (removes inherited: {', '.join(map(str, gone))})"
                     if gone else "")
             groups.setdefault(src, []).append(
-                f"- `{k}` = {_rule_value_text(ctx, mgr, k, val) if k in SECRET_RULES or k in FORMULA_RULES else repr(_hide_formula_fields(val))}{hide}"
+                f"- `{k}` = {_rule_value_text(ctx, mgr, k, val) if k in SECRET_RULES or k in FORMULA_RULES else repr(_hide_rule_fields(k, val))}{hide}"
                 f" — {desc} (type: {t}{extra})")
         parts = [f"**{name}**{default_badge} — rule breakdown"]
         if s.description:
@@ -15555,9 +15586,11 @@ def _lint_one(src: Any, mode: str, known: frozenset,
 def _child_renames(mgr: MatchManager, s: Any, kind: str, old: str,
                    new: str) -> str:
     """#555: the systems inheriting from `s` follow its rename of `old`
-    (their hides and own overrides), in the same `!system undo` step; the
-    lines saying what moved, or ""."""
+    (their hides and own overrides), and what names the entry in `s`'s and
+    their other libraries follows too, in the same `!system undo` step;
+    the lines saying what moved, or ""."""
     notes = mgr.follow_library_rename(s, kind, old, new)
+    notes += mgr.system_rename_refs(s, kind, old, new)
     return ("\n".join("↪ " + n for n in notes)) if notes else ""
 
 
@@ -28057,8 +28090,7 @@ def _diff_rule_text(ctx: ReplyContext, m: Match) -> Callable[[str, Any], str]:
             return "(hidden)"
         if hide_formulas and k in FORMULA_RULES and v not in (None, ""):
             return HIDDEN_FORMULA_TEXT
-        v = _hide_formula_fields(v)
-        return repr(v)
+        return repr(_hide_rule_fields(k, v))
     return text
 
 
@@ -33004,9 +33036,13 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         for key in ZONE_LOOK_FIELDS:
             if key in z:
                 view[key] = z[key]
+        view.update(zone_draw_fields(z))
         if z.get("tags"):
             view["tags"] = list(z["tags"])
         view.update(_grant_view(z))
+        view.update(zone_action_fields(z))
+        if z.get("clamps"):
+            view["clamps"] = z["clamps"]
         # What the zone reads from its definition (live): the hooks, look
         # fields, tags and grants it doesn't set itself.
         dname = z.get("def")
@@ -33022,6 +33058,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 for key in ZONE_LOOK_FIELDS:
                     if key in d and key not in view and key != FACING_FIELD:
                         inh[key] = d[key]
+                inh.update(zone_draw_fields(d))
                 if d.get("tags"):
                     inh["tags"] = list(d["tags"])
                 dg = {k: v for k, v in (d.get("grants") or {}).items()
@@ -33112,7 +33149,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                        f"{z.get('anchor_toward')}"
                        if z.get("anchor_shape") == "cone" else "")
                     + (" los" if z.get("anchor_los") is True else
-                       f" los={z['anchor_los']}"
+                       f" los={_hide_formula_at('los', z['anchor_los'])}"
                        if z.get("anchor_los") not in (None, False, "")
                        else ""))
             tail = (" — " + "; ".join(extras)) if extras else ""
@@ -33508,9 +33545,13 @@ def _zone_def_dict_view(d: Dict[str, Any],
     for key in ZONE_LOOK_FIELDS:
         if key in d:
             view[key] = d[key]
+    view.update(zone_draw_fields(d))
     view.update(_grant_view(d))
+    view.update(zone_action_fields(d))
     if d.get("clamps"):
         view["clamps"] = d["clamps"]
+    if d.get(ZONE_SHAPE_KEY):
+        view[ZONE_SHAPE_KEY] = d[ZONE_SHAPE_KEY]
     return _hide_formula_fields(view)
 
 
@@ -34621,9 +34662,10 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         bits = [f"{v} {k}" for k, v in (
             ("live instance(s)", n["instances"]),
             ("corpse(s)", n["corpses"]),
-            ("other definition(s)' removes / blocked_by", n["definitions"]),
-            ("immunity / resistance var(s)", n["vars"]),
-            ("zone grant(s)", n.get("zone grants", 0))) if v]
+            ("other definition(s) naming it", n["definitions"]),
+            ("unit var(s) naming it", n["vars"]),
+            ("zone grant(s)", n.get("zone grants", 0)),
+            ("tile grant(s)", n.get("tile grants", 0))) if v]
         note = _rename_rewrite(ctx, m, "status", args[1], args[2], args)
         return (
             f"Renamed status `{args[1]}` to `{args[2]}`"
@@ -36539,6 +36581,7 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         m.define_formula_function(new, list(fn.params), fn.body,
                                   overwrite=False,
                                   defaults=dict(fn.defaults or {}))
+        m.formula_functions[new].description = fn.description
         del m.formula_functions[old]
         if old in m.func_authors:
             m.func_authors[new] = m.func_authors.pop(old)
@@ -37524,6 +37567,13 @@ def _snapshot_all_matches(mgr: MatchManager) -> Dict[str, Any]:
         "objs": dict(mgr.matches),
         "hist": {mid: m.history.mark() for mid, m in mgr.matches.items()},
         "active": dict(mgr.active_by_channel),
+        # What was already said once: a warning the undone work printed (or
+        # a simulated run swallowed) is due again when it happens for real.
+        "said": {mid: (copy.deepcopy(getattr(m, "_size_unsized_warned",
+                                             None) or {}),
+                       m._atb_round_warned)
+                 for mid, m in mgr.matches.items()},
+        "kw_said": set(getattr(mgr, "_kw_warned", None) or ()),
     }
 
 
@@ -37568,6 +37618,13 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
             mgr.apply_system_rules(m)
     mgr.active_by_channel.clear()
     mgr.active_by_channel.update(snap["active"])
+    for mid, (unsized, atb) in snap.get("said", {}).items():
+        m = mgr.matches.get(mid)
+        if m is not None:
+            m._size_unsized_warned = copy.deepcopy(unsized)
+            m._atb_round_warned = atb
+    if "kw_said" in snap:
+        mgr._kw_warned = set(snap["kw_said"])
 
 
 # What `!dry` can't run (nor can a batch / macro / foreach inside it): its
@@ -37580,6 +37637,29 @@ _DRY_REFUSED_ROOTS = frozenset({
     "as", "approve", "deny", "cancel"})
 _DRY_TEMPLATE_READS = frozenset({"spawn", "list", "show", "diff", "refs",
                                  "trash", "usedby"})
+
+
+def _dry_reaches_out(name: str, args: List[str]) -> Optional[str]:
+    """Why an otherwise match-bound command would change something a
+    rollback can't undo: a rename or a replace told to rewrite the game
+    system or the server's libraries too. Previews are fine."""
+    low = [str(a).lower() for a in args]
+    if name == "search":
+        reach = [w for w in low[1:] if w in _SEARCH_SCOPE_WORDS]
+        if reach and "confirm" in low[1:] \
+                and any(w.startswith("replace=") for w in low[1:]):
+            return (f"`{reach[0]}` rewrites formulas outside the match, "
+                    f"which a rollback can't undo (without `confirm` it "
+                    f"only shows the changes)")
+        return None
+    if "rename" in low[:2]:
+        if name == "var" and "system" in low[3:]:
+            return ("`system` changes the game system, which a rollback "
+                    "can't undo (leave it out to try the match's part)")
+        if _fi_templates_opt(low):
+            return ("`templates=yes` writes the server's libraries straight "
+                    "to disk (leave it out to try the match's part)")
+    return None
 
 
 def _dry_refusal(name: str, args: List[str],
@@ -37604,6 +37684,8 @@ def _dry_refusal(name: str, args: List[str],
         why = "the prefab library is written straight to disk"
     elif name == "match" and sub in ("remove", "pause", "resume", "rng"):
         why = "a rollback can't put that back as it was"
+    else:
+        why = _dry_reaches_out(name, args)
     if why is None:
         return None
     return Refusal(f"❌ `!{root}` can't run `!{name}{' ' + sub if sub else ''}`: "
@@ -37768,6 +37850,7 @@ class _SimCtx:
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "replies", [])
         for k in ("prompt_choice", "offer_resume", "offer_confirm",
+                  "offer_choice", "offer_actions", "offer_suggestions",
                   "post_scene_image",
                   "show_scene_view", "set_autoupdate", "set_roster_autoupdate",
                   "retire_server_boards", "post_to_channel"):
@@ -38388,6 +38471,7 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     snap = _snapshot_all_matches(mgr)
     watch = _ErrorWatchCtx(ctx)
     for i, sub in enumerate(parts):
+        token = _STRICT_BATCH.set(True)
         try:
             result = await registry.dispatch_no_snapshot(
                 sub[0], sub[1:], _pos_ctx(watch, f"line {i + 1}", sub, many),
@@ -38399,6 +38483,8 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if sink is not None:
                 sink.clear()
             raise
+        finally:
+            _STRICT_BATCH.reset(token)
         if watch.error_seen or result == ASSERT_STOP:
             _restore_all_matches(mgr, snap)
             # The output a rolled-back line queued for the end of the
@@ -38532,7 +38618,7 @@ async def run_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     mgr._macro_depth = depth + 1
     mgr._macro_budget = budget
     try:
-        if await _run_script(ctx, mgr, nodes, sc, depth) == ASSERT_STOP:
+        if await _run_script(ctx, mgr, nodes, sc) == ASSERT_STOP:
             return await _stop_after_assert(ctx, f"`{path}`", 0)
     finally:
         mgr._macro_budget = outer_budget if depth > 0 else None
@@ -39184,7 +39270,7 @@ async def _macro_step(ctx: ReplyContext, args: List[str], mgr: MatchManager,
     sc = _Script(f"macro `{name}`", mac_args, budget, _count_cmds(nodes) > 1,
                  st.get("lets"))
     try:
-        result = await _run_script(ctx, mgr, step_nodes, sc, depth)
+        result = await _run_script(ctx, mgr, step_nodes, sc)
     finally:
         _GATE_LINES.reset(gate_token)
         mgr._macro_depth = depth
@@ -39205,13 +39291,23 @@ async def _macro_step(ctx: ReplyContext, args: List[str], mgr: MatchManager,
     return None
 
 
+# Set while a macro or a `!run` file executes (_run_script).
+_IN_SCRIPT: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_in_script", default=False)
+
+
 async def _run_script(ctx: ReplyContext, mgr: MatchManager, nodes: List[Any],
-                      sc: "_Script", depth: int) -> Any:
+                      sc: "_Script") -> Any:
     """Run a script's nodes (a macro run or step, a `!run` file) and report
     how it ended: `stop [text]` prints its text, `fail [text]` refuses
     naming its line (#355), a structural error refuses once from the
-    outermost run (the inner ones re-raise). Returns ASSERT_STOP when a
+    outermost script (the inner ones re-raise). Returns ASSERT_STOP when a
     failed `!assert` stopped it, "stop" / "fail" for those directives."""
+    # Whether another script runs this one: a `!batch` or `!foreach` line
+    # is no script, and reading the nesting depth as one let the error out
+    # of the batch as a crash.
+    inner = _IN_SCRIPT.get()
+    token = _IN_SCRIPT.set(True)
     try:
         return await _exec_macro(nodes, ctx, mgr, sc)
     except _MacroStop as st:
@@ -39223,11 +39319,13 @@ async def _run_script(ctx: ReplyContext, mgr: MatchManager, nodes: List[Any],
                                   (sc.where(fl.line),)))
         return "fail"
     except _MacroError as ex:
-        if depth > 0:
-            raise   # the outermost run reports it, once, and stops
+        if inner:
+            raise   # the outermost script reports it, once, and stops
         where = ex.line if isinstance(ex.line, str) else sc.label
         await refuse(ctx, Refusal(str(ex), (where,)))
         return "fail"
+    finally:
+        _IN_SCRIPT.reset(token)
 
 
 for _subs, _usage in (
@@ -39431,7 +39529,7 @@ async def macro_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         sc = _Script(f"macro `{name}`", mac_args, budget,
                      _count_cmds(nodes) > 1)
         try:
-            if await _run_script(ctx, mgr, nodes, sc, depth) == ASSERT_STOP:
+            if await _run_script(ctx, mgr, nodes, sc) == ASSERT_STOP:
                 return await _stop_after_assert(ctx, f"macro `{name}`", 0)
         finally:
             _GATE_LINES.reset(gate_token)
@@ -42074,7 +42172,7 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                 )
     await ctx.send("\n".join(lines + hidden_rows + notes))
     offer = getattr(ctx, "offer_actions", None)
-    if callable(offer) and not disguised:
+    if callable(offer) and not disguised and _may_offer():
         # #633: a button per usable action that takes no target.
         from action import usable_actions
         usable = set(usable_actions(m, actor_id))
@@ -43376,7 +43474,8 @@ async def _run_action_dispatch_impl(
         areq = APPROVED_REQUEST.get()
         approved = areq is not None and _RUN_DEPTH.get() == areq["depth"]
         if reason == "needs_choice" and nc is not None \
-                and callable(offer) and (_RUN_DEPTH.get() <= 1 or approved):
+                and callable(offer) and _may_offer() \
+                and (_RUN_DEPTH.get() <= 1 or approved):
             # #633: a menu of the options; a pick runs the command again
             # with the answer added, as a typed command. The menu comes
             # alone (L146: a ❌ refusal above every menu told the user to
@@ -43419,6 +43518,28 @@ def _clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[:n - 1].rstrip() + "…"
 
 
+def _hide_rule_fields(name: str, value: Any) -> Any:
+    """Gamerule `name`'s value with the formulas inside it hidden as
+    `_hide_formula_fields` hides a stored dict's: read under the rule's
+    name (line_kinds' `when:` entries), a stack group's `pick` expression,
+    and the look rules, which hold JSON text."""
+    if not FORMULA_TEXT_HIDDEN.get():
+        return value
+    if name == "modifier_stack_groups" and isinstance(value, dict):
+        return {k: ({**g, "pick": formula_text(g["pick"])}
+                    if isinstance(g, dict) and isinstance(g.get("pick"), str)
+                    and g["pick"] not in ("highest", "lowest") else g)
+                for k, g in value.items()}
+    if name.endswith("_sprite_effects") and isinstance(value, str):
+        try:
+            raw = json.loads(value)
+        except ValueError:
+            return value
+        shown = _hide_formula_fields(raw)
+        return value if shown == raw else json.dumps(shown)
+    return _hide_formula_fields({name: value})[name]
+
+
 def _rule_value_text(ctx: ReplyContext, mgr: MatchManager, name: str,
                      value: Any, width: int = 80) -> str:
     """A rule's value as replies print it: `(hidden)` for a secret rule
@@ -43434,7 +43555,7 @@ def _rule_value_text(ctx: ReplyContext, mgr: MatchManager, name: str,
         m = mgr.matches.get(mid) if mid is not None else None
         if m is None or not _acts_as_host(ctx, m):
             return "(hidden)"
-    return _clip(repr(_hide_formula_fields(value)), width)
+    return _clip(repr(_hide_rule_fields(name, value)), width)
 
 
 def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str) -> str:
@@ -44375,6 +44496,9 @@ def _var_rename_units(m: Match, old: str, new: str
                 for p, c in e.clamps.items()}
         lists = _unit_path_lists_moved(e.vars, old, new)
         e.mark_changed()
+        # The unit flags (held grants, watchers, passives, reactions) read
+        # the roots by name: what the var holds counts under its new one.
+        m._spatial.notify(e.id)
         m.track_template_change(e, old, deleted=True)
         m.track_template_change(e, new, deleted=False)
         for key in lists:

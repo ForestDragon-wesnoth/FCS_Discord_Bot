@@ -87,6 +87,25 @@ def _body_tree(m: Match, top: Entity) -> List[Entity]:
     return out
 
 
+def _rig_ids(m: Match, d: Dict[str, Any]) -> Tuple[str, ...]:
+    """The units saved unit `d` (its links already naming the units of `m`)
+    may share cells with when it is placed: when it rides something, or is
+    a part of a rider, everything placed so far of the whole rig (a rider
+    of a rider stands on the lowest vehicle's cells too, two riders of one
+    seat on the same ones). () for a unit on the ground."""
+    top, riding, seen = None, False, set()
+    link = d.get("mounted_on") or d.get("part_of")
+    riding = bool(d.get("mounted_on"))
+    while link and link in m.entities and link not in seen:
+        seen.add(link)
+        top = m.entities[link]
+        riding = riding or bool(top.mounted_on)
+        link = top.part_of or top.mounted_on
+    if top is None or not riding:
+        return ()
+    return tuple(u.id for u in _body_tree(m, top))
+
+
 def _hidden_rider(m: Match, u: Entity) -> bool:
     """Whether `u` rides inside its vehicle (a slot with no region): off
     the ground, carried with its vehicle."""
@@ -211,8 +230,11 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
         data["voids"] = voids
     carriers: List[str] = []
     if "units" in kinds:
+        # A rider whose vehicle isn't a unit now (it sits on the wreck,
+        # mount_on_vehicle_death keep) hangs on nothing the prefab saves.
         tops = [e for e in m.entities.values()
-                if e.map == mp.name and not e.part_of and not e.mounted_on]
+                if e.map == mp.name and not e.part_of
+                and (not e.mounted_on or e.mounted_on not in m.entities)]
         for top in sorted(tops, key=lambda e: (e.y, e.x, e.id)):
             tree = _body_tree(m, top)
             # A rider hidden inside its vehicle covers no ground cell: it
@@ -231,8 +253,14 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
             tok = logic._SAVING_TO_LIBRARY.set(True)
             try:
                 for u in tree:
-                    data["units"].append(saved_unit_dict(m, u, xa, ya,
-                                                         notes))
+                    d = saved_unit_dict(m, u, xa, ya, notes)
+                    if u.mounted_on and u.mounted_on not in m.entities:
+                        d.pop("mounted_on", None)
+                        d.pop("mount_slot", None)
+                        notes.append(f"`{u.id}` rides the corpse of "
+                                     f"`{u.mounted_on}`; the prefab saves "
+                                     f"it standing on its own.")
+                    data["units"].append(d)
                     saved_ids.add(u.id)
                     if m.maps_carried_by(u.id):
                         carriers.append(u.id)
@@ -610,6 +638,8 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
                     entry.get(logic.SPRITE_EFFECTS_KEY),
                     f"{who}: zone definition `{ename}`: "
                     f"`{logic.SPRITE_EFFECTS_KEY}`")
+                _check_zone_looks(entry, f"{who}: zone definition "
+                                         f"`{ename}`")
                 if isinstance(entry, dict) and entry.get(
                         logic.ZONE_SHAPE_KEY) is not None:
                     try:
@@ -788,6 +818,10 @@ def check_level(d: Dict[str, Any], name: str, who: str, where: str,
             cell(c[0], c[1], f"a cell of zone `{zname}`")
             not_void(c[0], c[1], f"a cell of zone `{zname}`")
         _check_grant_condition(z, f"{who}: zone `{zname}`")
+        logic.check_sprite_effects(
+            z.get(logic.SPRITE_EFFECTS_KEY),
+            f"{who}: zone `{zname}`: `{logic.SPRITE_EFFECTS_KEY}`")
+        _check_zone_looks(z, f"{who}: zone `{zname}`")
     if d.get("maps") is not None:
         check_map_records(d["maps"], name, who, where, by_id, ids, depth,
                           label)
@@ -865,6 +899,25 @@ def _check_grant_condition(z: Dict[str, Any], who: str) -> None:
     except SyntaxError as ex:
         raise VTTError(f"{who}: its grant_condition doesn't parse "
                        f"({ex.msg}).")
+
+
+def _check_zone_looks(z: Dict[str, Any], who: str) -> None:
+    """A carried zone's / definition's `looks` (#264) is a list `!zone
+    looks` would take, its conditions parsing as expressions."""
+    looks = z.get(logic.LOOKS_KEY)
+    if looks is None:
+        return
+    problem = logic.check_looks(looks)
+    if problem:
+        raise VTTError(f"{who}: {problem}")
+    for i, ent in enumerate(looks, 1):
+        cond = ent.get("condition")
+        if isinstance(cond, str) and cond.strip():
+            try:
+                ast.parse(cond, mode="eval")
+            except SyntaxError as ex:
+                raise VTTError(f"{who}: look {i}'s condition doesn't parse "
+                               f"({ex.msg}).")
 
 
 def _check_unit_dict(u: Any, name: str, where: str,
@@ -1002,11 +1055,10 @@ def _check_formula_function(entry: Dict[str, Any], name: str,
 
 
 # The values a status definition's fields take (`!status stack|when|...`).
-_STATUS_STACK_MODES = ("layered", "refresh", "add_level", "extend",
-                       "replace", "none")
-_STATUS_TICK_WHENS = ("turn_end", "turn_start", "round_start", "round_end",
-                      "source_turn_start", "source_turn_end",
-                      "never")
+# The engine's own lists: a copy here refused `layered_sum` (#625), so a
+# prefab carrying such a status couldn't be stamped or loaded.
+_STATUS_STACK_MODES = logic.STACK_MODES
+_STATUS_TICK_WHENS = logic.STATUS_TICK_WHENS
 
 
 def _check_status_definition(entry: Dict[str, Any], name: str,
@@ -1069,7 +1121,10 @@ def _check_status_definition(entry: Dict[str, Any], name: str,
                        ("on_transform", logic.TRANSFORM_STATUS_FLAGS),
                        ("if_source_lost", logic.STATUS_SOURCE_LOST_MODES),
                        ("duration_mode", logic.STATUS_DURATION_MODES),
-                       ("duration_when", logic.STATUS_TICK_WHENS)):
+                       ("duration_when", logic.STATUS_TICK_WHENS),
+                       ("suppressed_countdown", logic.SUPPRESSED_COUNTDOWNS),
+                       (logic.TEAM_WRITE_FIELD, logic.TEAM_WRITE_MODES),
+                       (logic.STATUS_DEATH_FIELD, logic.STATUS_DEATH_MODES)):
         if entry.get(k) is not None and entry[k] not in choices:
             raise VTTError(f"{who}: `{k}` must be one of "
                            f"{', '.join(choices)}.")
@@ -1911,7 +1966,7 @@ def _spawn_each(m: Match, mp: Map, pf: Dict[str, Any],
                 log.append(note)
         ne = Entity.from_dict(d)
         ne.map = None
-        token = logic.PLACEMENT_IGNORE.set((vehicle,) if vehicle else ())
+        token = logic.PLACEMENT_IGNORE.set(_rig_ids(m, d))
         try:
             _, slog = ne.spawn(m, x + int(u["x"]), y + int(u["y"]),
                                map_name=mp.name)

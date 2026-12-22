@@ -509,6 +509,20 @@ _ACTION_KEYS = (
     ("list_note", "eval", True, " list_note"))
 
 
+def _spans(line: str) -> List[Tuple[int, int]]:
+    """The `$( ... )` pieces of a command line. A `$(` that never closes
+    (an `if` directive holding "$(" as text) is read as text: one such
+    macro line refused every rename and search of the match."""
+    while True:
+        try:
+            return list(_formula._dollar_spans(line))
+        except VTTError:
+            at = line.rfind("$(")
+            if at < 0:
+                return []
+            line = line[:at] + "  " + line[at + 2:]
+
+
 def _q(x: Any) -> str:
     return f"`{x}`"
 
@@ -2172,7 +2186,7 @@ def _analyze_command(text: str) -> Analysis:
         line = _HOLE_RE.sub(lambda mo: "_" + "x" * (len(mo.group(0)) - 1),
                             raw)
         pieces: List[Tuple[int, str, str]] = []
-        for a, b in _formula._dollar_spans(line):
+        for a, b in _spans(line):
             pieces.append((a + 2, line[a + 2:b - 1], "eval"))
         stripped = line.lstrip().lstrip("!")
         words = stripped.split()
@@ -2187,7 +2201,7 @@ def _analyze_command(text: str) -> Analysis:
         else:
             for mo in _QUOTED_RE.finditer(line):
                 if any(a <= mo.start() < b for a, b in
-                       _formula._dollar_spans(line)):
+                       _spans(line)):
                     continue
                 inner = mo.group(1) if mo.group(1) is not None \
                     else mo.group(2)
@@ -3061,7 +3075,7 @@ def _command_formulas(text: str) -> List[Tuple[str, str]]:
     for raw in text.split("\n"):
         line = _HOLE_RE.sub(lambda mo: "_" + "x" * (len(mo.group(0)) - 1),
                             raw)
-        for a, b in _formula._dollar_spans(line):
+        for a, b in _spans(line):
             out.append((line[a + 2:b - 1], "eval"))
         stripped = line.lstrip().lstrip("!")
         if stripped.startswith("eval ") and "$(" not in line:

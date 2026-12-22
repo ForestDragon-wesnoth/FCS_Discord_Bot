@@ -22541,7 +22541,7 @@ SCENARIO 767 — Renames (status, zone, table, macro) and copies
 !passive add a p1 on_turn_start "status_apply(self, 'burn', 1)"
 !ent kill b
 !status rename burn fire
-?? Renamed status `burn` to `fire` (with 2 live instance(s), 1 corpse(s), 1 other definition(s)' removes / blocked_by).
+?? Renamed status `burn` to `fire` (with 2 live instance(s), 1 corpse(s), 1 other definition(s) naming it).
 ?? 🔁 Rewrote 1 stored formula(s) naming status `burn`:
 ?? - `a` passive `p1` line 1: `status_apply(self, 'fire', 1)`
 !assert "status_has('a', 'fire') and status_has('oarm', 'fire') and not status_has('a', 'burn')"
@@ -62219,3 +62219,297 @@ drops such a counter as it drops `orc3`'s: a saved `mk2_2` that is taken becomes
 the next free `mk2_<n>`, and a saved `orc_1` stamps as `orc` (it stamped as
 `orc_`). Ids that differ only in their counter still never suggest each
 other (`mk3` offers no `mk2_2`).
+
+SCENARIO 1554 — A zone keeps its looks and sprite effects, and a team its colour, across a restart, an undo and a prefab (pass 58)
+---------------------------------------------------------------------------------------------------------------------------------
+
+!match new lk58 Looks 10 8
+!match use lk58
+!ent add ogre Ogre 30 6 5 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre team red
+!map teamcolor red [200,40,10] ascii=red
+!zone def new trap
+!zone def looks trap [{"glyph":"^","condition":"data.armed == True"},{"glyph":"_"}]
+!zone def effect trap add dim opacity amount=0.5
+!zone place trap 2 2 name=t1
+!zone set t1 armed true
+!zone new pit
+!zone cell add pit 4 2
+!zone looks pit [{"glyph":"O"}]
+!zone effect pit add dim opacity amount=0.4
+!map
+?? ^
+?? O
+!as restart
+!match use lk58
+!map
+?? ^
+?? O
+!zone info pit full
+?? "sprite_effects"
+!zone info t1 full
+?? "looks"
+!map teamcolor list
+?? 200
+!zone set t1 armed false
+!ent hp ogre -1
+!undo command 2
+!map
+?? ^
+?? O
+!prefab save corner 1 1 5 3
+!map new annex from=corner
+!map annex
+?? O
+!prefab import bad {"kind":"prefab","width":1,"height":1,"system":"default","zones":{"z":{"cells":[[0,0]],"looks":[{"glyphy":"x"}]}}}
+?? look 1 holds `glyphy`
+HARNESS-ALLOWS-ERRORS
+
+Expected: a zone's own `looks` and `sprite_effects`, a zone definition's
+`looks`, and a team colour given as [r,g,b] with its text colour come back
+after a restart and an undo (they were left out of the saved form, so the
+trap turned back into a plain zone and the team lost its colour), and a
+prefab carries them. `!zone info ... full` lists them. An imported prefab's
+looks are checked as `!zone looks` checks them.
+
+SCENARIO 1555 — Renaming a status or a definition takes along everything that names it (pass 58)
+------------------------------------------------------------------------------------------------
+
+!match new rn58 Renames 12 8
+!match use rn58
+!zone def new ring
+!zone def data ring n 1
+!zone def new ash
+!zone def data ring expires_into ash
+!zone def hook ring on_enter "match_var_set('entered', match_var_get('entered', 0) + 1)"
+!status def burn
+!status def wet
+!status aura burn ring radius=1
+!status suspended_by wet burn
+!status level wet 2 status_immune burn
+!status passive burn add p on_turn_start "this_passive_unit.n = get(this_passive_unit, 'n', 0) + 1"
+!ent add ogre Ogre 30 6 4 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre equipped.ring.grants.burn.level 1
+!assert "status_has('ogre', 'burn') and zone_exists('ring')"
+!zone set ring n 7
+!turn next
+!turn next
+!match var set entered 0
+!status rename burn fire
+?? unit var(s) naming it
+?! loses
+?! gains
+!assert "status_has('ogre', 'fire') and not status_has('ogre', 'burn') and zone_get('ring', 'n') == 7"
+!assert "match_var_get('entered') == 0 and passive_get('ogre', 'p', 'n', unit='ogre') == 2"
+!status info wet
+?? "suspended_by": "fire"
+?? "status_immune": "fire"
+!zone def rename ash dust
+!zone def info ring
+?? "expires_into": "dust"
+!tile def new lava
+!tile def new rock
+!tile def data lava expires_into rock
+!tile def rename rock stone
+!tile def info lava
+?? "expires_into": "stone"
+!func def dbl x "x * 2"
+!func describe dbl Doubles a number.
+!macro set odd "if len('$(') > 1\nlog dbl\nend"
+!func rename dbl twice
+?? Renamed formula function `dbl` to `twice`.
+!func info twice
+?? Doubles a number.
+!var rename equipped worn
+?? Ogre loses fire.
+!var rename worn equipped
+?? Ogre gains fire.
+!system new base
+!system new kid parent=base
+!system status def base burn
+!system zone new base pool
+!system zone grant base pool burn level=1
+!system tile new base ember
+!system tile grant base ember burn
+!system status def kid mud
+!system status removes kid mud burn
+!system status rename base burn fire
+?? ↪ `base`: zone definition `pool`; tile template `ember` name `fire` now.
+?? ↪ `kid`: status `mud` names `fire` now.
+!match new fresh Fresh 6 6 kid
+!match use fresh
+!ent add hero Hero 10 1 1 5
+!zone place pool 2 2
+!ent tp hero 2 2
+!assert "status_has('hero', 'fire') and not status_has('hero', 'burn')"
+
+Expected: `!status rename` renames the status in item grants, in other
+statuses' suspended_by and level entries, on its aura zone and in the data
+its passive kept; the ogre holds it throughout, so nothing is gained or
+lost, no enter hook fires, and the zone's data stays. A zone definition's
+or tile template's `expires_into` follows its rename. A function keeps its
+description, and a macro line holding "$(" as text stops no rename.
+Renaming the var an item hangs under takes its grant off and back in the
+same command. A system's rename follows into the system's other libraries
+and into the systems inheriting from it.
+
+SCENARIO 1556 — A macro's error inside a batch, and what a dry run or a strict batch may not do (pass 58)
+---------------------------------------------------------------------------------------------------------
+
+!match new sc58 Script 10 8
+!match use sc58
+!ent add hero Hero 20 1 1 5
+!macro set bad "ent hp hero -1\nif nosuch > 1\nent hp hero -5\nend"
+!batch macro run bad ; ent hp hero -2
+?? ❌ line 1
+?? macro `bad`
+?! 💥
+!assert "entity['hero'].hp == 17"
+!batch strict ent hp hero -3 ; macro run bad ; ent hp hero -2
+?? ⏹ strict batch stopped at line 2
+?! 💥
+!assert "entity['hero'].hp == 17"
+!foreach all ; macro run bad
+?? macro `bad`
+?! 💥
+!assert "entity['hero'].hp == 16"
+!ent set_var hero actions.pick.target none
+!ent set_var hero actions.pick.body "x = choose('Which?', ['fire', 'ice'])\nentity[self].el = x"
+!dry action hero pick
+?? needs a choice ('Which?': fire, ice)
+?! 🔽 menu
+!simulate 2 action hero pick
+?! 🔽 menu
+!batch strict ent hp hero -1 ; action hero pick
+?? ⏹ strict batch stopped at line 2
+!assert "entity['hero'].hp == 16 and not var_has('hero', 'el')"
+!action hero pick
+?? 🔽 menu
+?choose ice
+!assert "entity['hero'].el == 'ice'"
+!dry var rename el element system
+?? `system` changes the game system, which a rollback can't undo
+!dry search entity replace=unit templates confirm
+?? rewrites formulas outside the match
+!dry var rename el element
+?? Renamed var `el` to `element`
+!assert "var_has('hero', 'el')"
+!dry template import rat {"name":"Rat","vars":{"hp":3,"max_hp":3}}
+?? ❌ `!dry` can't run `!template import`
+!batch template import rat {"name":"Rat","vars":{"hp":3,"max_hp":3,"initiative":1}}
+?! ❌
+!dry ent looks hero [{"glyph":"@"}]
+?? `hero` looks
+!batch ent looks hero [{"glyph":"@"}]
+!map
+?? @
+HARNESS-ALLOWS-ERRORS
+
+Expected: a macro whose `if` can't be read refuses with its line inside a
+batch, a strict batch and a sweep (it used to crash the batch and undo all
+of it); the other lines of a plain batch run, a strict batch goes back.
+A choice menu isn't posted from a dry run, a simulation or a strict batch:
+its click acted for real, and a strict batch went on past the open choice;
+the refusal lists the options. A dry run refuses a rename or replace that
+would write the game system or the server's libraries, and tries the
+match's part. A one-line batch or dry run keeps a JSON argument whole.
+
+SCENARIO 1557 — Prefabs keep a rider on a rider, a unit on a wreck, summed layers and a unit reference (pass 58)
+----------------------------------------------------------------------------------------------------------------
+
+!system schema set default target unit
+!match new pf58 Rigs 14 10
+!match use pf58
+!ent add horse Horse 30 2 2 5
+!ent set_var horse footprint_w 3
+!ent set_var horse footprint_h 3
+!ent set_vars horse slots.saddle.capacity=1 slots.saddle.region=center
+!ent add hero Hero 20 6 2 7
+!ent set_vars hero slots.shoulder.capacity=1 slots.shoulder.region=all
+!ent add imp Imp 5 7 2 3
+!mount hero horse saddle
+!mount imp hero shoulder
+!status def bleed
+!status stack bleed layered_sum
+!status apply imp bleed 2 3
+!status apply imp bleed 1 2
+!ent add cart Cart 10 6 6
+!ent set_var cart slots.seat.capacity 1
+!ent add jo Jo 5 7 7
+!mount jo cart seat
+!system set default mount_on_vehicle_death keep
+!ent kill cart
+!ent add ally Ally 10 1 6 4
+!ent set_var ally target horse
+!prefab save camp 1 1 8 8
+?? ⚠️ `jo` rides the corpse of `cart`; the prefab saves it standing on its own.
+!prefab show camp
+?? 3 units
+!match new pf58b Rigs2 14 10
+!match use pf58b
+!prefab stamp camp 3 2
+?? 🧱 Stamped prefab `camp`
+!assert "mount_of('imp') == 'hero' and mount_of('hero') == 'horse' and status_level('imp', 'bleed') == 3"
+!assert "entity['jo'].x == 8 and entity['ally'].target == 'horse'"
+!assert "in_bounds(4, 3) and occupies('horse', 6, 5)"
+
+Expected: the imp rides the hero who rides the horse, all three on the
+horse's cells, and the stamp seats them again (it refused with "Cell
+already occupied", and the prefab couldn't even be shown). Jo sits on the
+wreck of the cart: the prefab takes them along standing on their own,
+with a note (they used to be left out without a word). A status stacking
+by summed layers is carried, and a var holding a unit's id may name a
+unit of the same stamp that arrives later.
+
+SCENARIO 1558 — Every stored formula reads as hidden to players under formula_text_visibility host (pass 58)
+------------------------------------------------------------------------------------------------------------
+
+!system set default formula_text_visibility host
+!system linekind set default rad when:7001<0
+!match new ft58 Hidden 10 8
+!match use ft58
+!ent add a A 10 5 1 1
+!ent set_var a __done_condition "7002 < 0"
+!ent set_vars a actions.hit.target=none actions.hit.body="entity[self].n=1" actions.hit.cooldown="7003 - 7000"
+!status def burn
+!status suspended_while burn "7004 < 0"
+!zone new z1
+!zone cell add z1 2 2
+!zone set z1 move_block "7005 < 0"
+!zone new au
+!zone anchor au a 2 los=when:7006<0
+!zone looks z1 [{"glyph":"g","condition":"7007 > 0"}]
+!as player ana
+!ent get a __done_condition
+?! 7002
+!ent get a actions.hit
+?! 7003
+!ent get a actions.hit.cooldown
+?! 7003
+!action info a hit
+?! 7003
+!status info burn
+?! 7004
+!zone list
+?! 7006
+!zone info z1
+?! 7005
+!help rule line_kinds
+?! 7001
+!system linekind list default
+?! 7001
+!as host
+!zone list
+?? los=when:7006<0
+!status info burn
+?? 7004
+HARNESS-ALLOWS-ERRORS
+
+Expected: a zone's move_block, a status's suspended_while, a unit's
+__done_condition, an action's cooldown expression and a `when:` line kind
+(an aura's, the line_kinds rule's) are GM formulas too: a player reads
+them as `(hidden)` wherever they show, a host in full.
