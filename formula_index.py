@@ -7,12 +7,8 @@ which every feature built on it inherits and says in its replies.
 
 - The slot registry: `match_slots(m)`, `system_slots(mgr, s)`,
   `template_slots(name, tpl)`, `prefab_slots(name, pf)` yield `Slot`s.
-  The older lint generators (`_match_formula_slots`,
-  `_system_formula_slots`, moved here from vtt_commands.py) keep their
-  labels; the registry adds the places they never read (modifier
-  records, looks and sprite-effect conditions, mount slots, schedules,
-  macros, aliases, tables, actions and data outside the scanned roots,
-  status instances, corpses, team / match / map data).
+  `_system_formula_slots` (a system's formulas as an import checks
+  them) is the older, narrower list.
 - The analysis: `analyze(text, mode)` (memoized by text) records calls,
   var references and names in known argument positions (`NAME_ARGS`,
   drift-guarded at import), follows the simple run-time names (a local
@@ -110,150 +106,6 @@ def _passive_slots(where: str, formula: Any, condition: Any):
     if isinstance(condition, str) and condition.strip():
         yield (f"{where} condition", condition, "eval", PASSIVE_DATA_ROOTS,
                "attr")
-
-
-def _action_slots(where: str, act: Any):
-    """Lint slots of one action: its programs (the body starts with its
-    `prepare`'s locals) and, for a reaction (#36), its halves and
-    expressions."""
-    from formula import program_locals
-    pre = program_locals(act.prepare) if act.prepare else frozenset()
-    yield (where, act.body, "exec", pre, True)
-    for key in ("prepare", "cost"):
-        yield (f"{where} {key}", getattr(act, key), "exec",
-               pre if key == "cost" else frozenset(), True)
-    for key in ("affects", "target_condition"):
-        yield (f"{where} {key}", getattr(act, key), "eval", frozenset(),
-               False)
-    # A precondition and a reaction's condition read `source` / `args`
-    # by attribute (Y4, Y7).
-    if act.condition:
-        yield (f"{where} condition", act.condition, "eval", frozenset(),
-               True)
-    spec = act.reaction
-    if spec is not None:
-        for key in ("before", "after"):
-            yield (f"{where} {key}", getattr(spec, key), "exec",
-                   frozenset(), True)
-        for key in ("condition", "auto_when"):
-            yield (f"{where} {key}", getattr(spec, key), "eval",
-                   frozenset(), True)
-
-
-def _match_formula_slots(m: Match):
-    """Every formula match `m` stores, as (where, source, mode, params,
-    action_mode): its functions, global / team / unit passives, unit
-    actions, watchers, status ticks, tile templates' and tiles' hooks and
-    block / opaque conditions, zones' and zone definitions' hooks and
-    conditions. Read by
-    `!system lint` and by renames looking for formulas that name a thing."""
-    from action import discover_actions
-    for fname, fn in sorted(m.formula_functions.items()):
-        yield (f"function `{fname}`", fn.body, "exec", frozenset(fn.params),
-               False)
-    for pid, p in sorted(m.global_passives.items()):
-        yield from _passive_slots(f"global passive `{pid}`", p.formula,
-                                  p.condition)
-    for team, ps in sorted(m.team_passives.items()):
-        for pid, p in sorted(ps.items()):
-            yield from _passive_slots(f"team `{team}` passive `{pid}`",
-                                      p.formula, p.condition)
-    for eid, e in sorted(m.entities.items()):
-        for pid, p in sorted(e.passives.items()):
-            yield from _passive_slots(f"`{eid}` passive `{pid}`",
-                                      p.formula, p.condition)
-        for _aname, acts in sorted(discover_actions(e, m.rules).items()):
-            for act in acts:
-                yield from _action_slots(f"`{eid}` action `{act.full_path}`",
-                                         act)
-    for lib_name, noun in (("damage_steps", "damage"),
-                           ("healing_steps", "healing")):
-        for sname, step in sorted(getattr(m, lib_name).items()):
-            yield (f"{noun} step `{sname}`", step.get("formula"), "exec",
-                   frozenset(), True)
-    for wname, w in sorted(m.watchers.items()):
-        yield (f"watcher `{wname}` condition", w.get("condition"), "eval",
-               frozenset(), False)
-        yield (f"watcher `{wname}` effect", w.get("effect"), "exec",
-               frozenset(), False)
-    # Watchers units hold (their own vars, items, statuses, team data).
-    for eid, e in sorted(m.entities.items()):
-        for src, wname, spec, problem in m.held_watchers(e):
-            if problem is None and not src.startswith(("status:", "team:")):
-                yield from _watcher_slots(f"`{eid}` watcher `{wname}` "
-                                          f"(`{src}`)", spec)
-    for team, td in sorted(m.team_data.items()):
-        bundle = td.get("watchers") if isinstance(td, dict) else None
-        for wname, spec in sorted((bundle if isinstance(bundle, dict)
-                                   else {}).items()):
-            yield from _watcher_slots(f"team `{team}` watcher `{wname}`",
-                                      spec)
-    for sname, sdef in sorted(m.status_definitions.items()):
-        for where, spec in _status_watchers(sdef):
-            yield from _watcher_slots(f"status `{sname}` {where}", spec)
-        yield from _status_passive_slots(sname, sdef)
-    # Passives units' items hold (#208).
-    for eid, e in sorted(m.entities.items()):
-        for src, pid, spec, problem, sname in m.held_passive_entries(e):
-            if sname is None and isinstance(spec, dict):
-                yield from _passive_slots(f"`{eid}` passive `{pid}` "
-                                          f"(`{src}`)", spec.get("formula"),
-                                          spec.get("condition"))
-    for sname, sdef in sorted(m.status_definitions.items()):
-        yield f"status `{sname}` tick", sdef.get("tick"), "exec", frozenset(), False
-        hooks = sdef.get("hooks")
-        for hook, src in sorted((hooks if isinstance(hooks, dict)
-                                 else {}).items()):
-            yield (f"status `{sname}` {hook} hook", src, "exec", frozenset(),
-                   False)
-        for fld in STATUS_UNLESS_FIELDS:
-            yield (f"status `{sname}` {fld}{UNLESS_SUFFIX}",
-                   sdef.get(fld + UNLESS_SUFFIX), "eval", frozenset(), False)
-        for where, src, mode in _status_level_formulas(sdef):
-            yield (f"status `{sname}` {where}", src, mode, frozenset(), False)
-    for tname, tpl in sorted(m.tile_templates.items()):
-        for when, src in sorted(tpl.hooks.items()):
-            yield (f"tile template `{tname}` hook `{when}`", src, "exec",
-                   frozenset(), False)
-        for key in ("block", "opaque"):
-            yield (f"tile template `{tname}` {key}", tpl.data.get(key), "eval",
-                   frozenset(), False)
-        yield (f"tile template `{tname}` grant_condition",
-               tpl.grant_settings.get("grant_condition"), "eval",
-               frozenset(), False)
-    many = len(m.maps) > 1
-    for mp in m.maps.values():
-        on = f" on `{mp.name}`" if many else ""
-        for (x, y), tile in sorted(mp.tiles.items()):
-            if not isinstance(tile, dict):
-                continue
-            for when, src in sorted((tile.get("hooks") or {}).items()):
-                yield (f"tile ({x},{y}){on} hook `{when}`", src, "exec",
-                       frozenset(), False)
-            for key in ("block", "opaque", "grant_condition"):
-                yield (f"tile ({x},{y}){on} {key}", tile.get(key), "eval",
-                       frozenset(), False)
-    for zname in m.zone_names():
-        z = m.find_zone(zname)
-        for when, src in sorted((z.get("hooks") or {}).items()):
-            yield (f"zone `{zname}` hook `{when}`", src, "exec", frozenset(),
-                   False)
-        for key in ("block", "opaque"):
-            yield (f"zone `{zname}` {key}", (z.get("data") or {}).get(key),
-                   "eval", frozenset(), False)
-        yield (f"zone `{zname}` grant_condition", z.get("grant_condition"),
-               "eval", frozenset(), False)
-    for dname, zdef in sorted(m.zone_definitions.items()):
-        for when, src in sorted((zdef.get("hooks") or {}).items()):
-            yield (f"zone definition `{dname}` hook `{when}`", src, "exec",
-                   frozenset(), False)
-        for key in ("block", "opaque"):
-            yield (f"zone definition `{dname}` {key}",
-                   (zdef.get("data") or {}).get(key), "eval", frozenset(),
-                   False)
-        yield (f"zone definition `{dname}` grant_condition",
-               zdef.get("grant_condition"), "eval", frozenset(), False)
-
 
 
 def _function_or_none(fdef: Any) -> "Optional[FormulaFunction]":
@@ -421,11 +273,6 @@ class Slot(NamedTuple):
     # `watcher`); empty where the lint doesn't judge bindings (actions,
     # conditions, rules, functions).
     hooks: Tuple[str, ...] = ()
-
-
-def _slot(t: Tuple, **kw: Any) -> Slot:
-    """A Slot from one of the older generators' 5-tuples."""
-    return Slot(t[0], t[1], t[2], t[3], t[4], **kw)
 
 
 def _w(setter: Optional[Setter], path: Tuple[str, ...]
@@ -1752,22 +1599,6 @@ class _Text:
         return (self.offset(node.lineno, node.col_offset),
                 self.offset(node.end_lineno, node.end_col_offset))
 
-    def line_of(self, offset: int) -> int:
-        """The 1-based normalized line holding stored offset `offset`."""
-        n = 0
-        for j, b in enumerate(self.back):
-            if b >= offset:
-                n = j
-                break
-        else:
-            n = len(self.norm)
-        lo = 0
-        for k, st in enumerate(self.line_starts):
-            if st <= n:
-                lo = k
-        return lo + 1
-
-
 def _binding_names() -> frozenset:
     names = set(_formula.HOOK_CONTEXT_NAMES)
     for n in ("actor", "target", "args", "source", "vehicle", "rider",
@@ -2607,17 +2438,6 @@ def match_data_stores(m: Match) -> Iterator[Tuple[str, Any]]:
     for zname in m.zone_names():
         z = m.find_zone(zname) or {}
         yield f"zone `{zname}` data", z.get("data") or {}
-
-
-def scope_funcs(slots: List[Slot], defaults: Dict[str, Dict[str, Any]]
-                ) -> Dict[str, Tuple[Tuple[str, ...], Dict[str, Any]]]:
-    """The `!func`s among `slots` as name -> (params, defaults)."""
-    out: Dict[str, Tuple[Tuple[str, ...], Dict[str, Any]]] = {}
-    for sl in slots:
-        if sl.func_name and sl.func_name not in out:
-            out[sl.func_name] = (sl.func_params,
-                                 dict(defaults.get(sl.func_name) or {}))
-    return out
 
 
 # ---------------------------------------------------------------------------

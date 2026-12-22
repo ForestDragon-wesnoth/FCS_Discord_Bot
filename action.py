@@ -1434,16 +1434,6 @@ def discover_mount_actions(
     return out
 
 
-def fold_name(name: str, rules: Dict[str, Any]) -> str:
-    """Apply the action_names_case_sensitive rule to a name token. If
-    case-sensitive (default), returned unchanged. If False, lowercased.
-    Used by the !action handler when matching the user's typed name
-    against the discovered name set."""
-    if rules.get("action_names_case_sensitive", True):
-        return name
-    return name.lower()
-
-
 def lookup_action(
     actions_by_name: Dict[str, List[Action]],
     requested: str, rules: Dict[str, Any],

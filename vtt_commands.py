@@ -39,8 +39,8 @@ from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LIN
 # Clamp system
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
 import formula_index
-from formula_index import (_watcher_slots, _status_watchers, _status_passive_slots, _passive_slots, _action_slots,
-                           _match_formula_slots, _function_or_none, _system_formula_slots, _status_level_formulas)
+from formula_index import (_function_or_none, _status_level_formulas,
+                           _system_formula_slots)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
 from logic import is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
@@ -5881,17 +5881,6 @@ def _parse_scalar(token: str):
 # set/delete that bypasses hooks for some new purpose, use the existing
 # remove_var_silent escape hatch or add a write_var_silent if the need is
 # strong enough to justify another escape API.
-
-
-def _format_vars_blob(vars_dict: dict) -> str:
-    if not vars_dict:
-        return "**vars**: (empty)"
-    try:
-        blob = json.dumps(vars_dict, indent=2, ensure_ascii=False)
-    except Exception:
-        # Fallback if something unserializable sneaks in
-        blob = str(vars_dict)
-    return "**vars**:\n```json\n" + blob + "\n```"
 
 
 def _passive_opts(tokens: List[str]):
@@ -15649,32 +15638,6 @@ _MENTION_KINDS = {"map": "map", "tile template": "tile_template",
                   "status": "status", "macro": "macro", "table": "table",
                   "function": "function", "template": "template",
                   "prefab": "prefab", "selector": "selector"}
-
-
-def _mentions_note(m: Match, name: str, what: str) -> Optional[str]:
-    """After a rename: a ⚠️ naming the stored formulas that still name
-    `what` `name`, found by the formula index (#568): names in known
-    argument positions (followed through locals, lists and `!func`
-    parameters), mentions in macro and alias text, and a count of the
-    references the index can't follow. They are left as written."""
-    mgr = CURRENT_WORKSPACE.get()
-    kind = _MENTION_KINDS.get(what)
-    if mgr is None or kind is None:
-        return None
-    hits, unf = _fi_uses(None, mgr, m, kind, name)
-    if not hits and not unf:
-        return None
-    limit = int(m.rules.get("search_result_limit", 50))
-    out: List[str] = []
-    if hits:
-        out.append(f"⚠️ {len(hits)} stored formula line(s) still name "
-                   f"{what} `{name}` and were left as written:")
-        out += _fi_capped([_fi_line(h) for h in hits], limit)
-    if unf:
-        out.append(f"⚠️ {len(unf)} reference(s) the formula index can't "
-                   f"follow may name {what} `{name}` too (`!search "
-                   f"name:{kind}:{name}`).")
-    return "\n".join(out)
 
 
 def _system_lint(mgr: MatchManager, s: Any) -> str:

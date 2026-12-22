@@ -15271,21 +15271,6 @@ class Entity:
             f"first, or ride a slot that controls movement."
         )
 
-    def take_damage(self, amount: int):
-        # Pass the raw post-damage intent through the chokepoint. If a min
-        # clamp on hp is configured, it'll engage; otherwise hp can go
-        # negative (which is meaningful — negative hp distinguishes
-        # "downed but revivable" from larger numbers indicating overkill).
-        self.hp = self.hp - max(0, amount)
-
-    def heal(self, amount: int):
-        # Pass the raw post-heal intent through the chokepoint. The default
-        # system ships with a soft clamp on hp ≤ max_hp, so normal heals
-        # clamp to max_hp. To allow overheal, callers should write to hp
-        # directly with bypass_clamp=True (only available at the command
-        # layer / direct write_var call — not from formulas).
-        self.hp = self.hp + max(0, amount)
-
     # ---------- high-level actions (Entity-owned) ----------
     @_holds_arrivals
     def spawn(self, match: "Match", x: int, y: int, initiative: Optional[int] = None,
@@ -15685,8 +15670,7 @@ class Entity:
             # actual move). Matches the intuition that "tp to where I
             # am" is a no-op rather than a fire-and-reverse cycle.
             mark = m.move_mark(self)
-            log.extend(m.fire_footprint_tile_exit(self.id, old_cells, new_cells))
-            log.extend(m.fire_footprint_zone_exit(self.id, old_cells, new_cells))
+            log.extend(m._leaving_hooks(self, old_cells, new_cells, mark))
             if m.move_settled(self, mark):
                 return log       # a hook decided where it is
             try:
@@ -15832,12 +15816,10 @@ class Entity:
             # on_stop fires once per final footprint cell, even if no actual
             # movement happened (zero-step move_dirs) — empty step_path
             # means no transit and therefore no stop.
-            final_cells = m.entity_cells(self, self.x, self.y)
-            log.extend(m.fire_footprint_tile_stop(self.id, final_cells))
-            log.extend(m.fire_footprint_zone_stop(self.id, final_cells))
-            riders = m.carried_rider_cells(self.id)
-            if riders and self.id in m.entities:
-                log.extend(m.carry_riders(self.id, riders, True))
+            mark = m.move_mark(self)
+            log.extend(m._stopping_hooks(self))
+            if m.move_settled(self, mark):
+                return log
             # on_entity_moved fires ONCE for the whole stepwise move,
             # with from = origin and to = final position. Step-level
             # observation is via tile on_enter/on_exit; on_entity_moved
@@ -15917,8 +15899,8 @@ class Entity:
                 # Per-step, fire on_exit/on_cell_exit for the cells the
                 # footprint vacates this step and the boundary on_exit for
                 # zones it fully leaves.
-                log.extend(m.fire_footprint_tile_exit(self.id, old_cells, new_cells))
-                log.extend(m.fire_footprint_zone_exit(self.id, old_cells, new_cells))
+                log.extend(m._leaving_hooks(self, old_cells, new_cells,
+                                            placed))
                 # Those hooks decide as an arrival's do (they used to be
                 # overruled by the step: a unit an exit hook seated walked
                 # off its seat).
@@ -15958,27 +15940,6 @@ class Entity:
         if step_path and m.move_settled(self, placed) and watch is not None:
             watch["left"] = True  # the last step's hooks moved it
         return log
-
-    # Stats/initiative (entity-owned)
-    def damage_entity(self, amount: int):
-        was_alive = self.is_alive
-        self.take_damage(amount)
-        # The death-chokepoint inside write_var (which take_damage
-        # routed through) may have already triggered death — which
-        # detaches the entity from the match and rebuilds turn order.
-        # In that case we have nothing more to do; calling
-        # _require_match() here would raise. Otherwise, preserve the
-        # legacy "hp went to 0 without the death pipeline firing"
-        # rebuild, which can still happen when the GM has set
-        # death_condition to something that doesn't gate on hp.
-        if was_alive and not self.is_alive and self._match is not None:
-            self._match._rebuild_turn_order()
-
-    def heal_entity(self, amount: int):
-        was_alive = self.is_alive
-        self.heal(amount)
-        if (not was_alive) and self.is_alive:
-            self._require_match()._rebuild_turn_order()
 
     def set_initiative_entity(self, value: int) -> List[str]:
         # Route through write_var directly (rather than the property
@@ -16685,12 +16646,6 @@ class Entity:
                              known_funcs=known_funcs,
                              attr_roots=PASSIVE_DATA_ROOTS)
         self.passives[p.id] = p
-        self.mark_changed()
-
-    def remove_passive(self, pid: str) -> None:
-        if pid not in self.passives:
-            raise NotFound(f"Passive '{pid}' not found on entity '{self.id}'.")
-        del self.passives[pid]
         self.mark_changed()
 
     # ---------- serialization ----------
@@ -17739,12 +17694,6 @@ class Map:
         """The ids of the corpses whose anchor lies on (x, y), sorted."""
         held = self._corpse_index().cells.get((x, y))
         return sorted(held) if held else []
-
-    def corpse_cells_of(self, cid: str) -> List[Tuple[int, int]]:
-        """[the anchor cell of the corpse of `cid`], [] when none lies
-        here."""
-        corpse = self.corpses.get(cid)
-        return [_corpse_cell(corpse)] if corpse is not None else []
 
     def corpse_holds_part(self, pid: str) -> bool:
         """Whether a corpse on this map holds a body part with id `pid`
@@ -25183,6 +25132,34 @@ class Match:
             e.id, f"🛑 `{e.id}` stays at ({e.x},{e.y}): its move can't go on "
                   f"after its exit hooks ({str(why).rstrip('.')}).")
 
+    def _leaving_hooks(self, e: "Entity", old_cells: List[Tuple[int, int]],
+                       new_cells: List[Tuple[int, int]],
+                       mark: Tuple[Any, ...]) -> List[str]:
+        """The exit hooks of `e` about to go from `old_cells` to `new_cells`
+        (tiles, then zones); the zones' only while the tiles' left the unit
+        where it stood (`mark`, move_mark)."""
+        mp = self.map_of(e)
+        log = self.fire_footprint_tile_exit(e.id, old_cells, new_cells, mp)
+        if not self.move_settled(e, mark):
+            log = log + self.fire_footprint_zone_exit(e.id, old_cells,
+                                                      new_cells, mp)
+        return log
+
+    def _stopping_hooks(self, e: "Entity") -> List[str]:
+        """The stop hooks of `e` where its walk ended: tiles, zones, its
+        riders' zones; each only while those before left it there."""
+        mark = self.move_mark(e)
+        cells = self.entity_cells(e)
+        log = self.fire_footprint_tile_stop(e.id, cells, self.map_of(e))
+        if not self.move_settled(e, mark):
+            log = log + self.fire_footprint_zone_stop(e.id, cells,
+                                                      self.map_of(e))
+        if not self.move_settled(e, mark):
+            riders = self.carried_rider_cells(e.id)
+            if riders:
+                log = log + self.carry_riders(e.id, riders, True)
+        return log
+
     def _landing_hooks(self, e: "Entity", old_x: int, old_y: int,
                        old_cells: List[Tuple[int, int]],
                        new_cells: List[Tuple[int, int]],
@@ -25510,16 +25487,6 @@ class Match:
                     e.id, cx, cy, "tp", mp):
                 return (cx, cy)
         return None
-
-    def spawn_cell_blocks(self, e: "Entity", ax: int, ay: int,
-                          mp: "Map") -> bool:
-        """For the searching spawns (summon_near, count=, a clone without
-        coordinates): whether spawn_block_mode passes over the anchor
-        (ax, ay) because a cell of `e`'s body blocks it."""
-        if self.spawn_block_mode() == "ignore":
-            return False
-        with self.arriving(e):
-            return self.arrival_blocked_cell(e, ax, ay, mp) is not None
 
     # ---- arrival hooks (#557) ------------------------------------------
     # Under arrival_fires_enter_hooks a unit landing on the map fires the
@@ -27716,15 +27683,6 @@ class Match:
         if user is None:
             return False
         return user == self.owner or user in self.cohosts
-
-    def host_ids(self) -> List[str]:
-        """Owner first, then co-hosts in appointment order. Empty if no
-        owner is set."""
-        out: List[str] = []
-        if self.owner is not None:
-            out.append(self.owner)
-        out.extend(c for c in self.cohosts if c != self.owner)
-        return out
 
     def add_cohost(self, user: str) -> bool:
         """Appoint a co-host. No-op (returns False) if they're already the
@@ -30240,10 +30198,8 @@ class Match:
         # so passives observe each entity still standing on its old cells.
         marks = {e.id: self.move_mark(e) for e in (ea, eb)}
         for e, old, new in ((ea, a_old, a_new), (eb, b_old, b_new)):
-            for fire in (self.fire_footprint_tile_exit,
-                         self.fire_footprint_zone_exit):
-                if not self.move_settled(e, marks[e.id]):
-                    log += fire(e.id, old, new)
+            if not self.move_settled(e, marks[e.id]):
+                log += self._leaving_hooks(e, old, new, marks[e.id])
         # The hooks may have removed a partner, moved it, resized it or put a
         # unit in the way: then nobody swaps.
         out = [e.id for e in (ea, eb) if self.move_settled(e, marks[e.id])]
@@ -33927,10 +33883,10 @@ class Match:
     # ---- zone hooks --------------------------------------------------
     # Zones carry two movement-hook families plus the time hooks (see
     # ZONE_HOOK_NAMES). fire_zone_hook fires ONE named zone's hook of a
-    # given `when`; fire_zone_exit_hooks / fire_zone_enter_hooks do the
-    # boundary-vs-per-cell dispatch around a single step (called pre- and
-    # post-move respectively at every movement site, paralleling the tile
-    # on_exit / on_enter+on_stop calls); fire_zone_time_hooks fires the
+    # given `when`; fire_footprint_zone_exit / _enter / _stop do the
+    # boundary-vs-per-cell dispatch around a move (called pre- and
+    # post-move at every movement site, paralleling the tile on_exit /
+    # on_enter + on_stop calls); fire_zone_time_hooks fires the
     # round/turn hooks across all zones.
     def fire_zone_hook(self, when: str, name: str,
                        entity_id: Optional[str], x: int, y: int,
@@ -34012,67 +33968,6 @@ class Match:
         return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
             f"⚙️ zone `{name}` hook `{when}` fired{tag}", result))
 
-    def fire_zone_exit_hooks(self, entity_id: Optional[str],
-                             fx: int, fy: int, tx: int, ty: int,
-                             mp: Optional["Map"] = None) -> List[str]:
-        """PRE-move zone firing for a step (fx,fy) -> (tx,ty). Fires the
-        per-cell on_cell_exit for every zone containing the FROM cell, and
-        the boundary on_exit for every zone the entity is LEAVING (FROM
-        cell in the zone, TO cell not). Moving within a zone fires only
-        on_cell_exit, not on_exit. Zone-name sets are snapshotted before
-        firing so a hook that reshapes zones can't disturb the iteration."""
-        mp = self._map_for(mp, self.entities.get(entity_id) if entity_id else None)
-        from_zones = mp.zones_at(fx, fy)
-        if not from_zones:
-            return []
-        to_zones = mp.zones_at(tx, ty)
-        log: List[str] = []
-        for name in sorted(from_zones):
-            # Boundary exit first (you cross the edge), then per-cell.
-            if name not in to_zones:
-                log.extend(self.fire_zone_hook("on_exit", name, entity_id, fx, fy, mp))
-            log.extend(self.fire_zone_hook("on_cell_exit", name, entity_id, fx, fy, mp))
-        return log
-
-    def fire_zone_enter_hooks(self, entity_id: Optional[str],
-                              fx: int, fy: int, tx: int, ty: int,
-                              is_final: bool,
-                              mp: Optional["Map"] = None) -> List[str]:
-        """POST-move zone firing for a step (fx,fy) -> (tx,ty). Fires the
-        boundary on_enter for every zone the entity is ENTERING (TO cell
-        in the zone, FROM cell not) and the per-cell on_cell_enter for
-        every zone containing the TO cell. When is_final (the step that
-        ends the whole move), also fires the boundary on_stop and per-cell
-        on_cell_stop for every zone containing the final cell."""
-        mp = self._map_for(mp, self.entities.get(entity_id) if entity_id else None)
-        to_zones = mp.zones_at(tx, ty)
-        if not to_zones:
-            return []
-        from_zones = mp.zones_at(fx, fy)
-        log: List[str] = []
-        for name in sorted(to_zones):
-            if name not in from_zones:
-                log.extend(self.fire_zone_hook("on_enter", name, entity_id, tx, ty, mp))
-            log.extend(self.fire_zone_hook("on_cell_enter", name, entity_id, tx, ty, mp))
-        if is_final:
-            log.extend(self.fire_zone_stop_hooks(entity_id, tx, ty, mp))
-        return log
-
-    def fire_zone_stop_hooks(self, entity_id: Optional[str],
-                             x: int, y: int,
-                             mp: Optional["Map"] = None) -> List[str]:
-        """Fire boundary on_stop + per-cell on_cell_stop for every zone
-        containing (x,y). Split out from fire_zone_enter_hooks so a
-        stepwise mover can fire the stop ONCE at its final cell (after the
-        per-step enter loop), mirroring how tile on_stop fires once after
-        the move_dirs loop."""
-        mp = self._map_for(mp, self.entities.get(entity_id) if entity_id else None)
-        log: List[str] = []
-        for name in sorted(mp.zones_at(x, y)):
-            log.extend(self.fire_zone_hook("on_stop", name, entity_id, x, y, mp))
-            log.extend(self.fire_zone_hook("on_cell_stop", name, entity_id, x, y, mp))
-        return log
-
     # ---- footprint-aware movement hook firing ------------------------
     # A large entity fires tile/zone movement hooks per CELL it covers:
     # on_exit / on_cell_exit for every cell the footprint vacates,
@@ -34095,15 +33990,31 @@ class Match:
     def _hook_map(self, mp: Optional["Map"], eid: Optional[str]) -> "Map":
         return self._map_for(mp, self.entities.get(eid) if eid else None)
 
+    def _mover_stays(self, eid: Optional[str]) -> Callable[[], bool]:
+        """A test for a footprint's hooks: True while unit `eid` is where it
+        was when they began. Once a cell's hook removed it, moved it or
+        seated it, the cells left fire nothing for it (a body entering two
+        portal cells went through both). Always True without a unit."""
+        if not eid:
+            return lambda: True
+        e = self.entities.get(eid)
+        if e is None:
+            return lambda: False
+        mark = self.move_mark(e)
+        return lambda: not self.move_settled(e, mark)
+
     @_bounded_move_hooks
     def fire_footprint_tile_exit(self, eid: Optional[str],
                                  old_cells, new_cells,
                                  mp: Optional["Map"] = None) -> List[str]:
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         nc = set(new_cells)
         log: List[str] = []
         for (cx, cy) in old_cells:
-            if (cx, cy) not in nc:
+            if (cx, cy) not in nc and stays():
                 log.extend(self.fire_tile_hook("on_exit", eid, cx, cy, mp))
         return log
 
@@ -34111,21 +34022,28 @@ class Match:
     def fire_footprint_tile_enter(self, eid: Optional[str],
                                   old_cells, new_cells,
                                   mp: Optional["Map"] = None) -> List[str]:
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         oc = set(old_cells)
         log: List[str] = []
         for (cx, cy) in new_cells:
-            if (cx, cy) not in oc:
+            if (cx, cy) not in oc and stays():
                 log.extend(self.fire_tile_hook("on_enter", eid, cx, cy, mp))
         return log
 
     @_bounded_move_hooks
     def fire_footprint_tile_stop(self, eid: Optional[str], cells,
                                  mp: Optional["Map"] = None) -> List[str]:
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         log: List[str] = []
         for (cx, cy) in cells:
-            log.extend(self.fire_tile_hook("on_stop", eid, cx, cy, mp))
+            if stays():
+                log.extend(self.fire_tile_hook("on_stop", eid, cx, cy, mp))
         return log
 
     @_bounded_move_hooks
@@ -34135,6 +34053,9 @@ class Match:
         """PRE-move: per-cell on_cell_exit for every vacated cell in a
         zone, plus boundary on_exit ONCE for each zone the whole footprint
         is leaving (was overlapped, now disjoint)."""
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         nc = set(new_cells)
         leaving = self._zones_over(old_cells, mp) - self._zones_over(new_cells, mp)
@@ -34143,10 +34064,11 @@ class Match:
             if (cx, cy) in nc:
                 continue
             for name in sorted(set(mp.zones_at(cx, cy))):
-                if name in leaving:
+                if name in leaving and stays():
                     log.extend(self.fire_zone_hook("on_exit", name, eid, cx, cy, mp))
                     leaving.discard(name)
-                log.extend(self.fire_zone_hook("on_cell_exit", name, eid, cx, cy, mp))
+                if stays():
+                    log.extend(self.fire_zone_hook("on_cell_exit", name, eid, cx, cy, mp))
         return log
 
     @_bounded_move_hooks
@@ -34157,6 +34079,9 @@ class Match:
         """POST-move: boundary on_enter ONCE for each newly-overlapped
         zone + per-cell on_cell_enter for every newly-covered cell in a
         zone. When is_final, also fire the footprint stop hooks."""
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         oc = set(old_cells)
         entering = self._zones_over(new_cells, mp) - self._zones_over(old_cells, mp)
@@ -34165,11 +34090,12 @@ class Match:
             if (cx, cy) in oc:
                 continue
             for name in sorted(set(mp.zones_at(cx, cy))):
-                if name in entering:
+                if name in entering and stays():
                     log.extend(self.fire_zone_hook("on_enter", name, eid, cx, cy, mp))
                     entering.discard(name)
-                log.extend(self.fire_zone_hook("on_cell_enter", name, eid, cx, cy, mp))
-        if is_final:
+                if stays():
+                    log.extend(self.fire_zone_hook("on_cell_enter", name, eid, cx, cy, mp))
+        if is_final and stays():
             log.extend(self.fire_footprint_zone_stop(eid, new_cells, mp))
         return log
 
@@ -34178,15 +34104,19 @@ class Match:
                                  mp: Optional["Map"] = None) -> List[str]:
         """Boundary on_stop ONCE per zone the footprint ends in, plus
         per-cell on_cell_stop for every final cell in a zone."""
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         log: List[str] = []
         stopped: set = set()
         for (cx, cy) in cells:
             for name in sorted(set(mp.zones_at(cx, cy))):
-                if name not in stopped:
+                if name not in stopped and stays():
                     log.extend(self.fire_zone_hook("on_stop", name, eid, cx, cy, mp))
                     stopped.add(name)
-                log.extend(self.fire_zone_hook("on_cell_stop", name, eid, cx, cy, mp))
+                if stays():
+                    log.extend(self.fire_zone_hook("on_cell_stop", name, eid, cx, cy, mp))
         return log
 
     def fire_zone_time_hooks(self, when: str) -> List[str]:
@@ -37346,8 +37276,7 @@ class Match:
         riders = self.carried_rider_cells(e.id) if fire_hooks else []
         if fire_hooks:
             mark = self.move_mark(e)
-            log.extend(self.fire_footprint_tile_exit(e.id, old_cells, [], src))
-            log.extend(self.fire_footprint_zone_exit(e.id, old_cells, [], src))
+            log.extend(self._leaving_hooks(e, old_cells, [], mark))
             if self.move_settled(e, mark):
                 return log
             # The hooks may have changed what it carries, filled the landing
@@ -39518,10 +39447,6 @@ class Match:
         if chain is not None and chain[0] == self.id and chain[1] != eid:
             return chain[1], None
         return None, None
-
-    def packet_killer(self, eid: str) -> Optional[str]:
-        """on_death's `killer`: kill_credit's unit."""
-        return self.kill_credit(eid)[0]
 
     def cause_label(self, source: Optional[str]) -> str:
         """A packet source as a death line names it (#515): a status's or
@@ -42593,29 +42518,6 @@ class Match:
 
         return log
 
-    # ---- passive management (match-scoped / global) ----
-    def add_global_passive(self, p: "Passive") -> None:
-        """Attach a global Passive to this match. Validates formula parses."""
-        if p.id in self.global_passives:
-            raise DuplicateId(
-                f"Global passive id '{p.id}' already exists in match '{self.id}'."
-            )
-        from formula import validate_formula
-        validate_formula(p.formula, mode="exec",
-                         known_funcs=frozenset(self.formula_functions or ()),
-                         attr_roots=PASSIVE_DATA_ROOTS)
-        if p.condition:
-            validate_formula(p.condition, mode="eval",
-                             known_funcs=frozenset(self.formula_functions
-                                                   or ()),
-                             attr_roots=PASSIVE_DATA_ROOTS)
-        self.global_passives[p.id] = p
-
-    def remove_global_passive(self, pid: str) -> None:
-        if pid not in self.global_passives:
-            raise NotFound(f"Global passive '{pid}' not found in match '{self.id}'.")
-        del self.global_passives[pid]
-
     def _apply_default_vars(self, entity: "Entity") -> None:
         """Fill `entity`'s MISSING vars from the system's
         `default_entity_vars` rule (dotted-path -> default value). Called
@@ -45333,12 +45235,6 @@ class Match:
             src, facing or self.tile_facing(x, y, mp), axes,
             cell=(x, y), mp=mp)
 
-    def tile_sprite(self, x: int, y: int, mp: "Map") -> Optional[str]:
-        """The sprite key for the tile at (x, y) of map `mp` (see
-        tile_sprite_info). None when unset."""
-        info = self.tile_sprite_info(x, y, mp)
-        return info[0] if info else None
-
     def zone_sprite_info(self, name: str, mp: "Map",
                          cell: Optional[Tuple[int, int]] = None
                          ) -> Optional[Tuple[str, bool, bool]]:
@@ -45352,11 +45248,6 @@ class Match:
         axes = self._mirror_axes(self.zone_data_spec(z, "sprite_mirror"))
         return self._facing_sprite(src, self.zone_facing(name, mp), axes,
                                    cell=cell, mp=mp)
-
-    def zone_sprite(self, name: str, mp: "Map") -> Optional[str]:
-        """The sprite key for zone `name` of map `mp`, or None."""
-        info = self.zone_sprite_info(name, mp)
-        return info[0] if info else None
 
     def zone_glyph(self, name: str, mp: "Map") -> Optional[str]:
         """The glyph for zone `name` of map `mp`: `glyphs.<facing>` then
@@ -45378,17 +45269,6 @@ class Match:
         return {"sprite": key,
                 "mode": mode if mode in ("stretch", "tile", "center")
                 else "stretch"}
-
-    def tile_glyph(self, x: int, y: int, mp: "Map",
-                   src: Optional[List[Dict[str, Any]]] = None,
-                   facing: Optional[str] = None) -> Optional[str]:
-        """The glyph for the tile at (x, y) of map `mp`: `glyphs.<facing>`
-        then `glyph`, the instance's data before the template's (both
-        renderers read it). None when unset. `src` / `facing`: its look
-        sources and facing when the caller has them."""
-        return self._facing_glyph(
-            self._tile_look_sources(x, y, mp) if src is None else src,
-            facing or self.tile_facing(x, y, mp))
 
     @staticmethod
     def _cell_facing(cell: Any) -> str:
@@ -47032,12 +46912,10 @@ class Match:
         log: List[str] = []
         eid = e.id
         if fire_hooks and path and eid in self.entities and not left:
-            final_cells = self.entity_cells(e, e.x, e.y)
-            log.extend(self.fire_footprint_tile_stop(eid, final_cells))
-            log.extend(self.fire_footprint_zone_stop(eid, final_cells))
-            riders = self.carried_rider_cells(eid)
-            if riders and eid in self.entities:
-                log.extend(self.carry_riders(eid, riders, True))
+            mark = self.move_mark(e)
+            log.extend(self._stopping_hooks(e))
+            if self.move_settled(e, mark):
+                return log
             # on_entity_moved per group member, once per member
             # (mirrors single-entity move_dirs semantics).
             log.extend(self.fire_entity_moved(
@@ -47271,8 +47149,7 @@ class Match:
         riders = self.carried_rider_cells(e.id) if fire_hooks else []
         if fire_hooks:
             mark = self.move_mark(e)
-            log.extend(self.fire_footprint_tile_exit(e.id, old_cells, new_cells))
-            log.extend(self.fire_footprint_zone_exit(e.id, old_cells, new_cells))
+            log.extend(self._leaving_hooks(e, old_cells, new_cells, mark))
             if self.move_settled(e, mark):
                 return log
             lands()              # its own exit hooks may have changed that
@@ -49858,14 +49735,6 @@ class MatchManager:
 
     def lib_dirs(self, lib: str) -> Set[str]:
         return self.library_dirs.setdefault(lib, set())
-
-    def lib_in_folder(self, lib: str, folder: str,
-                      deep: bool = True) -> List[str]:
-        """The entries of `folder` (with its subfolders' when deep), by
-        name."""
-        return sorted(n for n in self.lib_entries(lib)
-                      if (folder_within(self.lib_folder(lib, n), folder)
-                          if deep else self.lib_folder(lib, n) == folder))
 
     def lib_reset(self, lib: str) -> None:
         self.library_folders[lib] = {}

@@ -6342,22 +6342,6 @@ class _EntityAccessTransformer(ast.NodeTransformer):
             return ".".join(parts)
         return None
 
-    @staticmethod
-    def _dunder(name: str) -> bool:
-        return _is_python_dunder(name)
-
-    def _action_binding_root(self, node: ast.AST) -> Optional[str]:
-        """If `node` is an Attribute chain whose root is a Name in
-        _ACTION_BINDING_NAMES (source/args/target), return that root
-        name. Else None. Used to recognize source.<path> patterns we
-        leave un-rewritten in action_mode."""
-        cur = node
-        while isinstance(cur, ast.Attribute):
-            cur = cur.value
-        if isinstance(cur, ast.Name) and cur.id in _ACTION_BINDING_NAMES:
-            return cur.id
-        return None
-
     def _is_action_attr_passthrough(self, node: ast.AST) -> bool:
         """In action mode, ANY Attribute chain whose root is a bare
         Name is left un-rewritten so Python's runtime attribute
