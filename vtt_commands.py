@@ -22277,8 +22277,9 @@ def _body_burst_cells(ctx, m, token: str, r: Any, metric: str,
     if not isinstance(r, (int, float)) or r < 0:
         raise VTTError("`!map preview`: the radius must be 0 or more.")
     w, h, voids = bounds
-    xs = [c[0] for c in m.entity_cells(e)]
-    ys = [c[1] for c in m.entity_cells(e)]
+    body = m.entity_cells(m.unglued_body(e))
+    xs = [c[0] for c in body]
+    ys = [c[1] for c in body]
     reach = int(math.ceil(r))
     x0, x1 = max(1, min(xs) - reach), min(w, max(xs) + reach)
     y0, y1 = max(1, min(ys) - reach), min(h, max(ys) + reach)

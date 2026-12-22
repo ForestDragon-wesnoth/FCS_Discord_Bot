@@ -63794,3 +63794,46 @@ direction reaches the body before its part. A part on its own cell keeps its
 facing unless the var says true; glued back, it faces the tank's way. The
 howdah's lookout moves to the new front as the elephant turns. With the rule
 off, parts keep the facing they have.
+
+SCENARIO 1591 — A glued part is as far away as the body it sits on: entity_distance, !dist, near:, nearest_cell, zone_distance and a burst from it; an action's range check
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new gd Reach 14 12
+!match use gd
+!ent add dragon Dragon 30 4 4 10 footprint_w=3 footprint_h=3 team=red
+!part add dragon head Head 10 10
+!part add head fang Fang 3 3
+!part add dragon wing Wing 5 5
+!part locate wing 3 4
+!ent add hero Hero 10 7 7 8 team=blue
+!assert "entity_distance('hero', 'dragon') == 1 and entity_distance('hero', 'head') == 1 and entity_distance('fang', 'hero') == 1"
+!assert "entity_distance('hero', 'wing') == 4"
+!assert "nearest_cell('head', 'hero') == [6, 6] and nearest_cell('hero', 'head') == [7, 7]"
+!dist hero head
+?? **1**
+!dist head 9 6
+?? **3**
+!find near:head:1 ids
+?? hero
+!zone new pit
+!zone add pit 6 8
+!assert "zone_distance('head', 'pit') == zone_distance('dragon', 'pit') and zone_distance('head', 'pit') == 2"
+!assert "shape_cells('burst from=head 1') == shape_cells('burst from=dragon 1') and len(shape_cells('burst from=head 1')) == 25"
+!ent set_var hero actions.stab.target entity
+!ent set_var hero actions.stab.target_condition "entity_distance(self, target) <= 1"
+!ent set_var hero actions.stab.body "damage_part(target, 4)"
+!action hero stab head
+!assert "entity[head].hp == 6"
+!action hero stab wing
+?! used action
+!assert "entity[wing].hp == 5"
+!eval "damage_spread('dragon', 4, 'uniform', origin_x=7, origin_y=7, radius=1)"
+!assert "entity[head].hp == 2 and entity[wing].hp == 5 and entity[dragon].hp == 30"
+
+Expected: the hero stands at the dragon's lower right corner, one cell from
+it, so its glued head and the fang on the head are one cell away too and the
+stab reaches them. (They were measured to the dragon's top-left cell, 3
+away.) The wing has a cell of its own and is measured there. nearest_cell
+gives the body's cell the distance is measured to, and a burst measured from
+the head covers what one from the dragon does. A blast of radius 1 at the
+hero's cell reaches the dragon, so the head takes it and the wing doesn't.

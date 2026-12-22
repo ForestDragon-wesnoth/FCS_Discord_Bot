@@ -14346,8 +14346,8 @@ class FormulaEngine:
             main_only — see the aoe_* rules and per-part aoe_weight var. With
             origin_x/origin_y + radius, only parts with a cell within radius
             (Chebyshev) of the origin are hit — a blast that doesn't reach the
-            whole body (located + footprint-region parts). No (eligible) parts
-            -> full total to main. Loop entities_in_area(...) per entity.
+            whole body (located + footprint-region parts; a glued part is as
+            near as its body). No (eligible) parts -> full total to main. Loop entities_in_area(...) per entity.
             `quiet` / `message` as deal_damage, for each part's packet."""
             tid, _te = _resolve_entity(target_token, "damage_spread")
             if isinstance(total, bool) or not isinstance(total, (int, float)):
@@ -15799,13 +15799,14 @@ class FormulaEngine:
             point, or nearest any cell of the other unit's body, as [x, y] —
             where a big body's breath, shot or reach starts from. Nearest is
             the straight-line distance; a tie goes to the first cell
-            row by row from the top-left."""
+            row by row from the top-left. A glued part has the cells of the
+            body it sits on."""
             _, e = _resolve_entity(eid_t, "nearest_cell")
             if b is None and isinstance(a, str):
                 _, o = _resolve_entity(a, "nearest_cell")
                 if o.map != e.map:
                     return None                # no nearest cell across maps
-                targets = match.entity_cells(o)
+                targets = match.entity_cells(match.unglued_body(o))
             elif b is None:
                 cm = _coord_map(a)
                 if cm is not None and cm != e.map:
@@ -15816,7 +15817,7 @@ class FormulaEngine:
                 targets = [(_cell_arg(a, "nearest_cell", "x"),
                             _cell_arg(b, "nearest_cell", "y"))]
             best, best_d = None, None
-            for cx, cy in match.entity_cells(e):
+            for cx, cy in match.entity_cells(match.unglued_body(e)):
                 d = min((cx - tx) ** 2 + (cy - ty) ** 2 for tx, ty in targets)
                 if best_d is None or d < best_d:
                     best, best_d = [cx, cy], d

@@ -1587,8 +1587,11 @@ merge. Skip questions whose answer is obviously settled.
 **Ordering questions against the work** (directive — the user checks in only
 occasionally, so a question asked mid-work idles the session until they
 return):
-- **Bugfix / audit passes:** fix everything with a clear answer FIRST, then
-  ask the open questions together at the end.
+- **Bugfix / audit passes:** fix everything with a clear answer FIRST and
+  keep the open questions in a list. Go on finding and fixing the clear bugs
+  until at least 5 questions have piled up, then return with them all
+  together (user directive: a return with one question at a time costs them
+  a visit each).
 - **Features:** as many questions as possible UPFRONT, then build everything
   certain, and save questions that come up during the work for the end. Ask
   mid-way only when the answer blocks development or testing.
@@ -4535,8 +4538,8 @@ hardcodes**.
   facing up). `!ent face group:` turns bodies before their parts and, for
   cw / ccw, a part once (`Match.facing_order`). A bearing on or from a glued
   part (side_hit, flanking, face_toward: `body_box`) measures the body it
-  sits on (`Match.unglued_body`), as its aura does; its distance is still
-  measured from its body's anchor cell.
+  sits on (`Match.unglued_body`), as its aura does, and so do distances to
+  and from it (`body_rects`, nearest_cell, `burst from=`; user call, 1591).
 - **Damage:** a damage packet on a part (deal_damage, `damage_part(part,
   n)`, `damage_spread`, `!ent damage`) sends a share to main (§7.24
   "Body parts": `damage_to_main_percent`, `to_main_cap` (none / max_hp /

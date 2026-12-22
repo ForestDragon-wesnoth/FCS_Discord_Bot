@@ -18781,7 +18781,11 @@ class UnitIndex:
                 if e._match is not match or e.map != mname \
                         or not isinstance(e.x, int) or not isinstance(e.y, int):
                     continue
-                for bx, by, bw, bh in match.body_rects(e):
+                # The index files a glued part on its own cell (its body's
+                # anchor), where distances measure its body.
+                for bx, by, bw, bh in (
+                        [(e.x, e.y) + match.entity_footprint(e)]
+                        if e.is_glued_part else match.body_rects(e)):
                     if bx <= x2 and x1 <= bx + bw - 1 and by <= y2 \
                             and y1 <= by + bh - 1 and eid not in have:
                         raise SpatialCheckError(
@@ -29436,7 +29440,9 @@ class Match:
         """`e`'s body as (x, y, w, h) rectangles: its footprint, or for a
         region part one rectangle per horizontal run of its region's cells
         (at most one per row), so distances measure a region by its own
-        cells, `corners` included."""
+        cells, `corners` included; for a glued part (no cell of its own)
+        the body it sits on (user call)."""
+        e = self.unglued_body(e)
         if not e.is_region_part:
             w, h = self.entity_footprint(e)
             return [(e.x, e.y, w, h)]
@@ -40256,7 +40262,8 @@ class Match:
         Spatial: when `origin` (x, y) + `radius` are given, only parts with a
         cell within `radius` (Chebyshev) of the origin are eligible — a blast
         that doesn't reach the whole body (matters for located + footprint-
-        region parts). If the filter leaves no parts, the total goes to main."""
+        region parts; a glued part is as near as the body it sits on). If
+        the filter leaves no parts, the total goes to main."""
         target = self.entities.get(target_id)
         if target is None:
             raise NotFound(f"Entity '{target_id}' not found.")
@@ -40282,8 +40289,7 @@ class Match:
             ox, oy = int(origin[0]), int(origin[1])
             r = int(radius)
             parts = [p for p in parts
-                     if any(max(abs(cx - ox), abs(cy - oy)) <= r
-                            for (cx, cy) in self.entity_cells(p))]
+                     if self.cell_entity_distance(ox, oy, p) <= r]
 
         def _hit_main(amount: int) -> Tuple[int, List[str]]:
             """Fallback: deal `amount` straight to the target as a damage
