@@ -2976,8 +2976,9 @@ suite under 20 random rule values per scenario, every unit made 2x2, every
 command opened and typed by a player. Round trips on every unit of every
 scenario: clone, copy to another match, transform + revert, resize + back;
 and each unit, zone, map or status removed, then the state scanned for its
-name. The POV leak and existence-oracle detectors (rebuilt: 76,000 commands
-with the default access, 74,000 with every command opened) and a random
+name. The POV leak and existence-oracle detectors (rebuilt: 74,529 commands
+with the default access and again with every command opened; what is left
+is `!ent clone` refusing a taken id) and a random
 command fuzzer (56,000 commands on the fixed code, none crashing; it finds
 the crashes below on the code before).
   - **What a hidden passenger carries was outside** (1560): their region
