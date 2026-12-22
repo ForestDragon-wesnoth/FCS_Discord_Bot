@@ -7680,7 +7680,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     # Auto-legend: a glyph->meaning key appended under the map. Seeds a new
     # match's per-match toggle (flip live with `!map legend on|off`); a
-    # one-off `!map legend` / `!map nolegend` arg overrides per render.
+    # one-off `!map legend=on` / `legend=off` overrides it per render.
     "map_legend_by_default": {
         "default": False,
         "schema": {"type": "bool"},
@@ -7689,7 +7689,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "glyph->meaning key under the map covering the entities / tiles "
             "/ zones / fog actually visible in the current view). Toggle "
             "live with `!map legend on|off`; force per render with the "
-            "`!map legend` / `!map nolegend` argument."
+            "`!map legend=on` / `legend=off` option."
         ),
     },
     # Fog MEMORY (explored terrain). When on, cells a team has ever seen

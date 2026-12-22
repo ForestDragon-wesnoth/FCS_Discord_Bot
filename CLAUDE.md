@@ -6535,7 +6535,7 @@ and carried maps' handling; L71). Message and log conditionals nest
   a save without `folder=` replaces it in place. `move <name>
   <folder>` (its saver / the capability), `folders [<folder>]` (a
   player read: counts with and without subfolders), `folder
-  new|delete|rename` (`_library_folder_sub`, shared by `!template` and
+  new|remove|rename` (`_library_folder_sub`, shared by `!template` and
   `!prefab`; delete only an empty folder, rename moves everything inside
   and needs the right to move each). `list folder=<f>` keeps a folder and
   its subfolders, rows grouped under folder headings (`_lib_grouped`).

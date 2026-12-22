@@ -2485,7 +2485,7 @@ def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
             return "No side is left to take a turn.\n" + "\n".join(fire_log)
         now = _side_now_line(m, _query_pov(ctx, m))
         lines = list(fire_log) + ([now] if now else [])
-        return "\n".join(lines) if lines else "✅"
+        return Lines("\n".join(lines) if lines else "✅")
     if not eid:
         if not fire_log:
             return _no_turn_order_text(ctx, m)
@@ -2504,7 +2504,8 @@ def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
         return out
     now = _turn_now_line(m, pov, eid)
     lines = list(fire_log) + ([now] if now else [])
-    return "\n".join(lines) if lines else "✅"
+    # A hook's own ❌ line may come first (an action a passive tried).
+    return Lines("\n".join(lines) if lines else "✅")
 
 
 def _changes_match(name: str, args: List[str]) -> bool:
@@ -3814,18 +3815,27 @@ def _form_literals(tail: str) -> List[str]:
 
 def _rank_forms(tails: List[str], words: List[str]) -> List[str]:
     """#562: the one or two usage forms closest to the typed words: the
-    most literal words of the form typed, then a form the words fit."""
+    most opening words typed in place, then the most literal words of the
+    form typed, then a form the words fit."""
     typed = {w.lower() for w in words}
     scored = []
     for i, t in enumerate(tails):
         hits = sum(1 for lit in _form_literals(t) if lit in typed)
         fits = _usage_reach([t], words, 0) >= len(words)
-        scored.append(((hits, fits), i, t))
+        # The words the form opens with, typed in their places: `def
+        # remove` is `def remove <name>`, though `def clamp <name> remove
+        # <path>` holds both words too.
+        lead = 0
+        for tok, w in zip(_usage_tokens(t), words):
+            if tok.lower() != w.lower():
+                break
+            lead += 1
+        scored.append(((lead, hits, fits), i, t))
     if not scored:
         return []
-    scored.sort(key=lambda x: (-x[0][0], -int(x[0][1]), x[1]))
+    scored.sort(key=lambda x: (-x[0][0], -x[0][1], -int(x[0][2]), x[1]))
     best = scored[0][0]
-    return [t for sc, _i, t in scored if sc == best][:2]
+    return list(dict.fromkeys(t for sc, _i, t in scored if sc == best))[:2]
 
 
 def _reordered(tail: str, words: List[str]) -> Optional[List[str]]:
@@ -9600,7 +9610,7 @@ def _copy_folder(ctx: ReplyContext, mgr: MatchManager, lib: str, src: str,
 _LIB_FOLDER_USAGE = {
     "move": "<name> <folder>",
     "folders": "[<folder>]",
-    "folder": "<new|delete|rename> <folder> [<new_folder>]",
+    "folder": "<new|remove|rename> <folder> [<new_folder>]",
 }
 
 
@@ -10759,7 +10769,7 @@ def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
         "`show <name> [path] [compact] [expanded] [part=]`, `import <name> "
         "<json>`, `set` / `unset`, `tags`, `part remove`, `rename`, `copy`, `delete`, "
         "`trash` / `restore`, `resync <unit> [path]`, `detach <unit> [path]`, "
-        "`refs <unit>`, `move`, `folders`, `folder new|delete|rename` "
+        "`refs <unit>`, `move`, `folders`, `folder new|remove|rename` "
         "(folders organize the library; a name is unique across them). "
         "Only whoever saved a template, or a server "
         "administrator, can change or delete it. Formulas: summon_template / "
@@ -20755,8 +20765,8 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                            "or a unit (its side), and no option.")
         log = list(m.set_side(key)) + _take_formula_log()
         now = _side_now_line(m, _query_pov(ctx, m)) if m.side_key else ""
-        return await ctx.send("\n".join(log + ([now] if now else [])
-                                         ) or "✅")
+        return await ctx.send(Lines("\n".join(log + ([now] if now else [])
+                                               ) or "✅"))
     if sub == "set":
         if await return_help_if_not_enough_args(ctx, args, 2, "turn", "set"):
             return
@@ -20788,7 +20798,7 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             lines = log + ([now] if now else [])
         else:
             lines = log + ["No one is left to take a turn."]
-        return await ctx.send("\n".join(lines))
+        return await ctx.send(Lines("\n".join(lines)))
     if sub == "grant":
         return await ctx.send(_turn_grant(ctx, m, args[1:]))
     if sub == "reset":
@@ -20796,11 +20806,11 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _check_tail(args, 2, ("quiet",), "!turn reset [quiet]")
         quiet = len(args) > 1 and str(args[1]).lower() == "quiet"
         log = m.reset_turns(quiet=quiet)
-        return await ctx.send("\n".join(
+        return await ctx.send(Lines("\n".join(
             log + [f"⏹ Turns reset: no turn is under way and every unit may "
                    f"act. `!turn next` "
                    + ("starts the next turn." if m.rules.get("turn_mode")
-                      == "atb" else f"opens round {m.round_number}.")]))
+                      == "atb" else f"opens round {m.round_number}.")])))
     if sub == "done":
         # Team turns: a unit is done for the side's turn (or no longer).
         if len(args) < 2:
@@ -36995,7 +37005,7 @@ registry.annotate_sub(
     desc=(
         "Grant only to units for which this expression holds (self = the "
         "unit; zone_name bound, so zone_anchor_of(zone_name) names an aura's "
-        "anchor: `is_ally(self, zone_anchor_of(zone_name))`). Checked at "
+        "anchor: `not is_hostile(self, zone_anchor_of(zone_name))`). Checked at "
         "every sync, so a unit that stops meeting it loses the grant. A "
         "condition that fails reads as not met, with one ⚠️. `-` clears it; "
         "no formula shows it."),
