@@ -17874,6 +17874,10 @@ async def _ent_group_dispatch(ctx, args, mgr, m, sub: str):
             targets = [x for x in targets if seen(x)]     # V34
         if not targets:
             return await ctx.send(f"Group `{group_name}` is empty; no-op.")
+        if sub == "face" and len(args) > 2:
+            targets = m.facing_order(
+                targets, str(args[2]).strip().lower()
+                in m._FACING_CW | m._FACING_CCW)
         # Per-member dispatch via recursion. Each iteration resolves its own
         # formula substitutions (self_id = the iterated member). Per-entity
         # errors are surfaced but don't abort the rest of the iteration —
@@ -20268,7 +20272,11 @@ registry.annotate_sub(
         "only systems, 45° when diagonal facing is enabled. `toward <eid>` "
         "/ `toward <x> <y>` turns the unit to face a unit or a cell, "
         "measured from the centre of its body (nearest of 8 directions, or "
-        "the dominant axis when diagonal facing is off)."
+        "the dominant axis when diagonal facing is off). The body parts "
+        "sitting on the unit (glued and region parts) turn by the same "
+        "amount, so a turret keeps its aim relative to its tank "
+        "(parts_turn_with_body; a part's `__turns_with_body` var overrides "
+        "it)."
     ),
 )
 registry.annotate_sub(
@@ -36251,7 +36259,11 @@ for _subs, _usage in (
         "snaps it back to the parent. `segment` appends a SNAKE body segment "
         "that follows the head along the chain (see the segment_* rules: "
         "follow mode, self-collision, and the death/sever mode — solid / "
-        "cascade / split). Subcommands: add <parent> <part_id> "
+        "cascade / split). A glued or region part faces the way its body does "
+        "when it is added and turns with it by the same amount "
+        "(parts_turn_with_body; a part's `__turns_with_body` var overrides "
+        "it); `!ent face <part>` aims it by itself. "
+        "Subcommands: add <parent> <part_id> "
         "<name> <hp> <maxhp> [k=v ...]; segment <head> <seg_id> <name> <hp> "
         "<maxhp> [k=v ...]; attach <parent> <part_id>; detach "
         "<part_id>; locate <part_id> <x> <y>; glue <part_id>; remove "

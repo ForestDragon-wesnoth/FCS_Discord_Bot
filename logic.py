@@ -4612,6 +4612,26 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "they fall back to 'up' at spawn time."
         ),
     },
+    "parts_turn_with_body": {
+        "default": True,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Whether a glued or region body part turns when its body does "
+            "(!ent face, a walk, a formula, an action facing its target): on "
+            "(default), it turns by the same amount, so a dragon's "
+            "head looks where the dragon looks and a turret aimed to the "
+            "left of its tank still points left of it after the tank turns. "
+            "Such a part also starts out facing the way its body faces, when "
+            "it is made, attached, or glued back from a cell of its own; "
+            "turn it by itself with `!ent face <part>`. Off, parts keep the "
+            "facing they have and start with the one any new unit gets. A "
+            "part's `__turns_with_body` var (true / false) overrides the "
+            "rule for that part: false for a turret that holds its aim while "
+            "the tank turns (its own actions then turn it alone, "
+            "action_faces_target), true for a part on its own cell, which "
+            "otherwise keeps its own facing."
+        ),
+    },
     # Diagonal direction support
     "allow_diagonal_movement": {
         "default": False,
@@ -7921,7 +7941,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "reaction window sees the new facing): toward each target in "
             "turn for a list target, so it ends facing the last; a "
             "location or corpse target faces its cell. A glued body part "
-            "turns its body root. A target on another map or the actor's "
+            "turns the body it sits on; one that keeps its own facing "
+            "(parts_turn_with_body) turns alone, and so does a region part "
+            "or a part on its own cell. A target on another map or the actor's "
             "own body is skipped. A failed action takes the turn back, a "
             "cancelled one keeps it. An action's `faces_target` (true / "
             "false) wins over this rule; reactions' halves never turn."
@@ -12823,7 +12845,7 @@ ENGINE_UNIT_VAR_KEYS: "frozenset[str]" = frozenset("__" + k for k in (
     "passive_sources", "passive_sources_add", "modifier_sources",
     "modifier_sources_add", "roster_show", "source", "layers",
     "zone_grant", "zone_linger", "zone_lingering", "zone_spec",
-    "delete_when_empty", "home_team"))
+    "delete_when_empty", "home_team", "turns_with_body"))
 
 # The fields of an action record that hold formulas (#371 reads them).
 ACTION_FORMULA_KEYS: "frozenset[str]" = frozenset({
@@ -15065,7 +15087,13 @@ class Entity:
         if set_spawn_facing and mp is not None and mp.in_bounds(self.x, self.y):
             try:
                 # Initial facing according to system (only when spawning, not loading)
-                self.facing = match._spawn_facing(self.x, self.y, mp)
+                # A part that turns with its body starts out facing its way.
+                body = (match.entities.get(self.part_of)
+                        if self.part_of else None)
+                self.facing = (
+                    body.facing
+                    if body is not None and match.part_turns_with_body(self)
+                    else match._spawn_facing(self.x, self.y, mp))
             except Exception:
                 pass
 
@@ -15875,7 +15903,7 @@ class Entity:
                 log.extend(m.fire_footprint_tile_exit(self.id, old_cells, new_cells))
                 log.extend(m.fire_footprint_zone_exit(self.id, old_cells, new_cells))
             if turns:
-                self.facing = step_facing
+                m.turn_unit(self, step_facing)
             self.move_to(nx, ny)
             placed = (self.map, nx, ny)
             if fire_hooks:
@@ -23749,14 +23777,10 @@ class Match:
         # A glued part has no cell of its own (it mirrors its parent's
         # anchor): its aura rings the body it sits on, the nearest
         # ancestor that isn't glued (user call).
-        body, seen = e, {e.id}
-        while body.is_glued_part and body.part_of in self.entities \
-                and body.part_of not in seen:
-            body = self.entities[body.part_of]
-            seen.add(body.id)
+        body = self.unglued_body(e)
         body_cells = [(int(c[0]), int(c[1])) for c in self.entity_cells(body)]
         if z.get("anchor_shape") == "cone":
-            new = self._aura_cone_cells(body, body_cells, r, metric,
+            new = self._aura_cone_cells(e.facing, body_cells, r, metric,
                                         z.get("anchor_arc"),
                                         z.get("anchor_toward"), mp)
         else:
@@ -23778,28 +23802,23 @@ class Match:
         mp.zone_touch(name)
         return True
 
-    def _aura_cone_cells(self, body: "Entity",
+    def _aura_cone_cells(self, facing: str,
                          body_cells: List[Tuple[int, int]], r: int,
                          metric: str, arc: Any, toward: Any, mp: "Map"
                          ) -> Set[Tuple[int, int]]:
         """#446: a cone aura's cells: from where the centreline leaves the
-        body's box (cone_edge_origin), toward `toward` of the facing of the
-        unit the body turns with (a region part's body), `arc` degrees wide
-        with a round end `r` away by `metric`. The body itself is left
-        out."""
+        body's box (cone_edge_origin), toward `toward` of `facing` (the
+        anchor's own: a turret's cone points where the turret does), `arc`
+        degrees wide with a round end `r` away by `metric`. The body itself
+        is left out."""
         from formula import _cells_in_cone, _DIRECTION_ANGLES
         if not body_cells:
             return set()
-        face, seen = body, {body.id}
-        while face.is_region_part and face.part_of in self.entities \
-                and face.part_of not in seen:
-            face = self.entities[face.part_of]
-            seen.add(face.id)
         try:
             _s, arc, toward = checked_aura_shape("cone", arc, toward)
         except VTTError:
             arc, toward = AURA_ARC_DEFAULT, "front"
-        center = (_DIRECTION_ANGLES.get(face.facing, 0.0)
+        center = (_DIRECTION_ANGLES.get(facing, 0.0)
                   + AURA_TOWARD[toward]) % 360.0
         xs = [c[0] for c in body_cells]
         ys = [c[1] for c in body_cells]
@@ -24666,6 +24685,7 @@ class Match:
         p.part_of = parent_id
         p.x, p.y = parent.x, parent.y
         self._spatial.touch(p.id)       # its kind of part changed
+        self._face_like_body(p)
         # What it carries comes along: its auras, riders and glued parts.
         self._restamp_anchors_for(part_id)
         self._restamp_parts_for(part_id)
@@ -24676,6 +24696,15 @@ class Match:
         # It and its own parts take the body's team (#344).
         self.surface_log(self.sync_part_team(p) + self.sync_part_teams(p))
         return p
+
+    def _face_like_body(self, p: "Entity") -> None:
+        """A part starting to sit on its body faces the way the body does,
+        when it turns with it (parts_turn_with_body)."""
+        body = self.entities.get(p.part_of) if p.part_of else None
+        if body is not None and self.part_turns_with_body(p):
+            for uid in [p.id] + self.turn_unit(p, body.facing):
+                self._restamp_riders_for(uid)
+                self._restamp_region_parts(uid)
 
     def detach_part(self, part_id: str) -> "Entity":
         """Unlink a body part — it becomes an ordinary free entity at its
@@ -24755,7 +24784,8 @@ class Match:
 
     def glue_part(self, part_id: str) -> "Entity":
         """Re-glue a part to its parent's anchor cell — clears both the
-        located and region modes; it resumes being hidden/mirrored. Raises
+        located and region modes; it resumes being hidden/mirrored (and,
+        back from a cell of its own, faces the way the body does). Raises
         NotFound / VTTError (not a part)."""
         p = self.entities.get(part_id)
         if p is None:
@@ -24763,11 +24793,14 @@ class Match:
         if not p.part_of:
             raise VTTError(f"`{part_id}` is not a body part.")
         self._refuse_segment_mode(p, "glued")
+        apart = p.is_located_part
         p.vars.pop("__part_located", None)
         p.mark_changed()
         p.vars.pop("__part_region", None)
         p.mark_changed()
         self._spatial.touch(p.id)       # its kind of part changed
+        if apart:
+            self._face_like_body(p)
         self._restamp_parts_for(p.part_of)
         return p
 
@@ -24799,11 +24832,14 @@ class Match:
             raise VTTError(
                 f"unknown region '{region}'. Use one of: "
                 f"{', '.join(sorted(self._PART_REGIONS))}.")
+        apart = p.is_located_part
         p.vars.pop("__part_located", None)        # region and locate are exclusive
         p.mark_changed()
         p.vars["__part_region"] = region
         p.mark_changed()
         self._spatial.touch(p.id)       # its kind of part changed
+        if apart:
+            self._face_like_body(p)
         self._restamp_parts_for(p.part_of)        # snap anchor to the parent
         self._restamp_anchors_for(p.id)           # L88: its ring follows
         return p
@@ -29386,6 +29422,16 @@ class Match:
         w, h = self.entity_footprint(e)
         return e.x <= x < e.x + w and e.y <= y < e.y + h
 
+    def unglued_body(self, e: "Entity") -> "Entity":
+        """`e`, or for a glued part (it mirrors its parent's anchor and has
+        no cell of its own) the nearest ancestor that isn't glued."""
+        seen = {e.id}
+        while e.is_glued_part and e.part_of in self.entities \
+                and e.part_of not in seen:
+            e = self.entities[e.part_of]
+            seen.add(e.id)
+        return e
+
     def body_rects(self, e: "Entity") -> List[Tuple[int, int, int, int]]:
         """`e`'s body as (x, y, w, h) rectangles: its footprint, or for a
         region part one rectangle per horizontal run of its region's cells
@@ -29407,9 +29453,11 @@ class Match:
 
     def body_box(self, e: "Entity") -> Tuple[int, int, int, int]:
         """`e`'s body as one bounding rectangle (x, y, w, h): its footprint,
-        or for a region part the box around its region's cells. What a
+        for a region part the box around its region's cells, for a glued
+        part (which has no cell of its own) the body it sits on. What a
         shape-corrected bearing (side_hit, flanking) and a facing toward
         the body measure, so a tail is judged where it lies (K8+)."""
+        e = self.unglued_body(e)
         if not e.is_region_part:
             w, h = self.entity_footprint(e)
             return (e.x, e.y, w, h)
@@ -37549,7 +37597,8 @@ class Match:
                 Match._shift_snake_path_vars(e.vars, e.x, e.y)
                 parts = copy.deepcopy(template.get("parts"))
                 if parts:
-                    log += self._apply_statblock_parts(e, parts)
+                    log += self._apply_statblock_parts(
+                        e, parts, template.get("facing"))
                     if new_id in self.entities:
                         self._restamp_parts_for(new_id)
             if plan and new_id in self.entities:
@@ -38670,7 +38719,8 @@ class Match:
                 isinstance(pt, dict) and "part_of" in pt for pt in parts_spec):
             # A captured body (entity_snapshot, a stored form): the whole
             # part subtree, segments included, at its offsets.
-            log += self._apply_statblock_parts(e, parts_spec)
+            log += self._apply_statblock_parts(e, parts_spec,
+                                               template.get("facing"))
             if new_id in self.entities:
                 self._restamp_parts_for(new_id)
             part_items = []
@@ -38702,6 +38752,14 @@ class Match:
             try:
                 pe = Entity.from_dict(ptc)
                 _, plog = pe.spawn(self, place_x, place_y, map_name=mp.name)
+                if ptc.get("facing") in FACING_VECTORS \
+                        and pe.id in self.entities \
+                        and self.part_turns_with_body(pe):
+                    # Its stored facing, relative to the template's.
+                    pe.facing = self._turned_along(
+                        ptc["facing"],
+                        template.get("facing") if template.get("facing")
+                        in FACING_VECTORS else "up", e.facing)
                 log += plog
             except VTTError as ex:
                 # A malformed part entry (missing hp var, id clash) is
@@ -41008,14 +41066,17 @@ class Match:
                 + f": the match holds {held} of at most {cap} units "
                   f"(max_entities_per_match).")
 
-    def _apply_statblock_parts(self, parent: "Entity",
-                               parts_spec: Any) -> List[str]:
+    def _apply_statblock_parts(self, parent: "Entity", parts_spec: Any,
+                               facing: Any = None) -> List[str]:
         """Spawn `parts_spec` as `parent`'s body parts. Accepts the two shapes
         the rest of the engine uses: a dict {role: part-template} (single level,
         like a summon template) OR a list of full part entity dicts carrying
         `id`/`part_of` (a captured subtree — multi-level, BFS). Ids are
         re-minted to avoid collisions and `part_of` links are remapped so a
-        part-of-a-part re-attaches correctly. Returns spawn log lines."""
+        part-of-a-part re-attaches correctly. `facing` is the way the form's
+        unit faces (up when it names none): a part that turns with its body
+        keeps its stored facing relative to it, whichever way `parent` faces
+        now. Returns spawn log lines."""
         if not parts_spec:
             return []
         name_var = self.part_name_var()
@@ -41081,6 +41142,18 @@ class Match:
             if isinstance(dv, dict) and dv.get("__follows") in idmap:
                 dv["__follows"] = idmap[dv["__follows"]]
         log: List[str] = []
+        by_id = {d["id"]: d for d in part_list if d.get("id")}
+
+        def stored_facing(uid: Any) -> str:
+            """The way unit `uid` of the form faces in it: a part without a
+            facing of its own, its body's."""
+            seen: set = set()
+            while uid in by_id and uid not in seen:
+                seen.add(uid)
+                if by_id[uid].get("facing") in FACING_VECTORS:
+                    return by_id[uid]["facing"]
+                uid = by_id[uid].get("part_of")
+            return facing if facing in FACING_VECTORS else "up"
         # Spawn parents before children: a part whose part_of points at another
         # part in this list waits until that part has spawned.
         pending = list(part_list)
@@ -41131,7 +41204,11 @@ class Match:
                 # stored part keeps the facing it had.
                 if spec.get("facing") in FACING_VECTORS \
                         and pe.id in self.entities:
-                    pe.facing = spec["facing"]
+                    body = self.entities.get(new_po)
+                    pe.facing = self._turned_along(
+                        spec["facing"], stored_facing(po), body.facing) \
+                        if body is not None and self.part_turns_with_body(pe) \
+                        else spec["facing"]
                 log.extend(slog)
             except VTTError as ex:
                 if isinstance(ex, Blocked):
@@ -41444,10 +41521,12 @@ class Match:
             self._rebuild_turn_order()
             self._restamp_anchors_for(e.id)
             with template_route(kind):
-                log += self._apply_statblock_parts(e, sb.get("parts"))
+                log += self._apply_statblock_parts(e, sb.get("parts"),
+                                                   sb.get("facing"))
                 seg = sb.get("segments")
                 if seg:
-                    log += self._apply_statblock_parts(e, seg)
+                    log += self._apply_statblock_parts(e, seg,
+                                                       sb.get("facing"))
         finally:
             self._death_check_suppressed_ids.discard(e.id)
         swap = dict(mode=statuses, form_tag=form_tag, revert_tag=revert_tag,
@@ -46171,13 +46250,87 @@ class Match:
         """Turn `e` to the direction `raw` names (any normalize_direction
         alias) or rotate it one step with cw/ccw. Raises VTTError on an
         unknown direction, or a diagonal while allow_diagonal_facing is off.
-        Riders in a facing-relative slot region are re-seated, since the
-        region turns with the vehicle. Returns the new facing."""
+        The parts that turn with it do (turn_unit), and riders in a
+        facing-relative slot region, its own or a turned part's, are
+        re-seated, since the region turns with the vehicle. Returns the new
+        facing."""
         canon = self.checked_facing(raw, e.facing)
-        e.facing = canon
-        self._restamp_riders_for(e.id)
-        self._restamp_region_parts(e.id)
+        for uid in [e.id] + self.turn_unit(e, canon):
+            self._restamp_riders_for(uid)
+            self._restamp_region_parts(uid)
         return canon
+
+    def part_turns_with_body(self, p: "Entity") -> bool:
+        """Whether body part `p` turns when its body does: its
+        `__turns_with_body` var, else a glued or region part follows the
+        parts_turn_with_body rule; a part on its own cell (located, a snake
+        segment) keeps its own facing."""
+        if not p.is_part:
+            return False
+        ov = p.vars.get("__turns_with_body")
+        if isinstance(ov, str):
+            ov = ov.strip().lower() in ("true", "yes", "on", "1")
+        if ov is not None:
+            return bool(ov)
+        if not (p.is_glued_part or p.is_region_part):
+            return False
+        return bool(self.rules.get("parts_turn_with_body", True))
+
+    def facing_order(self, ids: List[str], rotate: bool) -> List[str]:
+        """The members of a group facing command in the order they turn:
+        bodies before their parts, since a body turning later would take a
+        part past the direction it was given. A rotation (cw / ccw) leaves
+        out the parts that turn with another member already."""
+        depth: Dict[str, int] = {}
+        carried: Set[str] = set()
+        for eid in ids:
+            e, seen, along = self.entities.get(eid), {eid}, True
+            while e is not None and e.is_part and e.part_of not in seen:
+                along = along and self.part_turns_with_body(e)
+                seen.add(e.part_of)
+                if along and e.part_of in ids:
+                    carried.add(eid)
+                e = self.entities[e.part_of]
+            depth[eid] = len(seen)
+        return [i for i in sorted(ids, key=lambda i: depth[i])
+                if not (rotate and i in carried)]
+
+    def _turned_along(self, facing: str, was: str, now: str) -> str:
+        """`facing` turned by as much as `was` turned to become `now`. While
+        allow_diagonal_facing is off, a diagonal that comes out (the body had
+        one from before the rule changed) goes on to the cardinal beside it
+        on `now`'s side."""
+        ring = DIRECTION_CW_ORDER_8
+        if not all(d in ring for d in (facing, was, now)):
+            return now if now in ring else facing
+        i = (ring.index(facing) + ring.index(now) - ring.index(was)) % 8
+        if ring[i] in DIAGONAL_DIRECTIONS \
+                and not self.rules.get("allow_diagonal_facing", False):
+            i = (i + (1 if (ring.index(now) - i) % 8 <= 4 else -1)) % 8
+        return ring[i]
+
+    def turn_unit(self, e: "Entity", new: str) -> List[str]:
+        """Set `e`'s facing to `new` and turn the parts that turn with it by
+        the same amount, theirs with them. Returns the ids of the parts
+        turned; the caller re-seats riders and re-stamps region parts when
+        nothing moves the body right after."""
+        was = e.facing
+        e.facing = new
+        turned: List[str] = []
+        if was == new:
+            return turned
+        todo = [(e, was, new)]
+        while todo:
+            body, was, new = todo.pop()
+            for p in self.entity_parts(body.id):
+                if p.id in turned or p.id == e.id \
+                        or not self.part_turns_with_body(p):
+                    continue
+                old = p.facing
+                p.facing = self._turned_along(old, was, new)
+                turned.append(p.id)
+                todo.append((p, old, p.facing))
+        return turned
 
     def checked_facing(self, raw: Any, current: str = "up") -> Direction:
         """The facing `raw` names (any normalize_direction alias), or

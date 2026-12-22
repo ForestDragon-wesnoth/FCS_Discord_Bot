@@ -3213,3 +3213,13 @@ the namespace cost already listed under "Large match state"; the journal
 replays (the three known owner-limit cases, and 1575's damaged journal). Not
 restored by a save and load, by design: approval requests, a reaction
 window's age.
+
+Asked, and built as the user chose (1588-1590): parts sitting on a body turn
+with it. A glued or region part kept the facing it had spawned with, so a hit
+from ahead of a dragon was a hit to the back of its head. The rule
+parts_turn_with_body and a part's `__turns_with_body` var decide it; a form's
+parts keep their facing relative to the form's unit on every road a body
+takes. Bearings on a glued part measure the body it sits on (they measured
+its 1x1 mirror on the anchor cell). Checked against a small model of the
+rules: 701 random pairs of bodies with nested parts, about 17,500 turns,
+walks, pushes, group turns, overrides, undos and clones, 0 differences.

@@ -904,13 +904,20 @@ def action_faces(match: "Match", action: "Action") -> bool:
 def face_action_targets(match: "Match", actor_id: str, target: Any) -> None:
     """Turn the acting unit toward its target as the action is used (#516):
     toward each target in turn for a list, so it ends facing the last. A
-    glued part turns its body root. A target on another map, the actor's
-    own body, or a cell at its centre leaves the facing as it is."""
-    e = match.entities.get(actor_id)
+    glued part turns the body it turns with, up to the first part that
+    keeps its own facing (`parts_turn_with_body`), and faces the target
+    itself; one that keeps its own facing turns alone. A target on another
+    map, the actor's own body, or a cell at its centre leaves the facing as
+    it is."""
+    e = actor = match.entities.get(actor_id)
     if e is None:
         return
     if e.is_glued_part:
-        e = match.body_root(e)
+        seen = {e.id}
+        while match.part_turns_with_body(e) and e.part_of not in seen:
+            e = match.entities[e.part_of]
+            seen.add(e.id)
+    root_id = match.body_root(actor).id
     items = target if isinstance(target, list) else [target]
     for t in items:
         point = None
@@ -934,7 +941,7 @@ def face_action_targets(match: "Match", actor_id: str, target: Any) -> None:
         elif isinstance(t, str) and t:
             u = match.entities.get(t)
             if u is not None:
-                if u.map != e.map or match.body_root(u).id == e.id:
+                if u.map != e.map or match.body_root(u).id == root_id:
                     continue
                 bx, by, tw, th = match.body_box(u)
                 point = (bx + (tw - 1) / 2, by + (th - 1) / 2)
@@ -946,8 +953,9 @@ def face_action_targets(match: "Match", actor_id: str, target: Any) -> None:
         if point is None:
             continue
         d = match.facing_toward(e, point[0], point[1])
-        if d is not None and d != e.facing:
-            match.set_entity_facing(e, d)
+        for u in (e, actor):
+            if d is not None and d != u.facing:
+                match.set_entity_facing(u, d)
 
 
 def _cooldown_field(raw: Dict[str, Any], full_path: str,

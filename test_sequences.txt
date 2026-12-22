@@ -63639,3 +63639,158 @@ then traced the line between the cells left: one that passed beside the
 wall.) A void stops a move line, and nothing past it counts. !reveal_fog
 takes `los` after a cone's half angle and after a line, as every other area
 command does.
+
+SCENARIO 1588 — Body parts turn with their body (parts_turn_with_body): a dragon's head and tail, a turret's own aim, a walk, a formula, an undo, a restart, and hits judged by side
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pt Parts 20 20
+!match use pt
+!ent add dragon Dragon 40 8 8 10 footprint_w=3 footprint_h=3
+!part add dragon head Head 10 10
+!part add dragon tail Tail 10 10
+!part region tail back
+!part add head fang Fang 2 2
+!assert "facing_of('head') == facing_of('dragon') and facing_of('tail') == facing_of('dragon') and facing_of('fang') == facing_of('head')"
+!ent face dragon up
+!assert "facing_of('dragon') == 'up' and facing_of('head') == 'up' and facing_of('tail') == 'up' and facing_of('fang') == 'up'"
+!assert "side_hit('dragon', 10, 5) == 'front' and side_hit('head', 10, 5) == 'front' and side_hit('head', 10, 13) == 'back'"
+!assert "side_hit('dragon', 11, 9) == side_hit('head', 11, 9)"
+!ent face head left
+!assert "facing_of('dragon') == 'up' and facing_of('head') == 'left' and facing_of('fang') == 'left' and facing_of('tail') == 'up'"
+!ent face dragon cw
+!assert "facing_of('dragon') == 'right' and facing_of('head') == 'up' and facing_of('fang') == 'up' and facing_of('tail') == 'right'"
+!ent move dragon 1 down
+?? facing down
+!assert "facing_of('head') == 'right' and facing_of('fang') == 'right' and facing_of('tail') == 'down'"
+!eval "set_facing('dragon', 'left')"
+!assert "facing_of('head') == 'down' and facing_of('fang') == 'down' and facing_of('tail') == 'left'"
+!undo command 1
+!assert "facing_of('dragon') == 'down' and facing_of('head') == 'right' and facing_of('fang') == 'right' and facing_of('tail') == 'down'"
+!as restart
+!assert "facing_of('dragon') == 'down' and facing_of('head') == 'right' and facing_of('tail') == 'down'"
+!ent push dragon left 1
+!assert "facing_of('dragon') == 'down' and facing_of('head') == 'right'"
+!system set default allow_diagonal_facing true
+!ent face dragon down_left
+!assert "facing_of('head') == 'down_right' and facing_of('tail') == 'down_left'"
+
+Expected: parts start out facing the way their body does. The dragon turns
+up and every part with it, so a hit from ahead is a hit to the front of the
+head too, measured on the whole body. (The head kept the facing it spawned
+with, so the same hit read as its back.) The head turns left by itself, its
+fang with it; when the dragon turns a quarter clockwise the head does as
+well, still looking to the dragon's left. A walk turns them the same way, a
+push turns nobody. With diagonal facings on, an eighth of a turn carries
+over too.
+
+SCENARIO 1589 — Turned parts on every road a body takes: clone, template, prefab turned a quarter, summon, transform and revert, revive, another match
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new other Other 12 12
+!match new pr Roads 24 24
+!match use pr
+!ent add tank Tank 30 3 3 10 footprint_w=2 footprint_h=2
+!part add tank turret Turret 10 10
+!ent face tank up
+!ent face turret left
+!ent clone tank tankb 8 3
+!assert "facing_of('tankb') == 'up' and facing_of('tankb_turret') == 'left'"
+!template save tank tanky
+!template spawn tanky 12 3
+!assert "facing_of('tanky') == 'up' and facing_of(parts('tanky')[0]) == 'left'"
+!prefab save pad 3 3 4 4
+!prefab stamp pad 16 3 rotate=90
+!assert "facing_of('tank2') == 'right' and facing_of(parts('tank2')[0]) == 'up'"
+!ent add orc Orc 10 3 10 1
+!ent face orc down
+!ent transform orc tank stash
+!assert "facing_of('orc') == 'down' and facing_of(parts('orc')[0]) == 'right'"
+!ent face orc left
+!ent store_entity_into_var orc orc form
+!ent revert orc stash
+!assert "facing_of('orc') == 'left' and len(parts('orc')) == 0"
+!system set default spawn_face_toward_center false
+!system set default spawn_default_facing right
+!ent store_entity_into_var tank orc form
+!eval --as orc "summon_from('form', 20, 20)"
+!assert "facing_of('tank3') == 'right' and facing_of(parts('tank3')[0]) == 'up'"
+!eval "summon({'name': 'golem', 'vars': {'hp': 9, 'max_hp': 9}, 'parts': {'arm': {'facing': 'left', 'vars': {'hp': 3, 'max_hp': 3}}, 'leg': {'vars': {'hp': 3, 'max_hp': 3}}}}, 20, 12)"
+!assert "facing_of('golem') == 'right' and facing_of('arm') == 'up' and facing_of('leg') == 'right'"
+!ent kill tank
+!ent revive tank
+!assert "facing_of('tank') == 'up' and facing_of('turret') == 'left'"
+!ent transfer tank other 5 5
+!match use other
+!assert "facing_of('tank') == 'up' and facing_of('turret') == 'left'"
+
+Expected: every copy keeps the turret pointing to the tank's left. A unit
+that ends up facing another way than the form did (a transform keeps the
+unit's own facing, a summon faces as any new unit) turns the form's parts
+along: the turret of a tank that looks down points right. (They kept the
+direction the form had them in.) A part of a hand-written form is read
+relative to a form that faces up, and one that names no facing looks where
+its body does.
+
+SCENARIO 1590 — Parts that keep their own aim: __turns_with_body on a turret and on a located part, the rule off, an acting part's facing, a group turn, a turret's cone aura, a howdah's seats
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pa Aim 20 20
+!match use pa
+!ent add tank Tank 30 8 8 10 footprint_w=2 footprint_h=3
+!part add tank turret Turret 10 10
+!ent add gob Gob 9 15 9 3
+!ent face tank up
+!ent face turret left
+!zone new arc
+!zone anchor arc turret 2 shape=cone arc=90
+!assert "cell_in_zone(7, 9, 'arc') and not cell_in_zone(8, 7, 'arc')"
+!ent face tank right
+!assert "facing_of('turret') == 'up' and cell_in_zone(8, 7, 'arc') and not cell_in_zone(7, 9, 'arc')"
+!ent set_var turret actions.shot.target entity
+!ent set_var turret actions.shot.body "say('bang')"
+!ent face tank up
+!action turret shot gob
+!assert "facing_of('tank') == 'right' and facing_of('turret') == 'right'"
+!ent set_var turret __turns_with_body false
+!ent face tank up
+!assert "facing_of('tank') == 'up' and facing_of('turret') == 'right'"
+!ent face turret down
+!action turret shot gob
+!assert "facing_of('tank') == 'up' and facing_of('turret') == 'right'"
+!ent unset_var turret __turns_with_body
+!ent group add crew turret tank
+!ent face group:crew cw
+!assert "facing_of('tank') == 'right' and facing_of('turret') == 'down'"
+!ent face group:crew left
+!assert "facing_of('tank') == 'left' and facing_of('turret') == 'left'"
+!part locate turret 14 14
+!ent face tank up
+!assert "facing_of('turret') == 'left'"
+!ent set_var turret __turns_with_body true
+!ent face tank right
+!assert "facing_of('turret') == 'up'"
+!ent unset_var turret __turns_with_body
+!part glue turret
+!assert "facing_of('turret') == 'right'"
+!ent add elephant Elephant 50 3 15 2
+!part add elephant howdah Howdah 10 10 footprint_w=3 footprint_h=3
+!ent face elephant up
+!ent set_vars howdah slots.lookout.region=front
+!ent add rat Rat 5 1 1 1
+!mount rat howdah lookout
+!assert "entity[rat].y == 15"
+!ent face elephant down
+!assert "facing_of('howdah') == 'down' and entity[rat].y == 17"
+!system set default parts_turn_with_body false
+!ent face tank down
+!assert "facing_of('tank') == 'down' and facing_of('turret') == 'right'"
+
+Expected: the turret's cone aura points where the turret does and swings
+round with the tank. When the turret fires, the tank turns toward the target
+and the turret with it. With `__turns_with_body` false the turret holds its
+aim while the tank turns, and firing turns it alone. A group turned `cw`
+turns each member once (the turret went round twice), and an absolute
+direction reaches the body before its part. A part on its own cell keeps its
+facing unless the var says true; glued back, it faces the tank's way. The
+howdah's lookout moves to the new front as the elephant turns. With the rule
+off, parts keep the facing they have.

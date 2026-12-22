@@ -3350,7 +3350,10 @@ hardcodes**.
   Toward each target in turn (ends facing the last), a cell or a corpse's
   cell, a unit's body centre; skipped: another map, the actor's own body,
   `none` targets, a resolving body (`skip_checks`) and reaction halves. A
-  glued part turns its body root.
+  glued part turns the body it turns with (§7.10 "Turning"; up to the first
+  part that keeps its own facing) and ends facing the target itself; one
+  with `__turns_with_body` false, a region part and a located part turn
+  alone (1590).
 - **Action tags** (#234, 916-918): an action's own `tags` stay with
   it; a container's `action_tags` (any dict above the action: the vars
   root, an item, an `actions` dict, a mount slot) reach every action
@@ -4304,7 +4307,10 @@ hardcodes**.
   centre; `direction_to` snaps by the signs of dx / dy — (5, 1) is `right`
   for one and `down_right` for the other (613-614). New units face per
   `spawn_face_toward_center` / `spawn_default_facing`; template spawns and
-  restored parts keep their saved facing.
+  restored parts keep their saved facing. A body's glued and region parts
+  turn with it (§7.10 "Turning"): every facing change of a unit in play goes
+  through `Match.turn_unit` (set_entity_facing, a walk's steps), which turns
+  them; a raw `e.facing =` is for restores, a body before its parts.
 - **Teams and relations:** a unit's team is the `team_var` var, stored and
   read as text (`team_text`, §7.1; None / "" = no team). `relation`
   arguments filter any / hostile / ally / same_team / attackable
@@ -4516,6 +4522,21 @@ hardcodes**.
   toward it, `region_cells_of`, 1584; drawn over the parent
   only with a custom glyph, `part_custom_glyph_priority`). 0/0 parts are
   indestructible pass-throughs (`is_indestructible`).
+- **Turning** (user call, 1588-1590): a glued or region part starts out
+  facing the way its body does (made, attached, or glued / put on a region
+  from a cell of its own: `_face_like_body`, `Entity.bind`) and turns by the
+  same amount as it, nested parts too, so a turret keeps its aim relative to
+  its tank; the rule `parts_turn_with_body` (default on), a part's
+  `__turns_with_body` winning (false = a turret that holds its aim, true = a
+  located part that turns along) (`Match.part_turns_with_body`). A form's
+  parts keep their facing relative to the form's unit
+  (`_apply_statblock_parts(facing=)`: a transform keeps the unit's own
+  facing, a summon faces as any new unit; a form naming no facing reads as
+  facing up). `!ent face group:` turns bodies before their parts and, for
+  cw / ccw, a part once (`Match.facing_order`). A bearing on or from a glued
+  part (side_hit, flanking, face_toward: `body_box`) measures the body it
+  sits on (`Match.unglued_body`), as its aura does; its distance is still
+  measured from its body's anchor cell.
 - **Damage:** a damage packet on a part (deal_damage, `damage_part(part,
   n)`, `damage_spread`, `!ent damage`) sends a share to main (§7.24
   "Body parts": `damage_to_main_percent`, `to_main_cap` (none / max_hp /
@@ -5124,8 +5145,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   `_stamp_anchored_zone` builds a burst as before or, for a cone
   (`_aura_cone_cells`), `formula._cells_in_cone` from the body's box
   edge (origin edge, round end, the aura's metric, the body left out)
-  toward the side of the facing of the unit the body turns with (a
-  region part's body); then with anchor_los keeps the cells a line of
+  toward the side of the anchor's own facing (a turret's cone points where
+  the turret does); then with anchor_los keeps the cells a line of
   that kind (#107) reaches from the body (`_aura_los_cells` ->
   `los_keep`, the anchor as caster). A kind that can't be read (a
   line_kinds entry gone, a `when:` error, sight_check_limit) draws the
