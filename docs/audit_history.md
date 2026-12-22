@@ -3079,3 +3079,64 @@ none slow, no name a view hides); the journal replay differential, all but
 the three scenarios that change an owner limit midway; 8,100 command and
 formula pairs on equal boards; 6,600 steps of stateful chaos with 1,125
 exact undos under the spatial check.
+
+## Pass 61 (disk faults, twins, the forecast against real turns, servers interleaved)
+
+New angles: a data folder whose every write, rename and delete can fail or be
+cut short (or the process stops there), then a fresh load compared with
+memory; two ways of writing the same thing played side by side; the turn
+forecast against the turns that follow; servers interleaved in one process;
+scenarios mixed with each other's commands and with mutated numbers.
+
+Fixed (storage; 1575):
+  - **A journal entry cut short** joined the next entry's line, so the next
+    start dropped every entry after it.
+  - **A delete the disk refused** was forgotten: a removed match, or a
+    dropped journal segment, came back at the next start.
+  - **A save that failed halfway** left files the next save took for
+    unchanged, so the disk kept the older text.
+  - **Replacing or renaming a template** moved the old file away before the
+    new one was in place; a stop between lost both names.
+  - **A save refused by the storage limit** that had removed a match dropped
+    that match's journal.
+  - **A match under a used id** (`!match rerun`; removed and made again in
+    one command) kept the old match's journal segments and undo files, and
+    `!undo turn` could restore the deleted match's board.
+  - A crash reply named the host's file path.
+
+Fixed (turns; 1576-1578):
+  - `!turn next` in team mode could rest on a stunned side while another side
+    could act: a side met at a round's end and again at the next one's start
+    counted as every side having passed. A lone stunned side stopped each
+    round where unit mode runs its timer down.
+  - `!turn set <id>` before the first turn gave the turn to another unit when
+    the round's start re-sorted the order or a status held <id>.
+  - `!turn set` and ATB ran turn_start ticks before the on_turn_start
+    passives, the other way round from `!turn next`.
+  - A skipped side's units didn't count the turn as begun (own_turns); under
+    `deferred`, sides `!turn set` jumped over acted before the sides ahead.
+  - The forecast ignored turn_forecast_skips for sides and groups, a group's
+    split by team and a random_stable reshuffle of the side order.
+  - "Turn skipped" lines, the forecast and `!turn why` named a status to a
+    view it is hidden from.
+
+Fixed (other):
+  - `entities_on_los` / `entities_in_line_until` with a huge `width=` judged a
+    sight line per strip cell outside sight_check_limit (2.2 s on 150x150);
+    a strip was charged for its bounding box, so a diagonal one was refused
+    early (1579).
+  - An aura held by a status instance alone was laid only when another
+    status or definition had one (1580).
+  - The unit flags' listener was found by equality, so two empty sets were
+    one.
+  - `!help part` and `!help emit` named commands and a rule that don't exist.
+
+Checked clean: about 380 stops at a random file operation; 6,000 random
+strips against the old cells; every scenario with mutated numbers (no crash,
+no command over a second); 17,000 mixed commands on 730 boards; 1,020
+scenarios played three servers at a time; status fields in a definition, a
+level entry and an instance; zone fields and definition fields; one passive
+in five places; 3,193 commands named in texts; the sandbox around zone
+targets and the engine's proxies. After the fixes a failing disk leaves two
+things: the command that met the fault says so, and a server at its storage
+limit can end a few percent over it after two faults in a row.

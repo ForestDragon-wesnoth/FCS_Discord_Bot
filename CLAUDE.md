@@ -613,7 +613,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-60 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-61 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -808,6 +808,20 @@ plus `data/bot_settings.json` (owner limits + rule ceilings), `data/errors.json`
   unreadable leaves its history with a console note (at load, in a commit,
   across the `persist_undo_history` switch; `MatchHistory.discard`) instead
   of failing every commit; `commit_all` saves each server on its own.
+- **A disk that refuses or a stop halfway** (pass 61): a commit that fails
+  partway marks the files it was writing (`Storage._unsure`), which the
+  next commit writes again even when their text looks unchanged; a file
+  that can't be deleted is tried again (`_undeleted`, `_retry_removals`),
+  since a removed match's file would bring the match back; a journal
+  append cut short makes its segment be written anew before anything is
+  appended (`Journal.torn`, also found at load: the torn entry alone is
+  lost); a template write puts the new file in place before the old one
+  leaves (the trash gets a copy); a load deletes half-written temp files
+  (`_sweep_temp`). The journal files follow the Journal OBJECT
+  (`_jfiles`) and a snapshot without a `path` is always written, so a
+  match taking over an id (a rerun, removed and made again in one
+  command) keeps none of the other's files (1575). A crash reply names no
+  host path (an OSError reads as its `strerror`).
 - **Match files and snapshot files leave out `rules`** (`_disk_state`): it
   was 87% of an empty match file and is rebuilt from the system on every load
   / restore. A snapshot read back from disk therefore has no `rules`; the
@@ -1442,6 +1456,25 @@ descriptions (pass numbers point at `docs/audit_history.md`):
 - **Big-map timing** (40): per-command time after whole-map tiles, reveals
   and explored fog on 500x500, and far-off coordinates (10⁹) in every
   placement search.
+- **Disk faults** (61): random commands while every write, rename and
+  delete of the server's folder fails at random, or the process "dies" at
+  the n-th file operation (writes cut short included), under roomy and
+  tight storage limits; then a fresh load compared with memory (state,
+  undo states, journals, libraries, usage counter).
+- **Twins** (61): two ways of saying the same thing must play the same.
+  Team turns with a side per unit against unit turns; a status field in
+  the definition, a level entry and an instance; a zone's own fields and
+  its definition's; one passive as own / global / team / item / status.
+- **Forecast differential** (61): `turn_forecast(n)` on random boards
+  (grants, groups, jumps, stuns, team changes) against the n turns that
+  follow, in every turn mode.
+- **Servers interleaved** (61): three scenarios at once in one process,
+  yielding at every send, each reply compared with the scenario alone.
+- **Recombination and number mutation** (61): a scenario's board plus
+  random commands of other scenarios with their ids swapped; every
+  scenario with its numbers replaced by huge, negative or odd ones.
+- **Commands named in texts** (61): every `` `!command` `` in the code's
+  strings and the docs parsed against the registry's usage strings.
 - **Usage drift** (doc 2, W3): after every commit + journal write of every
   scenario, the server's usage counter equals its folder's bytes on disk.
 - **Whole-suite variants** (58, 59): every scenario run again with its
@@ -2205,6 +2238,12 @@ hardcodes**.
   write (770). Before the first `!turn next` the pointer sits at
   the top of the order, and every change re-sorts at once (no round to
   defer).
+- **A turn's start** runs, whoever starts it (`!turn next`, `!turn set`,
+  ATB, an extra turn, a side): the scratch reset, on_turn_start passives,
+  turn_start ticks, tile then zone hooks, turn schedules; its end: ticks,
+  tile and zone hooks, on_turn_end passives (1577). A line saying a turn
+  was skipped names each view the statuses it sees (`Match.skip_note`),
+  as the forecast and `!turn why` do (`skips_seen`; 1578).
 - **One turn a round** (user call, T3; 1037-1041):
   `turnorder_change_policy` is `live` (default) or `deferred`;
   `immediate` (a re-sort with no memory: a unit crossing the pointer
@@ -2282,7 +2321,10 @@ hardcodes**.
   (`_atb_forecast`) n is required and the bars are extended at their
   rates now, resetting by the threshold; every ATB forecast carries an
   estimate warning (user call), plus a note when atb_reset_formula is
-  custom. Rules: `turn_forecast_skips` (next default / all / none: which
+  custom. Queued extra turns are listed as they would start now
+  (`_forecast_queue`: a group split by team, the dead left out), and a
+  side or group is marked skipped when skips_turn statuses hold every
+  unit of it (1578). Rules: `turn_forecast_skips` (next default / all / none: which
   turns of a unit holding a skips_turn status are marked skipped;
   next_turns leaves marked turns out), `turn_forecast_hidden_units`
   (omit default / text, with `turn_forecast_hidden_text`: a turn the
@@ -2364,7 +2406,9 @@ hardcodes**.
 - **`!turn set <id>`** (`Match.set_turn`) is a turn change: the acting
   unit's turn ends (turn_end hooks, ticks), <id>'s starts (turn_start,
   schedules, the turn autosave); under ATB <id>'s bar resets as if it had
-  filled; before the first turn it starts round 1 at <id>. A unit that
+  filled; before the first turn it starts round 1 at <id>, whatever the
+  round's start re-sorts and though a skips_turn status holds it (1577).
+  A unit that
   dies to its own turn-start effects passes the turn on as under `!turn
   next` (`_pass_dead_turn`; ATB `_atb_start_next`), and the reply names
   whoever holds it (`_turn_now_line`, 1270). `!turn set
@@ -2451,7 +2495,12 @@ hardcodes**.
   `_start_side`: on_side_start, scratch reset, on_turn_skipped,
   on_turn_start, turn_start ticks, tile / zone hooks once, schedules, all
   step by step across the side in the team's order; a side none of whose
-  units can act passes at once, bounded by skip_all_round_limit). A side
+  units can act passes at once, bounded by skip_all_round_limit; the turn
+  rests on a passing side only once EVERY side has passed with no status
+  changing, and a skipped unit's turn counts as begun (1576)). Under
+  `deferred` a round goes on from the side that had its turn last, so a
+  side `!turn set` jumped over acts after the sides ahead
+  (`_round_sides_ahead`). A side
   turn is one turn (`turns_elapsed`, the autosave; `_note_actor` counts
   each unit's own turn). `team_switch_turns` once (a unit takes one side
   turn a round, `round_acted`) / side; `_side_joiners` (from the rebuild)
@@ -4283,7 +4332,9 @@ hardcodes**.
   `vtt_commands.shape_cells_text` through `_FormulaQueryCtx`: no view).
   On `!tile place_area` a data key named like a shape option is read as
   the option.
-- **Wide line searches** (#314, 1539): `width=` on
+- **Wide line searches** (#314, 1539, 1579; a strip is charged for the
+  cells of its own columns, never its bounding box; only cells holding a
+  unit get a line, charged to sight_check_limit): `width=` on
   `entities_in_line_ignorelos` / `entities_on_los` /
   `entities_in_line_until` searches the strip `cells_in_line(width=)`
   covers (`_search_cells`, near->far), each strip cell judged by its own
@@ -5032,7 +5083,7 @@ and carried maps' handling; L71). Message and log conditionals nest
   puts `when:` back).
 - **Status auras** (#439, user design, 1408-1409): a status's `aura`
   field `{definition, radius, metric}` (`status_field`, so level entries
-  set their own; `!status aura <name> <zone_def> [radius=] [metric=] |
+  and an instance set their own, 1580; `!status aura <name> <zone_def> [radius=] [metric=] |
   <name> -`, a level field too; `status_aura_spec`) gives every living
   unit holding it a zone of that definition anchored to it (an aura
   around its whole body), owned by it (#358), named in the instance as
