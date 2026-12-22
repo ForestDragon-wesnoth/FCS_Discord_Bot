@@ -3223,3 +3223,52 @@ takes. Bearings on a glued part measure the body it sits on (they measured
 its 1x1 mirror on the anchor cell). Checked against a small model of the
 rules: 701 random pairs of bodies with nested parts, about 17,500 turns,
 walks, pushes, group turns, overrides, undos and clones, 0 differences.
+
+## Pass 63 (hooks that interfere, code no scenario runs, commands from the usage grammar)
+
+Three new ways of looking. A rich board where every command that moves, seats,
+copies, kills or reshapes something meets every hook it fires with a body that
+interferes (kill, remove, teleport, mount, attach, transform, transfer, resize,
+delete the map), and the links, seats, cells, auras, turn order, guards and
+saved form are checked after each (about 60,000 cases, a dozen rule sets). The lines
+of code the suite never enters, read and driven with commands. Random commands
+derived from the usage strings, with a refused one required to change nothing
+and an undo required to give back the state before (150,000 commands).
+
+Fixed:
+  - **Moves whose hooks decide them** (1592): a walk, a teleport, a swap, a
+    group move and a move to another map went on after an exit or stop hook had
+    seated, moved, attached or killed the mover (a rider walked off its seat, a
+    2x2 body entering two portal cells jumped twice, two bodies ended on one
+    cell, a corpse's zone exit crashed the move). An exit hook that moved its
+    unit set itself off 16 times.
+  - **Mounts** (1593-1594, 1596): a hidden rider could be put down on a taken
+    cell; seat mates kept their places when one left; a boarding hook that
+    threw the rider off or removed the vehicle left a link, which a later unit
+    under the id took over, as it did the riders kept on a removed wreck.
+  - **Copies** (1595): parts were made for a body its own arrival hook had
+    removed or moved, segments followed an id that never came; replies said
+    "Added" and "Cloned" for units already gone.
+  - **ATB** (1597): a unit its own bar's hook removed crashed `!turn next`.
+  - **Freezes** (1598): a hook setting itself off twice doubled at every
+    nesting level and never ended, for every server: var, status, event,
+    template and damage hooks, damage steps (which had no depth limit) and
+    death effects. The rule hook_chain_limit counts a chain's hooks. Raising
+    the garbage collector's threshold took two thirds off a nested chain.
+    `kill(self)` in the kill effects ran to Python's limit.
+  - **Refusals that had changed something** (1600): a transform with a stash
+    path that can't hold the old form, the riders an eject put down before
+    the form was checked, a rename with a bad `templates=`, a group add with
+    one unknown unit, a level entry, a zone made by a refused write.
+  - **Crashes** (1601): clearing a zone's colour, a tag or schema named twice
+    in a removal, an empty hp amount (`"" in "+-"` is true); a match could be
+    made 0 or -3 cells wide.
+  - A status's record of what its zone grants changed without the unit's saved
+    copy following (1602, found by FCS_SPATIAL_CHECK); a replace stamp cut a
+    hole into auras (1599); Tab never listed saved files; a command in quotes
+    in a batch was "No closing quotation"; the step_ helpers had no help.
+  - Functions nothing called any more are gone.
+
+Checked clean: formulas no scenario had called (25 of them), the disk and
+Discord runs, the journal replays of the new scenarios. Left as known: a
+`!func` or an action calling itself twice (§8 "Per-server CPU work budget").

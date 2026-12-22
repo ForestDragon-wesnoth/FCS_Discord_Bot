@@ -3497,6 +3497,14 @@ ZONE_ACTION_USAGE = ("list | remove <action> | reach <n|-> | tags "
                      "<tag ...|-> | <action> <field> <value ...>")
 
 
+def _json_quotes_hint(raw: str) -> str:
+    """For a JSON word without a `"`: the command line took its quotes."""
+    if '"' in raw or not re.search(r"[A-Za-z]", raw):
+        return ""
+    return (" The command line drops double quotes: wrap the JSON in "
+            "single quotes ('...').")
+
+
 def _zone_action_edit(holder: Dict[str, Any], words: List[str], what: str,
                       usage: str, zname: str = "z") -> str:
     """`!zone action` / `!zone def action` (#338) on zone or definition
@@ -3585,7 +3593,8 @@ def _zone_action_edit(holder: Dict[str, Any], words: List[str], what: str,
         try:
             value = json.loads(raw)
         except ValueError as ex:
-            raise VTTError(f"`{field}`: not valid JSON ({ex}).")
+            raise VTTError(f"`{field}`: not valid JSON ({ex})."
+                           + _json_quotes_hint(raw))
     else:
         value = _parse_scalar(raw) if len(words) == 3 else raw
     rec = dict(acts.get(aname) or {}) \
@@ -5999,7 +6008,8 @@ def _passive_field_edit(sub: str, p: Any, words: List[str], label: str,
         try:
             value = json.loads(raw)
         except ValueError as ex:
-            raise VTTError(f"`{raw}` isn't JSON: {ex}")
+            raise VTTError(f"`{raw}` isn't JSON: {ex}."
+                           + _json_quotes_hint(raw))
     else:
         value = _parse_scalar(raw)
     cur = p.data
@@ -6342,6 +6352,8 @@ def _check_tail(args: List[str], n: int, allowed, usage: str) -> None:
     note hello world` stored just "hello", `!ent add ... team=red` added a
     unit with no team."""
     _check_options(args[n:], allowed, usage.split(" <")[0])
+    if "templates" in allowed:
+        _fi_templates_opt(args[n:])     # a bad value refuses before a rename
     stray = [a for a in args[n:] if "=" not in a]
     if stray:
         raise VTTError(
@@ -6371,13 +6383,18 @@ def _parse_clamp_args(tokens: List[str]) -> Dict[str, Any]:
 
 def _format_clamp_line(path: str, c: "ClampSpec") -> str:
     """One-line clamp summary for !clamp list / !gclamp list output."""
+    return f"- `{path}`: {_clamp_text(c)}"
+
+
+def _clamp_text(c: "ClampSpec") -> str:
+    """`max=10, mode=soft`: a clamp's bounds and mode."""
     parts = []
     if c.max is not None:
         parts.append(f"max={c.max!r}")
     if c.min is not None:
         parts.append(f"min={c.min!r}")
     parts.append(f"mode={c.mode}")
-    return f"- `{path}`: {', '.join(parts)}"
+    return ", ".join(parts)
 
 
 def _map_info_row(m: "Match", mp: "Map", view: Optional[str]) -> str:
@@ -8919,7 +8936,7 @@ _RAW_JSON_TAIL = re.compile(r"^\s*(import)\s+(\S+)\s+(.+?)\s*$",
 # (or a ```json fence around it), then any options after it.
 _RAW_LOOKS_TAIL = re.compile(
     r"^(\s*(?:def\s+|zone\s+)?looks\s[^\[`]*?)((?:```[a-zA-Z]*\s*)?\[.*\]"
-    r"(?:\s*```)?)(\s*'?(?:\s+\S+=\S+)*\s*)$", re.DOTALL)
+    r"(?:\s*```)?)(\s*['\"]?(?:\s+\S+=\S+)*\s*)$", re.DOTALL)
 _RAW_SHAPE_TAIL = re.compile(
     r"^\s*shape[ \t]+(\S+)(?=\s)[ \t]*(.*?\S.*?)(?:[ \t]+(confirm))?[ \t]*$",
     re.IGNORECASE | re.DOTALL)
@@ -8976,6 +8993,8 @@ def split_command_args(root: str, tail: str) -> List[str]:
     each split like a typed line, and as the command of a `!dry` or a
     `!simulate`."""
     low = root.strip().lower()
+    if low in ("dry", "batch", "foreach"):
+        tail = _unquoted_line(tail)
     if low == "dry":
         return split_command_line(tail.strip().lstrip("!"))
     if low == "simulate":
@@ -9018,9 +9037,12 @@ def split_command_args(root: str, tail: str) -> List[str]:
             fence = re.match(r"^```[a-zA-Z]*\s*(.*?)\s*```$", raw, re.DOTALL)
             if fence:
                 raw = fence.group(1)
-            head = mo.group(1).rstrip().rstrip("'")
-            return _split_words(head) + [raw] + _split_words(
-                mo.group(3).lstrip("'"))
+            # The quote right before the `[` wraps the JSON (`'[...]'`).
+            head, tail3 = mo.group(1), mo.group(3)
+            wrap = head[-1:] if head[-1:] in ("'", '"') else ""
+            if wrap:
+                head, tail3 = head[:-1], tail3.lstrip().removeprefix(wrap)
+            return _split_words(head) + [raw] + _split_words(tail3)
     if low in ("template", "prefab"):
         m = _RAW_JSON_TAIL.match(tail)
         if m:
@@ -9207,9 +9229,30 @@ def import_unfinished(line: str) -> bool:
     return depth > 0
 
 
+def _unquoted_line(line: str) -> str:
+    """The command inside `line` when all of it is one quoted text, else
+    `line`: its first quote read as part of the command's name left the last
+    one open ("No closing quotation")."""
+    text = _straight_quotes(line.strip())
+    if len(text) < 3 or text[0] not in "\"'":
+        return line
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        return line
+    # One word, and no quoted piece ends before the line does.
+    if len(words) != 1 or not re.fullmatch(
+            r'"(?:[^"\\]|\\.)*"' if text[0] == '"' else r"'[^']*'",
+            text, re.DOTALL):
+        return line
+    return words[0].strip().lstrip("!")
+
+
 def split_command_line(line: str) -> List[str]:
-    """[root, args...] of a command line (no leading `!`)."""
-    parts = line.strip().split(None, 1)
+    """[root, args...] of a command line (no leading `!`). A line typed as
+    one quoted text (`!batch "ent hp hero 5" ; "turn next"`) is the command
+    inside the quotes."""
+    parts = _unquoted_line(line).strip().split(None, 1)
     if not parts:
         return []
     return [parts[0]] + split_command_args(parts[0],
@@ -16742,7 +16785,7 @@ async def _system_tags(ctx: ReplyContext, args: List[str],
             + (" (replaced the previous description)."
                if prior is not None and prior != desc else "."))
     gone = []
-    for raw in args[3:]:
+    for raw in dict.fromkeys(args[3:]):
         tag = check_tag(raw)
         if tag not in lib:
             raise VTTError(f"`{tag}` isn't declared on system `{sys_name}` "
@@ -16810,7 +16853,7 @@ async def _system_labels(ctx: ReplyContext, args: List[str],
             + "." + ("" if mgr.system_value(s, "var_labels_enabled") else
                      " Labels show once `var_labels_enabled` is on."))
     gone = []
-    for raw in args[3:]:
+    for raw in dict.fromkeys(args[3:]):
         if raw not in lib:
             raise VTTError(f"`{raw}` has no label on system `{sys_name}` "
                            f"(`!system labels list {sys_name}`).")
@@ -16914,7 +16957,7 @@ async def _system_schema(ctx: ReplyContext, args: List[str],
                  + f" (var_schema_mode {mode})."]
         return await ctx.send("\n".join(lines + _schema_breakers(mgr, s)))
     gone = []
-    for raw in args[3:]:
+    for raw in dict.fromkeys(args[3:]):
         if raw not in lib:
             raise VTTError(f"`{raw}` has no schema on system `{sys_name}` "
                            f"(`!system schema list {sys_name}`).")
@@ -16990,7 +17033,7 @@ async def _system_linekind(ctx: ReplyContext, args: List[str],
             + (f"\n{warn}" if warn else ""))
     if action in _SYSTEM_LIB_DELETES:
         gone = []
-        for raw in args[3:]:
+        for raw in dict.fromkeys(args[3:]):
             if raw not in cur:
                 raise VTTError(f"No line kind `{raw}` on system `{sys_name}` "
                                f"(`!system linekind list {sys_name}`).")
@@ -17070,7 +17113,7 @@ async def _system_modgroup(ctx: ReplyContext, args: List[str],
             f"match{'es' if refreshed != 1 else ''}].")
     if action in _SYSTEM_LIB_DELETES:
         gone = []
-        for raw in args[3:]:
+        for raw in dict.fromkeys(args[3:]):
             if raw not in cur:
                 raise VTTError(f"No stack group `{raw}` on system "
                                f"`{sys_name}` (`!system modgroup list "
@@ -17775,15 +17818,15 @@ def _parse_hp_amount(raw: str, resolved: str, e, m,
     token before $() substitution — `$(expr)` resolving to -5 still sets."""
     tok = raw.strip()
     sign = 0
-    if tok[:1] in "+-" and tok[1:].startswith("$("):
+    if tok[:1] in ("+", "-") and tok[1:].startswith("$("):
         sign = 1 if tok[0] == "+" else -1
         tok = resolve_arg_token(tok[1:], m, self_id)
     elif tok.startswith("$("):
         tok = resolved
-    elif tok[:1] in "+-":
+    elif tok[:1] in ("+", "-"):
         sign = 1 if tok[0] == "+" else -1
         tok = tok[1:]
-        if tok[:1] in "+-":
+        if tok[:1] in ("+", "-"):
             # `+-5` / `--5`: a typo, whichever way it was meant.
             tok = ""
     if sign == 0:
@@ -18049,10 +18092,11 @@ async def _ent_group_subcmd(ctx, args, mgr, m):
         name = args[2]
         added: List[str] = []
         already: List[str] = []
-        for raw in args[3:]:
-            eid = _resolve_eid(m, raw)
+        ids = [_resolve_eid(m, raw) for raw in args[3:]]
+        for eid in ids:
             if eid not in m.entities:
                 raise NotFound(f"Entity '{eid}' not found.")
+        for eid in dict.fromkeys(ids):
             if m.add_to_group(name, eid):
                 added.append(eid)
             else:
@@ -18072,8 +18116,7 @@ async def _ent_group_subcmd(ctx, args, mgr, m):
             raise NotFound(f"Group '{name}' not found.")
         removed: List[str] = []
         not_in: List[str] = []
-        for raw in args[3:]:
-            eid = _resolve_eid(m, raw)
+        for eid in dict.fromkeys([_resolve_eid(m, r) for r in args[3:]]):
             if m.remove_from_group(name, eid):
                 removed.append(eid)
             else:
@@ -19377,8 +19420,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 ack += "\n" + "\n".join(hook_log)
             return await ctx.send(ack)
         # One write through the chokepoint (clamps, var hooks, death) whose
-        # hook output reaches the reply; heal_entity / damage_entity go
-        # through the hp property, which drops it.
+        # hook output reaches the reply (the hp property drops it).
         hp_var, _, _ = e._vital_var_names()
         was_alive = e.is_alive
         hook_log = e.write_var(hp_var, before + delta)
@@ -19387,8 +19429,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             ack = _hp_ack(eid, mode, delta, before, before + delta, "")
         else:
             if e._match is not None and e.is_alive != was_alive:
-                # What heal_entity / damage_entity do: a revive by heal, or
-                # a death the death pipeline didn't take (a death_condition
+                # A revive by heal, or a death the death pipeline didn't take (a death_condition
                 # that ignores hp), changes who is in the turn order.
                 m._rebuild_turn_order()
             ack = _hp_ack(eid, mode, delta, before, e.hp, "")
@@ -29515,7 +29556,7 @@ async def clamp_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         note = (f"\n⚠️ `{eid}` has no var {', '.join(f'`{b}`' for b in missing)}"
                 f": that bound applies once it exists." if missing else "")
         return await ctx.send(
-            f"Added clamp on `{eid}.{path}` ({_format_clamp_line(path, spec)})"
+            f"Added clamp on `{eid}.{path}` ({_clamp_text(spec)})"
             + note)
 
     if sub in ("remove", "del", "rm"):
@@ -29660,7 +29701,7 @@ async def _clamp_store(ctx: ReplyContext, m: "Match", sub: str,
                 f"{', '.join(f'`{b}`' for b in missing)}: that bound applies "
                 f"once it exists." if missing else "")
         return await ctx.send(f"Added clamp on {label} `{path}` "
-                              f"({_format_clamp_line(path, spec)})" + note)
+                              f"({_clamp_text(spec)})" + note)
     if await return_help_if_not_enough_args(ctx, args, 3, "clamp", "remove"):
         return
     _check_tail(args, 3, (), "!clamp remove <eid|store> <path>")
@@ -29799,7 +29840,7 @@ async def _gclamp_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
         refreshed = _write_clamps(existing)
         return await ctx.send(
             f"Added default clamp on `{path}` to system `{sys_name}` "
-            f"({_format_clamp_line(path, spec)}) "
+            f"({_clamp_text(spec)}) "
             f"[refreshed {refreshed} live match{'es' if refreshed != 1 else ''}]"
         )
 
@@ -31251,7 +31292,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if hsub not in ("add", "del", "list", "remove", "rm", "delete",
                         "drop") and re.fullmatch(r"-?\d+", hsub):
             # #598: the cell first, as the other tile edits take it.
-            if len(args) >= 5 and args[3] in TILE_HOOK_NAMES:
+            if len(args) >= 5 and (args[3] in TILE_HOOK_NAMES
+                                   or args[3].startswith("on_")):
                 args = ["hook", "add"] + list(args[1:])
                 hsub = "add"
             elif len(args) == 3:
@@ -32766,12 +32808,16 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         name = args[1]
         path = args[2]
         value = _parse_scalar(args[3])
+        made = m.zone_map(name) is None
         try:
             m.zone_set_path(name, path, value, mp=_new_zone_map(name))
         except VTTError as ex:
             return await refuse(ctx, f"❌ {ex}")
         value = m.zone_get_path(name, path)
         return await ctx.send(f"zone `{name}`.{path} = {value!r}"
+                              + (f"\nℹ️ There was no zone `{name}`: made it, "
+                                 f"with no cells yet (`!zone add`, `!zone "
+                                 f"fill`)." if made else "")
                               + _cell_formula_warning(m, path, value))
 
     # ---- unset <name> <path> ----  (data delete, dotted path; #561)
@@ -33101,8 +33147,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if val in ("-", "none", "clear"):
             z.pop("color", None)
             z.pop("ascii_color", None)
-            m.maps[m.zone_map(name)].zone_changed(name) \
-                if m.zone_map(name) in m.maps else None
+            m.zone_map(name).zone_changed(name)
             return await ctx.send(f"Cleared color for zone `{name}`.")
         from logic import color_ok as _cok
         # A colour (W27: a palette or CSS name, hex, [r, g, b]) is a
@@ -33308,7 +33353,8 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             # #598: the zone first, as every other zone edit takes it:
             # `!zone hook lava on_enter "..."` sets, `!zone hook lava`
             # lists.
-            if len(args) >= 4 and is_zone_hook(args[2]):
+            if len(args) >= 4 and (is_zone_hook(args[2])
+                                   or args[2].startswith("on_")):
                 args = ["hook", "add"] + list(args[1:])
                 hsub = "add"
             elif len(args) == 2:
@@ -33801,7 +33847,8 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
             try:
                 value = json.loads(raw)
             except ValueError as ex:
-                raise VTTError(f"The shape isn't valid JSON: {ex}")
+                raise VTTError(f"The shape isn't valid JSON: {ex}."
+                               + _json_quotes_hint(raw))
         d[ZONE_SHAPE_KEY] = checked_zone_shape(value)
         return (f"zone definition `{name}` places "
                 f"{len(d[ZONE_SHAPE_KEY])} cell(s) from the placed cell, "
@@ -33855,7 +33902,7 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
                          min=parsed.get("min"),
                          mode=parsed.get("mode", "soft"))
         d["clamps"] = dict(clamps, **{path: spec.to_dict()})
-        return (f"{what} clamps `{path}` ({_format_clamp_line(path, spec)}); "
+        return (f"{what} clamps `{path}` ({_clamp_text(spec)}); "
                 f"its zones read it live, a zone's own clamp on the path "
                 f"winning (`!clamp add zone:<name> ...`).")
     if sub == "layer":
@@ -34596,6 +34643,21 @@ async def _status_level_sub(ctx: ReplyContext, args: List[str], m: Any,
                 f"exact level, each over the last; an instance's own key "
                 f"wins)\n```json\n{_status_levels_view(sdef)}\n```")
     spec = check_level_spec(args[2])
+    held = sdef.get(STATUS_LEVELS_FIELD)
+    try:
+        return await _status_level_edit(ctx, args, m, prefix, check, name,
+                                        sdef, spec, usage)
+    finally:
+        # A refused edit leaves no empty `levels` behind.
+        if held is None and not sdef.get(STATUS_LEVELS_FIELD):
+            sdef.pop(STATUS_LEVELS_FIELD, None)
+
+
+async def _status_level_edit(ctx: ReplyContext, args: List[str], m: Any,
+                             prefix: str, check, name: str,
+                             sdef: Dict[str, Any], spec: str,
+                             usage: str) -> str:
+    """`!status level <name> <level> ...`: one entry's edit."""
     levels = sdef.setdefault(STATUS_LEVELS_FIELD, {})
     if len(args) < 4:
         raise VTTError(f"Usage: `{_STATUS_LEVEL_USAGE}`.")
@@ -35053,7 +35115,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
             try:
                 value = json.loads(raw)
             except ValueError as ex:
-                raise VTTError(f"`{field}`: not valid JSON ({ex}).")
+                raise VTTError(f"`{field}`: not valid JSON ({ex})."
+                               + _json_quotes_hint(raw))
         else:
             value = _parse_scalar(raw) if len(words) == 3 else raw
         rec = dict(acts.get(aname) or {}) \
@@ -40662,7 +40725,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if not d:
                 return await ctx.send(f"team `{args[1]}` has no data.")
             return await ctx.send(
-                f"**team `{args[1]}`**\n```"
+                f"**team `{args[1]}`**\n```json\n"
                 f"{json.dumps(_hide_formula_fields(d), indent=2, sort_keys=True)}\n```")
         teams = [t for t in sorted(m.team_data)
                  if _team_data_readable(ctx, m, t)]
@@ -41249,8 +41312,8 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             name = args[2]
             sd = m.slot_def(vid, name)
             if sd is None:
-                return await ctx.send(
-                    f"`{vid}` has no slot `{name}`. Slots: "
+                return await refuse(
+                    ctx, f"❌ `{vid}` has no slot `{name}`. Slots: "
                     + (", ".join(f"`{s}`" for s in slots) or "(none)"))
             occ = m.slot_occupants(vid, name)
             return await ctx.send(
@@ -42084,7 +42147,7 @@ async def _packet_root(ctx: ReplyContext, args: List[str],
 
 @registry.command(
     "damage",
-    usage="!damage [step ... | explain ... | last ...]",
+    usage="!damage <step|explain|last> ...",
     desc=(
         "The damage pipeline (#25): a packet of components {amount, pool, "
         "tags} runs through the match's ordered damage steps, every "
@@ -42100,7 +42163,7 @@ async def damage_cmd(ctx: ReplyContext, args: List[str],
 
 @registry.command(
     "healing",
-    usage="!healing [step ... | explain ... | last ...]",
+    usage="!healing <step|explain|last> ...",
     desc=(
         "The healing pipeline (#25), the damage pipeline's twin: giver "
         "steps, then receiver steps, then each pool raised once (`heal`, "
@@ -43231,7 +43294,7 @@ async def _action_info(
         ]
         for i, act in enumerate(matches, start=1):
             lines.append(f"  {i}. `{act.full_path}`")
-        return await ctx.send("\n".join(lines))
+        return await refuse(ctx, "❌ " + "\n".join(lines))
     act = matches[0]
     container = act.container_path or "(entity root)"
     desc = act.description or "(no description)"
@@ -43506,7 +43569,7 @@ async def _run_action_dispatch_impl(
                 f"Re-issue as: "
                 f"`!action {actor_id} <full_path>`"
             )
-            return await ctx.send("\n".join(lines))
+            return await refuse(ctx, "❌ " + "\n".join(lines))
         action = matches[0]
     # Pull out any pre-supplied mid-body choice answers FIRST. `answer=`
     # tokens feed choose()/choose_number() in order (a repeatable token,
@@ -45524,7 +45587,10 @@ async def help_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _check_tail(args, 2, (), "!help functions [reads|changes|pure|loopable]")
         return await ctx.send(_help_functions(
             args[1].lower() if len(args) > 1 else None))
-    if len(args) >= 2 and args[0].lower() == "rule":
+    if args and args[0].lower() == "rule":
+        if len(args) < 2:
+            return await refuse(ctx, "❌ Usage: `!help rule <rule>` (`!help "
+                                     "find <words>` searches them).")
         _check_tail(args, 2, (), "!help rule <rule>")
         return await ctx.send(_help_rule(ctx, mgr, args[1]))
     if args and args[0].lower() == "size":

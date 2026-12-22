@@ -376,6 +376,31 @@ def _declared_tags(mgr, ctx) -> List[str]:
     return sorted(set(vocab) | set(logic.ENGINE_TAGS))
 
 
+# The slots naming a file of the server's saves folder to read.
+_FILE_SLOTS = {("store", "load", "name"), ("history", "import", "path"),
+               ("match", "replay", "file"), ("system", "import", "file")}
+_SAVE_FILES_MAX = 500
+
+
+def _save_files(mgr: Any, ctx: Any) -> List[str]:
+    """The files in the server's saves folder as commands name them
+    (`sub/bar`), for a caller who may read them."""
+    from vtt_commands import server_saves_dir
+    if "files" not in logic.caller_capabilities(ctx):
+        return []
+    out: List[str] = []
+    try:
+        base = server_saves_dir(mgr)
+        for folder, _dirs, files in os.walk(base):
+            rel = os.path.relpath(folder, base).replace(os.sep, "/")
+            out += [f if rel == "." else f"{rel}/{f}" for f in files]
+            if len(out) >= _SAVE_FILES_MAX:
+                break
+    except (OSError, logic.VTTError):
+        return []
+    return sorted(out)[:_SAVE_FILES_MAX]
+
+
 def _readable_template_names(mgr: Any, ctx: Any) -> List[str]:
     """The library's names the caller may read: a private template
     (`!template private`) it may not read left out (the same viewer as
@@ -407,6 +432,8 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         units = _entity_ids(mgr, ctx)
         return sorted(set(units) | set(teams if sub == "set" else
                                         ["team:" + t for t in teams]))
+    if (root, sub, slot) in _FILE_SLOTS or (root, slot) == ("run", "path"):
+        return _save_files(mgr, ctx)
     if root == "help" and slot == "sub":
         meta = registry._help.get((binds.get("command") or "").lower()) or {}
         return sorted(meta.get("subs") or {})
@@ -691,19 +718,11 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
                        ("store", "save"), ("map", "border")) \
             or sub == "effect" or (root == "team" and sub == "passive"):
         return []                      # a new name, a colour, an effect's
-    if m is None and root != "store":
+    if m is None:
         return None
     if root == "schedule":
         return sorted(str(sc.get("name")) for sc in m.scheduled
                       if isinstance(sc, dict) and sc.get("name"))
-    if root == "store" and sub == "load":
-        from vtt_commands import server_saves_dir
-        try:
-            folder = server_saves_dir(mgr)
-            return sorted(f for f in os.listdir(folder)
-                          if f.endswith(".json"))
-        except OSError:
-            return []
     if root == "emit":
         # The events some passive or zone answers (`event:<name>`).
         found: Set[str] = set()

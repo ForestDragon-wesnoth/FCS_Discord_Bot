@@ -10387,7 +10387,11 @@ def check_zone_name(name: Any) -> None:
 
 def check_grid_dimensions(width: Any, height: Any, rules: Dict[str, Any],
                           where: str) -> None:
-    """Refuse a grid side over the max_grid_dimension rule (-1 = no cap)."""
+    """Refuse a grid side below 1 or over the max_grid_dimension rule (-1 =
+    no cap)."""
+    if width < 1 or height < 1:
+        raise VTTError(f"{where}: width and height must be at least 1, not "
+                       f"{width}x{height}.")
     try:
         cap = int(rules.get("max_grid_dimension", 500))
     except (TypeError, ValueError):
@@ -20480,6 +20484,11 @@ class Match:
 
     def zone_set_path(self, name: str, path: str, value: Any, *,
                       create: bool = True, mp: Optional["Map"] = None) -> None:
+        # Checked before a missing zone is made: a refused write left an empty
+        # one behind.
+        check_store_path(path, "zone path")
+        checked_lifetime_when(path, value, zone=True)
+        _own_value(value)
         owner = self._zone_for_write(name, create, mp)
         value = self._store_clamped("zone", name, path, value)
         owner.zone_set_path(name, path, value, create=False)
@@ -21612,6 +21621,7 @@ class Match:
         after = copy.deepcopy(inst)
         strip = lambda d: {k: v for k, v in d.items() if k != ZONE_SPEC_KEY}
         if same_value(strip(before), strip(after)):
+            e.mark_changed()        # no status change, but the record moved
             return []
         return self._emit_status_diff(e.id, sname, before, after)
 
@@ -42151,15 +42161,43 @@ class Match:
         snap = self.capture_statblock(e) if stash_path else None
         if snap is not None:
             snap[TRANSFORM_MODE_KEY] = statuses
-        log = self.apply_statblock(
-            e, template, hp_mode=hp_mode, statuses=statuses,
-            form_tag=str(stash_path) if stash_path else None,
-            kind="transform" if statuses == "merge" else "replace")
-        if stash_path and e.id in self.entities:
-            # The stashed form's partials aren't the unit's (W22).
-            with template_route(TEMPLATE_QUIET):
-                e.write_var(str(stash_path), snap)
-        return log
+
+        def run() -> List[str]:
+            log = self.apply_statblock(
+                e, template, hp_mode=hp_mode, statuses=statuses,
+                form_tag=str(stash_path) if stash_path else None,
+                kind="transform" if statuses == "merge" else "replace")
+            if stash_path and e.id in self.entities:
+                # The stashed form's partials aren't the unit's (W22).
+                with template_route(TEMPLATE_QUIET):
+                    e.write_var(str(stash_path), snap)
+            return log
+        # A stash path that can't hold the old form (a vital, a derived var)
+        # refuses once the new form stands, and the eject mode puts the
+        # riders down before the form is checked: back as it was then.
+        return self._undone_if_refused(
+            run, bool(stash_path) or bool(self.vehicle_riders(eid)))
+
+    def _undone_if_refused(self, run: Callable[[], List[str]],
+                           guard: bool = True) -> List[str]:
+        """`run()`; when it refuses (VTTError), the match is put back as it
+        stood before (state, undo history, the lines it surfaced). `guard`
+        False: just run it (nothing it does can refuse halfway)."""
+        if not guard:
+            return run()
+        from action import _rollback_match
+        pre = self.to_dict(include_history=False)
+        hist = self.history.mark()
+        held = self.hold_mark()
+        mark = self._surface_mark()
+        try:
+            return run()
+        except VTTError:
+            _rollback_match(self, None, pre)
+            self.history.rewind(hist)
+            self.hold_rewind(held)
+            self._take_surfaced(mark)
+            raise
 
     def revert_entity(self, eid: str, stash_path: str,
                       *, hp_mode: Optional[str] = None) -> List[str]:
@@ -42185,14 +42223,14 @@ class Match:
         # Reverting a merge transform takes back the statuses that came
         # with the form and keeps the rest (the stash's aren't re-added);
         # reverting a replace restores the stash's (user call).
-        if snap.get(TRANSFORM_MODE_KEY) == "merge":
-            return self.apply_statblock(
-                e, snap, hp_mode=hp_mode, statuses="merge",
-                revert_tag=str(stash_path), add_form=False, kind="revert",
-                stash_path=str(stash_path))
-        return self.apply_statblock(e, snap, hp_mode=hp_mode,
-                                    statuses="replace", kind="revert",
-                                    stash_path=str(stash_path))
+        merge = snap.get(TRANSFORM_MODE_KEY) == "merge"
+        how = (dict(statuses="merge", revert_tag=str(stash_path),
+                    add_form=False) if merge else dict(statuses="replace"))
+        return self._undone_if_refused(
+            lambda: self.apply_statblock(e, snap, hp_mode=hp_mode,
+                                         kind="revert",
+                                         stash_path=str(stash_path), **how),
+            bool(self.vehicle_riders(eid)))
 
     def fire_tile_time_hooks(self, when: str) -> List[str]:
         """Fire tile time hooks (on_round_start/end, on_turn_start/end)
@@ -49574,6 +49612,9 @@ class MatchManager:
                 s.removed[key] = gone
             else:
                 s.removed.pop(key, None)
+        elif key in MERGE_RULES and same_value(
+                new, DEFAULT_SYSTEM_SETTINGS.get(key)):
+            s.settings.pop(key, None)       # nothing of its own left
         else:
             s.set(key, copy.deepcopy(new))
 

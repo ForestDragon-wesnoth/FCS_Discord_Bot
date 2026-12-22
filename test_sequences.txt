@@ -64120,3 +64120,145 @@ Expected: a replace stamp clears its rectangle: the mud there goes, and the
 mage's aura keeps the cells it had in the rectangle, since they follow the
 mage (it had a hole until the mage's next move). The step helpers explain
 themselves in `!help function`.
+
+SCENARIO 1600 — A refused command changes nothing: a transform whose stash path can't hold the old form, ejected riders of a form that doesn't stand, a rename with a bad option, a half-good group add, an empty level entry, a zone path
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new rf Refuse 12 12
+!match use rf
+!system set default transform_rider_mismatch_mode eject
+!ent add horse Horse 30 4 4 9 footprint_w=2 footprint_h=2
+!ent set_var horse slots.back.capacity 2
+!ent add bear Bear 60 9 9 3
+!ent add hero Hero 12 1 1 7
+!mount hero horse back
+!ent transform horse bear hp
+?? must be a finite number
+!assert "entity[horse].max_hp == 30 and mount_of('hero') == 'horse'"
+!ent transform horse slots
+?? the new form has no `hp`
+!assert "mount_of('hero') == 'horse' and riders('horse') == ['hero']"
+!ent transform horse bear old
+!assert "entity[horse].max_hp == 60 and mount_of('hero') == ''"
+!ent revert horse old
+!assert "entity[horse].max_hp == 30"
+!func def dbl x "x * 2"
+!func rename dbl twice templates=maybe
+?? `templates=` takes yes or no.
+!eval "dbl(4)"
+?? 8
+!ent group new pack
+!ent group add pack bear nobody
+?? not found
+!assert "group_size('pack') == 0"
+!ent group add pack bear bear hero
+?? added `bear`, `hero`
+!status def burn
+!status level burn 3 remove
+?? has no `3` level entry
+!undo command 1 confirm
+?? !status def burn
+!zone set mist a..b 5
+?? empty segment
+!zone set mist dmg 3
+?? There was no zone `mist`: made it, with no cells yet
+
+Expected: a stash path named like a vital refuses the transform, and the
+horse is a horse again with its rider up (it stayed a bear, its rider on the
+ground, under a ❌). A form without hp refuses before the riders are put down
+for good. A bad `templates=` word refuses before the function is renamed, a
+group add with an unknown unit adds nobody, and a level entry that isn't
+there leaves nothing to undo: the undo takes back the definition. A refused
+zone write makes no zone; a write to a missing one says it made it.
+
+SCENARIO 1601 — Commands that crashed or went wrong: clearing a zone's colour, removing a tag twice, an empty hp amount, a board without cells, a misspelled hook, quoted commands in a batch
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+HARNESS-ALLOWS-ERRORS (a usage refusal on purpose)
+
+!match new none None 0 5
+?? width and height must be at least 1, not 0x5
+!match new none None -3 5
+?? width and height must be at least 1
+!match new cr Crash 12 12
+!match use cr
+!ent add hero Hero 12 1 1 7
+!zone new pit
+!zone color pit red
+!zone color pit -
+?? Cleared color for zone `pit`.
+!zone hook pit on_entr "None"
+?? Unknown zone hook 'on_entr'
+!tile hook 3 3 on_entr "None"
+?? Unknown tile hook 'on_entr'
+!system tags add default fire warm
+!system tags remove default fire fire
+?? fire
+!system schema set default mana int
+!system schema remove default mana mana
+?? mana
+!ent hp hero ""
+?? hp amount must be a whole number
+!batch "ent hp hero 5" ; "!ent hp hero 6"
+!assert "entity[hero].hp == 6"
+!dry "ent hp hero 1"
+?? 6 -> 1
+!assert "entity[hero].hp == 6"
+!foreach "hp>0 ; ent hp $id 7"
+!assert "entity[hero].hp == 7"
+!ent looks hero "[{"glyph": "a"}]"
+?? always: glyph "a"
+!passive add hero p on_turn_start "None"
+!passive data hero p a {"x": 1}
+?? wrap the JSON in single quotes
+!ent set_var hero actions.stab.target none
+!ent set_var hero actions.stab.body "None"
+!ent set_var hero kit.actions.stab.target none
+!ent set_var hero kit.actions.stab.body "None"
+!action hero stab
+?? ❌ There are 2 actions named `stab`
+!help rule
+?? Usage: `!help rule <rule>`
+!store save camp
+!store save old/camp2
+?tab "!store load "
+?? candidates: camp  old/camp2
+?tab "!damage step info "
+?! explain
+
+Expected: each of these crashed or misled before: a zone's colour couldn't be
+cleared, a tag or schema named twice and an empty hp amount crashed, a match
+could be made 0 or -3 cells wide, a misspelled hook was reported as a missing
+subcommand, and a command in quotes gave "No closing quotation". An action
+name two containers hold is a refusal, so a strict batch stops on it. JSON
+whose quotes the command line took says how to keep them. Tab lists the saved
+files.
+
+SCENARIO 1602 — A zone's grant edited to give no level: the unit inside keeps its level, across a restart and an undo
+------------------------------------------------------------------------------------------------------------------
+
+!match new gr Grants 8 8
+!match use gr
+!status def haze
+!ent add hero Hero 12 3 3 7
+!zone new fog
+!zone add fog 3 3
+!zone grant fog haze level=1
+!assert "status_level('hero', 'haze') == 1"
+!zone grant fog haze
+!assert "status_level('hero', 'haze') == 1"
+!as restart
+!match use gr
+!assert "status_level('hero', 'haze') == 1 and len(status_held_by('hero', 'haze')) == 1"
+!zone grant fog haze level=3
+!assert "status_level('hero', 'haze') == 3"
+!undo command 1 confirm
+!assert "status_level('hero', 'haze') == 1"
+!ent move hero 2 right
+!assert "not status_has('hero', 'haze')"
+
+Expected: a grant without a level leaves the hero's haze at the level it has.
+What the zone gives is recorded in the status either way (run under
+FCS_SPATIAL_CHECK=1: the record changed without its saved copy following, so
+a save kept the old one), a restart and an undo keep the level, and walking
+out ends the haze.
