@@ -404,7 +404,7 @@ from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURR
 from logic import segment_pieces as _segment_pieces
 from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
-from logic import whole_number
+from logic import near_whole, whole_number
 from logic import HOOK_SPENT, run_in_hook_chain
 
 # Every evaluation builds a namespace of closures that refer to each other,
@@ -2095,13 +2095,19 @@ def _sqrt(v: Any) -> float:
 def _floor(v: Any) -> int:
     """floor(value): the largest whole number not above `value`."""
     _num_arg(v, "floor", "value")
-    return math.floor(v)
+    return math.floor(near_whole(v))
 
 
 def _ceil(v: Any) -> int:
     """ceil(value): the smallest whole number not below `value`."""
     _num_arg(v, "ceil", "value")
-    return math.ceil(v)
+    return math.ceil(near_whole(v))
+
+
+def _int(x: Any = 0, base: Any = None) -> int:
+    if base is not None:
+        return int(x, base)
+    return int(near_whole(x))
 
 
 # ---- resource bounds ---------------------------------------------------
@@ -4419,7 +4425,7 @@ def _tags_match(tags: Any, filt: Any) -> bool:
 _ALLOWED_FUNCS: Dict[str, Any] = {
     "min": _min, "max": _max, "abs": abs, "round": _round,
     "tags_match": _tags_match,
-    "int": int, "float": float, "str": lambda *a: _text_of(a[0]) if len(a) == 1 else str(*a),
+    "int": _int, "float": float, "str": lambda *a: _text_of(a[0]) if len(a) == 1 else str(*a),
     "len": _len,
     "random_int": _random_int,
     "random_string": _random_string,

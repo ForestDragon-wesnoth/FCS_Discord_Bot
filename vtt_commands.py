@@ -41789,6 +41789,14 @@ async def assert_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             raise NotFound(f"Entity '{self_id}' not found.")
         args = args[2:]
     src = normalize_body_source(args[0])
+    if len(args) > 1 and " " not in src and (
+            args[1] in _FORMULA_GLUE or args[0] in ("not", "-")
+            or args[1][:1] in ("+", "*", "/", "%", "=")):
+        # Only the first word would be checked, the rest read as the
+        # message: `!assert entity[a].hp == 7` passed at any hp above 0.
+        return await refuse(ctx,
+            f"❌ A formula with spaces goes in quotes: `!assert \"<formula>\" "
+            f"[message]`. Here only `{args[0]}` would be checked.")
     note = " ".join(args[1:])
     suffix = f" — {note}" if note else ""
     from formula import validate_arg_safe
@@ -41807,6 +41815,11 @@ async def assert_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         raise AssertionStop(
             f"Assertion failed: `{src}` is {val!r}{detail}{suffix}")
     return await ctx.send(f"✅ Assertion passed: `{src}`{suffix}")
+
+
+# Words that go on with a formula left unquoted.
+_FORMULA_GLUE = frozenset({"==", "!=", "<", "<=", ">", ">=", "and", "or",
+                           "not", "in", "if", "else", "-", "//"})
 
 
 def _assert_detail(m: Match, src: str, self_id: Optional[str]) -> str:

@@ -38,7 +38,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from logic import (VTTError, NotFound, jcopy, soft_breaks, check_tag, check_tag_filter,
                    tag_filter_matches, VAR_NAME_RULES, _check_var_path_rule,
-                   _dict_path_get, view_piece, group_piece)
+                   _dict_path_get, view_piece, group_piece, near_whole)
 
 
 def unit_var(e: Any, path: str) -> Any:
@@ -375,6 +375,7 @@ class ComponentProxy:
 # ----------------------------------------------------------------------
 
 def _rounded(total: float, mode: str) -> int:
+    total = near_whole(total)
     if mode == "ceil":
         return int(math.ceil(total))
     if mode == "round":
@@ -900,6 +901,29 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
     target = e.id
     hp_var = str(m.rules.get("hp_var", "hp"))
     skip_hp = m.is_indestructible(e)
+
+    def after(p: str, amount: Any) -> Tuple[Any, Any]:
+        """(what pool `p` holds, what the packet writes there), (None,
+        None) when it isn't written."""
+        e = m.entities[target]
+        old = unit_var(e, p)
+        if (p == hp_var and skip_hp) or isinstance(old, bool) \
+                or not isinstance(old, (int, float)):
+            return None, None
+        new = old - amount if kind == "damage" else old + amount
+        if kind == "damage" and p == hp_var and e.is_part and new < 0 \
+                and old >= 0:
+            # A body part's hp stops at 0 (a destroyed limb lingers).
+            new = 0
+        return old, new
+    if len(result["taken"]) > 1:
+        # A schema that refuses one pool refuses the packet before anything
+        # is written: hp went to 0 and the refused stamina ended it there,
+        # the unit standing with no death check.
+        for p, amount in result["taken"].items():
+            old, new = after(p, amount)
+            if old is not None:
+                m.check_pool_write(e, p, new)
     token = PACKET_WRITE.set((m.id, target))
     try:
         for p, amount in result["taken"].items():
@@ -909,15 +933,10 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
             if p == hp_var and skip_hp:
                 result["lost"][p] = 0
                 continue
-            old = unit_var(e, p)
-            if isinstance(old, bool) or not isinstance(old, (int, float)):
+            old, new = after(p, amount)
+            if old is None:
                 continue
             result.setdefault("before", {})[p] = old
-            new = old - amount if kind == "damage" else old + amount
-            if kind == "damage" and p == hp_var and e.is_part and new < 0 \
-                    and old >= 0:
-                # A body part's hp stops at 0 (a destroyed limb lingers).
-                new = 0
             log.extend(e.write_var(p, new) or [])
             now = unit_var(m.entities[target], p) \
                 if target in m.entities else new

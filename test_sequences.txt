@@ -22440,7 +22440,7 @@ SCENARIO 765 — break / continue and higher-order helpers with lambdas
 ?? ['a', 'c', 'b']
 !func def weak u "entity[u].hp < 5"
 !eval "filter_with(all_entities(), 'weak')"
-?? ['b']
+?? takes 4 damage from Orc
 !func def below lim "filter_with(all_entities(), lambda u: entity[u].hp < lim)"
 !eval "below(8)"
 ?? ['b', 'c']
@@ -65227,11 +65227,84 @@ SCENARIO 1628 — a strict batch that fails gives back the requests it approved
 !pending
 ?? `!ent hp a 3`
 ?? `!ent hp b 2`
-!assert entity[a].hp == 5 and entity[b].hp == 5
+!assert "entity[a].hp == 5 and entity[b].hp == 5"
 !approve all
-!assert entity[a].hp == 3 and entity[b].hp == 2
+!assert "entity[a].hp == 3 and entity[b].hp == 2"
 
 HARNESS-ALLOWS-ERRORS: the batch's last line names no unit.
 Expected: the batch approves one player's request and denies another, then
 fails and undoes both. The two requests wait in the queue again, and
 approving them runs them.
+
+SCENARIO 1629 — redirects that meet each other, and queued attacks on the dead
+-------------------------------------------------------------------------------
+!match new r1629 R 9 9
+!match use r1629
+!ent add orc Orc 10 1 1
+!ent add a A 10 2 1
+!ent add b B 10 3 1
+!batch ent set_var orc actions.slash.target entity ; ent set_var orc actions.slash.body "deal_damage(target, 3)"
+!batch ent set_var b actions.guard.target none ; ent set_var b actions.guard.reacts_on any ; ent set_var b actions.guard.priority 5 ; ent set_var b actions.guard.condition "target == 'a'" ; ent set_var b actions.guard.before "redirect('a', 'b')"
+!batch ent set_var a actions.pull.target none ; ent set_var a actions.pull.reacts_on any ; ent set_var a actions.pull.condition "target in ['a', 'b']" ; ent set_var a actions.pull.before "if target == 'b':\n  redirect('b', 'a')"
+!action orc slash a
+!react b guard
+!react a pull
+?! cancelled
+!assert "entity[a].hp == 7 and entity[b].hp == 10"
+
+Redirected onto a unit in the area that blocked its own share first:
+!batch ent set_var orc actions.boom.target entity ; ent set_var orc actions.boom.prepare "power = 8" ; ent set_var orc actions.boom.affects "entities_within(target, 1) + [target]" ; ent set_var orc actions.boom.body "say(affected)\nfor u in affected:\n  deal_damage(u, incoming_of(u).power)"
+!batch ent set_var b actions.block.target none ; ent set_var b actions.block.priority 90 ; ent set_var b actions.block.before "incoming.power = incoming.power // 2" ; ent set_var b __reactions_per_window -1
+!action orc boom a
+!react b block
+!react b guard
+!react a pass
+?? takes 4 damage from Orc
+!assert "entity[b].hp == 6 and entity[a].hp == 7"
+
+Attacks a passive queues: the second one's target is dead when its turn comes.
+!ent set_var b actions.guard.condition "True"
+!ent set_var b actions.guard.before "say('looks')"
+!ent unset_var a actions
+!ent add c C 3 5 5
+!gpassive add go event:go "use_action('orc', 'slash', 'c')\nuse_action('orc', 'slash', 'c')\nuse_action('orc', 'slash', 'b')"
+!emit go
+!react b pass
+?? its target dropped out
+?? `!react b guard`
+!react b pass
+!assert "entity[b].hp == 3 and not exists('c')"
+
+Expected: the guard takes the hit for `a`, `a` pulls it back and takes it (the
+attack ended as cancelled before). The burst redirected onto `b` lands once, at
+the half `b` had blocked it to. The queued slash on the dead `c` opens no
+window; the slash on `b` does.
+
+SCENARIO 1630 — sums a hair off a whole number, and pools a schema refuses
+----------------------------------------------------------------------------
+!match new r1630 R 6 6
+!match use r1630
+!ent add a A 200 1 1 stamina=3
+!eval "entity['a'].hp = 100 * 0.57"
+!assert "entity[a].hp == 57"
+!assert "floor(100 * 0.29) == 29 and int(100 * 0.57) == 57 and ceil(1.1 * 1.1 * 100) == 121"
+!ent hp a max
+!damage step add thick side=defender "step_scale(0.57)"
+!ent damage a 100
+!assert "entity[a].hp == 143"
+!damage step remove thick
+!system schema set default stamina int min=0
+!gpassive add z event:z "deal_damage('a', [{'amount': 500}, {'amount': 5, 'pool': 'stamina'}])"
+!emit z
+?? must be a whole number at least 0
+!assert "entity[a].hp == 143 and entity[a].stamina == 3"
+!clamp add a stamina min=0 mode=hard
+!emit z
+?? died
+!assert "not exists('a')"
+
+Expected: 57% of 100 is 57, wherever the engine rounds. A hit on two pools
+with one refused by a var schema does nothing at all (it used to leave the unit
+standing at 0 hp); with a clamp holding stamina at 0 the schema has nothing to
+refuse.
+HARNESS-ALLOWS-ERRORS

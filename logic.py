@@ -9498,6 +9498,18 @@ class Rule:
 
 
 #functions to use alongside RULE_SCHEMA
+def near_whole(v: Any) -> Any:
+    """A float a computation left a hair off a whole number as that number:
+    100 * 0.57 is 56.99999999999999 in binary fractions, and rounding that
+    down lost a point the numbers on the table don't lose. Everything the
+    engine rounds passes through here first."""
+    if isinstance(v, float) and v - v == 0:      # finite
+        r = round(v)
+        if v != r and abs(v - r) <= max(1e-9, abs(v) * 1e-13):
+            return float(r)
+    return v
+
+
 def _coerce_vital_value(v: Any) -> Optional[int]:
     """Coerce a value destined for a vital var (hp/max_hp/initiative) to an
     int, or None if it isn't a valid number. bool is rejected (a True flag is
@@ -9509,9 +9521,9 @@ def _coerce_vital_value(v: Any) -> Optional[int]:
         return v
     try:
         if isinstance(v, float):
-            return int(v)
+            return int(near_whole(v))
         if isinstance(v, str):
-            return int(float(v.strip()))
+            return int(near_whole(float(v.strip())))
     except (ValueError, OverflowError):   # "abc", NaN, infinity
         return None
     return None
@@ -12986,6 +12998,7 @@ WARNED_ONCE: "contextvars.ContextVar[Optional[Set[Any]]]" = (
 def whole_number(v: Any) -> Any:
     """A computed float as a formula should get it: a whole value as a
     whole number (`2`, usable in a dice text and a line, for `2.0`)."""
+    v = near_whole(v)
     if isinstance(v, float) and abs(v) < 1e15 and v == int(v):
         return int(v)
     return v
@@ -16263,9 +16276,6 @@ class Entity:
                 bad = self._match.part_mode_problem(self, path, value)
             if bad:
                 raise VTTError(f"Writing '{path}' on `{self.id}`: {bad}")
-            # #192: the system's var schemas.
-            value = self._match.schema_checked(
-                f"`{self.id}`", self.vars, path, value, about=self.id)
             # #483 / #484: engine-shaped data the engine can't use.
             if self._match.rules.get("data_warnings", True):
                 self._match.surface_log(
@@ -16315,6 +16325,11 @@ class Entity:
                 value, was_clamped = _apply_clamp(
                     spec, old, value, self.vars
                 )
+        if self._match is not None:
+            # #192: the system's var schemas judge what will be stored: a
+            # clamp holding mana at 0 answers a `min=0` schema first.
+            value = self._match.schema_checked(
+                f"`{self.id}`", self.vars, path, value, about=self.id)
 
         # Fire on_var_write_attempt BEFORE mutation. This fires for every
         # write call regardless of whether the resulting diff produces
@@ -22728,7 +22743,7 @@ class Match:
             return None
         if self.rules.get("size_decimals", False):
             return int(v) if float(v).is_integer() else float(v)
-        return int(math.floor(v))
+        return int(math.floor(near_whole(v)))
 
     def size_value_for_name(self, cat: str) -> Any:
         """What writing category `cat` into size_num_var stores, per
@@ -40263,6 +40278,19 @@ class Match:
             tag = self.unit_tag(about) if about else ""
             self.surface_log([tag + ln for ln in lines])
         return value
+
+    def check_pool_write(self, e: "Entity", path: str, value: Any) -> None:
+        """VTTError when a var schema (var_schema_mode refuse) would refuse
+        writing the number `value` at `path` of unit `e` after its clamps: a
+        packet asks for every pool before it writes the first one."""
+        if self.var_schema_set() is None or \
+                str(self.rules.get("var_schema_mode", "refuse")) != "refuse":
+            return
+        spec = self._effective_clamp(e, path)
+        if spec is not None:
+            value, _c = _apply_clamp(spec, _path_resolve(e.vars, path),
+                                     value, e.vars)
+        self.schema_checked(f"`{e.id}`", e.vars, path, value, about=e.id)
 
     def schema_violations(self) -> List[str]:
         """#192: every unit's, part's and corpse's var that breaks a var
