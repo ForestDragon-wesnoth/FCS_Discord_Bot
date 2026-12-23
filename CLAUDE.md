@@ -1277,6 +1277,29 @@ a formula compiles, so a body stored in a unit's data without it runs too
 for a text that is no formula), which `body_text_map` maps for the formula
 index (1639).
 
+**Formulas kept in data** (#656, user design, 1647-1651): texts under a
+container's `formulas` key (`logic.FORMULAS_KEY`), the shape `actions` and
+`passives` have; a text anywhere else never runs. `eval_at(owner, path,
+default=, **args)` runs one: `eval_at('hero', 'equipped.sword.to_hit',
+target='gob')` leaves `formulas` out of the path; `owner` is a unit, a
+store (`zone:` / `team:` / `map:` / `match`) or `source` / `this_action` in
+an action (`eval_at(source, 'to_hit')`), `'status:burn.x'` a status the
+unit holds (through its definition and level entries); corpses are out. An
+entry is a text, taking any named argument, or `{"params": "target,
+bonus=0", "body": "..."}` (`logic.stored_formula`). Inside it `self` is
+the unit (the caller's for a store or a source), `source` the container
+(`action.sub_source`, `StoreSourceProxy`). It runs as a `!func` call does
+(`_run_body`, shared: `return`, "(in <label>, line n)", the recursion
+limit, a step of formula_loop_limit), compiled once per text and argument
+names (`_STORED_CODE`). It may write where its caller may (an action, a
+passive, a hook) and is refused in `$()`; under a read (a condition, a
+list note) its writes are refused, through its proxies too
+(`_ReadOnlyAttrs`). Only a host writes under a `formulas` var, as under
+`actions`: the check reads the path, a whole JSON value's keys
+(`_dict_keys`) and the destination of `!ent var_move|var_copy`.
+Descriptions leave the key out; formula_text_visibility hides its texts;
+a text that can't compile gets a data warning.
+
 **Runtime guards** (all restored in `finally`): `_var_event_depth` (var-hook
 recursion), `_event_depth` / `_event_stack` (the event bus), `_action_depth`
 (also suspends per-command snapshots), `_death_processing` (with
@@ -5466,7 +5489,7 @@ and carried maps' handling; L71). Message and log conditionals nest
   status arrives (not from the end-of-command sweep). Statblocks,
   templates and prefabs strip `__aura` (`without_zone_grants`); a prefab
   leaves the aura zones out and carries the zone definitions a carried
-  status's aura names (`prefab._aura_definitions`); `!zone copy` drops
+  status's aura names (`prefab._names_in_data`); `!zone copy` drops
   the mark. The zone follows its status, so `!zone rename | remove |
   anchor | unanchor | shift | cell | fill` and the formula twins
   (`delete_zone`, `zone_add_cell`, ...) refuse it naming the status and
@@ -6842,6 +6865,25 @@ and carried maps' handling; L71). Message and log conditionals nest
   (read-only; the template resolved through `Match.expand_template`, the
   same expansion `show ... expanded` prints), via `CURRENT_WORKSPACE`
   (718-726, 764).
+- **Definitions it brings** (#676, user design, 1652-1654): library
+  metadata `definitions` (`TEMPLATE_DEFINITIONS_KEY`, the shape and the
+  checks of a prefab's: `prefab.check_definitions`), set by `!template
+  save ... definitions=<used|all|none>`, else the rule
+  `template_save_definitions` (used; as a prefab, what the match's system
+  lacks or holds differently). A partial carries its own, and whatever is
+  built on it brings them (`Match.carried_definitions`, the outer copy
+  winning a name). A spawn, a give (with or without on_give), a resync and
+  a formula's summon add the missing ones to the match
+  (`bring_definitions`; a refused give takes them away again,
+  `drop_definitions`); one the match holds differently stays the match's,
+  with one ⚠️ per match and template while the bot runs. Both lines are
+  private lines (`brought_lines`: a host outside a team view). The copies
+  are from the save: `!template definitions <name> [refresh [used|all] |
+  clear]` lists them compared with the channel's match (a player read;
+  private templates left out), takes them again (a definition this match
+  lacks keeps the carried copy) or drops them; an import without the
+  field drops them. The formula index reads them (`definition_slots`), and
+  a rename with `templates=yes` moves the entry with what names it.
 - **Tooling:** `!template list [kind=] [by=] [has=<path>] [prefix]` (has=:
   the expanded vars, a partial's data, hold the path as the reader reads
   them, `_template_has_path`, #456, 1194); `!template diff
@@ -6981,13 +7023,16 @@ design is `docs/zones_prefabs_design.md` §5-§9) (908-915).
   it (a `maps` record, §7.8 "Map roles and carried maps"); a zone is
   clipped to the rectangle; an aura goes only with its anchor; a corpse
   holding a wrecked map loses the map.
-  Definitions (`_collect_definitions`): the tile templates, zone and status
-  definitions and `!func`s (called anywhere in the saved strings) its
+  Definitions (`collect_definitions`, shared with templates, §7.17): the
+  tile templates, status and zone definitions, `!func`s and tables its
   contents use that the system lacks or holds differently; all of them
-  with `definitions=all`. Statuses count as used when a unit holds one, a
-  zone grants one (#136), a saved string quotes its name (a lava tile's `status_apply(self,
-  'burn', ...)`) or a carried status's removes / blocked_by names it,
-  repeated until nothing new turns up (944). `check_prefab` (import and
+  with `definitions=all`. Used: named by the data's own fields
+  (`_names_in_data`: a tile's `_template`, a zone's `def`, statuses held
+  and granted, `expires_into`, removes / blocked_by / suspended_by, an
+  aura's definition, the partials it is built on) or by a stored text
+  (`_names_in_text`: calls, names in known argument positions, a status
+  quoted anywhere, a table's `@sub`), each definition found read in turn
+  until nothing new turns up (944). `check_prefab` (import and
   load) reads corpse bodies and parts as units, refuses part_of /
   mounted_on / `__follows` loops and checks carried status definitions
   (stack, tick_when, max_level, hooks, tag filters) and zone definitions
@@ -7815,7 +7860,8 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   template or prefab through `_saved_area_slots`, a corpse's parts through
   `corpse_slots`, 1573); `walk_data` reads data anywhere: actions, held
   passives and watchers outside the scanned roots, modifier records, looks and sprite-effect conditions,
-  mount seats, hooks, `__death_condition` / `__done_condition`, colour
+  mount seats, hooks, `formulas` dicts (`formula_entry_slots`, #656),
+  `__death_condition` / `__done_condition`, colour
   formulas, status instances, corpses, team / match / map data,
   schedules, macros, aliases, tables. Text under a formula field key
   (`FIELD_MODES`) outside a record is searched with `lint=False` (a GM's
@@ -7946,7 +7992,12 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   renames judge their rewrites the same way.
   Refused: `call:` / `var:` / `name:` queries (the renames), `i`,
   `confirm` alone, a replacement equal to the text.
-- **Prefabs:** `prefab._used_funcs` reads calls and function values
+- **`eval_at` paths** (#656): a literal one is a var path standing at
+  `<container>.formulas.<name>` (`formula_path`, `VarRef.form`), so `var:`
+  finds it and `!var rename` moves it, written without `formulas` as
+  before; the status in a `'status:<name>.x'` path is a status name.
+- **Carried definitions** (`prefab.collect_definitions`, §7.17) read calls,
+  function values, table names and definitions named in known positions
   from the analysis (a regex for text that doesn't parse).
 - **`!system lint`** (PR 3, 1498-1499, `_system_lint`) reads every
   slot of `system_slots` and `match_slots` whose `lint` flag holds:

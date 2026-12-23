@@ -44,7 +44,7 @@ from formula_index import (_function_or_none, _status_level_formulas,
                            _system_formula_slots)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, known_systems, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
-from logic import cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
+from logic import cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
 from formula import code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL
@@ -338,7 +338,8 @@ READ_ONLY_SUBCOMMANDS: Dict[str, frozenset] = {
 _READ_ONLY_FORMS = frozenset({("turn", "grant", "list")})
 # Subcommands whose form with one name after them only reads (`!zone owner
 # <name>`, V30); a longer form writes and stays gated.
-_READ_ONLY_NAME_FORMS = frozenset({("zone", "owner")})
+_READ_ONLY_NAME_FORMS = frozenset({("zone", "owner"),
+                                   ("template", "definitions")})
 
 # Host-gated roots whose NO-ARGUMENT (view) form is read-only and should
 # be player-available, even though their subcommands mutate (`!turn
@@ -527,7 +528,7 @@ _LIBRARY_EDITS = {
     "template": ("templates", frozenset({
         "save", "import", "set", "unset", "part", "rename", "copy",
         "remove", "restore", "private", "tags", "notes", "move",
-        "folder", "path", "arg", "on_give", "on_spawn"})),
+        "folder", "path", "arg", "on_give", "on_spawn", "definitions"})),
     "prefab": ("prefabs", frozenset({
         "save", "import", "rename", "copy", "remove", "restore", "tags",
         "move", "folder"})),
@@ -5066,7 +5067,7 @@ def _description_vars(m: Match, e: Any, vars_: Dict[str, Any],
         for k, v in node.items():
             key = str(k)
             path = f"{at}.{key}" if at else key
-            if key.startswith("__") or key == "actions" \
+            if key.startswith("__") or key in ("actions", FORMULAS_KEY) \
                     or key in hidden_keys or path in hidden_paths \
                     or (not at and key in engine):
                 continue
@@ -5110,7 +5111,7 @@ def _description_data(m: Match, kind: str, data: Dict[str, Any]) -> str:
         for k, v in node.items():
             key = str(k)
             path = f"{at}.{key}" if at else key
-            if key.startswith("__") or key == "actions" \
+            if key.startswith("__") or key in ("actions", FORMULAS_KEY) \
                     or key in hidden_keys or path in hidden_paths:
                 continue
             under = inside
@@ -6002,7 +6003,7 @@ def _hide_formula_fields(value: Any) -> Any:
         if isinstance(v, dict):
             if key == "line_kinds":
                 return {k: walk(x, key) for k, x in v.items()}
-            if key == "hooks":
+            if key in ("hooks", FORMULAS_KEY):
                 return {k: formula_text(x) if isinstance(x, str) else walk(x)
                         for k, x in v.items()}
             # A modifier record's `value` may be a formula (`stat` + `op`
@@ -6237,6 +6238,18 @@ def _json_value(token: str, field: str) -> Any:
 # What a JSON object typed without its quotes, or with single ones, starts
 # as: `{key: ...}`, `{'key': ...}`.
 _JSON_LIKE_RE = re.compile(r"""\{\s*(["']?)[\w.\- ]+\1\s*:""")
+
+
+def _dict_keys(value: Any) -> Set[str]:
+    """Every dict key anywhere in `value`."""
+    if isinstance(value, dict):
+        out = {str(k) for k in value}
+        for v in value.values():
+            out |= _dict_keys(v)
+        return out
+    if isinstance(value, list):
+        return {k for v in value for k in _dict_keys(v)}
+    return set()
 
 
 def _parse_scalar(token: str, field: str = ""):
@@ -10978,6 +10991,86 @@ def _channel_var_names(ctx: ReplyContext, mgr: MatchManager
             for k in VAR_NAME_RULES}
 
 
+def _definitions_mode(m: Match, word: Optional[str]) -> str:
+    """`definitions=` of a template save, else the rule (#676)."""
+    if word is None:
+        return str(m.rules.get("template_save_definitions", "used"))
+    if word.lower() not in TEMPLATE_DEFINITION_MODES:
+        raise VTTError(f"definitions= takes "
+                       f"{', '.join(TEMPLATE_DEFINITION_MODES)}, got "
+                       f"`{word}`.")
+    return word.lower()
+
+
+def _collect_template_definitions(mgr: MatchManager, m: Match,
+                                  data: Dict[str, Any], mode: str,
+                                  old: Any) -> None:
+    """Set what template `data` brings with it (#676) from match `m`, in
+    place; a definition `m` lacks keeps the copy `old` (the version being
+    replaced) carried."""
+    from prefab import collect_definitions
+    data.pop(TEMPLATE_DEFINITIONS_KEY, None)
+    if mode == "none":
+        return
+    got = collect_definitions(
+        mgr, m, data, mode == "all",
+        old.get(TEMPLATE_DEFINITIONS_KEY) if isinstance(old, dict) else None)
+    if got:
+        data[TEMPLATE_DEFINITIONS_KEY] = got
+
+
+def _definition_names(tpl: Dict[str, Any]) -> str:
+    from prefab import definitions_text
+    defs = tpl.get(TEMPLATE_DEFINITIONS_KEY) or {}
+    return definitions_text((lib, n) for lib in defs for n in defs[lib])
+
+
+def _definitions_listing(ctx: ReplyContext, mgr: MatchManager,
+                         m: Optional[Match], name: str,
+                         tpl: Dict[str, Any]) -> str:
+    """`!template definitions <name>`: what the template brings, itself or
+    through the partials it is built on, and how each compares with the
+    channel's match."""
+    from prefab import definition_entry, definitions_text
+    lines: List[str] = []
+    listed: Set[Tuple[str, str]] = set()
+
+    def rows(t: Dict[str, Any], via: str) -> None:
+        defs = t.get(TEMPLATE_DEFINITIONS_KEY) or {}
+        for lib in defs:
+            for n, entry in sorted(defs[lib].items()):
+                # An outer template's copy is the one brought
+                # (Match.carried_definitions).
+                if (lib, n) in listed:
+                    continue
+                listed.add((lib, n))
+                state = ""
+                if m is not None:
+                    mine = definition_entry(m, lib, n)
+                    state = (" — not in this match" if mine is None else
+                             " — as in this match" if mine == entry else
+                             " — ⚠️ this match's differs")
+                lines.append(f"- {definitions_text([(lib, n)])}{via}{state}")
+    rows(tpl, "")
+    seen: Set[str] = set()
+    todo = template_refs_of(tpl)
+    while todo:
+        r = todo.pop(0)
+        t = mgr.templates.get(r)
+        if r in seen or not isinstance(t, dict) \
+                or _template_hidden(ctx, mgr, t):
+            continue
+        seen.add(r)
+        rows(t, f" (through `{r}`)")
+        todo += template_refs_of(t)
+    if not lines:
+        return (f"Template `{name}` carries no definitions. `!template "
+                f"definitions {name} refresh` takes those it uses from this "
+                f"channel's match.")
+    return "\n".join([f"📘 Template `{name}` brings {len(lines)} "
+                      f"definition(s) to a match that lacks them:"] + lines)
+
+
 def _template_summary(name: str, tpl: Dict[str, Any],
                       tags: Optional[List[str]] = None) -> str:
     by = tpl.get("saved_by_name") or tpl.get("saved_by")
@@ -11009,6 +11102,10 @@ def _template_summary(name: str, tpl: Dict[str, Any],
         tags = [str(t) for t in raw] if isinstance(raw, list) else []
     if tags:
         bits.append("tags " + ", ".join(tags))
+    ndefs = sum(len(v) for v in (tpl.get(TEMPLATE_DEFINITIONS_KEY)
+                                 or {}).values())
+    if ndefs:
+        bits.append(f"brings {ndefs} definition(s)")
     if by:
         bits.append(f"saved by {by}")
     notes = tpl.get(TEMPLATE_NOTES_KEY)
@@ -11313,7 +11410,7 @@ def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
 
 @registry.command(
     "template", snapshot=True,
-    usage="!template <save|spawn|give|list|diff|show|import|set|unset|tags|private|notes|path|arg|on_give|on_spawn|part|rename|copy|delete|trash|restore|resync|detach|refs|usedby|move|folders|folder> ...",
+    usage="!template <save|spawn|give|list|diff|show|import|set|unset|tags|private|notes|path|arg|on_give|on_spawn|definitions|part|rename|copy|delete|trash|restore|resync|detach|refs|usedby|move|folders|folder> ...",
     desc=(
         "This server's library of saved templates, shared by all its matches "
         "and kept on disk (even when the CLI / GUI don't keep matches). An "
@@ -11533,10 +11630,12 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "template", "save"):
             return
         usage = ("!template save <unit> [name] [path=<var.path>] "
-                 "[folder=<folder>] [save_entities_inside=<on|off>]")
+                 "[folder=<folder>] [save_entities_inside=<on|off>] "
+                 "[definitions=<used|all|none>]")
         words, opts = _template_options(
             args, 1, usage,
-            allowed=("path", "folder", "save_entities_inside"))
+            allowed=("path", "folder", "save_entities_inside",
+                     "definitions"))
         inside: Optional[bool] = None
         if "save_entities_inside" in opts:
             v = opts["save_entities_inside"].lower()
@@ -11601,6 +11700,8 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if isinstance(old, dict) and old.get(TEMPLATE_NOTES_KEY):
             # And its notes.
             data[TEMPLATE_NOTES_KEY] = old[TEMPLATE_NOTES_KEY]
+        _collect_template_definitions(
+            mgr, m, data, _definitions_mode(m, opts.get("definitions")), old)
         data, _ = check_template(data, name, mgr.templates)
         _lib_place(ctx, mgr, "templates", name, folder)
         if m.rules.get("template_pinning", False):
@@ -11627,6 +11728,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                    + (f" with {len(parts)} body part(s)" if parts else "")
                    + f". `!template spawn {name} <x> <y>` makes `{name}`, "
                      f"`{numbered_id(name, 2)}`, ...")
+        if data.get(TEMPLATE_DEFINITIONS_KEY):
+            carried_lines.append("📘 Brings to a match that lacks them: "
+                                 + _definition_names(data) + ".")
         return await ctx.send("\n".join([msg] + carried_lines
                                         + [f"⚠️ {n}" for n in notes]
                                         + more))
@@ -11750,6 +11854,49 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         msg = (f"📝 Cleared the notes of template `{name}`." if text == "-"
                else f"📝 Template `{name}` notes saved "
                     f"({len(new[TEMPLATE_NOTES_KEY])} characters).")
+        return await ctx.send("\n".join([msg] + notes))
+
+    if sub == "definitions":
+        if await return_help_if_not_enough_args(ctx, args, 2, "template",
+                                                "definitions"):
+            return
+        usage = ("!template definitions <name> [refresh [used|all] | "
+                 "clear]")
+        name, tpl = _readable_template(ctx, mgr, args[1])
+        word = args[2].lower() if len(args) > 2 else ""
+        if word not in ("", "refresh", "clear") or len(args) > (
+                4 if word == "refresh" else 3):
+            raise VTTError(f"Unexpected `{' '.join(args[2:])}` — usage: "
+                           f"`{usage}`.")
+        if not word:
+            mid = mgr.get_active_for_channel(ctx.channel_key)
+            return await ctx.send(_definitions_listing(
+                ctx, mgr, mgr.matches.get(mid) if mid else None, name, tpl))
+        _require_saver(ctx, name, tpl, "edit")
+        have = tpl.get(TEMPLATE_DEFINITIONS_KEY)
+        new = copy.deepcopy(tpl)
+        if word == "clear":
+            if not have:
+                return await ctx.send(f"Template `{name}` carries no "
+                                      f"definitions.")
+            del new[TEMPLATE_DEFINITIONS_KEY]
+        else:
+            m = active_match(mgr, ctx)
+            mode = _definitions_mode(m, args[3] if len(args) > 3 else None)
+            _collect_template_definitions(
+                mgr, m, new, "used" if mode == "none" else mode, tpl)
+            if new.get(TEMPLATE_DEFINITIONS_KEY) == have:
+                return await ctx.send(f"Template `{name}`'s definitions "
+                                      f"match `{m.id}`'s already.")
+        new, _ = check_template(new, name, mgr.templates)
+        _verb, notes = _store_template(
+            ctx, mgr, name, new,
+            saver=(tpl.get("saved_by"), tpl.get("saved_by_name")))
+        names = _definition_names(new)
+        msg = (f"📘 Template `{name}` carries no definitions now."
+               if not names else
+               f"📘 Template `{name}` now brings {names} (taken from match "
+               f"`{active_match(mgr, ctx).id}`).")
         return await ctx.send("\n".join([msg] + notes))
 
     if sub == "private":
@@ -12755,13 +12902,17 @@ def _outermost_marked(m: Match, e: Entity) -> List[Tuple[str, Dict[str, Any]]]:
 
 
 for _subs, _usage, _desc in (
-        (("save",), "!template save <unit> [name] [path=<var.path>] [folder=<folder>] [save_entities_inside=<on|off>]",
+        (("save",), "!template save <unit> [name] [path=<var.path>] [folder=<folder>] [save_entities_inside=<on|off>] [definitions=<used|all|none>]",
          "Save a unit (and its body parts) as an entity template; the name "
          "defaults to the unit's id. The maps it carries (#509) are saved "
          "with it and rebuilt at each spawn as `<new id>_<role>`; "
          "save_entities_inside= (default the template_save_entities_inside "
          "rule, on) says whether the units, corpses and maps on them go "
-         "too. With path=, save that container "
+         "too. The functions, statuses, tables, zone definitions and tile "
+         "templates it uses go with it (#676) and are added to a match "
+         "that lacks them: definitions=used (those the match's system "
+         "lacks or holds differently), all, or none (default the "
+         "template_save_definitions rule). With path=, save that container "
          "(`inventory.axe`, or `.` for all its vars) as a PARTIAL template, "
          "named after its last key by default. Needs a host of this channel's "
          "match. Saving over an existing template replaces it (its saver or "
@@ -12873,6 +13024,16 @@ for _subs, _usage, _desc in (
          "notes (make it private to keep them from players). Its saver "
          "or an administrator; a re-save and an import without the field "
          "keep them."),
+        (("definitions",), "!template definitions <name> [refresh [used|all] | clear]",
+         "The functions, statuses, tables, zone definitions and tile "
+         "templates a template brings (#676), its own and those of the "
+         "partials it is built on, each compared with this channel's "
+         "match. A spawn, a give or a summon adds the ones a match lacks; "
+         "one the match holds differently stays the match's. The copies "
+         "are from when the template was saved: `refresh` takes them again "
+         "from this channel's match (used: what its system lacks or holds "
+         "differently; all: every one), `clear` drops them. Editing them "
+         "is for its saver or an administrator."),
         (("diff",), "!template diff <name> <other | unit=<id>>",
          "The paths where two templates differ, or a template and a unit of "
          "this channel's match (host only, it shows the unit's vars), with "
@@ -13244,13 +13405,10 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         sc, res = _prefab_scratch(mgr, ctx, name, pf)
         defs = pf.get("definitions") or {}
         lines = [f"**Prefab** {_prefab_summary(name, pf)}"]
-        word = {"formula_functions": "function", "status_definitions":
-                "status", "tile_templates": "tile template",
-                "zone_definitions": "zone definition"}
-        dnames = [f"{word.get(lib, lib)} `{n}`" for lib in sorted(defs)
-                  for n in sorted(defs[lib])]
-        if dnames:
-            lines.append("Carries: " + ", ".join(dnames))
+        from prefab import definitions_text
+        if defs:
+            lines.append("Carries: " + definitions_text(
+                (lib, n) for lib in sorted(defs) for n in sorted(defs[lib])))
         if pf.get("maps"):
             lines += ["Carried maps (rebuilt as `<carrier id>_<role>` "
                       "when stamped):"] + carried_maps_lines(pf["maps"])
@@ -19403,14 +19561,27 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # An action's body runs its cmd() lines with no gate, so only a host
     # writes one: a player who may write vars (a note-keeping override)
     # can't author an action under any `actions` container.
-    if sub in ("set_var", "set_vars", "unset_var", "unset_var_silent") \
-            and not _acts_as_host(ctx, m):
+    if sub in ("set_var", "set_vars", "unset_var", "unset_var_silent",
+               "var_move", "var_copy") and not _acts_as_host(ctx, m):
         paths = ([a.split("=", 1)[0] for a in args[2:] if "=" in a]
-                 if sub == "set_vars" else args[2:3])
-        if any("actions" in str(p).split(".") for p in paths):
+                 if sub == "set_vars" else
+                 args[4:5] if sub in ("var_move", "var_copy")
+                 else args[2:3])
+        keys = {seg for p in paths for seg in str(p).split(".")}
+        # A whole JSON object holds them inside its value (it is stored as
+        # data).
+        for a in (args[3:] if sub == "set_var" else
+                  [x.split("=", 1)[1] for x in args[2:] if "=" in x]
+                  if sub == "set_vars" else []):
+            keys |= _dict_keys(_parse_scalar(a))
+        if "actions" in keys:
             return await refuse(ctx,
                 "❌ Only a host can write under an `actions` var: an "
                 "action's body runs commands with the host's reach.")
+        if FORMULAS_KEY in keys:
+            return await refuse(ctx,
+                f"❌ Only a host can write under a `{FORMULAS_KEY}` var: "
+                f"actions and passives run the text there (eval_at).")
 
     # add
     if sub == "add":# and len(args) >= 6:
@@ -38774,6 +38945,7 @@ def _snapshot_all_matches(mgr: MatchManager) -> Dict[str, Any]:
                        m._atb_round_warned)
                  for mid, m in mgr.matches.items()},
         "kw_said": set(getattr(mgr, "_kw_warned", None) or ()),
+        "defs_said": set(getattr(mgr, "_defs_warned", None) or ()),
         "audit": len(_AUDIT_NOTES.get() or ()),
         # The approval queue is runtime data an action's rollback leaves
         # alone; here a request an undone line approved or denied waits on.
@@ -38842,6 +39014,7 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
             m.pending_requests.update(asked)
     if "kw_said" in snap:
         mgr._kw_warned = set(snap["kw_said"])
+        mgr._defs_warned = set(snap["defs_said"])
 
 
 # What `!dry` can't run (nor can a batch / macro / foreach inside it): its
@@ -45604,6 +45777,9 @@ _DATA_NAME_KEYS = {
                  "zone_definitions"),
     "tile_template": ((), (), ("_template", "expires_into"),
                       "tile_templates"),
+    # Named in formulas alone; a carried definition moves with them.
+    "function": ((), (), (), "formula_functions"),
+    "table": ((), (), (), "tables"),
 }
 
 
@@ -45748,8 +45924,9 @@ class _SavedNamesMove:
             d = defs.get(library)
             return [x for x in d.values() if isinstance(x, dict)] \
                 if isinstance(d, dict) else []
-        if kind == "tile_template":
-            for name_, d in (defs.get("tile_templates") or {}).items():
+        if kind in ("tile_template", "function"):
+            for name_, d in (defs.get(_DATA_NAME_KEYS[kind][3])
+                             or {}).items():
                 if name_ == new and isinstance(d, dict) \
                         and d.get("name") == old:
                     d["name"] = new
@@ -45778,12 +45955,12 @@ def _library_data_naming(ctx: ReplyContext, mgr: MatchManager, kind: str,
                          name: str) -> List[str]:
     """The templates and prefabs whose saved data (statuses, grants,
     immunities, zones, tiles) names `name`, which a rename of it leaves
-    as saved. A prefab carrying its own definition of it is complete and
-    isn't listed."""
+    as saved. One carrying its own definition of it is listed too: what
+    it makes brings the old definition back beside the renamed one."""
     spec = _DATA_NAME_KEYS.get(kind)
     if spec is None:
         return []
-    keyed, listed, single, lib = spec
+    keyed, listed, single, _lib = spec
 
     def names(node: Any) -> bool:
         if isinstance(node, list):
@@ -45806,9 +45983,7 @@ def _library_data_naming(ctx: ReplyContext, mgr: MatchManager, kind: str,
            if isinstance(tpl, dict) and not _template_hidden(ctx, mgr, tpl)
            and names(tpl)]
     out += [f"prefab `{n}`" for n, pf in sorted(mgr.prefabs.items())
-            if isinstance(pf, dict)
-            and name not in ((pf.get("definitions") or {}).get(lib) or {})
-            and names(pf)]
+            if isinstance(pf, dict) and names(pf)]
     return out
 
 

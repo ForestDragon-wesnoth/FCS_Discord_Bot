@@ -6319,6 +6319,26 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "id>_<role>`, with the units' ids kept when free, else numbered."
         ),
     },
+    "template_save_definitions": {
+        "default": "used",
+        "schema": {"type": "str", "choices": ["used", "all", "none"]},
+        "desc": (
+            "#676: which definitions `!template save` keeps with a template: "
+            "the `!func`s, statuses, tables, zone definitions and tile "
+            "templates its unit (or a partial's data) uses, in formulas or "
+            "by name, what those use in turn included. `used` (default): "
+            "those of the match its system lacks or holds differently, as a "
+            "prefab does; `all`: every one it uses, so the template works in "
+            "a match of any system; `none`: nothing. A spawn, a summon or a "
+            "give adds the ones the match lacks; one the match holds "
+            "differently stays the match's, with a ⚠️ for hosts once per "
+            "match. `!template save ... definitions=<mode>` decides for one "
+            "save, `!template definitions <name>` lists, refreshes or "
+            "clears them. Whoever hosts a match a template was spawned in "
+            "reads the definitions it brought there, a private template's "
+            "too."
+        ),
+    },
     "template_pinning": {
         "default": False,
         "schema": {"type": "bool"},
@@ -14346,6 +14366,67 @@ def parse_func_params(token: str) -> Tuple[List[str], Dict[str, Any]]:
                                                     f"`{names[first + i]}`")
                 for i, d in enumerate(a.defaults)}
     return names, defaults
+
+
+# Formulas kept in data (#656): a container's `formulas` dict, name -> a
+# formula text (or a number), or {"params": "target, bonus=0", "body": ...},
+# run by eval_at(). Only texts under this key run, so the formula index
+# (search, lint, renames) and formula_text_visibility know every one.
+FORMULAS_KEY = "formulas"
+_FORMULA_RECORD_KEYS = frozenset({"params", "body", "description"})
+
+
+def stored_formula(rec: Any) -> Tuple[Optional[List[str]], Dict[str, Any],
+                                      str]:
+    """One entry of a `formulas` dict as (parameter names, their defaults,
+    text); the names are None when the entry declares none (it takes
+    whatever a call names). VTTError naming what is wrong with it."""
+    if isinstance(rec, (int, float)) and not isinstance(rec, bool):
+        return None, {}, repr(rec)
+    if isinstance(rec, str):
+        if not rec.strip():
+            raise VTTError("it is empty")
+        return None, {}, rec
+    if not isinstance(rec, dict):
+        raise VTTError("it must be a formula text, a number or "
+                       "{\"params\": ..., \"body\": ...}")
+    extra = sorted(str(k) for k in rec if k not in _FORMULA_RECORD_KEYS)
+    if extra:
+        raise VTTError("it holds " + ", ".join(f"`{k}`" for k in extra)
+                       + ", which a stored formula doesn't take (params, "
+                         "body, description)")
+    body = rec.get("body")
+    if isinstance(body, (int, float)) and not isinstance(body, bool):
+        body = repr(body)
+    if not isinstance(body, str) or not body.strip():
+        raise VTTError("it has no `body` text")
+    raw = rec.get("params")
+    if raw is None:
+        return None, {}, body
+    if isinstance(raw, list):
+        raw = ",".join(str(x) for x in raw)
+    if not isinstance(raw, str):
+        raise VTTError("its `params` must be text (`target, bonus=0`)")
+    names, defaults = parse_func_params(raw)
+    check_formula_args(names, defaults)
+    return names, defaults, body
+
+
+def check_formula_args(names: Iterable[Any],
+                       defaults: Optional[Dict[str, Any]] = None) -> None:
+    """Refuse argument names a stored formula couldn't read: `source` is
+    its container, and the rest as for a `!func`'s parameters."""
+    from formula import _ENTITY_TOKEN_NAMES
+    names = list(names)
+    for n in names:
+        if n == "source" or n in _ENTITY_TOKEN_NAMES or n == "match" \
+                or keyword.iskeyword(str(n)):
+            raise VTTError(f"argument name `{n}` is taken: `source` is the "
+                           f"container holding the formula, `self` the unit"
+                           if n in ("source", "self") else
+                           f"argument name `{n}` is reserved by the formula "
+                           f"engine")
+    check_formula_function("stored_formula", names, defaults)
 
 
 # Action built-ins and bindings a `!func` name would never reach.
@@ -27780,7 +27861,7 @@ class Match:
                 _bundle(node[PASSIVES_KEY], base, None)
             for k, v in node.items():
                 if k == PASSIVES_KEY or str(k).startswith("__") \
-                        or k == "actions":
+                        or k in ("actions", FORMULAS_KEY):
                     continue
                 _walk(v, f"{base}.{k}" if base else str(k), depth + 1)
 
@@ -36707,6 +36788,8 @@ class Match:
                         prob = stored_problem(v, *ACTION_FIELD_MODES[field])
                     elif field == "body" and not isinstance(v, str):
                         prob = "an action's body is a formula text"
+            if FORMULAS_KEY in segs:
+                prob = self._stored_formula_problem(segs, v) or prob
             if prob is None and "modifiers" in segs and field == "op" \
                     and v not in MODIFIER_OPS:
                 prob = (f"`{v}` isn't a modifier op "
@@ -36723,10 +36806,40 @@ class Match:
         tag = self.unit_tag(e.id)
         return [tag + ln for ln in out]
 
+    @staticmethod
+    def _stored_formula_problem(segs: List[str], v: Any) -> Optional[str]:
+        """Why the leaf `v` at `segs`, in or at a `formulas` dict (#656),
+        can't be used by eval_at(); None when it can."""
+        from formula_index import stored_problem
+        i = len(segs) - 1 - segs[::-1].index(FORMULAS_KEY)
+        rest = segs[i + 1:]
+        if "actions" in rest:
+            return None
+        if not rest:
+            return (None if v is None else
+                    f"`{FORMULAS_KEY}` holds formulas by name (name -> text), "
+                    f"not a single value")
+        if len(rest) == 1 or rest[1:] == ["body"]:
+            if isinstance(v, str):
+                return stored_problem(v, "exec")
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return None
+            return "a stored formula is a text or a number"
+        if rest[1:] == ["params"]:
+            try:
+                stored_formula({"params": v, "body": "0"})
+            except VTTError as ex:
+                return str(ex)
+            return None
+        if len(rest) == 2 and rest[1] not in _FORMULA_RECORD_KEYS:
+            return (f"a stored formula takes params, body and description, "
+                    f"not `{rest[1]}`")
+        return None
+
     def unit_formula_texts(self, e: "Entity") -> List[Tuple[str, str]]:
         """(where, formula text) of every formula `e` carries in its own
         data: its passives, the passives and watchers it holds, and the
-        actions in its vars (#371)."""
+        actions and stored formulas in its vars (#371)."""
         out: List[Tuple[str, str]] = []
         for pid, p in e.passives.items():
             out.append((f"passive {pid}", p.formula))
@@ -36739,6 +36852,13 @@ class Match:
                     if isinstance(spec.get(k), str):
                         out.append((f"{src} watcher {wname}", spec[k]))
 
+        def texts(node: Dict[str, Any], path: str) -> None:
+            d = node.get(FORMULAS_KEY)
+            for n, rec in (d.items() if isinstance(d, dict) else ()):
+                body = rec.get("body") if isinstance(rec, dict) else rec
+                if isinstance(body, str):
+                    out.append((f"{path}{FORMULAS_KEY}.{n}", body))
+
         def walk(node: Any, path: str, depth: int) -> None:
             if not isinstance(node, dict) or depth > STORE_DEPTH_LIMIT:
                 return
@@ -36750,8 +36870,11 @@ class Match:
                     for k in ACTION_FORMULA_KEYS:
                         if isinstance(rec.get(k), str):
                             out.append((f"{path}actions.{an}.{k}", rec[k]))
+                    texts(rec, f"{path}actions.{an}.")
+            texts(node, path)
             for k, v in node.items():
-                if k != "actions" and isinstance(v, dict) \
+                if k not in ("actions", FORMULAS_KEY) \
+                        and isinstance(v, dict) \
                         and not str(k).startswith("__"):
                     walk(v, f"{path}{k}.", depth + 1)
         walk(e.vars, "", 0)
@@ -36772,7 +36895,11 @@ class Match:
         for where, src in self.unit_formula_texts(e):
             for fn in unknown_calls(src, known):
                 missing.setdefault(fn, where)
-            if ".actions." in f".{where}":
+            if f".{FORMULAS_KEY}." in f".{where}":
+                why = stored_problem(src, "exec")
+                if why is not None:
+                    broken.append(f"`{where}`: {why}")
+            elif ".actions." in f".{where}":
                 why = stored_problem(src, *ACTION_FIELD_MODES.get(
                     where.rsplit(".", 1)[-1], ("exec", True)))
                 if why is not None:
@@ -38685,6 +38812,7 @@ class Match:
             root["name"] = name
         body_tok = SPAWN_BODY_PARTS.set(
             _located_part_offsets(template.get("parts")))
+        added, differs = self.bring_definitions(template)
         try:
             try:
                 new_id, log = self.summon_entity(
@@ -38717,7 +38845,69 @@ class Match:
             raise
         finally:
             planning.__exit__(None, None, None)
-        return new_id, log
+        return new_id, self.brought_lines(name, added, differs) + log
+
+    def carried_definitions(self, tpl: Any) -> Dict[str, Dict[str, Any]]:
+        """The definitions template `tpl` brings (#676): its own, then
+        those of the partials it is built on (an outer template's entry
+        wins a name)."""
+        out: Dict[str, Dict[str, Any]] = {}
+        seen: Set[str] = set()
+        todo = [tpl]
+        while todo:
+            t = todo.pop(0)
+            if not isinstance(t, dict):
+                continue
+            for lib, entries in (t.get(TEMPLATE_DEFINITIONS_KEY)
+                                 or {}).items():
+                for n, entry in entries.items():
+                    out.setdefault(lib, {}).setdefault(n, entry)
+            for r in template_refs_of(t):
+                if r not in seen:
+                    seen.add(r)
+                    todo.append(self._template_library().get(r))
+        return out
+
+    def bring_definitions(self, tpl: Any) -> Tuple[List[Tuple[str, str]],
+                                                   List[Tuple[str, str]]]:
+        """Add the definitions template `tpl` brings (#676) that this
+        match lacks: (added, those the match holds differently), each as
+        (library, name). A caller that fails afterwards takes the added
+        ones away again (drop_definitions, or a rollback)."""
+        defs = self.carried_definitions(tpl)
+        if not defs:
+            return [], []
+        from prefab import merge_definitions
+        return merge_definitions(self, defs)
+
+    def drop_definitions(self, added: List[Tuple[str, str]]) -> None:
+        for lib, n in added:
+            getattr(self, lib).pop(n, None)
+
+    def brought_lines(self, name: str, added: List[Tuple[str, str]],
+                      differs: List[Tuple[str, str]]) -> List[str]:
+        """What bring_definitions did, for hosts: what template `name`
+        added, and what the match holds differently (once per match while
+        the bot runs)."""
+        from prefab import definitions_text
+        lines = []
+        if added:
+            lines.append(f"📘 Template `{name}` brought "
+                         f"{definitions_text(added)} to this match.")
+        ws = CURRENT_WORKSPACE.get()
+        said = getattr(ws, "_defs_warned", None)
+        if said is None:
+            said = set()
+            if ws is not None:
+                ws._defs_warned = said
+        key = (self.uid, name, tuple(differs))
+        if differs and key not in said:
+            said.add(key)
+            lines.append(
+                f"⚠️ This match has its own {definitions_text(differs)}, "
+                f"different from template `{name}`'s; the match's stay "
+                f"(`!template definitions {name}`).")
+        return self.private_lines(lines) if lines else []
 
     def zone_spawn_picker(self, zone: str, fit: str = "body"
                           ) -> Tuple["Map", Callable[["Entity"],
@@ -39402,10 +39592,16 @@ class Match:
             raise VTTError(f"`{name}` is an entity template; `!template "
                            f"spawn` it. Only partials are given to a unit.")
         value = self.template_materialize({TEMPLATE_MARKER: name})
-        with template_route("give"):
-            log = e.write_var(path, value)
+        added, differs = self.bring_definitions(t)
+        try:
+            with template_route("give"):
+                log = e.write_var(path, value)
+        except Exception:
+            self.drop_definitions(added)
+            raise
         # #371: what the given container calls that the match lacks.
-        return log + self.arrival_notes(e)
+        return (self.brought_lines(name, added, differs) + log
+                + self.arrival_notes(e))
 
     def template_containers(self, e: "Entity") -> List[Tuple[str, Dict[str, Any]]]:
         """(path, marker) of every marked container in e's vars, outermost
@@ -39512,6 +39708,9 @@ class Match:
         pre = self.to_dict(include_history=False)
         token = TEMPLATE_TRACK_OFF.set(True)
         rtoken = TEMPLATE_ROUTE.set(TEMPLATE_QUIET)
+        name = node[TEMPLATE_MARKER]["name"]
+        log += self.brought_lines(name, *self.bring_definitions(
+            self._template_library().get(name)))
         try:
             if path:
                 log += e.write_var(path, live)
@@ -48707,10 +48906,17 @@ TEMPLATE_NOTES_MAX = 2000
 # copied into a unit.
 TEMPLATE_ON_SPAWN_KEY = "on_spawn"
 TEMPLATE_SPAWN_KEYS = ("args", TEMPLATE_ON_SPAWN_KEY)
+# The match-level definitions a template's unit or a partial's data uses
+# (#676), {library: {name: entry}} as a prefab carries them: a spawn or a
+# give adds those the match lacks. Library metadata, never copied into a
+# unit.
+TEMPLATE_DEFINITIONS_KEY = "definitions"
+TEMPLATE_DEFINITION_MODES = ("used", "all", "none")
 # The words `!template spawn` takes itself, which no spawn arg can take.
 TEMPLATE_SPAWN_WORDS = ("near", "count", "map", "id", "in", "fit")
 _TEMPLATE_LIBRARY_KEYS = _TEMPLATE_META_KEYS + (TEMPLATE_PRIVATE_KEY,
-                                               TEMPLATE_NOTES_KEY) \
+                                               TEMPLATE_NOTES_KEY,
+                                               TEMPLATE_DEFINITIONS_KEY) \
     + TEMPLATE_SPAWN_KEYS
 # What a partial does when given (user design): its default var path, the
 # args a give takes, and the program that runs the give. Library
@@ -48861,7 +49067,8 @@ def check_template_name(name: Any, legacy: bool = False) -> str:
 
 _PARTIAL_KEYS = ("kind", "data", "saved_by", "saved_by_name", "tags",
                  "var_names", TEMPLATE_PRIVATE_KEY,
-                 TEMPLATE_NOTES_KEY) + TEMPLATE_GIVE_KEYS
+                 TEMPLATE_NOTES_KEY,
+                 TEMPLATE_DEFINITIONS_KEY) + TEMPLATE_GIVE_KEYS
 
 
 def template_arg_value(arg: str, spec: Dict[str, Any], value: Any,
@@ -48968,6 +49175,18 @@ def _check_template_give(d: Dict[str, Any], where: str) -> None:
         if not d[TEMPLATE_ARGS_KEY]:
             del d[TEMPLATE_ARGS_KEY]
     _check_template_code(d, TEMPLATE_ON_GIVE_KEY, where)
+
+
+def _check_template_definitions(d: Dict[str, Any], where: str) -> None:
+    """A template's carried definitions (#676), checked in place as a
+    prefab's are; none left drops the field."""
+    if TEMPLATE_DEFINITIONS_KEY not in d:
+        return
+    from prefab import check_definitions
+    raw = d.pop(TEMPLATE_DEFINITIONS_KEY)
+    got = check_definitions(raw, where) if raw else {}
+    if got:
+        d[TEMPLATE_DEFINITIONS_KEY] = got
 
 
 def _check_template_code(d: Dict[str, Any], key: str, where: str) -> None:
@@ -49372,7 +49591,8 @@ def check_template(data: Any, name: str,
         extra = sorted(k for k in data if k not in _PARTIAL_KEYS)
         notes = [f"Dropped {', '.join(f'`{k}`' for k in extra)}: a partial "
                  f"template is `kind`, `data`, `tags`, `var_names`, "
-                 f"`{TEMPLATE_NOTES_KEY}`, `path`, `args`, `on_give`."
+                 f"`{TEMPLATE_NOTES_KEY}`, `path`, `args`, `on_give`, "
+                 f"`{TEMPLATE_DEFINITIONS_KEY}`."
                  ] if extra else []
         if not isinstance(d.get("data"), dict):
             raise VTTError(f"Partial template `{name}` needs `data`: an object "
@@ -49396,6 +49616,7 @@ def check_template(data: Any, name: str,
         _check_template_private(d, f"Partial template `{name}`")
         _check_template_notes(d, f"Partial template `{name}`")
         _check_template_give(d, f"Partial template `{name}`")
+        _check_template_definitions(d, f"Partial template `{name}`")
         if library is not None:
             check_template_refs(name, d, library)
         json_text(d)
@@ -49433,6 +49654,7 @@ def check_template(data: Any, name: str,
     _check_template_private(d, f"Template `{name}`")
     _check_template_notes(d, f"Template `{name}`")
     _check_template_spawn(d, f"Template `{name}`")
+    _check_template_definitions(d, f"Template `{name}`")
 
     def probe(spec: Dict[str, Any], what: str) -> None:
         check_unit_form(spec, what)

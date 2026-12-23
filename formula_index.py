@@ -32,7 +32,8 @@ from logic import (Match, RULES_REGISTRY, STATUS_UNLESS_FIELDS,
                    WATCHERS_KEY, LOOKS_KEY, SPRITE_EFFECTS_KEY,
                    OVERLAY_EFFECTS_KEY, TEMPLATE_ON_GIVE_KEY,
                    TEMPLATE_ON_SPAWN_KEY, STATUS_DEF_HOOKS, binding_kind,
-                   near_names, STATUS_AURA_FIELD)
+                   near_names, STATUS_AURA_FIELD, FORMULAS_KEY,
+                   stored_formula as _stored_formula)
 import formula as _formula
 from formula import normalize_body_source
 
@@ -413,6 +414,10 @@ def action_record_slots(label: str, rec: Any, path: Tuple[str, ...],
             yield Slot(label + suffix, src, mode,
                        pre if key in ("body", "cost") else frozenset(), am,
                        lint=ok, write=_w(setter, path + (key,)))
+    # Its own formulas, for eval_at(this_action, ...) (#656).
+    yield from formula_entry_slots(f"{label} formula `{FORMULAS_KEY}",
+                                   rec.get(FORMULAS_KEY),
+                                   path + (FORMULAS_KEY,), setter)
 
 
 def passive_binding_kinds(when: Any) -> Tuple[str, ...]:
@@ -505,6 +510,10 @@ def walk_data(owner: str, node: Any, path: Tuple[str, ...] = (), *,
                 yield from action_record_slots(
                     f"{owner} action `{dotted}.{an}`", rec, p + (str(an),),
                     setter)
+            continue
+        if ks == FORMULAS_KEY and isinstance(v, dict):
+            yield from formula_entry_slots(f"{owner} formula `{dotted}", v,
+                                           p, setter)
             continue
         if ks == PASSIVES_KEY and isinstance(v, dict):
             for pid, rec in v.items():
@@ -1138,6 +1147,10 @@ def template_slots(name: str, tpl: Any,
         yield from _carried_map_slots(
             owner, tpl.get("maps"), None if setter is None else
             (lambda p, t: setter(("maps",) + p, t)))
+    # The definitions it brings (#676).
+    yield from definition_slots(
+        owner, tpl.get("definitions"), None if setter is None else
+        (lambda p, t: setter(("definitions",) + p, t)))
 
 
 def _saved_area_slots(owner: str, rec: Any,
@@ -1214,36 +1227,52 @@ def prefab_slots(name: str, pf: Any,
             return None
         return lambda p, t: setter(base + p, t)
     yield from _saved_area_slots(owner, pf, setter)
-    defs = pf.get("definitions") or {}
-    if isinstance(defs, dict):
-        for fname, fdef in sorted((defs.get("formula_functions") or {}).items()
-                                  if isinstance(defs.get("formula_functions"),
-                                                dict) else []):
-            fn = _function_or_none(fdef)
-            if fn is not None:
-                yield Slot(f"{owner} function `{fname}`", fn.body, "exec",
-                           frozenset(fn.params), func_params=tuple(fn.params),
-                           func_name=str(fname),
-                           write=_w(sub(("definitions", "formula_functions",
-                                         str(fname))), ("body",)))
-        for sname, sdef in sorted((defs.get("status_definitions") or {}).items()
-                                  if isinstance(defs.get("status_definitions"),
-                                                dict) else []):
-            yield from status_def_slots(
-                f"{owner} status `{sname}`", sdef,
-                sub(("definitions", "status_definitions", str(sname))))
-        for zname, zdef in sorted((defs.get("zone_definitions") or {}).items()
-                                  if isinstance(defs.get("zone_definitions"),
-                                                dict) else []):
-            yield from zone_slots(
-                f"{owner} zone definition `{zname}`", zdef,
-                sub(("definitions", "zone_definitions", str(zname))))
-        for tname, tdef in sorted((defs.get("tile_templates") or {}).items()
-                                  if isinstance(defs.get("tile_templates"),
-                                                dict) else []):
-            yield from tile_template_dict_slots(
-                f"{owner} tile template `{tname}`", tdef,
-                sub(("definitions", "tile_templates", str(tname))))
+    yield from definition_slots(owner, pf.get("definitions"),
+                                sub(("definitions",)))
+
+
+def definition_slots(owner: str, defs: Any,
+                     setter: Optional[Setter]) -> Iterator[Slot]:
+    """The formulas and table texts of the definitions a prefab or a
+    template (#676) carries. `setter` paths start at the definitions."""
+    if not isinstance(defs, dict):
+        return
+
+    def sub(*base: str) -> Optional[Setter]:
+        if setter is None:
+            return None
+        return lambda p, t: setter(tuple(base) + p, t)
+
+    def lib(name: str) -> List[Tuple[str, Any]]:
+        d = defs.get(name)
+        return sorted(d.items()) if isinstance(d, dict) else []
+    for fname, fdef in lib("formula_functions"):
+        fn = _function_or_none(fdef)
+        if fn is not None:
+            yield Slot(f"{owner} function `{fname}`", fn.body, "exec",
+                       frozenset(fn.params), func_params=tuple(fn.params),
+                       func_name=str(fname),
+                       write=_w(sub("formula_functions", str(fname)),
+                                ("body",)))
+    for sname, sdef in lib("status_definitions"):
+        yield from status_def_slots(
+            f"{owner} status `{sname}`", sdef,
+            sub("status_definitions", str(sname)))
+    for zname, zdef in lib("zone_definitions"):
+        yield from zone_slots(
+            f"{owner} zone definition `{zname}`", zdef,
+            sub("zone_definitions", str(zname)))
+    for tname, tdef in lib("tile_templates"):
+        yield from tile_template_dict_slots(
+            f"{owner} tile template `{tname}`", tdef,
+            sub("tile_templates", str(tname)))
+    for tname, entry in lib("tables"):
+        rec = isinstance(entry, dict)
+        text = entry.get("body") if rec else entry
+        if _str(text):
+            yield Slot(f"{owner} table `{tname}`", text, "table",
+                       write=_w(sub("tables", str(tname)),
+                                ("body",) if rec else ()))
 
 
 # ---------------------------------------------------------------------------
@@ -1271,6 +1300,8 @@ _V = "var_path"
 # when it names nothing the index tracks); the drift guard below refuses
 # a function that leaves one out.
 NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
+    # formulas kept in data (#656): the path leaves `formulas` out
+    "eval_at": {"path": _V},
     # actions
     "action_forbidden_by": {"name": "action"},
     "action_get": {"name": "action", "key": None, "path": _V},
@@ -1581,6 +1612,9 @@ class VarRef(NamedTuple):
     # #279: a read that tolerates a missing var (var_has, var_get with a
     # default, the container counts); the typo lint skips its path
     soft: bool = False
+    # #656: an eval_at() path as written (`equipped.sword.to_hit`), whose
+    # `path` is where the text stands (`equipped.sword.formulas.to_hit`)
+    form: str = ""
 
 
 class Call(NamedTuple):
@@ -1950,6 +1984,8 @@ class _Analyzer:
                     continue
                 if kind == "var_path":
                     soft = fname in _SOFT_VAR_READS or (
+                        fname == "eval_at" and any(
+                            k.arg == "default" for k in node.keywords)) or (
                         fname == "var_get" and (
                             len(node.args) >= 3 or any(
                                 k.arg == "default" for k in node.keywords)))
@@ -1998,6 +2034,9 @@ class _Analyzer:
                 v = first.value
                 if v == "match" or v.startswith(_STORE_PREFIXES):
                     root, unit = "store", v
+        if fname == "eval_at" and isinstance(first, ast.Name) \
+                and first.id in ("source", "this_action"):
+            root, unit = "source", first.id
         got = self._resolve(node)
         if got is None:
             if isinstance(node, ast.Name) and node.id in self.func_params:
@@ -2006,6 +2045,20 @@ class _Analyzer:
             return
         for value, lit, via in got:
             sp = self.t.span(lit)
+            if fname == "eval_at":
+                if value.startswith("status:") and root != "store":
+                    # A status the unit holds: its name, inside the text.
+                    word = value[7:].rsplit(".", 1)[0]
+                    at = self.t.stored[sp[0]:sp[1]].find(value)
+                    if word and at >= 0:
+                        a = sp[0] + at + 7
+                        self.refs.append(Ref("status", word,
+                                             (a, a + len(word)), lit.lineno,
+                                             "text"))
+                    continue
+                self.vars.append(VarRef(formula_path(value), root, unit, sp,
+                                        lit.lineno, False, soft, value))
+                continue
             self.vars.append(VarRef(value, root, unit, sp, lit.lineno,
                                     fname in _VAR_WRITERS, soft))
 
@@ -2067,6 +2120,60 @@ class _Analyzer:
 # parameters: followed through the parameter chain (§4.5), never listed
 # as unfollowed.
 _PARAM_FLOW = "param"
+
+def formula_path(path: str) -> str:
+    """Where an eval_at() path's text stands: `equipped.sword.to_hit` ->
+    `equipped.sword.formulas.to_hit` (one written out in full as it is)."""
+    segs = path.split(".")
+    if len(segs) > 1 and segs[-2] == FORMULAS_KEY:
+        return path
+    return ".".join(segs[:-1] + [FORMULAS_KEY, segs[-1]])
+
+
+def formula_free_names(text: str) -> frozenset:
+    """The names a stored formula (#656) that declares no `params` reads
+    and nothing binds: what its callers have to pass. A name only used as
+    `entity[name]` reads as a unit's id, as in any formula."""
+    try:
+        tree = ast.parse(normalize_body_source(text), mode="exec")
+    except SyntaxError:
+        return frozenset()
+    called = {n.func.id for n in ast.walk(tree)
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    index = {id(n.slice) for n in ast.walk(tree)
+             if isinstance(n, ast.Subscript)
+             and isinstance(n.value, ast.Name) and n.value.id == "entity"}
+    return frozenset(
+        n.id for n in ast.walk(tree)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+        and n.id not in called and id(n) not in index
+        and n.id not in _TOKENS and n.id not in _bindings()
+        and n.id not in ("entity", "match", "true", "false", "none")
+        and not n.id.startswith("__"))
+
+
+def formula_entry_slots(label: str, d: Any, path: Tuple[str, ...],
+                        setter: Optional[Setter]) -> Iterator[Slot]:
+    """The texts of a `formulas` dict (#656), each a program reading its
+    arguments and `source`."""
+    if not isinstance(d, dict):
+        return
+    for name, rec in d.items():
+        p = path + (str(name),)
+        body, params = rec, None
+        if isinstance(rec, dict):
+            body, p = rec.get("body"), p + ("body",)
+            try:
+                params = _stored_formula(rec)[0]
+            except VTTError:
+                params = None
+        if not _str(body):
+            continue
+        names = (frozenset(params) if params is not None
+                 else formula_free_names(body))
+        yield Slot(f"{label}.{name}`", body, "exec", names | {"source"},
+                   "attr", write=_w(setter, p))
+
 
 # Var functions whose path may be missing without an error (#279).
 _SOFT_VAR_READS = frozenset({"var_has", "var_has_key", "var_count",
@@ -2888,7 +2995,7 @@ def plan_var_rename(slots: List[Slot], old: str, new: str,
         for u in a.unfollowed:
             if u.kind == "var_path":
                 unf.append(hit(sl, u.line, u.span, u.reason))
-        if old not in sl.text:
+        if old not in sl.text and not any(v.form for v in a.vars):
             continue
         text = sl.text
         edits: List[Tuple[Tuple[int, int], str]] = []
@@ -2901,7 +3008,21 @@ def plan_var_rename(slots: List[Slot], old: str, new: str,
             raw = text[v.span[0]:v.span[1]]
             tail = v.path[len(old):]
             q = raw[:1]
-            if raw == v.path:
+            if v.form:
+                # #656: an eval_at() path, written without `formulas`.
+                full = (new + tail).split(".")
+                if len(full) < 2 or full[-2] != FORMULAS_KEY \
+                        or raw != f"{q}{v.form}{q}":
+                    left.append(hit(sl, v.line, v.span,
+                                    "no eval_at() path reaches the new name"
+                                    if raw == f"{q}{v.form}{q}"
+                                    else "not a plain path"))
+                    continue
+                if f".{v.form}".endswith(f".{FORMULAS_KEY}.{full[-1]}"):
+                    rep = f"{q}{new}{tail}{q}"
+                else:
+                    rep = q + ".".join(full[:-2] + full[-1:]) + q
+            elif raw == v.path:
                 rep = new + tail
             elif q in ("'", '"') and raw == f"{q}{v.path}{q}":
                 rep = f"{q}{new}{tail}{q}"

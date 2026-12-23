@@ -28,6 +28,10 @@ both buffs) each had an answer the text alone didn't settle (5b7e05c).
 - A function with no parameters: `system func def <system> <name> -
   "<body>"`. A function's value is its last expression line; a body ending
   on an if / else returns the value of the branch that ran (Y5).
+- A template brings the functions, statuses, tables and zone definitions
+  it uses that the match's system lacks (#676), so a creature made in one
+  match works in another. What the system defines isn't carried: spawned
+  under another system, such a template needs `definitions=all` at its save.
 - System libraries reach a match when it is created. After changing the
   system, `!match rerun` rebuilds a running match from the system as it is
   now and runs its journal again with the recorded dice (W19); `!match
@@ -52,6 +56,12 @@ both buffs) each had an answer the text alone didn't settle (5b7e05c).
   partials whose body reads `source.stats` (Solis: 15 partials behind every
   enemy ability). The numbers live in the stats and the body is shared, so
   a fix reaches every user of it.
+- A weapon whose numbers need a formula keeps the formula itself:
+  `equipped.sword.formulas.to_hit`, run by the shared attack with
+  `eval_at(self, 'equipped.sword.to_hit', target=target)` (#656). `source`
+  in it is the sword, `self` the holder, so a looted sword works for its
+  new owner. Give it `{"params": "target, bonus=0", "body": "..."}` once
+  several callers use it, so a misspelt argument is refused.
 - Generate every description from the stats the effect code reads. A field
   the effect reads and the description skips is a rule the player never
   learns: 18 abilities on 10 enemies lost one this way, the replicator's

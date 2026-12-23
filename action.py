@@ -1481,6 +1481,9 @@ def lookup_action(
 # Source / args proxies
 # ----------------------------------------------------------------------
 
+_MISS = object()
+
+
 class SourceProxy:
     """Body-language binding that mirrors `entity[self]` reads/writes
     but rooted at a fixed sub-path of the entity's vars.
@@ -1673,6 +1676,51 @@ class ZoneSourceProxy:
         self._m.store_write("zone", self._zone, attr, value)
 
 
+class StoreSourceProxy:
+    """`source` of a formula kept in a store's data (#656): a container of
+    team data, a zone's data, a map's vars or the match vars. Reads and
+    writes go through the store's own reader and writer (its clamps,
+    #364)."""
+
+    __slots__ = ("_m", "_ref", "_base_path")
+
+    def __init__(self, match: "Match", ref: Tuple[str, str],
+                 base_path: str = ""):
+        object.__setattr__(self, "_m", match)
+        object.__setattr__(self, "_ref", ref)
+        object.__setattr__(self, "_base_path", base_path)
+
+    def _full(self, attr: str) -> str:
+        return f"{self._base_path}.{attr}" if self._base_path else attr
+
+    def _label(self) -> str:
+        kind, name = self._ref
+        return f"{kind}:{name}" if name else kind
+
+    def __getattr__(self, attr: str) -> Any:
+        if attr.startswith("_"):
+            raise AttributeError(attr)
+        got = self.proxy_get(attr, _MISS)
+        if got is _MISS:
+            raise AttributeError(f"`{self._label()}` has no value at "
+                                 f"'{self._full(attr)}' (via source).")
+        return got
+
+    def proxy_get(self, key: Any, default: Any = None) -> Any:
+        """get(source, key, default): a dotted path under the container."""
+        try:
+            found, v = self._m.store_read(*self._ref, self._full(str(key)))
+        except VTTError:
+            return default
+        return copy.deepcopy(v) if found else default
+
+    def __setattr__(self, attr: str, value: Any) -> None:
+        if attr.startswith("_"):
+            object.__setattr__(self, attr, value)
+            return
+        self._m.store_write(*self._ref, self._full(attr), value)
+
+
 def make_source(entity: "Entity", container_path: str) -> Any:
     """`source` for an action at `container_path` on `entity`: its var
     container (SourceProxy), its status instance for an action a status
@@ -1687,6 +1735,34 @@ def make_source(entity: "Entity", container_path: str) -> Any:
     return SourceProxy(entity, container_path)
 
 
+def sub_source(proxy: Any, cont: str) -> Any:
+    """`source` for the container `cont` inside `proxy` ('' = the proxy
+    itself); None where it holds no containers by path (a status, a
+    zone's action source, this_action)."""
+    if not cont:
+        return proxy
+    if isinstance(proxy, SourceProxy):
+        return SourceProxy(proxy._entity, proxy._full(cont))
+    if isinstance(proxy, StoreSourceProxy):
+        return StoreSourceProxy(proxy._m, proxy._ref, proxy._full(cont))
+    if isinstance(proxy, ZoneSourceProxy):
+        return StoreSourceProxy(proxy._m, ("zone", proxy._zone), cont)
+    return None
+
+
+def source_label(proxy: Any) -> str:
+    """Where a proxy's data stands, for a message."""
+    if isinstance(proxy, SourceProxy):
+        return f"{proxy._entity.id} {proxy._base_path}".strip()
+    if isinstance(proxy, StatusSourceProxy):
+        return f"{proxy._entity.id} {STATUS_SOURCE_PREFIX}{proxy._status}"
+    if isinstance(proxy, ZoneSourceProxy):
+        return f"{ZONE_SOURCE_PREFIX}{proxy._zone}"
+    if isinstance(proxy, StoreSourceProxy):
+        return f"{proxy._label()} {proxy._base_path}".strip()
+    return f"action {proxy._action.name}"
+
+
 # ----------------------------------------------------------------------
 # An action's own data (this_action, action_get / action_set, #22)
 # ----------------------------------------------------------------------
@@ -1696,7 +1772,7 @@ def make_source(entity: "Entity", container_path: str) -> Any:
 # definition, shared by every holder, stays as written).
 STATUS_ACTION_DATA_KEY = "action_data"
 ZONE_ACTION_DATA_KEY = "action_data"
-_MISS = object()
+
 
 
 def _status_action_names(action: "Action") -> Optional[Tuple[str, str]]:
@@ -1846,6 +1922,11 @@ class ActionDataProxy:
         """get(this_action, key, default)."""
         got = action_value(self._match, self._action, str(key))
         return default if got is _MISS else got
+
+
+# What eval_at() takes as its owner beside a unit or a store name (#656).
+FORMULA_OWNERS = (SourceProxy, StatusSourceProxy, ZoneSourceProxy,
+                  StoreSourceProxy, ActionDataProxy)
 
 
 # ----------------------------------------------------------------------

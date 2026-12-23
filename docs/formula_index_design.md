@@ -40,7 +40,7 @@ Today each consumer of stored formulas walks its own partial list:
   built from pieces is missed without notice; `say('burn')` is a false
   hit.
 - A prefab save finds the functions its contents call with a regex for
-  `name(` (`prefab._used_funcs`).
+  `name(` (`prefab._used_funcs`, now `prefab.collect_definitions`).
 - `!func remove` deletes a function its callers still use, silently.
 - The formula-text hiding (`_FORMULA_FIELD_KEYS`) keeps a fourth list of
   where formulas live.
@@ -131,7 +131,7 @@ a `looks` entry's `condition`. Templates and prefabs reuse it on their
 stored dicts.
 
 Shared users after PR 1: the rename notes, `!search`, the delete
-warnings and `prefab._used_funcs`. `!system lint` keeps reading the
+warnings and `prefab.collect_definitions`. `!system lint` keeps reading the
 older generators' slots (their labels are unchanged inside the
 registry) and moves to the whole registry in PR 3, with the bindings
 table of §10.2: the slots the older generators never read (modifier
