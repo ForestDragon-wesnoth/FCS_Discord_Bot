@@ -39449,16 +39449,18 @@ class Match:
                      mode: Optional[str], mp: Optional["Map"] = None) -> bool:
         """Whether `e`'s whole body could stand with its anchor at (x, y)
         of map `mp` (None: its own; #540, fits_at): every footprint cell on
-        the map, free of other units (its own body, segments and riders
-        don't count; a stackable unit skips occupancy) and, with `mode`
+        the map, free of other units (its segments and riders don't count,
+        a located part that stays standing does, as for `!ent tp`; a
+        stackable unit skips occupancy) and, with `mode`
         (tp / walk / push / swap), not blocking that kind of move. On
         another map its located parts too, at their offsets from the
         anchor, as a cross-map move carries them (Match.move_to_map); a
         move on its own map leaves them standing. Reads only."""
         mp = self._map_for(mp, e)
         subtree = self.entity_part_subtree(e.id)
-        # Its own parts never count against it.
-        ignore = self._stand_ignore(e) + tuple(p.id for p in subtree)
+        ignore = self._stand_ignore(e)
+        if mp.name != e.map:
+            ignore += tuple(p.id for p in subtree)      # they come along
         body = [e] + ([p for p in subtree
                        if p.vars.get("__part_located")
                        and not p.vars.get("__segment") and not p.is_mounted]

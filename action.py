@@ -1419,8 +1419,8 @@ def discover_mount_actions(
     """Actions a MOUNTED rider can invoke through its vehicle, same
     `{name: [Action, ...]}` shape as discover_actions. Two sources:
       - SLOT actions: defined at `vehicle.vars.slots.<slot>.actions.<name>`
-        — available only to riders in that slot (container_path ==
-        `slots.<slot>`).
+        — available only to riders in that slot (container_path
+        `slots.<slot>` or below it).
       - VEHICLE actions with `allowed_slots`: any action on the vehicle
         (outside the slots subtree) whose `allowed_slots` list includes the
         rider's slot (or "*" / "all").
@@ -1437,8 +1437,10 @@ def discover_mount_actions(
     for name, acts in discover_actions(veh, rules).items():
         for act in acts:
             cp = act.container_path
-            if cp == slot_container:
-                avail = True                       # this slot's own action
+            if cp == slot_container or cp.startswith(slot_container + "."):
+                # This slot's own action, or one of something the slot
+                # holds (`slots.gunner.turret.actions.fire`).
+                avail = True
             elif cp.startswith("slots."):
                 avail = False                      # another slot's action
             elif act.allowed_slots is not None:
@@ -3858,13 +3860,15 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
         e = match.entities.get(eid)
         if e is None:
             loc = match.find_corpse(eid)
-            uvars = (loc[2] or {}).get("vars", {}) if loc else {}
-            if path == "x" and loc:
-                return str(loc[0])
-            if path == "y" and loc:
-                return str(loc[1])
+            if loc is None:
+                return ""
+            at = {"x": loc[0], "y": loc[1],
+                  "map": getattr(loc[3], "name", "")}
+            if path in at:
+                return str(at[path])
+            uvars = match.corpse_reader_vars(loc[2])
         else:
-            if path in ("x", "y"):
+            if path in ("x", "y", "map"):
                 return str(getattr(e, path))
             uvars = e.vars
             reader = VAR_READER.get()
@@ -3887,7 +3891,7 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
         if is_unit(v):
             return match.say_name(v)
         if isinstance(v, Coord):
-            return f"({v.x}, {v.y})"
+            return f"({v.x},{v.y})"
         if isinstance(v, (list, tuple)):
             return ", ".join(text_of(x) for x in v)
         if v is None:

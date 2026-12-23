@@ -38583,7 +38583,7 @@ SCENARIO 1087 — An action's say_format: locals, self / target, args, list and 
 !ent set_var hero actions.leap.body "move_entity(self, target)"
 !ent set_var hero actions.leap.say_format "{self} leaps to {target} (x {target.x})"
 !action hero leap 2 3
-?? Hero leaps to (2, 3) (x 2)
+?? Hero leaps to (2,3) (x 2)
 !action info hero leap
 ?? Says:        {self} leaps to {target} (x {target.x})
 !ent set_var orc disguise.name Bush
@@ -65307,4 +65307,47 @@ Expected: 57% of 100 is 57, wherever the engine rounds. A hit on two pools
 with one refused by a var schema does nothing at all (it used to leave the unit
 standing at 0 hp); with a clamp holding stamina at 0 the schema has nothing to
 refuse.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1631 — an after half reads its own copy; say_format on corpses and cells
+----------------------------------------------------------------------------------
+!match new r1631 R 9 9
+!match use r1631
+!ent add orc Orc 20 1 1
+!ent add a A 20 3 3
+!ent add d D 5 5 5 gold=7
+!batch ent set_var orc actions.boom.target location ; ent set_var orc actions.boom.prepare "power = 6\nkind = 'fire'" ; ent set_var orc actions.boom.affects "entities_in_area(target, 1)" ; ent set_var orc actions.boom.body "for u in affected:\n  deal_damage(u, incoming_of(u).power)\nkind = 'spent'"
+!batch ent set_var a actions.half.target none ; ent set_var a actions.half.before "incoming.power = 3" ; ent set_var a actions.half.after "say('after', incoming.power, incoming.kind)"
+!action orc boom 3 3
+!react a half
+?? after 3 spent
+!assert "entity[a].hp == 17"
+
+!ent kill d
+!batch ent set_var a actions.loot.target corpse ; ent set_var a actions.loot.body "x = 1" ; ent set_var a actions.loot.say_format "{self} takes {target.gold} gold at {target.x},{target.y} on {target.map}"
+!action a loot d
+?? A takes 7 gold at 5,5 on main
+!batch ent set_var a actions.mark.target location_list ; ent set_var a actions.mark.body "x = 1" ; ent set_var a actions.mark.say_format "{self} marks {target}"
+!action a mark 2 2 3 3
+?? A marks (2,2), (3,3)
+
+A seat's turret holds an action of its own:
+!ent add tank Tank 50 7 7
+!ent set_var tank slots.gunner.capacity 1
+!batch ent set_var tank slots.gunner.turret.actions.fire.target none ; ent set_var tank slots.gunner.turret.actions.fire.body "say('bang')"
+!mount a tank gunner
+!action a fire
+?? bang
+
+`fits_at` answers as a teleport does: a part standing on its own cell is in the way.
+!ent add bot Bot 20 1 5
+!part add bot arm Arm 5 5
+!part locate arm 3 5
+!assert "not fits_at('bot', 3, 5) and fits_at('bot', 2, 6)"
+!ent tp bot 3 5
+?? already occupied
+
+Expected: `a` halved its own share, and its after half reads that 3, with the
+body's new `kind`. A corpse's vars and cell fill a say_format; cells print as
+everywhere else. The gunner fires the turret in its seat.
 HARNESS-ALLOWS-ERRORS

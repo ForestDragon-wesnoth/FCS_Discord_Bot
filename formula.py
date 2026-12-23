@@ -15712,9 +15712,10 @@ class FormulaEngine:
             """fits_at(eid, x, y, mode='tp'): whether the whole unit could
             stand with its top-left cell at (x, y) (of map=, else its own
             map): every cell of its body on the map and free of other units
-            (its own body, segments and riders don't count; on another map
-            its located parts at their offsets too, as a cross-map move
-            carries them), and no cell blocking a move of
+            (its segments and riders don't count; a located part does, it
+            stays where it stands; on another map its located parts at
+            their offsets too, as a cross-map move carries them), and no
+            cell blocking a move of
             `mode` (tp / walk / push / swap: the block_<mode> rule and the
             block conditions; none = occupancy only). For a location
             target's target_condition ("a cell where I fit"), so a
