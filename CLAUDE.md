@@ -2116,8 +2116,8 @@ hardcodes**.
   (`this` / `current` the unit whose turn it is), and the
   extras carry changed_key / old_value / new_value / intended_value /
   was_clamped. Status hooks bind `self` = the affected unit. Recursion capped
-  by `var_hook_recursion_limit` (default 64: past about 90 levels Python's
-  stack runs out first, and `_run_passive` turns that RecursionError into
+  by `var_hook_recursion_limit` (default 64: past about 170 levels Python's
+  stack, raised to 3000 frames by formula.py, runs out first, and `_run_passive` turns that RecursionError into
   a ⚠️ ending the chain, no crash entry, X22); `var_hook_warning_verbosity`
   (off / minimal / detailed). The hooks an engine write or spawn fires run
   outside the engine's own scopes (`_outside_derivation` resets

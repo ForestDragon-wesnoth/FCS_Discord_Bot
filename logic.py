@@ -5952,7 +5952,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "warning is logged and further hooks in the chain don't fire — the "
             "underlying writes still happen, only event-firing is suppressed. "
             "Default 64 is plenty for legitimate cascades; if you hit it, "
-            "you almost certainly have an infinite loop. Past about 90 "
+            "you almost certainly have an infinite loop. Past about 170 "
             "levels Python's own stack runs out first: the chain then stops "
             "with a warning on the passive that went too deep."
         ),
@@ -7810,7 +7810,10 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "schema": {"type": "int", "min": 1, "max": 64, "ceiling": True},
         "desc": (
             "Maximum action call depth — an action body that calls "
-            "use_action() into another action counts as a nested call. "
+            "use_action() into another action counts as a nested call, and "
+            "so does an action an on_action_used / on_action_used_on_target "
+            "/ on_action_failed passive starts in answer to one (two units "
+            "countering each other's counters stop here). "
             "Default 8 is enough for legitimate composition (an attack "
             "calling a damage_calculation action calling a crit_check "
             "action ...); hitting it almost always means a cyclic "
@@ -12519,7 +12522,7 @@ def _run_passive_body(engine, p: "Passive", ctx, m: Optional["Match"],
         return "error", f"⚠️ {label}{on} ({when}) FAILED: {ex}"
     except RecursionError:
         # Hooks that keep setting each other off past what Python's stack
-        # holds (a var_hook_recursion_limit raised past ~90 levels): the
+        # holds (a var_hook_recursion_limit raised past ~170 levels): the
         # chain stops here, as at the limit; no crash entry, nothing broke.
         return "error", (
             f"⚠️ {label}{on} ({when}) stopped: hooks set "
@@ -43278,7 +43281,11 @@ class Match:
             "round": self.round_number,
             "turn": self.active_index,
         }
-        entry.update(fields)
+        # Text made for a reply carries name markers (invisible characters
+        # with the match id): the log keeps the names as they were.
+        entry.update((k, say_plain_text(v) if isinstance(v, str)
+                      and any(ord(ch) in _MARKER_CHARS for ch in v) else v)
+                     for k, v in fields.items())
         by = COMMAND_USER.get()
         if by and "by" not in entry:
             entry["by"] = by

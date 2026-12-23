@@ -892,6 +892,12 @@ class CommandRegistry:
             if refusal:
                 await ctx.send(refusal)
                 return
+        if _RERUNNING.get():
+            args = _rerun_own_part(name, args)
+            refusal = _rerun_refusal(name, args)
+            if refusal:
+                await ctx.send(refusal)
+                return
         args, slot_err = _slot_keywords(self, name, args)
         if slot_err:
             await refuse(ctx, slot_err)
@@ -1413,6 +1419,14 @@ class CommandRegistry:
         if name == "server" and typed.lower() != "server":
             await ctx.send(_SERVER_TYPED_ONLY)
             return
+        if _RERUNNING.get():
+            args = _rerun_own_part(name, args)
+            if typed == name:
+                typed_args = _rerun_own_part(name, typed_args)
+            refusal = _rerun_refusal(name, args)
+            if refusal:
+                await ctx.send(refusal)
+                return
         if _is_system_undo(name, args) and typed.lower() != "system":
             await ctx.send(_SYSTEM_UNDO_TYPED_ONLY)
             return
@@ -1621,6 +1635,12 @@ class CommandRegistry:
                 FORMULA_TEXT_HIDDEN.reset(ftoken)
                 VAR_READER.reset(rtoken)
                 TEMPLATE_VIEWER.reset(ttoken)
+        if pre_active_mid in mgr.matches:
+            # Where the dice stood as the handler began, for the `systems`
+            # entry of a server-wide edit (its settling may roll).
+            jr = mgr.matches[pre_active_mid]
+            mgr._journal_rng = (pre_active_mid, effective_seed(jr),
+                                jr.rng_position())
 
         # The runs this one nests (an approval, `!again`) report the
         # matches they journaled here; the parent run's set gets ours.
@@ -2040,6 +2060,11 @@ _JOURNAL_STATE_ROOTS = frozenset({"undo", "history", "run"})
 # the commands held while paused.
 _JOURNAL_STATE_SUBS = frozenset({("ent", "transfer"), ("match", "resume"),
                                  ("match", "link"), ("match", "remove")})
+# Bookkeeping of the match's manual saves: it changes no state, but a later
+# `!history restore` needs it, so it is journaled all the same (a save, a
+# note and a delete run again in a replay too).
+_JOURNAL_ALWAYS = frozenset({("history", "save"), ("history", "note"),
+                             ("history", "delete"), ("history", "import")})
 # Set by a line of the running command (a batch / macro / foreach line, an
 # action's cmd()) that is one of those: the command is journaled as its
 # state too, since replaying it would redo that line without its context.
@@ -2071,7 +2096,8 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
         return          # a nested run journaled it / a replay copies its own
     if post is None or post_m is not jm:
         post = post_m.to_dict(include_history=False)
-    if not _differs_in_undo_state(jpre, post, JOURNAL_IGNORED):
+    if (name, sub) not in _JOURNAL_ALWAYS \
+            and not _differs_in_undo_state(jpre, post, JOURNAL_IGNORED):
         return
     # A typed command started every journal before it ran
     # (_journal_before); a Discord button's approval has no typed command
@@ -2102,7 +2128,18 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
     if answers and name == "action":
         # Answers typed at a prompt replay as `answer=` tokens.
         entry["cmd"] += [answer_token(a) for a in answers]
-    if (as_state or name in _JOURNAL_STATE_ROOTS
+    meant = getattr(mgr, "_journal_cmd_as", None)
+    if meant and name in ("undo", "history"):
+        # A yes typed at a prompt (`!undo`, the step before): the command
+        # it stood for, which a rerun can run without asking.
+        entry["cmd"] = list(meant)
+    held = getattr(mgr, "_journal_held", None)
+    if held and (name, sub) == ("match", "resume"):
+        # The commands the pause held, each as its holder: a rerun never
+        # pauses, so it runs them here.
+        entry["held"] = held
+    if (as_state or (name in _JOURNAL_STATE_ROOTS and (name, sub) not in (
+            ("history", "save"), ("history", "note"), ("history", "delete")))
             or (name, sub) in _JOURNAL_STATE_SUBS):
         entry["kind"] = "state"
         if effective_seed(post_m) != jrng[0]:
@@ -3065,6 +3102,13 @@ def _journal_systems(mgr: MatchManager, ctx: ReplyContext,
         now = chain_systems(mgr, m)
         if now == _journal_known_systems(m.journal):
             continue                # it already holds these (a replay)
+        handled = getattr(mgr, "_journal_handled", None)
+        rng = getattr(mgr, "_journal_rng", None)
+        # The dice before the settling ran on this match; a command with an
+        # entry of its own (a batch holding the edit) has them there.
+        rolled = ({"rng": [rng[1], rng[2], m.rng_position()]}
+                  if rng and rng[0] == mid
+                  and not (handled and mid in handled) else {})
         m.journal.add({"kind": "systems", "at": _now_iso(),
                        "by": COMMAND_USER.get() or "", "uid": ctx_user(ctx),
                        "ch": ctx.channel_key,
@@ -3074,7 +3118,7 @@ def _journal_systems(mgr: MatchManager, ctx: ReplyContext,
                        # the hash, and a replay runs it too.
                        "here": mgr.active_by_channel.get(ctx.channel_key)
                        == mid,
-                       "cmd": [name] + list(args),
+                       "cmd": [name] + list(args), **rolled,
                        "system_name": m.system_name,
                        "systems": now,
                        # The match after the edit (a var-name rule moved
@@ -3082,7 +3126,6 @@ def _journal_systems(mgr: MatchManager, ctx: ReplyContext,
                        # with it (J16).
                        "hash": state_hash(m.to_dict(include_history=False),
                                           m)})
-        handled = getattr(mgr, "_journal_handled", None)
         if handled is not None:
             handled.add(mid)
 
@@ -3101,6 +3144,9 @@ def _journal_before(mgr: MatchManager) -> None:
     """Before a typed command: every match with its journal on has one
     (started from its state now, before the command) and room in it."""
     mgr._journal_handled = set()
+    mgr._journal_rng = None
+    mgr._journal_cmd_as = None
+    mgr._journal_held = None
     for m in list(mgr.matches.values()):
         if m.journal is None:
             ensure_journal(mgr, m, "started")
@@ -6556,6 +6602,14 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                f"longer a host.")
                 continue
             await ctx.send(f"▶ `{cmd}` ({h['user_name']})")
+            ran = {"cmd": [h["name"]] + list(h["args"]),
+                   "by": h.get("user_name") or "", "uid": h.get("user"),
+                   "ch": h["channel_key"], "auth": _auth_record(run_ctx),
+                   "rng": [effective_seed(m), m.rng_position()]}
+            if ctx_role_ids(run_ctx):
+                ran["roles"] = list(ctx_role_ids(run_ctx))
+            mgr._journal_held = (getattr(mgr, "_journal_held", None)
+                                 or []) + [ran]
             utoken = COMMAND_USER.set(h.get("user_name") or "")
             try:
                 # Against THIS match, even if the holder's channel now
@@ -13257,6 +13311,19 @@ def _always_key(req: dict) -> str:
     return name
 
 
+def _journal_override(mgr: MatchManager, m: Match,
+                      override: Dict[str, str]) -> None:
+    """Journal access overrides `!approve <id> always` stored on `m`: a
+    stored state, with the overrides themselves for a rerun (its request
+    is long answered)."""
+    if m.journal is None:
+        return
+    n = m.journal.next_n
+    _journal_catch_up(mgr, m)
+    if m.journal.next_n > n:
+        m.journal.segments[-1]["entries"][-1]["override"] = dict(override)
+
+
 def _approve_always(mgr: MatchManager, mid: str, req: dict,
                     ctx: ReplyContext) -> str:
     """Store the per-player override `!approve <id> always` asks for (#399;
@@ -13275,8 +13342,7 @@ def _approve_always(mgr: MatchManager, mid: str, req: dict,
     full = f"@{user} {key}"
     m.access_overrides[full] = "all"
     m.access_limits.pop(full, None)
-    if m.journal is not None:
-        _journal_outside(mgr, set(), {m.id})
+    _journal_override(mgr, m, {full: "all"})
     q = f'"{key}"' if " " in key else key
     return (f"🔓 {req['user_name']} may now run `!{key}` here without "
             f"approval (`!host access clear {q} user={user}` takes it back).")
@@ -13562,8 +13628,10 @@ async def _match_replay(ctx: ReplyContext, args: List[str],
     skips: List[str] = []
     skips_token = _REPLAY_SKIPS.set(skips)
     try:
-        last_n = await _replay_entries(ctx, mgr, mid, segs, upto, checks,
-                                       verbose, out)
+        with _one_match_only(mgr, mid):
+            last_n = await _replay_entries(
+                ctx, mgr, mid, segs, upto, checks, verbose, out,
+                recorded=str(raw.get("match") or start.get("match") or ""))
     finally:
         _REPLAYING.reset(replaying)
         _REPLAY_SKIPS.reset(skips_token)
@@ -13613,12 +13681,156 @@ _RERUN_OTHER_MATCH = {("ent", "transfer"), ("ent", "copy"),
                       ("match", "rename")}
 
 
+# True while a rerun runs a match's journal again.
+_RERUNNING: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_rerunning", default=False)
+
+
+def _rerun_refusal(name: str, args: List[str]) -> Optional[Refusal]:
+    """Why a rerun leaves out `!name args` (a line of a journaled batch,
+    macro or `!run` file too), or None: it rebuilds one match on the
+    server as it is now, so a line that would write the systems, a
+    library, a file or the bot's settings, or remove another match, would
+    undo what was done there since. A line acting on another match runs,
+    and that match goes back as it was after the rerun (_one_match_only)."""
+    args = _canonical_sub(name, list(args))
+    sub = args[0].lower() if args else ""
+    why = None
+    if name in ("store", "server", "owner", "as") \
+            or name == "history" and sub == "export":
+        why = "it reaches past the match"
+    elif name == "match" and sub in ("remove", "restore", "rerun", "replay",
+                                     "journal"):
+        why = "it reaches past the match"
+    elif name not in ("run", "history") and _admin_required(name, args):
+        why = "the rerun uses the server's systems as they are now"
+    elif name == "template" and sub not in _DRY_TEMPLATE_OK \
+            or name == "prefab" and sub not in ("stamp", "list", "show",
+                                                "trash", "folders"):
+        why = f"the {name} library stays as it is now"
+    if why is None:
+        return None
+    return Refusal(f"❌ Left out by the rerun: `!{name}"
+                   f"{' ' + sub if sub else ''}` ({why}).")
+
+
+def _rerun_own_part(name: str, args: List[str]) -> List[str]:
+    """`args` without the words that carry a rename or a replace on to the
+    game system or the libraries (`!var rename a b system`, `!search x
+    replace=y server confirm`): a rerun does the match's part."""
+    if name == "var" and args and str(args[0]).lower() == "rename":
+        return list(args[:3]) + [a for a in args[3:]
+                                 if str(a).lower() != "system"]
+    if name == "search" and any(str(a).lower().startswith("replace=")
+                                for a in args[1:]):
+        return list(args[:1]) + [a for a in args[1:] if str(a).lower()
+                                 not in _SEARCH_SCOPE_WORDS]
+    return list(args)
+
+
+@contextlib.contextmanager
+def _one_match_only(mgr: MatchManager, mid: str,
+                    order: Optional[List[str]] = None):
+    """While match `mid` is rebuilt from a journal: every other match (and
+    each channel's active match) goes back as it was afterwards. A batch
+    whose lines switched matches, or a unit sent through transfer_entity,
+    would act on them a second time. `order`: the listing order the
+    matches keep."""
+    order = list(mgr.matches) if order is None else order
+    mine = mgr.matches.pop(mid, None)
+    snap = _snapshot_all_matches(mgr)
+    if mine is not None:
+        mgr.matches[mid] = mine
+    try:
+        yield
+    finally:
+        mine = mgr.matches.pop(mid, None)
+        _restore_all_matches(mgr, snap)
+        if mine is not None:
+            mgr.matches[mid] = mine
+        now = dict(mgr.matches)
+        mgr.matches.clear()
+        for k in [k for k in order if k in now] + [
+                k for k in now if k not in order]:
+            mgr.matches[k] = now[k]
+
+
 def _rerun_handover(mgr: MatchManager, before: Match, after: Match) -> None:
     """A match taking over another's id (a rerun, its undo): its undo
     snapshots number on from the one it replaces, so none takes a sequence
     whose file on disk is the other's (the journal's files follow the
     Journal object, storage._write_journal_files)."""
     after.history._seq = max(after.history._seq, before.history._seq)
+
+
+def _rerun_live(before: Match, after: Match) -> None:
+    """What belongs to the table and no command replays, carried onto the
+    match a rerun (or its undo) puts in place, as an undo carries it: the
+    pause and the commands it holds, the queued requests and their count
+    (a Discord button still showing for an old `r1` would answer whatever
+    request took the id next), the channels bound and their cameras (a
+    channel left on the match without its binding shows a fogged board in
+    full), each user's focus."""
+    after.paused = before.paused
+    after.held_commands = before.held_commands
+    after.pending_requests = before.pending_requests
+    after._request_seq = before._request_seq
+    after.bound_channels = copy.deepcopy(before.bound_channels)
+    after.channel_views = {
+        ck: {mn: copy.deepcopy(v) for mn, v in views.items()
+             if mn in after.maps}
+        for ck, views in before.channel_views.items()
+        if isinstance(views, dict)}
+    after.channel_maps = {ck: mn for ck, mn in before.channel_maps.items()
+                          if mn in after.maps}
+    after.unit_focus = dict(before.unit_focus)
+
+
+# What a match just made may hold that differs from another made the same
+# way (its identity, its dice), or that the rerun carries itself.
+_RERUN_START_FREE = frozenset({
+    "id", "name", "uid", "owner", "cohosts", "rng_seed", "rng_pos",
+    "bound_channels", "channel_views", "channel_maps", "unit_focus",
+    "paused", "rules", "system_name", "system_backup"})
+
+
+def _rerun_start_extras(start: Dict[str, Any], mid: str, w: int, h: int
+                        ) -> List[str]:
+    """What the match held when its journal began past what `!match new`
+    gives on the system recorded there: a clone, or a match made and set up
+    in one command. A rerun builds a new match, so all of it would be
+    lost."""
+    st = start.get("state") or {}
+    if len(st.get("maps") or {}) != 1:
+        return ["several maps"]
+    if st.get("entities"):
+        return ["units"]
+    chain = start.get("systems")
+    name = st.get("system_name")
+    if not isinstance(chain, dict) or name not in chain:
+        return []
+    tmp = MatchManager()
+    try:
+        for n, d in chain.items():
+            tmp.systems[n] = GameSystem.from_dict(copy.deepcopy(d))
+        tmp.create_match(mid, "x", w, h, system_name=name)
+        fresh = tmp.matches[mid].to_dict(include_history=False)
+    except VTTError:
+        return []
+    out = []
+    for k in st:
+        if k in _RERUN_START_FREE or k not in fresh:
+            if k not in _RERUN_START_FREE and st[k]:
+                out.append(k)
+            continue
+        if k == "maps":
+            a, b = next(iter(st[k].values())), next(iter(fresh[k].values()))
+            out += [part for part in a
+                    if not same_value(a[part], b.get(part))
+                    and (a[part] or b.get(part))]
+        elif not same_value(st[k], fresh[k]):
+            out.append(k)
+    return [x.replace("_", " ") for x in out]
 
 
 def _rerun_trash_dir(mgr: MatchManager, kind: str = "reruns"
@@ -13870,6 +14082,107 @@ def _rerun_var_name_changes(mgr: MatchManager, sysname: str,
     return out
 
 
+async def _rerun_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
+                         entries: List[Dict[str, Any]], refused: List[str],
+                         skipped: List[str]) -> int:
+    """Run the journal `entries` on the match a rerun rebuilds; the ones
+    that refuse now or that a rerun can't run go into `refused` and
+    `skipped`. How many ran."""
+    ran = 0
+    for e in entries:
+        n = e.get("n")
+        kind = e.get("kind")
+        nm = mgr.matches.get(mid)
+        if nm is None:
+            skipped.append(f"#{n} and after (the match was deleted)")
+            break
+        toks = [str(t) for t in e.get("cmd") or []]
+        if kind in ("systems", "template"):
+            continue
+        if kind == "state" and (not toks or toks[0].startswith("(")):
+            skipped.append(f"#{n} (stored state, no command)")
+            continue
+        if not toks:
+            continue
+        key = (toks[0].lower(), toks[1].lower() if len(toks) > 1 else "")
+        if key[0] == "match" and key[1] in ("rerun", "replay"):
+            continue
+        if key in _RERUN_OTHER_MATCH:
+            skipped.append(f"#{n} `!{' '.join(toks)}`"[:80]
+                           + " (needs another match)")
+            continue
+        if isinstance(e.get("override"), dict):
+            # `!approve <id> always`: its request is long answered.
+            nm.access_overrides.update(e["override"])
+            mgr._journal_label = toks
+            mgr._journal_by = str(e.get("by") or "")
+            _journal_override(mgr, nm, e["override"])
+            ran += 1
+            continue
+        # A resume runs the commands its pause held, each as its holder.
+        for one in (e["held"] if isinstance(e.get("held"), list)
+                    else [e]):
+            nm = mgr.matches.get(mid)
+            toks = [str(t) for t in one.get("cmd") or []]
+            if nm is None or not toks:
+                break
+            if (toks[0].lower(), toks[1].lower() if len(toks) > 1
+                    else "") in _RERUN_OTHER_MATCH:
+                skipped.append(f"#{n} `!{' '.join(toks)}`"[:80]
+                               + " (needs another match)")
+                continue
+            bad = await _rerun_one(ctx, mgr, mid, nm, one, toks)
+            ran += 1
+            if bad is not None:
+                refused.append(f"#{n} `!{' '.join(toks)}`"[:90] + " → "
+                               + bad.strip().splitlines()[0][:150])
+        await asyncio.sleep(0)
+    return ran
+
+
+async def _rerun_one(ctx: ReplyContext, mgr: MatchManager, mid: str,
+                     nm: Match, e: Dict[str, Any],
+                     toks: List[str]) -> Optional[str]:
+    """Run one journaled command on the match a rerun rebuilds, as its
+    author in its channel, with the dice as they stood. The first refusal
+    or crash line it answered, else None."""
+    rng = e.get("rng")
+    if isinstance(rng, list) and len(rng) >= 2:
+        _replay_rng(nm, rng[:2])
+    nm.paused = None
+    rctx = _ReplayCtx(ctx, str(e.get("ch") or ctx.channel_key),
+                      e.get("uid"), str(e.get("by") or ""))
+    rctx.me_user = e.get("me")
+    auth = e.get("auth")
+    auth = auth if isinstance(auth, list) and len(auth) in (2, 3) \
+        else [False, False]
+    rctx.is_admin = bool(auth[0]) and ctx_is_admin(ctx)
+    rctx.is_bot_owner = bool(auth[1]) and ctx_is_bot_owner(ctx)
+    rctx.capabilities = [
+        c for c in (auth[2] if len(auth) == 3
+                    and isinstance(auth[2], list) else [])
+        if isinstance(c, str) and ctx_can(ctx, c)]
+    roles = e.get("roles")
+    rctx.role_ids = tuple(str(r) for r in roles) \
+        if isinstance(roles, list) else ()
+    cache_token = PARTIAL_CACHE.set({})
+    ab_token = APPROVED_BY.set(
+        str(e["approved_by"]) if e.get("approved_by") else None)
+    # An approved menu's pick (L130) ran unasked as its picker.
+    ma_token = MENU_APPROVAL.set(
+        {"name": toks[0], "args": list(toks[1:])}
+        if e.get("approved_by") else None)
+    try:
+        with _channel_pointed_at(mgr, rctx.channel_key, mid):
+            await registry.run(toks[0], toks[1:], rctx, mgr)
+    finally:
+        MENU_APPROVAL.reset(ma_token)
+        APPROVED_BY.reset(ab_token)
+        PARTIAL_CACHE.reset(cache_token)
+    return next((r for r in rctx.replies
+                 if is_refusal(r) or r.lstrip().startswith("💥")), None)
+
+
 async def _match_rerun(ctx: ReplyContext, args: List[str],
                        mgr: MatchManager):
     """`!match rerun [<id>]` / `!match rerun undo [<id>]` (W19)."""
@@ -13913,22 +14226,26 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
               "needs every command from the start.")
     st = start.get("state") or {}
     smaps = st.get("maps") or {}
-    if len(smaps) != 1 or st.get("entities"):
-        raise VTTError(f"`{mid}` began as a copy of another match (it held "
-                       f"units or several maps when its journal started), "
-                       f"so a rerun can't rebuild it from its system alone.")
-    sysname = st.get("system_name") or m.system_name
-    if sysname not in mgr.systems:
-        raise VTTError(f"`{mid}` was made on system `{sysname}`, which this "
-                       f"server no longer has.")
-    mp0 = next(iter(smaps.values()))
+    mp0 = next(iter(smaps.values()), {})
     try:
         w, h = int(mp0.get("width") or mp0.get("grid_width")), \
             int(mp0.get("height") or mp0.get("grid_height"))
     except (TypeError, ValueError):
-        w, h = m.get_map().grid_width, m.get_map().grid_height
+        mp0 = next(iter(m.maps.values()))
+        w, h = mp0.grid_width, mp0.grid_height
+    extras = _rerun_start_extras(start, mid, w, h)
+    if extras:
+        raise VTTError(f"`{mid}` already held {', '.join(extras[:6])} when "
+                       f"its journal started (a copy of another match, or "
+                       f"one made and set up in a single command), so a "
+                       f"rerun can't rebuild it from its system alone.")
+    sysname = st.get("system_name") or m.system_name
+    if sysname not in mgr.systems:
+        raise VTTError(f"`{mid}` was made on system `{sysname}`, which this "
+                       f"server no longer has.")
     renamed = _rerun_var_name_changes(mgr, sysname, start.get("systems"))
     # The old match steps aside while the new one runs under its id.
+    order = list(mgr.matches)
     old = mgr.matches.pop(mid)
     refused: List[str] = []
     skipped: List[str] = []
@@ -13946,69 +14263,13 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
         handled = getattr(mgr, "_journal_handled", None)
         if handled is not None:
             handled.add(mid)
-        for e in entries:
-            n = e.get("n")
-            kind = e.get("kind")
-            nm = mgr.matches.get(mid)
-            if nm is None:
-                skipped.append(f"#{n} and after (the match was deleted)")
-                break
-            toks = [str(t) for t in e.get("cmd") or []]
-            if kind in ("systems", "template"):
-                continue
-            if kind == "state" and (not toks or toks[0].startswith("(")):
-                skipped.append(f"#{n} (stored state, no command)")
-                continue
-            if not toks:
-                continue
-            key = (toks[0].lower(), toks[1].lower() if len(toks) > 1 else "")
-            if key[0] == "match" and key[1] in ("rerun", "replay"):
-                continue
-            if key in _RERUN_OTHER_MATCH:
-                skipped.append(f"#{n} `!{' '.join(toks)}`"[:80]
-                               + " (needs another match)")
-                continue
-            rng = e.get("rng")
-            if isinstance(rng, list) and len(rng) >= 2:
-                _replay_rng(nm, rng[:2])
-            nm.paused = None
-            rctx = _ReplayCtx(ctx, str(e.get("ch") or ctx.channel_key),
-                              e.get("uid"), str(e.get("by") or ""))
-            rctx.me_user = e.get("me")
-            auth = e.get("auth")
-            auth = auth if isinstance(auth, list) and len(auth) in (2, 3) \
-                else [False, False]
-            rctx.is_admin = bool(auth[0]) and ctx_is_admin(ctx)
-            rctx.is_bot_owner = bool(auth[1]) and ctx_is_bot_owner(ctx)
-            rctx.capabilities = [
-                c for c in (auth[2] if len(auth) == 3
-                            and isinstance(auth[2], list) else [])
-                if isinstance(c, str) and ctx_can(ctx, c)]
-            roles = e.get("roles")
-            rctx.role_ids = tuple(str(r) for r in roles) \
-                if isinstance(roles, list) else ()
-            cache_token = PARTIAL_CACHE.set({})
-            ab_token = APPROVED_BY.set(
-                str(e["approved_by"]) if e.get("approved_by") else None)
-            # An approved menu's pick (L130) ran unasked as its picker.
-            ma_token = MENU_APPROVAL.set(
-                {"name": toks[0], "args": list(toks[1:])}
-                if e.get("approved_by") else None)
-            try:
-                with _channel_pointed_at(mgr, rctx.channel_key, mid):
-                    await registry.run(toks[0], toks[1:], rctx, mgr)
-            finally:
-                MENU_APPROVAL.reset(ma_token)
-                APPROVED_BY.reset(ab_token)
-                PARTIAL_CACHE.reset(cache_token)
-            ran += 1
-            bad = next((r for r in rctx.replies
-                        if is_refusal(r) or r.lstrip().startswith("💥")),
-                       None)
-            if bad is not None:
-                refused.append(f"#{n} `!{' '.join(toks)}`"[:90] + " → "
-                               + bad.strip().splitlines()[0][:150])
-            await asyncio.sleep(0)
+        token = _RERUNNING.set(True)
+        try:
+            with _one_match_only(mgr, mid, order):
+                ran = await _rerun_entries(ctx, mgr, mid, entries,
+                                           refused, skipped)
+        finally:
+            _RERUNNING.reset(token)
     except Exception:
         # The rebuild failed as a whole: the old match stays as it was.
         mgr.matches[mid] = old
@@ -14022,6 +14283,7 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
         # Without the copy `!match rerun undo` has nothing to put back.
         mgr.matches[mid] = old
         raise
+    _rerun_live(old, mgr.matches[mid])
     _RERUN_FRESH.set(id(mgr.matches[mid]))
     audit_note(f"!match rerun {mid}: rebuilt from system `{sysname}` "
                     f"and its journal ({ran} command(s))")
@@ -14093,12 +14355,16 @@ async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
         old.journal = j
     if m is not None:
         _rerun_handover(mgr, m, old)
+        _rerun_live(m, old)
     mgr.matches[mid] = old
     mgr.apply_system_rules(old)
     _journal_returned(mgr, ctx, old, ["match", "rerun", "undo", mid])
     handled = getattr(mgr, "_journal_handled", None)
     if handled is not None:
         handled.add(mid)
+    done = _JOURNALED_IN.get()
+    if done is not None:
+        done.add(mid)       # recorded: no entry of the command beside it
     if path is not None:
         try:
             os.remove(path)
@@ -14114,7 +14380,8 @@ async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
 async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                           segs: List[Dict[str, Any]], upto: Optional[int],
                           checks: Dict[Any, Any], verbose: bool,
-                          out: List[str]) -> Dict[str, Any]:
+                          out: List[str], recorded: str = ""
+                          ) -> Dict[str, Any]:
     """Run a journal's entries on match `mid` (see _match_replay)."""
     ran = 0
     first_off: Optional[str] = None
@@ -14143,6 +14410,10 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                 toks = [str(t) for t in e.get("cmd") or []]
                 if not toks:
                     continue
+                if recorded and recorded != mid and toks[0].lower() == "match":
+                    # Replayed `as=<new id>`: the recording's own `!match
+                    # use g` means the match under its new id.
+                    toks = [mid if t == recorded else t for t in toks]
                 rctx = _ReplayCtx(ctx, str(e.get("ch") or ctx.channel_key),
                                   e.get("uid"), str(e.get("by") or ""))
                 rctx.me_user = e.get("me")
@@ -14215,6 +14486,9 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                            if int(m.rules.get(
                                "autosave_command_retention_turns", 10)) != 0
                            else None)
+                # The dice as the edit met them (a refused command or a read
+                # before it rolled some): its settling may roll.
+                _replay_rng(m, e.get("rng"))
                 for sn, d in (e.get("systems") or {}).items():
                     mgr.systems[sn] = GameSystem.from_dict(copy.deepcopy(d))
                 if e.get("system_name") in mgr.systems:
@@ -28033,6 +28307,9 @@ async def _offer_further(ctx, m: Match, kind: str, n: int,
     if prompt is not None:
         ans = await prompt(question, ["yes", "no"], None, None)
         if str(ans or "").strip().lower() in ("yes", "y"):
+            ws = CURRENT_WORKSPACE.get()
+            if ws is not None:
+                ws._journal_cmd_as = ["undo"] + args
             return n + 1
         await ctx.send("Left as it is.")
         return None
@@ -28660,6 +28937,7 @@ async def undo_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if prompt is not None:
             ans = await prompt(question, ["yes", "no"], None, None)
             if str(ans or "").strip().lower() in ("yes", "y"):
+                mgr._journal_cmd_as = ["undo", "command", "1", "confirm"]
                 return await history_cmd(
                     ctx, ["undo", "command", "1", "confirm"], mgr)
             return await ctx.send("Left as it is.")
@@ -37907,8 +38185,10 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
 _DRY_REFUSED_ROOTS = frozenset({
     "undo", "history", "store", "run", "dry", "again", "server", "owner",
     "as", "approve", "deny", "cancel"})
-_DRY_TEMPLATE_READS = frozenset({"spawn", "list", "show", "diff", "refs",
-                                 "trash", "usedby"})
+# The `!template` forms that change only the match, and its reads.
+_DRY_TEMPLATE_OK = frozenset({"spawn", "give", "resync", "detach", "list",
+                              "show", "diff", "refs", "trash", "usedby",
+                              "folders"})
 
 
 def _dry_reaches_out(name: str, args: List[str]) -> Optional[str]:
@@ -37950,9 +38230,10 @@ def _dry_refusal(name: str, args: List[str],
     if name in _DRY_REFUSED_ROOTS or _admin_required(name, args):
         why = ("its effect lives outside the match, which a rollback "
                "can't undo")
-    elif name == "template" and sub not in _DRY_TEMPLATE_READS:
+    elif name == "template" and sub not in _DRY_TEMPLATE_OK:
         why = "the template library is written straight to disk"
-    elif name == "prefab" and sub not in ("stamp", "list", "show", "trash"):
+    elif name == "prefab" and sub not in ("stamp", "list", "show", "trash",
+                                          "folders"):
         why = "the prefab library is written straight to disk"
     elif name == "match" and sub in ("remove", "pause", "resume", "rng"):
         why = "a rollback can't put that back as it was"
@@ -37974,8 +38255,8 @@ def _dry_refusal(name: str, args: List[str],
         "position too, so a seeded match rolls the same afterwards). Works "
         "with any match command, `!action`, `!macro run`, `!batch` and "
         "`!foreach` included. Refused, also inside a batch or macro it runs: "
-        "server-wide edits, files, the template library (spawn and reads "
-        "are fine), undo / history, approvals, `!match remove/pause/resume`. "
+        "server-wide edits, files, the template library (spawn, give, "
+        "resync, detach and reads are fine), undo / history, approvals, `!match remove/pause/resume`. "
         "Hosts only."),
 )
 async def dry_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):

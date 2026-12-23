@@ -1766,12 +1766,14 @@ async def _cancelled(env: _Env, seq: int, act: Any,
         if pay == "pay":
             env.out.extend(start_cooldown(m, act, ex["eff_actor"],
                                           ex.get("mount") or None))
-    m.fire_action_failed(
+    from action import fire_action_hook
+    env.out.extend(fire_action_hook(
+        m.fire_action_failed,
         action_tags=act.tags, actor_id=ex["eff_actor"],
         action_name=act.name, action_path=act.full_path,
         target=target_from_json(ex["target_type"], jcopy(ex.get("target"))),
         args=dict(ex.get("args") or {}), fail_reason="cancelled",
-        fail_message=why)
+        fail_message=why))
     m.log_event("action_failed", actor=ex["eff_actor"],
                 actor_name=m._entity_name(ex["eff_actor"]),
                 action=act.name, action_path=act.full_path,

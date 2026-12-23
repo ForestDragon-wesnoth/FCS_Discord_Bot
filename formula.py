@@ -392,6 +392,7 @@ import math
 import itertools
 import json
 import re
+import sys
 import contextvars
 import contextlib
 from dataclasses import dataclass
@@ -412,6 +413,14 @@ from logic import HOOK_SPENT, run_in_hook_chain
 # so 10,000 collects every few evaluations.
 if 0 < gc.get_threshold()[0] < 10000:
     gc.set_threshold(10000, *gc.get_threshold()[1:])
+
+# One nested hook takes 11 to 17 Python frames (the write, the passive, its
+# formula, a `!func` it calls). At Python's default of 1000 a chain ended
+# after some 58 hooks, short of the recursion rules' own defaults (64), and
+# sooner inside a replay or a batch. 3000 leaves the rules in charge; a 1 MB
+# C stack holds several times that.
+if sys.getrecursionlimit() < 3000:
+    sys.setrecursionlimit(3000)
 
 
 class FormulaError(VTTError):
@@ -16914,10 +16923,18 @@ class FormulaEngine:
         is an action's (a body, a half, a damage step): a use_action it
         makes is judged as the action's (#308), one from a passive or a
         hook the action set off as theirs."""
+        from action import ActionEngineFault
         token = ACTION_PROGRAM.set(action_mode)
         try:
             return self._eval_program_impl(src, ctx, action_mode=action_mode,
                                            **kw)
+        except ActionEngineFault as ef:
+            # action_recursion_limit: up to the action whose program this
+            # is; a passive, hook or `!eval` that asked for one action too
+            # many fails as a formula does.
+            if action_mode:
+                raise
+            raise FormulaError(ef.message)
         finally:
             ACTION_PROGRAM.reset(token)
 
@@ -17109,7 +17126,7 @@ def resolve_arg_token(token: str, match, self_id: Optional[str] = None) -> str:
     text in its place (#651); a piece giving text with spaces there is
     refused, naming the word. An argument holding whitespace (a quoted
     body, a sentence) is evaluated only when it is one `$()` whole, so a
-    stored formula or text keeps its `$()` as typed (L129). `\$(` is an
+    stored formula or text keeps its `$()` as typed (L129). `\\$(` is an
     escaped `$(`: kept, without the backslash. Otherwise return `token`
     unchanged.
     """

@@ -64458,3 +64458,238 @@ Expected (HARNESS-ALLOWS-ERRORS): words past the end of `!turn grant <id> [n]` a
 `|` in the usage took one word each, so the grant ran); an option may stand
 before the subcommand or flag it goes with; Tab offers only the words the
 command takes at that place.
+
+SCENARIO 1609 — A journal replay rolls a system edit's settling as the edit did (the dice were rolled between the entries)
+--------------------------------------------------------------------------------
+!store save blank1609
+!match new jr JR 8 6
+!match use jr
+!match rng set seedy 0
+!ent add a Ann 10 2 2 5
+!watch add storm "rule_get('fog_memory_mode') == 'terrain'" "match_var_set('r', roll('1d1000'))"
+!roll 3d6
+!roll 2d6
+!system set default fog_memory_mode terrain
+!assert "match_var_get('r') == 678"
+!ent hp a -1
+!match journal export jr1609.json
+!store load blank1609
+!match replay jr1609.json
+?? The state matched the recording after every command.
+!assert "match_var_get('r') == 678"
+!system set default fog_memory_mode full
+
+Expected:
+`!roll` changes nothing on the match, so it leaves no journal entry, but it
+moves the dice. The system edit then fires the watcher, which rolls. The
+edit's `systems` entry carries where the dice stood, so the replay rolls the
+same number (it rolled from where the last entry left them before, and the
+rest of the replay stopped matching).
+
+SCENARIO 1610 — `!match rerun` rebuilds its own match only: other matches, templates and systems stay as they are now
+--------------------------------------------------------------------------------
+!match new town Town 6 6
+!match new rr RR 8 8
+!match use rr
+!ent add a Ann 10 1 1 5
+!batch match remove town confirm ; ent hp a -1
+!batch template save a ann_t ; ent hp a -1
+!batch match new side Side 6 6 ; match use side ; ent add b Bob 5 2 2 ; match use rr ; ent hp a -1
+!template delete ann_t confirm
+!match new town Town2 6 6
+!match rerun
+?? Left out by the rerun: `!match remove` (it reaches past the match)
+?? Left out by the rerun: `!template save` (the template library stays as it is now)
+!assert "entity[a].hp == 7"
+!match list
+?? **Town2** — `town`
+!template list
+?! ann_t
+!match use side
+!assert "exists('b') and not exists('b2') and not exists('a')"
+!match use rr
+!tile set 3 3 lava 1
+!match clone rr2
+!match use rr2
+!ent remove a
+!match clone rr3
+!match use rr3
+!match rerun
+?? already held
+
+Expected:
+A rerun runs whole journaled batches again. Their lines used to act on the
+server as it stands: `!match remove town` deleted the new match under that
+name, `!template save` brought the deleted template back, and a line run on
+another match ran there a second time. Lines that write a library, the
+systems or a file, or remove a match, are left out and named; every other
+match goes back as it was. A clone is refused whatever it held when its
+journal began (one with tiles and no units came back empty).
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1611 — `!match rerun` keeps manual saves, held commands, queued requests, the pause and the bindings
+--------------------------------------------------------------------------------
+!system set default pause_affects_hosts true
+!match new rk RK 8 8
+!match use rk
+!as channel reds
+!match use rk
+!match bind pov=red
+!as channel CLI
+!ent add a Ann 20 1 1 5 team=red
+!history save early
+!ent hp a -3
+!history restore early confirm
+!match pause
+!ent hp a -4
+?? held
+!match resume
+?? Damaged `a` by 4.
+!as player bob
+!ent hp a -5
+!as host
+!approve r1 always
+!as player bob
+!ent add c Cat 5 3 3
+!as host
+!system set default pause_affects_hosts false
+!match pause tea
+!match rerun
+?? none refused
+!assert "entity[a].hp == 11"
+!pending
+?? `r2`
+!match info
+?? is paused by cli: tea
+!match channels
+?? reds
+!match resume
+!as player bob
+!ent hp a -1
+?? Damaged `a` by 1.
+!as host
+!match rerun undo
+!assert "entity[a].hp == 11"
+!pending
+?? `r2`
+
+Expected:
+`!history save` changes nothing on the match, so it left no journal entry and
+a rerun refused the restore after it; it is journaled now. A resume runs the
+commands its pause held as their holders again. `!approve r1 always` brings
+its override back. The pause, the queued requests with their numbering and
+the bound channels are the table's: they carry over, as an undo carries them.
+
+SCENARIO 1612 — A replay under another id: the recording's own `!match use` means the new match, and the action log holds plain names
+--------------------------------------------------------------------------------
+!match new tt TT 12 12
+!match use tt
+!match bind label=main
+!match use tt
+!ent add knight Knight 40 2 2 10 team=blue
+!ent add orc Orc 30 6 6 5 team=red
+!ent add goblin Goblin 20 8 8 4 team=blue
+!ent set_var orc actions.attack.target entity
+!ent set_var orc actions.attack.body "deal_damage(target, 3)"
+!status def taunt
+!status must_target_source taunt all
+!status apply orc taunt 1 3 source=knight
+!action orc attack goblin
+!log 1
+?? makes it target Knight
+!match journal export tt1612.json
+!match replay tt1612.json as=tt2
+?? The state matched the recording after every command.
+!match use tt
+!assert "entity[goblin].hp == 20"
+
+Expected:
+Replayed with `as=tt2`, `!match use tt` in the recording points at `tt2` (it
+used to bind the live `tt` again). The refused attack's log entry held the
+knight's name as an invisible marker carrying the match id, which made every
+replay under another id stop matching.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1613 — Action hooks' passives print their lines, and actions they start count toward action_recursion_limit
+--------------------------------------------------------------------------------
+!match new ah AH 8 8
+!match use ah
+!ent add hero Hero 60 2 2 5 team=red
+!ent add ogre Ogre 60 3 2 4 team=blue
+!ent set_var hero actions.hit.target entity
+!ent set_var hero actions.hit.body "deal_damage(target, 1)"
+!ent set_var ogre actions.hit.target entity
+!ent set_var ogre actions.hit.body "deal_damage(target, 1)"
+!passive add hero note on_action_used "entity[self].used = 1"
+!action hero hit ogre
+?? passive `hero.note` fired on `hero` (on_action_used)
+!passive remove hero note
+!passive add hero bad on_action_used "entity[self].nothing + 1"
+!action hero hit ogre
+?? (on_action_used) FAILED
+!passive remove hero bad
+!passive add ogre counter on_action_used_on_target "use_action(self, 'hit', actor)"
+!action hero hit ogre
+?? passive `ogre.counter` fired on `ogre` (on_action_used_on_target)
+!assert "entity[hero].hp == 59"
+!passive add hero counter on_action_used_on_target "use_action(self, 'hit', actor)"
+!ent hp hero 60
+!ent hp ogre 60
+!action hero hit ogre
+?? action recursion limit reached (8)
+?! 💥
+!assert "entity[hero].hp == 56 and entity[ogre].hp == 56"
+!system set default action_recursion_limit 3
+!ent hp hero 60
+!ent hp ogre 60
+!action hero hit ogre
+!assert "entity[hero].hp == 59 and entity[ogre].hp == 58"
+
+Expected:
+The lines of on_action_used, on_action_used_on_target and on_action_failed
+passives were dropped, their errors too. Two units countering each other's
+counters went on to Python's stack limit, some fifty exchanges, and stopped
+with nothing said; each counter now counts as a nested action.
+
+SCENARIO 1614 — A hook chain reaches var_hook_recursion_limit when its passive calls a function
+--------------------------------------------------------------------------------
+!match new hf HF 8 8
+!match use hf
+!func def bump u "entity[u].k = entity[u].k + 1"
+!ent add b Bob 10 4 4 5
+!passive add b loop on_var_changed "if changed_key == 'k':\n    bump(self)"
+!ent set_var b k 1
+!ent set_var b k 2
+?? var-hook recursion limit (64) reached
+!assert "entity[b].k == 66"
+!system set default var_hook_recursion_limit 120
+!ent set_var b k 2
+?? var-hook recursion limit (120) reached
+!assert "entity[b].k == 122"
+
+Expected:
+Python's own stack (1000 frames) ended this chain after 58 hooks, before the
+rule's default. The bot now asks Python for 3000.
+
+SCENARIO 1615 — `!dry` runs the template forms that only change the match
+--------------------------------------------------------------------------------
+!match new dt DT 8 8
+!match use dt
+!template import axe1615 {"kind": "partial", "data": {"damage": 6}}
+!ent add orc Orc 10 2 2
+!dry !template give axe1615 orc gear.axe
+?? damage
+!assert "not var_has('orc', 'gear')"
+!template give axe1615 orc gear.axe
+!template set axe1615 data.damage 9
+!dry !template resync orc
+!assert "entity[orc].gear.axe.damage == 6"
+!dry !template detach orc gear.axe
+!assert "template_of('orc', 'gear.axe') == 'axe1615'"
+!dry !template save orc orc1615
+?? the template library is written straight to disk
+
+Expected:
+A give, a resync and a detach change units only, so a dry run shows them and
+puts the match back; it refused them as library writes.
+HARNESS-ALLOWS-ERRORS

@@ -218,6 +218,12 @@ REACT_ORIGIN: "contextvars.ContextVar[Optional[Tuple[int, bool]]]" = \
 # reaction's half runs as its own action, so it names the reacting unit.
 ACTION_ORIGIN: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = \
     contextvars.ContextVar("vtt_action_origin", default=None)
+# How many action hooks (on_action_used, on_action_used_on_target,
+# on_action_failed) are running inside one another. An action their passives
+# start counts toward action_recursion_limit like one its body starts: a
+# passive answering its own action went on to Python's stack limit.
+ACTION_HOOK_DEPTH: "contextvars.ContextVar[int]" = \
+    contextvars.ContextVar("vtt_action_hook_depth", default=0)
 # Set while a typed `!action` (or `!ent action`) runs (#308): the action
 # and the actions its programs start with use_action are judged by
 # actions_need_own_turn / own_turn; passives, hooks, watchers, `!eval` and
@@ -373,6 +379,17 @@ async def _obtain_answer(ctx: Any, nc: "ChoiceNeeded") -> Any:
             if nc.lo <= n <= nc.hi:
                 return n
         # invalid -> loop and ask again
+
+
+def fire_action_hook(fire: Callable[..., List[str]], **bindings: Any
+                     ) -> List[str]:
+    """Fire one of the action hooks (Match.fire_action_used, ...) and
+    return its passives' lines."""
+    token = ACTION_HOOK_DEPTH.set(ACTION_HOOK_DEPTH.get() + 1)
+    try:
+        return fire(**bindings)
+    finally:
+        ACTION_HOOK_DEPTH.reset(token)
 
 
 class ActionEngineFault(Exception):
@@ -3075,10 +3092,11 @@ async def _run_action_impl(
     # swallow it by ignoring the False return — the exception
     # propagates up the whole chain so EVERY level rolls back.
     limit = int(match.rules.get("action_recursion_limit", 8))
-    if match._action_depth >= limit:
+    depth_now = match._action_depth + ACTION_HOOK_DEPTH.get()
+    if depth_now >= limit:
         raise ActionEngineFault(
             f"action recursion limit reached ({limit}). The action "
-            f"`{action.name}` would be call #{match._action_depth + 1} "
+            f"`{action.name}` would be call #{depth_now + 1} "
             f"in a chain — break the cycle or raise "
             f"`action_recursion_limit`."
         )
@@ -3365,7 +3383,8 @@ async def _run_action_impl(
             # choice cancelled (`answer=cancel`, a prompt's cancel) ends
             # the same way (user call).
             return False, (af.reason, af.message)
-        match.fire_action_failed(
+        match.surface_log(fire_action_hook(
+            match.fire_action_failed,
             action_tags=action.tags,
             actor_id=actor_id,
             action_name=action.name,
@@ -3373,8 +3392,7 @@ async def _run_action_impl(
             target=target,
             args=dict(args),
             fail_reason=af.reason,
-            fail_message=af.message,
-        )
+            fail_message=af.message))
         match.log_event(
             "action_failed", actor=actor_id,
             actor_name=match._entity_name(actor_id),
@@ -3761,14 +3779,14 @@ async def _run_action_impl(
     if not (actor_gone_stop and actor_id not in match.entities):
         # A unit gone from the match fires no hooks of its own (L61, ghost
         # firing).
-        match.fire_action_used(
+        match.surface_log(fire_action_hook(
+            match.fire_action_used,
             action_tags=action.tags,
             actor_id=actor_id,
             action_name=action.name,
             action_path=action.full_path,
             target=target,
-            args=dict(args),
-        )
+            args=dict(args)))
     match.log_event(
         "action_used", actor=actor_id,
         actor_name=match._entity_name(actor_id),
@@ -3790,14 +3808,14 @@ async def _run_action_impl(
     elif action.target_type == "entity_list" and isinstance(target, list):
         target_eids = [t for t in target if isinstance(t, str) and t in match.entities]
     for tid in target_eids:
-        match.fire_action_used_on_target(
+        match.surface_log(fire_action_hook(
+            match.fire_action_used_on_target,
             action_tags=action.tags,
             target_id=tid,
             actor_id=actor_id,
             action_name=action.name,
             action_path=action.full_path,
-            args=dict(args),
-        )
+            args=dict(args)))
     # Flush buffered command output through the real (awaitable) reply
     # context. Only the TOP-LEVEL action flushes — nested sub-actions
     # accumulated into the same shared buffer. This runs in async land

@@ -266,6 +266,7 @@ class GuiApp:
         self._search_entry.bind("<Control-r>", self._search_older)
         self._search_entry.bind("<Control-R>", self._search_older)
         self._search_entry.bind("<Return>", self._search_accept)
+        self._search_entry.bind("<KP_Enter>", self._search_accept)
         self._search_entry.bind("<Escape>", self._search_cancel)
         # Clicking away takes the match shown, as Enter does.
         self._search_entry.bind("<FocusOut>", self._search_leave)

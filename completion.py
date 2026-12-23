@@ -1071,7 +1071,7 @@ _FORMULA_IDENT = re.compile(r"[A-Za-z_]\w*$")
 
 def _open_quote(body: str) -> Optional[int]:
     """The index just past the quote `body` leaves open (shlex's posix
-    rules: `\` escapes outside single quotes), or None when none is."""
+    rules: `\\` escapes outside single quotes), or None when none is."""
     quote, i, start = None, 0, None
     while i < len(body):
         c = body[i]
