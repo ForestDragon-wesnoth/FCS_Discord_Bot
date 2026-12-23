@@ -1277,6 +1277,29 @@ a formula compiles, so a body stored in a unit's data without it runs too
 for a text that is no formula), which `body_text_map` maps for the formula
 index (1639).
 
+**Formulas kept in data** (#656, user design, 1647-1651): texts under a
+container's `formulas` key (`logic.FORMULAS_KEY`), the shape `actions` and
+`passives` have; a text anywhere else never runs. `eval_at(owner, path,
+default=, **args)` runs one: `eval_at('hero', 'equipped.sword.to_hit',
+target='gob')` leaves `formulas` out of the path; `owner` is a unit, a
+store (`zone:` / `team:` / `map:` / `match`) or `source` / `this_action` in
+an action (`eval_at(source, 'to_hit')`), `'status:burn.x'` a status the
+unit holds (through its definition and level entries); corpses are out. An
+entry is a text, taking any named argument, or `{"params": "target,
+bonus=0", "body": "..."}` (`logic.stored_formula`). Inside it `self` is
+the unit (the caller's for a store or a source), `source` the container
+(`action.sub_source`, `StoreSourceProxy`). It runs as a `!func` call does
+(`_run_body`, shared: `return`, "(in <label>, line n)", the recursion
+limit, a step of formula_loop_limit), compiled once per text and argument
+names (`_STORED_CODE`). It may write where its caller may (an action, a
+passive, a hook) and is refused in `$()`; under a read (a condition, a
+list note) its writes are refused, through its proxies too
+(`_ReadOnlyAttrs`). Only a host writes under a `formulas` var, as under
+`actions`: the check reads the path, a whole JSON value's keys
+(`_dict_keys`) and the destination of `!ent var_move|var_copy`.
+Descriptions leave the key out; formula_text_visibility hides its texts;
+a text that can't compile gets a data warning.
+
 **Runtime guards** (all restored in `finally`): `_var_event_depth` (var-hook
 recursion), `_event_depth` / `_event_stack` (the event bus), `_action_depth`
 (also suspends per-command snapshots), `_death_processing` (with
@@ -1402,6 +1425,10 @@ Every class below shipped at least once and was fixed in an audit pass
   objects; `isinstance(s.settings.get(k), dict)` is never true, so a rename
   that followed default vars that way did nothing (pass 64). Read
   `mgr.system_value`, or `.value` of the system's own rule.
+- **A `__` key another subsystem uses.** A template's layers were first
+  stored under `__layers`, the key a layered status keeps its own in, and a
+  transform dropped every status's layers. Search the code for a key before
+  giving it a meaning (`STATUS_LAYERS_KEY`, `TEMPLATE_LAYERS`).
 - **Function-local imports shadow module names.** `from formula import
   FormulaError` deep inside a handler makes `FormulaError` local to the
   WHOLE function, so an earlier `except FormulaError` raised
@@ -1525,6 +1552,13 @@ descriptions (pass numbers point at `docs/audit_history.md`):
 - **Grant property** (60): random applications, countdowns, zone entries and
   exits and grant edits in every stack mode; after leaving, the status
   equals the one of a unit the zone never touched.
+- **Layer properties** (#673): random partials and layers with change
+  words; random adds, takes, writes, deletes, library edits and resyncs on a
+  container. A resync with an unchanged library changes nothing, a save
+  materializes to the same values, a layer added and taken off leaves the
+  values as they were, a refusal changes nothing, and a forced rename or
+  delete, or a `!var rename templates=yes`, leaves every template making
+  what it made.
 - **Library rewrite property** (60): random nested templates before and
   after a `templates=yes` rename; each expands to what it did, with the name
   or path moved.
@@ -2109,7 +2143,8 @@ hardcodes**.
   writes): give (removed + applied even for the same template), spawn
   (template spawns, summon_template), summon, clone, copy (var_copy,
   `!ent copy`), move (var_move: applied at the destination, removed at
-  the source), stamp, write (removed_by replace), delete, resync (both,
+  the source), stamp, add and take (a layer, §7.18), write (removed_by
+  replace), delete, resync (both,
   for every marker; its own writes quiet), transform / replace / revert
   (the two forms compared once the new body stands, the stash left out).
   `Entity.spawn` fires applied for the partials the unit arrived with
@@ -5466,7 +5501,7 @@ and carried maps' handling; L71). Message and log conditionals nest
   status arrives (not from the end-of-command sweep). Statblocks,
   templates and prefabs strip `__aura` (`without_zone_grants`); a prefab
   leaves the aura zones out and carries the zone definitions a carried
-  status's aura names (`prefab._aura_definitions`); `!zone copy` drops
+  status's aura names (`prefab._names_in_data`); `!zone copy` drops
   the mark. The zone follows its status, so `!zone rename | remove |
   anchor | unanchor | shift | cell | fill` and the formula twins
   (`delete_zone`, `zone_add_cell`, ...) refuse it naming the status and
@@ -6806,6 +6841,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   on_spawn code writing the stats from it (#251 composed, 1525); a unit
   passes to another server as `!template show` JSON taken by `!template
   import` there (#129 composed, 1526).
+- **Layers at a spawn** (#673, 1657): `layers=elite,burning` lays partials
+  on the whole unit (§7.18 "Layers").
 - **Spawn overrides** (#274, user picks, 1521-1522): `!template spawn
   ... set.<path>=<value>` (a dot, so no arg name clashes; `$()` read,
   `_parse_scalar` values) and `set=` on summon_template /
@@ -6842,6 +6879,25 @@ and carried maps' handling; L71). Message and log conditionals nest
   (read-only; the template resolved through `Match.expand_template`, the
   same expansion `show ... expanded` prints), via `CURRENT_WORKSPACE`
   (718-726, 764).
+- **Definitions it brings** (#676, user design, 1652-1654): library
+  metadata `definitions` (`TEMPLATE_DEFINITIONS_KEY`, the shape and the
+  checks of a prefab's: `prefab.check_definitions`), set by `!template
+  save ... definitions=<used|all|none>`, else the rule
+  `template_save_definitions` (used; as a prefab, what the match's system
+  lacks or holds differently). A partial carries its own, and whatever is
+  built on it brings them (`Match.carried_definitions`, the outer copy
+  winning a name). A spawn, a give (with or without on_give), a resync and
+  a formula's summon add the missing ones to the match
+  (`bring_definitions`; a refused give takes them away again,
+  `drop_definitions`); one the match holds differently stays the match's,
+  with one ⚠️ per match and template while the bot runs. Both lines are
+  private lines (`brought_lines`: a host outside a team view). The copies
+  are from the save: `!template definitions <name> [refresh [used|all] |
+  clear]` lists them compared with the channel's match (a player read;
+  private templates left out), takes them again (a definition this match
+  lacks keeps the carried copy) or drops them; an import without the
+  field drops them. The formula index reads them (`definition_slots`), and
+  a rename with `templates=yes` moves the entry with what names it.
 - **Tooling:** `!template list [kind=] [by=] [has=<path>] [prefix]` (has=:
   the expanded vars, a partial's data, hold the path as the reader reads
   them, `_template_has_path`, #456, 1194); `!template diff
@@ -6927,9 +6983,52 @@ same library and namespace as entity templates: `{"kind": "partial",
   resynced or saved; a rename that would close a cycle is refused before
   anything moves); delete writes the partial's own layer into each
   dependent (keeping a ref it holds itself), or the resolved data when the
-  two layers don't combine. Formulas: `give_template(eid, path, name)`
-  (mutating), `template_of(eid, path='')` (read-only); `var_keys` hides `__`
-  keys, `!ent dump` shows them.
+  two layers don't combine ("Change words" below). Formulas:
+  `give_template(eid, path, name)` (mutating), `template_of(eid, path='')`
+  (read-only); `var_keys` hides `__` keys, `!ent dump` shows them.
+- **Layers** (#673, user design, 1655-1661; the forms at `TEMPLATE_MARKER`
+  in logic.py): several partials on one container (`sword` + `flaming`), in
+  the order added, a later one on top. FILE form `"__template": ["sword",
+  {"damage": 7}, "flaming"]`: the base, then layers; a dict is a layer
+  written out (the container's own changes made before the next named layer
+  went on, `__removed` included). LIVE form: the marker's `layers`, the same
+  list without the base; an inherited container's starts with the
+  `base_layers` it came with, and a save writes the unit's own ones beside
+  its changes as `__template_layers` (also allowed on a partial's whole data:
+  layers under its own values). `!template give <partial> <unit> [path] add`
+  / `give_template(..., add=True)` (`Match.add_layer`) lays one on the
+  container as it stands: the unit's own changes the layer touches move
+  under it (`_split_changes`), the rest stay on top. `!template take <unit>
+  <path> <partial>` / `take_template(eid, path, name)` (`take_layer`) takes
+  the topmost one of that name off and puts back what the rebuilt container
+  holds at the paths it touched (`_copy_path`), so library edits elsewhere
+  wait for a resync; the base stays. A partial's `max_layers` (metadata,
+  default 1, `!template max_layers`) bounds how often one container takes
+  it. A container not built from a partial takes the values for good, with
+  an ℹ️ (user call). Whole units take layers only at a spawn (`layers=a,b`
+  on `!template spawn`, `layers=` on the summon_template functions,
+  `Match.layered_template`), under what `set.` writes. A layer whose
+  `on_give` code runs reads `template_add` and passes it on
+  (`give_template(self, template_path, template_name, add=template_add)`),
+  so an affix refuses what it doesn't fit with fail(). Reads:
+  `template_layers(eid, path)`; `refs`, `usedby`, `refs all` and `resync`
+  count every named layer.
+- **Change words** (#673, user design): a value in a partial's data (or in a
+  layer, or beside a `__template`) that says how to change the one below it:
+  `{"__add": n}`, `{"__mul": f}` (a whole number stays whole, rounded down;
+  an added fraction is kept), `{"__append": x}` / `{"__prepend": x}` (a list
+  or a text), `{"__set": {...}}` (replaces a dict whole, where a plain dict
+  merges). `__mul` with nothing below leaves nothing, the others their own
+  value. They are worked out when a layer is laid (`_Change` / `_Whole`
+  while a partial is resolved as a layer, `keep=True`; `_settle_changes`
+  ends them), so a unit only ever holds results; a wrong kind of value
+  refuses the layer. Lists can't hold one. A forced delete of a partial
+  writes its data into what is built on it so that each makes what it made
+  (`_same_template`; a partial used as a layer keeps its changes waiting,
+  through `Match.layer_tree`), refused naming the template it can't do that
+  for; a forced rename checks every dependent against the library as it will
+  be before anything moves (`_check_library_change`) and stores inner
+  partials first.
 - **Give args and code** (user design, 1308-1310): a partial's library
   metadata `path` (its default var path), `args` (name -> {default,
   type number / text / bool / unit / any, description}; no default =
@@ -6981,13 +7080,16 @@ design is `docs/zones_prefabs_design.md` §5-§9) (908-915).
   it (a `maps` record, §7.8 "Map roles and carried maps"); a zone is
   clipped to the rectangle; an aura goes only with its anchor; a corpse
   holding a wrecked map loses the map.
-  Definitions (`_collect_definitions`): the tile templates, zone and status
-  definitions and `!func`s (called anywhere in the saved strings) its
+  Definitions (`collect_definitions`, shared with templates, §7.17): the
+  tile templates, status and zone definitions, `!func`s and tables its
   contents use that the system lacks or holds differently; all of them
-  with `definitions=all`. Statuses count as used when a unit holds one, a
-  zone grants one (#136), a saved string quotes its name (a lava tile's `status_apply(self,
-  'burn', ...)`) or a carried status's removes / blocked_by names it,
-  repeated until nothing new turns up (944). `check_prefab` (import and
+  with `definitions=all`. Used: named by the data's own fields
+  (`_names_in_data`: a tile's `_template`, a zone's `def`, statuses held
+  and granted, `expires_into`, removes / blocked_by / suspended_by, an
+  aura's definition, the partials it is built on) or by a stored text
+  (`_names_in_text`: calls, names in known argument positions, a status
+  quoted anywhere, a table's `@sub`), each definition found read in turn
+  until nothing new turns up (944). `check_prefab` (import and
   load) reads corpse bodies and parts as units, refuses part_of /
   mounted_on / `__follows` loops and checks carried status definitions
   (stack, tick_when, max_level, hooks, tag filters) and zone definitions
@@ -7815,11 +7917,17 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   template or prefab through `_saved_area_slots`, a corpse's parts through
   `corpse_slots`, 1573); `walk_data` reads data anywhere: actions, held
   passives and watchers outside the scanned roots, modifier records, looks and sprite-effect conditions,
-  mount seats, hooks, `__death_condition` / `__done_condition`, colour
+  mount seats, hooks, `formulas` dicts (`formula_entry_slots`, #656),
+  `__death_condition` / `__done_condition`, colour
   formulas, status instances, corpses, team / match / map data,
   schedules, macros, aliases, tables. Text under a formula field key
   (`FIELD_MODES`) outside a record is searched with `lint=False` (a GM's
   own data may use the word).
+  Data in file form goes through `walk_file_data`: a value under `__set`
+  reads as the value, a text added to a formula field (`{"__append":
+  "..."}`) is a slot of its own, searched and rewritten, not linted; the
+  layers written out in a marker are walked first, so a rewrite of one is
+  in place before the container's values are compared with it.
 - **Analysis** (`analyze(text, mode, params, func_params)`, memoized by
   text, `MEMO_LIMIT`): parses the stored text after
   `normalize_body_source` and maps spans back to the stored text
@@ -7946,7 +8054,12 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   renames judge their rewrites the same way.
   Refused: `call:` / `var:` / `name:` queries (the renames), `i`,
   `confirm` alone, a replacement equal to the text.
-- **Prefabs:** `prefab._used_funcs` reads calls and function values
+- **`eval_at` paths** (#656): a literal one is a var path standing at
+  `<container>.formulas.<name>` (`formula_path`, `VarRef.form`), so `var:`
+  finds it and `!var rename` moves it, written without `formulas` as
+  before; the status in a `'status:<name>.x'` path is a status name.
+- **Carried definitions** (`prefab.collect_definitions`, §7.17) read calls,
+  function values, table names and definitions named in known positions
   from the analysis (a regex for text that doesn't parse).
 - **`!system lint`** (PR 3, 1498-1499, `_system_lint`) reads every
   slot of `system_slots` and `match_slots` whose `lint` flag holds:

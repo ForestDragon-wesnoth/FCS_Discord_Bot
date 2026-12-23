@@ -21089,7 +21089,7 @@ SCENARIO 738 — Tab completion: commands, subcommands, literal words and option
 ?tab "!ent rm h"
 ?? healer  hero
 ?tab "!template spawn guard 1 1 "
-?? candidates: count=  id=  map=  near=  set.
+?? candidates: count=  id=  layers=  map=  near=  set.
 ?tab "!map pan "
 ?? up_left
 ?! as=
@@ -29629,7 +29629,7 @@ SCENARIO 913 — Prefabs: game systems, definitions=all and definitions a match 
 !status def stun
 !status data stun turns 9
 !prefab stamp squad 1 1
-?? ⚠️ The match already has its own status definition `stun`, which differ from the prefab's; the match's are kept.
+?? ⚠️ The match already has its own status `stun`, which differ from the prefab's; the match's are kept.
 !assert "status_has('a', 'stun')"
 !eval "triple(2)"
 ?? = `6`
@@ -49740,7 +49740,7 @@ SCENARIO 1320 — Spawn args and on_spawn on an entity template: a 2x2 body with
 !template on_spawn orc
 ?? entity[self].max_hp = 10 * args.level
 ?tab "!template spawn orc 3 3 "
-?? candidates: clan=  count=  id=  level=  map=  near=  set.
+?? candidates: clan=  count=  id=  layers=  level=  map=  near=  set.
 !template spawn orc 3 3 level=3 clan=red
 ?? ✨ Spawned `orc` from template `orc` at (3,3) with 1 body part(s) (its on_spawn ran).
 ?? Orc of red rises at level 3.
@@ -60701,7 +60701,7 @@ SCENARIO 1523 — Spawns in a zone (#502): `in=<zone>` on distinct random spots 
 ?tab "!template spawn rat in="
 ?? den
 ?tab "!template spawn rat "
-?? fit=  id=  in=  map=  near=  set.
+?? fit=  id=  in=  layers=  map=  near=  set.
 Expected: `in=pen count=5` puts five rats on five random spots of the
 3×3 pen, from the match's dice: set back to the same seed and position,
 the same spots come again after an undo. With four spots left, five more
@@ -62971,14 +62971,14 @@ SCENARIO 1571 — `templates=yes` on a rename moves what saved templates and pre
 ?? - template `ring62`
 !undo command 1
 !status rename burn62 sear62 templates=yes
-?? - template `ring62`: 1 name(s) in the saved data
-?? - template `ogre62`: 2 name(s) in the saved data
+?? - template `ring62`: 2 name(s) in the saved data
+?? - template `ogre62`: 3 name(s) in the saved data
 ?? - prefab `room62`:
 ?! left as saved
 !template refs gob
 ?? - `equipped.ring` ← `ring62`: changed `grants`
 !zone def rename lava62 magma62 templates=yes
-?? - template `ship62`: 1 name(s) in the saved data
+?? - template `ship62`: 2 name(s) in the saved data
 ?? - prefab `room62`:
 !template spawn gob62 2 7 map=main
 !assert "status_level('gob62', 'sear62') == 5"
@@ -62995,7 +62995,7 @@ SCENARIO 1571 — `templates=yes` on a rename moves what saved templates and pre
 Expected: without `templates=yes` the saved entries are named and left.
 With it a unit's statuses, an item's grants, a partial's data and what a
 template changed of it, a part's status, the zones of a carried map and
-the definitions a prefab carries all take the new name, so what they make
+the definitions a prefab or a template carries all take the new name, so what they make
 matches the match. The old versions stay in the trash.
 
 SCENARIO 1572 — `!var rename ... templates=yes` moves the var in saved units and in a whole-vars partial
@@ -65998,3 +65998,630 @@ A 2x2 cart inside a barge at the map's corner:
 
 Expected: the aura gets its cell back once the void is gone (it kept the hole
 until the mage moved); the imp's place is on the map (it was at row 11).
+
+SCENARIO 1647 — One shared attack action runs the equipped weapon's own formulas
+--------------------------------------------------------------------------------
+!match new f1647 Forge 16 12
+!match use f1647
+!func def flank_bonus a,t "2 if side_hit(t, entity[a].x, entity[a].y) == 'back' else 0"
+!ent add hero Hero 40 3 6 10 team=red dex=3
+!ent add wyrm Wyrm 60 4 6 5 team=blue footprint_w=2 footprint_h=2 ac=12
+!ent face wyrm right
+!ent set_var hero bag.sword {"dice": "1d1", "formulas": {"to_hit": "11 + entity[self].dex + flank_bonus(self, target)", "damage": "roll(source.dice) + 5"}}
+!ent set_var hero bag.maul {"dice": "2d1", "formulas": {"to_hit": "8", "damage": "roll(source.dice) * 10"}}
+!ent set_var hero wielded bag.sword
+!ent set_var hero actions.attack.target entity
+!ent set_var hero actions.attack.body "w = source.wielded\nhit = eval_at(self, w + '.to_hit', target=target)\nif hit < entity[target].ac:\n    say('missed with {n}', n=hit)\nelse:\n    deal_damage(target, eval_at(self, w + '.damage'))\n    say('hit with {n}', n=hit)"
+
+The dragon faces right, so the hero on its left strikes its back:
+!action hero attack wyrm
+?? hit with 16
+!assert "entity[wyrm].hp == 54"
+!ent set_var hero wielded bag.maul
+!action hero attack wyrm
+?? missed with 8
+!assert "entity[wyrm].hp == 54"
+
+A looted weapon keeps its formulas, and a new holder is its `self`:
+!ent add thief Thief 10 1 1 4 dex=0
+!ent var_move hero bag.sword thief blade
+!eval "eval_at('thief', 'blade.to_hit', target='wyrm')"
+?? = `11`
+!action list hero
+?? attack
+?! to_hit
+
+Expected: the action holds no weapon rules; each weapon answers for itself
+(`source` is the weapon, `self` its holder). The dragon's four cells count as
+one body for the flank test.
+
+SCENARIO 1648 — Stored formulas with parameters, defaults and clear refusals
+----------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new f1648 Forge 10 10
+!match use f1648
+!ent add hero Hero 40 3 6 10
+!ent set_var hero wand.formulas.beam {"params": "dist, power=2", "body": "loss = dist // 3\nreturn power * 10 - loss"}
+!ent set_var hero wand.formulas.free "n + 1"
+!ent set_var hero wand.formulas.fact {"params": "n", "body": "1 if n < 2 else n * eval_at(source, 'fact', n=n - 1)"}
+!eval "eval_at('hero', 'wand.beam', dist=6)"
+?? = `18`
+!eval "eval_at('hero', 'wand.beam', dist=6, power=1)"
+?? = `8`
+!eval "eval_at('hero', 'wand.free', n=4)"
+?? = `5`
+!eval "eval_at('hero', 'wand.fact', n=5)"
+?? = `120`
+!eval "eval_at('hero', 'wand.beam')"
+?? needs `dist`
+!eval "eval_at('hero', 'wand.beam', dist=1, colour=3)"
+?? colour
+!eval "eval_at('hero', 'wand.bean', dist=1)"
+?? holds no formula `bean`
+?? `beam`
+!eval "eval_at('hero', 'wand.bean', default=0)"
+?? = `0`
+!ent set_var hero wand.range "4 + 4"
+!eval "eval_at('hero', 'wand.range')"
+?? move it to `formulas.range`
+!ent set_var hero wand.formulas.broken "1 +"
+?? ⚠️
+!ent set_var hero wand.formulas.loop "eval_at(source, 'loop')"
+!eval "eval_at('hero', 'wand.loop')"
+?? ❌
+
+Expected: a record names its parameters and their defaults as `!func def`
+does; a plain text takes any named argument. A wrong or missing argument, a
+misspelt formula and a plain var used as one are each named. A formula that
+can't compile gets a ⚠️ when it is written, and one calling itself forever is
+stopped.
+
+SCENARIO 1649 — Formulas on a status, a zone, a team and the match
+------------------------------------------------------------------
+!match new f1649 Forge 10 10
+!match use f1649
+!ent add hero Hero 40 3 6 10 team=red
+!status def burn
+!status data burn formulas.tick_damage "status_level(self, 'burn') * 3"
+!status tick burn "deal_damage(self, eval_at(self, 'status:burn.tick_damage'))"
+!status apply hero burn level=2 duration=3
+!eval "eval_at('hero', 'status:burn.tick_damage')"
+?? = `6`
+!zone new brazier
+!zone fill brazier rect 5 5 6 6
+!zone set brazier heat 4
+!zone set brazier formulas.scorch "source.heat + extra"
+!eval "eval_at('zone:brazier', 'scorch', extra=1)"
+?? = `5`
+!team set red morale 3
+!team set red formulas.rally "source.morale * 2"
+!eval "eval_at('team:red', 'rally')"
+?? = `6`
+!match var set formulas.crit "20 - bonus"
+!eval "eval_at('match', 'crit', bonus=1)"
+?? = `19`
+!turn next
+!turn next
+!assert "entity[hero].hp == 34"
+
+Expected: every store and a status hold formulas the same way units do; the
+burn's tick reads its own damage formula from the definition.
+
+SCENARIO 1650 — Stored formulas write in actions only, and only hosts write them
+--------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new f1650 Forge 10 10
+!match use f1650
+!ent add hero Hero 40 3 6 10
+!ent set_var hero ring.formulas.drain "entity[self].hp -= 5\nreturn entity[self].hp"
+!ent set_var hero actions.use.target none
+!ent set_var hero actions.use.body "say(eval_at(self, 'ring.drain'))"
+!action hero use
+?? 35
+!ent hp hero $(eval_at('hero','ring.drain'))
+?? ❌
+!assert "entity[hero].hp == 35"
+!ent set_var hero actions.use.condition "eval_at(self, 'ring.drain') > 0"
+!action hero use
+?? ❌
+!assert "entity[hero].hp == 35"
+!host access set "ent set_var" all
+!host access set "ent var_copy" all
+!as player ana
+!ent set_var hero mood calm
+!ent set_var hero ring.formulas.drain "entity[self].hp += 99"
+?? ❌
+!ent set_var hero ring {"formulas": {"drain": "entity[self].hp += 99"}}
+?? ❌
+!ent set_var hero kit.drain "entity[self].hp += 99"
+!ent var_copy hero kit hero ring.formulas
+?? ❌
+!as host
+!assert "entity[hero].mood == 'calm'"
+!action info hero use
+!ent get hero ring.formulas.drain
+?? hp -= 5
+
+Expected: a stored formula may change things when an action, passive or hook
+calls it, and is refused where formulas only read: `$()`, conditions. A
+player let into `!ent set_var` still can't write formula text, as with
+`actions`: not at the path, not inside a JSON value and not by copying it
+there.
+
+SCENARIO 1651 — `!search`, renames, lint and hidden formula text reach stored formulas
+--------------------------------------------------------------------------------------
+!match new f1651 Forge 10 10
+!match use f1651
+!func def edge n "n + 1"
+!ent add hero Hero 40 3 6 10 dex=2
+!ent set_var hero gear.sword.formulas.to_hit "edge(entity[self].dex)"
+!ent set_var hero gear.sword.formulas.bad "nosuch(1)"
+!ent set_var hero actions.a.body "say(eval_at(self, 'gear.sword.to_hit'))"
+!search call:edge
+?? gear.sword.formulas.to_hit
+!func rename edge keen
+!var rename gear.sword gear.blade
+?? eval_at(self, 'gear.blade.to_hit')
+!action hero a
+?? 3
+!var rename dex agility
+!action hero a
+?? 3
+!system lint default
+?? nosuch
+!system set default formula_text_visibility host
+!as player ana
+!ent get hero gear.blade
+?? (hidden)
+?! keen
+!as host
+!ent info hero
+?! formulas
+
+Expected: a stored formula counts as one everywhere: a function it calls is
+found and renamed, a path naming it (`gear.sword.to_hit`, without
+`formulas`) follows a var rename, lint reads it, its text hides under
+formula_text_visibility and the description leaves it out.
+
+SCENARIO 1652 — A template brings the definitions it uses to a match that lacks them
+------------------------------------------------------------------------------------
+!match new t1652a Workshop 12 12
+!match use t1652a
+!func def sting n "n * 2"
+!status def venom
+!status tick venom "deal_damage(self, sting(status_level(self, 'venom')))"
+!status def slow
+!table def loot "fang, @gems"
+!table def gems "ruby"
+!zone def new web
+!zone def grant web slow level=1
+!ent add spider Spider 30 3 3 8 footprint_w=2 footprint_h=2
+!ent set_var spider actions.bite {"target": "entity", "body": "status_apply(target, 'venom', 2, duration=2)"}
+!ent set_var spider actions.spin {"target": "location", "body": "zone_place('web', target.x, target.y)"}
+!ent set_var spider actions.drop {"target": "none", "body": "say(table_roll('loot', path=True))"}
+!template save spider spider
+?? 📘 Brings to a match that lacks them: status `slow`, status `venom`, zone definition `web`, function `sting`, table `gems`, table `loot`.
+
+In a fresh match, which has none of them:
+!match new t1652b Dungeon 12 12
+!match use t1652b
+!ent add hero Hero 30 6 3 6
+!template definitions spider
+?? function `sting` — not in this match
+!template spawn spider 3 3
+?? 📘 Template `spider` brought status `slow`, status `venom`, zone definition `web`, function `sting`, table `gems`, table `loot` to this match.
+!action spider bite hero
+!action spider spin 6 3
+!assert "status_has('hero', 'slow')"
+!turn next
+!turn next
+!turn next
+!assert "entity[hero].hp == 26"
+!undo command 3 confirm
+!status list
+?? No status definitions
+
+The match's own definition stays, with one warning per match:
+!func def sting n "n * 50"
+!template spawn spider 3 3
+?? ⚠️ This match has its own function `sting`, different from template `spider`'s; the match's stay
+!template spawn spider 8 8
+?! ⚠️
+!template definitions spider
+?? function `sting` — ⚠️ this match's differs
+!eval "sting(1)"
+?? = `50`
+
+Expected: the spider works in a match that never heard of its venom: the
+status, the function its tick calls, the zone definition its action places
+and what that grants, the table and the table inside it. Undoing the spawn
+takes them away again.
+
+SCENARIO 1653 — Choosing, refreshing and renaming what a template or prefab carries
+------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new t1653 Workshop 12 12
+!match use t1653
+!func def spark n "n * 2"
+!table def hoard "gold, silver"
+!ent add imp Imp 9 2 2 5
+!ent set_var imp actions.zap {"target": "none", "body": "say(spark(3))"}
+!ent set_var imp actions.steal {"target": "none", "body": "say(table_roll('hoard'))"}
+!template save imp imp definitions=none
+!template definitions imp
+?? carries no definitions
+!template save imp imp definitions=most
+?? ❌ definitions= takes used, all, none
+!template definitions imp refresh
+?? now brings function `spark`, table `hoard`
+!func def spark n "n * 3"
+!template definitions imp
+?? function `spark` — ⚠️ this match's differs
+!template definitions imp refresh
+!template definitions imp
+?? function `spark` — as in this match
+
+What the match's system holds already isn't carried, unless asked:
+!system func promote default spark
+!template save imp imp
+!template definitions imp
+?! spark
+!template save imp imp definitions=all
+!template definitions imp
+?? spark
+!prefab save den 1 1 4 4
+!prefab show den
+?? Carries: table `hoard`
+!table rename hoard stash templates=yes
+?? template `imp`: 1 formula(s), 1 name(s) in the saved data
+?? prefab `den`: 1 formula(s), 1 name(s) in the saved data
+!match new t1653b Dungeon 12 12
+!match use t1653b
+!prefab stamp den 1 1
+?? 📘 Brought table `stash` to this match.
+!eval "table_roll('stash') in ['gold', 'silver']"
+?? = `True`
+!template definitions imp clear
+?? carries no definitions now
+!system set default template_save_definitions none
+!template save imp imp
+!template definitions imp
+?? carries no definitions
+
+Expected: `definitions=` on a save, else the rule template_save_definitions,
+picks what goes along; `refresh` takes the match's current versions, `clear`
+drops them. A rename with `templates=yes` moves the carried entry with the
+formulas naming it.
+
+SCENARIO 1654 — Gives and formula summons bring definitions too, a refused give brings none
+-------------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new t1654a Workshop 12 12
+!match use t1654a
+!status def chill
+!func def frost n "n + 1"
+!template import icy {"kind": "partial", "data": {"grants": {"chill": {"level": 1}}, "formulas": {"bite": "frost(2)"}}}
+!template import cursed {"kind": "partial", "args": {"n": {"type": "number"}}, "on_give": "if args.n < 0: fail('refused')\ngive_template(self, template_path, template_name)", "data": {"__template": "icy", "dmg": 3}}
+!template definitions icy refresh
+!ent add ghoul Ghoul 12 2 2 3 footprint_h=2
+!template give icy ghoul equipped.claw
+!template save ghoul ghoul definitions=none
+!template definitions ghoul
+?? function `frost` (through `icy`)
+!match new t1654b Dungeon 12 12
+!match use t1654b
+!ent add orc Orc 20 6 6 4 footprint_w=2 footprint_h=2
+!template give cursed orc equipped.axe n=-1
+?? ❌
+!status list
+?? No status definitions
+!template give cursed orc equipped.axe n=1
+?? 📘 Template `cursed` brought status `chill`, function `frost` to this match.
+!assert "status_has('orc', 'chill')"
+!eval "eval_at('orc', 'equipped.axe.bite')"
+?? = `3`
+!match new t1654c Crypt 12 12
+!match use t1654c
+!ent add lich Lich 20 6 6 4
+!ent set_var lich actions.raise {"target": "none", "body": "summon_template('ghoul', 2, 2)"}
+!action lich raise
+?? 📘 Template `ghoul` brought status `chill`, function `frost` to this match.
+!assert "status_has('ghoul', 'chill')"
+
+Expected: definitions a partial carries come along through whatever is built
+on it: an item given, a unit wearing it, a unit an action summons. A give
+its code refuses adds nothing to the match.
+
+SCENARIO 1655 — Layers on an item in play (#673): a flaming sword hits harder and burns, a later layer lies on top, a layer comes off and gives back what lay below it
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new t1655 Forge 12 12
+!match use t1655
+!status def burn
+!template import sword {"kind": "partial", "path": "equipped.w", "data": {"name": "sword", "damage": 6, "tags": ["blade"], "actions": {"hit": {"target": "entity", "body": "deal_damage(target, source.damage)"}}}}
+!template import flaming {"kind": "partial", "path": "equipped.w", "data": {"name": {"__prepend": "flaming "}, "damage": {"__add": 2}, "tags": {"__append": ["fire"]}, "actions": {"hit": {"body": {"__append": "\nstatus_apply(target, 'burn')"}}}}}
+!template import master {"kind": "partial", "path": "equipped.w", "data": {"name": {"__prepend": "master "}, "damage": {"__mul": 1.5}}}
+!ent add ogre Ogre 40 2 2 5 footprint_w=2 footprint_h=2
+!ent add troll Troll 40 6 6 4 footprint_w=2 footprint_h=2
+!template give sword ogre
+!template give flaming ogre equipped.w add
+?? 🎁 Added `flaming` to `equipped.w` on `ogre`.
+!action ogre hit troll
+!assert "entity[troll].hp == 32 and status_has('troll', 'burn')"
+!assert "entity[ogre].equipped.w.name == 'flaming sword' and container_tags('ogre', 'equipped.w') == ['blade', 'fire']"
+!template give master ogre equipped.w add
+!assert "entity[ogre].equipped.w.damage == 12 and entity[ogre].equipped.w.name == 'master flaming sword'"
+!template refs ogre
+?? - `equipped.w` ← `sword` + `flaming` + `master` (unchanged)
+!template take ogre equipped.w flaming
+?? 🧹 Took `flaming` off `equipped.w` on `ogre`.
+!assert "entity[ogre].equipped.w.damage == 9 and entity[ogre].equipped.w.name == 'master sword'"
+!action ogre hit troll
+!assert "entity[troll].hp == 23 and container_tags('ogre', 'equipped.w') == ['blade']"
+!template give flaming ogre equipped.w add
+!assert "entity[ogre].equipped.w.damage == 11 and entity[ogre].equipped.w.name == 'flaming master sword'"
+!undo command 1
+!assert "entity[ogre].equipped.w.damage == 9"
+!template take ogre equipped.w sword
+?? ❌ `sword` is what `equipped.w` is built from, so it stays; only layers come off
+!template take ogre equipped.w flaming
+?? ❌ `equipped.w` on `ogre` has no layer `flaming`. Its layers: `master`.
+!template give master ogre equipped.w add
+?? ❌ `equipped.w` on `ogre` already has `master`; 1 is the most one container takes
+!template give flaming ogre equipped.w.damage add
+?? ❌ `equipped.w.damage` on `ogre` is a plain value (9); a layer goes on a container.
+!template give flaming ogre equipped.shield add
+?? ❌ `ogre` has nothing at `equipped.shield`
+!template max_layers master 3
+!template give master ogre equipped.w add
+!assert "entity[ogre].equipped.w.damage == 13"
+!template take ogre equipped.w master
+!template take ogre equipped.w master
+!assert "entity[ogre].equipped.w.damage == 6 and entity[ogre].equipped.w.name == 'sword'"
+!template refs ogre
+?? - `equipped.w` ← `sword` (unchanged)
+
+Expected: `add` lays a partial on the container already there. Layers work
+from the base up in the order they were added, so 6 + 2, then × 1.5, is 12,
+and the other way round 11 (a whole number multiplied is rounded down).
+Taking a layer off works out what is left from the layers under and over
+it. The base stays; a layer lies there once unless its max_layers says more.
+
+SCENARIO 1656 — A unit's own changes and layers: one made before a layer stays under it, one made after lies on top; both survive a save, a spawn, a restart and an edit of the partials (#673)
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new t1656 Camp 14 14
+!match use t1656
+!template import axe {"kind": "partial", "path": "equipped.w", "data": {"damage": 5, "reach": 1, "wear": 0}}
+!template import keen {"kind": "partial", "path": "equipped.w", "data": {"damage": {"__add": 3}, "crit": 2}}
+!ent add gnoll Gnoll 12 3 3 4 footprint_h=2
+!template give axe gnoll
+!ent set_var gnoll equipped.w.damage 10
+!ent set_var gnoll equipped.w.wear 4
+!template give keen gnoll equipped.w add
+!ent set_var gnoll equipped.w.reach 2
+!assert "entity[gnoll].equipped.w.damage == 13"
+!template refs gnoll
+?? - `equipped.w` ← `axe` + `keen`: changed `reach`, `wear`; changed under its layers `damage`
+!template save gnoll gnoll
+!template show gnoll vars compact
+?? "__template":["axe",{"damage":10},"keen"]
+!as restart
+!template spawn gnoll 8 8
+!assert "[entity['gnoll2'].equipped.w.damage, entity['gnoll2'].equipped.w.reach, entity['gnoll2'].equipped.w.wear, entity['gnoll2'].equipped.w.crit] == [13, 2, 4, 2]"
+!template import keen {"kind": "partial", "path": "equipped.w", "data": {"damage": {"__add": 5}, "crit": 3}}
+!template refs all keen
+?? - `gnoll` `equipped.w` (`axe`): `equipped.w.damage`, `equipped.w.crit`
+!template resync all keen
+!assert "entity[gnoll].equipped.w.damage == 15 and entity['gnoll2'].equipped.w.damage == 15 and entity['gnoll2'].equipped.w.crit == 3"
+!template take gnoll equipped.w keen
+!assert "entity[gnoll].equipped.w.damage == 10 and entity[gnoll].equipped.w.reach == 2 and not var_has('gnoll', 'equipped.w.crit')"
+!template refs gnoll
+?? - `equipped.w` ← `axe`: changed `damage`, `reach`, `wear`
+!ent kill gnoll2
+!ent revive gnoll2
+!template refs gnoll2
+?? `axe` + `keen`
+
+Expected: the axe was sharpened to 10 before the layer went on, so the layer
+adds to 10 and taking it off leaves 10. In a file the change stands between
+the two partials.
+
+SCENARIO 1657 — Whole units take layers at their spawn: an elite and a burning goblin from one template, under `set.`, in formulas, saved again (#673)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new t1657 Den 20 20
+!match use t1657
+!status def burn
+!template import club {"kind": "partial", "data": {"damage": 4}}
+!template import goblin {"name": "Goblin", "vars": {"hp": 7, "max_hp": 7, "initiative": 3, "tags": ["goblin"], "footprint_w": 2, "equipped": {"w": {"__template": "club"}}}, "status": {}}
+!template import elite {"kind": "partial", "data": {"hp": {"__mul": 2.5}, "max_hp": {"__mul": 2.5}, "tags": {"__append": ["elite"]}, "equipped": {"w": {"damage": {"__add": 3}}}}}
+!template import burning {"kind": "partial", "data": {"tags": {"__append": ["fire"]}, "equipped": {"aura": {"grants": {"burn": {"level": 1}}}}}}
+!template import big {"kind": "partial", "data": {"footprint_h": 2, "hp": {"__add": 5}, "max_hp": {"__add": 5}}}
+!template spawn goblin 2 2 layers=elite,burning,big
+!assert "[entity[goblin].hp, entity[goblin].max_hp, entity[goblin].equipped.w.damage] == [22, 22, 7]"
+!assert "unit_tags('goblin') == ['goblin', 'elite', 'fire'] and status_has('goblin', 'burn') and footprint_height('goblin') == 2"
+!template spawn goblin 6 6 count=2 near=6 layers=elite set.hp=10
+!assert "entity['goblin2'].hp == 10 and entity['goblin3'].max_hp == 17 and not status_has('goblin3', 'burn')"
+!eval "summon_template('goblin', 12, 12, layers=['big'], id='boss')"
+!assert "entity[boss].hp == 12 and footprint_cells('boss') == [[12, 12], [13, 12], [12, 13], [13, 13]]"
+!eval "summon_template_near('goblin', 15, 15, 4, layers='elite, big', id='chief')"
+!assert "entity[chief].hp == 22"
+!template spawn goblin 17 2 layers=nope
+?? ❌ There is no partial template `nope`.
+!template spawn goblin 17 2 layers=goblin
+?? ❌ `goblin` isn't a partial template of this server, so it can't be a layer of `goblin`.
+!template spawn goblin 17 2 layers=
+?? ❌ `layers=` names partial templates
+!template give elite goblin . add
+?? a whole unit takes layers at its spawn (`!template spawn ... layers=`)
+!template save goblin warlord
+!template spawn warlord 10 2
+!assert "[entity[warlord].hp, entity[warlord].equipped.w.damage, unit_tags('warlord')] == [22, 7, ['goblin', 'elite', 'fire']]"
+?tab "!template spawn goblin 3 3 layers=elite,b"
+?? candidates: layers=elite,big  layers=elite,burning
+
+Expected: `layers=` lays partials on the whole unit in order, under what
+`set.` writes. 7 hp × 2.5 is 17 (rounded down), and `big` adds 5.
+`warlord`, saved from the first goblin, spawns with everything it had.
+
+SCENARIO 1658 — Containers not built from a partial, an affix with code that refuses, and the formulas (#673)
+-----------------------------------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new t1658 Smithy 12 12
+!match use t1658
+!template import sword {"kind": "partial", "path": "equipped.w", "data": {"damage": 6, "tags": ["blade"]}}
+!template import keen {"kind": "partial", "path": "equipped.w", "data": {"damage": {"__add": 2}}}
+!template import mace {"kind": "partial", "path": "equipped.w", "data": {"damage": 8, "tags": ["blunt"]}}
+!template on_give keen "if template_add and not container_has_tag(self, template_path, 'blade'): fail('only a blade can be keen')\ngive_template(self, template_path, template_name, add=template_add)"
+!ent add orc Orc 20 4 4 5 footprint_w=2 footprint_h=2
+!ent set_var orc bag.knife {"damage": 3, "tags": ["blade"]}
+!template give keen orc bag.knife add
+?? ℹ️ `bag.knife` isn't built from a partial, so `keen`'s values were written into it: it can't be taken off or resynced later.
+!template take orc bag.knife keen
+?? ❌ `bag.knife` on `orc` isn't built from a partial template
+!template give mace orc
+!template give keen orc equipped.w add
+?? ❌ `keen` refused the give: only a blade can be keen
+!assert "entity[orc].equipped.w.damage == 8 and template_layers('orc', 'equipped.w') == []"
+!passive add orc on on_template_applied target=equipped "say('+', template_name, applied_by)"
+!passive add orc off on_template_removed target=equipped "say('-', template_name, removed_by)"
+!template give sword orc
+!ent set_var orc actions.hone {"target": "none", "body": "if not give_template(self, None, 'keen', add=True): fail('no')"}
+!ent set_var orc actions.dull {"target": "none", "body": "if not take_template(self, 'equipped.w', 'keen'): fail('not keen')"}
+!action orc hone
+?? + keen add
+!assert "entity[orc].equipped.w.damage == 8 and template_layers('orc', 'equipped.w') == ['keen'] and template_of('orc', 'equipped.w') == 'sword'"
+!action orc dull
+?? - keen take
+!action orc dull
+?? not keen
+!assert "entity[orc].equipped.w.damage == 6"
+!template import wet {"kind": "partial", "data": {"tags": {"__add": 1}}}
+!template give wet orc equipped.w add
+?? ❌ `wet` doesn't fit `equipped.w` on `orc`: `tags` holds ['blade'], and `__add` changes a number.
+!template import odd {"kind": "partial", "data": {"damage": {"__add": 1, "note": "x"}}}
+?? ❌ Partial template `odd`: `__add` stands alone in its object (or beside another change word), not with `note`.
+!template import odd {"kind": "partial", "data": {"tags": [{"__add": 1}]}}
+?? ❌ Partial template `odd`: `__add` changes the value of a key; inside a list there is none below it.
+
+Expected: values worked into a plain container stay for good. The affix's own
+code decides what it fits; `template_add` tells it a layer was asked for.
+
+SCENARIO 1659 — Change words in a partial built on another, a dict set whole, and items that come with a unit's partial (#673)
+------------------------------------------------------------------------------------------------------------------------------
+
+!match new t1659 Vault 12 12
+!match use t1659
+!template import weapon {"kind": "partial", "data": {"damage": 4, "weight": 2.5, "tags": ["weapon"], "bonus": {"fire": 1, "cold": 1}}}
+!template import axe {"kind": "partial", "data": {"__template": "weapon", "damage": {"__add": 3}, "weight": {"__mul": 2}, "tags": {"__append": ["axe"]}, "bonus": {"__set": {"acid": 2}}}}
+!template import orc_base {"kind": "partial", "data": {"hp": 15, "max_hp": 15, "equipped": {"w": {"__template": ["axe", {"damage": {"__mul": 1.5}}]}}}}
+!template import holy {"kind": "partial", "data": {"bonus": {"holy": 3}}}
+!template import orc {"name": "Orc", "vars": {"__template": "orc_base", "footprint_w": 2}}
+!template spawn orc 3 3
+!assert "[entity[orc].equipped.w.damage, entity[orc].equipped.w.weight, entity[orc].equipped.w.tags, keys(entity[orc].equipped.w.bonus)] == [10, 5.0, ['weapon', 'axe'], ['acid']]"
+!template give holy orc equipped.w add
+!assert "entity[orc].equipped.w.bonus.holy == 3 and entity[orc].equipped.w.bonus.acid == 2"
+!template save orc orc
+!template show orc vars compact
+?? "__template_layers":["holy"]
+!template spawn orc 7 7
+!assert "entity['orc2'].equipped.w.bonus.holy == 3 and entity['orc2'].equipped.w.damage == 10"
+!template import weapon {"kind": "partial", "data": {"damage": 6, "weight": 2.5, "tags": ["weapon"], "bonus": {"fire": 1, "cold": 1}}}
+!template resync orc2
+!assert "entity['orc2'].equipped.w.damage == 13 and entity['orc2'].equipped.w.bonus.holy == 3"
+!template refs orc2
+?? - `equipped.w` ← `axe` + `holy` (unchanged)
+
+Expected: change words read the value the partial below holds. `__set`
+replaces a dict where a plain one merges into it. The axe came with
+orc_base, so a save writes only the layer the unit was given, and a resync
+rebuilds the axe from its partials with that layer on it: (6 + 3) × 1.5.
+
+SCENARIO 1660 — Renames and deletes reach layers: a partial, a status, a var and a function named in them (#673)
+----------------------------------------------------------------------------------------------------------------
+
+!match new t1660 Hall 12 12
+!match use t1660
+!status def burn
+!func def heat x "x * 2"
+!template import sword {"kind": "partial", "path": "equipped.w", "data": {"damage": 6, "tags": ["blade"], "actions": {"hit": {"target": "entity", "body": "deal_damage(target, source.damage)"}}}}
+!template import hot {"kind": "partial", "path": "equipped.w", "data": {"damage": {"__add": 2}, "grants": {"burn": {"level": 1}}, "actions": {"hit": {"body": {"__append": "\ndeal_damage(target, heat(1))"}}}}}
+!template import white_hot {"kind": "partial", "path": "equipped.w", "data": {"__template": "hot", "damage": {"__add": 3}}}
+!template import guard {"name": "Guard", "vars": {"hp": 20, "max_hp": 20, "equipped": {"w": {"__template": ["sword", {"grants": {"burn": {"level": 3}}}, "hot"]}}, "bag": {"w": {"__template": ["sword", "white_hot"]}}}}
+!template rename hot fiery force
+?? 🏷️ Renamed template `hot` to `fiery`.
+?? Updated the references in `guard`, `white_hot`
+!template spawn guard 3 3
+!ent add foe Foe 40 8 8 2 footprint_w=2 footprint_h=2
+!status rename burn blaze templates=yes
+!assert "status_has('guard', 'blaze') and status_level('guard', 'blaze') == 1"
+!template show guard vars compact
+?? "__template":["sword",{"grants":{"blaze":{"level":3}}},"fiery"]
+!func rename heat warm templates=yes
+?? - template `fiery`: 1 formula(s)
+!action guard equipped.w.actions.hit foe
+!assert "entity[foe].hp == 30"
+!var rename equipped.w.damage equipped.w.dmg templates=yes
+!template show fiery dmg
+?? "__add": 2
+!template resync guard equipped.w
+!assert "entity[guard].equipped.w.dmg == 8 and not var_has('guard', 'equipped.w.damage')"
+!template refs guard
+?? - `equipped.w` ← `sword` + `fiery`: changed under its layers `grants.blaze.level`
+!template remove fiery force confirm
+?? Wrote `fiery`'s contents into `guard`, `white_hot` in place of the reference
+!template show white_hot compact
+?? "__template_layers"
+!template spawn guard 6 3
+!assert "[entity['guard2'].equipped.w.dmg, entity['guard2'].equipped.w.actions.hit.body] == [8, entity[guard].equipped.w.actions.hit.body]"
+
+Expected: the names inside a layer written out on an item follow a rename as
+those in the item do. A deleted partial's data is written into what is built
+on it so that it makes the same units: `white_hot` keeps adding both bonuses
+to whatever it is laid on.
+
+SCENARIO 1661 — Fixed beside #673: a function rename reaches a formula inside a list on a unit, a deleted partial's container still replaces, a moved var leaves no empty dict in a partial, two bare forms refuse
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new t1661 Yard 12 12
+!match use t1661
+!func def low x "x < 3"
+!ent add foe Foe 30 4 3 2 footprint_w=2
+!ent looks foe [{"glyph": "x", "condition": "low(entity[self].hp)"}]
+!func rename low weak
+!assert "get(entity[foe].looks[0], 'condition') == 'weak(entity[self].hp)'"
+!ent hp foe 2
+!map main
+?? 3 . . . x x .
+!template import dagger {"kind": "partial", "data": {"damage": 2}}
+!template import kit {"kind": "partial", "data": {"w": {"name": "staff", "reach": 2}, "stats": {"dex": 3}}}
+!template import thief {"kind": "partial", "data": {"__template": "kit", "w": {"__template": "dagger"}}}
+!template import rogue {"name": "Rogue", "vars": {"hp": 8, "max_hp": 8, "gear": {"__template": "thief"}}}
+!template remove dagger force confirm
+?? Wrote `dagger`'s contents into `thief`
+!template spawn rogue 7 7
+!assert "keys(entity[rogue].gear.w) == ['damage']"
+!template path kit gear
+!template path thief gear
+!var rename gear.stats.dex gear.dex templates=yes
+!template spawn rogue 9 9
+!assert "entity['rogue2'].gear.dex == 3 and entity[rogue].gear.dex == 3 and keys(entity['rogue2'].gear.w) == ['damage']"
+!template refs rogue
+?? - `gear` ← `thief` (unchanged)
+!template folder new items
+!template folder rename items
+?? ❌ Usage: `!template folder <new|remove|rename> <folder> [<new_folder>]`.
+!template path kit ""
+?? ❌ That is an empty text; `!template path kit -` clears it.
+
+Expected: `thief` puts a dagger where its base holds a staff, and still does
+once the dagger partial is gone: the staff's name and reach don't come back.

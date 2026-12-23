@@ -406,6 +406,8 @@ from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
 from logic import near_whole, whole_number
 from logic import HOOK_SPENT, run_in_hook_chain
+from logic import (FORMULAS_KEY, FormulaFunction, check_formula_args,
+                   stored_formula)
 
 # Every evaluation builds a namespace of closures that refer to each other,
 # so only the garbage collector frees it. At Python's default (a collection
@@ -4741,7 +4743,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     #                                 -> True on success, False on a
     #                                    clean fail(). Counts toward
     #                                    action_recursion_limit.
-    "has_action", "entity_actions", "use_action",
+    "has_action", "entity_actions", "use_action", "eval_at",
     "action_tags_of", "action_forbidden_by", "immune_to_action",
     "unit_tags", "unit_has_tag", "units_with_tag", "corpse_tags",
     # sprite_effects_of(eid) -> the sprite effects (#624) drawn on the unit
@@ -4771,9 +4773,11 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     "stamp_prefab", "prefab_names", "prefab_size",
     # Partial templates on a unit's vars:
     #   give_template(eid, path, name) -> True (build partial `name` at path)
+    #   take_template(eid, path, name) -> takes a layer off (#673)
+    #   template_layers(eid, path="")  -> a container's layers, in order
     #   template_of(eid, path="")      -> the partial a container is built
     #                                     from, or None
-    "give_template", "template_of",
+    "give_template", "take_template", "template_of", "template_layers",
     # Death / corpse family. kill / revive route through the same
     # death pipeline as the natural-death chokepoint; the introspection
     # trio (has_corpse, corpse_at, all_corpses) reads the maps' corpse
@@ -5081,10 +5085,10 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "match_var_set", "match_var_del",
     "set_facing", "face_toward",
     "emit",
-    "use_action",
+    "use_action", "eval_at",
     "summon", "summon_near", "summon_from", "remove_entity",
     "summon_template", "summon_template_near", "summon_template_in",
-    "give_template", "stamp_prefab",
+    "give_template", "take_template", "stamp_prefab",
     "kill", "revive", "transform", "replace_form", "revert",
     "remove_corpse",
     "schedule", "schedule_on", "cancel_schedule",
@@ -5130,7 +5134,7 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     'watch_exists', 'watchers_of',
     'map_of', 'maps', 'map_var_get', 'map_var_keys', 'map_var_has',
     'map_carrier', 'inner_maps', 'outer_map', 'inner_map', 'map_role',
-    'has_template', 'template_names', 'template_of', 'template_data',
+    'has_template', 'template_names', 'template_of', 'template_layers', 'template_data',
     'prefab_names', 'prefab_size',
     'action_tags_of', 'action_forbidden_by', 'immune_to_action',
     'unit_tags', 'unit_has_tag', 'units_with_tag', 'corpse_tags',
@@ -5224,7 +5228,34 @@ READ_ONLY_EVAL: "contextvars.ContextVar[str]" = contextvars.ContextVar(
 EXPRESSION_READ = "\x00expression"
 # Mutating only through what they call (a `!func`, a lambda), and those
 # calls are guarded themselves.
-_READ_GUARD_FREE = frozenset({"map_with", "filter_with", "sort_by"})
+_READ_GUARD_FREE = frozenset({"map_with", "filter_with", "sort_by",
+                              "eval_at"})
+
+
+class _ReadOnlyAttrs:
+    """A `source` or another attribute proxy handed to a stored formula
+    (#656) that runs inside a read: its values read as they are, and an
+    assignment is refused as every other write there."""
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: Any):
+        object.__setattr__(self, "_inner", inner)
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), attr)
+
+    def __setattr__(self, attr: str, value: Any) -> None:
+        raise FormulaError(
+            f"writing `{attr}` changes the match, and this formula runs "
+            f"where formulas only read (a condition, a rule's formula, a "
+            f"look, a read command).")
+
+
+# Compiled formulas kept in data (#656), by text, argument names and the
+# functions they may call; emptied when full.
+_STORED_CODE: Dict[Any, Tuple[Any, Any]] = {}
+_STORED_CODE_MAX = 2048
 
 
 def note_write_problem(src: Any) -> str:
@@ -5479,7 +5510,8 @@ _LOOPABLE_FUNCS: "frozenset[str]" = frozenset({
     "side_units", "usable_actions", "select", "shape_cells",
     "segment_cells", "cell_corners", "body_corners", "corner_lines",
     "maps", "map_var_keys", "inner_maps",
-    "template_names", "schedules_of", "map_with", "filter_with", "sort_by",
+    "template_names", "template_layers", "schedules_of", "map_with",
+    "filter_with", "sort_by",
     "prefab_names", "size_categories", "next_turns", "extra_turn_queue",
     "void_cells", "status_layers",
     "teams", "group_names", "entities_in_cells", "free_cells_near",
@@ -5612,6 +5644,7 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
                         # unit holding it (None for match / map / team data)
     "template_name",    # on_template_applied / _removed (W22): the partial
     "template_path",    # the container's path ('' = the vars root)
+    "template_add",     # a partial's on_give: given as a layer (`add`)
     "giver",            # a partial's on_give: the acting unit when an
                         # action body gave it, else None
     "applied_by",       # give, spawn, summon, clone, copy, move, stamp,
@@ -7683,7 +7716,8 @@ class FormulaEngine:
         rng = self._match.formula_rng() if self._match else random
         # Whose roll it is on an action's dice line (V27): this formula's
         # `self`.
-        owner = ctx.target if isinstance(ctx.target, str) else None
+        def _roller() -> Optional[str]:
+            return ctx.target if isinstance(ctx.target, str) else None
         if rng is not random:
             def random_int(lo, hi):
                 return _random_int_impl(rng, lo, hi)
@@ -7698,14 +7732,14 @@ class FormulaEngine:
                 return _shuffle_impl(rng, v)
 
             def roll(spec, label=None):
-                return _roll_impl(rng, spec, label, owner)
+                return _roll_impl(rng, spec, label, _roller())
 
             def chance(percent):
                 return _chance_impl(rng, percent)
 
             def roll_dice(spec, all=False, label=None):
                 return _charge(_roll_dice_impl(rng, spec, all, label,
-                                               owner), "roll_dice")
+                                               _roller()), "roll_dice")
             for fn in (random_int, random_string, pick, shuffle, roll,
                        chance, roll_dice):
                 fn.__wrapped__ = _ALLOWED_FUNCS[fn.__name__]
@@ -11172,8 +11206,8 @@ class FormulaEngine:
             """containers_with_tag(eid, filter, root=None): the dotted paths
             of the unit's var containers (under `root`, else every one)
             whose tags match the filter, in the order the vars hold them
-            (an inventory's `metal` items). Action dicts and `__` keys are
-            left out. Loopable."""
+            (an inventory's `metal` items). Action dicts, `formulas` dicts
+            and `__` keys are left out. Loopable."""
             _id, e = _resolve_entity(eid_t, "containers_with_tag")
             f = _tag_filter_arg(filt, "containers_with_tag")
             if root is not None and (not isinstance(root, str) or not root):
@@ -11184,7 +11218,7 @@ class FormulaEngine:
             def walk(node: Any, path: str) -> None:
                 for k, v in node.items():
                     if not isinstance(v, dict) or str(k).startswith("__") \
-                            or k == "actions":
+                            or k in ("actions", FORMULAS_KEY):
                         continue
                     sub = f"{path}.{k}" if path else str(k)
                     pairs = match.container_tag_sources(e.vars, sub) or []
@@ -11502,8 +11536,8 @@ class FormulaEngine:
                             radius: Any, mv: Any = None,
                             want_id: Any = None, args: Any = None,
                             sets: Any = None, zone: Any = None,
-                            count: Any = 1, fit: Any = "body"
-                            ) -> Any:
+                            count: Any = 1, fit: Any = "body",
+                            layers: Any = None) -> Any:
             if not isinstance(name, str):
                 raise FormulaError(f"{fn}: the template name must be text.")
             if zone is None:
@@ -11528,6 +11562,22 @@ class FormulaEngine:
             if sets is not None and not isinstance(sets, dict):
                 raise FormulaError(f"{fn}: set must be a dict of path -> "
                                    "value ({'team': 'red', 'hp': 20}).")
+            if layers:
+                names = ([w.strip() for w in layers.split(",")]
+                         if isinstance(layers, str) else layers)
+                if not isinstance(names, list) or not all(
+                        isinstance(w, str) and w for w in names):
+                    raise FormulaError(f"{fn}: layers must be a list of "
+                                       f"partial templates (['elite']).")
+                names = [w.strip().lower() for w in names]
+                for w in names:
+                    if _usable(fn, w, _workspace_templates().get(w)) is None:
+                        raise FormulaError(f"{fn}: this server has no "
+                                           f"template `{w}` (layers).")
+                try:
+                    tpl = match.layered_template(key, tpl, names)
+                except VTTError as ex:
+                    raise FormulaError(f"{fn}: {ex}")
             pick = None
             if zone is not None:
                 if not isinstance(zone, str):
@@ -11616,9 +11666,10 @@ class FormulaEngine:
 
         def _summon_template(name: Any, x: Any, y: Any, map: Any = None,
                              id: Any = None, args: Any = None,
-                             set: Any = None) -> Optional[str]:
+                             set: Any = None,
+                             layers: Any = None) -> Optional[str]:
             """summon_template(name, x, y, map=None, id=None, args=None,
-            set=None): spawn the server's saved template `name` (`!template
+            set=None, layers=None): spawn the server's saved template `name` (`!template
             save`) at exactly (x, y), with its body parts.
             Its id is the template name (`guardsman`, then `guardsman2`,
             ...; `mk2`, then `mk2_2`), or `id` (refused when taken). `args` is a dict of the
@@ -11628,37 +11679,40 @@ class FormulaEngine:
             this spawn ({'team': 'red', 'hp': 20, 'name': 'Orc Chief'};
             `name` the display name, any other key a var path), written
             before the unit spawns as the template's own values are.
+            `layers` lays partial templates on the whole unit in order
+            (['elite', 'burning']), under what `set` writes.
             Returns the new id, or None when the code refused."""
             return _template_spawn("summon_template", name, x, y, None, map,
-                                   id, args, set)
+                                   id, args, set, layers=layers)
 
         def _summon_template_near(name: Any, x: Any, y: Any, radius: Any,
                                   map: Any = None, id: Any = None,
-                                  args: Any = None,
-                                  set: Any = None) -> Optional[str]:
+                                  args: Any = None, set: Any = None,
+                                  layers: Any = None) -> Optional[str]:
             """summon_template_near(name, x, y, radius, map=None, id=None,
-            args=None, set=None): summon_template, but at the nearest free
+            args=None, set=None, layers=None): summon_template, but at the nearest free
             cell within `radius` (Chebyshev rings)."""
             if not isinstance(radius, int) or isinstance(radius, bool) \
                     or radius < 0:
                 raise FormulaError("summon_template_near: radius must be a "
                                    "whole number >= 0.")
             return _template_spawn("summon_template_near", name, x, y, radius,
-                                   map, id, args, set)
+                                   map, id, args, set, layers=layers)
 
         def _summon_template_in(name: Any, zone: Any, count: Any = 1,
                                 fit: Any = "body", args: Any = None,
-                                set: Any = None, id: Any = None) -> Any:
+                                set: Any = None, id: Any = None,
+                                layers: Any = None) -> Any:
             """summon_template_in(name, zone, count=1, fit='body',
-            args=None, set=None, id=None): spawn `count` copies of template
+            args=None, set=None, id=None, layers=None): spawn `count` copies of template
             `name` on random free spots of zone `zone` (the match's dice),
             on the zone's map: fit 'body' keeps each whole body inside the
             zone, 'anchor' only its top-left cell. All or nothing. args /
-            set / id as summon_template (id= for one copy). Returns the
-            list of new ids, or None when on_spawn code refused."""
+            set / layers / id as summon_template (id= for one copy).
+            Returns the list of new ids, or None when on_spawn code refused."""
             return _template_spawn("summon_template_in", name, 0, 0, None,
                                    None, id, args, set, zone=zone,
-                                   count=count, fit=fit)
+                                   count=count, fit=fit, layers=layers)
 
         def _has_template(name: Any) -> bool:
             """has_template(name): True when this server has a saved template
@@ -11737,11 +11791,13 @@ class FormulaEngine:
             return sorted(_readable_templates())
 
         def _give_template(eid_t: Any, path: Any, name: Any,
-                           args: Any = None) -> bool:
-            """give_template(eid, path, name, args=None): give partial
-            template `name` to the unit at var `path` (None = the
+                           args: Any = None, add: Any = False) -> bool:
+            """give_template(eid, path, name, args=None, add=False): give
+            partial template `name` to the unit at var `path` (None = the
             template's default path), marked so the unit's own changes to
-            it are recorded (`!template give`). `args` is a dict of the
+            it are recorded (`!template give`). `add=True` lays it on the
+            container there as a layer (`!template give ... add`), which
+            take_template takes off again. `args` is a dict of the
             args the template declares. A template with `on_give` runs that
             code for the give (from inside its own code this builds the
             container plainly). Returns True, or False when the code
@@ -11776,7 +11832,8 @@ class FormulaEngine:
             try:
                 ok, why, log, _p = _sync(_action.template_give(
                     match, mgr_local, buf, e, key, path or None,
-                    dict(args or {}), giver=_action.current_giver()))
+                    dict(args or {}), giver=_action.current_giver(),
+                    add=bool(add)))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(f"give_template: {ex}")
             if top and buf is not ctx_local and getattr(buf, "out", None):
@@ -11790,19 +11847,61 @@ class FormulaEngine:
             engine._note_affected(e.id)
             return True
 
-        def _template_of(eid_t: Any, path: Any = "") -> Any:
-            """template_of(eid, path=""): the name of the partial template
-            the container at `path` ('' = the unit's vars) is built from,
-            or None."""
-            _, e = _resolve_entity(eid_t, "template_of")
-            if not isinstance(path, str):
-                raise FormulaError("template_of(eid, path): path must be a "
-                                   "string.")
+        def _take_template(eid_t: Any, path: Any, name: Any) -> bool:
+            """take_template(eid, path, name): take layer `name` off the
+            unit's container at var `path` (`!template take`): what the
+            layer changed goes back, the unit's own later changes stay.
+            True, or False when the container has no such layer."""
+            _, e = _resolve_entity(eid_t, "take_template")
+            if not isinstance(path, str) or not isinstance(name, str):
+                raise FormulaError("take_template(eid, path, name): path and "
+                                   "name must be text.")
+            key = name.strip().lower()
+            mk = _template_marker(e, path)
+            if mk is None or key not in [
+                    x for x in (mk.get("layers") or [])[
+                        mk.get("base_layers") or 0:]]:
+                return False
+            try:
+                log = match.take_layer(e, path, key)
+            except (VTTError, NotFound) as ex:
+                raise FormulaError(f"take_template: {ex}")
+            match.surface_log(log)
+            engine._note_affected(e.id)
+            return True
+
+        def _template_marker(e: Any, path: str) -> Optional[Dict[str, Any]]:
             node: Any = e.vars
             for k in ([] if path in ("", ".") else path.split(".")):
                 node = node.get(k) if isinstance(node, dict) else None
             mk = node.get(TEMPLATE_MARKER) if isinstance(node, dict) else None
-            got = mk.get("name") if isinstance(mk, dict) else None
+            return mk if isinstance(mk, dict) else None
+
+        def _template_layers(eid_t: Any, path: Any = "") -> List[Any]:
+            """template_layers(eid, path=""): the partials laid on the
+            container at `path` ('' = the unit's vars) as layers, in the
+            order added; [] without any. The one it is built from is
+            template_of's."""
+            _, e = _resolve_entity(eid_t, "template_layers")
+            if not isinstance(path, str):
+                raise FormulaError("template_layers(eid, path): path must "
+                                   "be a string.")
+            mk = _template_marker(e, path) or {}
+            hidden = private_template_names(
+                _workspace_templates(),
+                getattr(match, "_view_templates", None))
+            return [PRIVATE_REF_TEXT if x in hidden else x
+                    for x in mk.get("layers") or [] if isinstance(x, str)]
+
+        def _template_of(eid_t: Any, path: Any = "") -> Any:
+            """template_of(eid, path=""): the name of the partial template
+            the container at `path` ('' = the unit's vars) is built from,
+            or None (its layers: template_layers)."""
+            _, e = _resolve_entity(eid_t, "template_of")
+            if not isinstance(path, str):
+                raise FormulaError("template_of(eid, path): path must be a "
+                                   "string.")
+            got = (_template_marker(e, path) or {}).get("name")
             if got is not None and got in private_template_names(
                     _workspace_templates(),
                     getattr(match, "_view_templates", None)):
@@ -11810,6 +11909,8 @@ class FormulaEngine:
             return got
 
         ns["give_template"]        = _give_template
+        ns["take_template"]        = _take_template
+        ns["template_layers"]      = _template_layers
         ns["template_of"]          = _template_of
         ns["summon_template"]      = _summon_template
         ns["summon_template_in"]   = _summon_template_in
@@ -16572,102 +16673,241 @@ class FormulaEngine:
         # recursion guard (self._fn_depth vs the limit rule) prevents an
         # unbounded recursive function from blowing the stack.
         funcs = getattr(match, "formula_functions", None) or {}
-        if funcs:
-            limit = int(match.rules.get(
-                "formula_function_recursion_limit", 64))
+        limit = int(match.rules.get(
+            "formula_function_recursion_limit", 64)) if match else 64
+        # The `self` this namespace was built for. eval_at() (#656) runs a
+        # unit's stored formula with `self` = that unit by switching
+        # ctx.target for the call (every binding below reads it when
+        # called); the bare names `self` / `parent` are rebound per body.
+        home_self = ctx.target
 
-            def _bind(fdef, args, kwargs) -> Dict[str, Any]:
-                """The call's parameter values: positional ones in order,
-                then the named ones, then the defaults (#2: `f(1, b=2)`)."""
-                params = fdef.params
-                defaults = getattr(fdef, "defaults", None) or {}
-                if len(args) > len(params):
-                    most = (f"at most {len(params)}" if defaults
-                            else f"{len(params)}")
+        def _self_names(call_ns: Dict[str, Any]) -> None:
+            if ctx.target == home_self:
+                return
+            call_ns["self"] = ctx.target
+            e_ = match.entities.get(ctx.target) if ctx.target else None
+            call_ns["parent"] = (e_.part_of or None) if e_ is not None \
+                else None
+
+        def _bind(fdef, args, kwargs) -> Dict[str, Any]:
+            """The call's parameter values: positional ones in order,
+            then the named ones, then the defaults (#2: `f(1, b=2)`)."""
+            params = fdef.params
+            defaults = getattr(fdef, "defaults", None) or {}
+            if len(args) > len(params):
+                most = (f"at most {len(params)}" if defaults
+                        else f"{len(params)}")
+                raise FormulaError(
+                    f"{fdef.signature()} takes {most} argument(s), got "
+                    f"{len(args)}.")
+            bound = dict(zip(params, args))
+            for k, v in kwargs.items():
+                if k not in params:
                     raise FormulaError(
-                        f"{fdef.signature()} takes {most} argument(s), got "
-                        f"{len(args)}.")
-                bound = dict(zip(params, args))
-                for k, v in kwargs.items():
-                    if k not in params:
-                        raise FormulaError(
-                            f"{fdef.signature()} has no parameter `{k}`.")
-                    if k in bound:
-                        raise FormulaError(
-                            f"{fdef.signature()} got `{k}` twice (by "
-                            f"position and by name).")
-                    bound[k] = v
-                missing = [p for p in params
-                           if p not in bound and p not in defaults]
-                if missing:
+                        f"{fdef.signature()} has no parameter `{k}`.")
+                if k in bound:
                     raise FormulaError(
-                        f"{fdef.signature()} needs "
-                        + ", ".join(f"`{p}`" for p in missing)
-                        + " (no default).")
-                for p in params:
-                    if p not in bound:
-                        bound[p] = _own_value(defaults[p])
-                return bound
+                        f"{fdef.signature()} got `{k}` twice (by "
+                        f"position and by name).")
+                bound[k] = v
+            missing = [p for p in params
+                       if p not in bound and p not in defaults]
+            if missing:
+                raise FormulaError(
+                    f"{fdef.signature()} needs "
+                    + ", ".join(f"`{p}`" for p in missing)
+                    + " (no default).")
+            for p in params:
+                if p not in bound:
+                    bound[p] = _own_value(defaults[p])
+            return bound
 
-            def _make_callable(fdef):
-                def _call(*args, **kwargs):
-                    bound = _bind(fdef, args, kwargs)
-                    if self._fn_depth >= limit:
-                        raise FormulaError(
-                            f"formula function recursion limit "
-                            f"({limit}) exceeded while calling "
-                            f"'{fdef.name}' — likely an unbounded "
-                            f"recursive function."
-                        )
-                    # A call is a step of the loop limit: a function that
-                    # calls itself twice doubles at every level.
-                    _loop_charge(1, f"calls of `{fdef.name}`")
-                    body_code, expr_code = self._compile_function_body(fdef)
-                    # Fresh per-call namespace so parameter bindings from
-                    # one call don't leak into siblings. Inherits all the
-                    # builtins / match funcs / sibling functions from ns.
-                    call_ns = dict(ns)
-                    call_ns.update(bound)
-                    self._fn_depth += 1
-                    try:
-                        # One dict as globals and locals (see _namespace).
-                        if body_code is not None:
-                            exec(body_code, call_ns)
-                        if expr_code is None:
-                            return None
-                        return eval(expr_code, call_ns)
-                    except _ReturnSignal as r:
-                        return r.value          # `return value` (#324)
-                    except FormulaError as ex:
-                        raise _noted(ex, _line_note(
-                            ex, fdef.body, "<formula-fn>",
-                            f"in `{fdef.name}`, "))
-                    except Exception as ex:
-                        # A raw Python error or an engine refusal inside
-                        # the body names the body's own line too (L69: it
-                        # took the caller's line, or none).
-                        from action import (ActionFail, ActionEngineFault,
-                                            ChoiceNeeded)
-                        if isinstance(ex, (ActionFail, ActionEngineFault,
-                                           ChoiceNeeded)):
-                            raise
-                        err = (FormulaError(str(ex))
-                               if isinstance(ex, VTTError) else
-                               FormulaError(
-                                   f"Runtime error: {_runtime_msg(ex)}"))
-                        raise _noted(err, _line_note(
-                            ex, fdef.body, "<formula-fn>",
-                            f"in `{fdef.name}`, ")) from ex
-                    finally:
-                        self._fn_depth -= 1
-                return _call
+        def _run_body(codes: Tuple[Any, Any], bound: Dict[str, Any],
+                      src: str, name: str) -> Any:
+            """Run a compiled `!func` body or stored formula with its
+            arguments bound; its value. The caller checked the recursion
+            limit and charged the step."""
+            body_code, expr_code = codes
+            # Fresh per-call namespace so parameter bindings from
+            # one call don't leak into siblings. Inherits all the
+            # builtins / match funcs / sibling functions from ns.
+            call_ns = dict(ns)
+            _self_names(call_ns)
+            call_ns.update(bound)
+            self._fn_depth += 1
+            try:
+                # One dict as globals and locals (see _namespace).
+                if body_code is not None:
+                    exec(body_code, call_ns)
+                if expr_code is None:
+                    return None
+                return eval(expr_code, call_ns)
+            except _ReturnSignal as r:
+                return r.value          # `return value` (#324)
+            except FormulaError as ex:
+                raise _noted(ex, _line_note(
+                    ex, src, "<formula-fn>", f"in `{name}`, "))
+            except Exception as ex:
+                # A raw Python error or an engine refusal inside
+                # the body names the body's own line too (L69: it
+                # took the caller's line, or none).
+                from action import (ActionFail, ActionEngineFault,
+                                    ChoiceNeeded)
+                if isinstance(ex, (ActionFail, ActionEngineFault,
+                                   ChoiceNeeded)):
+                    raise
+                err = (FormulaError(str(ex))
+                       if isinstance(ex, VTTError) else
+                       FormulaError(
+                           f"Runtime error: {_runtime_msg(ex)}"))
+                raise _noted(err, _line_note(
+                    ex, src, "<formula-fn>", f"in `{name}`, ")) from ex
+            finally:
+                self._fn_depth -= 1
 
-            for fname, fdef in funcs.items():
-                # A `__` name from an older save would replace one of the
-                # engine's helpers (`__read`, `__safe_add`); `!system lint`
-                # reports it, and it is never bound.
-                if not fname.startswith("__"):
-                    ns[fname] = _make_callable(fdef)
+        def _check_depth(what: str) -> None:
+            if self._fn_depth >= limit:
+                raise FormulaError(
+                    f"formula function recursion limit ({limit}) exceeded "
+                    f"while calling {what} — likely an unbounded recursive "
+                    f"function.")
+
+        def _make_callable(fdef):
+            def _call(*args, **kwargs):
+                bound = _bind(fdef, args, kwargs)
+                _check_depth(f"'{fdef.name}'")
+                # A call is a step of the loop limit: a function that
+                # calls itself twice doubles at every level.
+                _loop_charge(1, f"calls of `{fdef.name}`")
+                return _run_body(self._compile_function_body(fdef), bound,
+                                 fdef.body, fdef.name)
+            return _call
+
+        for fname, fdef in funcs.items():
+            # A `__` name from an older save would replace one of the
+            # engine's helpers (`__read`, `__safe_add`); `!system lint`
+            # reports it, and it is never bound.
+            if not fname.startswith("__"):
+                ns[fname] = _make_callable(fdef)
+
+        def _formula_home(owner: Any, path: Any
+                          ) -> Tuple[Any, Any, Optional[str], str, str]:
+            """Where eval_at(owner, path) finds its formula: (the entry or
+            _GET_MISSING, `source`, the unit `self` becomes (None = the
+            caller's), the container for messages, the formula's name)."""
+            import action as _act
+            if not isinstance(path, str) or not path.strip(". "):
+                raise FormulaError(
+                    "eval_at: the path names a formula, as "
+                    "'equipped.sword.to_hit' (the text stands in "
+                    "equipped.sword.formulas.to_hit).")
+            segs = path.split(".")
+            if len(segs) > 1 and segs[-2] == FORMULAS_KEY:
+                del segs[-2]            # written out in full
+            name, cont = segs[-1], ".".join(segs[:-1])
+
+            def under(proxy: Any) -> Any:
+                return proxy.proxy_get(f"{FORMULAS_KEY}.{name}",
+                                       _GET_MISSING)
+            if isinstance(owner, _act.FORMULA_OWNERS):
+                src = _act.sub_source(owner, cont)
+                if src is None:
+                    raise FormulaError(
+                        "eval_at: name the formula alone for this source "
+                        "(eval_at(source, 'to_hit')); it holds no "
+                        "containers.")
+                return under(src), src, None, _act.source_label(src), name
+            ref = parse_store_ref(owner)
+            if ref is not None:
+                token, end = _var_end(owner, "eval_at")
+                full = f"{cont}.{FORMULAS_KEY}" if cont else FORMULAS_KEY
+                found, d = _end_read(token, end, full)
+                rec = d.get(name, _GET_MISSING) if found and isinstance(
+                    d, dict) else _GET_MISSING
+                src = _act.StoreSourceProxy(match, ref, cont)
+                return (rec, src, None,
+                        f"{token} {cont}".strip(), name)
+            eid = _eid(owner)
+            e = match.entities.get(eid) if isinstance(eid, str) else None
+            if e is None:
+                raise FormulaError(
+                    f"eval_at: `{eid}` is a corpse; a stored formula runs "
+                    f"for a living unit." if isinstance(eid, str)
+                    and match.find_corpse(eid) is not None else
+                    f"eval_at: unknown entity id '{eid}'.")
+            if cont.startswith(_act.STATUS_SOURCE_PREFIX) or (
+                    not cont and name.startswith(_act.STATUS_SOURCE_PREFIX)):
+                sname = cont[len(_act.STATUS_SOURCE_PREFIX):]
+                if not cont:
+                    raise FormulaError(
+                        f"eval_at: `{path}` names a status alone; add the "
+                        f"formula's name (`status:burn.tick_damage`).")
+                src = _act.StatusSourceProxy(e, sname)
+                return under(src), src, e.id, f"{e.id} {cont}", name
+            src = _act.SourceProxy(e, cont)
+            return (under(src), src, e.id, f"{e.id} {cont}".strip(), name)
+
+        def _eval_at(owner, path, *, default=_GET_MISSING, **args):
+            """eval_at(owner, path, default=None, **args): run a formula
+            kept in data and return its value. Formulas stand in a
+            container's `formulas` dict; the path leaves that word out:
+            eval_at('hero', 'equipped.sword.to_hit', target='gob')
+            runs hero.equipped.sword.formulas.to_hit. `owner` is a unit, a store
+            (`zone:<name>`, `team:<t>`, `map:<name>`, `match`), or `source` /
+            `this_action` in an action; 'status:burn.tick_damage' names a
+            status the unit holds. Inside it `self` is that unit (the
+            caller's for a store or a source), `source` the container, and
+            each named argument its value. An entry is a text, which takes
+            any argument, or {"params": "target, bonus=0", "body": "..."}.
+            With default=, a missing formula gives that value."""
+            rec, src, unit, where, name = _formula_home(owner, path)
+            if rec is _GET_MISSING:
+                if default is not _GET_MISSING:
+                    return default
+                held = (src.proxy_get(FORMULAS_KEY, None) or {})
+                raise FormulaError(
+                    f"eval_at: `{where}` holds no formula `{name}` "
+                    f"(a text under its `{FORMULAS_KEY}`)."
+                    + (" It holds " + ", ".join(
+                        f"`{k}`" for k in list(held)[:12]) + "."
+                       if isinstance(held, dict) and held else "")
+                    + (f" 💡 `{name}` stands there as a plain var: move it "
+                       f"to `{FORMULAS_KEY}.{name}`."
+                       if isinstance(src.proxy_get(name, None), str)
+                       else ""))
+            label = f"{where}.{name}"
+            try:
+                params, defaults, text = stored_formula(rec)
+                if params is None:
+                    check_formula_args(args)
+                    bound = dict(args)
+                else:
+                    bound = _bind(FormulaFunction(name, params, text,
+                                                  defaults=defaults),
+                                  (), args)
+            except FormulaError:
+                raise
+            except VTTError as ex:
+                raise FormulaError(f"eval_at: formula `{label}`: {ex}")
+            _check_depth(f"formula `{label}`")
+            _loop_charge(1, f"runs of formula `{label}`")
+            codes = self._compile_stored(text, frozenset(bound), label)
+            text = normalize_body_source(text)
+            if READ_ONLY_EVAL.get():
+                # A read changes nothing, `source.x = ...` included.
+                src = _ReadOnlyAttrs(src)
+                bound = {k: (_ReadOnlyAttrs(v)
+                             if hasattr(v, "proxy_get") else v)
+                         for k, v in bound.items()}
+            bound["source"] = src
+            was = ctx.target
+            if unit is not None:
+                ctx.target = unit
+            try:
+                return _run_body(codes, bound, text, label)
+            finally:
+                ctx.target = was
+        ns["eval_at"] = _eval_at
 
         # Coordinates are lists in formulas: every built-in function's
         # result has its tuples turned into lists, so a coordinate from
@@ -16897,14 +17137,53 @@ class FormulaEngine:
             raise _hinted(e, fdef.body, "exec", self._match)
 
     def _compile_function_body_impl(self, fdef):
-        known_funcs = self._known_funcs()
-        known_params = frozenset(fdef.params)
+        compiled = self._compile_body(
+            fdef.body, frozenset(fdef.params),
+            f"function '{fdef.name}' body syntax error: ")
         try:
-            full = ast.parse(normalize_body_source(fdef.body), mode="exec")
+            fdef._compiled = compiled
+        except Exception:
+            # FormulaFunction should always allow the attribute; if a
+            # caller passes a different shape, just skip caching.
+            pass
+        return compiled
+
+    def _compile_stored(self, src: str, names: "frozenset[str]",
+                        label: str) -> Tuple[Any, Any]:
+        """The compiled (statements, trailing expression) of a formula
+        kept in data (#656), its arguments' `names` and `source` read by
+        attribute as in an action. Cached for the process by its text, the
+        names and the functions it may call."""
+        key = (src, names, self._known_funcs())
+        got = _STORED_CODE.get(key)
+        if got is not None:
+            return got
+        roots = names | {"source"}
+        try:
+            got = self._compile_body(src, roots,
+                                     f"formula `{label}`: syntax error: ",
+                                     attr_roots=roots)
+        except FormulaError as e:
+            err = _hinted(e, src, "exec", self._match)
+            text = str(err)
+            raise FormulaError(text if f"`{label}`" in text
+                               else f"formula `{label}`: {text}")
+        if len(_STORED_CODE) >= _STORED_CODE_MAX:
+            _STORED_CODE.clear()
+        _STORED_CODE[key] = got
+        return got
+
+    def _compile_body(self, src: str, known_params: "frozenset[str]",
+                      syntax: str, attr_roots: "frozenset[str]" = frozenset()
+                      ) -> Tuple[Any, Any]:
+        """A body compiled into (statements, trailing expression); either
+        is None when the body has none (see _compile_function_body).
+        `syntax` leads a syntax error's message."""
+        known_funcs = self._known_funcs()
+        try:
+            full = ast.parse(normalize_body_source(src), mode="exec")
         except SyntaxError as e:
-            raise FormulaError(
-                f"function '{fdef.name}' body syntax error: {e.msg}"
-            )
+            raise FormulaError(f"{syntax}{e.msg}")
         _refuse_engine_names(full)
         # The body's locals live in its call's own namespace (a fresh
         # copy per call), so a function's `x = ...` never reaches its
@@ -16917,8 +17196,8 @@ class FormulaEngine:
         # Pass known_params so the transformer treats parameter names used
         # as entity[<param>] indices as dynamic runtime values, not
         # literal ids.
-        full = _EntityAccessTransformer(known_params,
-                                        locals_ok=True).visit(full)
+        full = _EntityAccessTransformer(known_params, locals_ok=True,
+                                        attr_roots=attr_roots).visit(full)
         ast.fix_missing_locations(full)
         _validate_tree(full, known_funcs=known_funcs,
                        known_params=known_params)
@@ -16942,19 +17221,13 @@ class FormulaEngine:
             body_code = compile(_guard_arith(full), "<formula-fn>", "exec")
         if trailing_expr is not None:
             expr_tree = ast.Expression(body=trailing_expr)
-            expr_tree = _EntityAccessTransformer(known_params).visit(expr_tree)
+            expr_tree = _EntityAccessTransformer(
+                known_params, attr_roots=attr_roots).visit(expr_tree)
             ast.fix_missing_locations(expr_tree)
             _validate_tree(expr_tree, known_funcs=known_funcs,
                            known_params=known_params)
             expr_code = compile(_guard_arith(expr_tree), "<formula-fn>", "eval")
-        compiled = (body_code, expr_code)
-        try:
-            fdef._compiled = compiled
-        except Exception:
-            # FormulaFunction should always allow the attribute; if a
-            # caller passes a different shape, just skip caching.
-            pass
-        return compiled
+        return body_code, expr_code
 
     @staticmethod
     def _prepare(

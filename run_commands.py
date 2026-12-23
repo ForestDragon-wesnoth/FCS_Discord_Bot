@@ -167,6 +167,15 @@ macro set mac "ent hp gob 4\nlet x = 3"
 table def loot "a,b:2,@gem"
 table def gem "ruby,opal"
 func def dbl x "x * 2"
+ent set_var gob inv.axe.formulas {"swing": "dbl(entity[self].hp) + bonus", "drop": {"params": "n=1", "body": "table_roll('loot')"}}
+ent set_var imp actions.use.target entity
+ent set_var imp actions.use.body "say(eval_at(target, 'inv.axe.swing', bonus=1))"
+template save gob brute definitions=all
+template import keen {"kind": "partial", "path": "inv.axe", "max_layers": 2, "data": {"dmg": {"__add": 2}, "note": {"__append": "!"}, "fx": {"__set": {"a": 1}}}}
+template import elite {"kind": "partial", "data": {"hp": {"__mul": 2}, "max_hp": {"__mul": 2}, "inv": {"axe": {"__template_layers": ["keen"]}}}}
+template give axe hero inv.axe
+template give keen hero inv.axe add
+template spawn goblin 2 9 map=main layers=elite
 alias def hurt "ent damage"
 watch add w "entity[gob].hp < 2" "say('low')"
 selector def reds team=red

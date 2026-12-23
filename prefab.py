@@ -34,17 +34,27 @@ from __future__ import annotations
 import ast
 import copy
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import logic
-from logic import (ZONE_STATUS_AURA_KEY, STATUS_AURA_FIELD, STATUS_LEVELS_FIELD, status_aura_spec, VTTError, Entity, Match, Map, check_id,
+from logic import (ZONE_STATUS_AURA_KEY, STATUS_AURA_FIELD, status_aura_spec, VTTError, Entity, Match, Map, check_id,
                    normalize_zone_def, rotate_direction)
 
 PREFAB_KINDS: Tuple[str, ...] = ("units", "tiles", "zones", "corpses")
 STAMP_MODES: Tuple[str, ...] = ("overlay", "keep", "replace")
-# The libraries a prefab carries definitions from (§8).
+# The libraries a prefab (§8) and a template (#676) carry definitions from,
+# each with the formula index's kind for its names and its word in replies.
 PREFAB_LIBRARIES: Tuple[str, ...] = ("tile_templates", "status_definitions",
-                                     "zone_definitions", "formula_functions")
+                                     "zone_definitions", "formula_functions",
+                                     "tables")
+_LIBRARY_KIND = {"tile_templates": "tile_template",
+                 "status_definitions": "status",
+                 "zone_definitions": "zone_def",
+                 "formula_functions": "function", "tables": "table"}
+LIBRARY_WORDS = {"tile_templates": "tile template",
+                 "status_definitions": "status",
+                 "zone_definitions": "zone definition",
+                 "formula_functions": "function", "tables": "table"}
 # The var-name rules a stamp reads saved units with (a unit dict's own
 # var_names first).
 _FOOTPRINT_RULES = ("footprint_width_var", "footprint_height_var")
@@ -127,31 +137,6 @@ def _unit_cells(m: Match, u: Entity) -> List[Tuple[int, int]]:
         return [(u.x, u.y)]
 
 
-def _used_funcs(m: Match, texts: List[str]) -> Set[str]:
-    """The match's `!func`s named as calls in `texts`, and those they call
-    in turn."""
-    import formula_index
-    found: Set[str] = set()
-    pending = list(texts)
-    while pending:
-        text = pending.pop()
-        got = formula_index.analyze(text, "exec")
-        if got.error is None:
-            # The formula index's calls and function values (a name
-            # handed to map_with / filter_with / sort_by too).
-            named = {c.name for c in got.calls} | {
-                r.value for r in got.refs if r.kind == "function"}
-        else:
-            named = {fname for fname in m.formula_functions if re.search(
-                rf"(?<![\w.]){re.escape(fname)}\s*\(", text)}
-        for fname in sorted(named):
-            fn = m.formula_functions.get(fname)
-            if fn is not None and fname not in found:
-                found.add(fname)
-                pending.append(fn.body)
-    return found
-
-
 def _strings(value: Any, out: List[str]) -> None:
     if isinstance(value, str):
         out.append(value)
@@ -197,10 +182,7 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
         kept = [i for i in members if i in saved_ids]
         if kept:
             data["groups"][g] = kept
-    data["definitions"] = _collect_definitions(mgr, m, data, definitions_all)
-    for lib in list(data["definitions"]):
-        if not data["definitions"][lib]:
-            del data["definitions"][lib]
+    data["definitions"] = collect_definitions(mgr, m, data, definitions_all)
     return data, notes
 
 
@@ -475,122 +457,234 @@ def _relative_corpse(corpse: Dict[str, Any], ox: int, oy: int
     return c
 
 
-def _collect_definitions(mgr: Any, m: Match, data: Dict[str, Any],
-                         every: bool) -> Dict[str, Dict[str, Any]]:
-    """The definitions the contents use: the match-level ones the system
-    lacks or holds differently, or with `every` all of them."""
-    sysobj = mgr.systems.get(m.system_name) if mgr is not None else None
-
-    def sys_lib(kind: str) -> Dict[str, Any]:
-        return mgr.system_library(sysobj, kind) if sysobj is not None else {}
-
-    out: Dict[str, Dict[str, Any]] = {k: {} for k in PREFAB_LIBRARIES}
-    # Every level: the rectangle and the carried maps inside it (#509).
-    levels = map_levels(data)
-    tnames = {t.get("_template") for lv in levels
-              for _x, _y, t in lv.get("tiles") or []
-              if isinstance(t.get("_template"), str)}
-    for tn in sorted(tnames):
-        tpl = m.tile_templates.get(tn)
-        if tpl is None:
-            continue
-        mine = tpl.to_dict()
-        if every or sys_lib("tile_templates").get(tn) != mine:
-            out["tile_templates"][tn] = mine
-    all_zones = [z for lv in levels for z in (lv.get("zones") or {}).values()]
-    znames = {z.get("def") for z in all_zones
-              if isinstance(z.get("def"), str)}
-    for zn in sorted(znames):
-        zd = m.zone_definitions.get(zn)
-        if zd is None:
-            continue
-        mine = normalize_zone_def(zd)
-        if every or normalize_zone_def(
-                sys_lib("zone_definitions").get(zn) or {}) != mine \
-                or zn not in sys_lib("zone_definitions"):
-            out["zone_definitions"][zn] = mine
-    snames: Set[str] = set()
-    bodies = [u for lv in levels for u in lv.get("units") or []]
-    for lv in levels:
-        for _x, _y, _cid, c in lv.get("corpses") or []:
-            bodies += [c.get("entity")] + list(c.get("parts") or [])
-    for b in bodies:
-        if isinstance(b, dict) and isinstance(b.get("status"), dict):
-            snames |= set(b["status"])
-    # The statuses its zones grant (#136): their own grants and those of
-    # the zone definitions carried.
-    for z in all_zones + [
-            m.zone_definitions.get(zn) or {} for zn in znames]:
-        if isinstance(z, dict) and isinstance(z.get("grants"), dict):
-            snames |= set(z["grants"])
-    # Statuses the units hold, and those the saved formulas and carried
-    # definitions name: a quoted name in a hook, tick or function body (a
-    # lava tile's status_apply(self, 'burn', ...)), a removes / blocked_by
-    # token. What these carry can name more, so the scan repeats until
-    # nothing new turns up; so do the `!func`s called.
-    seen_s: Set[str] = set()
-    seen_f: Set[str] = set()
-    pending = set(snames)
-    while True:
-        for sn in sorted(pending - seen_s):
-            seen_s.add(sn)
-            sd = m.status_definitions.get(sn)
-            if sd is None:
-                continue
-            if every or sys_lib("status_definitions").get(sn) != sd:
-                out["status_definitions"][sn] = copy.deepcopy(sd)
-        texts: List[str] = []
-        _strings({k: v for k, v in data.items() if k != "definitions"},
-                 texts)
-        _strings(out, texts)
-        for fname in sorted(_used_funcs(m, texts) - seen_f):
-            seen_f.add(fname)
-            fn = m.formula_functions[fname]
-            texts.append(fn.body)
-            mine = fn.to_dict()
-            if every or sys_lib("formula_functions").get(fname) != mine:
-                out["formula_functions"][fname] = mine
-        pending = {sn for sn in m.status_definitions if sn not in seen_s
-                   and any(_names_status(t, sn) for t in texts)}
-        for sn in list(seen_s):
-            sd = m.status_definitions.get(sn) or {}
-            # The zone definition its aura names (#439), and what that
-            # definition grants.
-            for zn in _aura_definitions(sd):
-                zd = m.zone_definitions.get(zn)
-                if zd is None or zn in out["zone_definitions"]:
-                    continue
-                mine = normalize_zone_def(zd)
-                if every or normalize_zone_def(
-                        sys_lib("zone_definitions").get(zn) or {}) != mine \
-                        or zn not in sys_lib("zone_definitions"):
-                    out["zone_definitions"][zn] = mine
-                if isinstance(zd.get("grants"), dict):
-                    pending |= {g for g in zd["grants"]
-                                if g in m.status_definitions
-                                and g not in seen_s}
-            for k in ("removes", "blocked_by"):
-                v = sd.get(k)
-                toks = v if isinstance(v, list) \
-                    else str(v).split(",") if v else []
-                pending |= {str(t).strip() for t in toks
-                            if str(t).strip() in m.status_definitions
-                            and str(t).strip() not in seen_s}
-        if not pending:
-            return out
+def definition_entry(m: Match, lib: str, name: str) -> Any:
+    """Match `m`'s own definition `name` of library `lib` as a prefab or a
+    template stores it (JSON), None when it has none."""
+    got = (getattr(m, lib, None) or {}).get(name)
+    if got is None:
+        return None
+    if lib in ("tile_templates", "formula_functions"):
+        return got.to_dict()
+    if lib == "zone_definitions":
+        return normalize_zone_def(got)
+    return copy.deepcopy(got)
 
 
-def _aura_definitions(sd: Dict[str, Any]) -> List[str]:
-    """The zone definitions a status definition's aura field names, its
-    own and its level entries' (#439)."""
-    out: List[str] = []
-    for d in [sd] + [v for v in (sd.get(STATUS_LEVELS_FIELD) or {}).values()
-                     if isinstance(v, dict)] \
-            if isinstance(sd.get(STATUS_LEVELS_FIELD) or {}, dict) else [sd]:
-        spec = status_aura_spec(d.get(STATUS_AURA_FIELD))
-        if spec is not None and spec["definition"] not in out:
-            out.append(spec["definition"])
+def _same_definition(lib: str, a: Any, b: Any) -> bool:
+    if a is None or b is None:
+        return False
+    if lib == "zone_definitions":
+        a, b = normalize_zone_def(a), normalize_zone_def(b)
+    return a == b
+
+
+def _names_in_data(node: Any, found: Set[Tuple[str, str]],
+                   refs: Set[str]) -> None:
+    """The definitions saved data names by its own fields: a tile's
+    template, a zone's definition, statuses held and granted (#136, #290,
+    items' included), what a lifetime turns into, a status's removes /
+    blocked_by / suspended_by and its aura's zone definition; `refs` the
+    partial templates it is built from."""
+    if isinstance(node, list):
+        for v in node:
+            _names_in_data(v, found, refs)
+        return
+    if not isinstance(node, dict):
+        return
+    for k, v in node.items():
+        if k == "_template" and isinstance(v, str):
+            found.add(("tile_templates", v))
+        elif k == "def" and isinstance(v, str):
+            found.add(("zone_definitions", v))
+        elif k == "expires_into" and isinstance(v, str):
+            found.add(("zone_definitions", v))
+            found.add(("tile_templates", v))
+        elif k in ("status", "grants") and isinstance(v, dict):
+            found.update(("status_definitions", str(n)) for n in v)
+        elif k in ("removes", "blocked_by", "suspended_by"):
+            toks = v if isinstance(v, list) else str(v or "").split(",")
+            found.update(("status_definitions", str(t).strip())
+                         for t in toks)
+        elif k == STATUS_AURA_FIELD:
+            spec = status_aura_spec(v)
+            if spec is not None:
+                found.add(("zone_definitions", spec["definition"]))
+        elif k in (logic.TEMPLATE_MARKER, logic.TEMPLATE_LAYERS):
+            refs.update(x for x in (v if isinstance(v, list) else [v])
+                        if isinstance(x, str))
+        if isinstance(v, (dict, list)):
+            _names_in_data(v, found, refs)
+
+
+def _names_in_text(m: Match, text: str, table: bool = False,
+                   more: Any = None) -> Set[Tuple[str, str]]:
+    """The definitions a stored text names: a formula's calls and the names
+    in its known argument positions (the formula index's: table_roll('loot'),
+    zone_place('fire', ...), a function handed to map_with), a status
+    quoted anywhere (`status_apply(self, 'burn', ...)` through a local or
+    a `cmd()` text), a table's `@sub` entries. `more`: definitions the
+    match lacks whose names count too."""
+    import formula_index
+    out: Set[Tuple[str, str]] = set()
+    got = formula_index.analyze(text, "table" if table else "exec")
+    kinds = {v: k for k, v in _LIBRARY_KIND.items()}
+    if got.error is None:
+        out.update(("formula_functions", c.name) for c in got.calls)
+        out.update((kinds[r.kind], r.value) for r in got.refs
+                   if r.kind in kinds)
+    elif not table:
+        out.update(("formula_functions", fname)
+                   for fname in [*m.formula_functions, *(more or {}).get(
+                       "formula_functions", ())] if re.search(
+                       rf"(?<![\w.]){re.escape(fname)}\s*\(", text))
+    if not table:
+        out.update(("status_definitions", sn)
+                   for sn in [*m.status_definitions, *(more or {}).get(
+                       "status_definitions", ())]
+                   if _names_status(text, sn))
     return out
+
+
+def collect_definitions(mgr: Any, m: Match, data: Dict[str, Any],
+                        every: bool, before: Any = None
+                        ) -> Dict[str, Dict[str, Any]]:
+    """The definitions `data` (a prefab, a template) uses: those of the
+    match the system lacks or holds differently, or with `every` all of
+    them. A definition used can use more (a status's tick calling a
+    `!func`, a table's `@sub` entries, a partial template the data is built
+    on), so the search repeats until nothing new turns up. `before`: the
+    definitions the data carried, whose copy stands in for one this match
+    lacks."""
+    sysobj = mgr.systems.get(m.system_name) if mgr is not None else None
+    used: Dict[Tuple[str, str], Any] = {}
+    partials: Set[str] = set()
+    nodes: List[Tuple[Any, bool]] = [
+        ({k: v for k, v in data.items() if k != "definitions"}, False)]
+    # A carried map's default ground (#472) is a tile template by name.
+    for lv in map_levels(data)[1:]:
+        gvar = str((lv.get("map_var_names") or {}).get("map_ground_var")
+                   or m.rules.get("map_ground_var", "ground"))
+        g = (lv.get("vars") or {}).get(gvar)
+        if isinstance(g, str):
+            nodes.append(({"_template": g}, False))
+    while nodes:
+        node, table = nodes.pop()
+        found: Set[Tuple[str, str]] = set()
+        refs: Set[str] = set()
+        texts: List[str] = []
+        _names_in_data(node, found, refs)
+        _strings(node, texts)
+        for t in texts:
+            found |= _names_in_text(m, t, table, before)
+        for key in sorted(found):
+            if key in used:
+                continue
+            entry = definition_entry(m, *key)
+            if entry is None:
+                entry = copy.deepcopy(((before or {}).get(key[0])
+                                       or {}).get(key[1]))
+            if entry is None:
+                continue
+            used[key] = entry
+            nodes.append((logic.entry_body(entry) if key[0] == "tables"
+                          else entry, key[0] == "tables"))
+        for r in sorted(refs - partials):
+            partials.add(r)
+            pdata = m.partial_data(r)
+            if isinstance(pdata, dict):
+                nodes.append((pdata, False))
+    out: Dict[str, Dict[str, Any]] = {}
+    for lib in PREFAB_LIBRARIES:
+        held = (mgr.system_library(sysobj, lib)
+                if sysobj is not None else {})
+        for (kind, name), entry in sorted(
+                used.items(), key=lambda kv: kv[0]):
+            if kind == lib and (every or not _same_definition(
+                    lib, held.get(name), entry)):
+                out.setdefault(lib, {})[name] = entry
+    return out
+
+
+def check_definitions(raw: Any, who: str) -> Dict[str, Dict[str, Any]]:
+    """The `definitions` a prefab or a template carries, each entry checked
+    as its own editor checks it; `who` leads every refusal."""
+    from formula import check_table_text
+    if not isinstance(raw, dict):
+        raise VTTError(f"{who}: `definitions` must be an object.")
+    out: Dict[str, Dict[str, Any]] = {}
+    for lib, entries in raw.items():
+        if lib not in PREFAB_LIBRARIES or not isinstance(entries, dict):
+            raise VTTError(f"{who}: `definitions` holds "
+                           + ", ".join(PREFAB_LIBRARIES) + " only.")
+        kept: Dict[str, Any] = {}
+        for ename, entry in entries.items():
+            if lib == "tables":
+                got = logic.entry_from_json(entry)
+                if got is None:
+                    raise VTTError(f"{who}: table `{ename}` must be its "
+                                   f"entries as text.")
+                logic.check_id("table name", ename)
+                try:
+                    check_table_text(ename, logic.entry_body(got),
+                                     logic.entry_bodies(entries))
+                except VTTError as ex:
+                    raise VTTError(f"{who}: table `{ename}`: {ex}")
+                kept[ename] = got
+                continue
+            if not isinstance(entry, dict):
+                raise VTTError(f"{who}: definition "
+                               f"`{lib}:{ename}` must be an object.")
+            if lib == "tile_templates":
+                entry = _check_tile_template(entry, "", ename, owner=who)
+            elif lib == "formula_functions":
+                entry = _check_formula_function(entry, "", ename, owner=who)
+            elif lib == "status_definitions":
+                _check_status_definition(entry, "", ename, owner=who)
+            elif lib == "zone_definitions":
+                entry = _check_zone_definition(entry, ename, who)
+            kept[ename] = entry
+        if kept:
+            out[lib] = kept
+    return out
+
+
+def merge_definitions(m: Match, defs: Any
+                      ) -> Tuple[List[Tuple[str, str]],
+                                 List[Tuple[str, str]]]:
+    """Carried definitions into the match: a missing one is added, one the
+    match holds with other content stays the match's. Returns (added,
+    differing), each as (library, name)."""
+    added: List[Tuple[str, str]] = []
+    differs: List[Tuple[str, str]] = []
+    for lib in PREFAB_LIBRARIES:
+        entries = (defs or {}).get(lib)
+        for name, entry in (entries.items()
+                            if isinstance(entries, dict) else ()):
+            store = getattr(m, lib)
+            if lib == "tile_templates":
+                new: Any = logic.SpecialTileTemplate.from_dict(
+                    dict(entry, name=name))
+                flat = new.to_dict()
+            elif lib == "formula_functions":
+                new = logic.FormulaFunction.from_dict(dict(entry, name=name))
+                flat = new.to_dict()
+            elif lib == "zone_definitions":
+                new = flat = normalize_zone_def(entry)
+            else:
+                new = flat = copy.deepcopy(entry)
+            if name not in store:
+                store[name] = new
+                added.append((lib, name))
+            elif not _same_definition(lib, definition_entry(m, lib, name),
+                                      flat):
+                differs.append((lib, name))
+    return added, differs
+
+
+def definitions_text(names: Iterable[Tuple[str, str]]) -> str:
+    """`function `dmg`, status `burn``: (library, name) pairs in words."""
+    return ", ".join(f"{LIBRARY_WORDS.get(lib, lib)} `{n}`"
+                     for lib, n in names)
 
 
 def _names_status(text: str, sname: str) -> bool:
@@ -647,22 +741,7 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
                                                 for i in members):
             raise VTTError(f"{who}: group `{g}` must list units "
                            f"of the prefab.")
-    for lib, entries in d["definitions"].items():
-        if lib not in PREFAB_LIBRARIES or not isinstance(entries, dict):
-            raise VTTError(f"{who}: `definitions` holds "
-                           + ", ".join(PREFAB_LIBRARIES) + " only.")
-        for ename, entry in entries.items():
-            if not isinstance(entry, dict):
-                raise VTTError(f"{who}: definition "
-                               f"`{lib}:{ename}` must be an object.")
-            if lib == "tile_templates":
-                entries[ename] = _check_tile_template(entry, name, ename)
-            elif lib == "formula_functions":
-                entries[ename] = _check_formula_function(entry, name, ename)
-            elif lib == "status_definitions":
-                _check_status_definition(entry, name, ename)
-            elif lib == "zone_definitions":
-                entries[ename] = _check_zone_definition(entry, ename, who)
+    d["definitions"] = check_definitions(d["definitions"], who)
     return d
 
 
@@ -1570,7 +1649,15 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
             if want != mp.voids:
                 _, vlog = m.set_voids(mp, want, confirm=True)
                 log.extend(vlog)
-        _merge_definitions(m, pf, notes)
+        brought, differs = merge_definitions(m, pf.get("definitions"))
+        if brought:
+            notes.append(f"📘 Brought {definitions_text(brought)} to this "
+                         f"match.")
+        if differs:
+            notes.append("⚠️ The match already has its own "
+                         + definitions_text(differs)
+                         + ", which differ from the prefab's; the match's "
+                           "are kept.")
         # Arrival hooks (#557): the stamped units' once all of them and the
         # zones stand, before prefab_stamped; the stamped zones' on the
         # units already there.
@@ -1805,41 +1892,6 @@ def _clear_rect(m: Match, mp: Map, x: int, y: int, w: int, h: int,
             mp.zone_touch(zname)
             if not keep:
                 m.delete_zone(zname)
-
-
-def _merge_definitions(m: Match, pf: Dict[str, Any],
-                       notes: List[str]) -> None:
-    """A prefab's definitions into the match: a missing one is added, one
-    that exists with other content keeps the match's, with a ⚠️."""
-    defs = pf.get("definitions") or {}
-    differs: List[str] = []
-    for tn, entry in (defs.get("tile_templates") or {}).items():
-        tpl = logic.SpecialTileTemplate.from_dict(dict(entry, name=tn))
-        if tn not in m.tile_templates:
-            m.tile_templates[tn] = tpl
-        elif m.tile_templates[tn].to_dict() != tpl.to_dict():
-            differs.append(f"tile template `{tn}`")
-    for zn, entry in (defs.get("zone_definitions") or {}).items():
-        entry = normalize_zone_def(entry)
-        if zn not in m.zone_definitions:
-            m.zone_definitions[zn] = entry
-        elif normalize_zone_def(m.zone_definitions[zn]) != entry:
-            differs.append(f"zone definition `{zn}`")
-    for sn, entry in (defs.get("status_definitions") or {}).items():
-        if sn not in m.status_definitions:
-            m.status_definitions[sn] = copy.deepcopy(entry)
-        elif m.status_definitions[sn] != entry:
-            differs.append(f"status definition `{sn}`")
-    for fn, entry in (defs.get("formula_functions") or {}).items():
-        f = logic.FormulaFunction.from_dict(entry)
-        if fn not in m.formula_functions:
-            m.formula_functions[fn] = f
-        elif m.formula_functions[fn].to_dict() != f.to_dict():
-            differs.append(f"function `{fn}`")
-    if differs:
-        notes.append("⚠️ The match already has its own " + ", ".join(differs)
-                     + ", which differ from the prefab's; the match's are "
-                       "kept.")
 
 
 def _turn_facing(d: Dict[str, Any], turn: Turn) -> None:

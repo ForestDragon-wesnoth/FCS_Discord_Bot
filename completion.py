@@ -590,6 +590,20 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             root == "template" and slot in ("other", "prefix")):
         return _readable_template_names(mgr, ctx)
     if slot == "partial":
+        if root == "template" and sub == "take" and m is not None \
+                and ent in _entity_ids(mgr, ctx):
+            # The layers of the container (#673), read like its vars.
+            from vtt_commands import _var_reader
+            reader = _var_reader(ctx, mgr, mgr.active_by_channel.get(
+                ctx.channel_key))
+            u = m.entities[ent]
+            _f, node = logic._rel_get(
+                u.vars if reader is None else m.reader_vars(u, None, reader),
+                binds.get("path", ""))
+            mk = node.get(logic.TEMPLATE_MARKER) if isinstance(
+                node, dict) else None
+            on = logic.marker_names(mk)[1:] if isinstance(mk, dict) else []
+            return [n for n in _readable_template_names(mgr, ctx) if n in on]
         return [n for n in _readable_template_names(mgr, ctx)
                 if mgr.templates[n].get("kind") == "partial"]
     if slot in ("system", "dest_match") or (root == "match" and slot == "id"):
@@ -959,6 +973,13 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
           and root == "template" and m is not None):
         # #502: a spawn in a zone, the zones the channel's view sees.
         out |= {f"in={n}" for n in _zones(m, ctx)}
+    elif (word.lower().startswith("layers=") and "layers" in walk.keys
+          and root == "template"):
+        # #673: partials, one after a comma each.
+        head, _, _last = word.partition("=")[2].rpartition(",")
+        pre = f"layers={head}," if head else "layers="
+        out |= {pre + n for n in _readable_template_names(mgr, ctx)
+                if mgr.templates[n].get("kind") == "partial"}
     elif (word.lower().startswith("from=") and "from" in walk.keys
           and root == "map"):
         out |= {f"from={n}" for n in getattr(mgr, "prefabs", {}) or {}}

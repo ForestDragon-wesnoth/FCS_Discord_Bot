@@ -1670,8 +1670,8 @@ def template_routed(word: str):
 def template_marker_list(value: Any, prefix: str = ""
                          ) -> List[Tuple[str, str, Dict[str, Any]]]:
     """(path, template name, container) of every live partial marker in
-    `value`, outermost first (a container's nested markers follow it);
-    `prefix` is the path of `value` itself."""
+    `value`, outermost first (a container's layers follow its base partial,
+    its nested markers those); `prefix` is the path of `value` itself."""
     out: List[Tuple[str, str, Dict[str, Any]]] = []
 
     def walk(node: Any, path: str) -> None:
@@ -1679,7 +1679,7 @@ def template_marker_list(value: Any, prefix: str = ""
             return
         mk = node.get(TEMPLATE_MARKER)
         if _is_live_marker(mk):
-            out.append((path, mk["name"], node))
+            out.extend((path, n, node) for n in marker_names(mk))
         for k, v in node.items():
             if k != TEMPLATE_MARKER and isinstance(v, dict):
                 walk(v, f"{path}.{k}" if path else str(k))
@@ -6317,6 +6317,26 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "`!template save ... save_entities_inside=on|off` decides for "
             "one save. Either way a spawn rebuilds each map as `<new unit "
             "id>_<role>`, with the units' ids kept when free, else numbered."
+        ),
+    },
+    "template_save_definitions": {
+        "default": "used",
+        "schema": {"type": "str", "choices": ["used", "all", "none"]},
+        "desc": (
+            "#676: which definitions `!template save` keeps with a template: "
+            "the `!func`s, statuses, tables, zone definitions and tile "
+            "templates its unit (or a partial's data) uses, in formulas or "
+            "by name, what those use in turn included. `used` (default): "
+            "those of the match its system lacks or holds differently, as a "
+            "prefab does; `all`: every one it uses, so the template works in "
+            "a match of any system; `none`: nothing. A spawn, a summon or a "
+            "give adds the ones the match lacks; one the match holds "
+            "differently stays the match's, with a ⚠️ for hosts once per "
+            "match. `!template save ... definitions=<mode>` decides for one "
+            "save, `!template definitions <name>` lists, refreshes or "
+            "clears them. Whoever hosts a match a template was spawned in "
+            "reads the definitions it brought there, a private template's "
+            "too."
         ),
     },
     "template_pinning": {
@@ -14348,6 +14368,67 @@ def parse_func_params(token: str) -> Tuple[List[str], Dict[str, Any]]:
     return names, defaults
 
 
+# Formulas kept in data (#656): a container's `formulas` dict, name -> a
+# formula text (or a number), or {"params": "target, bonus=0", "body": ...},
+# run by eval_at(). Only texts under this key run, so the formula index
+# (search, lint, renames) and formula_text_visibility know every one.
+FORMULAS_KEY = "formulas"
+_FORMULA_RECORD_KEYS = frozenset({"params", "body", "description"})
+
+
+def stored_formula(rec: Any) -> Tuple[Optional[List[str]], Dict[str, Any],
+                                      str]:
+    """One entry of a `formulas` dict as (parameter names, their defaults,
+    text); the names are None when the entry declares none (it takes
+    whatever a call names). VTTError naming what is wrong with it."""
+    if isinstance(rec, (int, float)) and not isinstance(rec, bool):
+        return None, {}, repr(rec)
+    if isinstance(rec, str):
+        if not rec.strip():
+            raise VTTError("it is empty")
+        return None, {}, rec
+    if not isinstance(rec, dict):
+        raise VTTError("it must be a formula text, a number or "
+                       "{\"params\": ..., \"body\": ...}")
+    extra = sorted(str(k) for k in rec if k not in _FORMULA_RECORD_KEYS)
+    if extra:
+        raise VTTError("it holds " + ", ".join(f"`{k}`" for k in extra)
+                       + ", which a stored formula doesn't take (params, "
+                         "body, description)")
+    body = rec.get("body")
+    if isinstance(body, (int, float)) and not isinstance(body, bool):
+        body = repr(body)
+    if not isinstance(body, str) or not body.strip():
+        raise VTTError("it has no `body` text")
+    raw = rec.get("params")
+    if raw is None:
+        return None, {}, body
+    if isinstance(raw, list):
+        raw = ",".join(str(x) for x in raw)
+    if not isinstance(raw, str):
+        raise VTTError("its `params` must be text (`target, bonus=0`)")
+    names, defaults = parse_func_params(raw)
+    check_formula_args(names, defaults)
+    return names, defaults, body
+
+
+def check_formula_args(names: Iterable[Any],
+                       defaults: Optional[Dict[str, Any]] = None) -> None:
+    """Refuse argument names a stored formula couldn't read: `source` is
+    its container, and the rest as for a `!func`'s parameters."""
+    from formula import _ENTITY_TOKEN_NAMES
+    names = list(names)
+    for n in names:
+        if n == "source" or n in _ENTITY_TOKEN_NAMES or n == "match" \
+                or keyword.iskeyword(str(n)):
+            raise VTTError(f"argument name `{n}` is taken: `source` is the "
+                           f"container holding the formula, `self` the unit"
+                           if n in ("source", "self") else
+                           f"argument name `{n}` is reserved by the formula "
+                           f"engine")
+    check_formula_function("stored_formula", names, defaults)
+
+
 # Action built-ins and bindings a `!func` name would never reach.
 _FORMULA_RESERVED_NAMES = frozenset({"cmd", "fail", "choose", "choose_number",
                                      "source", "args"})
@@ -16590,7 +16671,7 @@ class Entity:
             hook_log = m.template_change(
                 self, template_marker_list(old_post_attempt, path),
                 template_marker_list(stored, path), route or "write",
-                "replace")
+                "take" if route == "take" else "replace")
             combined += m._take_surfaced(mark) + hook_log
         # verbosity 'detailed': annotate a DESTRUCTIVE write — one that
         # replaced an existing subtree, so `inventory = 5` over a populated
@@ -27780,7 +27861,7 @@ class Match:
                 _bundle(node[PASSIVES_KEY], base, None)
             for k, v in node.items():
                 if k == PASSIVES_KEY or str(k).startswith("__") \
-                        or k == "actions":
+                        or k in ("actions", FORMULAS_KEY):
                     continue
                 _walk(v, f"{base}.{k}" if base else str(k), depth + 1)
 
@@ -35426,7 +35507,10 @@ class Match:
             self._spatial.notify(e.id)
             for path in self._rename_status_refs(e.vars, old, new, ""):
                 counts["vars"] += 1
-                self.track_template_change(e, path, deleted=False)
+                if path.rsplit(".", 1)[-1] == TEMPLATE_MARKER:
+                    e.mark_changed()        # a layer written out (#673)
+                else:
+                    self.track_template_change(e, path, deleted=False)
         for _mp, _x, _y, _cid, corpse in self.every_corpse():
             bodies = [corpse.get("entity")] + list(corpse.get("parts") or [])
             hit = False
@@ -35501,13 +35585,21 @@ class Match:
     def _rename_status_refs(cls, node: Any, old: str, new: str,
                             prefix: str) -> List[str]:
         """Rename status `old` in the status-naming vars under `node` (in
-        place); returns the dotted paths changed."""
+        place); returns the dotted paths changed, one ending in
+        `__template` or `__template_layers` for a layer written out there
+        (#673)."""
         changed: List[str] = []
         if not isinstance(node, dict):
             return changed
         for key in list(node):
             val = node[key]
             path = f"{prefix}{key}"
+            if key in (TEMPLATE_MARKER, TEMPLATE_LAYERS):
+                for x in written_layers(val):
+                    did = cls._rename_status_refs(x, old, new, "")
+                    if cls._rename_status_removed(x, old, new) or did:
+                        changed.append(path)
+                continue
             if key in cls._STATUS_TOKEN_VARS:
                 renamed = cls._rename_token(val, old, new)
                 if renamed != val:
@@ -35525,9 +35617,30 @@ class Match:
                 node[key] = {(new if k == old else k): v
                              for k, v in val.items()}
                 changed.append(path)
-            elif isinstance(val, dict) and key != TEMPLATE_MARKER:
+            elif isinstance(val, dict):
                 changed += cls._rename_status_refs(val, old, new, path + ".")
         return changed
+
+    @classmethod
+    def _rename_status_removed(cls, node: Dict[str, Any], old: str,
+                               new: str) -> bool:
+        """The `__removed` paths of file-form data `node` naming status
+        `old` under `grants` / `status_resist`, renamed in place."""
+        gone = node.get(TEMPLATE_REMOVED)
+        if not isinstance(gone, list):
+            return False
+        out = []
+        for p in gone:
+            segs = str(p).split(".")
+            for i in range(1, len(segs)):
+                if segs[i] == old and segs[i - 1] in (
+                        (HELD_GRANTS_KEY,) + cls._STATUS_KEYED_VARS):
+                    segs[i] = new
+            out.append(".".join(segs))
+        if out == gone:
+            return False
+        node[TEMPLATE_REMOVED] = out
+        return True
 
     @classmethod
     def _rename_status_default_vars(cls, vals: Dict[str, Any], old: str,
@@ -36707,6 +36820,8 @@ class Match:
                         prob = stored_problem(v, *ACTION_FIELD_MODES[field])
                     elif field == "body" and not isinstance(v, str):
                         prob = "an action's body is a formula text"
+            if FORMULAS_KEY in segs:
+                prob = self._stored_formula_problem(segs, v) or prob
             if prob is None and "modifiers" in segs and field == "op" \
                     and v not in MODIFIER_OPS:
                 prob = (f"`{v}` isn't a modifier op "
@@ -36723,10 +36838,40 @@ class Match:
         tag = self.unit_tag(e.id)
         return [tag + ln for ln in out]
 
+    @staticmethod
+    def _stored_formula_problem(segs: List[str], v: Any) -> Optional[str]:
+        """Why the leaf `v` at `segs`, in or at a `formulas` dict (#656),
+        can't be used by eval_at(); None when it can."""
+        from formula_index import stored_problem
+        i = len(segs) - 1 - segs[::-1].index(FORMULAS_KEY)
+        rest = segs[i + 1:]
+        if "actions" in rest:
+            return None
+        if not rest:
+            return (None if v is None else
+                    f"`{FORMULAS_KEY}` holds formulas by name (name -> text), "
+                    f"not a single value")
+        if len(rest) == 1 or rest[1:] == ["body"]:
+            if isinstance(v, str):
+                return stored_problem(v, "exec")
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return None
+            return "a stored formula is a text or a number"
+        if rest[1:] == ["params"]:
+            try:
+                stored_formula({"params": v, "body": "0"})
+            except VTTError as ex:
+                return str(ex)
+            return None
+        if len(rest) == 2 and rest[1] not in _FORMULA_RECORD_KEYS:
+            return (f"a stored formula takes params, body and description, "
+                    f"not `{rest[1]}`")
+        return None
+
     def unit_formula_texts(self, e: "Entity") -> List[Tuple[str, str]]:
         """(where, formula text) of every formula `e` carries in its own
         data: its passives, the passives and watchers it holds, and the
-        actions in its vars (#371)."""
+        actions and stored formulas in its vars (#371)."""
         out: List[Tuple[str, str]] = []
         for pid, p in e.passives.items():
             out.append((f"passive {pid}", p.formula))
@@ -36739,6 +36884,13 @@ class Match:
                     if isinstance(spec.get(k), str):
                         out.append((f"{src} watcher {wname}", spec[k]))
 
+        def texts(node: Dict[str, Any], path: str) -> None:
+            d = node.get(FORMULAS_KEY)
+            for n, rec in (d.items() if isinstance(d, dict) else ()):
+                body = rec.get("body") if isinstance(rec, dict) else rec
+                if isinstance(body, str):
+                    out.append((f"{path}{FORMULAS_KEY}.{n}", body))
+
         def walk(node: Any, path: str, depth: int) -> None:
             if not isinstance(node, dict) or depth > STORE_DEPTH_LIMIT:
                 return
@@ -36750,8 +36902,11 @@ class Match:
                     for k in ACTION_FORMULA_KEYS:
                         if isinstance(rec.get(k), str):
                             out.append((f"{path}actions.{an}.{k}", rec[k]))
+                    texts(rec, f"{path}actions.{an}.")
+            texts(node, path)
             for k, v in node.items():
-                if k != "actions" and isinstance(v, dict) \
+                if k not in ("actions", FORMULAS_KEY) \
+                        and isinstance(v, dict) \
                         and not str(k).startswith("__"):
                     walk(v, f"{path}{k}.", depth + 1)
         walk(e.vars, "", 0)
@@ -36772,7 +36927,11 @@ class Match:
         for where, src in self.unit_formula_texts(e):
             for fn in unknown_calls(src, known):
                 missing.setdefault(fn, where)
-            if ".actions." in f".{where}":
+            if f".{FORMULAS_KEY}." in f".{where}":
+                why = stored_problem(src, "exec")
+                if why is not None:
+                    broken.append(f"`{where}`: {why}")
+            elif ".actions." in f".{where}":
                 why = stored_problem(src, *ACTION_FIELD_MODES.get(
                     where.rsplit(".", 1)[-1], ("exec", True)))
                 if why is not None:
@@ -38631,6 +38790,64 @@ class Match:
                         p.get("var_names") or out.get("var_names"))))
         return out
 
+    def layered_template(self, name: str, tpl: Dict[str, Any],
+                         layers: List[str]) -> Dict[str, Any]:
+        """Entity template `tpl` with the partials `layers` laid on its
+        whole unit in order (#673; body parts stay as they are): a copy to
+        spawn. A unit built from a partial records them, over the
+        template's own changes; one with plain vars gets their values."""
+        lib = self._template_library()
+        out = copy.deepcopy(tpl)
+        vars_ = out.get("vars") or {}
+        names = self.unit_names_for(out.get("var_names"))
+        base = file_stack(vars_)
+        have = [base[0]] + [x for x in base[1] if isinstance(x, str)] \
+            if base else []
+        for i, x in enumerate(layers):
+            t = lib.get(x)
+            if not isinstance(t, dict) or t.get("kind") != "partial":
+                raise VTTError(f"`{x}` isn't a partial template of this "
+                               f"server, so it can't be a layer of "
+                               f"`{name}`.")
+            limit = template_max_layers(t)
+            if (have + layers[:i + 1]).count(x) > limit:
+                raise VTTError(f"`layers=` names `{x}` more than {limit} "
+                               f"time(s), the most one unit takes "
+                               f"(`!template max_layers {x} <n>`)."
+                               if x in layers[:i] or x not in have else
+                               f"`{name}` has `{x}` already; {limit} is the "
+                               f"most one unit takes (`!template max_layers "
+                               f"{x} <n>`).")
+        if base:
+            # What the engine keeps for the unit stays its own.
+            kept = {k: vars_[k] for k in _ENGINE_STATE_VARS + (
+                names["size_text_var"], names["size_total_var"])
+                if k in vars_}
+            own = {k: v for k, v in vars_.items()
+                   if k != TEMPLATE_MARKER and k not in kept}
+            out["vars"] = {TEMPLATE_MARKER: stack_ref(
+                base[0], base[1] + ([own] if own else []) + layers), **kept}
+            return out
+        with self._materialize_budget():
+            live = self.template_materialize(vars_, names=names)
+            for x in layers:
+                try:
+                    self._lay_layer(live, x, (), names)
+                except VTTError as ex:
+                    raise VTTError(f"Layer `{x}` doesn't fit `{name}`: {ex}")
+        _settle_changes(live)
+        for _q, c in _marked_containers(live):
+            if c[TEMPLATE_MARKER].get("inherited"):
+                self._rebase(c)
+        out["vars"] = live
+        for x in layers:
+            for lib_name, entries in self.carried_definitions(
+                    lib.get(x)).items():
+                mine = out.setdefault(TEMPLATE_DEFINITIONS_KEY, {})
+                for n, entry in entries.items():
+                    mine.setdefault(lib_name, {}).setdefault(n, entry)
+        return out
+
     @template_routed("spawn")
     @_holds_arrivals
     def spawn_template(self, name: str, template: Dict[str, Any], x: int, y: int,
@@ -38685,6 +38902,7 @@ class Match:
             root["name"] = name
         body_tok = SPAWN_BODY_PARTS.set(
             _located_part_offsets(template.get("parts")))
+        added, differs = self.bring_definitions(template)
         try:
             try:
                 new_id, log = self.summon_entity(
@@ -38717,7 +38935,69 @@ class Match:
             raise
         finally:
             planning.__exit__(None, None, None)
-        return new_id, log
+        return new_id, self.brought_lines(name, added, differs) + log
+
+    def carried_definitions(self, tpl: Any) -> Dict[str, Dict[str, Any]]:
+        """The definitions template `tpl` brings (#676): its own, then
+        those of the partials it is built on (an outer template's entry
+        wins a name)."""
+        out: Dict[str, Dict[str, Any]] = {}
+        seen: Set[str] = set()
+        todo = [tpl]
+        while todo:
+            t = todo.pop(0)
+            if not isinstance(t, dict):
+                continue
+            for lib, entries in (t.get(TEMPLATE_DEFINITIONS_KEY)
+                                 or {}).items():
+                for n, entry in entries.items():
+                    out.setdefault(lib, {}).setdefault(n, entry)
+            for r in template_refs_of(t):
+                if r not in seen:
+                    seen.add(r)
+                    todo.append(self._template_library().get(r))
+        return out
+
+    def bring_definitions(self, tpl: Any) -> Tuple[List[Tuple[str, str]],
+                                                   List[Tuple[str, str]]]:
+        """Add the definitions template `tpl` brings (#676) that this
+        match lacks: (added, those the match holds differently), each as
+        (library, name). A caller that fails afterwards takes the added
+        ones away again (drop_definitions, or a rollback)."""
+        defs = self.carried_definitions(tpl)
+        if not defs:
+            return [], []
+        from prefab import merge_definitions
+        return merge_definitions(self, defs)
+
+    def drop_definitions(self, added: List[Tuple[str, str]]) -> None:
+        for lib, n in added:
+            getattr(self, lib).pop(n, None)
+
+    def brought_lines(self, name: str, added: List[Tuple[str, str]],
+                      differs: List[Tuple[str, str]]) -> List[str]:
+        """What bring_definitions did, for hosts: what template `name`
+        added, and what the match holds differently (once per match while
+        the bot runs)."""
+        from prefab import definitions_text
+        lines = []
+        if added:
+            lines.append(f"📘 Template `{name}` brought "
+                         f"{definitions_text(added)} to this match.")
+        ws = CURRENT_WORKSPACE.get()
+        said = getattr(ws, "_defs_warned", None)
+        if said is None:
+            said = set()
+            if ws is not None:
+                ws._defs_warned = said
+        key = (self.uid, name, tuple(differs))
+        if differs and key not in said:
+            said.add(key)
+            lines.append(
+                f"⚠️ This match has its own {definitions_text(differs)}, "
+                f"different from template `{name}`'s; the match's stay "
+                f"(`!template definitions {name}`).")
+        return self.private_lines(lines) if lines else []
 
     def zone_spawn_picker(self, zone: str, fit: str = "body"
                           ) -> Tuple["Map", Callable[["Entity"],
@@ -38956,8 +39236,132 @@ class Match:
         with self._materialize_budget():
             return self._resolve(name, _chain, fresh)
 
+    def resolve_stack(self, name: str, layers: List[Any],
+                      names: Optional[Dict[str, Any]] = None
+                      ) -> Dict[str, Any]:
+        """Partial `name` with `layers` laid on it in order (#673), in LIVE
+        form without its own marker, read-only (cached for the running
+        command). `names`: a unit's whole vars, so each partial is read
+        in the unit's var names (S9; X14: renamed once per command)."""
+        moves = () if names is None else tuple(
+            tuple(self._root_partial_moves(n, names))
+            for n in [name] + [x for x in layers if isinstance(x, str)])
+        if not layers and not any(moves):
+            return self.resolve_partial(name, fresh=False)
+        cache = PARTIAL_CACHE.get()
+        key = ("stack", getattr(CURRENT_WORKSPACE.get(), "guild_key", None),
+               self.id, bool(self.rules.get("template_pinning", False)),
+               name, json.dumps(layers, sort_keys=True, default=str), moves)
+        if cache is not None and key in cache:
+            return cache[key]
+        with self._materialize_budget():
+            res = self._stack(name, layers, (), names)
+        if cache is not None:
+            cache[key] = res
+        return res
+
+    def _with_own_layers(self, sub: Dict[str, Any], own: List[Any]
+                         ) -> Dict[str, Any]:
+        """What an enclosing partial holds for a container (`sub`,
+        read-only) with the unit's own layers laid on it (#673);
+        read-only, cached for the running command."""
+        if not own:
+            return sub
+        cache = PARTIAL_CACHE.get()
+        key = ("own", self.id, id(sub), json.dumps(
+            own, sort_keys=True, default=str))
+        if cache is not None and key in cache:
+            return cache[key][1]
+        with self._materialize_budget():
+            self._charge(_node_count(sub))
+            res = copy.deepcopy(sub)
+            for x in own:
+                self._lay_layer(res, x, (), None)
+            _inherit_nested(res)
+            _settle_changes(res)
+        if cache is not None:
+            cache[key] = (sub, res)     # holding `sub` keeps its id its own
+        return res
+
+    def _stack(self, name: str, layers: List[Any], _chain: Tuple[str, ...],
+               names: Optional[Dict[str, Any]] = None, keep: bool = False
+               ) -> Dict[str, Any]:
+        """A new value: partial `name` with `layers` on it. `keep` leaves
+        the change words that found no value waiting (a partial read as a
+        layer itself)."""
+        base = self._resolve(name, _chain, True, keep or bool(layers))
+        if names is not None:
+            self._rename_root_partial(name, base, names)
+        for x in layers:
+            self._lay_layer(base, x, _chain, names)
+        if layers:
+            _inherit_nested(base)
+            if not keep:
+                self._lay_nested({}, base, _chain)
+                _settle_changes(base)
+        return base
+
+    def _lay_layer(self, base: Dict[str, Any], layer: Any,
+                   _chain: Tuple[str, ...],
+                   names: Optional[Dict[str, Any]]) -> None:
+        """Lay one layer (a partial's name, or one written out in file
+        form) on `base` in place."""
+        if isinstance(layer, str):
+            over = self._resolve(layer, _chain, True, True)
+            if names is not None:
+                self._rename_root_partial(layer, over, names)
+            self._lay(base, over, (), _chain)
+        elif file_stack(layer) is not None or TEMPLATE_LAYERS in layer:
+            # Built on partials itself: its removals are theirs.
+            self._lay(base, self._materialize(layer, True, _chain, names,
+                                              keep=True), (), _chain)
+        else:
+            self._lay(base, {k: self._materialize(v, False, _chain)
+                             for k, v in layer.items()
+                             if k != TEMPLATE_REMOVED},
+                      layer.get(TEMPLATE_REMOVED) or (), _chain)
+
+    def _lay(self, base: Dict[str, Any], over: Dict[str, Any],
+             removed: Iterable[Any], _chain: Tuple[str, ...]
+             ) -> Tuple[List[str], List[str]]:
+        """_apply_layer with the `__template_layers` inside `over` laid first."""
+        self._lay_nested(base, over, _chain)
+        return _apply_layer(base, over, removed)
+
+    def _lay_nested(self, base: Dict[str, Any], over: Dict[str, Any],
+                    _chain: Tuple[str, ...]) -> None:
+        """The `__template_layers` of the containers inside `over`: each is laid on
+        the container `base` holds there, whose marker lists it. Where
+        `base` holds no container built from a partial, the layers are
+        written into `over` itself, under its own values."""
+        for k, v in list(over.items()):
+            if not isinstance(v, dict) or TEMPLATE_MARKER in v:
+                continue
+            b = base.get(k)
+            had = bool(v)
+            extra = v.pop(TEMPLATE_LAYERS, None)
+            mk = b.get(TEMPLATE_MARKER) if isinstance(b, dict) else None
+            if extra and _is_live_marker(mk):
+                for x in extra:
+                    self._lay_layer(b, x, _chain, None)
+                mk["layers"] = (mk.get("layers") or []) + copy.deepcopy(extra)
+                _inherit_nested(b)
+            elif extra:
+                under: Dict[str, Any] = {}
+                for x in extra:
+                    self._lay_layer(under, x, _chain, None)
+                self._lay(under, v, (), _chain)
+                over[k] = under
+                continue
+            self._lay_nested(b if isinstance(b, dict) else {}, v, _chain)
+            if had and not v:
+                # It held layers alone: nothing of it is a value.
+                del over[k]
+
     def _resolve(self, name: str, _chain: Tuple[str, ...],
-                 fresh: bool) -> Dict[str, Any]:
+                 fresh: bool, keep: bool = False) -> Dict[str, Any]:
+        """resolve_partial's work. `keep` (#673): as a layer, the change
+        words with no value of its own below them still waiting."""
         if name in _chain:
             raise VTTError("Partial templates reference each other in a "
                            "cycle: " + " → ".join(_chain + (name,)) + ".")
@@ -38969,7 +39373,7 @@ class Match:
         pinning = bool(self.rules.get("template_pinning", False))
         cache = PARTIAL_CACHE.get()
         key = (getattr(CURRENT_WORKSPACE.get(), "guild_key", None), self.id,
-               pinning, name)
+               pinning, name, keep)
         if cache is not None and key in cache:
             res, size = cache[key]
             if not fresh:
@@ -38984,7 +39388,11 @@ class Match:
         # chain arrives in the outermost partial's names (S9+).
         own = self.partial_var_names(name)
         res = self._materialize(data, True, _chain + (name,),
-                                self.unit_names_for(own) if own else None)
+                                self.unit_names_for(own) if own else None,
+                                keep)
+        if not keep:
+            self._lay_nested({}, res, _chain + (name,))
+            _settle_changes(res)
         _inherit_nested(res)
         if cache is None:
             return res
@@ -39031,7 +39439,17 @@ class Match:
         var_names); a partial referenced there is renamed from the names
         it records to them (unit_names_for)."""
         with self._materialize_budget():
-            return self._materialize(node, root, _chain, names)
+            out = self._materialize(node, root, _chain, names)
+            if isinstance(out, _Change):
+                raise VTTError("Change words need a value below them.")
+            if isinstance(out, dict):
+                self._lay_nested({}, out, _chain)
+                gone = _settle_changes(out)
+                mk = out.get(TEMPLATE_MARKER)
+                if gone and _is_live_marker(mk):
+                    mk["overrides"] = [o for o in mk["overrides"]
+                                       if o not in gone]
+            return out
 
     def unit_names_for(self, var_names: Any) -> Dict[str, str]:
         """Every var-name rule's name for a unit or template remembering
@@ -39086,28 +39504,59 @@ class Match:
 
     def _materialize(self, node: Any, root: bool,
                      _chain: Tuple[str, ...],
-                     names: Optional[Dict[str, Any]] = None) -> Any:
+                     names: Optional[Dict[str, Any]] = None,
+                     keep: bool = False) -> Any:
         self._charge(1)
         if isinstance(node, list):
             return [self._materialize(v, False, _chain) for v in node]
         if not isinstance(node, dict):
             return copy.deepcopy(node)
-        ref = node.get(TEMPLATE_MARKER)
-        if not isinstance(ref, str):
-            return {k: (copy.deepcopy(v) if k == TEMPLATE_MARKER else
+        if is_change(node):
+            if "__set" in node:
+                # A whole value: nothing in it waits for one below.
+                v = self._materialize(node["__set"], False, _chain)
+                if not isinstance(v, dict) or TEMPLATE_MARKER in v:
+                    return v
+                self._lay_nested({}, v, _chain)
+                _settle_changes(v)
+                return _Whole(v)
+            return _Change((w, copy.deepcopy(node[w])) for w in CHANGE_WORDS
+                           if w in node)
+        stack = file_stack(node)
+        if stack is None and root and TEMPLATE_LAYERS in node:
+            # A partial's whole data (or a layer written out) with layers
+            # under its own values.
+            base: Dict[str, Any] = {}
+            for x in node[TEMPLATE_LAYERS]:
+                self._lay_layer(base, x, _chain, names)
+            self._lay(base, {k: self._materialize(v, False, _chain)
+                             for k, v in node.items()
+                             if k not in (TEMPLATE_LAYERS, TEMPLATE_REMOVED)},
+                      node.get(TEMPLATE_REMOVED) or (), _chain)
+            if not keep:
+                self._lay_nested({}, base, _chain)
+                _settle_changes(base)
+            return base
+        if stack is None:
+            return {k: (copy.deepcopy(v)
+                        if k in (TEMPLATE_MARKER, TEMPLATE_LAYERS) else
                         self._materialize(v, False, _chain))
                     for k, v in node.items() if k != TEMPLATE_REMOVED}
-        base = self._resolve(ref, _chain, True)
-        if names is not None:
-            self._rename_root_partial(ref, base, names)
+        name, layers = stack
+        # What the partials leave waiting is worked out once this node's own
+        # values are on top, so a value it replaces is never asked for.
+        base = self._stack(name, layers, _chain, names, True)
         over = {k: self._materialize(v, False, _chain)
                 for k, v in node.items()
                 if k not in (TEMPLATE_MARKER, TEMPLATE_REMOVED)}
-        paths, removed = _apply_layer(base, over,
-                                      node.get(TEMPLATE_REMOVED) or [])
+        paths, removed = self._lay(base, over,
+                                   node.get(TEMPLATE_REMOVED) or [], _chain)
+        if not keep:
+            self._lay_nested({}, base, _chain)
+            gone = set(_settle_changes(base))
+            paths = [q for q in paths if q not in gone]
         if not root:
-            base[TEMPLATE_MARKER] = {"name": ref, "overrides": paths,
-                                     "removed": removed}
+            base[TEMPLATE_MARKER] = _live_marker(name, paths, removed, layers)
         return base
 
     def template_file_form(self, value: Any, notes: Optional[List[str]] = None,
@@ -39153,23 +39602,36 @@ class Match:
         (an inherited container's comes with its parent): without it, the
         container is written in full, without the reference."""
         m = container[TEMPLATE_MARKER]
-        name = m["name"]
+        name, layers = m["name"], m.get("layers") or []
         plain = {k: v for k, v in container.items() if k != TEMPLATE_MARKER}
         if not m.get("inherited"):
+            at = name
             try:
                 if _SAVING_TO_LIBRARY.get():
-                    t = self._template_library().get(name)
-                    if not (isinstance(t, dict) and t.get("kind") == "partial"):
-                        raise VTTError("it is no longer in this server's "
-                                       "library, only pinned in this match")
-                self.resolve_partial(name, fresh=False)
+                    for at in marker_names(m):
+                        t = self._template_library().get(at)
+                        if not (isinstance(t, dict)
+                                and t.get("kind") == "partial"):
+                            raise VTTError("it is no longer in this server's "
+                                           "library, only pinned in this "
+                                           "match")
+                    at = name
+                for at in marker_names(m):
+                    self.resolve_partial(at, fresh=False)
+                at = name
+                self.resolve_stack(name, layers)
             except VTTError as ex:
                 if notes is not None:
-                    notes.append(f"Partial `{name}` can't be used ({ex}): its "
+                    notes.append(f"Partial `{at}` can't be used ({ex}): its "
                                  f"container was saved in full, without the "
                                  f"reference.")
                 return self.template_file_form(plain, notes)
-        out: Dict[str, Any] = {TEMPLATE_MARKER: name}
+        out: Dict[str, Any] = {TEMPLATE_MARKER: stack_ref(name, layers)}
+        if m.get("inherited"):
+            out[TEMPLATE_MARKER] = name
+            if layers[m.get("base_layers") or 0:]:
+                out[TEMPLATE_LAYERS] = copy.deepcopy(
+                    layers[m.get("base_layers") or 0:])
         removed = set(m.get("removed") or [])
         listed = sorted(set(m.get("overrides") or []))
         listed = [p for p in listed
@@ -39209,10 +39671,18 @@ class Match:
                         names: Optional[Dict[str, Any]] = None
                         ) -> Dict[str, Any]:
         """The base of the marked container at `path` in `root` ('' = root
-        itself), read-only: its partial resolved, or for an INHERITED one,
-        what the enclosing container's base holds there (falling back to
-        its own partial when that base has nothing there). Raises VTTError
-        for a missing partial."""
+        itself), read-only: its partial resolved with its layers, or for an
+        INHERITED one, what the enclosing container's base holds there with
+        the unit's own layers (falling back to its own partials when that
+        base has nothing there). Raises VTTError for a missing partial."""
+        return self._container_stack(root, path, names)[0]
+
+    def _container_stack(self, root: Dict[str, Any], path: str,
+                         names: Optional[Dict[str, Any]] = None
+                         ) -> Tuple[Dict[str, Any], List[Any], Optional[int]]:
+        """_container_base, with the layers a marker measured against it
+        lists and how many of them came with the enclosing partial (None
+        for a container that stands on its own partials)."""
         chain: List[Tuple[str, Dict[str, Any]]] = []
         node: Any = root
         if _is_live_marker(node.get(TEMPLATE_MARKER)):
@@ -39227,35 +39697,26 @@ class Match:
                 chain.append((".".join(walked), node[TEMPLATE_MARKER]))
         base: Optional[Dict[str, Any]] = None
         at = ""
+        layers: List[Any] = []
+        held: Optional[int] = None
         for p, mk in chain:
+            layers = mk.get("layers") or []
             if mk.get("inherited") and base is not None:
                 found, sub = _rel_get(base, p[len(at) + 1:] if at else p)
                 if found and isinstance(sub, dict):
-                    base, at = sub, p
+                    smk = sub.get(TEMPLATE_MARKER)
+                    under = (smk.get("layers") or []) \
+                        if _is_live_marker(smk) else []
+                    own = layers[mk.get("base_layers") or 0:]
+                    base, at = self._with_own_layers(sub, own), p
+                    layers, held = under + own, len(under)
                     continue
-            base, at = self.resolve_partial(mk["name"], fresh=False), p
-            if p == "" and names is not None:
-                # The unit's whole vars: its partial under the unit's var
-                # names, as it was materialized (S9). Copied only when a
-                # var moves, and once per command (X14: every write on such
-                # a unit copied the whole partial).
-                moves = self._root_partial_moves(mk["name"], names)
-                if moves:
-                    cache = PARTIAL_CACHE.get()
-                    key = ("root", getattr(CURRENT_WORKSPACE.get(),
-                                           "guild_key", None), self.id,
-                           bool(self.rules.get("template_pinning", False)),
-                           mk["name"], tuple(moves))
-                    if cache is not None and key in cache:
-                        base = cache[key]
-                    else:
-                        base = copy.deepcopy(base)
-                        self._rename_root_partial(mk["name"], base, names)
-                        if cache is not None:
-                            cache[key] = base
+            held = None
+            base, at = self.resolve_stack(
+                mk["name"], layers, names if p == "" else None), p
         if base is None:
             raise VTTError("not built from a partial template")
-        return base
+        return base, layers, held
 
     def _rebase(self, container: Dict[str, Any],
                 base: Optional[Dict[str, Any]] = None) -> None:
@@ -39263,24 +39724,33 @@ class Match:
         own partial) by comparing values, and its inherited containers
         against what `base` holds there: for a container leaving the context
         its inherited marker was measured in (copied elsewhere, its parent
-        detached). Its marker stops being inherited."""
+        detached). Its marker is inherited afterwards only when `base` (what
+        an enclosing partial holds there) was given."""
         mk = container[TEMPLATE_MARKER]
+        layers, held = mk.get("layers") or [], None
         if base is None:
             try:
-                base = self.resolve_partial(mk["name"], fresh=False)
+                base = self.resolve_stack(mk["name"], layers)
             except VTTError:
                 base = {}
+        else:
+            smk = base.get(TEMPLATE_MARKER)
+            under = (smk.get("layers") or []) if _is_live_marker(smk) else []
+            own = layers[mk.get("base_layers") or 0:]
+            layers, held = under + own, len(under)
+            try:
+                base = self._with_own_layers(base, own)
+            except VTTError:
+                pass
         ov, rm = _diff_paths(base, container)
-        container[TEMPLATE_MARKER] = {"name": mk["name"], "overrides": ov,
-                                      "removed": rm}
+        container[TEMPLATE_MARKER] = _live_marker(mk["name"], ov, rm, layers,
+                                                  held)
         for q, nested in _marked_containers(container):
             if not nested[TEMPLATE_MARKER].get("inherited"):
                 continue
             found, sub = _rel_get(base, q)
             self._rebase(nested, sub if found and isinstance(sub, dict)
                          else None)
-            nested[TEMPLATE_MARKER]["inherited"] = bool(
-                found and isinstance(sub, dict))
 
     def rebase_written(self, value: Any) -> Any:
         """A value about to be written into vars: containers in it whose
@@ -39391,9 +39861,11 @@ class Match:
         m["overrides"] = sorted(set(ov))
         m["removed"] = sorted(set(rm))
 
-    def give_partial(self, e: "Entity", path: str, name: str) -> List[str]:
+    def give_partial(self, e: "Entity", path: str, name: str,
+                     add: bool = False) -> List[str]:
         """Build partial `name` at e's var `path` (replacing what is there),
-        marked so its deviations are tracked. Goes through write_var, so a
+        marked so its deviations are tracked; with `add` lay it on the
+        container there (#673, add_layer). Goes through write_var, so a
         marked container above records the new path."""
         check_store_path(path, "Var path")
         t = self._template_library().get(name)
@@ -39401,11 +39873,25 @@ class Match:
                 and name not in self.template_pins):
             raise VTTError(f"`{name}` is an entity template; `!template "
                            f"spawn` it. Only partials are given to a unit.")
-        value = self.template_materialize({TEMPLATE_MARKER: name})
-        with template_route("give"):
-            log = e.write_var(path, value)
+        value = None if add else self.template_materialize(
+            {TEMPLATE_MARKER: name})
+        added, differs = self.bring_definitions(t)
+        try:
+            if add:
+                log, tracked = self.add_layer(e, path, name)
+                if not tracked:
+                    log = [f"ℹ️ `{path}` isn't built from a partial, so "
+                           f"`{name}`'s values were written into it: it "
+                           f"can't be taken off or resynced later."] + log
+            else:
+                with template_route("give"):
+                    log = e.write_var(path, value)
+        except Exception:
+            self.drop_definitions(added)
+            raise
         # #371: what the given container calls that the match lacks.
-        return log + self.arrival_notes(e)
+        return (self.brought_lines(name, added, differs) + log
+                + self.arrival_notes(e))
 
     def template_containers(self, e: "Entity") -> List[Tuple[str, Dict[str, Any]]]:
         """(path, marker) of every marked container in e's vars, outermost
@@ -39443,22 +39929,206 @@ class Match:
         it): its base as this match sees it now with the container's
         recorded changes laid over it."""
         node = self._marked_container_at(e, path)
-        mk = node[TEMPLATE_MARKER]
-        live = copy.deepcopy(self._container_base(
-            e.vars, path, self.unit_names_for(e.var_names)))
-        file = self._dematerialize(node, None)
+        base, layers, held = self._container_stack(
+            e.vars, path, self.unit_names_for(e.var_names))
+        return node, self._laid_changes(
+            base, [self._dematerialize(node, None)],
+            node[TEMPLATE_MARKER]["name"], layers, held)
+
+    def _laid_changes(self, base: Dict[str, Any], files: List[Dict[str, Any]],
+                      name: str, layers: List[Any], held: Optional[int]
+                      ) -> Dict[str, Any]:
+        """A new live container: `base` with the file-form changes `files`
+        laid on it in turn, all of them listed in its marker as the
+        container's own."""
+        live = copy.deepcopy(base)
+        live.pop(TEMPLATE_MARKER, None)
+        ov: Set[str] = set()
+        rm: Set[str] = set()
         with self._materialize_budget():
             self._charge(_node_count(live))
-            over = {k: self._materialize(v, False, ())
-                    for k, v in file.items()
-                    if k not in (TEMPLATE_MARKER, TEMPLATE_REMOVED)}
-        paths, removed = _apply_layer(live, over,
-                                      file.get(TEMPLATE_REMOVED) or [])
-        live[TEMPLATE_MARKER] = {"name": mk["name"], "overrides": paths,
-                                 "removed": removed}
-        if mk.get("inherited"):
-            live[TEMPLATE_MARKER]["inherited"] = True
-        return node, live
+            for file in files:
+                over = {k: self._materialize(v, False, ())
+                        for k, v in file.items()
+                        if k not in (TEMPLATE_MARKER, TEMPLATE_REMOVED,
+                                     TEMPLATE_LAYERS)}
+                paths, removed = self._lay(
+                    live, over, file.get(TEMPLATE_REMOVED) or [], ())
+                ov |= set(paths)
+                rm |= set(removed)
+        ov -= set(_settle_changes(live))
+        if len(files) > 1:
+            # A path one file sets and a later one deletes, or the other
+            # way round, is what the container ends with.
+            rm |= {p for p in ov if not _rel_get(live, p)[0]}
+            ov = {p for p in ov if _rel_get(live, p)[0]} | {
+                p for p in rm if _rel_get(live, p)[0]}
+            rm = {p for p in rm if not _rel_get(live, p)[0]
+                  and _rel_get(base, p)[0]}
+        paths, removed = _fold_replaced(ov, rm)
+        live[TEMPLATE_MARKER] = _live_marker(name, paths, removed, layers,
+                                             held)
+        return live
+
+    # ---- layers on a live container (#673) ----
+    def layer_tree(self, file: Dict[str, Any]) -> Any:
+        """What a partial's whole data, or a layer written out, does to the
+        container it is laid on: the values it sets and the change words
+        still waiting. Two that give the same tree are the same layer."""
+        with self._materialize_budget():
+            out = self._materialize(file, True, (), None, True)
+            self._lay_nested({}, out, ())
+
+        def norm(v: Any) -> Any:
+            if isinstance(v, _Change):
+                return [[w, strip_markers(x)] for w, x in v]
+            if isinstance(v, dict):
+                if TEMPLATE_MARKER in v or isinstance(v, _Whole):
+                    return [["__set", strip_markers(v)]]
+                return {k: norm(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return ["list"] + [norm(x) for x in v]
+            return v
+        out.pop(TEMPLATE_MARKER, None)
+        return norm(out)
+
+    def add_layer(self, e: "Entity", path: str, name: str
+                  ) -> Tuple[List[str], bool]:
+        """Lay partial `name` on the container at e's var `path`: (log,
+        whether it is tracked). The layer works on the container as it
+        stands; the container's own changes it touches stay under it, so
+        taking it off gives them back. A container that isn't built from a
+        partial takes the values and tracks nothing."""
+        path = self._layer_path(e, path, "takes layers")
+        found, node = _rel_get(e.vars, path)
+        if not found:
+            raise VTTError(f"`{e.id}` has nothing at `{path}` to add "
+                           f"`{name}` to; give it without `add` to put it "
+                           f"there.")
+        if not isinstance(node, dict):
+            raise VTTError(f"`{path}` on `{e.id}` is a plain value "
+                           f"({_short_value(node)}); a layer goes on a "
+                           f"container.")
+        t = self._template_library().get(name)
+        mk = node.get(TEMPLATE_MARKER)
+        tracked = _is_live_marker(mk)
+        if tracked:
+            limit = template_max_layers(t)
+            n = marker_names(mk).count(name)
+            if n >= limit:
+                raise VTTError(
+                    f"`{path}` on `{e.id}` already has `{name}`"
+                    + (f" {n} times" if n > 1 else "") +
+                    f"; {limit} is the most one container takes "
+                    f"(`!template max_layers {name} <n>`).")
+        cur = copy.deepcopy(node)
+        with self._materialize_budget():
+            try:
+                self._lay_layer(cur, name, (), None)
+            except VTTError as ex:
+                raise VTTError(f"`{name}` doesn't fit `{path}` on "
+                               f"`{e.id}`: {ex}")
+        _settle_changes(cur)
+        if not tracked:
+            return self._write_layer(e, path, cur, "add", False), False
+        try:
+            leaves = self.layer_paths(name)
+            _base, layers, held = self._container_stack(
+                e.vars, path, self.unit_names_for(e.var_names))
+            file = self._dematerialize(node, None)
+            under, rest = _split_changes(file, leaves)
+            layers = layers + ([under] if under else []) + [name]
+            live = self._laid_changes(
+                self._stack_base(e, path, layers, held), [rest],
+                mk["name"], layers, held)
+        except VTTError as ex:
+            raise VTTError(f"`{path}` on `{e.id}` can't take a layer: {ex}")
+        return self._write_layer(e, path, _with_markers(cur, live),
+                                 "add"), True
+
+    def take_layer(self, e: "Entity", path: str, name: str) -> List[str]:
+        """Take the topmost layer `name` off the container at e's var
+        `path`: what the layer changed goes back to what stands below it,
+        what the container's owner changed afterwards stays."""
+        path = self._layer_path(e, path, "loses layers")
+        node = self._marked_container_at(e, path)
+        mk = node[TEMPLATE_MARKER]
+        _base, layers, held = self._container_stack(
+            e.vars, path, self.unit_names_for(e.var_names))
+        own = layers[held or 0:]
+        if name not in own:
+            on = [x for x in own if isinstance(x, str)]
+            if name == mk["name"]:
+                why = (f"`{name}` is what `{path}` is built from, so it "
+                       f"stays; only layers come off")
+            elif name in layers:
+                why = (f"`{name}` came with the partial around `{path}`, "
+                       f"which holds it there")
+            else:
+                why = f"`{path}` on `{e.id}` has no layer `{name}`"
+            raise VTTError(why + (
+                f". Its layers: {', '.join(f'`{x}`' for x in on)}." if on
+                else ". It has no layers of its own."))
+        i = len(own) - 1 - own[::-1].index(name)
+        own = own[:i] + own[i + 1:]
+        # Changes with no named layer above them are the container's own
+        # again.
+        freed: List[Dict[str, Any]] = []
+        while own and isinstance(own[-1], dict):
+            freed.insert(0, own.pop())
+        layers = layers[:held or 0] + own
+        file = self._dematerialize(node, None)
+        live = self._laid_changes(
+            self._stack_base(e, path, layers, held), freed + [file],
+            mk["name"], layers, held)
+        cur = copy.deepcopy(node)
+        for p in self.layer_paths(name):
+            _copy_path(cur, live, p)
+        return self._write_layer(e, path, _with_markers(cur, live), "take")
+
+    def _layer_path(self, e: "Entity", path: str, does: str) -> str:
+        if path in ("", "."):
+            raise VTTError(f"A whole unit {does} only at its spawn "
+                           f"(`!template spawn ... layers=`); name a "
+                           f"container on `{e.id}`.")
+        check_store_path(path, "Var path")
+        return path
+
+    def _stack_base(self, e: "Entity", path: str, layers: List[Any],
+                    held: Optional[int]) -> Dict[str, Any]:
+        """The base of e's container at `path` under other layers."""
+        mk = _rel_get(e.vars, path)[1][TEMPLATE_MARKER]
+        if held is None:
+            return self.resolve_stack(mk["name"], layers)
+        probe = _live_marker(mk["name"], [], [], layers, held)
+        node = _rel_get(e.vars, path)[1]
+        node[TEMPLATE_MARKER] = probe
+        try:
+            return self._container_base(e.vars, path,
+                                        self.unit_names_for(e.var_names))
+        finally:
+            node[TEMPLATE_MARKER] = mk
+
+    def layer_paths(self, name: str) -> List[str]:
+        """The paths of a container partial `name` sets or changes as a
+        layer."""
+        with self._materialize_budget():
+            tree = self._resolve(name, (), False, True)
+        return _leaf_paths(tree)
+
+    def _write_layer(self, e: "Entity", path: str, value: Dict[str, Any],
+                     route: str, marked: bool = True) -> List[str]:
+        """Write a container a layer went on or came off. A marked one keeps
+        its record in its own marker, so the partial around it lists
+        nothing."""
+        with template_route(route):
+            if not marked:
+                return e.write_var(path, value)
+            token = TEMPLATE_TRACK_OFF.set(True)
+            try:
+                return e.write_var(path, value)
+            finally:
+                TEMPLATE_TRACK_OFF.reset(token)
 
     def resync_preview(self, e: "Entity", path: str) -> List[str]:
         """The var paths a resync of the marked container at `path` would
@@ -39468,6 +40138,15 @@ class Match:
         derived size pair) don't count."""
         path = "" if path in ("", ".") else path
         node, live = self._resync_target(e, path)
+        tname = self.unit_names_for(e.var_names)["tags_var"]
+        if not path and tname in live:
+            # Stored as a checked list (each tag once), whatever the
+            # partials and their layers add up to.
+            try:
+                live[tname] = checked_tag_list(live[tname], "tags",
+                                               engine_ok=True)
+            except VTTError:
+                pass
         keep: Set[str] = set()
         if not path:
             keep = set(e.protected_var_names()) | set(_ENGINE_STATE_VARS)
@@ -39512,6 +40191,9 @@ class Match:
         pre = self.to_dict(include_history=False)
         token = TEMPLATE_TRACK_OFF.set(True)
         rtoken = TEMPLATE_ROUTE.set(TEMPLATE_QUIET)
+        for name in marker_names(node[TEMPLATE_MARKER]):
+            log += self.brought_lines(name, *self.bring_definitions(
+                self._template_library().get(name)))
         try:
             if path:
                 log += e.write_var(path, live)
@@ -39552,10 +40234,10 @@ class Match:
         stays as plain data. Inside a marked container it becomes one of
         that container's recorded changes (so a save keeps it as it is);
         containers inside it built from partials are re-measured against
-        their own partials. Returns the partial's name."""
+        their own partials. Returns the partials' names, as marker_text."""
         path = "" if path in ("", ".") else path
         node = self._marked_container_at(e, path)
-        name = node.pop(TEMPLATE_MARKER)["name"]
+        name = marker_text(node.pop(TEMPLATE_MARKER))
         e.mark_changed()
         for _q, nested in _marked_containers(node):
             if nested[TEMPLATE_MARKER].get("inherited"):
@@ -43423,10 +44105,19 @@ class Match:
         if applied_by in TEMPLATE_EXPLICIT_ROUTES or applied_by == "resync":
             gone, came = list(olds), list(news)
         else:
-            okeys = {(p, n) for p, n, _c in olds}
-            nkeys = {(p, n) for p, n, _c in news}
-            gone = [t for t in olds if (t[0], t[1]) not in nkeys]
-            came = [t for t in news if (t[0], t[1]) not in okeys]
+            # Counted: a layer may lie on a container twice (max_layers).
+            def beyond(a: List[Any], b: List[Any]) -> List[Any]:
+                left: Dict[Tuple[str, str], int] = {}
+                for p, n, _c in b:
+                    left[(p, n)] = left.get((p, n), 0) + 1
+                out = []
+                for t in a:
+                    if left.get((t[0], t[1]), 0) > 0:
+                        left[(t[0], t[1])] -= 1
+                    else:
+                        out.append(t)
+                return out
+            gone, came = beyond(olds, news), beyond(news, olds)
         events = ([("on_template_removed", t, removed_by or applied_by)
                    for t in reversed(gone)]
                   + [("on_template_applied", t, applied_by) for t in came])
@@ -48707,10 +49398,17 @@ TEMPLATE_NOTES_MAX = 2000
 # copied into a unit.
 TEMPLATE_ON_SPAWN_KEY = "on_spawn"
 TEMPLATE_SPAWN_KEYS = ("args", TEMPLATE_ON_SPAWN_KEY)
+# The match-level definitions a template's unit or a partial's data uses
+# (#676), {library: {name: entry}} as a prefab carries them: a spawn or a
+# give adds those the match lacks. Library metadata, never copied into a
+# unit.
+TEMPLATE_DEFINITIONS_KEY = "definitions"
+TEMPLATE_DEFINITION_MODES = ("used", "all", "none")
 # The words `!template spawn` takes itself, which no spawn arg can take.
-TEMPLATE_SPAWN_WORDS = ("near", "count", "map", "id", "in", "fit")
+TEMPLATE_SPAWN_WORDS = ("near", "count", "map", "id", "in", "fit", "layers")
 _TEMPLATE_LIBRARY_KEYS = _TEMPLATE_META_KEYS + (TEMPLATE_PRIVATE_KEY,
-                                               TEMPLATE_NOTES_KEY) \
+                                               TEMPLATE_NOTES_KEY,
+                                               TEMPLATE_DEFINITIONS_KEY) \
     + TEMPLATE_SPAWN_KEYS
 # What a partial does when given (user design): its default var path, the
 # args a give takes, and the program that runs the give. Library
@@ -48720,6 +49418,10 @@ TEMPLATE_ARGS_KEY = "args"
 TEMPLATE_ON_GIVE_KEY = "on_give"
 TEMPLATE_GIVE_KEYS = (TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY,
                       TEMPLATE_ON_GIVE_KEY)
+# How many times a partial may lie on one container (#673, user call: the
+# partial decides), 1 without the key.
+TEMPLATE_MAX_LAYERS_KEY = "max_layers"
+TEMPLATE_MAX_LAYERS_TOP = 100
 TEMPLATE_ARG_TYPES = ("number", "text", "bool", "unit", "any")
 _TEMPLATE_ARG_FIELDS = ("default", "type", "description")
 _TEMPLATE_ARG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -48816,6 +49518,13 @@ def mask_private_refs(value: Any, private: "set[str]") -> Any:
     itself when nothing changes."""
     if not private:
         return value
+
+    def masked_layers(layers: List[Any]) -> List[Any]:
+        items = [PRIVATE_REF_TEXT if isinstance(x, str) and x in private
+                 else x if isinstance(x, str)
+                 else mask_private_refs(x, private) for x in layers]
+        return (layers if all(a is b for a, b in zip(items, layers))
+                else items)
     if isinstance(value, dict):
         out = None
         for k, v in value.items():
@@ -48823,8 +49532,17 @@ def mask_private_refs(value: Any, private: "set[str]") -> Any:
             if k == TEMPLATE_MARKER:
                 if isinstance(v, str) and v in private:
                     nv = PRIVATE_REF_TEXT
-                elif isinstance(v, dict) and v.get("name") in private:
-                    nv = {**v, "name": PRIVATE_REF_TEXT}
+                elif isinstance(v, dict):
+                    if v.get("name") in private:
+                        nv = {**v, "name": PRIVATE_REF_TEXT}
+                    if v.get("layers"):
+                        nl = masked_layers(v["layers"])
+                        if nl is not v["layers"]:
+                            nv = {**nv, "layers": nl}
+                elif isinstance(v, list):
+                    nv = masked_layers(v)
+            elif k == TEMPLATE_LAYERS and isinstance(v, list):
+                nv = masked_layers(v)
             else:
                 nv = mask_private_refs(v, private)
             if nv is not v:
@@ -48861,7 +49579,9 @@ def check_template_name(name: Any, legacy: bool = False) -> str:
 
 _PARTIAL_KEYS = ("kind", "data", "saved_by", "saved_by_name", "tags",
                  "var_names", TEMPLATE_PRIVATE_KEY,
-                 TEMPLATE_NOTES_KEY) + TEMPLATE_GIVE_KEYS
+                 TEMPLATE_NOTES_KEY,
+                 TEMPLATE_MAX_LAYERS_KEY,
+                 TEMPLATE_DEFINITIONS_KEY) + TEMPLATE_GIVE_KEYS
 
 
 def template_arg_value(arg: str, spec: Dict[str, Any], value: Any,
@@ -48968,6 +49688,18 @@ def _check_template_give(d: Dict[str, Any], where: str) -> None:
         if not d[TEMPLATE_ARGS_KEY]:
             del d[TEMPLATE_ARGS_KEY]
     _check_template_code(d, TEMPLATE_ON_GIVE_KEY, where)
+
+
+def _check_template_definitions(d: Dict[str, Any], where: str) -> None:
+    """A template's carried definitions (#676), checked in place as a
+    prefab's are; none left drops the field."""
+    if TEMPLATE_DEFINITIONS_KEY not in d:
+        return
+    from prefab import check_definitions
+    raw = d.pop(TEMPLATE_DEFINITIONS_KEY)
+    got = check_definitions(raw, where) if raw else {}
+    if got:
+        d[TEMPLATE_DEFINITIONS_KEY] = got
 
 
 def _check_template_code(d: Dict[str, Any], key: str, where: str) -> None:
@@ -49142,12 +49874,41 @@ def reader_template(tpl: Dict[str, Any], rules: Dict[str, Any],
     return out
 
 
-def _check_file_markers(value: Any, where: str) -> None:
+def template_max_layers(tpl: Any) -> int:
+    n = tpl.get(TEMPLATE_MAX_LAYERS_KEY) if isinstance(tpl, dict) else None
+    return n if isinstance(n, int) and not isinstance(n, bool) else 1
+
+
+def _check_template_max_layers(d: Dict[str, Any], where: str) -> None:
+    n = d.get(TEMPLATE_MAX_LAYERS_KEY)
+    if n is None:
+        d.pop(TEMPLATE_MAX_LAYERS_KEY, None)
+        return
+    if isinstance(n, bool) or not isinstance(n, int) \
+            or not 1 <= n <= TEMPLATE_MAX_LAYERS_TOP:
+        raise VTTError(f"{where}: `{TEMPLATE_MAX_LAYERS_KEY}` is a whole "
+                       f"number from 1 to {TEMPLATE_MAX_LAYERS_TOP}, got "
+                       f"{n!r}.")
+    if n == 1:
+        del d[TEMPLATE_MAX_LAYERS_KEY]
+
+
+def _check_file_markers(value: Any, where: str, layer: bool = False,
+                        top: bool = False, data: bool = False) -> None:
     """Template data holds partial references in FILE form only: a
-    `__template` key naming a partial, and beside it an optional `__removed`
-    list of relative paths. Keys must be usable in a dotted path."""
+    `__template` key naming a partial (or listing one and its layers), and
+    beside it an optional `__removed` list of relative paths;
+    `__template_layers` on a container inside, on a partial's whole data or
+    on a layer written out (laid under its own values); change words as a
+    key's whole value. Keys must be usable in a dotted path. `layer`:
+    `value` is a layer written out; `top`: a unit's whole vars; `data`: a
+    partial's whole data."""
     if isinstance(value, list):
         for v in value:
+            if is_change(v):
+                raise VTTError(f"{where}: `{next(iter(v))}` changes the "
+                               f"value of a key; inside a list there is "
+                               f"none below it.")
             _check_file_markers(v, where)
         return
     if not isinstance(value, dict):
@@ -49156,22 +49917,56 @@ def _check_file_markers(value: Any, where: str) -> None:
         if not isinstance(k, str) or k == "" or "." in k:
             raise VTTError(f"{where}: key {k!r} can't be part of a var path "
                            f"(empty, or contains a dot).")
+    if is_change(value):
+        check_change(value, where)
+        return
+
+    def layers_ok(layers: Any, word: str) -> None:
+        if not isinstance(layers, list):
+            raise VTTError(f"{where}: `{word}` is a list of partial "
+                           f"templates.")
+        for x in layers:
+            if isinstance(x, str):
+                check_id("partial template name", x)
+            elif isinstance(x, dict):
+                if is_change(x):
+                    raise VTTError(f"{where}: a layer written out is an "
+                                   f"object of values.")
+                _check_file_markers(x, where, layer=True)
+            else:
+                raise VTTError(f"{where}: a layer in `{word}` is a partial "
+                               f"template's name or an object of values, "
+                               f"got {_short_value(x)}.")
     if TEMPLATE_MARKER in value:
         ref = value[TEMPLATE_MARKER]
-        if not isinstance(ref, str):
+        if not is_file_ref(ref):
             raise VTTError(f"{where}: `{TEMPLATE_MARKER}` must name a partial "
-                           f"template.")
-        check_id("partial template name", ref)
+                           f"template, or list one and the layers on it.")
+        if isinstance(ref, str):
+            check_id("partial template name", ref)
+        else:
+            check_id("partial template name", ref[0])
+            layers_ok(ref[1:], TEMPLATE_MARKER)
+    if TEMPLATE_LAYERS in value:
+        if TEMPLATE_MARKER in value or top:
+            raise VTTError(f"{where}: `{TEMPLATE_LAYERS}` lays partials on a "
+                           f"container an enclosing partial holds; beside "
+                           f"your own reference list them there: "
+                           f"`\"{TEMPLATE_MARKER}\": [\"base\", "
+                           f"\"layer\"]`.")
+        layers_ok(value[TEMPLATE_LAYERS], TEMPLATE_LAYERS)
     if TEMPLATE_REMOVED in value:
         rem = value[TEMPLATE_REMOVED]
-        if TEMPLATE_MARKER not in value or not isinstance(rem, list) or \
+        if (TEMPLATE_MARKER not in value and not layer
+                and not (data and TEMPLATE_LAYERS in value)) \
+                or not isinstance(rem, list) or \
                 not all(isinstance(p, str) and p for p in rem):
             raise VTTError(f"{where}: `{TEMPLATE_REMOVED}` is a list of paths "
                            f"beside a `{TEMPLATE_MARKER}` reference.")
         for p in rem:
             check_store_path(p, f"{where}: removed path")
     for k, v in value.items():
-        if k not in (TEMPLATE_MARKER, TEMPLATE_REMOVED):
+        if k not in (TEMPLATE_MARKER, TEMPLATE_REMOVED, TEMPLATE_LAYERS):
             _check_file_markers(v, where)
 
 
@@ -49372,12 +50167,19 @@ def check_template(data: Any, name: str,
         extra = sorted(k for k in data if k not in _PARTIAL_KEYS)
         notes = [f"Dropped {', '.join(f'`{k}`' for k in extra)}: a partial "
                  f"template is `kind`, `data`, `tags`, `var_names`, "
-                 f"`{TEMPLATE_NOTES_KEY}`, `path`, `args`, `on_give`."
+                 f"`{TEMPLATE_NOTES_KEY}`, `path`, `args`, `on_give`, "
+                 f"`{TEMPLATE_MAX_LAYERS_KEY}`, "
+                 f"`{TEMPLATE_DEFINITIONS_KEY}`."
                  ] if extra else []
         if not isinstance(d.get("data"), dict):
             raise VTTError(f"Partial template `{name}` needs `data`: an object "
                            f"(the container it describes).")
-        _check_file_markers(d["data"], f"Partial template `{name}`")
+        if is_change(d["data"]):
+            raise VTTError(f"Partial template `{name}`: `data` is the "
+                           f"container; change words go on the keys in it.")
+        _check_file_markers(d["data"], f"Partial template `{name}`",
+                            data=True)
+        _check_template_max_layers(d, f"Partial template `{name}`")
         if "var_names" in d:
             # The var names its data was written in: used as a unit's whole
             # vars, it is renamed to the unit's names (S9).
@@ -49396,6 +50198,7 @@ def check_template(data: Any, name: str,
         _check_template_private(d, f"Partial template `{name}`")
         _check_template_notes(d, f"Partial template `{name}`")
         _check_template_give(d, f"Partial template `{name}`")
+        _check_template_definitions(d, f"Partial template `{name}`")
         if library is not None:
             check_template_refs(name, d, library)
         json_text(d)
@@ -49433,6 +50236,7 @@ def check_template(data: Any, name: str,
     _check_template_private(d, f"Template `{name}`")
     _check_template_notes(d, f"Template `{name}`")
     _check_template_spawn(d, f"Template `{name}`")
+    _check_template_definitions(d, f"Template `{name}`")
 
     def probe(spec: Dict[str, Any], what: str) -> None:
         check_unit_form(spec, what)
@@ -49445,6 +50249,8 @@ def check_template(data: Any, name: str,
         trial.setdefault("name", name)
         if not isinstance(trial.get("vars", {}), dict):
             raise VTTError(f"{what}: `vars` must be an object.")
+        if "vars" in trial:
+            trial["vars"] = _without_changes(trial["vars"])
         facing = trial.get("facing")
         if facing is not None and (not isinstance(facing, str)
                                    or facing not in FACING_VECTORS):
@@ -49551,7 +50357,7 @@ def check_template(data: Any, name: str,
                                     f"Template `{name}` unit `{u['id']}`")
         if not d["maps"]:
             del d["maps"]
-    _check_file_markers(d.get("vars"), f"Template `{name}`")
+    _check_file_markers(d.get("vars"), f"Template `{name}`", top=True)
     for pt in (parts.values() if isinstance(parts, dict) else parts or []):
         if isinstance(pt, dict):
             _check_file_markers(pt.get("vars"), f"Template `{name}` part")
@@ -49587,38 +50393,255 @@ def check_template(data: Any, name: str,
 # vars (whole-unit inheritance: `vars.__template = "orc_base"`). Inside a
 # partial's own data, a ROOT marker means "this partial extends that one" and
 # is flattened when the partial is resolved; deeper markers stay markers.
-# Partial templates: a container built from partial `axe_common` carries a
-# MARKER under this key, in one of two forms.
-#   FILE form (in templates): `"axe": {"__template": "axe_common", "damage": 8,
-#     "__removed": ["flavor"]}` — the partial's name, the changed values as
-#     plain keys (nested plain dicts merge key by key, anything else —
-#     lists included — replaces) and deleted paths as tombstones. Removals
-#     apply first, so a path both removed and set is REPLACED whole (a dict
-#     the unit rewrote).
-#   LIVE form (on units): the full data plus `"__template": {"name":
-#     "axe_common", "overrides": [paths], "removed": [paths]}`, the unit's
-#     own changes, kept by write_var / remove_var (Match.track_template_change).
-#     A container that came WITH an enclosing partial (orc_base's axe) has
-#     `"inherited": true`: its base is what the enclosing partial holds
-#     there (orc_base may set the axe's damage), not the bare partial, so its
-#     lists hold only the unit's changes.
-# A spawn turns file form into live form (Match.template_materialize); a save
-# turns live form into file form (Match.template_file_form).
+#
+# A container that came WITH an enclosing partial (orc_base's axe) has
+# `"inherited": true` in its live marker: its base is what the enclosing
+# partial holds there (orc_base may set the axe's damage), so its lists hold
+# only the unit's changes. In file form nested plain dicts merge key by key;
+# anything else, lists included, replaces.
+#
+# LAYERS (#673, user design): partials laid on a container's own, in the
+# order added, a later one on top.
+#   FILE form: `"__template": ["sword", "flaming", {"damage": 7}, "rusty"]`:
+#     the base partial, then the layers. A dict is a layer written out: the
+#     changes made to the container before the layer above it was added, in
+#     file form (`__removed` included; one naming a partial in its own
+#     `__template` is a layer built on that partial).
+#   LIVE form: the marker's `layers` holds the same list without the base.
+#     An INHERITED container's list starts with the layers it came with,
+#     `base_layers` of them; the rest are the unit's own, and a save writes
+#     them as `"__template_layers": [...]` beside its changes, which lays them
+#     on whatever container the enclosing partial holds there.
+#   A value in a partial can say how it changes the one below it: a dict of
+#     CHANGE_WORDS (`{"__add": 2}`, `{"__append": ["fire"]}`; `{"__set":
+#     {...}}` replaces a dict whole, where a plain dict merges), also in a
+#     partial built on another and in a template's own changes. They are
+#     worked out when the layer is laid; a unit only ever holds the result.
 TEMPLATE_MARKER = "__template"
 TEMPLATE_REMOVED = "__removed"
-_LIVE_MARKER_KEYS = frozenset({"name", "overrides", "removed", "inherited"})
+TEMPLATE_LAYERS = "__template_layers"
+# In the order they apply when one dict holds two.
+CHANGE_WORDS = ("__set", "__mul", "__add", "__prepend", "__append")
+_NUMBER_CHANGES = ("__mul", "__add")
+_LIVE_MARKER_KEYS = frozenset({"name", "overrides", "removed", "inherited",
+                               "layers", "base_layers"})
 _MARKER_PATH_RE = re.compile(r"[^.]+(\.[^.]+)*")
 
 
 def _is_live_marker(m: Any) -> bool:
-    return (isinstance(m, dict) and set(m) <= _LIVE_MARKER_KEYS
+    if not (isinstance(m, dict) and set(m) <= _LIVE_MARKER_KEYS
             and isinstance(m.get("name"), str) and bool(m.get("name"))
             and isinstance(m.get("overrides", []), list)
             and isinstance(m.get("removed", []), list)
             and all(isinstance(p, str) and _MARKER_PATH_RE.fullmatch(p)
                     for p in (m.get("overrides") or [])
                     + (m.get("removed") or []))
-            and isinstance(m.get("inherited", False), bool))
+            and isinstance(m.get("inherited", False), bool)):
+        return False
+    layers, held = m.get("layers", []), m.get("base_layers", 0)
+    return (isinstance(layers, list)
+            and all(isinstance(x, dict) or (isinstance(x, str) and x)
+                    for x in layers)
+            and isinstance(held, int) and not isinstance(held, bool)
+            and 0 <= held <= len(layers))
+
+
+def is_file_ref(ref: Any) -> bool:
+    """Whether a `__template` value is a FILE-form reference: a partial's
+    name, or a list of its name and its layers (#673)."""
+    return isinstance(ref, str) or (
+        isinstance(ref, list) and bool(ref) and isinstance(ref[0], str))
+
+
+def file_stack(node: Any) -> Optional[Tuple[str, List[Any]]]:
+    """(base partial, layers) of the file-form reference dict `node`, None
+    for a dict that references none."""
+    ref = node.get(TEMPLATE_MARKER) if isinstance(node, dict) else None
+    if isinstance(ref, str):
+        return ref, []
+    return (ref[0], ref[1:]) if is_file_ref(ref) else None
+
+
+def stack_ref(name: str, layers: List[Any]) -> Any:
+    """The file-form `__template` value of a base partial and its layers."""
+    return [name] + copy.deepcopy(layers) if layers else name
+
+
+def marker_names(mk: Dict[str, Any]) -> List[str]:
+    """The partials a live marker names: the base, then each named layer in
+    order."""
+    return [mk["name"]] + [x for x in mk.get("layers") or []
+                           if isinstance(x, str)]
+
+
+def marker_text(mk: Dict[str, Any]) -> str:
+    """`` `sword` + `flaming` ``: a live marker's partials in words."""
+    return " + ".join(f"`{n}`" for n in marker_names(mk))
+
+
+def _live_marker(name: str, overrides: List[str], removed: List[str],
+                 layers: Optional[List[Any]] = None,
+                 base_layers: Optional[int] = None) -> Dict[str, Any]:
+    """A live marker; `base_layers` given makes it an INHERITED one."""
+    mk: Dict[str, Any] = {"name": name, "overrides": overrides,
+                          "removed": removed}
+    if layers:
+        mk["layers"] = copy.deepcopy(layers)
+    if base_layers is not None:
+        mk["inherited"] = True
+        if layers and base_layers:
+            mk["base_layers"] = base_layers
+    return mk
+
+
+def is_change(v: Any) -> bool:
+    """Whether a file-form value says how to change the one below it."""
+    return isinstance(v, dict) and any(w in v for w in CHANGE_WORDS)
+
+
+def has_changes(v: Any) -> bool:
+    """Whether file-form data holds a change word anywhere outside the
+    layers written out in it."""
+    if isinstance(v, list):
+        return any(has_changes(x) for x in v)
+    return isinstance(v, dict) and (is_change(v) or any(
+        has_changes(x) for k, x in v.items()
+        if k not in (TEMPLATE_MARKER, TEMPLATE_LAYERS)))
+
+
+def check_change(v: Dict[str, Any], where: str) -> None:
+    words = [w for w in CHANGE_WORDS if w in v]
+    extra = [k for k in v if k not in CHANGE_WORDS]
+    if extra:
+        raise VTTError(f"{where}: `{words[0]}` stands alone in its object "
+                       f"(or beside another change word), not with "
+                       f"`{extra[0]}`.")
+    if "__set" in words:
+        if len(words) > 1:
+            raise VTTError(f"{where}: `__set` is the whole value; "
+                           f"`{words[1]}` has nothing to change beside it.")
+        if is_change(v["__set"]):
+            raise VTTError(f"{where}: `__set` takes a value, not another "
+                           f"change word.")
+        _check_file_markers(v["__set"], where)
+        return
+    if any(w in _NUMBER_CHANGES for w in words) and any(
+            w not in _NUMBER_CHANGES for w in words):
+        raise VTTError(f"{where}: `{words[0]}` changes a number and "
+                       f"`{words[-1]}` a list or a text; a value is one of "
+                       f"them.")
+    for w in words:
+        n = v[w]
+        if w in _NUMBER_CHANGES and (
+                isinstance(n, bool) or not isinstance(n, (int, float))
+                or not math.isfinite(n)):
+            raise VTTError(f"{where}: `{w}` takes a number, got {n!r}.")
+
+
+class _Change(list):
+    """Change words waiting for the value below them while a layer is
+    resolved: [(word, value), ...] in the order they apply. Never stored."""
+
+
+class _Whole(dict):
+    """A dict a layer sets whole (`{"__set": {...}}`): it replaces the one
+    below where a plain dict merges into it. Never stored: settling makes it
+    a plain dict."""
+
+
+def _apply_change(base: Any, change: "_Change", path: str) -> Any:
+    """`base` (or _MISSING) with the change words applied. Nothing below: an
+    added number, a text or a list is the value itself and a factor leaves
+    nothing (_MISSING). A whole number multiplied stays whole, rounded
+    down."""
+    for word, v in change:
+        if word in _NUMBER_CHANGES:
+            if base is _MISSING:
+                base = _MISSING if word == "__mul" else v
+                continue
+            if isinstance(base, bool) or not isinstance(base, (int, float)):
+                raise VTTError(f"`{path}` holds {_short_value(base)}, and "
+                               f"`{word}` changes a number.")
+            whole = isinstance(base, int)
+            try:
+                base = base + v if word == "__add" else base * v
+                ok = math.isfinite(base)
+            except OverflowError:
+                ok = False
+            if not ok:
+                raise VTTError(f"`{path}`: `{word}` {v} makes a number too "
+                               f"large.")
+            if whole and isinstance(base, float):
+                base = near_whole(base)
+                if word == "__mul" or base == int(base):
+                    base = math.floor(base)
+            continue
+        first = word == "__prepend"
+        if base is _MISSING:
+            base = copy.deepcopy(v) if isinstance(v, (str, list)) \
+                else [copy.deepcopy(v)]
+        elif isinstance(base, list):
+            more = copy.deepcopy(v) if isinstance(v, list) \
+                else [copy.deepcopy(v)]
+            base = more + base if first else base + more
+        elif isinstance(base, str) and isinstance(v, str):
+            base = v + base if first else base + v
+        else:
+            raise VTTError(
+                f"`{path}` holds {_short_value(base)}, and `{word}` with "
+                f"{_short_value(v)} needs a list"
+                + (" or a text" if isinstance(v, str) else "") + " there.")
+    return base
+
+
+def _short_value(v: Any) -> str:
+    if isinstance(v, _Change):
+        t = json.dumps(dict(v))
+    elif isinstance(v, dict) and any(isinstance(x, (dict, _Change))
+                                     for x in v.values()):
+        t = "a group of values"
+    else:
+        t = repr(v)
+    return t if len(t) <= 40 else t[:37] + "..."
+
+
+def _settle_changes(node: Dict[str, Any], prefix: str = "") -> List[str]:
+    """Work out in place the change words of `node` that found no value
+    below them. Returns the paths left without a value (removed; one inside
+    a marked container leaves that container's marker too)."""
+    gone: List[str] = []
+    for k in list(node):
+        if k == TEMPLATE_MARKER:
+            continue
+        v, p = node[k], f"{prefix}.{k}" if prefix else k
+        if isinstance(v, _Change):
+            got = _apply_change(_MISSING, v, p)
+            if got is _MISSING:
+                del node[k]
+                gone.append(p)
+            else:
+                node[k] = got
+        elif isinstance(v, dict):
+            if isinstance(v, _Whole):
+                node[k] = v = dict(v)
+            mk = v.get(TEMPLATE_MARKER)
+            if _is_live_marker(mk):
+                inner = set(_settle_changes(v))
+                if inner:
+                    mk["overrides"] = [o for o in mk.get("overrides") or []
+                                       if o not in inner]
+            else:
+                gone += _settle_changes(v, p)
+    return gone
+
+
+def _without_changes(value: Any) -> Any:
+    """File-form vars without the values that only change one below them (a
+    copy), for checks that read a unit's own values."""
+    if not isinstance(value, dict):
+        return value
+    return {k: _without_changes(v) for k, v in value.items()
+            if not is_change(v)}
 
 
 def _node_count(value: Any) -> int:
@@ -49637,9 +50660,10 @@ def _inherit_nested(value: Any) -> None:
     """Mark every container inside a resolved partial as INHERITED with
     empty lists: what the partial set there is part of its base."""
     for _q, c in _marked_containers(value):
-        c[TEMPLATE_MARKER] = {"name": c[TEMPLATE_MARKER]["name"],
-                              "overrides": [], "removed": [],
-                              "inherited": True}
+        mk = c[TEMPLATE_MARKER]
+        layers = mk.get("layers") or []
+        c[TEMPLATE_MARKER] = _live_marker(mk["name"], [], [], layers,
+                                          len(layers))
         _inherit_nested(c)
 
 
@@ -49704,7 +50728,7 @@ def check_live_markers(value: Any, where: str) -> None:
         return
     if TEMPLATE_MARKER in value:
         m = value[TEMPLATE_MARKER]
-        if isinstance(m, str):
+        if is_file_ref(m):
             raise VTTError(
                 f"{where}: `{TEMPLATE_MARKER}: {m}` names a partial template; "
                 f"build the container with `!template give` (or "
@@ -49717,30 +50741,48 @@ def check_live_markers(value: Any, where: str) -> None:
         raise VTTError(f"{where}: `{TEMPLATE_REMOVED}` is reserved for "
                        f"partial-template files (deleted paths) and can't be "
                        f"a var name.")
+    for w in (TEMPLATE_LAYERS,) + CHANGE_WORDS:
+        if w in value:
+            raise VTTError(f"{where}: `{w}` is a word of partial templates "
+                           f"(`!help template give`) and can't be a var "
+                           f"name.")
     for k, v in value.items():
         if k != TEMPLATE_MARKER:
             check_live_markers(v, where)
 
 
 def has_file_refs(value: Any) -> bool:
-    """Whether `value` holds a FILE-form partial reference anywhere."""
+    """Whether `value` holds anything only a template's FILE form may hold: a
+    partial reference, layers or change words. A live marker's own layers
+    don't count."""
     if isinstance(value, dict):
-        if isinstance(value.get(TEMPLATE_MARKER), str):
+        if is_file_ref(value.get(TEMPLATE_MARKER)) \
+                or TEMPLATE_LAYERS in value or is_change(value):
             return True
-        return any(has_file_refs(v) for v in value.values())
+        return any(has_file_refs(v) for k, v in value.items()
+                   if k != TEMPLATE_MARKER)
     if isinstance(value, list):
         return any(has_file_refs(v) for v in value)
     return False
 
 
 def file_refs(value: Any) -> List[str]:
-    """Every partial name `value` references in file form."""
+    """Every partial name `value` references in file form, layers
+    included."""
     out: List[str] = []
     if isinstance(value, dict):
-        if isinstance(value.get(TEMPLATE_MARKER), str):
-            out.append(value[TEMPLATE_MARKER])
-        for v in value.values():
-            out.extend(file_refs(v))
+        ref = value.get(TEMPLATE_MARKER)
+        for x in ([ref] if isinstance(ref, str) else
+                  ref if is_file_ref(ref) else []) + (
+                      value[TEMPLATE_LAYERS] if isinstance(
+                          value.get(TEMPLATE_LAYERS), list) else []):
+            if isinstance(x, str):
+                out.append(x)
+            else:
+                out.extend(file_refs(x))
+        for k, v in value.items():
+            if k not in (TEMPLATE_MARKER, TEMPLATE_LAYERS):
+                out.extend(file_refs(v))
     elif isinstance(value, list):
         for v in value:
             out.extend(file_refs(v))
@@ -49796,8 +50838,9 @@ def _merge_file_layer(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
     key, anything else replaces)."""
     for k, v in src.items():
         cur = dst.get(k)
-        if (isinstance(v, dict) and not isinstance(v.get(TEMPLATE_MARKER), str)
-                and isinstance(cur, dict)):
+        if (isinstance(v, dict) and TEMPLATE_MARKER not in v
+                and not is_change(v) and isinstance(cur, dict)
+                and not is_change(cur)):
             _merge_file_layer(cur, v)
         else:
             dst[k] = copy.deepcopy(v)
@@ -50078,6 +51121,10 @@ def rename_unit_vars(vars_: Dict[str, Any], clamps: Dict[str, Dict[str, Any]],
     for _o, n, v in plan:
         _rel_set(vars_, n, v)
     moved = [(o, n) for o, n, _v in plan]
+    # The changes kept under a layer on its whole vars (#673).
+    mk = vars_.get(TEMPLATE_MARKER)
+    if _is_live_marker(mk):
+        rename_in_layers(mk, [(o, n) for _k, o, n in moves])
     # A disguise's decoy `vars` follow too, or they'd stop covering the
     # real values (a decoy team under the old name shows the real one).
     dname = want.get("disguise_var") or ""
@@ -50101,11 +51148,53 @@ def rename_unit_vars(vars_: Dict[str, Any], clamps: Dict[str, Dict[str, Any]],
     return want, new_clamps, notes, moved
 
 
+def written_layers(ref: Any) -> List[Dict[str, Any]]:
+    """The layers written out (dicts) in a live marker, a file-form
+    `__template` list or a `__template_layers` list, not copied."""
+    items = (ref.get("layers") if isinstance(ref, dict) else
+             ref if isinstance(ref, list) else None)
+    return [x for x in items or [] if isinstance(x, dict)]
+
+
+def rename_in_layers(mk: Any, moves: List[Tuple[str, str]]) -> bool:
+    """Move paths (relative to the container, all at once) in the layers a
+    live marker `mk` (or a file-form list of layers) holds written out
+    (#673: the container's own changes under a named layer), in place: their
+    values and their `__removed` paths. True when something moved."""
+    did = False
+    for x in written_layers(mk):
+        held = [(o, n, _rel_get(x, o)) for o, n in moves]
+        for o, _n, (found, _v) in held:
+            if found:
+                _rel_del(x, o)
+                # A dict left empty would replace the one below it.
+                while "." in o:
+                    o = o.rsplit(".", 1)[0]
+                    if _rel_get(x, o) != (True, {}):
+                        break
+                    _rel_del(x, o)
+        for _o, n, (found, v) in held:
+            if found:
+                _rel_set(x, n, v)
+                did = True
+        gone = x.get(TEMPLATE_REMOVED)
+        if isinstance(gone, list):
+            out = []
+            for r in gone:
+                hit = next(((o, n) for o, n in moves if _covers(o, r)), None)
+                out.append(hit[1] + r[len(hit[0]):] if hit else r)
+            if out != gone:
+                x[TEMPLATE_REMOVED] = sorted(out)
+                did = True
+    return did
+
+
 def strip_markers(value: Any) -> Any:
     """`value` without partial-template markers (a copy): the data itself."""
     if isinstance(value, dict):
         return {k: strip_markers(v) for k, v in value.items()
-                if k not in (TEMPLATE_MARKER, TEMPLATE_REMOVED)}
+                if k not in (TEMPLATE_MARKER, TEMPLATE_REMOVED,
+                             TEMPLATE_LAYERS)}
     if isinstance(value, list):
         return [strip_markers(v) for v in value]
     return value
@@ -50118,11 +51207,13 @@ def _covers(anc: str, path: str) -> bool:
 def _leaf_paths(tree: Dict[str, Any], prefix: str = "") -> List[str]:
     """The override paths an override tree sets: a nested plain dict is
     descended, anything else (a value, a list, an empty dict, a marked
-    container) is one path."""
+    container, one given layers of its own) is one path."""
     out: List[str] = []
     for k, v in tree.items():
         p = f"{prefix}.{k}" if prefix else k
-        if isinstance(v, dict) and v and TEMPLATE_MARKER not in v:
+        if isinstance(v, dict) and v and TEMPLATE_MARKER not in v \
+                and TEMPLATE_LAYERS not in v and not is_change(v) \
+                and not isinstance(v, _Whole):
             out.extend(_leaf_paths(v, p))
         else:
             out.append(p)
@@ -50140,7 +51231,8 @@ def _merge_overrides(base: Dict[str, Any], over: Dict[str, Any],
     for k, v in over.items():
         p = f"{prefix}.{k}" if prefix else k
         b = base.get(k, _MISSING)
-        plain = isinstance(v, dict) and v and TEMPLATE_MARKER not in v
+        plain = (isinstance(v, dict) and v and TEMPLATE_MARKER not in v
+                 and not isinstance(v, _Whole))
         if plain and b is _MISSING:
             base[k] = b = {}
         if plain and isinstance(b, dict):
@@ -50152,6 +51244,13 @@ def _merge_overrides(base: Dict[str, Any], over: Dict[str, Any],
                     set(m.get("removed") or []))
             else:
                 paths.extend(_merge_overrides(b, v, p))
+        elif isinstance(v, _Change):
+            # Worked out against the value below; one with nothing below it
+            # waits for a layer further down (_settle_changes ends it).
+            base[k] = (_Change(v) if b is _MISSING else
+                       _Change(list(b) + list(v)) if isinstance(b, _Change)
+                       else _apply_change(b, v, p))
+            paths.append(p)
         else:
             base[k] = v
             paths.append(p)
@@ -50172,6 +51271,85 @@ def _fold_replaced(overrides: Iterable[str], removed: Iterable[str]
         elif any(_covers(o, r) for o in ov):
             rm.discard(r)
     return sorted(ov), sorted(rm)
+
+
+def _split_changes(file: Dict[str, Any], leaves: List[str]
+                   ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The file-form changes `file` of a container in two: (those a layer
+    writing the paths `leaves` touches, the others), each in file form. A
+    value it replaces whole and a container with layers of its own move as
+    one."""
+    removed = [str(r) for r in file.get(TEMPLATE_REMOVED) or []]
+    units: List[str] = [r for r in removed if _rel_get(file, r)[0]]
+
+    def own_layers(node: Dict[str, Any], pre: str) -> None:
+        for k, v in node.items():
+            if isinstance(v, dict) and k != TEMPLATE_MARKER:
+                p = f"{pre}.{k}" if pre else k
+                if TEMPLATE_LAYERS in v:
+                    units.append(p)
+                elif TEMPLATE_MARKER not in v:
+                    own_layers(v, p)
+    own_layers(file, "")
+    units = [u for u in units if not any(
+        a != u and _covers(a, u) for a in units)]
+    plain = {k: v for k, v in file.items()
+             if k not in (TEMPLATE_MARKER, TEMPLATE_REMOVED, TEMPLATE_LAYERS)}
+    units += [p for p in _leaf_paths(plain) + removed
+              if not any(_covers(u, p) for u in units)]
+    out: Tuple[Dict[str, Any], Dict[str, Any]] = ({}, {})
+    for u in dict.fromkeys(units):
+        hit = any(_covers(u, p) or _covers(p, u) for p in leaves)
+        dst = out[0 if hit else 1]
+        found, v = _rel_get(plain, u)
+        if found:
+            _rel_set(dst, u, copy.deepcopy(v))
+        gone = [r for r in removed if _covers(u, r)]
+        if gone:
+            dst[TEMPLATE_REMOVED] = sorted(
+                set(dst.get(TEMPLATE_REMOVED) or []) | set(gone))
+    return out
+
+
+def _with_markers(value: Any, live: Any) -> Any:
+    """`value` with the markers `live` (the same container rebuilt) holds,
+    container by container; one `live` lacks keeps its own."""
+    if not isinstance(value, dict):
+        return value
+    other = live if isinstance(live, dict) else {}
+    out = {k: _with_markers(v, other.get(k)) for k, v in value.items()
+           if k != TEMPLATE_MARKER}
+    mk = other.get(TEMPLATE_MARKER, value.get(TEMPLATE_MARKER))
+    if mk is not None:
+        out[TEMPLATE_MARKER] = copy.deepcopy(mk)
+    return out
+
+
+def _copy_path(cur: Dict[str, Any], live: Dict[str, Any], path: str) -> None:
+    """Give `cur` in place what `live` holds at `path`, or nothing where it
+    holds nothing. Where one of them has a plain value on the way down, the
+    copy happens there; a dict on the way that is empty then and that
+    `live` lacks goes too."""
+    keys = path.split(".")
+    for i in range(1, len(keys) + 1):
+        at = ".".join(keys[:i])
+        lf, lv = _rel_get(live, at)
+        cf, cv = _rel_get(cur, at)
+        if i < len(keys) and (not lf or isinstance(lv, dict)) \
+                and cf and isinstance(cv, dict):
+            continue
+        if lf:
+            _rel_set(cur, at, copy.deepcopy(lv))
+        elif cf:
+            _rel_del(cur, at)
+        break
+    for i in range(len(keys) - 1, 0, -1):
+        at = ".".join(keys[:i])
+        cf, cv = _rel_get(cur, at)
+        if cf and (cv != {} or _rel_get(live, at)[0]):
+            break
+        if cf:
+            _rel_del(cur, at)
 
 
 def _marked_containers(value: Any, prefix: str = "",

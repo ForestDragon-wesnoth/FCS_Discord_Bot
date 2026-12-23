@@ -27,7 +27,7 @@ from logic import (
 )
 
 # Passive system
-from logic import (TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_KEY, TEMPLATE_ON_SPAWN_KEY, SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, PASSIVES_KEY, held_passive_spec, SPRITE_EFFECT_FIELDS,
+from logic import (TEMPLATE_MAX_LAYERS_KEY, TEMPLATE_LAYERS, template_max_layers, marker_names, marker_text, file_stack, stack_ref, is_file_ref, is_change, _leaf_paths, rename_in_layers, TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_KEY, TEMPLATE_ON_SPAWN_KEY, SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, PASSIVES_KEY, held_passive_spec, SPRITE_EFFECT_FIELDS,
                    check_sprite_effect, check_sprite_effects, sprite_effect_items,
                    sprite_effect_text, EFFECT_PROBLEMS)
 from logic import SUPPRESSED_COUNTDOWNS, STATUS_SUPPRESSED_KEY, STATUS_DURATION_MODES, STATUS_TICK_WHENS, STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY, STACK_MODES, STACK_OVERRIDE_MODES, stored_status_layers, TRANSFORM_STATUS_FLAGS, STATUS_SOURCE_LOST_MODES, SOURCE_TICK_WHENS, TRANSFORM_MODE_KEY, glyph_problem
@@ -44,7 +44,7 @@ from formula_index import (_function_or_none, _status_level_formulas,
                            _system_formula_slots)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, known_systems, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
-from logic import cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
+from logic import cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
 from formula import code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL
@@ -338,7 +338,9 @@ READ_ONLY_SUBCOMMANDS: Dict[str, frozenset] = {
 _READ_ONLY_FORMS = frozenset({("turn", "grant", "list")})
 # Subcommands whose form with one name after them only reads (`!zone owner
 # <name>`, V30); a longer form writes and stays gated.
-_READ_ONLY_NAME_FORMS = frozenset({("zone", "owner")})
+_READ_ONLY_NAME_FORMS = frozenset({("zone", "owner"),
+                                   ("template", "definitions"),
+                                   ("template", "max_layers")})
 
 # Host-gated roots whose NO-ARGUMENT (view) form is read-only and should
 # be player-available, even though their subcommands mutate (`!turn
@@ -527,7 +529,8 @@ _LIBRARY_EDITS = {
     "template": ("templates", frozenset({
         "save", "import", "set", "unset", "part", "rename", "copy",
         "remove", "restore", "private", "tags", "notes", "move",
-        "folder", "path", "arg", "on_give", "on_spawn"})),
+        "folder", "path", "arg", "on_give", "on_spawn", "definitions",
+        "max_layers"})),
     "prefab": ("prefabs", frozenset({
         "save", "import", "rename", "copy", "remove", "restore", "tags",
         "move", "folder"})),
@@ -4387,7 +4390,8 @@ _FLAG_WORDS = frozenset({
     "face", "force", "free", "full", "list", "los", "move", "once",
     "overwrite", "quiet", "reapply", "reset", "short", "strict", "trust",
     "verbose", "dealt", "given", "side", "preview", "off", "cover",
-    "blocked", "i", "system", "templates", "prefabs", "server", "spread"})
+    "blocked", "i", "system", "templates", "prefabs", "server", "spread",
+    "add"})
 
 
 def _slot_keywords(registry: "CommandRegistry", name: str,
@@ -5066,7 +5070,7 @@ def _description_vars(m: Match, e: Any, vars_: Dict[str, Any],
         for k, v in node.items():
             key = str(k)
             path = f"{at}.{key}" if at else key
-            if key.startswith("__") or key == "actions" \
+            if key.startswith("__") or key in ("actions", FORMULAS_KEY) \
                     or key in hidden_keys or path in hidden_paths \
                     or (not at and key in engine):
                 continue
@@ -5110,7 +5114,7 @@ def _description_data(m: Match, kind: str, data: Dict[str, Any]) -> str:
         for k, v in node.items():
             key = str(k)
             path = f"{at}.{key}" if at else key
-            if key.startswith("__") or key == "actions" \
+            if key.startswith("__") or key in ("actions", FORMULAS_KEY) \
                     or key in hidden_keys or path in hidden_paths:
                 continue
             under = inside
@@ -6000,9 +6004,9 @@ def _hide_formula_fields(value: Any) -> Any:
 
     def walk(v: Any, key: Optional[str] = None) -> Any:
         if isinstance(v, dict):
-            if key == "line_kinds":
+            if key == "line_kinds" or is_change(v):
                 return {k: walk(x, key) for k, x in v.items()}
-            if key == "hooks":
+            if key in ("hooks", FORMULAS_KEY):
                 return {k: formula_text(x) if isinstance(x, str) else walk(x)
                         for k, x in v.items()}
             # A modifier record's `value` may be a formula (`stat` + `op`
@@ -6237,6 +6241,18 @@ def _json_value(token: str, field: str) -> Any:
 # What a JSON object typed without its quotes, or with single ones, starts
 # as: `{key: ...}`, `{'key': ...}`.
 _JSON_LIKE_RE = re.compile(r"""\{\s*(["']?)[\w.\- ]+\1\s*:""")
+
+
+def _dict_keys(value: Any) -> Set[str]:
+    """Every dict key anywhere in `value`."""
+    if isinstance(value, dict):
+        out = {str(k) for k in value}
+        for v in value.values():
+            out |= _dict_keys(v)
+        return out
+    if isinstance(value, list):
+        return {k for v in value for k in _dict_keys(v)}
+    return set()
 
 
 def _parse_scalar(token: str, field: str = ""):
@@ -10235,7 +10251,8 @@ async def _library_folder_sub(ctx: ReplyContext, args: List[str],
     act = args[1].lower() if len(args) > 1 else ""
     if act in _REMOVE_ALIASES:
         act = "remove"
-    if act not in ("new", "remove", "rename") or len(args) < 3:
+    if act not in ("new", "remove", "rename") \
+            or len(args) < (4 if act == "rename" else 3):
         raise VTTError(f"Usage: `{usage}`.")
     _check_tail(args, 4 if act == "rename" else 3, (), usage)
     _template_may_save(ctx, mgr, cap)
@@ -10578,6 +10595,112 @@ def _template_dependents(mgr: MatchManager, name: str) -> List[str]:
                   if n != name and name in template_refs_of(t))
 
 
+def _used_as_layers(mgr: MatchManager) -> Set[str]:
+    """The partials that lie on another container somewhere (#673): named
+    as a layer by a template or by a container in play, or what such a
+    layer is built from."""
+    out: Set[str] = set()
+
+    def note(v: Any) -> None:
+        if isinstance(v, list):
+            for x in v:
+                note(x)
+        if not isinstance(v, dict):
+            return
+        mk = v.get(TEMPLATE_MARKER)
+        layers = (mk.get("layers") or [] if isinstance(mk, dict) else
+                  mk[1:] if isinstance(mk, list) else [])
+        layers = list(layers) + (v[TEMPLATE_LAYERS] if isinstance(
+            v.get(TEMPLATE_LAYERS), list) else [])
+        for x in layers:
+            if isinstance(x, str):
+                out.add(x)
+            else:
+                stack = file_stack(x)
+                out.update([stack[0]] if stack else [])
+                note(x)
+        for k, x in v.items():
+            if k not in (TEMPLATE_MARKER, TEMPLATE_LAYERS):
+                note(x)
+    for t in mgr.templates.values():
+        note(t)
+    for m in mgr.matches.values():
+        for e in m.entities.values():
+            note(e.vars)
+        for found in m.every_corpse():
+            note(found[2] if isinstance(found[2], dict) else found[3])
+    todo = list(out)
+    while todo:
+        t = mgr.templates.get(todo.pop())
+        stack = file_stack(t.get("data")) if isinstance(t, dict) else None
+        for x in ([stack[0]] + [y for y in stack[1] if isinstance(y, str)]
+                  if stack else []):
+            if x not in out:
+                out.add(x)
+                todo.append(x)
+    return out
+
+
+def _same_template(resolver: Match, a: Dict[str, Any], b: Dict[str, Any],
+                   layer: bool) -> bool:
+    """Whether two stored forms of a template make the same data (a partial
+    used as a `layer`: do the same to what it is laid on)."""
+    def made(tpl: Dict[str, Any]) -> Any:
+        if _is_partial(tpl):
+            return (resolver.layer_tree(tpl["data"]) if layer else
+                    strip_markers(resolver.template_materialize(
+                        tpl["data"], root=True)))
+        vars_ = [tpl.get("vars") or {}]
+        parts = tpl.get("parts")
+        vars_ += [p.get("vars") for p in (
+            parts.values() if isinstance(parts, dict) else parts or [])
+            if isinstance(p, dict)]
+        vars_ += [u.get("vars") for lv in map_levels(tpl)[1:]
+                  for u in lv.get("units") or [] if isinstance(u, dict)]
+        return [strip_markers(resolver.template_materialize(v))
+                if isinstance(v, dict) else v for v in vars_]
+    return made(a) == made(b)
+
+
+def _partials_first(lib: Dict[str, Any], names: List[str]) -> List[str]:
+    """`names` in the order their templates can be stored one at a time:
+    each after the partials of `lib` it is built on."""
+    out: List[str] = []
+    seen: Set[str] = set()
+
+    def visit(n: str) -> None:
+        if n in seen or n not in lib:
+            return
+        seen.add(n)
+        for r in template_refs_of(lib[n]):
+            visit(r)
+        if n in names:
+            out.append(n)
+    for n in names:
+        visit(n)
+    return out
+
+
+def _check_library_change(ctx: ReplyContext, mgr: MatchManager,
+                          after: Dict[str, Any], names: List[str]) -> None:
+    """Refuse (VTTError) a change of several templates at once when one of
+    `names` couldn't be stored in the library `after` it, before anything
+    is written."""
+    live = mgr.templates
+    mgr.templates = after
+    invalidate_partial_cache()
+    try:
+        for n in names:
+            try:
+                _check_expansion(ctx, mgr, n, after[n])
+            except VTTError as ex:
+                raise VTTError(f"Template `{n}` couldn't follow, so nothing "
+                               f"was changed: {ex}")
+    finally:
+        mgr.templates = live
+        invalidate_partial_cache()
+
+
 def _partial_closure(mgr: MatchManager, name: str) -> Dict[str, Optional[str]]:
     """Partial `name` and every partial built on it, directly or through
     others (#370): partial -> the partial it reaches `name` through (None
@@ -10603,8 +10726,9 @@ def _held_partials(vars_: Any, names: Dict[str, Optional[str]]
         if not isinstance(node, dict):
             return
         mk = node.get(TEMPLATE_MARKER)
-        if isinstance(mk, dict) and mk.get("name") in names:
-            out.append((at, mk["name"]))
+        if isinstance(mk, dict) and isinstance(mk.get("name"), str):
+            out.extend((at, n) for n in dict.fromkeys(marker_names(mk))
+                       if n in names)
         for k, v in node.items():
             if k != TEMPLATE_MARKER:
                 walk(v, f"{at}.{k}" if at else k)
@@ -10755,8 +10879,9 @@ def _merge_file_layers(base: Dict[str, Any], node: Dict[str, Any]
     def lay(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
         for k, v in src.items():
             cur = dst.get(k)
-            if (isinstance(v, dict) and not isinstance(v.get(TEMPLATE_MARKER), str)
-                    and isinstance(cur, dict)):
+            if (isinstance(v, dict) and TEMPLATE_MARKER not in v
+                    and not is_change(v) and isinstance(cur, dict)
+                    and not is_change(cur)):
                 lay(cur, v)
             else:
                 dst[k] = copy.deepcopy(v)
@@ -10779,16 +10904,17 @@ def _merge_file_layers(base: Dict[str, Any], node: Dict[str, Any]
 
 
 def _rewrite_refs(node: Any, fn) -> Any:
-    """`node` with every file-form reference dict replaced by fn(dict)
-    (fn returns the replacement); other values copied."""
+    """`node` with every file-form reference dict (one with `__template_layers`
+    on a container too, #673) replaced by fn(dict) (fn returns the
+    replacement, or the dict itself to leave it); other values copied."""
     if isinstance(node, list):
         return [_rewrite_refs(v, fn) for v in node]
     if not isinstance(node, dict):
         return copy.deepcopy(node)
-    if isinstance(node.get(TEMPLATE_MARKER), str):
+    if is_file_ref(node.get(TEMPLATE_MARKER)) or TEMPLATE_LAYERS in node:
         new = fn(node)
         if new is not node:
-            return new
+            node = new
     return {k: _rewrite_refs(v, fn) for k, v in node.items()}
 
 
@@ -10978,21 +11104,111 @@ def _channel_var_names(ctx: ReplyContext, mgr: MatchManager
             for k in VAR_NAME_RULES}
 
 
+def _definitions_mode(m: Match, word: Optional[str]) -> str:
+    """`definitions=` of a template save, else the rule (#676)."""
+    if word is None:
+        return str(m.rules.get("template_save_definitions", "used"))
+    if word.lower() not in TEMPLATE_DEFINITION_MODES:
+        raise VTTError(f"definitions= takes "
+                       f"{', '.join(TEMPLATE_DEFINITION_MODES)}, got "
+                       f"`{word}`.")
+    return word.lower()
+
+
+def _collect_template_definitions(mgr: MatchManager, m: Match,
+                                  data: Dict[str, Any], mode: str,
+                                  old: Any) -> None:
+    """Set what template `data` brings with it (#676) from match `m`, in
+    place; a definition `m` lacks keeps the copy `old` (the version being
+    replaced) carried."""
+    from prefab import collect_definitions
+    data.pop(TEMPLATE_DEFINITIONS_KEY, None)
+    if mode == "none":
+        return
+    got = collect_definitions(
+        mgr, m, data, mode == "all",
+        old.get(TEMPLATE_DEFINITIONS_KEY) if isinstance(old, dict) else None)
+    if got:
+        data[TEMPLATE_DEFINITIONS_KEY] = got
+
+
+def _definition_names(tpl: Dict[str, Any]) -> str:
+    from prefab import definitions_text
+    defs = tpl.get(TEMPLATE_DEFINITIONS_KEY) or {}
+    return definitions_text((lib, n) for lib in defs for n in defs[lib])
+
+
+def _definitions_listing(ctx: ReplyContext, mgr: MatchManager,
+                         m: Optional[Match], name: str,
+                         tpl: Dict[str, Any]) -> str:
+    """`!template definitions <name>`: what the template brings, itself or
+    through the partials it is built on, and how each compares with the
+    channel's match."""
+    from prefab import definition_entry, definitions_text
+    lines: List[str] = []
+    listed: Set[Tuple[str, str]] = set()
+
+    def rows(t: Dict[str, Any], via: str) -> None:
+        defs = t.get(TEMPLATE_DEFINITIONS_KEY) or {}
+        for lib in defs:
+            for n, entry in sorted(defs[lib].items()):
+                # An outer template's copy is the one brought
+                # (Match.carried_definitions).
+                if (lib, n) in listed:
+                    continue
+                listed.add((lib, n))
+                state = ""
+                if m is not None:
+                    mine = definition_entry(m, lib, n)
+                    state = (" — not in this match" if mine is None else
+                             " — as in this match" if mine == entry else
+                             " — ⚠️ this match's differs")
+                lines.append(f"- {definitions_text([(lib, n)])}{via}{state}")
+    rows(tpl, "")
+    seen: Set[str] = set()
+    todo = template_refs_of(tpl)
+    while todo:
+        r = todo.pop(0)
+        t = mgr.templates.get(r)
+        if r in seen or not isinstance(t, dict) \
+                or _template_hidden(ctx, mgr, t):
+            continue
+        seen.add(r)
+        rows(t, f" (through `{r}`)")
+        todo += template_refs_of(t)
+    if not lines:
+        return (f"Template `{name}` carries no definitions. `!template "
+                f"definitions {name} refresh` takes those it uses from this "
+                f"channel's match.")
+    return "\n".join([f"📘 Template `{name}` brings {len(lines)} "
+                      f"definition(s) to a match that lacks them:"] + lines)
+
+
+def _stack_text(node: Dict[str, Any]) -> str:
+    """`` `sword` + `flaming` ``: what a file-form reference is built from."""
+    base, layers = file_stack(node) or ("", [])
+    return " + ".join(f"`{n}`" for n in [base] + [
+        x for x in layers if isinstance(x, str)])
+
+
 def _template_summary(name: str, tpl: Dict[str, Any],
                       tags: Optional[List[str]] = None) -> str:
     by = tpl.get("saved_by_name") or tpl.get("saved_by")
     if _is_partial(tpl):
         data = tpl.get("data") or {}
         bits = [f"`{name}` — partial, {len([k for k in data if k not in (TEMPLATE_MARKER, TEMPLATE_REMOVED)])} field(s)"]
-        if isinstance(data.get(TEMPLATE_MARKER), str):
-            bits.append(f"extends `{data[TEMPLATE_MARKER]}`")
+        if is_file_ref(data.get(TEMPLATE_MARKER)):
+            bits.append(f"extends {_stack_text(data)}")
+        if template_max_layers(tpl) > 1:
+            bits.append(f"up to {template_max_layers(tpl)} times on one "
+                        f"container")
     else:
         parts = tpl.get("parts")
         n = len(parts) if isinstance(parts, (list, dict)) else 0
         tvars = tpl.get("vars") or {}
         bits = [f"`{name}` — {tpl.get('name') or name}"]
-        if isinstance(tvars.get(TEMPLATE_MARKER), str):
-            bits.append(f"based on `{tvars[TEMPLATE_MARKER]}`")
+        if is_file_ref(tvars.get(TEMPLATE_MARKER)):
+            bits.append(f"based on {_stack_text(tvars)}")
         if tvars.get("hp") is not None:
             bits.append(f"hp {tvars.get('hp')}")
         if n:
@@ -11009,6 +11225,10 @@ def _template_summary(name: str, tpl: Dict[str, Any],
         tags = [str(t) for t in raw] if isinstance(raw, list) else []
     if tags:
         bits.append("tags " + ", ".join(tags))
+    ndefs = sum(len(v) for v in (tpl.get(TEMPLATE_DEFINITIONS_KEY)
+                                 or {}).values())
+    if ndefs:
+        bits.append(f"brings {ndefs} definition(s)")
     if by:
         bits.append(f"saved by {by}")
     notes = tpl.get(TEMPLATE_NOTES_KEY)
@@ -11313,7 +11533,7 @@ def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
 
 @registry.command(
     "template", snapshot=True,
-    usage="!template <save|spawn|give|list|diff|show|import|set|unset|tags|private|notes|path|arg|on_give|on_spawn|part|rename|copy|delete|trash|restore|resync|detach|refs|usedby|move|folders|folder> ...",
+    usage="!template <save|spawn|give|take|list|diff|show|import|set|unset|tags|private|notes|path|arg|on_give|on_spawn|definitions|max_layers|part|rename|copy|delete|trash|restore|resync|detach|refs|usedby|move|folders|folder> ...",
     desc=(
         "This server's library of saved templates, shared by all its matches "
         "and kept on disk (even when the CLI / GUI don't keep matches). An "
@@ -11533,10 +11753,12 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "template", "save"):
             return
         usage = ("!template save <unit> [name] [path=<var.path>] "
-                 "[folder=<folder>] [save_entities_inside=<on|off>]")
+                 "[folder=<folder>] [save_entities_inside=<on|off>] "
+                 "[definitions=<used|all|none>]")
         words, opts = _template_options(
             args, 1, usage,
-            allowed=("path", "folder", "save_entities_inside"))
+            allowed=("path", "folder", "save_entities_inside",
+                     "definitions"))
         inside: Optional[bool] = None
         if "save_entities_inside" in opts:
             v = opts["save_entities_inside"].lower()
@@ -11578,7 +11800,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if isinstance(old, dict) and _is_partial(old):
                 # And what a give of it does (its path, args and code).
                 for k in (TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY,
-                          TEMPLATE_ON_GIVE_KEY):
+                          TEMPLATE_ON_GIVE_KEY, TEMPLATE_MAX_LAYERS_KEY):
                     if k in old:
                         data[k] = copy.deepcopy(old[k])
         else:
@@ -11601,6 +11823,8 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if isinstance(old, dict) and old.get(TEMPLATE_NOTES_KEY):
             # And its notes.
             data[TEMPLATE_NOTES_KEY] = old[TEMPLATE_NOTES_KEY]
+        _collect_template_definitions(
+            mgr, m, data, _definitions_mode(m, opts.get("definitions")), old)
         data, _ = check_template(data, name, mgr.templates)
         _lib_place(ctx, mgr, "templates", name, folder)
         if m.rules.get("template_pinning", False):
@@ -11627,6 +11851,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                    + (f" with {len(parts)} body part(s)" if parts else "")
                    + f". `!template spawn {name} <x> <y>` makes `{name}`, "
                      f"`{numbered_id(name, 2)}`, ...")
+        if data.get(TEMPLATE_DEFINITIONS_KEY):
+            carried_lines.append("📘 Brings to a match that lacks them: "
+                                 + _definition_names(data) + ".")
         return await ctx.send("\n".join([msg] + carried_lines
                                         + [f"⚠️ {n}" for n in notes]
                                         + more))
@@ -11750,6 +11977,49 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         msg = (f"📝 Cleared the notes of template `{name}`." if text == "-"
                else f"📝 Template `{name}` notes saved "
                     f"({len(new[TEMPLATE_NOTES_KEY])} characters).")
+        return await ctx.send("\n".join([msg] + notes))
+
+    if sub == "definitions":
+        if await return_help_if_not_enough_args(ctx, args, 2, "template",
+                                                "definitions"):
+            return
+        usage = ("!template definitions <name> [refresh [used|all] | "
+                 "clear]")
+        name, tpl = _readable_template(ctx, mgr, args[1])
+        word = args[2].lower() if len(args) > 2 else ""
+        if word not in ("", "refresh", "clear") or len(args) > (
+                4 if word == "refresh" else 3):
+            raise VTTError(f"Unexpected `{' '.join(args[2:])}` — usage: "
+                           f"`{usage}`.")
+        if not word:
+            mid = mgr.get_active_for_channel(ctx.channel_key)
+            return await ctx.send(_definitions_listing(
+                ctx, mgr, mgr.matches.get(mid) if mid else None, name, tpl))
+        _require_saver(ctx, name, tpl, "edit")
+        have = tpl.get(TEMPLATE_DEFINITIONS_KEY)
+        new = copy.deepcopy(tpl)
+        if word == "clear":
+            if not have:
+                return await ctx.send(f"Template `{name}` carries no "
+                                      f"definitions.")
+            del new[TEMPLATE_DEFINITIONS_KEY]
+        else:
+            m = active_match(mgr, ctx)
+            mode = _definitions_mode(m, args[3] if len(args) > 3 else None)
+            _collect_template_definitions(
+                mgr, m, new, "used" if mode == "none" else mode, tpl)
+            if new.get(TEMPLATE_DEFINITIONS_KEY) == have:
+                return await ctx.send(f"Template `{name}`'s definitions "
+                                      f"match `{m.id}`'s already.")
+        new, _ = check_template(new, name, mgr.templates)
+        _verb, notes = _store_template(
+            ctx, mgr, name, new,
+            saver=(tpl.get("saved_by"), tpl.get("saved_by_name")))
+        names = _definition_names(new)
+        msg = (f"📘 Template `{name}` carries no definitions now."
+               if not names else
+               f"📘 Template `{name}` now brings {names} (taken from match "
+               f"`{active_match(mgr, ctx).id}`).")
         return await ctx.send("\n".join([msg] + notes))
 
     if sub == "private":
@@ -11907,10 +12177,17 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             _require_saver(ctx, new_name, old, "replace")
 
         def repoint(node: Dict[str, Any]) -> Dict[str, Any]:
-            if node.get(TEMPLATE_MARKER) != name:
-                return node
-            out = {k: copy.deepcopy(v) for k, v in node.items()}
-            out[TEMPLATE_MARKER] = new_name
+            out = dict(node)
+            for k in (TEMPLATE_MARKER, TEMPLATE_LAYERS):
+                ref = node.get(k)
+                if ref == name:
+                    out[k] = new_name
+                elif isinstance(ref, list):
+                    # Layers (#673): the ones written out hold references
+                    # of their own.
+                    out[k] = [new_name if x == name else
+                              _rewrite_refs(x, repoint)
+                              if isinstance(x, dict) else x for x in ref]
             return out
         # The library as it would be, checked before anything moves: taking
         # over a name others reference can close a cycle.
@@ -11922,6 +12199,8 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         for n in [new_name] + deps + [n for n in after
                                       if new_name in template_refs_of(after[n])]:
             check_template_refs(n, after[n], after)
+        _check_library_change(ctx, mgr, after, deps)
+        deps = _partials_first(after, deps)
         # Room for every rewritten dependent first: a write refused halfway
         # would leave templates naming a partial that has already moved.
         _reserve_template_room(mgr, [after[d] for d in deps])
@@ -11948,8 +12227,8 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             notes += [n for n in more if "previous version" not in n]
         if deps:
             notes.append(f"Updated the references in "
-                         f"{', '.join(f'`{d}`' for d in deps)} (their previous "
-                         f"versions are kept 24 hours). Units built from "
+                         f"{', '.join(f'`{d}`' for d in sorted(deps))} (their "
+                         f"previous versions are kept 24 hours). Units built from "
                          f"`{name}` keep that name in their markers until "
                          f"resynced or saved.")
         notes += _prefab_ref_note(mgr, name)
@@ -12012,8 +12291,65 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         resolver = _template_resolver(mgr, ctx, library=True)
         inlined: Dict[str, Dict[str, Any]] = {}
 
+        def as_layer() -> Dict[str, Any]:
+            # A layer written out: the partial's own data, one it is built
+            # on staying a reference in it (#673).
+            return copy.deepcopy(tpl.get("data") or {})
+
+        def in_layer(node: Any) -> Any:
+            """`node`, a partial's whole data or a layer written out: when
+            it is built on `name`, what it changes keeps waiting for the
+            value it is laid on."""
+            base, layers = file_stack(node) or ("", [])
+            if base != name:
+                return node
+            rest = {k: v for k, v in node.items() if k != TEMPLATE_MARKER}
+            if not layers:
+                merged = _merge_file_layers(as_layer(), node)
+                try:
+                    if resolver.layer_tree(merged) == resolver.layer_tree(
+                            node):
+                        return merged
+                except VTTError:
+                    pass
+            own = as_layer()
+            under = file_stack(own)
+            if under is not None:
+                own.pop(TEMPLATE_MARKER)
+                return {**rest, TEMPLATE_MARKER: stack_ref(
+                    under[0], under[1] + ([own] if own else []) + layers)}
+            return {**rest, TEMPLATE_LAYERS: [own] + layers}
+
+        def spelled(layers: List[Any]) -> List[Any]:
+            return [as_layer() if x == name else
+                    _rewrite_refs(in_layer(x), inline)
+                    if isinstance(x, dict) else x for x in layers]
+
+        def whole(out: Any) -> Any:
+            """A container written out: a reference replaces what lies
+            below it, plain data merges into it."""
+            return ({"__set": out} if wrap[0] and isinstance(out, dict)
+                    and TEMPLATE_MARKER not in out else out)
+
         def inline(node: Dict[str, Any]) -> Any:
-            if node.get(TEMPLATE_MARKER) != name:
+            if TEMPLATE_LAYERS in node:
+                return {**node, TEMPLATE_LAYERS: spelled(
+                    node[TEMPLATE_LAYERS])}
+            base, layers = file_stack(node) or ("", [])
+            if layers and base != name:
+                return {**node, TEMPLATE_MARKER: stack_ref(
+                    base, spelled(layers))}
+            if layers:
+                # What it is built from goes: the partial under it takes
+                # its place, its own values the first layer.
+                own = as_layer()
+                under = file_stack(own)
+                if under is not None:
+                    own.pop(TEMPLATE_MARKER)
+                    return {**node, TEMPLATE_MARKER: stack_ref(
+                        under[0], under[1] + ([own] if own else [])
+                        + spelled(layers))}
+            if base != name:
                 return node
             # Write the partial's own (file-form) data into the reference,
             # so a reference IT holds (`l1` extending `l0`) survives; when
@@ -12027,10 +12363,13 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             except VTTError:
                 same = False
             if same:
-                return merged
+                if TEMPLATE_MARKER not in merged:
+                    merged.pop(TEMPLATE_REMOVED, None)
+                return whole(merged)
             live = resolver.template_materialize(node)
             live.pop(TEMPLATE_MARKER, None)
-            return resolver.template_file_form(live)
+            return whole(resolver.template_file_form(live))
+
         def inline_roots(dep: Dict[str, Any]) -> Dict[str, Any]:
             """A dependent whose whole vars (or data) reference `name`
             under other var names: those roots written in full in the
@@ -12038,8 +12377,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             dep = copy.deepcopy(dep)
 
             def fix(node: Any, var_names: Any) -> Any:
-                if not (isinstance(node, dict)
-                        and node.get(TEMPLATE_MARKER) == name):
+                stack = file_stack(node)
+                if stack is None or name not in (stack[0], *(
+                        x for x in stack[1] if isinstance(x, str))):
                     return node
                 names = resolver.unit_names_for(var_names)
                 if not resolver._root_partial_moves(name, names):
@@ -12048,7 +12388,8 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 live.pop(TEMPLATE_MARKER, None)
                 return resolver.template_file_form(live)
             if _is_partial(dep):
-                dep["data"] = fix(dep.get("data"), dep.get("var_names"))
+                dep["data"] = in_layer(fix(dep.get("data"),
+                                           dep.get("var_names")))
                 return dep
             dep["vars"] = fix(dep.get("vars") or {}, dep.get("var_names"))
             parts = dep.get("parts")
@@ -12058,9 +12399,25 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     p["vars"] = fix(p["vars"], p.get("var_names")
                                     or dep.get("var_names"))
             return dep
+        wrap = [False]
+        as_layers = _used_as_layers(mgr) if deps else set()
         for d in deps:
-            inlined[d] = _rewrite_template_refs(
-                inline_roots(mgr.templates[d]), inline)
+            old_t = mgr.templates[d]
+            for wrap[0] in (False, True):
+                inlined[d] = _rewrite_template_refs(
+                    inline_roots(old_t), inline)
+                if _same_template(resolver, old_t, inlined[d],
+                                  d in as_layers):
+                    break
+            else:
+                raise VTTError(
+                    f"`{d}` builds on `{name}` in a way that can't be "
+                    f"written out without changing what it makes, so "
+                    f"nothing was deleted. Edit `{d}` first (`!template "
+                    f"show {d}`).")
+        _check_library_change(
+            ctx, mgr, {**{n: t for n, t in mgr.templates.items()
+                          if n != name}, **inlined}, deps)
         _reserve_template_room(mgr, list(inlined.values()))
         st = storage_of(mgr)
         notes = []
@@ -12227,11 +12584,11 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 ctx, args, 3 if in_zone else 4, "template", "spawn"):
             return
         usage = ("!template spawn <name> <x> <y> [near=<radius>] "
-                 "[count=<n>] [map=<map>] [id=<id>] "
+                 "[count=<n>] [map=<map>] [id=<id>] [layers=<partial,...>] "
                  "[set.<path>=<value> ...] [key=value ...] | "
                  "!template spawn <name> in=<zone> [fit=body|anchor] "
-                 "[count=<n>] [id=<id>] [set.<path>=<value> ...] "
-                 "[key=value ...]")
+                 "[count=<n>] [id=<id>] [layers=<partial,...>] "
+                 "[set.<path>=<value> ...] [key=value ...]")
         first = 2 if in_zone else 4
         stray = [a for a in args[first:] if "=" not in a]
         if stray:
@@ -12286,6 +12643,17 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 continue
             if low == "fit":
                 fit = raw.lower()
+                continue
+            if low == "layers":
+                # #673: partials laid on the whole unit, in order.
+                lnames = [check_template_name(w) for w in raw.split(",")
+                          if w.strip()]
+                if not lnames:
+                    raise VTTError(f"`layers=` names partial templates — "
+                                   f"usage: `{usage}`.")
+                for w in lnames:
+                    _usable_template(ctx, mgr, w, "give")
+                tpl = m.layered_template(name, tpl, lnames)
                 continue
             if low not in ("near", "count"):
                 # The template's own spawn args (#627).
@@ -12388,13 +12756,18 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "give":
         if await return_help_if_not_enough_args(ctx, args, 3, "template", "give"):
             return
-        usage = "!template give <partial> <unit> [path] [key=value ...]"
+        usage = ("!template give <partial> <unit> [path] [add] "
+                 "[key=value ...]")
         m = active_match(mgr, ctx)
         name = check_template_name(args[1])
         e = m.entities.get(_resolve_eid(m, args[2]))
         if e is None:
             raise NotFound(f"Entity '{args[2]}' not found.")
         words = [a for a in args[3:] if "=" not in a]
+        # #673: `add` after the path lays it on the container there.
+        add = bool(words) and words[-1].lower() == "add"
+        if add:
+            words.pop()
         if len(words) > 1:
             raise VTTError(f"Unexpected `{' '.join(words[1:])}` — usage: "
                            f"`{usage}`. Quote a value that contains "
@@ -12420,14 +12793,60 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 if give_args[k] not in m.entities:
                     raise NotFound(f"Entity '{give_args[k]}' not found.")
         ok, why, log, path = await template_give(
-            m, mgr, ctx, e, name, path, give_args, giver=current_giver())
+            m, mgr, ctx, e, name, path, give_args, giver=current_giver(),
+            add=add)
         if not ok:
             msg = why[1] if isinstance(why, tuple) else why
             return await refuse(ctx, f"❌ `{name}` refused the give: {msg}")
         coded = bool((tpl or {}).get(TEMPLATE_ON_GIVE_KEY))
         head = (f"🎁 Gave `{e.id}` `{name}` at `{path}` (its on_give ran)."
-                if coded else f"🎁 Gave `{e.id}` a `{name}` at `{path}`.")
+                if coded else f"🎁 Added `{name}` to `{path}` on `{e.id}`."
+                if add else f"🎁 Gave `{e.id}` a `{name}` at `{path}`.")
         return await ctx.send("\n".join([head] + [str(x) for x in log]))
+
+    if sub == "take":
+        if await return_help_if_not_enough_args(ctx, args, 4, "template",
+                                                "take"):
+            return
+        _check_tail(args, 4, (), "!template take <unit> <path> <partial>")
+        m = active_match(mgr, ctx)
+        e = m.entities.get(_resolve_eid(m, args[1]))
+        if e is None:
+            raise NotFound(f"Entity '{args[1]}' not found.")
+        name = check_template_name(args[3])
+        log = m.take_layer(e, args[2], name)
+        return await ctx.send("\n".join(
+            [f"🧹 Took `{name}` off `{args[2]}` on `{e.id}`."]
+            + [str(x) for x in log]))
+
+    if sub == "max_layers":
+        if await return_help_if_not_enough_args(ctx, args, 2, "template",
+                                                "max_layers"):
+            return
+        _check_tail(args, 3, (), "!template max_layers <partial> [<n>]")
+        name, tpl = _readable_template(ctx, mgr, args[1])
+        if not _is_partial(tpl):
+            raise VTTError(f"`{name}` is an entity template; only partials "
+                           f"are layers.")
+        if len(args) < 3:
+            return await ctx.send(
+                f"`{name}` goes on one container {template_max_layers(tpl)} "
+                f"time(s) at most.")
+        _require_saver(ctx, name, tpl, "edit")
+        try:
+            n = int(args[2])
+        except ValueError:
+            raise VTTError(f"max_layers takes a whole number, got "
+                           f"`{args[2]}`.")
+        new = copy.deepcopy(tpl)
+        new[TEMPLATE_MAX_LAYERS_KEY] = n
+        new, _ = check_template(new, name, mgr.templates)
+        _verb, notes = _store_template(
+            ctx, mgr, name, new,
+            saver=(tpl.get("saved_by"), tpl.get("saved_by_name")))
+        return await ctx.send("\n".join(
+            [f"✏️ `{name}` goes on one container {n} time(s) at most now."]
+            + notes))
 
     if sub in ("path", "on_give", "on_spawn"):
         if await return_help_if_not_enough_args(ctx, args, 2, "template",
@@ -12459,6 +12878,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await ctx.send(f"Template `{name}` {what}: {shown}")
         _require_saver(ctx, name, tpl, "edit")
         new = copy.deepcopy(tpl)
+        if not " ".join(rest).strip():
+            raise VTTError(f"That is an empty text; `!template {sub} {name} "
+                           f"-` clears it.")
         if rest == ["-"]:
             if not have:
                 return await ctx.send(f"Template `{name}` has none to "
@@ -12696,7 +13118,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             pname = m.detach_container(e, path or "")
             where = "its vars" if not path or path == "." else f"`{path}`"
             return await ctx.send(f"🔓 {where} on `{e.id}` is plain data now "
-                                  f"(no longer tracked as `{pname}`).")
+                                  f"(no longer tracked as {pname}).")
         if path is None:
             targets = [p for p, _m in _outermost_marked(m, e)]
             if not targets:
@@ -12731,7 +13153,16 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 bits.append("changed " + ", ".join(f"`{x}`" for x in mk["overrides"]))
             if mk.get("removed"):
                 bits.append("removed " + ", ".join(f"`{x}`" for x in mk["removed"]))
-            lines.append(f"- {'(vars)' if not p else f'`{p}`'} ← `{mk['name']}`"
+            under = [k for x in (mk.get("layers") or [])[
+                         mk.get("base_layers") or 0:] if isinstance(x, dict)
+                     for k in _leaf_paths({a: b for a, b in x.items()
+                                           if a != TEMPLATE_REMOVED})
+                     + (x.get(TEMPLATE_REMOVED) or [])]
+            if under:
+                bits.append("changed under its layers " + ", ".join(
+                    f"`{k}`" for k in dict.fromkeys(under)))
+            lines.append(f"- {'(vars)' if not p else f'`{p}`'} ← "
+                         f"{marker_text(mk)}"
                          + (": " + "; ".join(bits) if bits else " (unchanged)"))
         return await ctx.send("\n".join(lines))
 
@@ -12755,13 +13186,17 @@ def _outermost_marked(m: Match, e: Entity) -> List[Tuple[str, Dict[str, Any]]]:
 
 
 for _subs, _usage, _desc in (
-        (("save",), "!template save <unit> [name] [path=<var.path>] [folder=<folder>] [save_entities_inside=<on|off>]",
+        (("save",), "!template save <unit> [name] [path=<var.path>] [folder=<folder>] [save_entities_inside=<on|off>] [definitions=<used|all|none>]",
          "Save a unit (and its body parts) as an entity template; the name "
          "defaults to the unit's id. The maps it carries (#509) are saved "
          "with it and rebuilt at each spawn as `<new id>_<role>`; "
          "save_entities_inside= (default the template_save_entities_inside "
          "rule, on) says whether the units, corpses and maps on them go "
-         "too. With path=, save that container "
+         "too. The functions, statuses, tables, zone definitions and tile "
+         "templates it uses go with it (#676) and are added to a match "
+         "that lacks them: definitions=used (those the match's system "
+         "lacks or holds differently), all, or none (default the "
+         "template_save_definitions rule). With path=, save that container "
          "(`inventory.axe`, or `.` for all its vars) as a PARTIAL template, "
          "named after its last key by default. Needs a host of this channel's "
          "match. Saving over an existing template replaces it (its saver or "
@@ -12769,7 +13204,7 @@ for _subs, _usage, _desc in (
          "(`monsters/undead`; made if new); a name is unique across "
          "folders, so naming another folder than the one it is in is "
          "refused (`!template move`)."),
-        (("spawn",), "!template spawn <name> [<x> <y>] [in=<zone>] [fit=body|anchor] [near=<radius>] [count=<n>] [map=<map>] [id=<id>] [set.<path>=<value> ...] [key=value ...]",
+        (("spawn",), "!template spawn <name> [<x> <y>] [in=<zone>] [fit=body|anchor] [near=<radius>] [count=<n>] [map=<map>] [id=<id>] [layers=<partial,...>] [set.<path>=<value> ...] [key=value ...]",
          "Spawn an entity template at a cell (near=: the nearest free cell "
          "within the radius), or with `in=<zone>` (x and y left out) on a "
          "random free spot of the zone, from the match's dice: fit=body "
@@ -12785,7 +13220,10 @@ for _subs, _usage, _desc in (
          "(`set.team=red set.hp=20 set.name=\"Orc Chief\"`; `set.name` is "
          "the display name, any other path a var): written before the unit "
          "spawns, as the template's own values are (no var hooks), on "
-         "every copy of count=, the unit itself (never its parts). Other "
+         "every copy of count=, the unit itself (never its parts). "
+         "`layers=elite,burning` (#673) lays partial templates on the whole "
+         "unit in order, under what `set.` writes: an elite's "
+         "`{\"__mul\": 2}` doubles the template's hp. Other "
          "key=value words "
          "are the args the template declares (`!template arg`); a template "
          "with on_spawn code (`!template on_spawn`) runs it on each new "
@@ -12796,7 +13234,7 @@ for _subs, _usage, _desc in (
          "another match or bot as JSON: `!template save <unit> <name>` and "
          "`!template show <name>` there, `!template import <name> <json>` "
          "and `!template spawn` here."),
-        (("give",), "!template give <partial> <unit> [path] [key=value ...]",
+        (("give",), "!template give <partial> <unit> [path] [add] [key=value ...]",
          "Build a partial template into a unit's var path (replacing what is "
          "there); the unit's own changes to it are recorded from then on. "
          "The path defaults to the template's own (`!template path`); "
@@ -12804,7 +13242,25 @@ for _subs, _usage, _desc in (
          "arg`). A template with on_give code (`!template on_give`) runs it "
          "for the give, one transaction a fail() refuses whole; the code "
          "builds the container with give_template(self, template_path, "
-         "template_name), so it can add to a stack the unit holds."),
+         "template_name), so it can add to a stack the unit holds. With "
+         "`add` (#673) the partial goes on the container already there as a "
+         "layer: a flaming sword, an enchanted flaming sword. Later layers "
+         "lie on top; a plain value replaces, and in a partial's data "
+         "`{\"__add\": 2}`, `{\"__mul\": 1.5}` (a whole number stays whole, "
+         "rounded down), `{\"__append\": [\"fire\"]}` and `{\"__prepend\": "
+         "\"Flaming \"}` change the one below, and `{\"__set\": {...}}` "
+         "replaces a dict whole. `!template take` takes it "
+         "off again. A container that isn't built from a partial takes the "
+         "values for good. In a file: `\"__template\": [\"sword\", "
+         "\"flaming\"]`; its on_give code passes `add=template_add`."),
+        (("take",), "!template take <unit> <path> <partial>",
+         "Take a layer off a container (#673, `!template give ... add`): "
+         "what it changed goes back to what lies below it, and the unit's "
+         "own changes stay. The partial the container is built from can't "
+         "be taken off."),
+        (("max_layers",), "!template max_layers <partial> [<n>]",
+         "How many times a partial may lie on one container (#673), 1 by "
+         "default; no number shows it. Its saver or an administrator."),
         (("path",), "!template path <name> [<path> | -]",
          "A partial template's default var path, where a give without a "
          "path puts it (`ammo.frost`). No path shows it, `-` clears it. Its "
@@ -12814,7 +13270,8 @@ for _subs, _usage, _desc in (
          "<unit> amount=4`), read by its on_give code as `args.<arg>`, or "
          "an entity template's spawn (`!template spawn <name> <x> <y> "
          "level=2`, summon_template(..., args=)), read by its on_spawn "
-         "code; a spawn arg can't take near / count / map / id / in / fit. An "
+         "code; a spawn arg can't take near / count / map / id / in / fit / "
+         "layers. An "
          "arg without a default must be given; naming an arg the "
          "template doesn't declare, or a value of the wrong type, is "
          "refused. Its saver or an administrator."),
@@ -12873,6 +13330,16 @@ for _subs, _usage, _desc in (
          "notes (make it private to keep them from players). Its saver "
          "or an administrator; a re-save and an import without the field "
          "keep them."),
+        (("definitions",), "!template definitions <name> [refresh [used|all] | clear]",
+         "The functions, statuses, tables, zone definitions and tile "
+         "templates a template brings (#676), its own and those of the "
+         "partials it is built on, each compared with this channel's "
+         "match. A spawn, a give or a summon adds the ones a match lacks; "
+         "one the match holds differently stays the match's. The copies "
+         "are from when the template was saved: `refresh` takes them again "
+         "from this channel's match (used: what its system lacks or holds "
+         "differently; all: every one), `clear` drops them. Editing them "
+         "is for its saver or an administrator."),
         (("diff",), "!template diff <name> <other | unit=<id>>",
          "The paths where two templates differ, or a template and a unit of "
          "this channel's match (host only, it shows the unit's vars), with "
@@ -13244,13 +13711,10 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         sc, res = _prefab_scratch(mgr, ctx, name, pf)
         defs = pf.get("definitions") or {}
         lines = [f"**Prefab** {_prefab_summary(name, pf)}"]
-        word = {"formula_functions": "function", "status_definitions":
-                "status", "tile_templates": "tile template",
-                "zone_definitions": "zone definition"}
-        dnames = [f"{word.get(lib, lib)} `{n}`" for lib in sorted(defs)
-                  for n in sorted(defs[lib])]
-        if dnames:
-            lines.append("Carries: " + ", ".join(dnames))
+        from prefab import definitions_text
+        if defs:
+            lines.append("Carries: " + definitions_text(
+                (lib, n) for lib in sorted(defs) for n in sorted(defs[lib])))
         if pf.get("maps"):
             lines += ["Carried maps (rebuilt as `<carrier id>_<role>` "
                       "when stamped):"] + carried_maps_lines(pf["maps"])
@@ -19403,14 +19867,27 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # An action's body runs its cmd() lines with no gate, so only a host
     # writes one: a player who may write vars (a note-keeping override)
     # can't author an action under any `actions` container.
-    if sub in ("set_var", "set_vars", "unset_var", "unset_var_silent") \
-            and not _acts_as_host(ctx, m):
+    if sub in ("set_var", "set_vars", "unset_var", "unset_var_silent",
+               "var_move", "var_copy") and not _acts_as_host(ctx, m):
         paths = ([a.split("=", 1)[0] for a in args[2:] if "=" in a]
-                 if sub == "set_vars" else args[2:3])
-        if any("actions" in str(p).split(".") for p in paths):
+                 if sub == "set_vars" else
+                 args[4:5] if sub in ("var_move", "var_copy")
+                 else args[2:3])
+        keys = {seg for p in paths for seg in str(p).split(".")}
+        # A whole JSON object holds them inside its value (it is stored as
+        # data).
+        for a in (args[3:] if sub == "set_var" else
+                  [x.split("=", 1)[1] for x in args[2:] if "=" in x]
+                  if sub == "set_vars" else []):
+            keys |= _dict_keys(_parse_scalar(a))
+        if "actions" in keys:
             return await refuse(ctx,
                 "❌ Only a host can write under an `actions` var: an "
                 "action's body runs commands with the host's reach.")
+        if FORMULAS_KEY in keys:
+            return await refuse(ctx,
+                f"❌ Only a host can write under a `{FORMULAS_KEY}` var: "
+                f"actions and passives run the text there (eval_at).")
 
     # add
     if sub == "add":# and len(args) >= 6:
@@ -38774,6 +39251,7 @@ def _snapshot_all_matches(mgr: MatchManager) -> Dict[str, Any]:
                        m._atb_round_warned)
                  for mid, m in mgr.matches.items()},
         "kw_said": set(getattr(mgr, "_kw_warned", None) or ()),
+        "defs_said": set(getattr(mgr, "_defs_warned", None) or ()),
         "audit": len(_AUDIT_NOTES.get() or ()),
         # The approval queue is runtime data an action's rollback leaves
         # alone; here a request an undone line approved or denied waits on.
@@ -38842,6 +39320,7 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
             m.pending_requests.update(asked)
     if "kw_said" in snap:
         mgr._kw_warned = set(snap["kw_said"])
+        mgr._defs_warned = set(snap["defs_said"])
 
 
 # What `!dry` can't run (nor can a batch / macro / foreach inside it): its
@@ -38853,7 +39332,8 @@ _DRY_REFUSED_ROOTS = frozenset({
     "undo", "history", "store", "run", "dry", "again", "server", "owner",
     "as", "approve", "deny", "cancel"})
 # The `!template` forms that change only the match, and its reads.
-_DRY_TEMPLATE_OK = frozenset({"spawn", "give", "resync", "detach", "list",
+_DRY_TEMPLATE_OK = frozenset({"spawn", "give", "take", "resync",
+                              "detach", "list",
                               "show", "diff", "refs", "trash", "usedby",
                               "folders"})
 
@@ -45506,7 +45986,8 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
         for e in m.entities.values():
             for path in Match._rename_status_refs(jcopy(e.vars), new,
                                                   "\0", ""):
-                m.track_template_change(e, path, deleted=False)
+                if path.rsplit(".", 1)[-1] != TEMPLATE_MARKER:
+                    m.track_template_change(e, path, deleted=False)
     log = formula_index.apply_plan(plan)
     if system is not None and plan.rewrites:
         # A rule rewritten (a formula rule, a default passive or var, a
@@ -45604,6 +46085,9 @@ _DATA_NAME_KEYS = {
                  "zone_definitions"),
     "tile_template": ((), (), ("_template", "expires_into"),
                       "tile_templates"),
+    # Named in formulas alone; a carried definition moves with them.
+    "function": ((), (), (), "formula_functions"),
+    "table": ((), (), (), "tables"),
 }
 
 
@@ -45668,23 +46152,10 @@ class _SavedNamesMove:
     def _removed(self, node: Any) -> int:
         """A partial reference's `__removed` paths naming the status under
         `grants` / `status_resist`."""
-        n = 0
         if not isinstance(node, dict):
-            return n
-        gone = node.get(TEMPLATE_REMOVED)
-        if isinstance(gone, list):
-            out = []
-            for p in gone:
-                segs = str(p).split(".")
-                for i in range(1, len(segs)):
-                    if segs[i] == self.old and segs[i - 1] in (
-                            "grants",) + Match._STATUS_KEYED_VARS:
-                        segs[i] = self.new
-                out.append(".".join(segs))
-            if out != gone:
-                node[TEMPLATE_REMOVED] = out
-                n += 1
-        return n + sum(self._removed(v) for v in node.values())
+            return 0
+        return Match._rename_status_removed(node, self.old, self.new) + sum(
+            self._removed(v) for v in node.values())
 
     def move(self, lib: str, name: str, work: Dict[str, Any]) -> int:
         old, new, kind = self.old, self.new, self.kind
@@ -45748,8 +46219,9 @@ class _SavedNamesMove:
             d = defs.get(library)
             return [x for x in d.values() if isinstance(x, dict)] \
                 if isinstance(d, dict) else []
-        if kind == "tile_template":
-            for name_, d in (defs.get("tile_templates") or {}).items():
+        if kind in ("tile_template", "function"):
+            for name_, d in (defs.get(_DATA_NAME_KEYS[kind][3])
+                             or {}).items():
                 if name_ == new and isinstance(d, dict) \
                         and d.get("name") == old:
                     d["name"] = new
@@ -45778,12 +46250,12 @@ def _library_data_naming(ctx: ReplyContext, mgr: MatchManager, kind: str,
                          name: str) -> List[str]:
     """The templates and prefabs whose saved data (statuses, grants,
     immunities, zones, tiles) names `name`, which a rename of it leaves
-    as saved. A prefab carrying its own definition of it is complete and
-    isn't listed."""
+    as saved. One carrying its own definition of it is listed too: what
+    it makes brings the old definition back beside the renamed one."""
     spec = _DATA_NAME_KEYS.get(kind)
     if spec is None:
         return []
-    keyed, listed, single, lib = spec
+    keyed, listed, single, _lib = spec
 
     def names(node: Any) -> bool:
         if isinstance(node, list):
@@ -45806,9 +46278,7 @@ def _library_data_naming(ctx: ReplyContext, mgr: MatchManager, kind: str,
            if isinstance(tpl, dict) and not _template_hidden(ctx, mgr, tpl)
            and names(tpl)]
     out += [f"prefab `{n}`" for n, pf in sorted(mgr.prefabs.items())
-            if isinstance(pf, dict)
-            and name not in ((pf.get("definitions") or {}).get(lib) or {})
-            and names(pf)]
+            if isinstance(pf, dict) and names(pf)]
     return out
 
 
@@ -46083,6 +46553,94 @@ def _first_missing(vars_: Any, path: str) -> str:
     return path
 
 
+def _given_or_own(m: Match, e: Entity, path: str) -> bool:
+    """Whether the var `path` of `e` lies outside every container built
+    from a partial, or in one whose partials hold it."""
+    segs = path.split(".")
+    node, best = e.vars, None
+    for i in range(len(segs)):
+        if not isinstance(node, dict):
+            break
+        if isinstance(node.get(TEMPLATE_MARKER), dict):
+            best = i
+        node = node.get(segs[i])
+    if best is None:
+        return True
+    try:
+        base = m._container_base(e.vars, ".".join(segs[:best]),
+                                 m.unit_names_for(e.var_names))
+    except VTTError:
+        return True
+    return _rel_get(base, ".".join(segs[best:]))[0]
+
+
+def _drop_emptied(vars_: Any, old: str, stop: Any = None) -> Any:
+    """`vars_` without the dicts the var `old` left empty when it moved out
+    of them, in place, innermost first (`stop(path)`: one that stays)."""
+    segs = old.split(".")
+    for i in range(len(segs) - 1, 0, -1):
+        at = ".".join(segs[:i])
+        found, v = _rel_get(vars_, at)
+        if not found or v != {} or (stop is not None and stop(at)):
+            break
+        _rel_del(vars_, at)
+    return vars_
+
+
+def _moved_in_layers(vars_: Any, old: str, new: str) -> bool:
+    """A var moved from `old` to `new` in `vars_`, live or file form: the
+    layers written out on the containers holding both paths (#673) follow,
+    in place."""
+    did = False
+    node = vars_
+    olds, news = old.split("."), new.split(".")
+    for i in range(len(olds)):
+        if not isinstance(node, dict) or olds[:i] != news[:i] \
+                or i >= len(news):
+            break
+        move = [(".".join(olds[i:]), ".".join(news[i:]))]
+        for k in (TEMPLATE_MARKER, TEMPLATE_LAYERS):
+            did = rename_in_layers(node.get(k), move) or did
+        node = node.get(olds[i])
+    return did
+
+
+def _waits_for_below(node: Any) -> bool:
+    """Whether file-form data holds change words or layers for the
+    container it is laid on."""
+    if isinstance(node, list):
+        return any(_waits_for_below(x) for x in node)
+    return isinstance(node, dict) and (
+        is_change(node) or TEMPLATE_LAYERS in node
+        or any(_waits_for_below(v) for v in node.values()))
+
+
+def _moved_as_written(data: Dict[str, Any], old: str, new: str
+                      ) -> Dict[str, Any]:
+    """File-form data with the var `old` it writes itself moved to `new`:
+    its value, its `__removed` paths and its written-out layers; what a
+    partial it names brings is that partial's to move."""
+    out = jcopy(data)
+    _moved_in_layers(out, old, new)
+    found, value = _rel_get(out, old)
+    if found:
+        _rel_del(out, old)
+        _rel_set(out, new, value)
+        # An empty dict left behind would replace the one below it.
+        _drop_emptied(out, old)
+    node, segs, at = out, old.split("."), new.split(".")
+    for i in range(len(segs)):
+        if not isinstance(node, dict) or segs[:i] != at[:i]:
+            break
+        gone = node.get(TEMPLATE_REMOVED)
+        if isinstance(gone, list):
+            o, n = ".".join(segs[i:]), ".".join(at[i:])
+            node[TEMPLATE_REMOVED] = sorted(
+                _path_moved(str(p), o, n) for p in gone)
+        node = node.get(segs[i])
+    return out
+
+
 def _removal_moved(m: Match, e: Entity, old: str, new: str) -> None:
     """`e` lacks the var `old` a partial template gave it, and the partial
     holds it as `new` now: the marker records `new` as removed, and drops
@@ -46183,6 +46741,26 @@ class _SavedVarsMove:
                 out.append((holder, key, old, new, live, own or {}))
         return out
 
+    def _as_written(self, data: Dict[str, Any], old: str, new: str,
+                    live: Dict[str, Any], own: Any, unit: bool
+                    ) -> Optional[Dict[str, Any]]:
+        """The saved data with the var moved where it is written, its layers
+        and change words kept as they are (#673); None when that doesn't
+        make the moved values `live` (a partial it is built on didn't move
+        with it)."""
+        raw = _moved_as_written(data, old, new)
+        _unit_path_lists_moved(raw, old, new)
+        sc = self.scratch
+        try:
+            made = sc.template_materialize(
+                raw, root=not unit,
+                names=sc.unit_names_for(own) if own or unit else None)
+        except VTTError:
+            return None
+        return raw if same_value(
+            _drop_emptied(strip_markers(made), old),
+            _drop_emptied(strip_markers(live), old)) else None
+
     def move(self, lib: str, name: str, work: Dict[str, Any]) -> int:
         found = self.bodies.get((lib, name))
         if isinstance(found, VTTError):
@@ -46209,12 +46787,20 @@ class _SavedVarsMove:
                 self.scratch.track_template_change(e, old, deleted=True)
                 for p in [new] + lists:
                     self.scratch.track_template_change(e, p, deleted=False)
-            tok = _SAVING_TO_LIBRARY.set(True)
-            try:
-                saved = self.scratch.template_file_form(
-                    live, unit_vars=key == "vars")
-            finally:
-                _SAVING_TO_LIBRARY.reset(tok)
+            saved = self._as_written(holder[key], old, new, live, own,
+                                     key == "vars")
+            if saved is None:
+                if key == "data" and _waits_for_below(holder[key]):
+                    raise VTTError(
+                        f"its data changes what lies below it "
+                        f"(`__add`, `__append`, ...), so `{old}` can't be "
+                        f"moved in it; move it by hand")
+                tok = _SAVING_TO_LIBRARY.set(True)
+                try:
+                    saved = self.scratch.template_file_form(
+                        live, unit_vars=key == "vars")
+                finally:
+                    _SAVING_TO_LIBRARY.reset(tok)
             changed = not same_value(saved, holder[key])
             holder[key] = saved
             cl = holder.get("clamps")
@@ -46241,25 +46827,26 @@ def _partial_var_homes(mgr: MatchManager, m: Match, old: str, new: str
     for store in (mgr.templates, mgr.prefabs):
         for entry in store.values():
             for body in _saved_bodies(entry):
-                ref = (body.get("vars") or {}).get(TEMPLATE_MARKER) \
-                    if isinstance(body.get("vars"), dict) else None
-                if isinstance(ref, str):
-                    roots.add(ref)
+                stack = file_stack(body.get("vars"))
+                if stack is not None:
+                    roots.add(stack[0])
+                    roots.update(x for x in stack[1] if isinstance(x, str))
     for e in m.entities.values():
         mk = e.vars.get(TEMPLATE_MARKER)
         if isinstance(mk, dict) and isinstance(mk.get("name"), str):
-            roots.add(mk["name"])
-    # The partial such a one is built on, and those built on it.
-    built_on: Dict[str, str] = {}
+            roots.update(marker_names(mk))
+    # The partials such a one is built on, and those built on it.
+    built_on: List[Tuple[str, str]] = []
     for name, tpl in mgr.templates.items():
         data = tpl.get("data") if isinstance(tpl, dict) else None
-        ref = data.get(TEMPLATE_MARKER) if isinstance(data, dict) else None
-        if isinstance(ref, str):
-            built_on[name] = ref
+        stack = file_stack(data)
+        if stack is not None:
+            built_on += [(name, r) for r in [stack[0]] + [
+                x for x in stack[1] if isinstance(x, str)]]
     more = True
     while more:
         more = False
-        for name, ref in built_on.items():
+        for name, ref in built_on:
             if (name in roots) != (ref in roots):
                 roots |= {name, ref}
                 more = True
@@ -46362,6 +46949,7 @@ def _var_rename_units(m: Match, old: str, new: str,
     for e, value in plan:
         _rel_del(e.vars, old)
         _rel_set(e.vars, new, value)
+        _moved_in_layers(e.vars, old, new)
         if e.clamps:
             e.clamps = {_path_moved(p, old, new): ClampSpec.from_dict(
                 _clamp_dict_moved(c.to_dict(), old, new))
@@ -46371,6 +46959,9 @@ def _var_rename_units(m: Match, old: str, new: str,
         # The unit flags (held grants, watchers, passives, reactions) read
         # the roots by name: what the var holds counts under its new one.
         m._spatial.notify(e.id)
+        if before is not None:
+            _drop_emptied(e.vars, old, lambda at, _e=e: _given_or_own(
+                m, _e, at))
         m.track_template_change(e, old, deleted=True)
         m.track_template_change(e, new, deleted=False)
         for key in lists:
@@ -46388,6 +46979,7 @@ def _var_rename_units(m: Match, old: str, new: str,
                 continue
             _rel_del(vars_, old)
             _rel_set(vars_, new, value)
+            _moved_in_layers(vars_, old, new)
             _unit_path_lists_moved(vars_, old, new)
             cl = body.get("clamps")
             if isinstance(cl, dict):
