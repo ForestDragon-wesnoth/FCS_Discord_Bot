@@ -3414,3 +3414,36 @@ once) found, beside the rule:
 A move made by an ejected rider's on_mount_vehicle_death hook was undone by
 the ejection; it now holds (1644). 180 random boards drew the same riders in
 text and images.
+
+## Pass 67 (a short pass over the data and template bundle and what it touches)
+
+Hand probes of #656 / #673 / #676 with exports, renames, undo, corpses,
+transfers, clamps, schemas, private partials and descriptions, and the kept
+checkers on new seeds (`run_commands.py` 380 boards, 43,000 commands;
+`run_disk.py` 650 scenarios; `run_discord.py` 185): the bundle itself held.
+Found beside it:
+
+  - **Prefabs lost their system** (1662): a prefab stamps only on the system
+    it was saved under, by name, and `!system rename` left that name behind,
+    so every prefab of the system refused to stamp (and a later system of the
+    old name would have taken them). They follow a rename and its undo; a
+    system imported `as=` another name brings its prefabs with it.
+  - **`!prefab show`** said it had brought definitions "to this match": the
+    throwaway one it draws on (1662).
+  - **Watching a pattern** (1663): `target=equipped.*` on a passive and
+    `equipped.*.damage` on a clamp were stored and never matched. Refused,
+    naming what to write.
+  - **Stored units in descriptions** (1663): a transformed unit's `!ent info`
+    printed its whole original form to players.
+  - **Lists from `$()`** (1664): `$(team_members('red'))` was stored as the
+    text `['ana']` since typed JSON is read as data (1638), while a list of
+    numbers was stored as a list.
+  - **`!template rename` / `!prefab rename`** (1664) said nothing of the
+    actions and macros naming the old one, though the formula index's design
+    (§8) lists them among the renames that report.
+  - **A partial's paths** (1664): `!template show <partial> data.x` and its own
+    fields weren't reachable, and `set ... data.x` added a var named `data`
+    in silence.
+  - **`!template take`** named a layer the caller may not read in its refusal.
+  - **A stop in the middle of `!server wipe all`** lost the role capabilities,
+    which outlive a wipe (`run_disk.py 1026 --seed 91`).

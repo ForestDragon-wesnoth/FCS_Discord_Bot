@@ -13381,7 +13381,7 @@ class FormulaEngine:
                          extra_turns: Any, condition: Any = "",
                          joiners: Any = None,
                          group_turns: Any = None) -> Any:
-            from logic import Passive, VTTError as _VE
+            from logic import Passive, VTTError as _VE, watched_path_problem
             if not isinstance(pid, str) or not pid.strip():
                 raise FormulaError(f"{fname}: the passive id is a text.")
             if not isinstance(when, str) or not isinstance(formula, str):
@@ -13419,6 +13419,9 @@ class FormulaEngine:
                                                           bool):
                 raise FormulaError(f"{fname}: group_turns is True, False "
                                    f"or None.")
+            bad = watched_path_problem(target)
+            if bad:
+                raise FormulaError(f"{fname}: target={bad}")
             try:
                 return Passive(id=pid, when=when.lower(), formula=formula,
                                target="" if target is None else str(target),
@@ -17652,7 +17655,15 @@ def _stringify(v: Any, limit: int = _DEFAULT_SIZE_LIMIT) -> str:
         return str(int(v)) if v.is_integer() else repr(v)
     if v is None:
         return ""
-    return _text_of(v, limit, "$()")
+    text = _text_of(v, limit, "$()")
+    if isinstance(v, (list, tuple, dict)):
+        # As JSON, which commands store as data: Python's quotes made a
+        # list of names a text while a list of numbers stayed a list.
+        try:
+            return json.dumps(v, ensure_ascii=False)
+        except (TypeError, ValueError):
+            pass
+    return text
 
 
 # --- public validation helper -----------------------------------------------

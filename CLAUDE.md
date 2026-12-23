@@ -661,7 +661,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-65 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-67 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -2127,7 +2127,9 @@ hardcodes**.
   one string). Every fire site matches with `Passive.fires_on(hook)`
   (never `p.when ==`); `fire_hook` binds `hook_name` for every hook, so
   the body tells which fired, and a multi-hook passive's fired / error
-  line names that hook. Listed and removed once; target / scope apply to
+  line names that hook. A target is one path taken as written, so one
+  with a `*` is refused (`logic.watched_path_problem`; a clamp's path too;
+  1663). Listed and removed once; target / scope apply to
   its var hooks (`Passive.var_hooks`).
 - **Template hooks** (W22, user design, 1279-1281): `on_template_applied`
   / `on_template_removed` fire when a partial template's live marker lands
@@ -3804,7 +3806,8 @@ hardcodes**.
   expression after the access gate (`raw_args=True` commands — eval, batch,
   run, foreach, macro, ent — resolve their own). `validate_arg_safe` allows
   only `ARG_SAFE_FUNC_NAMES` (no mutators, no `!func`s); a result with spaces
-  stays one argument. `inline_args_access` = host refuses players' `$()`
+  stays one argument, and a list or a dict is typed as JSON, so a command
+  stores it as data (`_stringify`, 1664). `inline_args_access` = host refuses players' `$()`
   (fog matches: formulas see everything) (539-543, 549-550). The command
   line splitter keeps an unquoted `$(...)`'s inner text as typed
   (`_split_words` / `_dollar_end`: `$(len('abc'))` lost its quotes to
@@ -6276,7 +6279,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   hide the file's own entry undoes goes; replace: the file's system.
   `as=` renames the file's system only.
 - **System tooling:** `!system rename` (`MatchManager.rename_system`: the
-  matches on it, children's parent links, server / channel defaults follow;
+  matches on it, children's parent links, server / channel defaults follow,
+  and the prefabs saved under it, `_prefabs_follow_system`; the undo step
+  keeps the command's `renames`, so `!system undo` moves them back, and an
+  import `as=` gives the file's prefabs the new name, 1662;
   `system_name` survives `_rollback_match` and `_restore_snapshot` keeps
   the live one, since undo snapshots still name the old system), `!system
   describe` (`GameSystem.description`, own, not inherited), `!system diff
@@ -7368,7 +7374,9 @@ dump` is the raw data for the GM.
 - **Data:** the unit's vars as an indented list (`_description_vars` /
   `_description_tree`: a dict of plain values on one line, a dict's
   `description` after its key, plain lists joined, bools yes / no), cut at
-  `entity_description_line_limit` (default -1, none; a cut ends with a
+  `entity_description_line_limit` (default -1, none; a unit stored in a
+  var reads as its name, a transform's stash is left out,
+  `_stored_units_named`, 1663; a cut ends with a
   bullet naming `!ent get`, `_description_cut`: as a plain line Discord
   ran it into the next header). `__` keys and `actions` dicts never
   show; `entity_description_shown_vars` (paths, empty = all) is the
@@ -8001,6 +8009,9 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   reads every entry first, then stores, partials before what is built on
   them; one that can't be stored is listed and the rest go on. A journal
   replay or rerun leaves the libraries alone (`_ReplayCtx.is_replay`).
+- **`!template rename` / `!prefab rename`** list the stored formulas and
+  command texts of the whole server that still name the old one, left as
+  written (`_fi_renamed_note`, 1664).
 - **`!func rename <name> <new_name> [templates=yes]`** (#492, 1493) and
   `!system func rename <system> <name> <new_name>`: calls, the name
   handed to map_with / filter_with / sort_by, a recursive call, macro

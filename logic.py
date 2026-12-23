@@ -11745,6 +11745,27 @@ PATH_HOOKS: Set[str] = VAR_HOOKS | TEMPLATE_HOOKS
 PASSIVE_SCOPES: Set[str] = {"exact", "children", "deep"}
 
 
+def watched_path_problem(path: Any) -> Optional[str]:
+    """Why var path `path` can't be watched by a passive's target= (None =
+    it can): it is one path, matched as written, so a `*` would match
+    nothing and the passive never fire."""
+    if not isinstance(path, str) or not path:
+        return None
+    segs = path.split(".")
+    if "*" not in path and all(segs):
+        return None
+    if "*" not in path:
+        return f"`{path}` holds an empty path segment."
+    base = ".".join(segs[:next(i for i, s in enumerate(segs) if "*" in s)])
+    rest = any("*" not in s for s in segs[base.count(".") + bool(base):])
+    return (f"`{path}` would never fire: a target is one var path, taken as "
+            f"written. "
+            + (f"`target={base}` covers everything under it "
+               f"(scope=deep, the default)" if base else
+               "Without `target=` every var is watched")
+            + (", and the formula can test `changed_key`." if rest else "."))
+
+
 def checked_priority(v: Any, what: str = "priority") -> Any:
     """A priority: a finite number (an integral float reads as an int),
     text holding one included; higher runs or folds first."""
@@ -14374,6 +14395,17 @@ def parse_func_params(token: str) -> Tuple[List[str], Dict[str, Any]]:
 # (search, lint, renames) and formula_text_visibility know every one.
 FORMULAS_KEY = "formulas"
 _FORMULA_RECORD_KEYS = frozenset({"params", "body", "description"})
+
+
+def stored_unit_name(v: Any) -> Optional[str]:
+    """What a player's description shows for a unit stored in data
+    (capture_statblock: a transform's stash, `!ent store_entity_into_var`,
+    entity_snapshot): its name, "" for a stash (the form to go back to is
+    the engine's bookkeeping). None = `v` is no stored unit."""
+    if not (isinstance(v, dict) and isinstance(v.get("vars"), dict)
+            and isinstance(v.get("var_names"), dict)):
+        return None
+    return "" if TRANSFORM_MODE_KEY in v else str(v.get("name") or "a unit")
 
 
 def stored_formula(rec: Any) -> Tuple[Optional[List[str]], Dict[str, Any],
@@ -36822,6 +36854,11 @@ class Match:
                         prob = "an action's body is a formula text"
             if FORMULAS_KEY in segs:
                 prob = self._stored_formula_problem(segs, v) or prob
+            if prob is None and field == "target" and len(segs) > 2 \
+                    and segs[-3] == PASSIVES_KEY:
+                bad = watched_path_problem(v)
+                if bad:
+                    prob = f"a passive's target {bad.rstrip('.')}"
             if prob is None and "modifiers" in segs and field == "op" \
                     and v not in MODIFIER_OPS:
                 prob = (f"`{v}` isn't a modifier op "
@@ -40066,6 +40103,11 @@ class Match:
                        f"which holds it there")
             else:
                 why = f"`{path}` on `{e.id}` has no layer `{name}`"
+            # A partial the caller may not read stays unnamed (V19).
+            ws, viewer = CURRENT_WORKSPACE.get(), TEMPLATE_VIEWER.get()
+            if ws is not None and viewer is not None:
+                private = private_template_names(ws.templates, viewer)
+                on = [PRIVATE_REF_TEXT if x in private else x for x in on]
             raise VTTError(why + (
                 f". Its layers: {', '.join(f'`{x}`' for x in on)}." if on
                 else ". It has no layers of its own."))
@@ -51502,6 +51544,7 @@ class MatchManager:
         # the command and when (record_system_step). Saved as
         # system_history.json; kept to the owner's system_undo_steps.
         self.system_history: List[Dict[str, Any]] = []
+        self._system_renames: List[List[str]] = []   # of this command
         # `!server audit`: who changed what server-wide, oldest first
         # (record_audit). Saved as audit.json; kept to audit_log_entries.
         self.audit_log: List[Dict[str, Any]] = []
@@ -51529,13 +51572,16 @@ class MatchManager:
         return json.dumps(self.server_state(), sort_keys=True, default=str)
 
     def record_system_step(self, pre_text: str, matches: Dict[str, str],
-                           label: str, by: str) -> None:
+                           label: str, by: str,
+                           renames: Optional[List[List[str]]] = None) -> None:
         """Keep the server state from before a command that changed it
         (`pre_text`, server_state_text) with the system each match was on
-        then, so `!system undo` can follow a system rename back."""
+        then, so `!system undo` can follow a system rename back; `renames`:
+        the systems it renamed, [old, new] in order, for the prefabs."""
         self.system_history.append({
             "label": label, "by": by, "at": _utc_now(),
-            "state": json.loads(pre_text), "matches": dict(matches)})
+            "state": json.loads(pre_text), "matches": dict(matches),
+            **({"renames": [list(r) for r in renames]} if renames else {})})
         keep = owner_limit("system_undo_steps")
         if len(self.system_history) > keep:
             del self.system_history[:len(self.system_history) - keep]
@@ -51977,6 +52023,10 @@ class MatchManager:
             if v == old:
                 self.default_system_per_channel[k] = new
                 moved["channels"] += 1
+        # The caller moves the prefabs saved under it (they are files); the
+        # `!system undo` step of the command keeps the renames, to move them
+        # back.
+        self._system_renames.append([old, new])
         return moved
 
     def set_default_system(self, name: str):

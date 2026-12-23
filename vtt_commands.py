@@ -30,7 +30,7 @@ from logic import (
 from logic import (TEMPLATE_MAX_LAYERS_KEY, TEMPLATE_LAYERS, template_max_layers, marker_names, marker_text, file_stack, stack_ref, is_file_ref, is_change, _leaf_paths, rename_in_layers, TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_KEY, TEMPLATE_ON_SPAWN_KEY, SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, PASSIVES_KEY, held_passive_spec, SPRITE_EFFECT_FIELDS,
                    check_sprite_effect, check_sprite_effects, sprite_effect_items,
                    sprite_effect_text, EFFECT_PROBLEMS)
-from logic import SUPPRESSED_COUNTDOWNS, STATUS_SUPPRESSED_KEY, STATUS_DURATION_MODES, STATUS_TICK_WHENS, STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY, STACK_MODES, STACK_OVERRIDE_MODES, stored_status_layers, TRANSFORM_STATUS_FLAGS, STATUS_SOURCE_LOST_MODES, SOURCE_TICK_WHENS, TRANSFORM_MODE_KEY, glyph_problem
+from logic import watched_path_problem, stored_unit_name, SUPPRESSED_COUNTDOWNS, STATUS_SUPPRESSED_KEY, STATUS_DURATION_MODES, STATUS_TICK_WHENS, STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY, STACK_MODES, STACK_OVERRIDE_MODES, stored_status_layers, TRANSFORM_STATUS_FLAGS, STATUS_SOURCE_LOST_MODES, SOURCE_TICK_WHENS, TRANSFORM_MODE_KEY, glyph_problem
 from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY_FOLDER_DEPTH,
                    folder_within)
 from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
@@ -3071,6 +3071,7 @@ def _record_server_changes(mgr: MatchManager, ctx: ReplyContext, name: str,
     server-wide."""
     skip_step = getattr(mgr, "_skip_system_step", False)
     mgr._skip_system_step = False
+    renames, mgr._system_renames = mgr._system_renames, []
     post_text = mgr.server_state_text()
     changed = post_text != pre_text
     # A recovery replaces the systems (no undo step across it), but the
@@ -3101,7 +3102,7 @@ def _record_server_changes(mgr: MatchManager, ctx: ReplyContext, name: str,
                 mgr.system_history = []
                 lines.append("system undo history cleared")
         elif not skip_step:
-            mgr.record_system_step(pre_text, pre_matches, label, by)
+            mgr.record_system_step(pre_text, pre_matches, label, by, renames)
     mgr.record_audit(label, by, lines)
     if changed and not replacing and not recovering:
         _journal_systems(mgr, ctx, json.loads(pre_text), json.loads(post_text),
@@ -5036,6 +5037,18 @@ def _description_paths(text: Any) -> List[str]:
     return [w for w in _re.split(r"[\s,]+", str(text or "")) if w]
 
 
+def _stored_units_named(v: Any) -> Any:
+    """`v` as a description shows it: a unit stored in it reads as its
+    name (its whole data was printed), None for a transform's stash."""
+    name = stored_unit_name(v)
+    if name is not None:
+        return name or None
+    if isinstance(v, list):
+        return [x for x in (_stored_units_named(i) for i in v)
+                if x is not None] if v else v
+    return v
+
+
 def _description_vars(m: Match, e: Any, vars_: Dict[str, Any],
                       engine_vars: bool) -> Dict[str, Any]:
     """The vars the description's data section shows: `vars_` without `__`
@@ -5079,6 +5092,9 @@ def _description_vars(m: Match, e: Any, vars_: Dict[str, Any],
                 ok, under = wanted(path)
                 if not ok:
                     continue
+            v = _stored_units_named(v)
+            if v is None:
+                continue
             if isinstance(v, dict):
                 sub = walk(v, path, under)
                 if not sub:
@@ -5122,6 +5138,9 @@ def _description_data(m: Match, kind: str, data: Dict[str, Any]) -> str:
                 ok, under = wanted(path)
                 if not ok:
                     continue
+            v = _stored_units_named(v)
+            if v is None:
+                continue
             if isinstance(v, dict):
                 sub = walk(v, path, under)
                 if sub:
@@ -6325,6 +6344,9 @@ def _passive_opts(tokens: List[str]):
             # holds spaces).
             opts["condition"] = normalize_body_source(val).strip()
         elif key == "target":
+            bad = watched_path_problem(val)
+            if bad:
+                raise VTTError(f"target={bad}")
             opts["target"] = val
         elif key == "scope":
             opts["scope"] = val.lower()
@@ -6774,6 +6796,15 @@ def _check_tail(args: List[str], n: int, allowed, usage: str) -> None:
         raise VTTError(
             f"Unexpected `{' '.join(stray)}` — usage: `{usage}`. Quote a "
             f"value that contains spaces.")
+
+
+def _check_clamp_path(path: str) -> None:
+    """A clamp watches one path, as written: with a `*` it would clamp
+    nothing."""
+    check_store_path(path, "clamp path")
+    if "*" in path:
+        raise VTTError(f"A clamp watches one var path, taken as written: "
+                       f"`{path}` would clamp nothing. Add one per path.")
 
 
 def _parse_clamp_args(tokens: List[str]) -> Dict[str, Any]:
@@ -11720,7 +11751,14 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 base = body.get("data") if (_is_partial(tpl) and not tag) \
                     else body
                 try:
-                    body = _get_path(base, path)
+                    try:
+                        body = _get_path(base, path)
+                    except FormulaError:
+                        # A partial's own fields (`definitions`, `args`, the
+                        # `data` its JSON shows).
+                        if base is body:
+                            raise
+                        body = _get_path(body, path)
                 except FormulaError:
                     raise VTTError(f"Template `{name}`"
                                    + (f" part `{part}`" if part else "")
@@ -11934,6 +11972,13 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if sub == "set":
             shown = json.dumps(value) if not isinstance(value, str) else value
             msg = f"✏️ Template {where}: `{path}` = `{shown}`."
+            if _is_partial(tpl) and path.split(".")[0] == "data" \
+                    and "data" not in (tpl.get("data") or {}):
+                inner = path[5:] or "<path>"
+                notes.append(f"⚠️ A partial's paths start inside its data, so "
+                             f"this added a var named `data` to it. Its own "
+                             f"`{inner}` is `!template set {name} {inner} "
+                             f"...`.")
             if _is_partial(tpl):
                 notes += _template_keyword_lines(ctx, mgr, name, None,
                                                  (path, value))
@@ -12232,6 +12277,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                          f"`{name}` keep that name in their markers until "
                          f"resynced or saved.")
         notes += _prefab_ref_note(mgr, name)
+        notes += _fi_renamed_note(ctx, mgr, "template", name)
         return await ctx.send("\n".join(
             [f"🏷️ Renamed template `{name}` to `{new_name}`"
              + (" (replacing the old one)." if old is not None else ".")
@@ -13435,6 +13481,31 @@ def _prefab_changed(mgr: MatchManager, name: str, what: str) -> None:
     audit_note(f"prefab `{name}` {what}")
 
 
+def _prefabs_follow_system(mgr: MatchManager, old: str, new: str
+                           ) -> Tuple[int, List[str]]:
+    """Every prefab saved under system `old` is `new`'s now (a system
+    rename, or one undone): (how many moved, a note for each the disk
+    refused). Only the name in the file changes, so no old version goes to
+    the trash."""
+    st, moved, notes = storage_of(mgr), 0, []
+    for name, pf in sorted(mgr.prefabs.items()):
+        if pf.get("system") != old:
+            continue
+        data = {**pf, "system": new}
+        if st is not None:
+            try:
+                st.write_template(mgr, name, data, keep_old=False,
+                                  lib="prefabs")
+            except (OSError, VTTError) as ex:
+                why = getattr(ex, "strerror", None) or ex
+                notes.append(f"⚠️ Prefab `{name}` still names system "
+                             f"`{old}`: {why}")
+                continue
+        mgr.prefabs[name] = data
+        moved += 1
+    return moved, notes
+
+
 def _get_prefab(mgr: MatchManager, raw: str,
                 read: bool = False) -> Tuple[str, Dict[str, Any]]:
     """The prefab `raw` names. `read`: a command putting it into a match
@@ -13718,8 +13789,8 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if pf.get("maps"):
             lines += ["Carried maps (rebuilt as `<carrier id>_<role>` "
                       "when stamped):"] + carried_maps_lines(pf["maps"])
-        if res["notes"]:
-            lines += res["notes"]
+        # (Stamped on a throwaway match: what it brought there is no news.)
+        lines += [n for n in res["notes"] if not n.startswith("📘 Brought ")]
         mid = mgr.get_active_for_channel(ctx.channel_key)
         cm = mgr.matches.get(mid) if mid else None
         image = how == "image" or (how is None and cm is not None and
@@ -13876,7 +13947,9 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _lib_renamed(mgr, "prefabs", name, new)
         mgr.prefabs[new] = mgr.prefabs.pop(name)
         _prefab_changed(mgr, name, f"renamed to `{new}`")
-        return await ctx.send(f"Renamed prefab `{name}` to `{new}`.")
+        return await ctx.send("\n".join(
+            [f"Renamed prefab `{name}` to `{new}`."]
+            + _fi_renamed_note(ctx, mgr, "prefab", name)))
 
     if sub == "remove":
         sure = _confirm_word(args, 2, "!prefab remove <name> [confirm]")
@@ -16307,6 +16380,10 @@ async def _system_undo(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     named = {(mid, eid): dict(e.var_names) for mid, m in mgr.matches.items()
              for eid, e in m.entities.items()}
     notes = _switch_systems(mgr, target, after, "undo")
+    # The prefabs saved under a system whose rename goes follow it back.
+    for s in reversed(hist[-n:]):
+        for old, new in reversed(s.get("renames") or []):
+            notes += _prefabs_follow_system(mgr, new, old)[1]
     del hist[-n:]
     mgr._skip_system_step = True
     lines = [f"↩️ Undid {n} server-wide edit(s):"] + undone
@@ -16670,14 +16747,16 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 3, "system", "rename"):
             return
         moved = mgr.rename_system(args[1], args[2])
+        prefabs, pnotes = _prefabs_follow_system(mgr, args[1], args[2])
         bits = [f"{n} {what}{'' if n == 1 else plural}"
                 for what, plural, n in (
                     ("match", "es", moved["matches"]),
                     ("inheriting system", "s", moved["children"]),
-                    ("channel default", "s", moved["channels"])) if n]
-        return await ctx.send(
+                    ("channel default", "s", moved["channels"]),
+                    ("prefab", "s", prefabs)) if n]
+        return await ctx.send("\n".join([
             f"Renamed GameSystem `{args[1]}` to `{args[2]}`"
-            + (f" ({', '.join(bits)} follow)." if bits else "."))
+            + (f" ({', '.join(bits)} follow)." if bits else ".")] + pnotes))
     if sub == "describe":
         if await return_help_if_not_enough_args(ctx, args, 3, "system", "describe"):
             return
@@ -21380,9 +21459,16 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if other in m.entities:
                 template = m.capture_statblock(m.entities[other])
             else:
+                saved = ref in mgr.templates and _lib_readable(
+                    ctx, mgr, "templates", ref)
+                fn = "transform" if sub == "transform" else "replace_form"
                 return await refuse(ctx,
                     f"❌ No template found: `{ref}` is neither a dict var on "
-                    f"`{tid}` nor a live entity id.")
+                    f"`{tid}` nor a live entity id."
+                    + (f" 💡 `{ref}` is one of the server's templates: "
+                       f"`!eval \"{fn}('{tid}', template_data('{ref}'), "
+                       f"'{stash_path or 'form'}')\"` takes it."
+                       if saved else ""))
         try:
             tlog = m.transform_entity(
                 tid, template, stash_path,
@@ -30959,6 +31045,7 @@ async def clamp_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         err = derived_clamp_error(path, m.rules)
         if err:
             raise VTTError(f"Can't clamp {err}")
+        _check_clamp_path(path)
         parsed = _parse_clamp_args(args[3:])
         if "max" not in parsed and "min" not in parsed:
             raise VTTError(
@@ -31113,7 +31200,7 @@ async def _clamp_store(ctx: ReplyContext, m: "Match", sub: str,
         if await return_help_if_not_enough_args(ctx, args, 4, "clamp", "add"):
             return
         path = args[2]
-        check_store_path(path, "clamp path")
+        _check_clamp_path(path)
         parsed = _parse_clamp_args(args[3:])
         if "max" not in parsed and "min" not in parsed:
             raise VTTError(
@@ -31253,6 +31340,7 @@ async def _gclamp_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
             for k in ("size_num_var", "size_text_var", "size_total_var")})
         if err:
             raise VTTError(f"Can't clamp {err}")
+        _check_clamp_path(path)
         parsed = _parse_clamp_args(args[2:])
         if "max" not in parsed and "min" not in parsed:
             raise VTTError("Clamp must specify at least one of max=... or min=...")
@@ -35328,7 +35416,7 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
                 d.pop("clamps", None)
             return f"Removed {what}'s clamp on `{args[3]}`."
         path = args[2]
-        check_store_path(path, "clamp path")
+        _check_clamp_path(path)
         parsed = _parse_clamp_args(args[3:])
         if "max" not in parsed and "min" not in parsed:
             raise VTTError(
@@ -44622,6 +44710,9 @@ async def _system_import(ctx: ReplyContext, args: List[str],
     for name, folder, data in entries["prefabs"]:
         if name in mgr.prefabs:
             _require_prefab_saver(ctx, name, mgr.prefabs[name], "replace")
+        if as_name and data.get("system") == old_top:
+            # Saved under the file's system, which arrives as `as_name`.
+            data = {**data, "system": as_name}
         try:
             data = check_prefab(data, name)
         except VTTError as ex:
@@ -46460,6 +46551,32 @@ def _fi_still_used(ctx: ReplyContext, mgr: MatchManager,
         out.append(tail)
     out.append(f"`{retry}` deletes it anyway.")
     return Refusal("\n".join(out))
+
+
+def _fi_renamed_note(ctx: ReplyContext, mgr: MatchManager, kind: str,
+                     old: str) -> List[str]:
+    """After renaming template or prefab `old` (server-wide things, §8 of
+    the formula index design): the stored formulas and command texts on the
+    server still naming it, which find nothing now. They are left as
+    written, since they may stand in any match or system."""
+    hits, unf = _fi_uses(ctx, mgr, None, kind, old, server_wide=True)
+    loose = [h for h in hits if not h.certain]
+    hits = [h for h in hits if h.certain]
+    m = _channel_match_or_none(mgr, ctx)
+    limit = int(m.rules.get("search_result_limit", 50)) if m else 50
+    out = []
+    if hits:
+        out.append(f"⚠️ {len(hits)} stored formula(s) still name {kind} "
+                   f"`{old}`, left as written:")
+        out += _fi_capped([_fi_line(h) for h in hits], limit)
+    if loose or unf:
+        what = ([f"{len(loose)} uncertain mention(s) in macro or alias text"]
+                if loose else []) + (
+            [f"{len(unf)} reference(s) the formula index can't follow"]
+            if unf else [])
+        out.append(f"⚠️ {' and '.join(what)} may name it too "
+                   f"(`!search name:{kind}:{old} server`).")
+    return out
 
 
 def _fi_unfollowed_note(ctx: ReplyContext, mgr: MatchManager,

@@ -459,7 +459,9 @@ class Play:
                 continue                  # moves with its entry's own file
             if self.at.startswith("!server wipe ") and (
                     got is None or was is None
-                    or piece[0] == "active matches"):
+                    or piece[0] == "active matches"
+                    # systems.json in the trash: a fresh `default`.
+                    or piece == ("system", "default")):
                 continue                  # folders go and come one at a time
             if piece[0] == "journal entry" and got is not None and \
                     json.loads(got).get("cmd") == LOADED_ENTRY:

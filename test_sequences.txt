@@ -66625,3 +66625,132 @@ HARNESS-ALLOWS-ERRORS
 
 Expected: `thief` puts a dagger where its base holds a staff, and still does
 once the dagger partial is gone: the staff's name and reach don't come back.
+
+SCENARIO 1662 — prefabs follow the system they were saved under
+----------------------------------------------------------------------
+!system new base
+!match new m M 14 14 base
+!match use m
+!status def burn
+!ent add dragon Dragon 20 2 2 5 footprint_w=2 footprint_h=2
+!status apply dragon burn 1
+!prefab save lair 1 1 5 5
+!prefab show lair text
+?? Carries: status `burn`
+?! Brought
+!system rename base basic
+?? 1 match, 1 prefab follow
+!prefab stamp lair 7 7
+?? `dragon2`
+!as restart
+!match use m
+!prefab list
+?? system `basic`
+!ent remove dragon2
+!system undo confirm
+?? system `base` added
+!prefab stamp lair 7 7
+?? `dragon2`
+!as restart
+!match use m
+!prefab list
+?? system `base`
+!system export base base.json prefabs=used overwrite
+!prefab remove lair
+!system import base.json as=other
+?? Prefabs: `lair`
+!match new n N 14 14 other
+!match use n
+!prefab stamp lair 1 1
+?? Stamped prefab `lair`
+!assert "exists('dragon')"
+
+Expected: a prefab records the system it was saved under and stamps only
+there. Renaming that system moves its prefabs along (on disk too), and
+undoing the rename moves them back. A system imported under another name
+brings the prefabs saved under it with that name, so they stamp in its
+matches. Showing a prefab says what it carries, and nothing about bringing
+it "to this match": it is drawn on a throwaway one.
+
+SCENARIO 1663 — what never fires is refused, and a stored unit reads as its name
+----------------------------------------------------------------------
+!match new m M 14 14
+!match use m
+!ent add hero Hero 20 6 6 5 team=red dex=3
+!ent add bear Bear 30 2 2 5 footprint_w=2 footprint_h=2
+!passive add hero w on_var_written target=equipped.* "say('w')"
+?? `target=equipped` covers everything under it
+!gpassive add w on_var_written target=*.damage "say('w')"
+?? Without `target=` every var is watched, and the formula can test `changed_key`
+!eval "passive_add('hero', 'w', 'on_var_written', '1', target='equipped.*')"
+?? would never fire
+!ent set_var hero equipped.axe.passives '{"h": {"when": "on_var_written", "formula": "1", "target": "equipped.*"}}'
+?? would never fire
+!clamp add hero equipped.*.damage max=3
+?? would clamp nothing
+!passive list hero
+?! watch
+!ent unset_var hero equipped
+!template save bear bruin
+!ent transform hero bruin st
+?? `bruin` is one of the server's templates
+!eval "transform('hero', template_data('bruin'), 'st')"
+!ent info hero
+?? **Bear** (`hero`)
+?! Hero
+?! var_names
+!ent get hero st.name
+?? 'Hero'
+!ent revert hero st
+!ent store_entity_into_var bear hero box
+!ent info hero
+?? box: Bear
+?! var_names
+
+Expected: a passive's target and a clamp's path are one var path taken as
+written, so one with a `*` is refused, naming what to write (a held
+passive's record gets a data warning). A player's description used to
+print a transform's whole stored form, or a unit kept in a var, line by
+line; the stash is left out and a kept unit reads as its name. `!ent
+transform` with a template's name says how to use a template.
+
+SCENARIO 1664 — a list from $() is data; renamed templates and prefabs name what still uses them; a partial's paths
+----------------------------------------------------------------------
+!match new m M 14 14
+!match use m
+!ent add hero Hero 20 6 6 5 team=red
+!ent add ana Ana 20 7 6 5 team=red
+!ent set_var hero friends $(team_members('red'))
+!assert "is_list(entity[hero].friends)"
+!assert "len(entity[hero].friends) == 2"
+!team set red plan $({'go': [3, 4], 'fast': True})
+!assert "coord_x(get(team_get('red', 'plan'), 'go')) == 3"
+!assert "get(team_get('red', 'plan'), 'fast') == True"
+!template import goblin {"vars": {"hp": 5, "max_hp": 5}}
+!prefab save camp 6 6 7 6
+!ent set_var hero actions.call '{"target": "none", "body": "summon_template(\"goblin\", 1, 1)"}'
+!macro set fight "prefab stamp camp 1 9"
+!template rename goblin gob
+?? 1 stored formula(s) still name template `goblin`
+?? `hero` action `actions.call` line 1
+!prefab rename camp tent
+?? macro `fight` line 1
+!template rename gob goblin
+?! still name
+!template import sword {"kind": "partial", "path": "equipped.w", "data": {"damage": 6}}
+!template show sword data.damage
+?? 6
+!template show sword path
+?? "equipped.w"
+!template set sword data.damage 9
+?? A partial's paths start inside its data
+!template set sword damage 9
+?! start inside
+
+Expected: a `$()` that gives a list or a dict is typed as JSON, so a
+command stores it as data; a list of names used to be stored as its text,
+while a list of numbers was a list. Templates and prefabs belong to the
+whole server, so a rename leaves the formulas and macros naming them as
+written and lists them (it said nothing before). `!template show <partial>
+<path>` also reaches the partial's own fields (its path, its definitions),
+and setting `data.damage` on one, as its JSON shows it, says what that did.
