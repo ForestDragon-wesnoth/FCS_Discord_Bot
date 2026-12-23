@@ -509,8 +509,9 @@ def _names_in_data(node: Any, found: Set[Tuple[str, str]],
             spec = status_aura_spec(v)
             if spec is not None:
                 found.add(("zone_definitions", spec["definition"]))
-        elif k == logic.TEMPLATE_MARKER and isinstance(v, str):
-            refs.add(v)
+        elif k in (logic.TEMPLATE_MARKER, logic.TEMPLATE_LAYERS):
+            refs.update(x for x in (v if isinstance(v, list) else [v])
+                        if isinstance(x, str))
         if isinstance(v, (dict, list)):
             _names_in_data(v, found, refs)
 

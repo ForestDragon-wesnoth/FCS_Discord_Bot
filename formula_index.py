@@ -33,6 +33,7 @@ from logic import (Match, RULES_REGISTRY, STATUS_UNLESS_FIELDS,
                    OVERLAY_EFFECTS_KEY, TEMPLATE_ON_GIVE_KEY,
                    TEMPLATE_ON_SPAWN_KEY, STATUS_DEF_HOOKS, binding_kind,
                    near_names, STATUS_AURA_FIELD, FORMULAS_KEY,
+                   TEMPLATE_MARKER, TEMPLATE_LAYERS, is_change, has_changes,
                    stored_formula as _stored_formula)
 import formula as _formula
 from formula import normalize_body_source
@@ -501,8 +502,20 @@ def walk_data(owner: str, node: Any, path: Tuple[str, ...] = (), *,
         if c:
             return f" (`{c}`)"
         return f" (`{root_tag}`)" if root_tag else ""
+    # The layers written out on a container (#673) come first: a rewrite of
+    # one is in place before the container's own values are compared with it.
+    for ks in (TEMPLATE_MARKER, TEMPLATE_LAYERS):
+        ref = node.get(ks)
+        at = path + (ks,) + (("layers",) if isinstance(ref, dict) else ())
+        items = ref.get("layers") if isinstance(ref, dict) else ref
+        for i, x in enumerate(items if isinstance(items, list) else []):
+            if isinstance(x, dict):
+                yield from walk_file_data(owner, x, at + (str(i),),
+                                          setter=setter, root_tag=root_tag)
     for k, v in node.items():
         ks = str(k)
+        if ks in (TEMPLATE_MARKER, TEMPLATE_LAYERS):
+            continue
         p = path + (ks,)
         dotted = ".".join(p)
         if ks == "actions" and isinstance(v, dict):
@@ -590,10 +603,80 @@ def walk_data(owner: str, node: Any, path: Tuple[str, ...] = (), *,
                                  root_tag=root_tag)
 
 
+def walk_file_data(owner: str, data: Any, path: Tuple[str, ...] = (), *,
+                   setter: Optional[Setter] = None,
+                   root_tag: Optional[str] = "unit",
+                   top_formula_vars: Tuple[str, ...] = ()
+                   ) -> Iterator[Slot]:
+    """walk_data over data in a template's file form, whose values may be
+    change words (#673): a value set whole (`{"__set": ...}`) reads as the
+    value, a text one adds to a formula field (`{"__append": ...}`) is a
+    slot of its own, searched and rewritten but not linted (it is a piece
+    of a program)."""
+    if not has_changes(data):
+        yield from walk_data(owner, data, path, setter=setter,
+                             root_tag=root_tag,
+                             top_formula_vars=top_formula_vars)
+        return
+    pieces: List[Tuple[Tuple[str, ...], str, str]] = []
+
+    def view(v: Any, at: Tuple[str, ...], key: Optional[str]) -> Any:
+        """`v` as walk_data reads it; None for a value left out."""
+        if isinstance(v, list):
+            return [view(x, at + (str(i),), None) for i, x in enumerate(v)]
+        if not isinstance(v, dict):
+            return v
+        if is_change(v):
+            if "__set" in v:
+                return view(v["__set"], at + ("__set",), key)
+            for w in ("__prepend", "__append"):
+                if key in FIELD_MODES and _str(v.get(w)):
+                    pieces.append((at + (w,), v[w], FIELD_MODES[key]))
+            return None
+        return {k: v[k] if k in (TEMPLATE_MARKER, TEMPLATE_LAYERS)
+                else view(x, at + (str(k),), str(k)) for k, x in v.items()}
+
+    def real(p: Tuple[str, ...]) -> Tuple[str, ...]:
+        """A path into the view as a path into the data."""
+        out, node = path, data
+        for seg in p[len(path):]:
+            while isinstance(node, dict) and "__set" in node:
+                out, node = out + ("__set",), node["__set"]
+            out += (seg,)
+            node = (node[int(seg)] if isinstance(node, list)
+                    else node.get(seg) if isinstance(node, dict) else None)
+        while isinstance(node, dict) and "__set" in node:
+            out, node = out + ("__set",), node["__set"]
+        return out
+    yield from walk_data(
+        owner, view(data, path, None), path,
+        setter=None if setter is None else
+        (lambda p, text: setter(real(p), text)),
+        root_tag=root_tag, top_formula_vars=top_formula_vars)
+    for at, text, mode in pieces:
+        yield Slot(f"{owner} `{'.'.join(at)}`", text, mode, lint=False,
+                   write=_w(setter, at))
+
+
 def _unit_writer(e: Any) -> Setter:
     """Write a unit's var through write_var (clamps, var hooks, partial
-    template tracking, §9.3 of the design)."""
-    return lambda p, text: e.write_var(".".join(p), text)
+    template tracking, §9.3 of the design); a list the path goes through is
+    written whole, a layer written out in a partial template's marker
+    (#673) in place."""
+    def write(p: Tuple[str, ...], text: str) -> Any:
+        node: Any = e.vars
+        for i, seg in enumerate(p):
+            if seg == TEMPLATE_MARKER:
+                set_in(e.vars, p, text)
+                e.mark_changed()
+                return None
+            if isinstance(node, list):
+                new = copy.deepcopy(node)
+                set_in(new, p[i:], text)
+                return e.write_var(".".join(p[:i]), new)
+            node = node.get(seg) if isinstance(node, dict) else None
+        return e.write_var(".".join(p), text)
+    return write
 
 
 def _status_inst_writer(e: Any, inst: Dict[str, Any]) -> Setter:
@@ -950,8 +1033,9 @@ def _entity_dict_slots(owner: str, ent: Any,
         if setter is None:
             return None
         return lambda p, t: setter(base + p, t)
-    yield from walk_data(owner, ent.get("vars") or {}, setter=sub(("vars",)),
-                         top_formula_vars=_UNIT_FORMULA_VARS)
+    yield from walk_file_data(owner, ent.get("vars") or {},
+                              setter=sub(("vars",)),
+                              top_formula_vars=_UNIT_FORMULA_VARS)
     ps = ent.get("passives")
     for pid, p in sorted(ps.items() if isinstance(ps, dict) else []):
         yield from passive_record_slots(f"{owner} passive `{pid}`", p,
@@ -1141,7 +1225,7 @@ def template_slots(name: str, tpl: Any,
                        write=_w(setter, (ckey,)))
     if tpl.get("kind") == "partial":
         sub = (lambda p, t: setter(("data",) + p, t)) if setter else None
-        yield from walk_data(owner, tpl.get("data") or {}, setter=sub)
+        yield from walk_file_data(owner, tpl.get("data") or {}, setter=sub)
     else:
         yield from _entity_dict_slots(owner, tpl, setter)
         yield from _carried_map_slots(
@@ -1389,6 +1473,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "var_pick_random": {"path": _V}, "var_set": {"path": _V},
     "var_sum": {"path": _V}, "var_sum_field": {"path": _V, "field": None},
     "summon_from": {"path": _V}, "template_of": {"path": _V},
+    "template_layers": {"path": _V},
     "revert": {"stash_path": _V},
     "transform": {"template": "template", "stash_path": _V},
     "replace_form": {"template": "template", "stash_path": _V},
@@ -1435,6 +1520,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "status_transfer": {"name": "status"},
     # templates, prefabs, tables, rules, groups
     "give_template": {"path": _V, "name": "template"},
+    "take_template": {"path": _V, "name": "template"},
     "has_template": {"name": "template"},
     "template_data": {"name": "template", "path": None},
     "summon": {"template": None}, "summon_near": {"template": None},

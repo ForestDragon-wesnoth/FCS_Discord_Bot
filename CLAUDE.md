@@ -1425,6 +1425,10 @@ Every class below shipped at least once and was fixed in an audit pass
   objects; `isinstance(s.settings.get(k), dict)` is never true, so a rename
   that followed default vars that way did nothing (pass 64). Read
   `mgr.system_value`, or `.value` of the system's own rule.
+- **A `__` key another subsystem uses.** A template's layers were first
+  stored under `__layers`, the key a layered status keeps its own in, and a
+  transform dropped every status's layers. Search the code for a key before
+  giving it a meaning (`STATUS_LAYERS_KEY`, `TEMPLATE_LAYERS`).
 - **Function-local imports shadow module names.** `from formula import
   FormulaError` deep inside a handler makes `FormulaError` local to the
   WHOLE function, so an earlier `except FormulaError` raised
@@ -1548,6 +1552,13 @@ descriptions (pass numbers point at `docs/audit_history.md`):
 - **Grant property** (60): random applications, countdowns, zone entries and
   exits and grant edits in every stack mode; after leaving, the status
   equals the one of a unit the zone never touched.
+- **Layer properties** (#673): random partials and layers with change
+  words; random adds, takes, writes, deletes, library edits and resyncs on a
+  container. A resync with an unchanged library changes nothing, a save
+  materializes to the same values, a layer added and taken off leaves the
+  values as they were, a refusal changes nothing, and a forced rename or
+  delete, or a `!var rename templates=yes`, leaves every template making
+  what it made.
 - **Library rewrite property** (60): random nested templates before and
   after a `templates=yes` rename; each expands to what it did, with the name
   or path moved.
@@ -2132,7 +2143,8 @@ hardcodes**.
   writes): give (removed + applied even for the same template), spawn
   (template spawns, summon_template), summon, clone, copy (var_copy,
   `!ent copy`), move (var_move: applied at the destination, removed at
-  the source), stamp, write (removed_by replace), delete, resync (both,
+  the source), stamp, add and take (a layer, §7.18), write (removed_by
+  replace), delete, resync (both,
   for every marker; its own writes quiet), transform / replace / revert
   (the two forms compared once the new body stands, the stash left out).
   `Entity.spawn` fires applied for the partials the unit arrived with
@@ -6829,6 +6841,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   on_spawn code writing the stats from it (#251 composed, 1525); a unit
   passes to another server as `!template show` JSON taken by `!template
   import` there (#129 composed, 1526).
+- **Layers at a spawn** (#673, 1657): `layers=elite,burning` lays partials
+  on the whole unit (§7.18 "Layers").
 - **Spawn overrides** (#274, user picks, 1521-1522): `!template spawn
   ... set.<path>=<value>` (a dot, so no arg name clashes; `$()` read,
   `_parse_scalar` values) and `set=` on summon_template /
@@ -6969,9 +6983,52 @@ same library and namespace as entity templates: `{"kind": "partial",
   resynced or saved; a rename that would close a cycle is refused before
   anything moves); delete writes the partial's own layer into each
   dependent (keeping a ref it holds itself), or the resolved data when the
-  two layers don't combine. Formulas: `give_template(eid, path, name)`
-  (mutating), `template_of(eid, path='')` (read-only); `var_keys` hides `__`
-  keys, `!ent dump` shows them.
+  two layers don't combine ("Change words" below). Formulas:
+  `give_template(eid, path, name)` (mutating), `template_of(eid, path='')`
+  (read-only); `var_keys` hides `__` keys, `!ent dump` shows them.
+- **Layers** (#673, user design, 1655-1660; the forms at `TEMPLATE_MARKER`
+  in logic.py): several partials on one container (`sword` + `flaming`), in
+  the order added, a later one on top. FILE form `"__template": ["sword",
+  {"damage": 7}, "flaming"]`: the base, then layers; a dict is a layer
+  written out (the container's own changes made before the next named layer
+  went on, `__removed` included). LIVE form: the marker's `layers`, the same
+  list without the base; an inherited container's starts with the
+  `base_layers` it came with, and a save writes the unit's own ones beside
+  its changes as `__template_layers` (also allowed on a partial's whole data:
+  layers under its own values). `!template give <partial> <unit> [path] add`
+  / `give_template(..., add=True)` (`Match.add_layer`) lays one on the
+  container as it stands: the unit's own changes the layer touches move
+  under it (`_split_changes`), the rest stay on top. `!template take <unit>
+  <path> <partial>` / `take_template(eid, path, name)` (`take_layer`) takes
+  the topmost one of that name off and puts back what the rebuilt container
+  holds at the paths it touched (`_copy_path`), so library edits elsewhere
+  wait for a resync; the base stays. A partial's `max_layers` (metadata,
+  default 1, `!template max_layers`) bounds how often one container takes
+  it. A container not built from a partial takes the values for good, with
+  an ℹ️ (user call). Whole units take layers only at a spawn (`layers=a,b`
+  on `!template spawn`, `layers=` on the summon_template functions,
+  `Match.layered_template`), under what `set.` writes. A layer whose
+  `on_give` code runs reads `template_add` and passes it on
+  (`give_template(self, template_path, template_name, add=template_add)`),
+  so an affix refuses what it doesn't fit with fail(). Reads:
+  `template_layers(eid, path)`; `refs`, `usedby`, `refs all` and `resync`
+  count every named layer.
+- **Change words** (#673, user design): a value in a partial's data (or in a
+  layer, or beside a `__template`) that says how to change the one below it:
+  `{"__add": n}`, `{"__mul": f}` (a whole number stays whole, rounded down;
+  an added fraction is kept), `{"__append": x}` / `{"__prepend": x}` (a list
+  or a text), `{"__set": {...}}` (replaces a dict whole, where a plain dict
+  merges). `__mul` with nothing below leaves nothing, the others their own
+  value. They are worked out when a layer is laid (`_Change` / `_Whole`
+  while a partial is resolved as a layer, `keep=True`; `_settle_changes`
+  ends them), so a unit only ever holds results; a wrong kind of value
+  refuses the layer. Lists can't hold one. A forced delete of a partial
+  writes its data into what is built on it so that each makes what it made
+  (`_same_template`; a partial used as a layer keeps its changes waiting,
+  through `Match.layer_tree`), refused naming the template it can't do that
+  for; a forced rename checks every dependent against the library as it will
+  be before anything moves (`_check_library_change`) and stores inner
+  partials first.
 - **Give args and code** (user design, 1308-1310): a partial's library
   metadata `path` (its default var path), `args` (name -> {default,
   type number / text / bool / unit / any, description}; no default =
@@ -7866,6 +7923,11 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   schedules, macros, aliases, tables. Text under a formula field key
   (`FIELD_MODES`) outside a record is searched with `lint=False` (a GM's
   own data may use the word).
+  Data in file form goes through `walk_file_data`: a value under `__set`
+  reads as the value, a text added to a formula field (`{"__append":
+  "..."}`) is a slot of its own, searched and rewritten, not linted; the
+  layers written out in a marker are walked first, so a rewrite of one is
+  in place before the container's values are compared with it.
 - **Analysis** (`analyze(text, mode, params, func_params)`, memoized by
   text, `MEMO_LIMIT`): parses the stored text after
   `normalize_body_source` and maps spans back to the stored text

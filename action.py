@@ -2286,7 +2286,8 @@ def current_giver() -> Optional[str]:
 
 
 def template_give_prepare(match: Any, name: str, path: Optional[str],
-                          args: Dict[str, Any], check_args: bool = True
+                          args: Dict[str, Any], check_args: bool = True,
+                          add: bool = False
                           ) -> Tuple[Dict[str, Any], str, Dict[str, Any]]:
     """(template, path, args) for a give of partial `name`: the path typed
     or else the template's default, the args checked against its
@@ -2304,8 +2305,11 @@ def template_give_prepare(match: Any, name: str, path: Optional[str],
                            f"`!template path {name} <path>`).")
     if path in ("", "."):
         raise VTTError("A partial is given into a var path (`inventory.axe`"
-                       "); a whole unit is built from one through an entity "
-                       "template whose vars reference it.")
+                       "); "
+                       + ("a whole unit takes layers at its spawn "
+                          "(`!template spawn ... layers=`)." if add else
+                          "a whole unit is built from one through an entity "
+                          "template whose vars reference it."))
     check_store_path(path, "Var path")
     if not check_args:
         return t, path, {}
@@ -2330,7 +2334,7 @@ def template_args_filled(match: Any, t: Any, args: Optional[Dict[str, Any]],
 
 async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
                         path: Optional[str], args: Dict[str, Any],
-                        giver: Optional[str] = None
+                        giver: Optional[str] = None, add: bool = False
                         ) -> Tuple[bool, Optional[Any], List[str], str]:
     """Give partial `name` to unit `e` (user design): (ok, why, log, path).
     A template holding `on_give` hands the give to that program, run like
@@ -2339,17 +2343,19 @@ async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
     which builds the container itself with give_template(self,
     template_path, template_name); a give of the same template from
     inside its own code, and a template without one, builds it plainly
-    (Match.give_partial)."""
+    (Match.give_partial). `add` lays it on the container there as a layer
+    (#673); the code reads it as `template_add`."""
     from logic import TEMPLATE_ON_GIVE_KEY
     if name in GIVING_TEMPLATES.get():
         # Its own code building the container: plainly, args unread.
         _t, path, _f = template_give_prepare(match, name, path, {},
                                              check_args=False)
-        return True, None, match.give_partial(e, path, name), path
-    t, path, filled = template_give_prepare(match, name, path, args)
+        return True, None, match.give_partial(e, path, name, add), path
+    t, path, filled = template_give_prepare(match, name, path, args,
+                                            add=add)
     code = t.get(TEMPLATE_ON_GIVE_KEY) if isinstance(t, dict) else None
     if not code:
-        return True, None, match.give_partial(e, path, name), path
+        return True, None, match.give_partial(e, path, name, add), path
     act = Action(name=f"{name}.on_give", body=code, description="",
                  target_type="none", container_path="",
                  full_path=f"template:{name}.on_give")
@@ -2362,7 +2368,7 @@ async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
             mgr=mgr, ctx=ctx, finish=False, skip_checks=True,
             quiet_fail=True,
             extra_bindings={"template_path": path, "template_name": name,
-                            "giver": giver})
+                            "template_add": add, "giver": giver})
     finally:
         _code_text_restore(htoken)
         GIVE_GIVER.reset(gtoken)

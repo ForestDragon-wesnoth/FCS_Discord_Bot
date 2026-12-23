@@ -62,6 +62,13 @@ both buffs) each had an answer the text alone didn't settle (5b7e05c).
   in it is the sword, `self` the holder, so a looted sword works for its
   new owner. Give it `{"params": "target, bonus=0", "body": "..."}` once
   several callers use it, so a misspelt argument is refused.
+- Affixes and variants are layers (#673): `flaming` is a partial holding
+  only what it changes (`{"damage": {"__add": 2}, "tags": {"__append":
+  ["fire"]}}`), laid on any sword with `!template give flaming hero
+  equipped.w add` and taken off with `!template take`; `elite`
+  (`{"hp": {"__mul": 2}, "max_hp": {"__mul": 2}}`) doubles the hp of any
+  creature spawned with `layers=elite`. An affix that fits some items only
+  checks them in its `on_give` code and fails.
 - Generate every description from the stats the effect code reads. A field
   the effect reads and the description skips is a rule the player never
   learns: 18 abilities on 10 enemies lost one this way, the replicator's

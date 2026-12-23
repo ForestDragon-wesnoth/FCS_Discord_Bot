@@ -4773,9 +4773,11 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     "stamp_prefab", "prefab_names", "prefab_size",
     # Partial templates on a unit's vars:
     #   give_template(eid, path, name) -> True (build partial `name` at path)
+    #   take_template(eid, path, name) -> takes a layer off (#673)
+    #   template_layers(eid, path="")  -> a container's layers, in order
     #   template_of(eid, path="")      -> the partial a container is built
     #                                     from, or None
-    "give_template", "template_of",
+    "give_template", "take_template", "template_of", "template_layers",
     # Death / corpse family. kill / revive route through the same
     # death pipeline as the natural-death chokepoint; the introspection
     # trio (has_corpse, corpse_at, all_corpses) reads the maps' corpse
@@ -5086,7 +5088,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "use_action", "eval_at",
     "summon", "summon_near", "summon_from", "remove_entity",
     "summon_template", "summon_template_near", "summon_template_in",
-    "give_template", "stamp_prefab",
+    "give_template", "take_template", "stamp_prefab",
     "kill", "revive", "transform", "replace_form", "revert",
     "remove_corpse",
     "schedule", "schedule_on", "cancel_schedule",
@@ -5132,7 +5134,7 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     'watch_exists', 'watchers_of',
     'map_of', 'maps', 'map_var_get', 'map_var_keys', 'map_var_has',
     'map_carrier', 'inner_maps', 'outer_map', 'inner_map', 'map_role',
-    'has_template', 'template_names', 'template_of', 'template_data',
+    'has_template', 'template_names', 'template_of', 'template_layers', 'template_data',
     'prefab_names', 'prefab_size',
     'action_tags_of', 'action_forbidden_by', 'immune_to_action',
     'unit_tags', 'unit_has_tag', 'units_with_tag', 'corpse_tags',
@@ -5508,7 +5510,8 @@ _LOOPABLE_FUNCS: "frozenset[str]" = frozenset({
     "side_units", "usable_actions", "select", "shape_cells",
     "segment_cells", "cell_corners", "body_corners", "corner_lines",
     "maps", "map_var_keys", "inner_maps",
-    "template_names", "schedules_of", "map_with", "filter_with", "sort_by",
+    "template_names", "template_layers", "schedules_of", "map_with",
+    "filter_with", "sort_by",
     "prefab_names", "size_categories", "next_turns", "extra_turn_queue",
     "void_cells", "status_layers",
     "teams", "group_names", "entities_in_cells", "free_cells_near",
@@ -5641,6 +5644,7 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
                         # unit holding it (None for match / map / team data)
     "template_name",    # on_template_applied / _removed (W22): the partial
     "template_path",    # the container's path ('' = the vars root)
+    "template_add",     # a partial's on_give: given as a layer (`add`)
     "giver",            # a partial's on_give: the acting unit when an
                         # action body gave it, else None
     "applied_by",       # give, spawn, summon, clone, copy, move, stamp,
@@ -11532,8 +11536,8 @@ class FormulaEngine:
                             radius: Any, mv: Any = None,
                             want_id: Any = None, args: Any = None,
                             sets: Any = None, zone: Any = None,
-                            count: Any = 1, fit: Any = "body"
-                            ) -> Any:
+                            count: Any = 1, fit: Any = "body",
+                            layers: Any = None) -> Any:
             if not isinstance(name, str):
                 raise FormulaError(f"{fn}: the template name must be text.")
             if zone is None:
@@ -11558,6 +11562,22 @@ class FormulaEngine:
             if sets is not None and not isinstance(sets, dict):
                 raise FormulaError(f"{fn}: set must be a dict of path -> "
                                    "value ({'team': 'red', 'hp': 20}).")
+            if layers:
+                names = ([w.strip() for w in layers.split(",")]
+                         if isinstance(layers, str) else layers)
+                if not isinstance(names, list) or not all(
+                        isinstance(w, str) and w for w in names):
+                    raise FormulaError(f"{fn}: layers must be a list of "
+                                       f"partial templates (['elite']).")
+                names = [w.strip().lower() for w in names]
+                for w in names:
+                    if _usable(fn, w, _workspace_templates().get(w)) is None:
+                        raise FormulaError(f"{fn}: this server has no "
+                                           f"template `{w}` (layers).")
+                try:
+                    tpl = match.layered_template(key, tpl, names)
+                except VTTError as ex:
+                    raise FormulaError(f"{fn}: {ex}")
             pick = None
             if zone is not None:
                 if not isinstance(zone, str):
@@ -11646,9 +11666,10 @@ class FormulaEngine:
 
         def _summon_template(name: Any, x: Any, y: Any, map: Any = None,
                              id: Any = None, args: Any = None,
-                             set: Any = None) -> Optional[str]:
+                             set: Any = None,
+                             layers: Any = None) -> Optional[str]:
             """summon_template(name, x, y, map=None, id=None, args=None,
-            set=None): spawn the server's saved template `name` (`!template
+            set=None, layers=None): spawn the server's saved template `name` (`!template
             save`) at exactly (x, y), with its body parts.
             Its id is the template name (`guardsman`, then `guardsman2`,
             ...; `mk2`, then `mk2_2`), or `id` (refused when taken). `args` is a dict of the
@@ -11658,37 +11679,40 @@ class FormulaEngine:
             this spawn ({'team': 'red', 'hp': 20, 'name': 'Orc Chief'};
             `name` the display name, any other key a var path), written
             before the unit spawns as the template's own values are.
+            `layers` lays partial templates on the whole unit in order
+            (['elite', 'burning']), under what `set` writes.
             Returns the new id, or None when the code refused."""
             return _template_spawn("summon_template", name, x, y, None, map,
-                                   id, args, set)
+                                   id, args, set, layers=layers)
 
         def _summon_template_near(name: Any, x: Any, y: Any, radius: Any,
                                   map: Any = None, id: Any = None,
-                                  args: Any = None,
-                                  set: Any = None) -> Optional[str]:
+                                  args: Any = None, set: Any = None,
+                                  layers: Any = None) -> Optional[str]:
             """summon_template_near(name, x, y, radius, map=None, id=None,
-            args=None, set=None): summon_template, but at the nearest free
+            args=None, set=None, layers=None): summon_template, but at the nearest free
             cell within `radius` (Chebyshev rings)."""
             if not isinstance(radius, int) or isinstance(radius, bool) \
                     or radius < 0:
                 raise FormulaError("summon_template_near: radius must be a "
                                    "whole number >= 0.")
             return _template_spawn("summon_template_near", name, x, y, radius,
-                                   map, id, args, set)
+                                   map, id, args, set, layers=layers)
 
         def _summon_template_in(name: Any, zone: Any, count: Any = 1,
                                 fit: Any = "body", args: Any = None,
-                                set: Any = None, id: Any = None) -> Any:
+                                set: Any = None, id: Any = None,
+                                layers: Any = None) -> Any:
             """summon_template_in(name, zone, count=1, fit='body',
-            args=None, set=None, id=None): spawn `count` copies of template
+            args=None, set=None, id=None, layers=None): spawn `count` copies of template
             `name` on random free spots of zone `zone` (the match's dice),
             on the zone's map: fit 'body' keeps each whole body inside the
             zone, 'anchor' only its top-left cell. All or nothing. args /
-            set / id as summon_template (id= for one copy). Returns the
-            list of new ids, or None when on_spawn code refused."""
+            set / layers / id as summon_template (id= for one copy).
+            Returns the list of new ids, or None when on_spawn code refused."""
             return _template_spawn("summon_template_in", name, 0, 0, None,
                                    None, id, args, set, zone=zone,
-                                   count=count, fit=fit)
+                                   count=count, fit=fit, layers=layers)
 
         def _has_template(name: Any) -> bool:
             """has_template(name): True when this server has a saved template
@@ -11767,11 +11791,13 @@ class FormulaEngine:
             return sorted(_readable_templates())
 
         def _give_template(eid_t: Any, path: Any, name: Any,
-                           args: Any = None) -> bool:
-            """give_template(eid, path, name, args=None): give partial
-            template `name` to the unit at var `path` (None = the
+                           args: Any = None, add: Any = False) -> bool:
+            """give_template(eid, path, name, args=None, add=False): give
+            partial template `name` to the unit at var `path` (None = the
             template's default path), marked so the unit's own changes to
-            it are recorded (`!template give`). `args` is a dict of the
+            it are recorded (`!template give`). `add=True` lays it on the
+            container there as a layer (`!template give ... add`), which
+            take_template takes off again. `args` is a dict of the
             args the template declares. A template with `on_give` runs that
             code for the give (from inside its own code this builds the
             container plainly). Returns True, or False when the code
@@ -11806,7 +11832,8 @@ class FormulaEngine:
             try:
                 ok, why, log, _p = _sync(_action.template_give(
                     match, mgr_local, buf, e, key, path or None,
-                    dict(args or {}), giver=_action.current_giver()))
+                    dict(args or {}), giver=_action.current_giver(),
+                    add=bool(add)))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(f"give_template: {ex}")
             if top and buf is not ctx_local and getattr(buf, "out", None):
@@ -11820,19 +11847,61 @@ class FormulaEngine:
             engine._note_affected(e.id)
             return True
 
-        def _template_of(eid_t: Any, path: Any = "") -> Any:
-            """template_of(eid, path=""): the name of the partial template
-            the container at `path` ('' = the unit's vars) is built from,
-            or None."""
-            _, e = _resolve_entity(eid_t, "template_of")
-            if not isinstance(path, str):
-                raise FormulaError("template_of(eid, path): path must be a "
-                                   "string.")
+        def _take_template(eid_t: Any, path: Any, name: Any) -> bool:
+            """take_template(eid, path, name): take layer `name` off the
+            unit's container at var `path` (`!template take`): what the
+            layer changed goes back, the unit's own later changes stay.
+            True, or False when the container has no such layer."""
+            _, e = _resolve_entity(eid_t, "take_template")
+            if not isinstance(path, str) or not isinstance(name, str):
+                raise FormulaError("take_template(eid, path, name): path and "
+                                   "name must be text.")
+            key = name.strip().lower()
+            mk = _template_marker(e, path)
+            if mk is None or key not in [
+                    x for x in (mk.get("layers") or [])[
+                        mk.get("base_layers") or 0:]]:
+                return False
+            try:
+                log = match.take_layer(e, path, key)
+            except (VTTError, NotFound) as ex:
+                raise FormulaError(f"take_template: {ex}")
+            match.surface_log(log)
+            engine._note_affected(e.id)
+            return True
+
+        def _template_marker(e: Any, path: str) -> Optional[Dict[str, Any]]:
             node: Any = e.vars
             for k in ([] if path in ("", ".") else path.split(".")):
                 node = node.get(k) if isinstance(node, dict) else None
             mk = node.get(TEMPLATE_MARKER) if isinstance(node, dict) else None
-            got = mk.get("name") if isinstance(mk, dict) else None
+            return mk if isinstance(mk, dict) else None
+
+        def _template_layers(eid_t: Any, path: Any = "") -> List[Any]:
+            """template_layers(eid, path=""): the partials laid on the
+            container at `path` ('' = the unit's vars) as layers, in the
+            order added; [] without any. The one it is built from is
+            template_of's."""
+            _, e = _resolve_entity(eid_t, "template_layers")
+            if not isinstance(path, str):
+                raise FormulaError("template_layers(eid, path): path must "
+                                   "be a string.")
+            mk = _template_marker(e, path) or {}
+            hidden = private_template_names(
+                _workspace_templates(),
+                getattr(match, "_view_templates", None))
+            return [PRIVATE_REF_TEXT if x in hidden else x
+                    for x in mk.get("layers") or [] if isinstance(x, str)]
+
+        def _template_of(eid_t: Any, path: Any = "") -> Any:
+            """template_of(eid, path=""): the name of the partial template
+            the container at `path` ('' = the unit's vars) is built from,
+            or None (its layers: template_layers)."""
+            _, e = _resolve_entity(eid_t, "template_of")
+            if not isinstance(path, str):
+                raise FormulaError("template_of(eid, path): path must be a "
+                                   "string.")
+            got = (_template_marker(e, path) or {}).get("name")
             if got is not None and got in private_template_names(
                     _workspace_templates(),
                     getattr(match, "_view_templates", None)):
@@ -11840,6 +11909,8 @@ class FormulaEngine:
             return got
 
         ns["give_template"]        = _give_template
+        ns["take_template"]        = _take_template
+        ns["template_layers"]      = _template_layers
         ns["template_of"]          = _template_of
         ns["summon_template"]      = _summon_template
         ns["summon_template_in"]   = _summon_template_in
