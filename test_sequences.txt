@@ -22440,7 +22440,7 @@ SCENARIO 765 — break / continue and higher-order helpers with lambdas
 ?? ['a', 'c', 'b']
 !func def weak u "entity[u].hp < 5"
 !eval "filter_with(all_entities(), 'weak')"
-?? takes 4 damage from Orc
+?? ['b']
 !func def below lim "filter_with(all_entities(), lambda u: entity[u].hp < lim)"
 !eval "below(8)"
 ?? ['b', 'c']
