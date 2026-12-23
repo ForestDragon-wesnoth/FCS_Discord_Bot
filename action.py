@@ -1957,11 +1957,9 @@ def cooldown_left(match: "Match", action: "Action") -> Any:
 
 def _cooldown_eval(match: "Match", src: str, self_id: str,
                    action: "Action", attr: Dict[str, Any],
-                   what: str) -> float:
+                   what: str, extra: Optional[Dict[str, Any]] = None) -> float:
     from formula import FormulaEngine, EvalCtx
-    extras = {"action_name": action.name,
-              "action_tags": list(action.tags),
-              "action_path": action.full_path}
+    extras = expression_extras(action, self_id, extra)
     bindings = dict(attr)
     bindings["this_action"] = ActionDataProxy(match, action)
     try:
@@ -1990,7 +1988,7 @@ def start_cooldown(match: "Match", action: "Action", actor_id: str,
                    extra_ctx: Optional[Dict[str, Any]] = None) -> List[str]:
     """After a successful use (or a cancelled one that isn't refunded):
     the action's `cooldown` (a number, or an expression with self = the
-    actor) through the action_cooldown_start_formula rule into
+    actor and `source` its container) through the action_cooldown_start_formula rule into
     `cooldown_left`, and the turn it started into `cooldown_started`.
     Nothing for an action without a cooldown. A formula that fails or
     gives no number starts no cooldown and is named in a ⚠️."""
@@ -1998,15 +1996,17 @@ def start_cooldown(match: "Match", action: "Action", actor_id: str,
         return []
     try:
         if isinstance(action.cooldown, str):
-            base = _cooldown_eval(match, action.cooldown, actor_id, action,
-                                  {}, "the cooldown")
+            base = _cooldown_eval(
+                match, action.cooldown, actor_id, action,
+                expression_bindings(action, actor_id, match), "the cooldown",
+                extra_ctx)
         else:
             base = action.cooldown
         rule = str(match.rules.get("action_cooldown_start_formula")
                    or "cooldown")
         left = _cooldown_eval(match, rule, actor_id, action,
                               {"cooldown": base},
-                              "action_cooldown_start_formula")
+                              "action_cooldown_start_formula", extra_ctx)
     except VTTError as ex:
         return [match.unit_tag(actor_id) + f"⚠️ {ex} No cooldown started."]
     log = list(action_write(match, action, COOLDOWN_LEFT_KEY, left))
@@ -3265,6 +3265,7 @@ async def _run_action_impl(
     # implement the body-side magic; cmd/fail are closure-built so
     # they can see this runner's match + buffer + allowlist.
     source = make_source(actor, action.container_path)
+    source_before = source_fields(match, action, actor_id, action.say_format)
     args_proxy = ArgsProxy(args)
     cmd_allowlist = parse_cmd_allowlist(match.rules)
     # The other matches as they were before this level's first cmd() line
@@ -3583,7 +3584,7 @@ async def _run_action_impl(
                                              extra_ctx)
         elif action.target_condition:
             refusal = _target_condition_refusal(action, actor_id, target,
-                                                match)
+                                                match, args, extra_ctx)
         else:
             refusal = None
         if refusal is None:
@@ -3616,6 +3617,10 @@ async def _run_action_impl(
         extras = dict(extra_ctx) if extra_ctx else {}
         extras.setdefault("action_name", action.name)
         extras.setdefault("action_tags", list(action.tags))
+        # As its conditions and list note bind them (`actor` read None in
+        # the body alone; a reaction's halves keep the incoming actor).
+        extras.setdefault("action_path", action.full_path)
+        extras.setdefault("actor", actor_id)
         # `affected` outside the reaction exchange (R4): the units its
         # `affects` gives, else its unit targets, as the exchange binds it;
         # it was None unless some unit on the match held a reaction. Read
@@ -3626,7 +3631,7 @@ async def _run_action_impl(
             from reactions import _affects
             try:
                 extras["affected"] = _affects(match, action, actor_id,
-                                              target, dict(args))
+                                              target, dict(args), extra_ctx)
             except VTTError as err:
                 return _finish_action_fail(ActionFail(str(err),
                                                       reason="affects"))
@@ -3881,8 +3886,15 @@ async def _run_action_impl(
     # The action's say_format line (#215), about the actor; an action that
     # stopped part-way when its unit died (L61) didn't do what it says.
     if action.say_format.strip() and not actor_gone_stop:
+        def of_source(path: str) -> Any:
+            # As it is now; a container the body used up (a potion drunk
+            # to the last) as it was when the action began.
+            found, v = source_field(match, action, actor_id, path)
+            return v if found else source_before.get(f"source.{path}")
         match.say(say_format_text(match, action.say_format, actor_id, target,
-                                  dict(args), body_locals),
+                                  dict(args), body_locals, of_source,
+                                  {**(extra_ctx or {}), "source_zone":
+                                   zone_of_action(action) or ""}),
                   about=actor_id if (actor_id in match.entities or
                                      match.find_corpse(actor_id)) else "")
     # The dice line (#520), about the actor.
@@ -3972,9 +3984,14 @@ _SAY_FIELD_RE = re.compile(r"\{([A-Za-z_]\w*(?:\.[\w]+)*)\}")
 
 
 def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
-                    args: Dict[str, Any], body_locals: Dict[str, Any]) -> str:
+                    args: Dict[str, Any], body_locals: Dict[str, Any],
+                    source: Optional[Callable[[str], Any]] = None,
+                    seat: Optional[Dict[str, Any]] = None) -> str:
     """An action's say_format with its placeholders filled (#215): the
-    body's locals, `self` (the actor), `target`, `args.<key>`. A unit (or
+    body's locals, `self` (the actor), `target`, `args.<key>`,
+    `source.<path>` (its container, through `source`), a seat action's
+    `vehicle` / `rider` / `slot` and a zone action's `source_zone`
+    (`seat`). A unit (or
     corpse) id prints as a say name marker, which each channel's view reads
     as it sees the unit; `.name` the same; any other `.<path>` is the var,
     through the command's reader (a private var prints private_var_text).
@@ -4047,8 +4064,13 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
                     return ""
                 cur = cur[seg]
             return text_of(cur)
+        elif head == "source" and head not in body_locals:
+            return text_of(source(rest)) if source is not None and rest \
+                else ""
         elif head in body_locals:
             base = body_locals[head]
+        elif head in ("vehicle", "rider", "slot", "source_zone"):
+            base = (seat or {}).get(head)
         else:
             return ""
         if not rest:
@@ -4219,6 +4241,83 @@ def target_source_check(action: Action, actor_id: str, target: Any,
     return target, [], []
 
 
+def expression_extras(action: Action, actor_id: str,
+                      extra: Optional[Dict[str, Any]] = None,
+                      target: Any = None) -> Dict[str, Any]:
+    """The plain names an action's own expressions read: `actor`, `target`,
+    action_name / action_tags / action_path and, for a seat's action,
+    vehicle / rider / slot."""
+    out: Dict[str, Any] = {k: v for k, v in (extra or {}).items()
+                           if k in ("vehicle", "rider", "slot")}
+    out.update({"target": target, "actor": actor_id,
+                "action_name": action.name,
+                "action_tags": list(action.tags),
+                "action_path": action.full_path})
+    return out
+
+
+def expression_bindings(action: Action, actor_id: str, match: "Match",
+                        args: Optional[Dict[str, Any]] = None
+                        ) -> Dict[str, Any]:
+    """What an action's own expressions (its condition, target_condition,
+    affects, cooldown, list note) read by attribute, as its body does:
+    `source` (its container), `args`, `this_action` and `source_zone` (the
+    zone granting it, else None: a door's condition reads the door)."""
+    out: Dict[str, Any] = {"args": ArgsProxy(dict(args or {})),
+                           "this_action": ActionDataProxy(match, action),
+                           "source_zone": zone_of_action(action)}
+    actor = match.entities.get(actor_id)
+    if actor is not None:
+        out["source"] = make_source(actor, action.container_path)
+    return out
+
+
+_SOURCE_FIELD_RE = re.compile(r"\{\??(source\.[\w.]+)\??\}")
+
+
+def source_field(match: "Match", action: Action, actor_id: str,
+                 path: str) -> Tuple[bool, Any]:
+    """(found, value) of `{source.<path>}` in an action's message: a path of
+    its container as the command's reader may read it (a private one gives
+    private_var_text)."""
+    from logic import VAR_READER, privacy_spec, path_privacy, reader_sees
+    actor = match.entities.get(actor_id)
+    if actor is None:
+        return False, None
+    src = make_source(actor, action.container_path)
+    reader = VAR_READER.get()
+    if reader is not None:
+        hidden = False
+        if isinstance(src, SourceProxy):
+            team = match.body_team(actor)
+            hidden = not reader_sees(
+                path_privacy(privacy_spec(match.rules, actor.vars),
+                             actor.vars, src._full(path)), reader,
+                None if team in (None, "") else str(team))
+        elif isinstance(src, ZoneSourceProxy):
+            mp = match.zone_map(src._zone)
+            hidden = mp is not None and match.data_path_hidden(
+                "zone", mp.zones[src._zone].get("data"), path, reader,
+                match.zone_data_team(src._zone))
+        if hidden:
+            return True, str(match.rules.get("private_var_text", "?"))
+    got = src.proxy_get(path, _MISS)
+    return (False, None) if got is _MISS else (True, got)
+
+
+def source_fields(match: "Match", action: Action, actor_id: str,
+                  fmt: str) -> Dict[str, Any]:
+    """The `{source.<path>}` values a message format names, by their whole
+    key, for render_unit_message; `{source_zone}`, the zone granting the
+    action, too."""
+    out: Dict[str, Any] = {"source_zone": zone_of_action(action) or ""}
+    for key in set(_SOURCE_FIELD_RE.findall(fmt or "")):
+        found, v = source_field(match, action, actor_id,
+                                key.partition(".")[2])
+        out[key] = v if found else None
+    return out
+
+
 def action_condition_ok(action: Action, actor_id: str, match: "Match", *,
                         target: Any = None,
                         args: Optional[Dict[str, Any]] = None,
@@ -4234,20 +4333,13 @@ def action_condition_ok(action: Action, actor_id: str, match: "Match", *,
     actor = match.entities.get(actor_id)
     if actor is None:
         return False, f"`{actor_id}` isn't in the match"
-    extras: Dict[str, Any] = {k: v for k, v in (extra or {}).items()
-                              if k in ("vehicle", "rider", "slot")}
-    extras.update({"target": target, "actor": actor_id,
-                   "action_name": action.name,
-                   "action_tags": list(action.tags)})
+    extras = expression_extras(action, actor_id, extra, target)
     try:
         ok = FormulaEngine(match).eval_expression(
             action.condition,
             EvalCtx(this=match.current_entity_id(), target=actor_id,
                     extras=extras),
-            attr_bindings={"source": make_source(actor,
-                                                 action.container_path),
-                           "args": ArgsProxy(dict(args or {})),
-                           "this_action": ActionDataProxy(match, action)})
+            attr_bindings=expression_bindings(action, actor_id, match, args))
         return bool(ok), ""
     except Exception as ex:      # noqa: BLE001 - reported, not raised
         return False, str(ex)
@@ -4294,21 +4386,13 @@ def action_list_note(action: Action, actor_id: str, match: "Match", *,
     actor = match.entities.get(actor_id)
     if actor is None:
         return None, f"`{actor_id}` isn't in the match"
-    extras: Dict[str, Any] = {k: v for k, v in (extra or {}).items()
-                              if k in ("vehicle", "rider", "slot")}
-    extras.update({"target": None, "actor": actor_id,
-                   "action_name": action.name,
-                   "action_tags": list(action.tags),
-                   "action_path": action.full_path})
+    extras = expression_extras(action, actor_id, extra)
     token = READ_ONLY_EVAL.set(READ_ONLY_EVAL.get() or "action list")
     try:
         val = FormulaEngine(match).eval_expression(
             src, EvalCtx(this=match.current_entity_id(), target=actor_id,
                          extras=extras),
-            attr_bindings={"source": make_source(actor,
-                                                 action.container_path),
-                           "args": ArgsProxy({}),
-                           "this_action": ActionDataProxy(match, action)})
+            attr_bindings=expression_bindings(action, actor_id, match))
     except Exception as ex:      # noqa: BLE001 - shown as (note failed)
         return None, str(ex) or type(ex).__name__
     finally:
@@ -4333,18 +4417,22 @@ def action_condition_text(action: Action, actor_id: str, match: "Match",
         text = match.render_unit_message(
             fmt, actor_id, actor.name, actor.x, actor.y, actor.vars,
             actor.part_of or "",
-            extra={"actor": actor_id, "action": action.name,
-                   "target": tgt})
+            extra={"actor": actor_id, "action": action.name, "target": tgt,
+                   **source_fields(match, action, actor_id, fmt)})
     if err:
         text += f" (its condition formula failed: {formula_text(err)})"
     return text
 
 
 def target_condition_ok(action: Action, actor_id: str, tid: Any,
-                        match: "Match") -> Tuple[bool, str]:
+                        match: "Match", *,
+                        args: Optional[Dict[str, Any]] = None,
+                        extra: Optional[Dict[str, Any]] = None,
+                        ) -> Tuple[bool, str]:
     """Whether target `tid` meets the action's target_condition (#36;
     `self` = the actor, `target` = the target: a unit id, or a location
-    target's cell), and the error text when the formula fails (a failing
+    target's cell; `source` / `args` as in its body, so a gun's range is
+    `source.range`), and the error text when the formula fails (a failing
     formula is not met)."""
     if not action.target_condition:
         return True, ""
@@ -4353,11 +4441,10 @@ def target_condition_ok(action: Action, actor_id: str, tid: Any,
         ok = FormulaEngine(match).eval_expression(
             action.target_condition,
             EvalCtx(this=match.current_entity_id(), target=actor_id,
-                    extras={"target": tid, "actor": actor_id,
-                            "action_name": action.name,
-                            "action_tags": list(action.tags)}),
+                    extras=expression_extras(action, actor_id, extra, tid)),
             # A zone target's `.cells` / `.name` read by attribute (#311).
-            attr_bindings={"this_action": ActionDataProxy(match, action),
+            attr_bindings={**expression_bindings(action, actor_id, match,
+                                                 args),
                            **({"target": tid} if isinstance(tid, ZoneTarget)
                               else {})})
         return bool(ok), ""
@@ -4374,6 +4461,7 @@ def target_condition_text(action: Action, actor_id: str, match: "Match",
     {action}, {target}), else "`x` doesn't meet `a`'s target condition";
     a formula that failed is named after either (`failed` words it, else
     "its formula failed: <err>")."""
+    from logic import formula_text
     tgt = _log_target_str(tid) if tid is not None else ""
     fmt = action.target_condition_message
     actor = match.entities.get(actor_id)
@@ -4381,18 +4469,21 @@ def target_condition_text(action: Action, actor_id: str, match: "Match",
         text = match.render_unit_message(
             fmt, actor_id, actor.name, actor.x, actor.y, actor.vars,
             actor.part_of or "",
-            extra={"actor": actor_id, "action": action.name,
-                   "target": tgt}).rstrip().rstrip(".")
+            extra={"actor": actor_id, "action": action.name, "target": tgt,
+                   **source_fields(match, action, actor_id, fmt)}
+        ).rstrip().rstrip(".")
     else:
         text = (f"{shown or f'`{tid}`'} doesn't meet `{action.name}`'s "
                 f"target condition")
     if err:
-        text += f" ({failed or 'its formula failed: ' + err})"
+        text += f" ({failed or 'its formula failed: ' + formula_text(err)})"
     return text
 
 
 def _target_condition_refusal(action: Action, actor_id: str, target: Any,
                               match: "Match",
+                              args: Optional[Dict[str, Any]] = None,
+                              extra: Optional[Dict[str, Any]] = None,
                               ) -> Optional[Tuple[str, str, Any, List[str]]]:
     """Like _restriction_refusal, for the action's target_condition: a
     single target that fails refuses the action; a list drops the ones
@@ -4408,13 +4499,15 @@ def _target_condition_refusal(action: Action, actor_id: str, target: Any,
                                      err) + "."
     if action.target_type in ("entity", "location", "zone") \
             and not isinstance(target, list):
-        ok, err = target_condition_ok(action, actor_id, target, match)
+        ok, err = target_condition_ok(action, actor_id, target, match,
+                                      args=args, extra=extra)
         return None if ok else ("target_condition", line(target, err),
                                 target, [])
     if isinstance(target, list):
         kept, dropped = [], []
         for tid in target:
-            ok, err = target_condition_ok(action, actor_id, tid, match)
+            ok, err = target_condition_ok(action, actor_id, tid, match,
+                                          args=args, extra=extra)
             (kept if ok else dropped).append((tid, err))
         if not dropped:
             return None

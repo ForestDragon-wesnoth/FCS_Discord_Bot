@@ -2480,6 +2480,11 @@ EVENT_LOG_DEFAULT_FORMATS: Dict[str, str] = {
     "action_failed":  "✖️ {actor_name} (`{actor}`) failed `{action}`: {message}",
     "custom":         "{message}",
     "say":            "💬 {message}",
+    # Recorded only when event_log_events lists them.
+    "part_destroyed": "🦴 {name} (`{entity}`), part of `{part_of}`, was destroyed.",
+    "segment_severed": "✂️ Segment `{entity}` of `{part_of}` was severed ({mode}).",
+    "watcher_fired":  "👁️ Watcher `{name}` fired{?unit?} on `{unit}`{/?}.",
+    "winner_declared": "🏆 {winner} won{?reason?}: {reason}{/?}.",
 }
 
 # ---- Rule registry & model ---------------------------------------------------
@@ -6769,11 +6774,11 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "Formula expression deciding whether a CORPSE row (Dead: "
             "section of !list/!state) is visible to a team POV. Truthy = "
-            "visible. Bindings: pov_team = viewing team, corpse_team = "
+            "visible. Bindings: pov_team = viewing team, corpse_id (for "
+            "corpse_var, corpse_status_has, ...), corpse_team = "
             "the dead entity's team at death (\"\" if none), tile_x / "
             "tile_y = the corpse tile. (A corpse is a snapshot, not a "
-            "live entity — entity[X]/self are NOT available; key off "
-            "corpse_team / coords.) Empty (default) = all corpses "
+            "live entity — entity[X]/self are NOT available.) Empty (default) = all corpses "
             "visible. Omniscient / full reveals bypass it. Malformed = "
             "visible. Example: \"corpse_team == pov_team\"."
         ),
@@ -8997,8 +9002,10 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Comma-separated list of which AUTO event types the engine "
             "records (subject to event_log_enabled). Default is all of "
             "them: " + ", ".join(EVENT_LOG_AUTO_TYPES) + ". Trim it to cut "
-            "noise — e.g. drop `move` and `damage`/`heal` for a "
-            "lifecycle-only log. The `custom` type (from the log() "
+            "noise — e.g. drop `move` and `damage`/`healing` for a "
+            "lifecycle-only log. Four more kinds are recorded only when "
+            "listed: part_destroyed, segment_severed, watcher_fired, "
+            "winner_declared. The `custom` type (from the log() "
             "primitive) is always allowed when logging is enabled and is "
             "not gated by this list."
         ),
@@ -11110,10 +11117,11 @@ def look_data_test(cond: str, data: Any) -> Optional[bool]:
         cur = cur.get(seg) if isinstance(cur, dict) else None
     want = _look_literal(mo.group(3))
     op = mo.group(2)
+    # As the formula compares them (1.0 == 1; same_value said they differ).
     if op == "==":
-        return same_value(cur, want)
+        return bool(cur == want)
     if op == "!=":
-        return not same_value(cur, want)
+        return bool(cur != want)
     if isinstance(cur, bool) or not isinstance(cur, (int, float)) \
             or isinstance(want, bool) or not isinstance(want, (int, float)):
         return False
@@ -11735,6 +11743,18 @@ VAR_HOOKS: Set[str] = {
 # template hooks (W22), whose path is the template's container.
 TEMPLATE_HOOKS: Set[str] = {"on_template_applied", "on_template_removed"}
 PATH_HOOKS: Set[str] = VAR_HOOKS | TEMPLATE_HOOKS
+
+
+def check_path_hook(when: Any, what: str) -> None:
+    """Refuse a passive's `target` / `scope` (`what`) when none of its hooks
+    has a path it could narrow: it did nothing there, silently."""
+    hooks = [h.strip().lower() for h in str(when).split(",") if h.strip()]
+    if hooks and not any(h in PATH_HOOKS for h in hooks) and all(
+            h in HOOK_NAMES or h.startswith("event:") for h in hooks):
+        raise VTTError(
+            f"`{what}=` narrows a var or template hook to a path, and "
+            f"`{','.join(hooks)}` has none: test the unit in `condition=` "
+            f"or the formula.")
 
 # Valid values for Passive.scope (var-hook filtering).
 #   exact     — fires only when changed_key == target
@@ -26505,10 +26525,7 @@ class Match:
                 sd if isinstance(sd, dict) else {})
             if self.entities.get(rider.id) is rider \
                     and not rider.is_mounted:
-                got.insert(0, self.unit_line(
-                    rider.id, f"⤵️ `{rider.id}`'s seat `{slot}` on "
-                              f"`{veh.id}` is gone: it stands at "
-                              f"({rider.x},{rider.y})."))
+                got.insert(0, self._seat_gone_line(rider, slot, veh.id))
             log += got
         return log
 
@@ -28386,15 +28403,24 @@ class Match:
             if loc is None or self.entities.get(r.id) is not r \
                     or self.wreck_seat(loc[2], r.mount_slot) is not None:
                 continue
+            slot = r.mount_slot
             if not r.is_aboard:
                 log.extend(self._off_the_wreck(r))
                 continue
-            sd = was.get(r.mount_slot) if isinstance(was, dict) else None
+            sd = was.get(slot) if isinstance(was, dict) else None
             x, y, corpse, mp = loc
-            log.extend(self._eject_rider(
+            got = self._eject_rider(
                 r, mp, (x, y) + tuple(self._corpse_footprint(corpse, mp)),
-                sd if isinstance(sd, dict) else {}))
+                sd if isinstance(sd, dict) else {})
+            if self.entities.get(r.id) is r and not r.is_aboard:
+                log.append(self._seat_gone_line(r, slot, cid))
+            log.extend(got)
         return log
+
+    def _seat_gone_line(self, r: "Entity", slot: str, vid: str) -> str:
+        return self.unit_line(
+            r.id, f"⤵️ `{r.id}`'s seat `{slot}` on `{vid}` is gone: it "
+                  f"stands at ({r.x},{r.y}).")
 
     def forget_unit_focus(self, eid: str) -> None:
         """Drop every user's `!ent focus` naming unit `eid` (L72)."""
@@ -29800,8 +29826,8 @@ class Match:
             return False
         return self._visibility_visible(
             "corpse_visibility_condition", pov_team,
-            extras={"corpse_team": corpse_team, "tile_x": x, "tile_y": y,
-                    "tile_map": mp.name})
+            extras={"corpse_id": eid, "corpse_team": corpse_team,
+                    "tile_x": x, "tile_y": y, "tile_map": mp.name})
 
     def unbind_channel(self, channel_key: str) -> bool:
         """Unbind a channel. Returns False if it wasn't bound."""
@@ -39032,7 +39058,8 @@ class Match:
             said.add(key)
             lines.append(
                 f"⚠️ This match has its own {definitions_text(differs)}, "
-                f"different from template `{name}`'s; the match's stay "
+                f"different from template `{name}`'s; the match's "
+                f"{'stays' if len(differs) == 1 else 'stay'} "
                 f"(`!template definitions {name}`).")
         return self.private_lines(lines) if lines else []
 
@@ -46696,11 +46723,13 @@ class Match:
     def _read_effects(self, items: List[Tuple[Any, str]],
                       target: Optional[str], extras: Dict[str, Any],
                       problems: Optional[List[str]] = None,
+                      data: Optional[Dict[str, Any]] = None,
                       **flags: Any) -> List[Dict[str, Any]]:
         """The usable records of `items`, each checked (a malformed one is
         skipped and named in `problems`), its `condition` read (self =
-        `target`, `extras` bound; false or failing = left out) and tagged
-        with its `source` (plus `flags`)."""
+        `target`, `extras` bound, `data` the thing's data as a look's
+        condition reads it; false or failing = left out) and tagged with
+        its `source` (plus `flags`)."""
         out: List[Dict[str, Any]] = []
         engine = None
         if problems is None:
@@ -46713,7 +46742,11 @@ class Match:
                     problems.append(f"{src}: {ex}")
                 continue
             cond = rec.get("condition")
-            if isinstance(cond, str) and cond.strip():
+            quick = look_data_test(cond, data) \
+                if isinstance(cond, str) and cond.strip() else None
+            if quick is False:
+                continue
+            if quick is None and isinstance(cond, str) and cond.strip():
                 if EFFECT_READING.get():
                     # A condition reading effects (sprite_effects_of)
                     # reads the records that hold none.
@@ -46724,7 +46757,8 @@ class Match:
                 try:
                     ok = bool(engine.eval_expression(cond, EvalCtx(
                         this=self.current_entity_id(), target=target,
-                        extras=dict(extras))))
+                        extras=dict(extras)), attr_bindings={
+                            "data": LookData(data or {})}))
                 except (FormulaError, VTTError) as ex:
                     if problems is not None:
                         problems.append(f"{src}: condition: {ex}")
@@ -46822,14 +46856,24 @@ class Match:
         the one whose turn it is, active_unit_sprite_effects. Conditions
         read with self = the unit and `pov_team` bound."""
         extras = {"pov_team": pov_team}
+        data = self._effect_data(e, pov_team)
         recs = self._read_effects(self.entity_effect_items(e, pov_team),
-                                  e.id, extras, problems)
+                                  e.id, extras, problems, data)
         recs += self._read_effects(
             self._rule_effect_items("team_sprite_effects"), e.id, extras,
-            problems, picture_only=True)
+            problems, data, picture_only=True)
         if active:
             recs += self.active_effects(e.id, pov_team, problems)
         return self.settle_effects(recs)
+
+    def _effect_data(self, e: "Entity", pov_team: Optional[str]
+                     ) -> Dict[str, Any]:
+        """`data` in the conditions of a unit's effects, as in its `looks`:
+        its vars, a disguise's decoys for a view it fools."""
+        dis = self._effective_disguise(e, pov_team)
+        if dis is None:
+            return e.vars
+        return dis.get("vars") if isinstance(dis.get("vars"), dict) else {}
 
     def active_effects(self, eid: Optional[str], pov_team: Optional[str],
                        problems: Optional[List[str]] = None
@@ -46837,16 +46881,24 @@ class Match:
         """active_unit_sprite_effects' records for the acting unit."""
         return self._read_effects(
             self._rule_effect_items("active_unit_sprite_effects"), eid,
-            {"pov_team": pov_team}, problems)
+            {"pov_team": pov_team}, problems,
+            self._effect_data(self.entities[eid], pov_team)
+            if eid in self.entities else None)
 
     def corpse_sprite_effects(self, cid: str, pov_team: Optional[str],
                               problems: Optional[List[str]] = None
                               ) -> List[Dict[str, Any]]:
         """corpse_sprite_effects' records (a corpse drawn with its living
-        sprite, or its glyph), conditions read with corpse_id bound."""
+        sprite, or its glyph), conditions read with corpse_id bound and
+        `data` its vars."""
+        loc = self.find_corpse(cid)
+        ent = loc[2].get("entity") if loc is not None \
+            and isinstance(loc[2], dict) else None
+        cv = ent.get("vars") if isinstance(ent, dict) else None
         return self.settle_effects(self._read_effects(
             self._rule_effect_items("corpse_sprite_effects"), None,
-            {"pov_team": pov_team, "corpse_id": cid}, problems))
+            {"pov_team": pov_team, "corpse_id": cid}, problems,
+            cv if isinstance(cv, dict) else None))
 
     def tile_sprite_effects(self, x: int, y: int, mp: "Map",
                             pov_team: Optional[str] = None,
@@ -46867,16 +46919,20 @@ class Match:
             return []
         items = [(r, f"{SPRITE_EFFECTS_KEY}.{k}")
                  for k, r in merged_effect_bundle(*bundles)]
+        data: Dict[str, Any] = {}
+        for d in reversed(src):
+            data.update(d)
         return self.settle_effects(self._read_effects(
             items, None, {"pov_team": pov_team, "tile_x": x, "tile_y": y,
-                          "tile_map": mp.name}, problems))
+                          "tile_map": mp.name}, problems, data))
 
     def zone_sprite_effects(self, zname: str, z: Any,
                             pov_team: Optional[str] = None,
                             problems: Optional[List[str]] = None
                             ) -> List[Dict[str, Any]]:
         """A zone's sprite effects: its definition's merged with its own
-        (as tile_sprite_effects), conditions read with zone_name bound."""
+        (as tile_sprite_effects), conditions read with zone_name / zone_map
+        bound and `data` its data."""
         src = self._zone_look_sources(z)
         bundles = [d.get(SPRITE_EFFECTS_KEY) for d in reversed(src)]
         if all(b is None for b in bundles):
@@ -46884,9 +46940,15 @@ class Match:
         items = [(r, f"{SPRITE_EFFECTS_KEY}.{k}")
                  for k, r in merged_effect_bundle(*bundles)]
         anchor = z.get("anchor") if isinstance(z, dict) else None
+        d = self.zone_def_dict(z) or {}
+        data = dict(d.get("data") or {})
+        data.update((z.get("data") if isinstance(z, dict) else None) or {})
+        mp = self.zone_map(zname)
         return self.settle_effects(self._read_effects(
             items, anchor if isinstance(anchor, str) else None,
-            {"pov_team": pov_team, "zone_name": zname}, problems))
+            {"pov_team": pov_team, "zone_name": zname,
+             "zone_map": mp.name if mp is not None else None}, problems,
+            data))
 
     # ---- overlay sprites (status FX + entity overlay var) ----
     @staticmethod
@@ -46959,7 +47021,7 @@ class Match:
                 rec["effects"] = self.settle_effects(self._read_effects(
                     self._bundle_effect_items(
                         pick(OVERLAY_EFFECTS_KEY), f"status {sname} overlay"),
-                    e.id, {"pov_team": pov_team}))
+                    e.id, {"pov_team": pov_team}, None, e.vars))
                 out.append(rec)
         ovar = str(self.rules.get("overlay_var", "overlays")) or "overlays"
         bag = e.vars.get(ovar)
@@ -46972,7 +47034,7 @@ class Match:
                         self._bundle_effect_items(
                             raw.get("effects") if isinstance(raw, dict)
                             else None, f"{ovar}.{k}.effects"),
-                        e.id, {"pov_team": pov_team}))
+                        e.id, {"pov_team": pov_team}, None, e.vars))
                     out.append(rec)
         return out
 

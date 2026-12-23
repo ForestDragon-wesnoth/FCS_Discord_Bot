@@ -6790,7 +6790,7 @@ fails with "Unknown setting 'teem_var'. Did you mean: 'team_var'?".
 you mean: ..." (close-matches drawn from allowed funcs, hook
 context names, entity tokens, and user-defined function names —
 e.g. 'move_entity', 'entity_groups'). `!eval "minn(1,2)"` fails
-with "Function 'minn' is not allowed. Did you mean: 'min'?"
+with "No function 'minn' (neither built in nor a `!func`). Did you mean: 'min'?"
 
 
 SCENARIO 269 — !system alias library inherits into new matches
@@ -21986,7 +21986,7 @@ SCENARIO 757 — GameSystem formula function library: !system func
 !eval "dbl(5)"
 ?? 15
 !eval "half()"
-?? not allowed
+?? (neither built in nor a `!func`)
 !system unset skirm formula_functions:half
 !system unset skirm formula_functions:dbl
 !match new t757c Third 6 6 --system skirm
@@ -22121,7 +22121,7 @@ SCENARIO 759 — System libraries: promote from a match, !match sync, undo, rest
 !eval "calc(1)"
 ?? 20
 !eval "mine(1)"
-?? not allowed
+?? (neither built in nor a `!func`)
 !match sync funcs nothere
 ?? ❌ system `default` has no formula function `nothere`
 !match sync spells
@@ -22223,7 +22223,7 @@ SCENARIO 761 — !system lint and !help rule
 !watch add w "dbl(entity[a].hp) > 30" "log('big')"
 !system lint lab
 ?? 1 problem(s), 1 warning(s)
-?? ❌ match `t761` tile template `bog` hook `on_enter`: Function 'helper' is not allowed.
+?? ❌ match `t761` tile template `bog` hook `on_enter`: No function 'helper' (neither built in nor a `!func`).
 ?? ⚠️ tile template `bog` hook `on_enter`: calls `helper`, which isn't in the system's functions
 !func def helper x "x"
 !system lint lab
@@ -22234,8 +22234,8 @@ SCENARIO 761 — !system lint and !help rule
 !func del dbl confirm
 !system lint lab
 ?? 2 problem(s), 1 warning(s)
-?? ❌ match `t761` `a` passive `p1`: Function 'own' is not allowed.
-?? ❌ match `t761` watcher `w` condition: Function 'dbl' is not allowed.
+?? ❌ match `t761` `a` passive `p1`: No function 'own' (neither built in nor a `!func`).
+?? ❌ match `t761` watcher `w` condition: No function 'dbl' (neither built in nor a `!func`).
 !system lint nothere
 ?? ❌
 !system lint default
@@ -29629,7 +29629,7 @@ SCENARIO 913 — Prefabs: game systems, definitions=all and definitions a match 
 !status def stun
 !status data stun turns 9
 !prefab stamp squad 1 1
-?? ⚠️ The match already has its own status `stun`, which differ from the prefab's; the match's are kept.
+?? ⚠️ The match already has its own status `stun`, which differs from the prefab's; the match's is kept.
 !assert "status_has('a', 'stun')"
 !eval "triple(2)"
 ?? = `6`
@@ -31564,8 +31564,8 @@ SCENARIO 948 — A player's unknown subcommand is refused at once
 !match use u948
 !func def dmg a "a * 7 + 3"
 !as player bob
-!func show dmg
-?? ❌ `!func show` isn't a valid command: `show` is no `!func` subcommand.
+!func peek dmg
+?? ❌ `!func peek` isn't a valid command: `peek` is no `!func` subcommand.
 ?! needs host approval
 !func info dmg
 ?? a * 7 + 3
@@ -31574,7 +31574,7 @@ SCENARIO 948 — A player's unknown subcommand is refused at once
 !as owner
 !pending
 ?? r1
-?! show
+?! peek
 
 Expected: HARNESS-ALLOWS-ERRORS. A player's command whose first word is
 none of the command's subcommands is refused with the handler's reply:
@@ -44051,7 +44051,7 @@ SCENARIO 1206 — A nested action's own fail() prints its line from a prepare an
 !ent set_var d shield.actions.block.condition "cmd('ent kill a')"
 !action a hit d
 ?? isn't offered: its condition failed
-?? Function 'cmd' is not allowed
+?? 'cmd' works in an action's own programs only
 !assert "is_alive('a')"
 HARNESS-ALLOWS-ERRORS
 
@@ -44471,7 +44471,7 @@ SCENARIO 1216 — An action's `condition` is a precondition judged before its pr
 !action a pow
 ?? ❌ action `pow`: [condition] Ana is too weak for pow (50 hp).
 !action a bad
-?? (its condition formula failed: Function 'nope' is not allowed.)
+?? (its condition formula failed: No function 'nope' (neither built in nor a `!func`).)
 !action list a
 ?? - `bad` (target: `none`, at `kit`) 🚫 its condition failed
 ?? - `pow` (target: `none`, at `kit`) 🚫 Ana is too weak for pow (50 hp).
@@ -44484,7 +44484,7 @@ SCENARIO 1216 — An action's `condition` is a precondition judged before its pr
 !eval "use_action('a', 'zap', 'b')"
 ?? ↳ use_action `zap`: `a` can't use `zap` now.
 !system lint default
-?? ❌ match `pc` `a` action `kit.actions.bad` condition: Function 'nope' is not allowed.
+?? ❌ match `pc` `a` action `kit.actions.bad` condition: No function 'nope' (neither built in nor a `!func`).
 ?! kit.actions.zap
 !ent set_var a kit.charges 1
 !action list a
@@ -46489,7 +46489,7 @@ SCENARIO 1256 — return: !func values, passive results, an action's early end a
 !find hero "$(return 3)"
 ?? `return` belongs in a program
 !eval "return fail"
-?? Function 'fail' is not allowed
+?? 'fail' works in an action's own programs only
 HARNESS-ALLOWS-ERRORS
 
 Expected: `return` (#324, user design) ends a program where it stands.
@@ -48974,7 +48974,7 @@ SCENARIO 1304 — Tile grants from a system, on a body with a part, lingering, a
 !match new tm2 Bog 8 8
 !match use tm2
 !prefab stamp bog 1 1
-?? ⚠️ The match already has its own tile template `marsh`, which differ from the prefab's; the match's are kept.
+?? ⚠️ The match already has its own tile template `marsh`, which differs from the prefab's; the match's is kept.
 ?? Beast gains slowed level 2.
 !assert "status_held_by('beast', 'slowed') == ['tile:main:3,2']"
 
@@ -49355,10 +49355,10 @@ HARNESS-ALLOWS-ERRORS
 !ent set_var wiz actions.counterspell.before "incoming.cancel = True"
 !ent set_var wiz actions.counterspell.list_note "f'{entity[self].mana} mana'"
 !action list wiz
-?? - `counterspell` (target: `none`, at `(entity root)`) 4 mana
+?? - `counterspell` (reaction, target: `none`, at `(entity root)`) 4 mana
 !ent set_var wiz actions.counterspell.list_note "nope(self)"
 !action list wiz
-?? (note failed: Function 'nope' is not allowed.)
+?? (note failed: No function 'nope' (neither built in nor a `!func`).)
 !as view red
 !as player bob
 !action list wiz
@@ -61649,7 +61649,7 @@ SCENARIO 1543 — Auras that stop at walls (#479)
 !zone anchor rad ogre 3 los=lead
 ?? ❌ No line kind `lead`
 !zone anchor rad ogre 3 "los=when:nosuch(tile_x)"
-?? ❌ los=when: Function 'nosuch' is not allowed.
+?? ❌ los=when: No function 'nosuch' (neither built in nor a `!func`).
 Expected: HARNESS-ALLOWS-ERRORS. `los` on an aura (#479) keeps only the
 cells a line of sight reaches from its unit's body: the two opaque tiles
 east of the ogre are in the torch, the cells behind them aren't, and the
@@ -66226,7 +66226,7 @@ In a fresh match, which has none of them:
 The match's own definition stays, with one warning per match:
 !func def sting n "n * 50"
 !template spawn spider 3 3
-?? ⚠️ This match has its own function `sting`, different from template `spider`'s; the match's stay
+?? ⚠️ This match has its own function `sting`, different from template `spider`'s; the match's stays
 !template spawn spider 8 8
 ?! ⚠️
 !template definitions spider
@@ -66754,3 +66754,366 @@ whole server, so a rename leaves the formulas and macros naming them as
 written and lists them (it said nothing before). `!template show <partial>
 <path>` also reaches the partial's own fields (its path, its definitions),
 and setting `data.damage` on one, as its JSON shows it, says what that did.
+
+
+SCENARIO 1665 — An action's conditions and messages read its container
+----------------------------------------------------------------------
+
+!match new src1665 Range 14 10
+!match use src1665
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2 team=red
+!ent add ann Ann 20 6 2 4 team=blue
+!ent add bob Bob 20 9 2 3 team=blue
+!ent set_var ogre gear.club {"dmg":4,"range":3,"slow":2,"secret":9}
+!ent set_var ogre gear.club.actions.swing {"target":"entity","target_condition":"entity_distance(self, target) <= source.range","target_condition_message":"{target} is past {source.range} cells","cooldown":"source.slow","body":"deal_damage(target, source.dmg)","say_format":"{self} swings for {source.dmg}"}
+!action ogre swing bob
+?? ❌ action `swing`: [target_condition] bob is past 3 cells
+!action ogre swing ann
+?? Ogre swings for 4
+!assert "entity[ann].hp == 16"
+!action ogre swing ann
+?? is on cooldown: 2 more turn(s)
+!ent set_var ogre gear.bomb {"radius":2}
+!ent set_var ogre gear.bomb.actions.throw {"target":"location","condition":"source.radius > 0","condition_message":"a dud of radius {source.radius}","affects":"entities_in_area(target, source.radius)","body":"for u in affected:\n    deal_damage(u, 1)"}
+!action ogre throw 8 3
+?? Ann
+?? Bob
+!assert "entity[ann].hp == 15 and entity[bob].hp == 19 and entity[ogre].hp == 30"
+!ent set_var ogre gear.bomb.radius 0
+!action ogre throw 8 3
+?? a dud of radius 0
+!action list ogre
+?? 🚫 a dud of radius 0
+!ent set_var ogre potion {"amount":1,"heal":4}
+!ent set_var ogre potion.actions.drink {"target":"none","body":"item_consume(self, 'potion')","say_format":"{self} drinks {source.heal} worth"}
+!action ogre drink
+?? Ogre drinks 4 worth
+!assert "not var_has('ogre', 'potion')"
+!system set default private_vars gear.club.secret
+!ent set_var ogre gear.club.actions.taunt {"target":"none","body":"pass","say_format":"{self} hides {source.secret}"}
+!action ogre taunt
+?? Ogre hides 9
+!host access set action all
+!as player eve
+!action ogre taunt
+?? Ogre hides ?
+?! 9
+
+Expected: HARNESS-ALLOWS-ERRORS. An action's target_condition, affects and
+cooldown read `source` (its container) and `args` as its body and its
+precondition do: the club's reach and cooldown are the club's own vars, and
+the 2x2 ogre measures from its nearest cell. `{source.<path>}` works in the
+two refusal messages and in say_format; a potion drunk to the last still
+prints what it held; a private var prints `?` for a player.
+
+
+SCENARIO 1666 — Seat, status and zone actions read their container too
+----------------------------------------------------------------------
+
+!match new src1666 Mixed 14 10
+!match use src1666
+!ent add tank Tank 40 3 3 1 footprint_w=2 footprint_h=2 mount_action_actor=vehicle
+!ent add gun Gunner 10 1 1 5
+!ent add foe Foe 30 9 3 2
+!ent set_var tank slots.turret {"capacity":1,"region":"front","ammo":1,"range":4}
+!ent set_var tank slots.turret.actions.fire {"target":"entity","condition":"source.ammo > 0","condition_message":"{action}: {source.ammo} shells","target_condition":"entity_distance(self, target) <= source.range","body":"source.ammo -= 1\ndeal_damage(target, 5)","say_format":"{rider} fires the {slot} of {vehicle}: {source.ammo} left"}
+!mount gun tank turret
+!action gun fire foe
+?? doesn't meet `fire`'s target condition
+!ent set_var tank slots.turret.range 6
+!action gun fire foe
+?? Gunner fires the turret of Tank: 0 left
+!action gun fire foe
+?? fire: 0 shells
+!status def rage
+!status action rage smash target entity
+!status action rage smash target_condition "entity_distance(self, target) <= source.level"
+!status action rage smash cooldown "source.level"
+!status action rage smash body "deal_damage(target, source.level)"
+!status apply foe rage 2
+!action foe smash tank
+?? doesn't meet `smash`'s target condition
+!ent tp foe 6 3
+!action foe smash tank
+!assert "entity[tank].hp == 38"
+!action foe smash tank
+?? 2 more turn(s)
+!zone new door
+!zone add door 6 4
+!zone set door key iron
+!zone action door open target none
+!zone action door open condition "get(entity[self], 'keys', '') == zone_get(source_zone, 'key')"
+?? ⚠️ its condition can't run: entity[X] needs the var after it
+!zone action door open condition "var_get(self, 'keys', '') == zone_get(source_zone, 'key')"
+!zone action door open condition_message "{source_zone} needs the {source.key} key"
+!zone action door open body "zone_set(source_zone, 'open', True)"
+!action foe open
+?? door needs the iron key
+!ent set_var foe keys iron
+!action foe open
+!assert "zone_get('door', 'open')"
+!action gun open
+?? no action `open` on `gun`.
+!ent tp foe 12 9
+!action foe open
+?? Zone `door` offers `open` within 1 cell; `foe` is 6 away.
+
+Expected: HARNESS-ALLOWS-ERRORS. The same names work for an action held by
+a seat (mount_action_actor vehicle: `source` is the seat, and say_format
+fills `{rider}`, `{slot}` and `{vehicle}`), by a status (`source` is the
+instance over its definition) and by a zone, whose condition names it as
+`source_zone`. A unit standing past a zone action's reach is told which
+zone offers it and how far that is. A formula field of a status's or zone's
+action that can't run is named when it is stored, as a unit's is.
+
+
+SCENARIO 1667 — Corpses under a team status, and status lines with nothing to fill
+----------------------------------------------------------------------------------
+
+!match new crp1667 Fallen 10 8
+!match use crp1667
+!ent add imp Imp 10 3 3 5 team=red footprint_w=2 footprint_h=2
+!ent add ann Ann 20 6 3 4 team=blue
+!status def charm
+!status team_while charm blue
+!status data charm team_label charmed
+!status def bless
+!status apply imp charm
+!status apply ann bless
+!ent info imp
+?? charmed
+!ent kill imp
+!ent info imp
+?! <?
+?? charmed
+!ent info imp short
+?! <?
+!system set default status_line_format "{name}[{duration}][{stacked}][{layers}][{suppressed}]"
+!ent info ann short
+?? bless[][][][]
+!system set default entity_description_status_format "- {name}: {duration}/{description}"
+!ent info ann
+?? - bless: /
+!status apply ann bless duration=3 level=2
+!ent info ann short
+?? bless[][2][level 2 for 3, then level 1 permanently][]
+
+Expected: A corpse that died under a team status names it as the living
+unit did; the team line printed the raw `<?team_status?>` before. The
+placeholders a status format documents read empty when a status has
+nothing there (`bless` is permanent, so `{duration}` stays empty).
+
+
+SCENARIO 1668 — Effects and looks read the thing's data
+-------------------------------------------------------
+
+!match new fx1668 Lamps 8 6
+!match use fx1668
+!ent add golem Golem 20 2 2 5 footprint_w=2 footprint_h=2 power=0
+!ent effect golem add glow glow color=gold condition="data.power > 2"
+!tile def new lamp
+!tile def data lamp lit 0
+!tile def effect lamp add shine brightness amount=1.5 condition="data.lit == 1"
+!tile place 5 2 lamp
+?? ❌ x and y are whole numbers, got `2 lamp` — usage: `!tile place <template> <x> <y>
+!tile place lamp 5 2
+!tile place lamp 6 2
+!tile set 6 2 lit 1.0
+!tile looks 5 2 [{"condition":"data.lit == 1","glyph":"*"},{"glyph":"o"}]
+!tile looks 6 2 [{"condition":"data.lit == 1","glyph":"*"},{"glyph":"o"}]
+!map scene list
+?! problem
+!map
+?? o *
+!map scene list
+?! glow
+!map scene list
+?? brightness
+!ent set_var golem power 5
+!map scene list
+?? glow color=gold
+!zone new gate
+!zone add gate 7 4
+!zone glyph gate X
+!zone set gate locked true
+!zone effect gate add bar tint color=red condition="data.locked and zone_map == 'main'"
+!map scene list
+?? tint
+!ent add rat Rat 5 4 5 1 team=red
+!ent kill rat
+!system set default corpse_visibility_condition "not corpse_has(corpse_id, 'hidden')"
+!as view blue
+!list
+?? Rat
+!as view
+!ent set_var rat hidden 1
+!as view blue
+!list
+?! Rat
+
+Expected: HARNESS-ALLOWS-ERRORS. The condition of a sprite effect reads `data` as a look's does:
+a unit's vars, a tile's or zone's data over its template's or
+definition's. A look's `data.lit == 1` takes a lit of 1.0 (it said they
+differ), and corpse_visibility_condition can name the corpse
+(`corpse_id`), so its vars and statuses decide.
+
+
+SCENARIO 1669 — Refusals that name the command meant
+----------------------------------------------------
+
+!match new ref1669 Help 8 8
+!match use ref1669
+!ent add a A 10 2 2 5
+!passive add a p on_turn_start target=hp "say('hi')"
+?? ❌ `target=` narrows a var or template hook to a path, and `on_turn_start` has none
+!passive add a p on_turn_start,on_var_written target=hp "say('hi')"
+?? Added
+!eval "passive_add('a', 'q', 'on_revive', '1', target='hp')"
+?? has none
+!tile def wall
+?? To define `wall`: `!tile def new wall`
+!tile def new wall
+!tile def glyph wall #
+?? `!tile def data <name> glyph <value>`
+!tile def data wall glyph "#"
+!zone def door
+?? To define `door`: `!zone def new door`
+!zone new z
+!zone set z glyph /
+?? That is plain data, which the map doesn't draw: `!zone glyph z ...` sets the look
+!zone set z power 3
+?! plain data
+!ent damage a 1d6
+?? `$(roll('1d6'))` rolls it.
+!eval "deal_damage('a', '2d4+1')"
+?? roll('2d4+1') rolls it.
+!eval "hurt('a', 3)"
+?? No function 'hurt' (neither built in nor a `!func`).
+!eval "fail('no')"
+?? 'fail' works in an action's own programs only.
+!eval "entity[a]"
+?? `var_get(X, 'hp', 0)`
+!ent set_var a gem {"power":3,"formulas":{"x":"source.power"}}
+!eval "eval_at(entity[a].gem, 'x')"
+?? a container inside it goes into the path
+!eval "eval_at('a', 'gem.x')"
+?? = `3`
+!ent set_var a actions.wait {"target":"none","body":"pass"}
+!action a list
+?? `!action list a` is the order there.
+!status def poison
+?? nothing counts its duration down; `!status duration_mode poison auto`
+!system set default status_default_duration_mode auto
+!status def venom
+?? its duration counts down by itself
+!map teamcolor clear green
+?? Team `green` has no colour set.
+!find foo
+?? `tag:<filter>`
+
+Expected: HARNESS-ALLOWS-ERRORS. Mistakes whose refusal used to say
+little: options that did nothing are refused, a word that is no
+subcommand is answered with the command that does it, dice text where a
+number goes names roll(), and a new status says what counts its duration
+down under this match's rules.
+
+
+SCENARIO 1670 — The four log kinds that are recorded only when listed
+---------------------------------------------------------------------
+
+!match new log1670 Annals 12 8
+!match use log1670
+!system set default event_log_events "death,part_destroyed,segment_severed,watcher_fired,winner_declared"
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2
+!part add ogre arm Arm 5 5
+!part segment ogre tail Tail 5 5
+!ent damage arm 5
+!watch add low "entity[ogre].hp < 20" "declare_winner('blue', 'ogre bleeding')" once
+!system set default segment_death_mode cascade
+!ent damage tail 5
+!ent hp ogre 10
+!log
+?? Arm (`arm`), part of `ogre`, was destroyed.
+?? Segment `tail` of `ogre` was severed (cascade).
+?? Watcher `low` fired.
+?? 🏆 blue won: ogre bleeding.
+?! ?>
+
+Expected: part_destroyed, segment_severed, watcher_fired and
+winner_declared are recorded once event_log_events names them (its help
+lists them), each with a line of its own; they printed as raw data
+before.
+
+
+SCENARIO 1671 — Reads a player and a paused host may use
+--------------------------------------------------------
+
+!match new rd1671 Reads 8 8
+!match use rd1671
+!ent add a A 10 2 2 5
+!table def loot "gold:3, gem:1"
+!macro set go "cue one\nsay hi"
+!as player eve
+!table show loot
+?? gem
+!passive hooks
+?? on_turn_start
+!table info loot
+?? gem
+!macro show go
+?? needs host approval
+!as owner
+!cancel all
+!system set default pause_affects_hosts true
+!match pause tea
+!damage step list
+?! held
+!macro step go status
+?! held
+!match templates
+?! held
+!status resist a burn
+?! held
+!macro show go
+?? cue one
+!ent hp a 3
+?? held
+!match resume drop
+!assert "entity[a].hp == 10"
+!template import sword {"kind":"partial","path":"equipped.w","data":{"dmg":5}}
+!template save a goblin
+?tab "!template spawn "
+?? candidates: goblin
+?tab "!template on_give "
+?? candidates: sword
+
+Expected: HARNESS-ALLOWS-ERRORS. `!table show` prints what `list` and
+`odds` already showed players, so it needs no approval; `show` and `info`
+stand for each other where a command has only one. A pause that holds
+hosts' commands lets every read through. Tab after `!template spawn` and
+`on_give` offers the kind of template each takes.
+
+
+SCENARIO 1672 — A wreck that loses a seat says where its rider stands
+---------------------------------------------------------------------
+
+!match new wr1672 Wreck 10 8
+!match use wr1672
+!system set default mount_on_vehicle_death keep
+!ent add car Car 10 3 3 5 footprint_w=2 footprint_h=2 slots={"drv":{"capacity":1,"region":"front"},"back":{"capacity":1}}
+!ent add ann Ann 20 1 1 4
+!ent add bob Bob 20 1 2 3
+!mount ann car drv
+!mount bob car back
+!ent kill car
+!ent unset_var car slots.back
+?? ⤵️ `bob`'s seat `back` on `car` is gone: it stands at
+!assert "mount_of('bob') == '' and mount_of('ann') == 'car'"
+!assert "not occupies('ann', entity[bob].x, entity[bob].y)"
+!ent revive car
+!mount list
+?? drv: `ann`
+
+Expected: Deleting a seat of a wreck puts its rider down beside it with
+the line a living vehicle's seat gives; it moved the rider without a
+word.

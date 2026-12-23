@@ -3447,3 +3447,45 @@ Found beside it:
   - **`!template take`** named a layer the caller may not read in its refusal.
   - **A stop in the middle of `!server wipe all`** lost the role capabilities,
     which outlive a wipe (`run_disk.py 1026 --seed 91`).
+
+## Pass 68 (what a formula field can read, what a refusal says, typed games)
+
+Three matrices, then games typed by hand (a dungeon, a tank platoon, a
+tower defense, a race, a zombie horde, a card game, Pathfinder-like
+rounds) with every reply read; every formula field that takes names
+(~50 places) tried with every name its neighbours read; every `*_format`
+rule filled with each placeholder its description documents; each
+`!system <library>` edit against the match command of the same words; ~250
+command forms and 26 formula functions no scenario types; a coverage run
+of the suite over the code of passes 66-67, its unreached parts driven by
+hand; `run_commands.py` 200 boards.
+
+  - **An action's expressions read less than its body** (1665-1666):
+    `source` was unknown to `target_condition`, `affects` and `cooldown`
+    (a weapon's range had to be written twice), `source_zone` to a zone
+    action's condition, `actor` and `action_path` to the body. One pair of
+    helpers binds them everywhere; messages and say_format fill
+    `{source.<path>}`.
+  - **Effects and looks** (1668): a sprite effect's condition couldn't read
+    `data`, which a look's can; a look's quick test said 1.0 isn't 1, where
+    the formula says it is; corpse_visibility_condition had no `corpse_id`.
+  - **Raw placeholders** (1667): a corpse's team line under a charm printed
+    `<?team_status?>`, a permanent status's `{duration}` `<?duration?>`.
+  - **Options that did nothing** (1669): `target=` / `scope=` on a passive
+    whose hooks have no path. `!zone set z glyph /` stores plain data; the
+    reply says so.
+  - **Refusals** (1669): "Function 'x' is not allowed" for one that doesn't
+    exist, `!tile def wall` answered with the whole usage, "expected integer
+    x and y" without the form, an action one step out of a zone's reach
+    called missing, `entity[X]` "must be followed by .path".
+  - **A new status said "the status_tick_formula rule ticks it"** under
+    rules where nothing did (1669).
+  - **Event log** (1670): four kinds that can be switched on had no format
+    and printed raw data; the rule's help didn't name them.
+  - **Reads** (1671): `!table show` and `!passive hooks` waited for approval
+    though `!table list` prints as much; a pause held `!damage step list`,
+    `!macro step <m> status`, `!status resist` and `!match templates`.
+  - **A wreck's rider moved without a word** when its seat was deleted
+    (1672).
+  - **A status's or zone's action formula that can't run** was stored without
+    the warning a unit's gets (1666).

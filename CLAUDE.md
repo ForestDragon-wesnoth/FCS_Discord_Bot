@@ -661,7 +661,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-67 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-68 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -2130,7 +2130,8 @@ hardcodes**.
   line names that hook. A target is one path taken as written, so one
   with a `*` is refused (`logic.watched_path_problem`; a clamp's path too;
   1663). Listed and removed once; target / scope apply to
-  its var hooks (`Passive.var_hooks`).
+  its var hooks (`Passive.var_hooks`), and an add giving either to hooks
+  that have no path is refused (`logic.check_path_hook`, 1669).
 - **Template hooks** (W22, user design, 1279-1281): `on_template_applied`
   / `on_template_removed` fire when a partial template's live marker lands
   on a unit or leaves it, one event per marker (`template_marker_list`),
@@ -2892,8 +2893,9 @@ hardcodes**.
   commands; `pause_affects_hosts` holds hosts' commands until `!match
   resume` runs them (`resume drop` discards); held commands are saved with
   the match (`paused.held`), so a restart keeps them; never an undo step;
-  `!dry` runs during a pause (637-638, 822). A held command records its
-  holder's admin / bot-owner flags (and capabilities, roles; the resume
+  `!dry` runs during a pause (637-638, 822), as does every read (`_HOST_READS`,
+  `_host_read_form` for a read form of a changing subcommand, 1671). A held
+  command records its holder's admin / bot-owner flags (and capabilities, roles; the resume
   reads the holder's current ones where the surface can, §3 "Role
   capabilities", G8) and runs at the resume as the holder
   (`_HolderCtx`, COMMAND_USER: handler checks and the log judge and name
@@ -3603,7 +3605,15 @@ hardcodes**.
   info` names it). A target its `target_condition` turns down is refused
   in the action's `target_condition_message` when it has one (filled as
   condition_message plus {target}, `action.target_condition_text`; a
-  reaction's pick and halves too, #10, 1317). `run_action` reads the
+  reaction's pick and halves too, #10, 1317). Every expression of an
+  action (condition, target_condition, affects, cooldown, list note) reads
+  the names its body does: `source`, `args`, `this_action`, `source_zone`
+  by attribute (`action.expression_bindings`), actor / action_name /
+  action_tags / action_path / vehicle / rider / slot
+  (`expression_extras`), so a gun's reach is `source.range`. Both refusal
+  messages and say_format fill `{source.<path>}` through the reader
+  (`source_field`; one the body used up prints as it was at the start) and
+  `{source_zone}` (1665-1666). `run_action` reads the
   checks in order on what the last kept: `_restriction_refusal`, then
   the target_condition (it was skipped once a list had dropped an
   immune unit), then taunt and fear (§7.4, `action.
@@ -4031,7 +4041,12 @@ hardcodes**.
   the hand-written `_CROSS_REFS` table, the command that does what the
   word suggests (`!ent teleport` → `!ent tp`); the stray refusal of a real
   subcommand carries the table's pointer too (`!status remove hero burn`
-  → `!ent status hero remove burn`).
+  → `!ent status hero remove burn`). A second word that is no subcommand
+  there (`!tile def wall`, `!tile def glyph wall #`) is answered the same
+  way, naming `new` or the data command (`_names_second_word`); a usage
+  that is one long form shows its closest alternatives (`_LONG_FORM`).
+  `show` and `info` stand for each other where a command has one of them
+  (1669, 1671).
 - **Forgiving forms** (#584, #598, user picks, 1373-1374): `!ent move` /
   `!ent push` take count and direction in either order (`logic.
   parse_move_words`: a count before a direction wins, a count ending the
@@ -4871,7 +4886,8 @@ hardcodes**.
   (`fire_entity_moved`), boarding something, or the wreck dragged from
   under it ends the link (on_dismounted). Either way a revive has it aboard
   again, seat actions and steering need a living vehicle, and nobody boards
-  a wreck. A corpse write that takes the seat (`_wreck_seats_gone`) or the
+  a wreck. A corpse write that takes the seat (`_wreck_seats_gone`, with the
+  living vehicle's line, 1672) or the
   corpse going for good (`corpses_gone`, given the records taken) puts it
   down on the ground there. The formulas is_mounted / mount_of / slot_of
   answer for a seated one (mount_of a corpse's id), `riders(<corpse>)` lists
@@ -5612,7 +5628,8 @@ and carried maps' handling; L71). Message and log conditionals nest
 - **Visibility conditions** (expressions; empty = visible; a broken one shows
   everything): `entity_visibility_condition` (`self`, `pov_team`),
   `tile_visibility_condition` (`tile_x` / `tile_y`), `zone_visibility_condition`
-  (`zone_name`), `corpse_visibility_condition` (`corpse_team`, no `self`).
+  (`zone_name`), `corpse_visibility_condition` (`corpse_id`, `corpse_team`,
+  no `self`).
   All through `Match._visibility_visible`; `entity_visible_to` etc. Your own
   team's units (root body's team) are always visible to you while
   `pov_own_team_visible` is on (`own_team_unit`).
@@ -5991,7 +6008,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   and an `overlays` var record's `effects` act on that overlay. The three
   look rules hold JSON text (`_check_effects_rule`). `_read_effects` reads
   each condition (expression; self = the unit, `pov_team`, tile_x / tile_y
-  / zone_name / corpse_id bound; failing = left out, named through
+  / zone_name / zone_map / corpse_id bound, `data` the thing's data as in
+  its `looks`, 1668; failing = left out, named through
   `EFFECT_PROBLEMS` under `!map scene list`; `EFFECT_READING` stops a
   condition reading effects from reading conditions again) and
   `settle_effects` orders them: highest priority first, ties as gathered,
@@ -6312,7 +6330,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   default), `entity_info_format` (`{statuses}`, §7.4),
   `corpse_line_format`, `body_part_entity_line_suffix`,
   `mount_entity_line_suffix`, `show_corpses_in_entity_list`; `{placeholder}`
-  templates over vars. Event log: `!log`, `event_log_*` rules, `log()`.
+  templates over vars. Event log: `!log`, `event_log_*` rules, `log()`;
+  part_destroyed, segment_severed, watcher_fired and winner_declared are
+  recorded only when `event_log_events` lists them (1670).
 - **Transfers and undo:** `!ent transfer` is one undo step per match: the
   source's command step and an `(arrival from <src>)` step on the
   destination; undoing either changes only its own match, and the

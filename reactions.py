@@ -415,6 +415,7 @@ def _eval_ctx(m: Any, ex: Dict[str, Any], uid: str, writable: bool,
         "affected": list(ex.get("affected") or []),
         "incoming": IncomingProxy(m, ex["seq"], writable=writable, uid=uid),
         "action_name": ex["name"],
+        "action_path": ex.get("path"),
         "action_tags": list(ex.get("tags") or []),
         "args": dict(ex.get("args") or {}),
     }
@@ -428,12 +429,13 @@ def _condition_bindings(m: Any, uid: str, act: Any,
     """`source` for a reaction's condition and auto_when: its container,
     read-only (an expression can't assign), as its halves bind it (Y7: a
     condition reading `source.<path>` failed on the attribute rule)."""
-    from action import make_source, ActionDataProxy
+    from action import make_source, ActionDataProxy, zone_of_action
     eff, _extra, ract = mount_routing(m, uid, act, via)
     e = m.entities.get(eff)
     if e is None:
         return {}
     return {"source": make_source(e, ract.container_path),
+            "source_zone": zone_of_action(act),
             "this_action": ActionDataProxy(m, act)}
 
 
@@ -1050,7 +1052,8 @@ def _check_cancel(m: Any, ex: Dict[str, Any], pick: Dict[str, Any]) -> None:
 
 
 def _target_valid(m: Any, act: Any, actor: str, tid: str,
-                  extra: Optional[Dict[str, Any]]) -> Optional[str]:
+                  extra: Optional[Dict[str, Any]],
+                  args: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Why target `tid` is no longer valid for the action, or None."""
     from action import _target_tag_lines, target_condition_ok
     e = m.entities.get(tid)
@@ -1067,7 +1070,7 @@ def _target_valid(m: Any, act: Any, actor: str, tid: str,
     lines = _target_tag_lines(act, actor, tid, m, False)
     if lines:
         return lines[0]
-    ok, err = target_condition_ok(act, actor, tid, m)
+    ok, err = target_condition_ok(act, actor, tid, m, args=args, extra=extra)
     if not ok:
         return (f"{_name(m, tid)} no longer meets `{act.name}`'s target "
                 f"condition" + (f" ({err})" if err and not
@@ -1076,7 +1079,8 @@ def _target_valid(m: Any, act: Any, actor: str, tid: str,
 
 
 def _affects(m: Any, act: Any, actor: str, target: Any,
-             args: Dict[str, Any]) -> List[str]:
+             args: Dict[str, Any],
+             extra: Optional[Dict[str, Any]] = None) -> List[str]:
     """The units the action directly affects: its `affects` expression,
     else its unit targets. VTTError when the expression fails."""
     from formula import FormulaEngine, EvalCtx
@@ -1084,7 +1088,7 @@ def _affects(m: Any, act: Any, actor: str, target: Any,
         out = unit_targets(act.target_type, target_to_json(
             act.target_type, target))
         return [u for u in out if u in m.entities]
-    from action import Coord, ArgsProxy
+    from action import Coord, expression_bindings, expression_extras
     # A location target reads as its cell, [x, y] (or [x, y, map]), which
     # the area functions take whole.
     if isinstance(target, Coord):
@@ -1095,15 +1099,16 @@ def _affects(m: Any, act: Any, actor: str, target: Any,
     try:
         val = FormulaEngine(m).eval_expression(
             act.affects, EvalCtx(this=m.current_entity_id(), target=actor,
-                                 extras={"actor": actor, "target": target,
-                                         "args": dict(args),
-                                         "action_name": act.name,
-                                         "action_tags": list(act.tags)}),
-            # `args.at` reads as in the action's programs (#5).
-            attr_bindings={"args": ArgsProxy(dict(args))})
+                                 extras={**expression_extras(
+                                             act, actor, extra, target),
+                                         "args": dict(args)}),
+            # `args.at` and `source.radius` read as in the action's
+            # programs (#5).
+            attr_bindings=expression_bindings(act, actor, m, args))
     except Exception as err:      # noqa: BLE001
-        raise VTTError(f"`{act.name}`'s `affects` "
-                       f"{_formula_error(err)}.")
+        why = "" if FORMULA_TEXT_HIDDEN.get() else \
+            ": " + str(err).rstrip(".")
+        raise VTTError(f"`{act.name}`'s `affects` formula failed{why}.")
     if val is None:
         return []
     if isinstance(val, str):
@@ -1130,7 +1135,7 @@ def _reread(m: Any, ex: Dict[str, Any], act: Any,
     for t in targets:
         if t in dropped:
             continue
-        why = _target_valid(m, act, actor, t, extra)
+        why = _target_valid(m, act, actor, t, extra, ex.get("args"))
         if why is not None:
             out.append(m.unit_tag(t) + f"⚠️ {_name(m, t)} drops out of "
                        f"`{ex['name']}`: {why.rstrip('.')}.")
@@ -1160,7 +1165,7 @@ def _reread(m: Any, ex: Dict[str, Any], act: Any,
     if act.affects:
         try:
             now = _affects(m, act, actor, target_from_json(
-                ttype, jcopy(ex.get("target"))), ex.get("args") or {})
+                ttype, jcopy(ex.get("target"))), ex.get("args") or {}, extra)
         except VTTError as err:
             out.append(f"⚠️ {err} The units it affected stay as they were.")
             now = list(ex.get("affected") or [])
@@ -1353,6 +1358,7 @@ async def _half(env: _Env, seq: int, n: int, half: str, pays: bool) -> str:
         "affected": list(ex.get("affected") or []),
         "incoming": IncomingProxy(m, seq, writable=writable, uid=uid),
         "action_name": ex["name"],
+        "action_path": ex.get("path"),
         "action_tags": list(ex.get("tags") or []),
     }
     if mextra:
@@ -2055,7 +2061,7 @@ def _new_exchange(m: Any, action: Any, *, actor_id: str, eff: str,
                        "value a var could store): the body won't see "
                      + ("it." if len(dropped) == 1 else "them."))
     try:
-        affected = _affects(m, action, eff, target, args)
+        affected = _affects(m, action, eff, target, args, extra_ctx)
     except VTTError as err:
         return None, str(err)
     m.reaction_seq += 1

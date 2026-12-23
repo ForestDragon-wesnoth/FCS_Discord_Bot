@@ -219,8 +219,10 @@ def place_order(steps: Dict[str, Dict[str, Any]], kind: str, side: str,
             raise VTTError(f"a step can't go before or after itself "
                            f"(`{ref}`).")
         if steps[ref].get("side") != side:
-            raise VTTError(f"`{ref}` is a {steps[ref].get('side')} step: a "
-                           f"step goes among the steps of its own side.")
+            other = str(steps[ref].get("side"))
+            raise VTTError(f"`{ref}` is {'an' if other[:1] in 'aeiou' else 'a'}"
+                           f" {other} step: a step goes among the steps of "
+                           f"its own side.")
         i = names.index(ref)
         if before is not None:
             lo = orders[i - 1] if i > 0 else orders[i] - 20
@@ -285,8 +287,11 @@ def build_components(m: Any, kind: str, damage: Any, pool: Any = None,
     elif isinstance(damage, dict):
         items = [damage]
     else:
+        from formula import is_dice_text
         raise VTTError(f"the {kind} is a number or a list of components "
-                       f"({{amount, pool, tags}}), got {damage!r}.")
+                       f"({{amount, pool, tags}}), got {damage!r}."
+                       + (f" roll({damage!r}) rolls it."
+                          if is_dice_text(damage) else ""))
     out: List[Dict[str, Any]] = []
     for it in items:
         if isinstance(it, (int, float)) and not isinstance(it, bool):

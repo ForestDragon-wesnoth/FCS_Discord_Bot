@@ -1656,8 +1656,10 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
         if differs:
             notes.append("⚠️ The match already has its own "
                          + definitions_text(differs)
-                         + ", which differ from the prefab's; the match's "
-                           "are kept.")
+                         + (", which differs from the prefab's; the match's "
+                            "is kept." if len(differs) == 1 else
+                            ", which differ from the prefab's; the match's "
+                            "are kept."))
         # Arrival hooks (#557): the stamped units' once all of them and the
         # zones stand, before prefab_stamped; the stamped zones' on the
         # units already there.

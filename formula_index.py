@@ -353,12 +353,12 @@ _EFFECT_KEYS = (SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, "effects",
 _ACTION_KEYS = (
     ("body", "exec", True, ""), ("prepare", "exec", True, " prepare"),
     ("cost", "exec", True, " cost"),
-    ("affects", "eval", False, " affects"),
-    ("target_condition", "eval", False, " target_condition"),
+    ("affects", "eval", True, " affects"),
+    ("target_condition", "eval", True, " target_condition"),
     ("condition", "eval", True, " condition"),
     ("before", "exec", True, " before"), ("after", "exec", True, " after"),
     ("auto_when", "eval", True, " auto_when"),
-    ("cooldown", "eval", False, " cooldown"),
+    ("cooldown", "eval", True, " cooldown"),
     ("list_note", "eval", True, " list_note"))
 
 
@@ -567,7 +567,8 @@ def walk_data(owner: str, node: Any, path: Tuple[str, ...] = (), *,
                     where = f"{dotted}.{rk}" if rk else dotted
                     rp = p + ((rk,) if rk else ()) + ("condition",)
                     yield Slot(f"{owner} effect `{where}` condition", cond,
-                               "eval", write=_w(setter, rp))
+                               "eval", frozenset({"data"}), "attr",
+                               write=_w(setter, rp))
             continue
         if ks == "slots" and isinstance(v, dict) and len(path) == 0:
             for sn, sd in v.items():

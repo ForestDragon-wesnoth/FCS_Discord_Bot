@@ -689,7 +689,12 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return sorted(getattr(mgr, "prefabs", {}) or {})
     if slot == "name":
         if root == "template":
-            return _readable_template_names(mgr, ctx)
+            # Only the kind the subcommand takes.
+            kind = {"spawn": "entity", "on_spawn": "entity",
+                    "path": "partial", "on_give": "partial"}.get(sub or "")
+            return [n for n in _readable_template_names(mgr, ctx)
+                    if kind is None or (kind == "partial") == (
+                        mgr.templates[n].get("kind") == "partial")]
         if root == "system" and sub in _SYSTEM_LIBS:
             # A library entry: the system's (inherited ones too), plus the
             # channel's match's for `promote`.

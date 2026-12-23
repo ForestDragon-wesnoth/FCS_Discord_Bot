@@ -1152,6 +1152,16 @@ class _DiceGroup:
         return {v: 1 for v in faces if not self.rerolled(v)}
 
 
+def is_dice_text(spec: Any) -> bool:
+    """Whether `spec` is a dice expression with at least one die (`1d6+2`)."""
+    if not isinstance(spec, str) or "d" not in spec.lower():
+        return False
+    try:
+        return any(isinstance(t, _DiceGroup) for t in _parse_dice(spec, ""))
+    except (VTTError, FormulaError, ValueError):
+        return False
+
+
 def _parse_dice(spec: Any, where: str) -> list:
     """The terms of a dice expression: each an int (a flat modifier) or a
     _DiceGroup."""
@@ -6080,6 +6090,9 @@ def _is_python_dunder(name: str) -> bool:
 # cmd/fail plus the mid-body choice prompts. choose(prompt, list) returns
 # the chosen element; choose_number(prompt, lo, hi) returns the chosen int.
 # Both are supplied as action_bindings by the runner (action-mode only).
+# How the validator words a call to a function that isn't there; a store that
+# may come before its `!func` turns it into a ⚠️.
+UNKNOWN_FUNC_RE = re.compile(r"No function '(\w+)' \(")
 _ACTION_BUILTINS = frozenset({"cmd", "fail", "choose", "choose_number",
                               # Reactions (#36): a unit's copy of the
                               # incoming action's locals, and a before
@@ -6401,6 +6414,11 @@ def _check_binding_name(name: str, what: str) -> None:
                            f"it as {LOWERCASE_CONSTANTS[name]}.")
 
 
+_BARE_ENTITY_TEXT = (
+    "entity[X] needs the var after it: `entity[X].hp`. With a default for a "
+    "unit that lacks it: `var_get(X, 'hp', 0)`; the unit itself is `X`.")
+
+
 class _EntityAccessTransformer(ast.NodeTransformer):
     """Rewrites entity[X].path reads/writes into __read/__write helper calls.
 
@@ -6608,7 +6626,7 @@ class _EntityAccessTransformer(ast.NodeTransformer):
             raise FormulaError("Attribute access is only allowed on entity[X].path.")
         who_arg, parts = flat
         if not parts:
-            raise FormulaError("entity[X] must be followed by .path.")
+            raise FormulaError(_BARE_ENTITY_TEXT)
         return ast.copy_location(
             ast.Call(
                 func=ast.Name(id="__read", ctx=ast.Load()),
@@ -6674,7 +6692,7 @@ class _EntityAccessTransformer(ast.NodeTransformer):
             raise FormulaError("Assignment target must be entity[X].path.")
         who_arg, parts = flat
         if not parts:
-            raise FormulaError("entity[X] must be followed by .path.")
+            raise FormulaError(_BARE_ENTITY_TEXT)
         call = ast.Call(
             func=ast.Name(id="__write", ctx=ast.Load()),
             args=[who_arg,
@@ -6688,7 +6706,7 @@ class _EntityAccessTransformer(ast.NodeTransformer):
         # A bare entity[X] without .attribute (the sugar pass made every
         # other subscript an __index read).
         if isinstance(node.value, ast.Name) and node.value.id == "entity":
-            raise FormulaError("entity[X] must be followed by .path.")
+            raise FormulaError(_BARE_ENTITY_TEXT)
         raise FormulaError("Subscripting is not allowed (only entity[X].path).")
 
     def visit_Lambda(self, node: ast.Lambda) -> ast.AST:
@@ -6896,13 +6914,13 @@ def _validate_tree(
                 pool = (set(_ALLOWED_FUNCS) | set(_MATCH_FUNC_NAMES)
                         | set(known_funcs) | set(extra_calls))
                 hits = _difflib.get_close_matches(fname, list(pool), n=3, cutoff=0.6)
-                if hits:
-                    suggestions = ", ".join(f"'{h}'" for h in hits)
+                if fname in _ACTION_BUILTINS:
                     raise FormulaError(
-                        f"Function '{fname}' is not allowed. "
-                        f"Did you mean: {suggestions}?"
-                    )
-                raise FormulaError(f"Function '{fname}' is not allowed.")
+                        f"'{fname}' works in an action's own programs only.")
+                raise FormulaError(
+                    f"No function '{fname}' (neither built in nor a `!func`)."
+                    + (" Did you mean: " + ", ".join(
+                        f"'{h}'" for h in hits) + "?" if hits else ""))
 
     def _walk(node: ast.AST, scope_params: "frozenset[str]",
               in_loop: bool = False) -> None:
@@ -13381,7 +13399,8 @@ class FormulaEngine:
                          extra_turns: Any, condition: Any = "",
                          joiners: Any = None,
                          group_turns: Any = None) -> Any:
-            from logic import Passive, VTTError as _VE, watched_path_problem
+            from logic import (Passive, VTTError as _VE, check_path_hook,
+                               watched_path_problem)
             if not isinstance(pid, str) or not pid.strip():
                 raise FormulaError(f"{fname}: the passive id is a text.")
             if not isinstance(when, str) or not isinstance(formula, str):
@@ -13422,6 +13441,11 @@ class FormulaEngine:
             bad = watched_path_problem(target)
             if bad:
                 raise FormulaError(f"{fname}: target={bad}")
+            if target not in (None, ""):
+                try:
+                    check_path_hook(when, "target")
+                except _VE as ex:
+                    raise FormulaError(f"{fname}: {ex}")
             try:
                 return Passive(id=pid, when=when.lower(), formula=formula,
                                target="" if target is None else str(target),
@@ -16820,6 +16844,11 @@ class FormulaEngine:
                         "(eval_at(source, 'to_hit')); it holds no "
                         "containers.")
                 return under(src), src, None, _act.source_label(src), name
+            if isinstance(owner, dict):
+                raise FormulaError(
+                    "eval_at: the owner is a unit, a store or `source` "
+                    "itself; a container inside it goes into the path: "
+                    "eval_at(source, 'gem.power').")
             ref = parse_store_ref(owner)
             if ref is not None:
                 token, end = _var_end(owner, "eval_at")

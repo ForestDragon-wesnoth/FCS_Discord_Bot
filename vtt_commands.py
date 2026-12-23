@@ -6,7 +6,7 @@ from logic import STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_sha
 from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    TEAM_LABEL_FIELD, TEAM_LABEL_MAX, TEAM_WRITE_FIELD,
                    TEAM_WRITE_MODES, STATUS_DEATH_FIELD, STATUS_DEATH_MODES,
-                   HOME_TEAM_KEY)
+                   HOME_TEAM_KEY, team_text)
 from logic import held_arrivals as logic_held_arrivals, ID_RE
 from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
 from logic import _rel_get, _rel_set, _rel_del, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
@@ -35,7 +35,7 @@ from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY
                    folder_within)
 from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
 from logic import var_schema_path_problem, parse_var_schema, checked_var_schema, var_schema_text, schema_check, SchemaSet, schema_problem_text
-from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, DEFAULT_VAR_RULES, fill_default_vars, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
+from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, check_path_hook, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, DEFAULT_VAR_RULES, fill_default_vars, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
@@ -47,7 +47,7 @@ from logic import reserved_var_path_error, file_refs, _check_template_passives_c
 from logic import cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
-from formula import code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL
+from formula import UNKNOWN_FUNC_RE, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL
 
 import os
 import difflib
@@ -283,12 +283,12 @@ READ_ONLY_SUBCOMMANDS: Dict[str, frozenset] = {
     "alias":      frozenset({"list", "info"}),
     "corpse":     frozenset({"list", "info", "get"}),
     "clamp":      frozenset({"list"}),
-    "defpassive": frozenset({"list"}),
+    "defpassive": frozenset({"list", "hooks"}),
     "defvar":     frozenset({"list", "map", "match"}),
     "ent":        frozenset({"info", "get", "focus"}),
     "func":       frozenset({"list", "info"}),
     "gclamp":     frozenset({"list"}),
-    "gpassive":   frozenset({"list", "info"}),
+    "gpassive":   frozenset({"list", "info", "hooks"}),
     "history":    frozenset({"list", "diff"}),
     "macro":      frozenset({"list"}),
     # `list` (like a bare `!match`) names this server's matches only.
@@ -298,7 +298,7 @@ READ_ONLY_SUBCOMMANDS: Dict[str, frozenset] = {
     # `info` is NOT here: it prints the part's full var JSON — what `!ent
     # dump` is host-gated to hide.
     "part":       frozenset({"list"}),
-    "passive":    frozenset({"list", "info"}),
+    "passive":    frozenset({"list", "info", "hooks"}),
     # The prefab library is readable by anyone, as the templates are; save /
     # import / rename / delete check the saver, stamp changes the match.
     "prefab":     frozenset({"list", "show", "trash", "folders"}),
@@ -311,7 +311,8 @@ READ_ONLY_SUBCOMMANDS: Dict[str, frozenset] = {
     # `!table roll <name>` only rolls a stored table (advances the RNG, no
     # board mutation), so players may roll a GM-defined table. def/remove stay
     # host-gated.
-    "table":      frozenset({"list", "roll", "odds"}),
+    # `list` and `odds` show every entry, so `show` hides nothing.
+    "table":      frozenset({"list", "roll", "odds", "show"}),
     # Named selectors (#151): reading the library is open.
     "selector":   frozenset({"list", "show"}),
     # The server's template library is readable by anyone; save / import /
@@ -2278,7 +2279,10 @@ def _facing_look_set(target: Dict[str, Any], kind: str, value: str,
     if facing is None:
         if value in _FACING_CLEAR:
             target.pop(kind, None)
-            return f"cleared its {kind}"
+            left = target.get(kind + "s")
+            return f"cleared its {kind}" + (
+                " (its own for facing " + ", ".join(left) + " stays)"
+                if isinstance(left, dict) and left else "")
         if kind == "glyph":
             _check_glyph_value(value)
         target[kind] = value
@@ -2412,7 +2416,7 @@ def _system_formula_warning(mgr: MatchManager, system: Any, src: str,
     except FormulaError as ex:
         msg = str(ex)
         # The validator may add a "Did you mean" suggestion after the dot.
-        unknown = re.match(r"Function '(\w+)' is not allowed\.", msg)
+        unknown = UNKNOWN_FUNC_RE.match(msg)
         if unknown:
             where = ("this system or its matches" if with_matches
                      else "this system")
@@ -2739,6 +2743,8 @@ def _settles_nothing(name: str, args: List[str]) -> bool:
             and root in ("undo", "history"):
         return True
     if sub is None and root in READ_ONLY_BARE_ROOTS:
+        return True
+    if _host_read_form(root, args):
         return True
     return sub is not None and (
         sub in READ_ONLY_SUBCOMMANDS.get(root, ())
@@ -3499,7 +3505,7 @@ def edit_held_passives(words: List[str], bundle: Any, what: str,
     if len(words) < 4:
         raise VTTError(f"Usage: `{usage}`.")
     pid, when = words[1], ",".join(passive_hooks(words[2].lower()))
-    target, scope, prio, xturns, joiners, gturns, cond, rest = _passive_opts(words[3:])
+    target, scope, prio, xturns, joiners, gturns, cond, rest = _passive_opts(words[3:], words[2])
     formula = normalize_body_source(" ".join(rest).strip())
     if not formula:
         raise VTTError("Passive formula cannot be empty.")
@@ -3668,7 +3674,22 @@ def _zone_action_edit(holder: Dict[str, Any], words: List[str], what: str,
         raise VTTError(str(ex))
     acts[aname] = rec
     holder["actions"] = acts
-    return f"{what} action `{aname}`.{field} set." + note(aname, rec)
+    return (f"{what} action `{aname}`.{field} set."
+            + _action_field_note(field, value) + note(aname, rec))
+
+
+def _action_field_note(field: str, value: Any) -> str:
+    """` ⚠️ its condition can't run: ...` for a formula field of a status's
+    or zone's action that doesn't compile, as a unit's action gets
+    (data_write_warnings), else ""."""
+    from formula_index import ACTION_FIELD_MODES, stored_problem
+    if field not in ACTION_FIELD_MODES:
+        return ""
+    why = stored_problem(value, *ACTION_FIELD_MODES[field])
+    if not why:
+        return ""
+    why = why.replace("wouldn't compile: ", "", 1)
+    return f" ⚠️ its {field} can't run: {why}."
 
 
 def _status_action_note(aname: str, rec: Any, sname: str = "x") -> str:
@@ -3841,7 +3862,7 @@ def _usage_args(name: str, args: List[str], mgr: Any, ctx: Any) -> List[str]:
 
 # #597: a word typed under one command that another command does, named
 # in the refusal of the unknown subcommand ((root, word) -> the pointer).
-_CROSS_REFS: Dict[Tuple[str, str], str] = {
+_CROSS_REFS: Dict[Tuple[str, ...], str] = {
     ("status", "remove"): ("to take a status off a unit: `!ent status <id> "
                            "remove <name>`, or `!status dispel <eid> "
                            "<token>`"),
@@ -3864,6 +3885,12 @@ _CROSS_REFS: Dict[Tuple[str, str], str] = {
     ("map", "add"): "to add a map: `!map new <name> <w> <h>`",
     ("match", "create"): ("to make a match: `!match new <id> <name> <w> "
                           "<h>`"),
+    **{("tile", "def", k): (f"to set a template's {k}: `!tile def data "
+                            f"<name> {k} <value>`")
+       for k in ("glyph", "color", "sprite", "legend", "block", "opaque")},
+    **{("zone", "def", k): (f"to set a definition's {k}: `!zone def data "
+                            f"<name> {k} <value>`")
+       for k in ("block", "opaque")},
 }
 
 
@@ -3938,11 +3965,21 @@ def _reordered(tail: str, words: List[str]) -> Optional[List[str]]:
     return out
 
 
+_LONG_FORM = 180
+
+
 def _forms_text(name: str, tails: List[str], words: List[str],
                 total: int, path: str) -> str:
     """The closest forms as the refusals show them, and a pointer to the
     full help when more exist."""
     best = _rank_forms(tails, words)
+    if sum(len(t) for t in best) > _LONG_FORM:
+        # One form holding a dozen (`!system status <list ... | info ... |
+        # ...>` ran to forty lines): its alternatives, ranked in turn.
+        single = [f for t in best for f in _expanded_forms(t)]
+        if len(single) > len(best):
+            best = _rank_forms(single, words)
+            total = max(total, len(single))
     shown = " | ".join(f"!{name} {t}".strip() for t in best)
     more = (f" (the closest of {total} forms; `!help {path}` lists all)"
             if total > len(best) else "")
@@ -4042,6 +4079,28 @@ def _canonical_sub(name: str, args: List[str]) -> List[str]:
     return args
 
 
+# The look fields a zone keeps beside its data, by their command.
+_ZONE_LOOK_SUBS = {"glyph": "glyph", "glyphs": "glyph", "sprite": "sprite",
+                   "sprites": "sprite", "color": "color",
+                   "ascii_color": "color", "sprite_layer": "layer",
+                   "draw": "draw", "sprite_variants": "variants",
+                   "legend": "legend", "looks": "looks"}
+
+
+def _zone_look_note(path: str, name: str, prefix: str) -> str:
+    """The line after a zone's (or definition's) data write at a key that is
+    a look field elsewhere: a tile keeps `glyph` in its data, a zone beside
+    it, so `!zone set door glyph /` changed nothing on the map."""
+    key = str(path).split(".")[0]
+    sub = _ZONE_LOOK_SUBS.get(key)
+    if sub is None:
+        return ""
+    return (f"\nℹ️ That is plain data, which the map doesn't draw: "
+            f"`{prefix.format(sub=sub)} {name} ...` sets the look, "
+            f"`{prefix.format(sub='looks')} {name} ...` one that follows the "
+            f"data.")
+
+
 def _unknown_sub_text(reg: "CommandRegistry", path: List[str],
                       token: str) -> str:
     """#597: the short refusal of a word that is no subcommand of `path`:
@@ -4087,11 +4146,34 @@ def _unknown_sub_text(reg: "CommandRegistry", path: List[str],
             if form not in shown:
                 shown.append(form)
         lines.append("Closest: " + ", ".join(f"`{f}`" for f in shown) + ".")
-    xref = _CROSS_REFS.get((root, t.lower())) if len(path) == 1 else None
+    xref = _CROSS_REFS.get((*path, t.lower()))
+    if not xref and path in (["tile", "def"], ["zone", "def"]) \
+            and ID_RE.fullmatch(t):
+        # `!zone def door`, as `!status def door` defines a status.
+        xref = f"to define `{t}`: `!{where} new {t}`"
     if xref:
         lines.append(f"💡 {xref[0].upper()}{xref[1:]}.")
     lines.append(f"`!help {where}` lists all.")
     return Refusal("\n".join(lines))
+
+
+def _names_second_word(tails: List[str], word: str) -> bool:
+    """Whether some usage form takes `word` as its second word: False only
+    when every form has a fixed word there (`def new <name>`, `def
+    <glyph|color> <name>`) and none is this one."""
+    w = word.lower()
+    for t in tails:
+        toks = _usage_tokens(t)
+        if len(toks) < 2:
+            return True
+        tok = toks[1].lower()
+        if tok[0] in "[<":
+            if not re.fullmatch(r"<\w+(\|\w+)+>", tok) \
+                    or w in tok[1:-1].split("|"):
+                return True
+        elif w in tok.split("|"):
+            return True
+    return False
 
 
 def _stray_words_error(registry: "CommandRegistry", name: str,
@@ -4131,6 +4213,14 @@ def _stray_check(registry: "CommandRegistry", name: str,
     if reach >= len(words):
         return _unknown_option(name, tails, words, args, from_root), None
     extra = words[reach:]
+    if not from_root and reach <= 2 and len(words) > 1 \
+            and not _names_second_word(tails, words[1]) \
+            and not any(_reordered(t, words)
+                        for t in _rank_forms(tails, words)):
+        # `!tile def glyph wall #`: the second word is no subcommand there,
+        # which "unexpected `wall #`" didn't say.
+        return _unknown_sub_text(registry, [name, args[0].lower()],
+                                 words[1]), None
     if words and any(_leading_word(t) == words[0].lower() for t in tails):
         tails = [t for t in tails if _leading_word(t) == words[0].lower()]
     elif from_root:
@@ -4541,7 +4631,9 @@ _HOST_READS: Dict[str, Optional[frozenset]] = {
     "assert": None, "pending": None,
     "ent": frozenset({"dump", "diff", "why"}),
     "clamp": frozenset({"why"}),
-    "status": frozenset({"view", "why"}),
+    "status": frozenset({"view", "why", "resist"}),
+    "macro": frozenset({"show"}),
+    "part": frozenset({"info"}),
     "template": frozenset({"refs"}),
     "match": frozenset({"list", "info", "channels", "hosts", "outcome",
                         "journal", "links"}),
@@ -4553,6 +4645,19 @@ _HOST_READS: Dict[str, Optional[frozenset]] = {
     "damage": frozenset({"explain", "last"}),
     "healing": frozenset({"explain", "last"}),
 }
+
+
+def _host_read_form(name: str, args: List[str]) -> bool:
+    """A read form of a subcommand that also has changing ones (`!damage
+    step list`, `!macro step m status`, a bare `!match templates`)."""
+    root = name.lower()
+    words = [str(a).lower() for a in args]
+    if root in ("damage", "healing"):
+        return len(words) >= 2 and words[0] == "step" \
+            and words[1] in ("list", "info")
+    if root == "macro":
+        return len(words) == 3 and words[0] == "step" and words[2] == "status"
+    return root == "match" and words == ["templates"]
 
 
 def _pause_control(name: str, args: List[str]) -> bool:
@@ -4577,6 +4682,8 @@ def _pause_control(name: str, args: List[str]) -> bool:
         return True
     if root in ("undo", "history") and any(
             str(a).lower() == "preview" for a in args):
+        return True
+    if _host_read_form(root, args):
         return True
     if root in _HOST_READS:
         subs = _HOST_READS[root]
@@ -4765,12 +4872,19 @@ def _statuses_text(m: Optional[Match], status: Dict[str, Any]) -> str:
         ctx["name"] = name
         ctx.setdefault("turns_word", "turn" if ctx.get("duration") == 1
                        else "turns")
+        # The placeholders the format documents read empty when the status
+        # has nothing there (`{duration}` of a permanent one printed
+        # `<?duration?>`).
+        for key in ("duration", "stacked", "layers", "suppressed"):
+            if ctx.get(key) is None:
+                ctx.pop(key, None)
+                ctx.setdefault(key, "")
         # {stacked}: the level when above 1 (the default format shows no
         # "level 1" on a status that has a level of 1).
         lvl = ctx.get("level")
         if (isinstance(lvl, (int, float)) and not isinstance(lvl, bool)
                 and lvl > 1):
-            ctx.setdefault("stacked", lvl)
+            ctx["stacked"] = ctx["stacked"] or lvl
         ctx.pop(STATUS_LAYERS_KEY, None)
         ctx.pop(STATUS_SUM_LAYERS_KEY, None)
         if ctx.pop(STATUS_SUPPRESSED_KEY, None):
@@ -4899,19 +5013,8 @@ def _entity_template_context(e: Entity,
         if top is None or top[0] in status:
             ctx["home_team"] = home or ""
         if top is not None and top[0] in status:
-            inst = e.status.get(top[0])
-            label = m0.status_field(inst, top[0], TEAM_LABEL_FIELD)
-            du = inst.get("duration") if isinstance(inst, dict) else None
-            if isinstance(du, bool) or not isinstance(du, (int, float)):
-                du = None
-            ctx["team_status"] = _render_template(
-                str(m0.rules.get("team_status_line_format", "") or "{team}"),
-                {"team": ctx["team"], "home_team": home or "",
-                 "returns_to": f"team {home}" if home else "no team",
-                 "label": str(label) if label not in (None, "") else top[0],
-                 "status": top[0],
-                 "duration_text": ("" if du is None else
-                                   f" for {du} turn{'' if du == 1 else 's'}")})
+            ctx["team_status"] = _team_status_text(
+                m0, top[0], e.status.get(top[0]), ctx["team"], home)
     # A destroyed body part says so (#587): `{state}` and the
     # `{?destroyed?}...{/?}` conditional; a GM var of either name wins.
     destroyed = bool(e.is_part and e.vars.get("__part_destroyed"))
@@ -5439,6 +5542,9 @@ def _description_statuses(m: Match, status: Dict[str, Any]) -> List[str]:
                                sctx)
         sctx = _hide_formula_fields(sctx)
         sctx["name"] = name
+        for key in ("duration", "description"):
+            if sctx.get(key) is None:
+                sctx[key] = ""
         # "1 turn left", "3 turns left" (L57); a GM field of the name wins.
         if "turns_word" not in sctx:
             sctx["turns_word"] = ("turn" if sctx.get("duration") == 1
@@ -5575,6 +5681,24 @@ def _entity_description(e: Entity, pov_team: Optional[str] = None) -> str:
     return "\n".join(out) if out else f"`{e.id}`"
 
 
+def _team_status_text(m: Match, name: str, inst: Any, team: Any,
+                      home: Optional[str]) -> str:
+    """The team line while status `name` decides a unit's (or lies on a
+    corpse's) team, team_status_line_format filled (#344)."""
+    label = m.status_field(inst, name, TEAM_LABEL_FIELD)
+    du = inst.get("duration") if isinstance(inst, dict) else None
+    if isinstance(du, bool) or not isinstance(du, (int, float)):
+        du = None
+    return _render_template(
+        str(m.rules.get("team_status_line_format", "") or "{team}"),
+        {"team": team, "home_team": home or "",
+         "returns_to": f"team {home}" if home else "no team",
+         "label": str(label) if label not in (None, "") else name,
+         "status": name,
+         "duration_text": ("" if du is None else
+                           f" for {du} turn{'' if du == 1 else 's'}")})
+
+
 def _corpse_template_context(
     m: Match, x: int, y: int, eid: str, corpse: Dict[str, Any],
 ) -> Dict[str, Any]:
@@ -5623,6 +5747,18 @@ def _corpse_template_context(
         "passives_csv": ", ".join(sorted(passives.keys())) if passives else "",
         "died_round": corpse.get("died_round", "?"),
     }
+    # #344, as a living unit's: a corpse that died under a team status
+    # names the team it goes back to.
+    ctx["home_team"] = ctx["team_status"] = ctx["team"]
+    if not ent.get("part_of") and isinstance(ent.get("status"), dict):
+        top = m.deciding_team_status_in(ent["status"])
+        home = team_text(raw_vars.get(HOME_TEAM_KEY, raw_vars.get(
+            str(m.rules.get("team_var", "team"))))) or ""
+        if top is None or top[0] in status:
+            ctx["home_team"] = home
+        if top is not None and top[0] in status:
+            ctx["team_status"] = _team_status_text(
+                m, top[0], ent["status"].get(top[0]), ctx["team"], home)
     _sn, size_t, size_n = m.size_names()
     ctx["size"] = ent_vars.get(size_n, "") if m.sizes_on() else ""
     ctx["size_class"] = ent_vars.get(size_t, "") if m.sizes_on() else ""
@@ -5655,6 +5791,8 @@ def _corpse_template_context(
                            ("size", size_n), ("size_class", size_t)):
             if hidden(str(var)):
                 ctx[alias] = text
+                if alias == "team":
+                    ctx["team_status"] = ctx["home_team"] = text
     return ctx
 
 
@@ -6326,12 +6464,15 @@ def _parse_scalar(token: str, field: str = ""):
 # strong enough to justify another escape API.
 
 
-def _passive_opts(tokens: List[str]):
+def _passive_opts(tokens: List[str], when: str = ""):
     """The leading `target=` / `scope=` / `priority=` / `extra_turns=`
     options of a passive add, then the formula's words: (target, scope,
     priority, extra_turns, words). An option-shaped word that is the last
     one is the formula (`x=1`), and a mistyped option is refused, since it
-    would otherwise start the formula and fail as a bare "Syntax error"."""
+    would otherwise start the formula and fail as a bare "Syntax error".
+    `when`: the hooks typed; target= / scope= are refused on a passive none
+    of whose hooks has a path to filter (they did nothing there)."""
+    typed: List[str] = []
     opts: Dict[str, Any] = {"target": "", "scope": "deep", "priority": 0,
                             "extra_turns": None, "joiners": None, "group_turns": None,
                             "condition": ""}
@@ -6339,6 +6480,7 @@ def _passive_opts(tokens: List[str]):
 
     def take(word: str) -> None:
         key, _, val = word.partition("=")
+        typed.append(key)
         if key == "condition":
             # #461: an expression read before the formula (quoted when it
             # holds spaces).
@@ -6373,6 +6515,9 @@ def _passive_opts(tokens: List[str]):
             r"condition)=",
             rest[-1]):
         take(rest.pop())
+    idle = [k for k in ("target", "scope") if k in typed]
+    if idle:
+        check_path_hook(when, idle[0])
     return (opts["target"], opts["scope"], opts["priority"],
             opts["extra_turns"], opts["joiners"], opts["group_turns"],
             opts["condition"], rest)
@@ -17169,7 +17314,7 @@ def _system_lint(mgr: MatchManager, s: Any) -> str:
         err = _lint_one(src, mode, known, params, action_mode)
         if err is None:
             return
-        unknown = re.match(r"Function '(\w+)' is not allowed\.", err)
+        unknown = UNKNOWN_FUNC_RE.match(err)
         if soft and unknown:
             warn.append(f"⚠️ {where}: calls `{unknown.group(1)}`, which "
                         f"isn't in the system's functions (a match may "
@@ -17951,8 +18096,7 @@ async def _system_watch(ctx: ReplyContext, args: List[str],
                 validate_formula(src, mode="eval", known_funcs=frozenset(
                     mgr.system_library(s, "formula_functions")))
             except FormulaError as ex:
-                if not re.match(r"Function '(\w+)' is not allowed\.",
-                                str(ex)):
+                if not UNKNOWN_FUNC_RE.match(str(ex)):
                     raise VTTError(
                         "A watcher condition is an expression (true or "
                         f"false): {ex}")
@@ -25502,7 +25646,8 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if op == "clear":
             if len(args) < 3:
                 return await refuse(ctx, "❌ Usage: `!map teamcolor clear <team>`.")
-            m.team_colors.pop(args[2], None)
+            if m.team_colors.pop(args[2], None) is None:
+                return await ctx.send(f"Team `{args[2]}` has no colour set.")
             return await ctx.send(f"Cleared team color for `{args[2]}`.")
         # set: !map teamcolor <team> <color> [ascii=<name>]
         targs, ascii_c = _ascii_option(args, 3)
@@ -26378,10 +26523,12 @@ def _parse_find_predicate(token: str) -> Tuple[str, str, Optional[str]]:
     raise VTTError(
         f"Unrecognized find predicate `{token}`. Expected `key=value`, "
         f"`key<value`, `status:NAME`, `group:NAME`, `action:NAME`, "
-        f"`map:NAME`, `size:<category>[+|-]`, `near:<eid>:<radius>`, "
+        f"`tag:<filter>`, `map:NAME`, `size:<category>[+|-]`, "
+        f"`near:<eid>:<radius>`, "
         f"`within:<x>:<y>:<radius>`, `chain:<eid>:<count>[:<max_jump>]`, "
         f"`zone:NAME`, `part_of:<eid>`, `riding:<eid>[:<slot>]`, "
-        f"`sees:<eid>` or `where:\"<formula>\"`."
+        f"`sees:<eid>`, `@NAME` (a named selector) or "
+        f"`where:\"<formula>\"`."
     )
 
 
@@ -30372,7 +30519,7 @@ async def passive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # the formula. Named args may appear in any order but must all
         # come before any formula content so simple cases stay terse
         # (`!pas add ... <formula>` without typing target=/scope=).
-        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[4:])
+        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[4:], when)
         # Translate `\n`/`\t` so a multi-line body typed at the CLI
         # (where shlex preserves literal backslash-n) compiles. See
         # formula.normalize_body_source.
@@ -30763,7 +30910,7 @@ async def gpassive_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         pid = args[1]
         when = args[2].lower()
 
-        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[3:])
+        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[3:], when)
         # Same `\n`/`\t` normalization as entity-scoped !passive add.
         formula = normalize_body_source(" ".join(formula_parts).strip())
 
@@ -31490,7 +31637,7 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
             return
         pid = args[1]
         when = args[2].lower()
-        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[3:])
+        target_val, scope_val, prio, xturns, joiners, gturns, cond, formula_parts = _passive_opts(args[3:], when)
         formula = normalize_body_source(" ".join(formula_parts).strip())
         if not formula:
             raise VTTError("Passive formula cannot be empty.")
@@ -32432,16 +32579,23 @@ registry.annotate_sub(
 # (on_enter / on_exit / on_stop) and tile-attached passives are coming
 # in follow-up PRs — this one ships the storage primitive plus the
 # formula-side tile_get / tile_has accessors.
-def _parse_xy(args: List[str], offset: int = 1) -> Tuple[int, int]:
-    """Pull integer (x, y) starting at args[offset]. Raises VTTError
-    with the standard '!ent tp'-style message so the error surface is
-    consistent across tile commands."""
+def _parse_xy(args: List[str], offset: int = 1,
+              root: str = "tile") -> Tuple[int, int]:
+    """Pull integer (x, y) starting at args[offset] of a `!<root>` command;
+    the refusal names what stood there and the closest form."""
     try:
-        x = int(args[offset])
-        y = int(args[offset + 1])
+        return int(args[offset]), int(args[offset + 1])
     except (IndexError, ValueError):
-        raise VTTError("expected integer x and y coordinates.")
-    return x, y
+        sub = args[0].lower() if args else ""
+        usage = (((registry._help.get(root) or {}).get("subs") or {})
+                 .get(sub) or {}).get("usage")
+        tails = _usage_tails(usage, root) if usage else []
+        got = " ".join(args[offset:offset + 2])
+        raise VTTError(
+            "x and y are whole numbers" + (f", got `{got}`" if got else "")
+            + (" — usage: " + _forms_text(
+                root, tails, [w for w in args if not _OPTION_WORD.match(w)],
+                len(tails), f"{root} {sub}") if tails else "") + ".")
 
 
 # The "tiles or zones" guidance (docs/terrain_design.md §1), shown in
@@ -33603,7 +33757,8 @@ registry.annotate_sub(
           "same name replaces the template's, `hide <name>` takes one of "
           "the template's away on this tile. `!tile def effect <template> "
           "...` gives every tile of a template its effects. A condition "
-          "reads with tile_x / tile_y bound."),
+          "reads with tile_x / tile_y bound and the tile's data as `data` "
+          "(`data.lit`)."),
 )
 registry.annotate_sub(
     "tile", "looks",
@@ -34337,6 +34492,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                               + (f"\nℹ️ There was no zone `{name}`: made it, "
                                  f"with no cells yet (`!zone add`, `!zone "
                                  f"fill`)." if made else "")
+                              + _zone_look_note(path, name, "!zone {sub}")
                               + _cell_formula_warning(m, path, value))
 
     # ---- unset <name> <path> ----  (data delete, dotted path; #561)
@@ -34401,7 +34557,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             else None
         if owner is not None and owner not in m.entities:
             raise NotFound(f"Entity '{owner}' not found.")
-        x, y = _parse_xy(args, 2)
+        x, y = _parse_xy(args, 2, "zone")
         zmp = _one_map(ctx, m, mapspec, strict=True)
         if not zmp.in_bounds(x, y):
             raise VTTError(f"({x},{y}) {zmp.off_text(x, y)}.")
@@ -35468,6 +35624,7 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
                            reserved=())
         return (f"zone definition `{name}`.{path} = {value!r} (zones made "
                 f"from it from now on get it)"
+                + _zone_look_note(path, name, prefix)
                 + _cell_formula_warning(m, path, value))
     if sub == "unset_data":
         _check_tail(args, 3, (), prefix.format(sub="unset_data")
@@ -36365,10 +36522,20 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
             m.define_status(name)
         except (VTTError, DuplicateId) as ex:
             return Refusal(f"❌ {ex}")
+        if str(m.rules.get("status_tick_when", "never")) != "never" and \
+                str(m.rules.get("status_tick_formula", "")).strip():
+            idle = ("while it has a duration, the status_tick_formula rule "
+                    "ticks it")
+        elif str(m.rules.get("status_default_duration_mode",
+                             "manual")) == "auto":
+            idle = "its duration counts down by itself"
+        else:
+            idle = ("nothing counts its duration down; "
+                    f"`{prefix.format(sub='duration_mode')} {name} auto` "
+                    "makes the engine do it")
         return (
             f"Defined status `{name}` (tick_when=turn_end, no tick yet: "
-            f"while it has a duration, the status_tick_formula rule ticks "
-            f"it). Set its effect with "
+            f"{idle}). Set its effect with "
             f"`{prefix.format(sub='tick')} {name} \"<formula>\"`."
         )
 
@@ -36653,6 +36820,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         acts[aname] = rec
         sdef["actions"] = acts
         return (f"Status `{name}` action `{aname}`.{field} set."
+                + _action_field_note(field, value)
                 + _status_action_note(aname, rec, name))
 
     if sub == "action_tags":
@@ -38582,7 +38750,8 @@ registry.annotate_sub(
           "effects`), merged with its definition's by name: a record of "
           "the same name replaces the definition's, `hide <name>` takes "
           "one of the definition's away on this zone. A condition reads "
-          "with zone_name bound (self = an aura's anchor)."),
+          "with zone_name / zone_map bound (self = an aura's anchor) and "
+          "the zone's data as `data` (`data.locked`)."),
 )
 registry.annotate_sub(
     "zone", "remove",
@@ -42343,7 +42512,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if await return_help_if_not_enough_args(ctx, args, 6, "team", "passive"):
                 return
             team, pid, when = args[2], args[3], args[4]
-            target_val, scope_val, prio, xturns, joiners, gturns, cond, words = _passive_opts(args[5:])
+            target_val, scope_val, prio, xturns, joiners, gturns, cond, words = _passive_opts(args[5:], when)
             formula = normalize_body_source(" ".join(words).strip())
             try:
                 when = ",".join(passive_hooks(when.lower()))
@@ -42447,7 +42616,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
             p.group_turns = _group_turns_word(args[4], "group_turns")
             return await ctx.send(f"Team passive `{team}.{pid}` for "
-                                  f"group_turns: {_group_turns_text(p.group_turns)}.")
+                                  f"group turns: {_group_turns_text(p.group_turns)}.")
         if psub in ("remove", "del", "rm"):
             if await return_help_if_not_enough_args(ctx, args, 4, "team", "passive"):
                 return
@@ -43077,7 +43246,9 @@ registry.annotate_sub("mount", "info",
         "forbidden now. Reactions (#36): an action may carry `prepare` "
         "(run when it is used; its locals become `incoming` and the body's "
         "starting locals), `cost` (run with the body), `affects` (the "
-        "units it affects, default its unit targets) and `target_condition`; "
+        "units it affects, default its unit targets) and `target_condition` "
+        "(which targets it takes: `entity_distance(self, target) <= "
+        "source.range`); `source` is the action's container in all of them; "
         "an action with a `before` and / or `after` half is a reaction, "
         "offered in the window a typed action opens (see `!react`)."
     ),
@@ -43319,7 +43490,9 @@ def _amount_arg(raw: str, what: str) -> float:
     try:
         v = float(raw)
     except ValueError:
-        raise VTTError(f"{what} is a number, not `{raw}`.")
+        raise VTTError(f"{what} is a number, not `{raw}`."
+                       + (f" `$(roll('{raw}'))` rolls it."
+                          if is_dice_text(raw) else ""))
     if not math.isfinite(v):
         raise VTTError(f"{what} is a finite number.")
     return int(v) if v == int(v) else v
@@ -43486,7 +43659,7 @@ def _step_formula(src: str, known: frozenset, *,
         validate_program(src, known_funcs=known, action_mode=True)
     except FormulaError as ex:
         msg = str(ex)
-        unknown = re.match(r"Function '(\w+)' is not allowed\.", msg)
+        unknown = UNKNOWN_FUNC_RE.match(msg)
         if system and unknown:
             return (f"⚠️ It calls `{unknown.group(1)}`, which the system "
                     f"doesn't define: the step fails until a match does.")
@@ -44008,8 +44181,8 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                     else "")
             aim = "" if disguised else _action_source_note(m, actor_id, act)
             lines.append(
-                f"- `{act.name}` (target: `{act.target_type}`, at "
-                f"`{container}`{tags}){desc}"
+                f"- `{act.name}` ({_action_kind(act)}target: "
+                f"`{act.target_type}`, at `{container}`{tags}){desc}"
                 + (f" {note}" if note else "")
                 + (f" 🎯 {aim}" if aim else "")
                 + (f" 🚫 {forbid}" if forbid else "")
@@ -44034,8 +44207,8 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                         if notes_shown else "")
                 aim = _action_source_note(m, actor_id, act, actor.mounted_on)
                 lines.append(
-                    f"- `{act.name}` (target: `{act.target_type}`, at "
-                    f"`{where}`{tags}){desc}"
+                    f"- `{act.name}` ({_action_kind(act)}target: "
+                    f"`{act.target_type}`, at `{where}`{tags}){desc}"
                     + (f" {note}" if note else "")
                     + (f" 🎯 {aim}" if aim else "")
                     + (f" 🚫 {forbid}" if forbid else "")
@@ -44551,7 +44724,7 @@ def _check_imported_libraries(sname: str, d: Dict[str, Any]) -> None:
     for where, src, mode, params, action_mode in _system_formula_slots(
             lambda k: (settings.get(k) or {}).get("value"), lib):
         err = _lint_one(src, mode, known, params, action_mode)
-        if err and not re.match(r"Function '(\w+)' is not allowed\.", err):
+        if err and not UNKNOWN_FUNC_RE.match(err):
             raise VTTError(f"{own}: {where}: {err}")
 
 
@@ -44884,6 +45057,42 @@ def _action_list_note(m: Match, actor_id: str, act: Any,
     return text or ""
 
 
+def _action_kind(act: Any) -> str:
+    """`reaction, ` before the target of an action that only runs through
+    `!react` (it has no body of its own), as `!action list` prints it."""
+    return "reaction, " if getattr(act, "reaction", None) is not None \
+        and not str(getattr(act, "body", "") or "").strip() else ""
+
+
+def _zone_action_far(ctx: ReplyContext, m: Match, e: Entity,
+                     name: str) -> str:
+    """After "no action `open`": the nearest zone the unit's team and the
+    channel's view see that grants an action of the name, when the unit
+    stands past its reach ("" when none does)."""
+    from action import (zone_action_list, zone_action_reach,
+                        zone_reach_distance)
+    if not e.is_alive or e.is_glued_part or e.is_hidden_rider:
+        return ""
+    mp = m.map_of(e)
+    views = {str(t) for t in (m.body_team(e), _query_pov(ctx, m))
+             if t not in (None, "")}
+    best: Optional[Tuple[int, str, int]] = None
+    for zn in m.zones_with_actions(mp):
+        acts = zone_action_list(m, zn).get(name)
+        if not acts or not all(m.zone_visible_to(zn, t, mp) for t in views):
+            continue
+        dist = zone_reach_distance(m, e, zn)
+        if dist is not None and (best is None or dist < best[0]):
+            best = (dist, zn, max(zone_action_reach(m, zn, a) for a in acts))
+    if best is None or best[0] <= best[2]:
+        return ""
+    dist, zn, reach = best
+    return (f" Zone `{zn}` offers `{name}` "
+            + (f"within {reach} cell{'' if reach == 1 else 's'}"
+               if reach else "to a unit inside it")
+            + f"; `{e.id}` is {dist} away.")
+
+
 async def _action_info(
     ctx: ReplyContext, m: Match, actor_id: str, requested: str,
 ) -> None:
@@ -45175,8 +45384,13 @@ async def _run_action_dispatch_impl(
                 hint = " Available: " + ", ".join(f"`{n}`" for n in avail) + "."
             else:
                 hint = ""
+            if requested_name.lower() in ("list", "info"):
+                hint += (f" `!action {requested_name.lower()} {actor_id}"
+                         f"{' <name>' if requested_name.lower() == 'info' else ''}"
+                         f"` is the order there.")
             raise DidYouMean(
-                f"no action `{requested_name}` on `{actor_id}`.{hint}",
+                f"no action `{requested_name}` on `{actor_id}`.{hint}"
+                + _zone_action_far(ctx, m, actor, requested_name),
                 requested_name, avail)
         if len(matches) > 1:
             # Disambiguation menu: list all locations, the user re-
@@ -47456,7 +47670,8 @@ def _help_effects() -> str:
            "or `team` / `team_light` (the unit's colour; `fallback=` when it "
            "has none). They apply highest `priority` first; of the records "
            "sharing a `group` only the first applies; a `condition` "
-           "(expression, self = the unit) draws it only while true. "
+           "(expression, self = the unit, `data` = its vars, a tile's or a "
+           "zone's data) draws it only while true. "
            "`outline` and `glow` ring the finished picture, each ring "
            "outside the ones before it."]
     for eff, fields in SPRITE_EFFECT_FIELDS.items():
@@ -47740,7 +47955,7 @@ _UNSET_WORDS = ("unset", "del", "delete", "rm", "remove")
 for _root in ("alias", "func", "history", "macro", "map", "match", "prefab",
               "template", "status", "system", "table", "watch", "ent", "part",
               "passive", "gpassive", "defpassive", "clamp", "gclamp",
-              "defvar", "corpse", "zone", "host"):
+              "defvar", "corpse", "zone", "host", "selector"):
     for _alias in _REMOVE_ALIASES:
         _SUB_ALIASES[(_root, _alias)] = "remove"
 for _root, _canon, _aliases in (
@@ -47765,3 +47980,10 @@ for _root, _canon, _aliases in (
         ("team", "clear", ("del",))):
     for _alias in _aliases:
         _SUB_ALIASES[(_root, _alias)] = _canon
+# Reading one thing is `show` on half the commands and `info` on the other
+# half (`!table show`, `!status info`): each takes both words.
+for _root, _meta in registry._help.items():
+    _subs = (_meta or {}).get("subs") or {}
+    for _canon, _alias in (("show", "info"), ("info", "show")):
+        if _canon in _subs and _alias not in _subs:
+            _SUB_ALIASES.setdefault((_root, _alias), _canon)
