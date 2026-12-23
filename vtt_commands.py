@@ -3941,8 +3941,9 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
                              "delete": "remove", "rm": "remove"}),
     ("tile", ("def",), 1, _DEF_DATA_ALIAS_MAP),
     ("zone", ("def",), 1, _DEF_DATA_ALIAS_MAP),
-    ("system", ("tile",), 1, _DEF_DATA_ALIAS_MAP),
-    ("system", ("zone",), 1, _DEF_DATA_ALIAS_MAP),
+    # `!system status def`, `!system func def`: `def` makes one here too.
+    ("system", ("tile",), 1, {**_DEF_DATA_ALIAS_MAP, "def": "new"}),
+    ("system", ("zone",), 1, {**_DEF_DATA_ALIAS_MAP, "def": "new"}),
     ("status", ("level",), 3, {**_REMOVE_ALIAS_MAP, "del": "unset"}),
     ("system", ("status", "level"), 5, {**_REMOVE_ALIAS_MAP, "del": "unset"}),
     ("template", ("folder",), 1, _REMOVE_ALIAS_MAP),
@@ -10779,15 +10780,19 @@ def _expanded_template(tpl: Dict[str, Any], m: Match) -> Dict[str, Any]:
     return m.expand_template(tpl)
 
 
+def _outside_turn_order(m: Match) -> List[str]:
+    """The living units (body parts aside) that take no turns."""
+    return [e.id for _i, e in sorted(m.entities.items())
+            if e.is_alive and not e.is_part and e.id not in m.turn_order]
+
+
 def _no_turn_order_text(ctx: ReplyContext, m: Match) -> str:
     """`!turn next` with an empty turn order (#538): which units stand
     outside it (no initiative var; those the channel's view shows) and the
     ways in."""
     pov = _query_pov(ctx, m)
     init_var = str(m.rules.get("turnorder_var", "initiative"))
-    out = [e.id for _i, e in sorted(m.entities.items())
-           if e.is_alive and not e.is_part and e.id not in m.turn_order
-           and not _pov_hides(m, pov, e.id)]
+    out = [i for i in _outside_turn_order(m) if not _pov_hides(m, pov, i)]
     if not out:
         return "No turn order yet: the match has no units that take turns."
     names = ", ".join(f"`{i}`" for i in out[:10]) + (
@@ -21302,7 +21307,9 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         elif named:
             ids = named
         else:
-            ids = list(m.turn_order)
+            # An empty order: everyone rolls to get in it, as `!turn next`
+            # says.
+            ids = list(m.turn_order) or _outside_turn_order(m)
         if not ids:
             return await ctx.send("\n".join(
                 notes + ["No units match; nothing rolled."]))
@@ -21638,7 +21645,8 @@ registry.annotate_sub(
     "turn", "roll",
     usage="!turn roll [<id> ...] [<selector> ...]",
     desc=(
-        "Roll a new initiative for each unit in the turn order (or the "
+        "Roll a new initiative for each unit in the turn order (with an "
+        "empty order, every living unit; or the "
         "units a `!find` selector picks: `!turn roll team=red`) from the "
         "initiative_roll_formula rule, self = the unit, and re-sort per the "
         "turnorder_change_policy rule. A unit whose roll fails keeps its "

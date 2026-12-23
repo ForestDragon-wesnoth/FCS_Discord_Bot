@@ -64957,3 +64957,50 @@ Expected:
 formula by the fields whose other forms it clears, and `!tile hook remove` of a
 hook that isn't there answered without refusing, so a strict batch went on.
 HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1623 — What playing a home-made system trips over
+--------------------------------------------------------------------------------
+
+!match new g3 Gm 9 9
+!match use g3
+!ent add a A 5 1 1
+!ent add b B 5 3 3
+!ent add o Ogre 20 6 6
+!ent set_vars o footprint_w=2 footprint_h=2
+!system set default initiative_roll_formula "roll('1d20')"
+!turn next
+!turn roll
+?? Rolled initiative for 3 unit(s)
+?? `o`
+!turn
+?? (initiative
+!func def dmg w "roll(w.dice)"
+?? A dict in `w` is read `w['<key>']`
+!func def dmg w "roll(w['dice'])"
+!eval "dmg({'dice': '2d1+1'})"
+?? = `3`
+!ent set_var a modifiers.s.stat dice
+!ent set_var a modifiers.s.op add
+!ent set_var a modifiers.s.value 2
+!eval "f'{apply_mods('a', 'dice', 1)}d1'"
+?? 💡
+!eval "roll(str(apply_mods('a', 'dice', 1)) + 'd1')"
+?? = `3`
+!eval "apply_mods('a', 'dice', 0.5)"
+?? = `2.5`
+!eval "has_los('a', 'b')"
+?? it is called `has_los(x1,y1,x2,y2,
+!eval "is_alive('a', 'b')"
+?? it is called `is_alive(eid)`
+!system tile def default mud
+!system tile info default mud
+?! ❌
+
+Expected:
+`!turn roll` with nobody in the turn order answered "No units match", though
+`!turn next` sends the GM there to get everyone in; apply_mods() gave `13.0`
+for a whole result, which no dice text takes; `w.dice` on a dict and a call
+with the wrong arguments now say how they are written; `!system tile def` works
+as `!system status def` does.
+HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS

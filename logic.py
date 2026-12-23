@@ -26589,7 +26589,11 @@ class Match:
         """Effective value of `base` after `eid`'s modifiers for `stat` +
         `tags`. Folds in effective-priority tiers (priority + the per-op
         offset rule); within a tier same-op records combine, and different
-        ops apply in the modifier_op_order tiebreak order."""
+        ops apply in the modifier_op_order tiebreak order. A whole result
+        comes back as a whole number (`13`, usable in a dice text and a
+        line; it read `13.0`)."""
+        def whole(v: float) -> Any:
+            return int(v) if abs(v) < 1e15 and v == int(v) else v
         try:
             running = float(base)
         except (TypeError, ValueError):
@@ -26599,7 +26603,7 @@ class Match:
                            f"finite number, got {running}.")
         mods = self.gather_modifiers(eid, stat, tags, context)
         if not mods:
-            return self._apply_stat_cap(stat, running)
+            return whole(self._apply_stat_cap(stat, running))
         # Typed stacking (#640): each group keeps one of its records.
         mods, _left = self.stack_group_picks(eid, stat, running, mods,
                                              context)
@@ -26615,7 +26619,7 @@ class Match:
                 f"{base} folds to {result} (" + ", ".join(
                     f"{m['op']} {m['value']:g} [{m['source']}]"
                     for m in mods) + ").")
-        return result
+        return whole(result)
 
     def _apply_stat_cap(self, stat: str, value: float) -> float:
         """Clamp the folded value to the per-stat [lo, hi] from the

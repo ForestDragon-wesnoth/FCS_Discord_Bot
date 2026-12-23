@@ -584,6 +584,9 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
             out.append(f"Write `{v} {op[0]}= 1` for `{v}{op}`.")
         if "?" in code and ":" in code:
             out.append("Write `b if a else c` for `a ? b : c`.")
+        if "f-string" in msg:
+            out.append("Inside the `{...}` of an f'...' text, quotes must "
+                       "be the other kind: `f'{get(d, \"hp\")}'`.")
         if mode == "eval" and re.search(r"(?<![=!<>:+\-*/%])=(?!=)", code):
             out.append("A condition compares with `==`; `=` stores a "
                        "value.")
@@ -605,6 +608,15 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
         for w in dict.fromkeys(re.findall(r"(?<![\w.\]])(\w+)\.\w", code)):
             if _known_unit(w, match):
                 out.append(f"`{w}.<var>` is written `entity[{w}].<var>`.")
+                break
+            if w in _ACTION_BINDING_NAMES:
+                out.append(f"`{w}` is known in an action's own programs "
+                           f"only: hand what it holds over as an argument.")
+                break
+            if not w[0].isdigit() and w not in ("entity", "match"):
+                out.append(f"A dict in `{w}` is read `{w}['<key>']` (or "
+                           f"`get({w}, '<key>')`); a unit's var, "
+                           f"`entity[{w}].<var>`.")
                 break
     return out
 
@@ -2596,7 +2608,33 @@ def _runtime_msg(e: BaseException) -> str:
             return f"{mt.group(1)} takes no map=."
         return (f"{mt.group(1)} takes no map= (it works on one map: its "
                 f"unit's, its zone's or the formula's).")
+    ma = _ARITY_RE.match(msg)
+    if ma is not None:
+        # A call that doesn't fit: Python's own words name the code's
+        # parameters (`eid_t`); the call form says how it is written.
+        form = _call_form(ma.group(1))
+        if form:
+            return f"{ma.group(1)}() {ma.group(2)}; it is called `{form}`."
     return msg
+
+
+_ARITY_RE = re.compile(
+    r"(\w+)\(\) (missing \d+ required (?:positional |keyword-only )?"
+    r"arguments?|takes (?:from |at most |at least |exactly )?\d+(?: to \d+)? "
+    r"(?:positional )?arguments? but \d+ (?:was|were) given|"
+    r"got an unexpected keyword argument '\w+'|"
+    r"got multiple values for argument '\w+')")
+
+
+def _call_form(name: str) -> str:
+    """A built-in function's call form as `!help function` shows it, "" for
+    a name that isn't one."""
+    if name not in _MATCH_FUNC_NAMES and name not in _ALLOWED_FUNCS:
+        return ""
+    try:
+        return str(function_reference().get(name, {}).get("signature") or "")
+    except Exception:
+        return ""
 
 
 _MAP_KW_RE = re.compile(r"(\w+)\(\) got an unexpected keyword argument 'map'")
