@@ -66587,3 +66587,41 @@ Expected: the names inside a layer written out on an item follow a rename as
 those in the item do. A deleted partial's data is written into what is built
 on it so that it makes the same units: `white_hot` keeps adding both bonuses
 to whatever it is laid on.
+
+SCENARIO 1661 — Fixed beside #673: a function rename reaches a formula inside a list on a unit, a deleted partial's container still replaces, a moved var leaves no empty dict in a partial, two bare forms refuse
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new t1661 Yard 12 12
+!match use t1661
+!func def low x "x < 3"
+!ent add foe Foe 30 4 3 2 footprint_w=2
+!ent looks foe [{"glyph": "x", "condition": "low(entity[self].hp)"}]
+!func rename low weak
+!assert "get(entity[foe].looks[0], 'condition') == 'weak(entity[self].hp)'"
+!ent hp foe 2
+!map main
+?? 3 . . . x x .
+!template import dagger {"kind": "partial", "data": {"damage": 2}}
+!template import kit {"kind": "partial", "data": {"w": {"name": "staff", "reach": 2}, "stats": {"dex": 3}}}
+!template import thief {"kind": "partial", "data": {"__template": "kit", "w": {"__template": "dagger"}}}
+!template import rogue {"name": "Rogue", "vars": {"hp": 8, "max_hp": 8, "gear": {"__template": "thief"}}}
+!template remove dagger force confirm
+?? Wrote `dagger`'s contents into `thief`
+!template spawn rogue 7 7
+!assert "keys(entity[rogue].gear.w) == ['damage']"
+!template path kit gear
+!template path thief gear
+!var rename gear.stats.dex gear.dex templates=yes
+!template spawn rogue 9 9
+!assert "entity['rogue2'].gear.dex == 3 and entity[rogue].gear.dex == 3 and keys(entity['rogue2'].gear.w) == ['damage']"
+!template refs rogue
+?? - `gear` ← `thief` (unchanged)
+!template folder new items
+!template folder rename items
+?? ❌ Usage: `!template folder <new|remove|rename> <folder> [<new_folder>]`.
+!template path kit ""
+?? ❌ That is an empty text; `!template path kit -` clears it.
+
+Expected: `thief` puts a dagger where its base holds a staff, and still does
+once the dagger partial is gone: the staff's name and reach don't come back.

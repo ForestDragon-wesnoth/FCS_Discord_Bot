@@ -6986,7 +6986,7 @@ same library and namespace as entity templates: `{"kind": "partial",
   two layers don't combine ("Change words" below). Formulas:
   `give_template(eid, path, name)` (mutating), `template_of(eid, path='')`
   (read-only); `var_keys` hides `__` keys, `!ent dump` shows them.
-- **Layers** (#673, user design, 1655-1660; the forms at `TEMPLATE_MARKER`
+- **Layers** (#673, user design, 1655-1661; the forms at `TEMPLATE_MARKER`
   in logic.py): several partials on one container (`sword` + `flaming`), in
   the order added, a later one on top. FILE form `"__template": ["sword",
   {"damage": 7}, "flaming"]`: the base, then layers; a dict is a layer
