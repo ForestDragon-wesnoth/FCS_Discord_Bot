@@ -3375,7 +3375,7 @@ here.
 ## Pass 66 (the answers to thirteen questions, random commands kept in the repo)
 
 The questions passes 63-65 had saved up, answered by the user in one go and
-built: 12 of 13; riders kept on a wreck stay open (CLAUDE.md §8).
+built: 12 of 13; riders kept on a wreck followed as a gamerule (below).
 
   - **Glued parts** (1632): every read of where one stands uses its body.
   - **Boarding and getting off** (1633) fire the ground's hooks, move_kind
@@ -3395,3 +3395,22 @@ changed something (1641): `!zone place ... owner=<nobody>` left the zone
 behind, and a refused spawn had already forgotten the own-turn record, the
 zones and the `me` of the id's earlier holder. Writing the scenarios found a
 bare `parent` in a formula answering "name 'parent' is not defined" (1637).
+
+### Riders kept on a wreck (mount_on_wreck, 1642-1646)
+
+The thirteenth question as a gamerule (user call: seated by default, free as
+the other setting). A kept rider used to be an ordinary unit still linked to
+the corpse: it could walk away and be pulled back by a revive, and a dragged
+wreck left it behind. A fuzzer of riders, vehicles, wrecks and maps (40,000
+commands; after each, every rider on its seat's cell or its wreck's, auras
+fresh, nothing off the map, links alive; it reports a stubbed-out drag at
+once) found, beside the rule:
+  - a vehicle dying in the middle of its move left its kept riders on the
+    cells it came from (1645);
+  - an aura cut by a void cell kept the hole after the void was removed
+    (1646), older than the rule;
+  - a visible seat of a 2x2 vehicle inside a smaller one at the map's edge
+    put its rider off the map (1646), older too.
+A move made by an ejected rider's on_mount_vehicle_death hook was undone by
+the ejection; it now holds (1644). 180 random boards drew the same riders in
+text and images.

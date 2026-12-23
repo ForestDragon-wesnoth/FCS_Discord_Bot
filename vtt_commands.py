@@ -4979,8 +4979,9 @@ def _entity_line(e: Entity, pov_team: Optional[str] = None) -> str:
             sctx["parent_name"] = parent.name if parent is not None else (e.part_of or "")
             line += _render_template(suffix, sctx)
     # Rider suffix: a mounted entity's row shows which vehicle/slot it's in,
-    # via mount_entity_line_suffix ({vehicle}/{vehicle_name}/{slot}).
-    elif e.is_mounted:
+    # via mount_entity_line_suffix ({vehicle}/{vehicle_name}/{slot}); one
+    # sitting on a wreck the dead vehicle's.
+    elif e.is_aboard:
         suffix = None
         if e._match is not None:
             suffix = e._match.rules.get("mount_entity_line_suffix")
@@ -4991,7 +4992,11 @@ def _entity_line(e: Entity, pov_team: Optional[str] = None) -> str:
             sctx["vehicle"] = e.mounted_on or ""
             sctx["slot"] = e.mount_slot or ""
             veh = e._match.entities.get(e.mounted_on) if e._match else None
-            sctx["vehicle_name"] = veh.name if veh is not None else (e.mounted_on or "")
+            wreck = e._match.wreck_of(e) if e._match else None
+            sctx["vehicle_name"] = (
+                veh.name if veh is not None else
+                (wreck[2].get("entity") or {}).get("name") or e.mounted_on
+                if wreck is not None else (e.mounted_on or ""))
             line += _render_template(suffix, sctx)
     return line
 
@@ -5521,6 +5526,16 @@ def _entity_description(e: Entity, pov_team: Optional[str] = None) -> str:
                 vctx["slot"] = e.mount_slot or ""
                 riding = _render_template(_description_rule(
                     m, "entity_description_riding_format"), vctx)
+            wreck = m.wreck_of(e) if e.is_aboard else None
+            if wreck is not None and m.corpse_visible_to(
+                    e.mounted_on, wreck[2], wreck[0], wreck[1], pov_team,
+                    wreck[3]):
+                vctx = _corpse_template_context(
+                    m, wreck[0], wreck[1], e.mounted_on, wreck[2])
+                vctx["slot"] = e.mount_slot or ""
+                riding = _render_template(_description_rule(
+                    m, "entity_description_riding_format"), vctx)
+                riding += " (a wreck)" if riding else ""
             rfmt = _description_rule(m, "entity_description_rider_format")
             riders = []
             for r in sorted(m.vehicle_riders(e.id), key=lambda u: u.id):
@@ -13029,8 +13044,8 @@ def _built_maps_line(m: Match, names: List[str]) -> str:
 
 
 def _prefab_summary(name: str, pf: Dict[str, Any]) -> str:
-    roots = [u for u in pf.get("units") or []
-             if not u.get("part_of") and not u.get("mounted_on")]
+    from prefab import saved_tops
+    roots = saved_tops(pf)
     bits = [f"{pf.get('width')}x{pf.get('height')}"]
     for n, word in ((len(roots), "unit"), (len(pf.get("tiles") or []), "tile"),
                     (len(pf.get("zones") or {}), "zone"),
@@ -20011,8 +20026,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             m.corpse_move(cid, x, y, tmp.name)
             return await ctx.send(
                 f"Moved the corpse of `{cid}` to ({x},{y})"
-                + (f" on map `{tmp.name}` (from `{before}`)."
-                   if tmp.name != before else "."))
+                + (f" on map `{tmp.name}` (from `{before}`)"
+                   if tmp.name != before else "")
+                + _wreck_riders_text(ctx, m, cid) + ".")
         eid = _resolve_eid(m, args[1]);
         if eid not in m.entities:
             raise NotFound(f"Entity '{eid}' not found.")
@@ -22544,6 +22560,19 @@ def _query_pov(ctx: ReplyContext, m: "Match") -> Optional[str]:
     return _view_pov(ctx, m, [])
 
 
+def _wreck_riders_text(ctx: ReplyContext, m: "Match", cid: str) -> str:
+    """`, with `ann` and `bob` aboard`: the riders sitting on the wreck of
+    `cid` the channel's view sees; "" for none."""
+    pov = _query_pov(ctx, m)
+    aboard = [f"`{r.id}`" for r in m.vehicle_riders(cid)
+              if r.is_aboard and not _pov_hides(m, pov, r.id)]
+    if not aboard:
+        return ""
+    return ", with " + (aboard[0] if len(aboard) == 1 else
+                        ", ".join(aboard[:-1]) + " and " + aboard[-1]) \
+        + " aboard"
+
+
 def _pov_hides(m: "Match", pov: Optional[str], eid: str) -> bool:
     """Whether `eid` is hidden from a query made under `pov`. Your own
     team's units (a body part counts as its root body's team) aren't hidden
@@ -23676,7 +23705,7 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
             continue
         if e.map != mp.name:
             continue
-        if e.is_mounted and not e.is_visible_rider:
+        if e.is_aboard and not e.is_visible_rider:
             continue
         if not m.entity_visible_to(e.id, pov):
             continue
@@ -23814,7 +23843,7 @@ async def _map_ent_sight(ctx, m, args: List[str]):
             continue
         if o.is_glued_part or o.is_region_part:
             continue
-        if o.is_mounted and not o.is_visible_rider:
+        if o.is_aboard and not o.is_visible_rider:
             continue
         if o.map != e.map:
             continue
@@ -25354,7 +25383,8 @@ for _sub, _usage, _desc in (
          "Delete a corpse's var, as `!ent unset_var`."),
         ("tp", "!corpse tp <id> <x> <y> [<map>]",
          "Drag a corpse to a cell, as `!ent tp` (its stored parts keep "
-         "their offsets; no tile or zone hooks)."),
+         "their offsets; no tile or zone hooks). Riders sitting on a wreck "
+         "go along (mount_on_wreck)."),
         ("var_move", "!corpse var_move <id> <path> <dest_id> [<dest_path>]",
          "Move a var or a subtree off a corpse onto a unit or another "
          "corpse, as `!ent var_move`; without a destination path it lands "
@@ -26337,6 +26367,16 @@ def _bind_find_refs(ctx: ReplyContext, m: Match, selectors) -> list:
                         if pov is not None else "."))
             return (frozenset(m.entities_in_zone(key, mp)), mp.name,
                     frozenset(tuple(c) for c in mp.zones[key]["cells"]))
+        if kind == "riding" and m.find_corpse(key) is not None:
+            # The riders sitting on a wreck.
+            wx, wy, wreck, wmp = m.find_corpse(key)
+            if m.corpse_visible_to(key, wreck, wx, wy, pov, wmp):
+                if val is not None and m.wreck_seat(wreck, val) is None:
+                    raise VTTError(f"`riding:` the wreck of `{key}` has no "
+                                   f"seat `{val}`.")
+                return frozenset(r.id for r in m.vehicle_riders(key)
+                                 if r.is_aboard
+                                 and val in (None, r.mount_slot))
         ref = _ref_unit(m, kind, key, pov)
         if kind == "part_of":
             return frozenset(p.id for p in m.entity_part_subtree(ref.id))
@@ -42220,13 +42260,16 @@ def _seat_not_kept(m: Match, rid: str, did: str) -> str:
         "absent = hidden inside), `controls_movement` (true = an occupant "
         "drives the whole rig), `actions` (a slot-scoped action bundle), "
         "and for the vehicle's death `death_effect` (a program run on the "
-        "slot's riders, see mount_death_effect_var) and `on_vehicle_death` "
-        "(eject / kill / keep, see mount_on_vehicle_death). "
+        "slot's riders, see mount_death_effect_var), `on_vehicle_death` "
+        "(eject / kill / keep, see mount_on_vehicle_death) and `on_wreck` "
+        "(seated / free: how a kept rider sits on the wreck, see "
+        "mount_on_wreck). "
         "Define slots with `!ent set_var <vehicle> slots.<name>.<field> "
         "<value>`. `<rider> <vehicle> <slot>` boards (validated: capacity + "
         "condition + no cycle). A driver's own move steers the vehicle; a "
         "plain passenger can't self-move (it's carried — dismount first). "
-        "`dismount <rider> [x y]` disembarks; `switch <rider> <slot>` changes "
+        "`dismount <rider> [x y]` disembarks (off a wreck too); `switch "
+        "<rider> <slot>` changes "
         "slot. `list`/`info` inspect (player-available). Riders are carried "
         "on every vehicle move and don't block the ground."
     ),
@@ -42254,6 +42297,17 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 parts.append(f"{name}: {', '.join(occ) or '(empty)'}")
             lines.append(f"- `{v.id}`{_on_map(m, m.map_of(v))}: "
                          + "; ".join(parts))
+        # The wrecks riders still sit on (mount_on_wreck seated).
+        for mp, cx, cy, cid, corpse in m.every_corpse():
+            seated: Dict[str, List[str]] = {}
+            for r in m.vehicle_riders(cid):
+                if r.is_aboard and not _pov_hides(m, pov, r.id):
+                    seated.setdefault(str(r.mount_slot), []).append(
+                        f"`{r.id}`")
+            if seated and m.corpse_visible_to(cid, corpse, cx, cy, pov, mp):
+                lines.append(f"- `{cid}` (a wreck){_on_map(m, mp)}: "
+                             + "; ".join(f"{n}: {', '.join(ids)}"
+                                         for n, ids in seated.items()))
         if not lines:
             return await ctx.send("No vehicles in this match.")
         return await ctx.send("**Vehicles:**\n" + "\n".join(lines))
@@ -42311,9 +42365,18 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # with no slots and no riders, as if unmounted).
         unit = m.entities[vid]
         rides = ""
-        if unit.mounted_on:
-            on = ("an unseen unit" if _pov_hides(m, pov, unit.mounted_on)
-                  else f"`{unit.mounted_on}`")
+        wreck = m.wreck_of(unit)
+        if unit.is_aboard:
+            if wreck is not None:
+                hid = not m.corpse_visible_to(
+                    unit.mounted_on, wreck[2], wreck[0], wreck[1], pov,
+                    wreck[3])
+                on = ("an unseen wreck" if hid
+                      else f"the wreck of `{unit.mounted_on}`")
+            else:
+                on = ("an unseen unit"
+                      if _pov_hides(m, pov, unit.mounted_on)
+                      else f"`{unit.mounted_on}`")
             rides = f"; rides {on} in slot `{unit.mount_slot}`"
         return await ctx.send(
             f"`{vid}` slots: " + (", ".join(f"`{s}`" for s in slots) or "(none)")

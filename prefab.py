@@ -92,8 +92,13 @@ def _rig_ids(m: Match, d: Dict[str, Any]) -> Tuple[str, ...]:
     may share cells with when it is placed: when it rides something, or is
     a part of a rider, everything placed so far of the whole rig (a rider
     of a rider stands on the lowest vehicle's cells too, two riders of one
-    seat on the same ones). () for a unit on the ground."""
+    seat on the same ones), for one kept on a wreck the riders it shares it
+    with. () for a unit on the ground."""
     top, riding, seen = None, False, set()
+    wreck = d.get("mounted_on")
+    if wreck and wreck not in m.entities:
+        return tuple(u.id for r in m.vehicle_riders(wreck)
+                     for u in _body_tree(m, r))
     link = d.get("mounted_on") or d.get("part_of")
     riding = bool(d.get("mounted_on"))
     while link and link in m.entities and link not in seen:
@@ -229,19 +234,30 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
     if voids:
         data["voids"] = voids
     carriers: List[str] = []
+    kept: List[Dict[str, Any]] = []
     if "units" in kinds:
-        # A rider whose vehicle isn't a unit now (it sits on the wreck,
-        # mount_on_vehicle_death keep) hangs on nothing the prefab saves.
+        # A rider kept on a wreck (mount_on_vehicle_death keep) is a top of
+        # its own; its link goes with it when its wreck is saved too (below).
         tops = [e for e in m.entities.values()
                 if e.map == mp.name and not e.part_of
                 and (not e.mounted_on or e.mounted_on not in m.entities)]
-        for top in sorted(tops, key=lambda e: (e.y, e.x, e.id)):
+        # The riders of one wreck in the order they sit in.
+        nth = {eid: i for i, eid in enumerate(m.entities)}
+
+        def place(e: Entity) -> Tuple[Any, ...]:
+            wreck = m.wreck_of(e)
+            if wreck is not None:
+                return (wreck[1], wreck[0], str(e.mounted_on), nth[e.id])
+            return (e.y, e.x, e.id, 0)
+        for top in sorted(tops, key=place):
             tree = _body_tree(m, top)
             # A rider hidden inside its vehicle covers no ground cell: it
             # goes with the vehicle (L152: measured at its own size from
             # the vehicle's anchor, it left both out at a map's edge).
             cells = [c for u in tree if not _hidden_rider(m, u)
                      for c in _unit_cells(m, u)]
+            if top.mounted_on and _hidden_rider(m, top):
+                cells.append((top.x, top.y))    # inside a wreck
             ins = [inside(*c) for c in cells]
             if not any(ins):
                 continue
@@ -255,11 +271,7 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
                 for u in tree:
                     d = saved_unit_dict(m, u, xa, ya, notes)
                     if u.mounted_on and u.mounted_on not in m.entities:
-                        d.pop("mounted_on", None)
-                        d.pop("mount_slot", None)
-                        notes.append(f"`{u.id}` rides the corpse of "
-                                     f"`{u.mounted_on}`; the prefab saves "
-                                     f"it standing on its own.")
+                        kept.append(d)
                     data["units"].append(d)
                     saved_ids.add(u.id)
                     if m.maps_carried_by(u.id):
@@ -288,6 +300,14 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
                              f"corpse without it.")
             data["corpses"].append([tx - xa, ty - ya, cid, c])
             saved_corpses.add(cid)
+    wrecks = {c[2] for c in data["corpses"]}
+    for d in kept:
+        if d.get("mounted_on") not in wrecks:
+            notes.append(f"`{d['id']}` rides the corpse of "
+                         f"`{d['mounted_on']}`, which isn't saved; the "
+                         f"prefab saves it standing on its own.")
+            d.pop("mounted_on", None)
+            d.pop("mount_slot", None)
     # The maps the saved units carry (#509), before the zones: an aura
     # goes only with a saved anchor, and that may be a unit inside.
     records: List[Dict[str, Any]] = []
@@ -395,8 +415,7 @@ def carried_maps_lines(recs: Any, indent: str = "") -> List[str]:
     for r in recs or []:
         if not isinstance(r, dict):
             continue
-        roots = [u for u in r.get("units") or [] if isinstance(u, dict)
-                 and not u.get("part_of") and not u.get("mounted_on")]
+        roots = saved_tops(r)
         bits = [f"{r.get('width')}x{r.get('height')}"]
         for n, word in ((len(roots), "unit"),
                         (len(r.get("zones") or {}), "zone"),
@@ -419,6 +438,16 @@ def map_levels(pf: Dict[str, Any]) -> List[Dict[str, Any]]:
         out += [r for r in out[i].get("maps") or [] if isinstance(r, dict)]
         i += 1
     return out
+
+
+def saved_tops(level: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The saved units of `level` (a prefab or a carried map record) that
+    are part of no body and ride no other saved unit; one kept on a saved
+    wreck counts."""
+    units = [u for u in level.get("units") or [] if isinstance(u, dict)]
+    ids = {u.get("id") for u in units}
+    return [u for u in units if not u.get("part_of")
+            and u.get("mounted_on") not in ids]
 
 
 def record_height(rec: Dict[str, Any]) -> int:
@@ -765,8 +794,11 @@ def check_level(d: Dict[str, Any], name: str, who: str, where: str,
         cell(u.get("x"), u.get("y"), f"unit `{u['id']}`")
         _check_unit_dict(u, name, where, label)
     by_id = {u["id"]: u for u in d["units"]}
+    wrecks = {c[2] for c in d["corpses"]}
     for u in d["units"]:
         for link in ("part_of", "mounted_on"):
+            if link == "mounted_on" and u.get(link) in wrecks:
+                continue        # kept on the wreck of its vehicle
             if u.get(link) and u[link] not in level_ids:
                 raise VTTError(f"{who}: unit `{u['id']}`'s "
                                f"{link} `{u[link]}` isn't a unit of "
@@ -1760,8 +1792,7 @@ def _clear_rect(m: Match, mp: Map, x: int, y: int, w: int, h: int,
         for cy in range(y, y + h):
             mp.tiles.pop((cx, cy), None)
             for cid in mp.corpse_ids_at(cx, cy):
-                mp.take_corpse(cid)
-                m.corpses_gone([cid])
+                m.corpses_gone({str(cid): mp.take_corpse(cid)})
     for zname in list(mp.zones):
         z = mp.zones[zname]
         if z.get("anchor"):
@@ -1996,7 +2027,8 @@ def _spawn_each(m: Match, mp: Map, pf: Dict[str, Any],
                 m.set_entity_facing(ne2, want)
             except VTTError as ex:
                 log.append(f"⚠️ `{ne2.id}` keeps facing {ne2.facing}: {ex}")
-        if not d.get("part_of") and not d.get("mounted_on"):
+        if not d.get("part_of") and not (
+                vehicle and vehicle in m.entities):
             roots.append(d["id"])
 
 

@@ -117,6 +117,14 @@ mount hero horse drive
 mount squire horse bag
 mount rat horse back
 ent kill dead
+ent add cart Cart 5 2 17 map=main footprint_w=2
+ent set_var cart slots {"box": {"capacity": 2}, "seat": {"capacity": 2, "region": "front"}}
+ent set_var cart __mount_on_vehicle_death keep
+ent add boy Boy 6 3 13 2 map=main team=red
+ent add girl Girl 6 4 13 2 map=main team=blue
+mount boy cart box
+mount girl cart seat
+ent kill cart
 zone new z map=main
 zone fill z rect 9 7 12 9
 zone new aura map=main
@@ -202,6 +210,7 @@ RULES: List[Tuple[str, List[str]]] = [
     ("segment_removal_mode", ["cascade", "split", "death"]),
     ("spawn_block_mode", ["refuse", "nearest"]),
     ("mount_on_vehicle_death", ["keep", "kill"]),
+    ("mount_on_wreck", ["free"]),
     ("anchored_zone_on_anchor_loss", ["suspend", "freeze"]),
     ("turnorder_change_policy", ["deferred"]),
     ("part_damage_to_main_percent_default", ["100"]),
@@ -227,7 +236,7 @@ TEXTS = ['""', '" "', '"é🜁"', r'"a\nb"', "-", "none", "clear", "default",
          "left", "up", "team=red", "tag:hot", "full", "confirm", "list",
          "(3,4)", "3,4"] + FORMULAS
 UNITS = ["gob", "imp", "dragon", "head", "horse", "hero", "worm", "s1",
-         "claw", "dead", "self", "current", "nobody"]
+         "claw", "dead", "boy", "girl", "cart", "self", "current", "nobody"]
 NEW_NAMES = ["nu1", "nu2", "gob", "z", "fire", "lava", "burn"]
 _NUMBER_SLOT = re.compile(
     r"(x|y|n|w|h|dx|dy|x1|x2|y1|y2|radius|r|count|level|amount|index|turns"

@@ -4414,7 +4414,8 @@ hardcodes**.
   `split_command_args` (`_RAW_SHAPE_TAIL`) and by the Discord / GUI line
   grouping (`shape_command`) and the CLI (`import_unfinished` with an
   open fence). Formulas `is_void`, `void_cells` (loopable), `void_add(x,
-  y, confirm=False)` / `void_remove` (mutating, zone grants settle).
+  y, confirm=False)` / `void_remove` (mutating, zone grants settle). Removing
+  voids re-stamps the map's auras (1646).
 - **Movement verbs:** `!ent tp` / `move` (count first, `allow_diagonal_movement`)
   / `push` / `pull` / `swap`, group moves (`group:<name>`,
   `mount_group_move_mode`), formula `move_entity` / `move_step` (a real
@@ -4815,6 +4816,30 @@ hardcodes**.
   despawns one (`despawn_entity`); internal removals close the chain
   (`_splice_out_segment`). A promoted head never acts by itself (418-422,
   592).
+- **Riders on a wreck** (user design, 1642-1645): a rider kept on its dead
+  vehicle (`mount_on_vehicle_death keep`) keeps its link to the corpse, and
+  `mount_on_wreck` (`__mount_on_wreck` of the rider > the seat's `on_wreck`
+  > the vehicle's `__mount_on_wreck` > the rule; `Match.wreck_mode`) says
+  how it sits there. **seated** (default): still aboard
+  (`Entity.is_aboard` = `is_mounted` or `Match.sits_on_wreck`; is_mounted
+  alone means a LIVING vehicle, so code that reads the vehicle uses it and
+  code asking "is it off the ground, does something else move it" uses
+  is_aboard): every movement verb refuses it until it dismounts (around
+  the wreck's body, `_drop_cell`), a seat without a region hides it, it
+  blocks no cell, and a dragged wreck (`corpse_move`: `_wreck_drag_plan`
+  checks, `_wreck_dragged` carries) takes it and what it carries along, to
+  another map too, with a carried rider's zone hooks. **free**: a unit on
+  the ground where its seat was; its first completed move
+  (`fire_entity_moved`), boarding something, or the wreck dragged from
+  under it ends the link (on_dismounted). Either way a revive has it aboard
+  again, seat actions and steering need a living vehicle, and nobody boards
+  a wreck. A corpse write that takes the seat (`_wreck_seats_gone`) or the
+  corpse going for good (`corpses_gone`, given the records taken) puts it
+  down on the ground there. The formulas is_mounted / mount_of / slot_of
+  answer for a seated one (mount_of a corpse's id), `riders(<corpse>)` lists
+  the linked ones, `!mount list` the wrecks. A vehicle that died in the
+  middle of a move keeps its riders where it died (`seats`). A body part
+  destroyed as a limb stays a unit: its riders ride on as before.
 - **Mounts:** a vehicle is any unit with a `slots` var; a slot has
   `capacity`, `cost` (formula), `condition` (formula, fail-open), `region`
   (where the rider is drawn and targeted; none = hidden inside; several
@@ -4845,7 +4870,8 @@ hardcodes**.
   order the death effect (`__mount_death_effect` > the slot's
   `death_effect` > the vehicle's var named by `mount_death_effect_var` >
   the `mount_death_effect` rule) and `on_mount_vehicle_death` (`vehicle`,
-  `slot` bound), then its fate, eject / kill / keep (`__mount_on_vehicle_
+  `slot` bound; until its fate is settled, `FATES_PENDING`, a hook that
+  moves a rider throws it clear), then its fate, eject / kill / keep (`__mount_on_vehicle_
   death` > the slot's `on_vehicle_death` > the vehicle's
   `__mount_on_vehicle_death` > the `mount_on_vehicle_death` rule; an
   invalid value is skipped with a ⚠️; keep needs a corpse, else eject).
@@ -4876,11 +4902,7 @@ hardcodes**.
   stays there; move_kind `mount` / `dismount`, `carried` for an ejection by
   the vehicle's fate. A write that takes a slot away (`_seats_gone`, after
   the var hooks of a write or delete under `slots`) puts its riders down
-  beside the vehicle with a line (user call, 1634). A rider kept on a wreck (`keep`) is freed when the corpse
-  goes for good (`corpses_gone`, `_off_the_wreck`: the link latched onto a
-  later unit under the id) and is back on its seat's cells when it is
-  revived (1596);
-  a dead rider revives
+  beside the vehicle with a line (user call, 1634); a dead rider revives
   unmounted; transform re-checks a mounted rider's slot (and a vehicle's
   riders) per `transform_rider_mismatch_mode`. Boarding legality is the GM's
   call through slot conditions — a built-in boarding range was REJECTED.
@@ -5037,7 +5059,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   keep their offsets and the trail vars move too, a part landing off the
   map refusing the drag (R3, 1232; a revive displaced by
   `revive_blocked_mode nearest` shifts the trail the same way); no tile
-  or zone hook fires (§8). The
+  or zone hook fires (§8) but those of the riders seated on a wreck, which
+  go along (§7.10). The
   non-host pre-check of `!ent` lets these subcommands
   (`_ENT_CORPSE_SUBS`) name a visible corpse (`_typed_corpse` for the
   writes: a host reaches any).
@@ -6970,8 +6993,9 @@ design is `docs/zones_prefabs_design.md` §5-§9) (908-915).
   (stack, tick_when, max_level, hooks, tag filters) and zone definitions
   (943; `_check_zone_definition`: grant condition, effects, looks, shape,
   which `!system import` runs too, 1565; a tile template's looks the same
-  way). A unit standing on a wreck a corpse holds is saved standing on
-  its own, with a note.
+  way). A rider kept on a wreck (§7.10) is saved with its link when the
+  corpse is saved too (`mounted_on` then names a corpse of the prefab) and
+  stamped aboard the copy, else standing on its own, with a note.
 - **Stamping** (`stamp_prefab`, `!prefab stamp <name> <x> <y> [map=]
   [mode=] [rotate=] [flip=] [team=] [confirm]`, a host command): refused
   unless the match's system is the prefab's or inherits from it
@@ -7988,11 +8012,6 @@ rejected already. Update this section in the PR that resolves an item.
 
 ### Undecided (ask before changing)
 
-- **Riders kept on a wreck** (`mount_on_vehicle_death keep`; user: not sure
-  in either direction, discuss later, maybe a gamerule): such a rider can
-  walk away while its link to the wreck stays. Options: a) it stays seated
-  until it dismounts, and dragging the wreck takes it along; b) it is free,
-  and moving off ends the link.
 - **Partial references in status instances and passives** (user: discuss
   after partial templates shipped): today only var subtrees reference
   partials; statuses and passives stay template-owned.

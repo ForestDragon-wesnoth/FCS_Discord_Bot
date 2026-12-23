@@ -8177,7 +8177,7 @@ class FormulaEngine:
                 try:
                     # As `!ent tp` does: a passenger is refused and a
                     # driver moves its vehicle (the rig, riders and all).
-                    e = e._mount_move_redirect() if e.is_mounted else e
+                    e = e._mount_move_redirect() if e.is_aboard else e
                     match.surface_log(match.move_to_map(e, x, y, dest.name))
                 except VTTError as ex:
                     raise FormulaError(f"move_entity: {ex}")
@@ -12135,7 +12135,8 @@ class FormulaEngine:
             drag the corpse of `eid` so its body's top-left cell is (x, y)
             (#329), on map= (or a coordinate's map) else the map it lies on.
             The whole body must be on the map and off void cells; units and
-            other corpses don't stop it, and no tile or zone hook fires.
+            other corpses don't stop it, and no tile or zone hook fires for
+            it. Riders sitting on a wreck go along (mount_on_wreck).
             Returns the cell ([x, y, map] on a map other than the
             formula's)."""
             eid = str(_eid(eid_t))
@@ -13068,7 +13069,8 @@ class FormulaEngine:
 
         def _dismount(rider: Any, x: Any = None, y: Any = None) -> bool:
             """dismount(rider [,x,y]): disembark a rider to (x,y) or the
-            nearest free cell. Raises if not mounted / no room. True."""
+            nearest free cell, off its vehicle or off the wreck it was kept
+            on (mount_on_wreck). Raises if not mounted / no room. True."""
             try:
                 xi = _cell_arg(x, "dismount", "x") if x is not None else None
                 yi = _cell_arg(y, "dismount", "y") if y is not None else None
@@ -13091,19 +13093,22 @@ class FormulaEngine:
             return match.sits_in(rid, str(vid), str(slot))
 
         def _is_mounted(eid: Any) -> bool:
-            """is_mounted(eid): True iff the entity is riding a vehicle."""
+            """is_mounted(eid): True iff the entity is riding a vehicle, or
+            sits on the wreck of one (mount_on_wreck seated)."""
             e = match.entities.get(_eid(eid))
-            return bool(e is not None and e.is_mounted)
+            return bool(e is not None and e.is_aboard)
 
         def _mount_of(eid: Any) -> str:
-            """mount_of(eid): the vehicle id the entity is riding, or ''."""
+            """mount_of(eid): the vehicle id the entity is riding, or ''. For
+            one sitting on a wreck, the id of the dead vehicle (a corpse:
+            has_corpse() tells)."""
             e = match.entities.get(_eid(eid))
-            return e.mounted_on if (e is not None and e.is_mounted) else ""
+            return e.mounted_on if (e is not None and e.is_aboard) else ""
 
         def _slot_of(eid: Any) -> str:
             """slot_of(eid): the slot name the entity occupies, or ''."""
             e = match.entities.get(_eid(eid))
-            return (e.mount_slot or "") if (e is not None and e.is_mounted) else ""
+            return (e.mount_slot or "") if (e is not None and e.is_aboard) else ""
 
         def _is_vehicle(eid: Any) -> bool:
             """is_vehicle(eid): True iff the entity defines any slots."""
@@ -13111,7 +13116,8 @@ class FormulaEngine:
 
         def _riders(vehicle: Any) -> list:
             """riders(vehicle): ids of every entity riding the vehicle
-            (any slot), in entity order. Loopable."""
+            (any slot), in entity order; for a dead vehicle's id, those kept
+            on its wreck. Loopable."""
             return [e.id for e in match.vehicle_riders(_eid(vehicle))]
 
         def _slot_riders(vehicle: Any, slot: Any) -> list:

@@ -26591,7 +26591,7 @@ value of its own `__mount_on_vehicle_death`, its slot's
 rule: the driver dies with the cab (slot kill), the boss steps out (its
 own eject beats the van's keep), the crate stays aboard the corpse (the
 van's keep), and the pup's typo is reported and skipped, so the van's
-keep applies to it too. Kept riders read as unmounted while the van is
+keep applies to it too. Kept riders sit on the wreck while the van is
 a corpse; the revive brings the van back with both aboard.
 A van that leaves no corpse (`__death_result` delete) ejects even kept
 riders. A cart with no settings uses the rules: the rule's death effect
@@ -62449,7 +62449,7 @@ SCENARIO 1557 — Prefabs keep a rider on a rider, a unit on a wreck, summed lay
 !ent add ally Ally 10 1 6 4
 !ent set_var ally target horse
 !prefab save camp 1 1 8 8
-?? ⚠️ `jo` rides the corpse of `cart`; the prefab saves it standing on its own.
+?! rides the corpse of
 !prefab show camp
 ?? 3 units
 !match new pf58b Rigs2 14 10
@@ -62458,13 +62458,14 @@ SCENARIO 1557 — Prefabs keep a rider on a rider, a unit on a wreck, summed lay
 ?? 🧱 Stamped prefab `camp`
 !assert "mount_of('imp') == 'hero' and mount_of('hero') == 'horse' and status_level('imp', 'bleed') == 3"
 !assert "entity['jo'].x == 8 and entity['ally'].target == 'horse'"
+!assert "has_corpse('cart') and mount_of('jo') == 'cart' and slot_of('jo') == 'seat'"
 !assert "in_bounds(4, 3) and occupies('horse', 6, 5)"
 
 Expected: the imp rides the hero who rides the horse, all three on the
 horse's cells, and the stamp seats them again (it refused with "Cell
 already occupied", and the prefab couldn't even be shown). Jo sits on the
-wreck of the cart: the prefab takes them along standing on their own,
-with a note (they used to be left out without a word). A status stacking
+wreck of the cart: the prefab takes both along, Jo still aboard (they used
+to be left out without a word). A status stacking
 by summed layers is carried, and a var holding a unit's id may name a
 unit of the same stamp that arrives later.
 
@@ -65745,3 +65746,255 @@ A refused spawn left the id's earlier holder without its record:
 Expected: no zone after the first refusal; the undo gives the wolf back with
 its zone.
 HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1642 — Riders kept on a wreck stay seated: they dismount first, and dragging the wreck takes them along
+----------------------------------------------------------------------------------------------------------------
+!match new r1642 R 16 12
+!match use r1642
+!zone new fire
+!zone fill fire 10 2 13 6
+!zone hook fire on_enter "say(self, 'enters the fire,', move_kind)"
+!ent add van Van 20 4 4 5 footprint_w=2 footprint_h=2
+!ent set_var van slots {"cab": {"capacity": 1, "controls_movement": true}, "bench": {"capacity": 2, "region": "front"}}
+!ent set_var van __mount_on_vehicle_death keep
+!ent add dan Dan 10 1 1 9
+!ent add ann Ann 10 1 2 8
+!ent add bob Bob 10 1 3 7
+!ent add foe Foe 10 1 9 1
+!ent face van down
+!mount dan van cab
+!mount ann van bench
+!mount bob van bench
+!ent kill van
+!mount list
+?? - `van` (a wreck): cab: `dan`; bench: `ann`, `bob`
+!assert "mount_of('ann') == 'van' and slot_of('dan') == 'cab' and riders('van') == ['dan', 'ann', 'bob']"
+
+The bench is open, the cab isn't: Dan is still inside.
+!assert "'ann' in entities_at(5, 5) and 'dan' not in entities_at(4, 4)"
+
+Nobody moves off without getting off first, by any verb:
+!ent move ann 1 right
+?? ❌ 'ann' sits on the wreck of 'van' in slot 'bench' and can't move on its own — dismount first.
+!ent move dan 1 right
+?? dismount first
+!ent push ann right 1
+?? dismount first
+!ent swap ann foe
+?? dismount first
+!mount switch ann cab
+?? 'van' is a wreck; nobody can board it.
+
+They are off the ground, so a unit may stand on the wreck:
+!ent tp foe 4 4
+!ent tp foe 1 9
+
+Dragging the wreck takes them along, with the zone hooks of a carried rider
+for those in the open:
+!ent tp van 10 3
+?? Moved the corpse of `van` to (10,3), with `dan`, `ann` and `bob` aboard.
+?? Ann enters the fire, carried
+?! Dan enters
+!assert "entity[ann].x == 11 and entity[ann].y == 4 and entity[bob].x == 10 and entity[dan].x == 10"
+!eval "corpse_move('van', 4, 4)"
+!assert "entity[ann].x == 5 and entity[ann].y == 5"
+!as restart
+
+Ann gets off beside the wreck and is a unit like any other; a revive has the
+others aboard again.
+!mount dismount ann
+!assert "not is_mounted('ann') and not corpses_within(entity[ann].x, entity[ann].y, 0)"
+!ent move ann 1 right
+!ent revive van
+!assert "riders('van') == ['dan', 'bob'] and is_mounted('dan') and not is_mounted('ann')"
+!ent move dan 2 down
+!assert "entity[van].y == 6 and entity[bob].y == 7"
+
+Expected: mount_on_wreck is `seated` by default, so a kept rider sits on the
+wreck as it sat on the vehicle: hidden in a closed seat, off the ground, moved
+only by the wreck. It could walk away before while still linked to it.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1643 — mount_on_wreck free: the first move ends the link, and the order rider > seat > vehicle > rule
+--------------------------------------------------------------------------------------------------------------
+!match new r1643 R 16 12
+!match use r1643
+!gpassive add off on_dismounted "say(self, 'is off', vehicle)"
+!ent add bus Bus 20 6 6 5 footprint_w=2
+!ent set_var bus slots {"deck": {"capacity": 4, "region": "all", "on_wreck": "seated"}, "hold": {"capacity": 4}}
+!ent set_var bus __mount_on_vehicle_death keep
+!ent set_var bus __mount_on_wreck free
+!ent add ann Ann 10 1 1 9
+!ent add bob Bob 10 1 2 8
+!ent add cy Cy 10 1 3 7
+!ent add di Di 10 1 4 6
+!mount ann bus deck
+!mount bob bus deck
+!mount cy bus hold
+!mount di bus hold
+!ent set_var ann __mount_on_wreck free
+!ent set_var di __mount_on_wreck fre
+!ent kill bus
+?? ⚠️ `di`'s __mount_on_wreck is 'fre'; it takes seated / free, so it was skipped.
+!assert "not is_mounted('ann') and is_mounted('bob') and not is_mounted('cy') and not is_mounted('di')"
+!assert "riders('bus') == ['ann', 'bob', 'cy', 'di']"
+
+Ann walks off, which ends the link; Bob can't.
+!ent move ann 2 up
+?? Ann is off Bus
+!assert "riders('bus') == ['bob', 'cy', 'di']"
+!ent move bob 2 up
+?? dismount first
+
+The wreck is dragged from under Cy; Bob goes along.
+!mount dismount di 9 9
+!assert "entity[di].x == 9 and riders('bus') == ['bob', 'cy']"
+!ent tp bus 10 6
+?? with `bob` aboard
+?? Cy is off Bus
+!assert "entity[cy].x == 6 and riders('bus') == ['bob']"
+
+Under the rule alone, a rider who hasn't moved is aboard again after a revive.
+!ent add cart Cart 20 2 11 5
+!ent set_var cart slots.seat.capacity 2
+!ent set_var cart __mount_on_vehicle_death keep
+!system set default mount_on_wreck free
+!mount cy cart seat
+!mount ann cart seat
+!ent kill cart
+!assert "not is_mounted('cy') and not is_mounted('ann')"
+!ent tp ann 1 1
+!ent revive cart
+!assert "riders('cart') == ['cy'] and is_mounted('cy')"
+
+Expected: under `free` a kept rider stands where its seat was, a unit like any
+other, until it moves or the wreck is dragged from under it. The rider's own
+var beats its seat's key, which beats the vehicle's var, which beats the rule;
+a value that is neither is named when the vehicle dies and skipped.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1644 — A wreck dragged to another map, a wreck that loses a seat or goes for good, riders thrown off as it dies
+------------------------------------------------------------------------------------------------------------------------
+!match new r1644 R 16 12
+!match use r1644
+!map new cave 14 10
+!tile def new trap
+!tile def hook trap on_enter "say(self, 'steps in the trap,', move_kind)"
+!tile place trap 3 3 map=cave
+!ent add ogre Ogre 40 4 4 5 map=main footprint_w=2 footprint_h=2
+!ent set_var ogre slots {"back": {"capacity": 1, "region": "center"}, "sack": {"capacity": 1}}
+!ent set_var ogre __mount_on_vehicle_death keep
+!ent add gus Gus 10 1 1 9 map=main
+!part add gus tail Tail 5 5
+!part locate tail 3 4
+!ent add dan Dan 10 1 2 8 map=main
+!zone new halo map=main
+!mount gus ogre back
+!mount dan ogre sack
+!zone anchor halo gus 1
+!ent kill ogre
+
+Everything Gus has goes along: the tail in its place beside them, the aura.
+!ent tp ogre 3 3 cave
+?? on map `cave` (from `main`), with `gus` and `dan` aboard.
+!assert "map_of('gus') == 'cave' and map_of('tail') == 'cave' and entity[tail].x == 2 and zone_size('halo') == 9"
+!ent tp ogre 1 5 main
+?? ❌ part `tail` would land at (0,5), outside map `main` (16x12).
+!assert "map_of('gus') == 'cave' and corpse_cell('ogre') == [3, 3, 'cave']"
+
+The wreck loses a seat: its rider is put down beside it.
+!ent unset_var ogre slots.back
+!assert "not is_mounted('gus') and corpses_within(entity[gus].x, entity[gus].y, 0, map='cave') == []"
+
+The wreck goes: Dan, hidden in the sack until now, lands on the trap there.
+!corpse remove ogre
+?? Dan steps in the trap, carried
+!assert "mount_of('dan') == '' and 'dan' in entities_at(3, 3, map='cave')"
+
+A rider's hook as the vehicle dies throws it clear, whatever its fate:
+!ent add cart Cart 10 8 8 map=main
+!ent set_var cart slots.seat.capacity 1
+!ent tp dan 2 2 main
+!mount dan cart seat
+!passive add dan leap on_mount_vehicle_death "move_entity(self, 12, 8)"
+!ent kill cart
+!assert "entity[dan].x == 12 and entity[dan].y == 8 and riders('cart') == []"
+
+Expected: a dragged wreck carries its riders' parts and auras to another map
+or stays where it is; a rider whose seat or wreck is gone comes down on the
+ground there with its hooks; an ejected rider that leapt off in its death hook
+stays where it landed (it was put back beside the wreck).
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1645 — Kept riders in prefabs, and a vehicle that dies in the middle of its move
+-----------------------------------------------------------------------------------------
+!match new r1645 R 20 12
+!match use r1645
+!system set default mount_on_vehicle_death keep
+!ent add van Van 20 2 2 5 footprint_w=2 footprint_h=2
+!ent set_var van slots {"cab": {"capacity": 1, "controls_movement": true}, "bench": {"capacity": 2, "region": "front"}}
+!ent add dan Dan 10 1 8 9
+!ent add ann Ann 10 1 9 8
+!ent add bob Bob 10 1 10 7
+!ent face van down
+!mount dan van cab
+!mount ann van bench
+!mount bob van bench
+
+The driver takes the van onto deadly ground: all of them are there with the wreck.
+!tile set 6 3 deadly 1
+!tile hook 6 3 on_enter "kill(self)"
+!zone new mire
+!zone fill mire 4 1 8 8
+!zone hook mire on_enter "say(self, 'enters the mire,', move_kind)"
+!ent tp dan 5 2
+?? 💀 **Van** (`van`) died.
+?? Ann enters the mire, carried
+!assert "corpse_cell('van') == [5, 2] and entity[dan].x == 5 and entity[ann].x == 6 and entity[ann].y == 3 and entity[bob].x == 5"
+
+A prefab of the wreck keeps them on it, each on its own place of the bench:
+!prefab save scene 5 2 6 3
+?? 3 units
+!prefab stamp scene 12 4
+!assert "riders('van2') == ['dan2', 'ann2', 'bob2'] and entity[ann2].x == 13 and entity[dan2].x == 12"
+!ent revive van2
+!assert "entity[ann2].x == 13 and entity[bob2].x == 12 and is_mounted('dan2')"
+
+Without the wreck they are saved standing on their own:
+!prefab save crew 5 2 6 3 only=units
+?? ⚠️ `ann` rides the corpse of `van`, which isn't saved; the prefab saves it standing on its own.
+
+Expected: the riders sit where the van died (they were left on the cells it
+came from); a stamped wreck has its riders aboard, and a revive of the copy
+finds them in their seats.
+
+
+SCENARIO 1646 — Two older bugs beside it: an aura cut by voids, a seat past the map's edge
+------------------------------------------------------------------------------------------
+!match new r1646 R 10 10
+!match use r1646
+!ent add mage Mage 10 5 5 5
+!zone new halo
+!zone anchor halo mage 1
+!map void add 6 6
+!assert "zone_size('halo') == 8"
+!map void remove 6 6
+!assert "zone_size('halo') == 9"
+
+A 2x2 cart inside a barge at the map's corner:
+!ent add barge Barge 10 10 10
+!ent set_var barge slots.hold.capacity 1
+!ent add cart Cart 10 2 2 footprint_w=2 footprint_h=2
+!ent set_var cart slots {"bed": {"capacity": 1, "region": "back"}}
+!ent face cart up
+!mount cart barge hold
+!ent add imp Imp 5 1 8 3
+!mount imp cart bed
+!assert "in_bounds(entity[imp].x, entity[imp].y)"
+
+Expected: the aura gets its cell back once the void is gone (it kept the hole
+until the mage moved); the imp's place is on the map (it was at row 11).

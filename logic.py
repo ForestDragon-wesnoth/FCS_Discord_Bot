@@ -4877,7 +4877,29 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "`__mount_on_vehicle_death` var, this rule. Before the fates, "
             "each rider's death effect runs (mount_death_effect) and "
             "on_mount_vehicle_death fires. A vehicle removed without dying "
-            "(a despawn, a transfer) ejects its riders with no effects."
+            "(a despawn, a transfer) ejects its riders with no effects. "
+            "What a kept rider may do on the wreck: mount_on_wreck."
+        ),
+    },
+    # A rider kept on its dead vehicle (mount_on_vehicle_death keep): still
+    # aboard the wreck, or standing where its seat was.
+    "mount_on_wreck": {
+        "default": "seated",
+        "schema": {"type": "enum", "choices": ["seated", "free"]},
+        "desc": (
+            "How a rider kept on a wreck (mount_on_vehicle_death keep) sits "
+            "there: 'seated' (default: still aboard. It can't move until it "
+            "dismounts, a seat without a `region` keeps it hidden inside, "
+            "it doesn't block the ground, and dragging the wreck takes it "
+            "along) or 'free' (it stands on the ground where its seat was "
+            "and may walk off; its first move, or the wreck dragged from "
+            "under it, ends the link). Until the link ends, a revive of the "
+            "vehicle has the rider aboard again. The seat's actions and "
+            "steering need a living vehicle either way. Per rider the first "
+            "of these applies: the rider's `__mount_on_wreck` var, its "
+            "slot's `on_wreck` key, the vehicle's `__mount_on_wreck` var, "
+            "this rule. A body part destroyed as a limb stays on its body, "
+            "so its riders ride on as before."
         ),
     },
     "mount_death_effect_var": {
@@ -13040,6 +13062,7 @@ ENGINE_UNIT_VAR_KEYS: "frozenset[str]" = frozenset("__" + k for k in (
     "death_mode",
     "death_result", "reactions_while_hidden", "reaction_mode",
     "reactions_per_window", "mount_on_vehicle_death", "mount_death_effect",
+    "mount_on_wreck",
     "map_vehicle_death_map", "map_vehicle_death_effect",
     "map_vehicle_corpses", "map_vehicle_existing_corpses",
     "cell_stackable", "watcher_sources", "watcher_sources_add",
@@ -13059,6 +13082,12 @@ ENGINE_UNIT_VAR_KEYS: "frozenset[str]" = frozenset("__" + k for k in (
 # start may still use the part's actions (destroyed_parts_act).
 PARTS_DYING: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar(
     "vtt_parts_dying", default=frozenset())
+
+# The riders of a vehicle that just died whose fate isn't settled yet, as
+# (match id, unit id), while their death effects and on_mount_vehicle_death
+# run: nothing keeps them aboard the wreck, so a hook may throw them off it.
+FATES_PENDING: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar(
+    "vtt_fates_pending", default=frozenset())
 
 # The fields of an action record that hold formulas (#371 reads them).
 ACTION_FORMULA_KEYS: "frozenset[str]" = frozenset({
@@ -15416,6 +15445,16 @@ class Entity:
         return bool(mo) and self._match is not None and mo in self._match.entities
 
     @property
+    def is_aboard(self) -> bool:
+        """is_mounted, or seated on the wreck of its vehicle (kept there by
+        mount_on_vehicle_death, mount_on_wreck seated): off the ground, moved
+        by what it sits on, able to move itself once it dismounts."""
+        mo, m = self.mounted_on, self._match
+        if not mo or m is None:
+            return False
+        return mo in m.entities or m.sits_on_wreck(self)
+
+    @property
     def is_hidden_rider(self) -> bool:
         """A rider in a slot with NO `region` — tucked inside the vehicle:
         hidden from the map, off the ground (no occupancy), and excluded
@@ -15436,6 +15475,9 @@ class Entity:
                         and str(sd.get("region", "")).strip()):
                     return True
                 e = e._match.entities.get(e.mounted_on)
+            elif e.mounted_on and e.is_aboard:
+                # On a wreck: its seat reads as it did on the vehicle.
+                return not e._match.wreck_seat_shown(e)
             elif e.part_of and e._match is not None \
                     and not e.is_located_part:
                 e = e._match.entities.get(e.part_of)
@@ -15450,7 +15492,7 @@ class Entity:
         a rider in the saddle), but still carried by the vehicle and not
         blocking the ground. Not when what it rides is itself hidden
         inside something."""
-        return self.is_mounted and not self.is_hidden_rider
+        return self.is_aboard and not self.is_hidden_rider
 
     @property
     def is_cell_stackable(self) -> bool:
@@ -15481,9 +15523,14 @@ class Entity:
             raise VTTError(
                 f"`{self.id}` is a body part sitting on `{root.id}`'s body: "
                 f"move `{root.id}` (or `!part locate` the part first).")
-        if not self.is_mounted:
+        if not self.is_aboard:
             return self
         m = self._match
+        if not self.is_mounted:
+            raise VTTError(
+                f"'{self.id}' sits on the wreck of '{self.mounted_on}' in "
+                f"slot '{self.mount_slot}' and can't move on its own — "
+                f"dismount first.")
         sd = m.slot_def(self.mounted_on, self.mount_slot) or {}
         if sd.get("controls_movement"):
             return m.entities[self.mounted_on]
@@ -22580,7 +22627,7 @@ class Match:
             log.append(f"⚠️ Map `{name}` was kept: the deaths on it took "
                        f"every other map, and a match needs one.")
             return log
-        gone_corpses = list(mp.corpses)
+        gone_corpses = dict(mp.corpses)
         gone_zones = {f"zone:{z}" for z in mp.zones}
         del self.maps[mp.name]
         self._forget_map(mp.name)
@@ -23407,9 +23454,15 @@ class Match:
         for mp in maps:
             for u in self._turn_sorted(
                     [u for u in self.units_on_map(mp.name)
-                     if not u.part_of and not u.mounted_on]):
+                     if not u.part_of and not u.is_mounted]):
                 if u.id not in self.entities or u.map != mp.name:
                     continue
+                if u.mounted_on:
+                    # Kept on a wreck lying there: it leaves without it.
+                    ox, oy = u.x, u.y
+                    log.extend(self._detach_rider(u))
+                    if u.map != mp.name or self._left_its_seat(u, ox, oy):
+                        continue
                 spot = self._eject_spot(u, outer, box)
                 try:
                     if spot is None:
@@ -23784,6 +23837,7 @@ class Match:
         self.rekey_hook_unit_data(_tile_key)
         dropped_tiles = old_tiles - len(mp.tiles)
         dropped_corpses: List[str] = []
+        gone_corpses: Dict[str, Dict[str, Any]] = {}
         kept_corpses: Dict[str, Dict[str, Any]] = {}
         for cid, corpse in mp.corpses.items():
             x, y = _corpse_cell(corpse)
@@ -23799,9 +23853,10 @@ class Match:
                 kept_corpses[cid] = corpse
             else:
                 dropped_corpses.append(str(cid))
+                gone_corpses[str(cid)] = corpse
         dropped_corpses.sort()
         mp.corpses = kept_corpses
-        self.corpses_gone(dropped_corpses)
+        self.corpses_gone(gone_corpses)
 
         # Shift + clip zone cells.
         clipped_cells = 0
@@ -23940,8 +23995,7 @@ class Match:
             cut = cut_ids()
         dropped_corpses = sorted(str(cid) for c in added
                                  for cid in mp.corpse_ids_at(*c))
-        for cid in dropped_corpses:
-            mp.take_corpse(cid)
+        gone_corpses = {cid: mp.take_corpse(cid) for cid in dropped_corpses}
         dropped_tiles = 0
         for c in added:
             cell = mp.tiles.pop(c, None)
@@ -23971,7 +24025,10 @@ class Match:
         mp.voids = set(target)
         # Once the map has its new shape: a rider kept on a wreck that went
         # looks for a cell here.
-        self.corpses_gone(dropped_corpses)
+        self.corpses_gone(gone_corpses)
+        if removed:
+            # A ring a void cut gets its cells back (as after a resize).
+            self.restamp_all_anchors(mp)
         return ({"added": len(added), "removed": len(removed),
                  "killed": killed, "dropped_tiles": dropped_tiles,
                  "dropped_corpses": dropped_corpses, "unseen": unseen,
@@ -25238,6 +25295,68 @@ class Match:
         sd = self.vehicle_slots(vid).get(slot)
         return sd if isinstance(sd, dict) else None
 
+    # ---- riders on a wreck (mount_on_wreck) ---------------------------------
+    _WRECK_MODES = ("seated", "free")
+
+    def wreck_of(self, e: "Entity"
+                 ) -> Optional[Tuple[int, int, Dict[str, Any], "Map"]]:
+        """The corpse of the vehicle `e` was kept on (find_corpse's shape);
+        None when it rides a living vehicle or nothing."""
+        vid = e.mounted_on
+        if not vid or vid in self.entities:
+            return None
+        return self.find_corpse(vid)
+
+    @staticmethod
+    def wreck_seat(corpse: Dict[str, Any], slot: Optional[str]
+                   ) -> Optional[Dict[str, Any]]:
+        """The definition of seat `slot` a wreck's data holds, or None."""
+        ent = corpse.get("entity") if isinstance(corpse, dict) else None
+        cv = ent.get("vars") if isinstance(ent, dict) else None
+        slots = cv.get("slots") if isinstance(cv, dict) else None
+        sd = slots.get(slot) if isinstance(slots, dict) and slot else None
+        return sd if isinstance(sd, dict) else None
+
+    def wreck_mode(self, e: "Entity", corpse: Dict[str, Any],
+                   notes: Optional[List[str]] = None) -> str:
+        """How `e`, kept on the wreck `corpse`, sits there: `seated` or
+        `free` (rider var > slot key > vehicle var > mount_on_wreck). A value
+        that is neither is skipped, named in `notes`."""
+        vid, slot = e.mounted_on, e.mount_slot
+        ent = corpse.get("entity") if isinstance(corpse, dict) else None
+        cv = ent.get("vars") if isinstance(ent, dict) else None
+        for where, val in (
+                (f"`{e.id}`'s __mount_on_wreck",
+                 e.vars.get("__mount_on_wreck")),
+                (f"slot `{slot}`'s on_wreck",
+                 (self.wreck_seat(corpse, slot) or {}).get("on_wreck")),
+                (f"`{vid}`'s __mount_on_wreck",
+                 cv.get("__mount_on_wreck") if isinstance(cv, dict)
+                 else None)):
+            if val is None:
+                continue
+            if val in self._WRECK_MODES:
+                return val
+            if notes is not None:
+                notes.append(f"⚠️ {where} is {val!r}; it takes seated / "
+                             f"free, so it was skipped.")
+        v = str(self.rules.get("mount_on_wreck", "seated"))
+        return v if v in self._WRECK_MODES else "seated"
+
+    def sits_on_wreck(self, e: "Entity") -> bool:
+        """Whether `e` is still aboard its dead vehicle (mount_on_wreck
+        seated). Not while its fate is being settled."""
+        if (self.id, e.id) in FATES_PENDING.get():
+            return False
+        loc = self.wreck_of(e)
+        return loc is not None and self.wreck_mode(e, loc[2]) == "seated"
+
+    def wreck_seat_shown(self, e: "Entity") -> bool:
+        """Whether the seat `e` has on a wreck is an open one (a `region`)."""
+        loc = self.wreck_of(e)
+        sd = self.wreck_seat(loc[2], e.mount_slot) if loc else None
+        return bool(sd and str(sd.get("region") or "").strip())
+
     def is_vehicle(self, vid: str) -> bool:
         """True iff `vid` defines at least one slot."""
         return bool(self.vehicle_slots(vid))
@@ -25317,6 +25436,8 @@ class Match:
         if rider is None:
             return False, f"no entity '{rider_id}'."
         if veh is None:
+            if self.find_corpse(vid) is not None:
+                return False, f"'{vid}' is a wreck; nobody can board it."
             return False, f"no vehicle '{vid}'."
         if rider_id == vid:
             return False, "an entity can't mount itself."
@@ -25361,7 +25482,11 @@ class Match:
         sd = self.slot_def(vid, rider.mount_slot) or {}
         region = str(sd.get("region", "")).strip()
         if region:
-            cells = self.region_cells_of(veh, region)
+            # A vehicle inside another can be larger than the room it has at
+            # the map's edge: only its cells on the map seat anyone.
+            mp = self.map_of(veh)
+            cells = [c for c in self.region_cells_of(veh, region)
+                     if mp.in_bounds(*c)]
             if cells:
                 occ = self.slot_occupants(vid, rider.mount_slot)
                 try:
@@ -25413,7 +25538,7 @@ class Match:
     def move_mark(self, e: "Entity") -> Tuple[Any, ...]:
         """Where `e` is and whether it sits on something (a seat, a body it
         is glued to or a region of), for move_settled."""
-        return (e.map, e.x, e.y, bool(e.mounted_on),
+        return (e.map, e.x, e.y, e.is_aboard,
                 e.is_glued_part or e.is_region_part)
 
     def move_settled(self, e: "Entity", mark: Tuple[Any, ...]) -> bool:
@@ -25502,7 +25627,7 @@ class Match:
         try:
             for rid, mname, old in before:
                 r = self.entities.get(rid)
-                if (r is None or not r.is_alive or not r.is_mounted
+                if (r is None or not r.is_alive or not r.is_aboard
                         or r.is_hidden_rider):
                     continue
                 omp, nmp = self.maps.get(mname), self.map_of(r)
@@ -25517,7 +25642,7 @@ class Match:
                     log.extend(self.fire_footprint_zone_exit(
                         rid, old, new if same else [], omp))
                 r = self.entities.get(rid)
-                if r is None or not r.is_alive or not r.is_mounted:
+                if r is None or not r.is_alive or not r.is_aboard:
                     continue
                 nmp = self.map_of(r)
                 if (omp is nmp) != same:
@@ -25719,7 +25844,7 @@ class Match:
         taken) stands on the free cell nearest the vehicle it left. Returns
         the log; the rider is ready to be seated when its `mounted_on` is
         None and `can_mount` holds, which the ⚠️ line says otherwise."""
-        old = rider.mounted_on
+        old, wreck = rider.mounted_on, self.wreck_of(rider)
         ox, oy = rider.x, rider.y
         seat, omp = self._rider_ground(rider), self.map_of(rider)
         nested = self._nested_riders(rider)
@@ -25733,9 +25858,10 @@ class Match:
             rider.id, f"⚠️ `{rider.id}` doesn't take slot `{slot}` of `{vid}` "
                       f"after its on_dismounted hooks: {reason}"))
         veh = self.entities.get(old) if old else None
-        if veh is not None and (rider.x, rider.y) == (ox, oy) \
-                and rider.map == veh.map:
-            spot = self._find_dismount_cell(rider, veh)
+        if (veh is not None or wreck is not None) \
+                and (rider.x, rider.y) == (ox, oy) \
+                and rider.map == (veh.map if veh is not None else omp.name):
+            spot = self._drop_cell(rider, veh, wreck)
             if spot is not None:
                 rider.move_to(*spot)
                 log.extend(self._land_from_seat(rider, seat, omp, ox, oy,
@@ -25754,11 +25880,17 @@ class Match:
             raise VTTError(reason)
         rider = self.entities[rider_id]
         log: List[str] = []
+        if rider.mounted_on and not rider.is_aboard:
+            # It stands on a wreck it may leave (mount_on_wreck free).
+            log = self._detach_rider(rider)
+            if self.entities.get(rider_id) is not rider or rider.mounted_on:
+                return log
         left = rider.mounted_on
         stood, omp = self._rider_ground(rider), self.map_of(rider)
         nested = self._nested_riders(rider)
         if not left:
-            log, goes_on = self._leave_the_ground(rider, vid, slot)
+            lines, goes_on = self._leave_the_ground(rider, vid, slot)
+            log = log + lines
             if not goes_on:
                 return log
         was = {v: self.carried_rider_cells(v) for v in (left, vid)
@@ -25813,7 +25945,7 @@ class Match:
         vehicle (passenger -> gunner, etc.). Validated like a fresh mount.
         Fires on_dismounted (old slot) then on_mounted (new)."""
         rider = self.entities.get(rider_id)
-        if rider is None or not rider.is_mounted:
+        if rider is None or not rider.is_aboard:
             raise VTTError(f"'{rider_id}' isn't riding anything.")
         vid = rider.mounted_on
         if new_slot == rider.mount_slot:
@@ -25844,10 +25976,18 @@ class Match:
         """Disembark a rider to a free cell. Uses (x, y) if given (must be a
         valid placement); otherwise searches outward from the vehicle for the
         nearest cell that fits the rider's footprint. Fires on_dismounted,
-        then the hooks of landing there (_land_from_seat)."""
+        then the hooks of landing there (_land_from_seat). A rider sitting
+        on a wreck gets off it the same way; one standing on it
+        (mount_on_wreck free) teleports to (x, y), or only ends the link."""
         rider = self.entities.get(rider_id)
-        if rider is None or not rider.is_mounted:
+        if rider is None or not (rider.is_aboard
+                                 or self.wreck_of(rider) is not None):
             raise VTTError(f"'{rider_id}' isn't riding anything.")
+        if not rider.is_aboard:
+            if x is not None and y is not None \
+                    and (int(x), int(y)) != (rider.x, rider.y):
+                return rider.tp(int(x), int(y))
+            return self._off_the_wreck(rider)
         vid = rider.mounted_on
         was = self.carried_rider_cells(vid)
         log = self._dismount(rider, x, y)
@@ -25858,6 +25998,7 @@ class Match:
         """dismount_entity's own work: the drop cell, the hooks, the move."""
         rider_id = rider.id
         veh = self.entities.get(rider.mounted_on)
+        wreck = self.wreck_of(rider)
         # Resolve the drop cell FIRST (rider still mounted, so it's excluded
         # from occupancy and can't block itself) — only commit if it fits.
         if x is not None and y is not None:
@@ -25865,7 +26006,7 @@ class Match:
                                      standing=True)
             dest = (int(x), int(y))
         else:
-            dest = self._find_dismount_cell(rider, veh)
+            dest = self._drop_cell(rider, veh, wreck)
             if dest is None:
                 raise VTTError(
                     f"no free cell to dismount '{rider_id}' near the vehicle.")
@@ -25880,9 +26021,9 @@ class Match:
             # A hook may have put a unit there meanwhile.
             self._validate_placement(rider, *dest, None)
         except VTTError:
-            dest = self._find_dismount_cell(
+            dest = self._drop_cell(
                 rider, veh if veh is not None and veh.id in self.entities
-                else None)
+                else None, wreck)
             if dest is None:
                 log.append(self.unit_line(
                     rider.id, f"⚠️ No free cell fits `{rider.id}` near its "
@@ -25893,6 +26034,17 @@ class Match:
         self._rebuild_turn_order()
         return log + self._land_from_seat(rider, seat, omp, ox, oy, nested,
                                           "dismount")
+
+    def _drop_cell(self, rider: "Entity", veh: Optional["Entity"],
+                   wreck: Optional[Tuple[int, int, Dict[str, Any], "Map"]]
+                   ) -> Optional[Tuple[int, int]]:
+        """Where `rider` gets off vehicle `veh` or a `wreck` (wreck_of): off a
+        wreck around its body, whose cells a revive needs."""
+        if veh is None and wreck is not None:
+            x, y, corpse, mp = wreck
+            return self._eject_spot(
+                rider, mp, (x, y) + tuple(self._corpse_footprint(corpse, mp)))
+        return self._find_dismount_cell(rider, veh)
 
     def _find_dismount_cell(self, rider: "Entity",
                             veh: Optional["Entity"]) -> Optional[Tuple[int, int]]:
@@ -26265,6 +26417,8 @@ class Match:
             seat = (list(self.entity_cells(rider))
                     if str(sat_in.get("region") or "").strip() else [])
         nested = self._nested_riders(rider)
+        if sat_in is not None and not seat:
+            nested = [(r, mname, []) for r, mname, _cells in nested]
         log = self._detach_rider(rider)
         if rider.map != was_on or self._left_its_seat(rider, ox, oy):
             return log
@@ -26283,13 +26437,17 @@ class Match:
 
     def _mount_vehicle_died(self, vid: str, vars_: Dict[str, Any],
                             box: Tuple[int, int, int, int], map_name: str,
-                            remains: bool = False) -> List[str]:
+                            remains: bool = False,
+                            seats: Optional[Dict[str, Tuple[int, int]]] = None
+                            ) -> List[str]:
         """The riders of vehicle `vid`, which just died (its corpse, if any,
         is stored and the unit removed): each rider's death effect and
         on_mount_vehicle_death in turn order, then its fate (eject / kill /
         keep: rider var > slot key > vehicle var > mount_on_vehicle_death;
         keep without a corpse ejects). `remains`: the vehicle stays in the
-        match (a body part destroyed as a dead limb), so keep holds."""
+        match (a body part destroyed as a dead limb), so keep holds. `seats`:
+        each rider's cell on the vehicle where it died (one that died in the
+        middle of a move hadn't carried them there yet)."""
         riders = self._turn_sorted(self.vehicle_riders(vid))
         if not riders:
             return []
@@ -26300,7 +26458,24 @@ class Match:
         if not isinstance(veh_effect, str):
             veh_effect = str(self.rules.get("mount_death_effect", "") or "")
         plan = [(r.id, r.mount_slot) for r in riders]
+        # Until its fate is settled nothing keeps a rider aboard.
+        tok = FATES_PENDING.set(FATES_PENDING.get()
+                                | {(self.id, r.id) for r in riders})
+        try:
+            self._settle_fates(vid, vars_, slots, plan, veh_effect, box,
+                               map_name, remains, log, seats or {})
+        finally:
+            FATES_PENDING.reset(tok)
+        self._rebuild_turn_order()
+        return log
 
+    def _settle_fates(self, vid: str, vars_: Dict[str, Any],
+                      slots: Dict[str, Any],
+                      plan: List[Tuple[str, Optional[str]]], veh_effect: str,
+                      box: Tuple[int, int, int, int], map_name: str,
+                      remains: bool, log: List[str],
+                      seats: Dict[str, Tuple[int, int]]) -> None:
+        """_mount_vehicle_died's own work, its lines added to `log`."""
         def slot_of(slot: Optional[str]) -> Dict[str, Any]:
             sd = slots.get(slot) if slot else None
             return sd if isinstance(sd, dict) else {}
@@ -26352,6 +26527,17 @@ class Match:
             if fate is None:
                 fate = str(self.rules.get("mount_on_vehicle_death", "eject"))
             if fate == "keep" and corpse_kept:
+                FATES_PENDING.set(FATES_PENDING.get() - {(self.id, rid)})
+                loc = self.wreck_of(u)
+                if loc is not None:
+                    self.wreck_mode(u, loc[2], log)
+                    spot = seats.get(rid)
+                    if spot is not None and spot != (u.x, u.y):
+                        went = ([(rid, u.map, self._rider_ground(u))]
+                                + self._nested_riders(u))
+                        u.move_to(*spot)
+                        self._restamp_carried(rid)
+                        log.extend(self._carried_along(went))
                 continue
             if fate == "kill":
                 log.extend(self._detach_rider(u))
@@ -26365,8 +26551,6 @@ class Match:
                 log.extend(self._eject_rider(u, mp, box, slot_of(slot)))
             else:
                 log.extend(self._detach_rider(u))
-        self._rebuild_turn_order()
-        return log
 
     # ---------- stat modifiers (derived / effective stats) ----------
     # Base stats stay plain vars (never mutated); a modifier is a data
@@ -28032,35 +28216,71 @@ class Match:
         """L91: corpses left the match (removed, a map deleted or cut, a
         stamp's replace): the zones their units owned no longer name an
         id nobody holds, and the riders kept on a wreck
-        (mount_on_vehicle_death keep) are off it."""
-        for cid in cids:
+        (mount_on_vehicle_death keep) are off it. `cids` maps each id to the
+        record taken (how its riders sat reads from it)."""
+        recs = cids if isinstance(cids, dict) else {}
+        for cid in list(cids):
             cid = str(cid)
             if cid not in self.entities and self.find_corpse(cid) is None:
                 self._release_owned_zones(cid, corpse_kept=False)
         for r in [e for e in self.entities.values() if e.mounted_on]:
             if self.entities.get(r.id) is r and r.mounted_on \
                     and not self.id_taken(r.mounted_on):
-                self.surface_log(self._off_the_wreck(r))
+                self.surface_log(self._off_the_wreck(
+                    r, recs.get(r.mounted_on)))
 
-    def _off_the_wreck(self, r: "Entity") -> List[str]:
-        """A rider kept on a wreck that is gone: its link goes
-        (on_dismounted), and where riders shared a cell it takes the free
-        cell nearest its own."""
+    def _off_the_wreck(self, r: "Entity",
+                       corpse: Optional[Dict[str, Any]] = None) -> List[str]:
+        """A rider kept on a wreck leaves it where it is (the wreck, its
+        record `corpse`, is gone): its link goes (on_dismounted), and where
+        riders shared a cell it takes the free cell nearest its own. One that
+        sat there (mount_on_wreck seated) lands on the ground, with the hooks
+        of a rider its vehicle puts down."""
+        seated = corpse is not None and self.wreck_mode(r, corpse) == "seated"
+        shown = not seated or bool(str((self.wreck_seat(
+            corpse, r.mount_slot) or {}).get("region") or "").strip())
+        seat = list(self.entity_cells(r)) if shown else []
+        nested = [(i, mname, cells if shown else [])
+                  for i, mname, cells in self._nested_riders(r)]
+        ox, oy, omp = r.x, r.y, self.map_of(r)
         log = self._detach_rider(r)
-        if self.entities.get(r.id) is not r or r.mounted_on:
+        if r.map != omp.name or self._left_its_seat(r, ox, oy):
             return log
         mp = self.map_of(r)
         ig = self._occupancy_ignore(r)
-        if all(mp.in_bounds(cx, cy) and (
+        if not all(mp.in_bounds(cx, cy) and (
                 r.is_cell_stackable
                 or self.cell_occupant(cx, cy, ig, mp) is None)
                for cx, cy in self.entity_cells(r)):
-            return log
-        spot = self._nearest_fit_cell(r, r.x, r.y, mp)
-        if spot is not None:
-            ox, oy = r.x, r.y
+            spot = self._nearest_fit_cell(r, r.x, r.y, mp)
+            if spot is None:
+                return log
             r.move_to(*spot)
-            log = log + self.fire_entity_moved(r.id, ox, oy, *spot)
+        if seated:
+            return log + self._land_from_seat(r, seat, omp, ox, oy, nested,
+                                              "carried")
+        if (r.x, r.y) != (ox, oy):
+            log = log + self.fire_entity_moved(r.id, ox, oy, r.x, r.y)
+        return log
+
+    def _wreck_seats_gone(self, cid: str, was: Any) -> List[str]:
+        """After a write to the `slots` of the corpse of `cid` (they were
+        `was`): a rider kept in a seat the wreck lost is put down beside it,
+        as on a living vehicle (_seats_gone)."""
+        log: List[str] = []
+        for r in self._turn_sorted(self.vehicle_riders(cid)):
+            loc = self.wreck_of(r)
+            if loc is None or self.entities.get(r.id) is not r \
+                    or self.wreck_seat(loc[2], r.mount_slot) is not None:
+                continue
+            if not r.is_aboard:
+                log.extend(self._off_the_wreck(r))
+                continue
+            sd = was.get(r.mount_slot) if isinstance(was, dict) else None
+            x, y, corpse, mp = loc
+            log.extend(self._eject_rider(
+                r, mp, (x, y) + tuple(self._corpse_footprint(corpse, mp)),
+                sd if isinstance(sd, dict) else {}))
         return log
 
     def forget_unit_focus(self, eid: str) -> None:
@@ -30113,8 +30333,11 @@ class Match:
         """The cells `e` needs to exist (a resize, a void edit): its body's,
         none for a rider hidden inside its vehicle, which is off the ground
         and goes where the vehicle goes (L152's rule: at its own size it
-        reached past the map from a vehicle at the edge)."""
-        return [] if e.is_hidden_rider else self.entity_cells(e)
+        reached past the map from a vehicle at the edge). One hidden in a
+        wreck needs the cell it sits on."""
+        if not e.is_hidden_rider:
+            return self.entity_cells(e)
+        return [(e.x, e.y)] if e.is_aboard and not e.is_mounted else []
 
     def entity_occupies(self, e: "Entity", x: int, y: int) -> bool:
         """True iff (x, y) lies within `e`'s footprint at its current
@@ -30243,7 +30466,7 @@ class Match:
             # ground — they never block (the vehicle's own footprint is the
             # occupant), visible riders too (a gunner shares the tank's
             # cell).
-            if e.is_glued_part or e.is_region_part or e.is_mounted:
+            if e.is_glued_part or e.is_region_part or e.is_aboard:
                 continue
             if e.is_alive and not e.is_cell_stackable:
                 return eid
@@ -30256,8 +30479,8 @@ class Match:
         OFF (the Destroyer passes through its own body; a classic-Snake head
         is blocked by it). Other movers see segments as occupying normally.
         Its own riders are ignored too: a vehicle revived from its corpse
-        under mount_on_vehicle_death=keep finds them standing on that cell
-        (they read as ordinary units while it is dead)."""
+        under mount_on_vehicle_death=keep finds them there (standing on the
+        ground, under mount_on_wreck free)."""
         ids: Tuple[str, ...] = (e.id,) + tuple(extra)
         ids += tuple(r.id for r in self.entities.values()
                      if r.mounted_on == e.id and r.id != e.id)
@@ -30305,7 +30528,7 @@ class Match:
         ground themselves (glued / region parts, mounted riders) and units
         not yet placed are skipped."""
         if (e._match is not self or e.id not in self.entities
-                or e.is_glued_part or e.is_region_part or e.mounted_on):
+                or e.is_glued_part or e.is_region_part or e.is_aboard):
             return
         old_cells = set(self.entity_cells(e))
         saved = e.vars
@@ -30363,7 +30586,8 @@ class Match:
         is about to stand on the ground there (a dismount), so a rider
         hidden in its vehicle is checked like any unit."""
         mp = mp or self.map_of(e)
-        if not standing and e.mounted_on and e.mounted_on in self.entities:
+        if not standing and e.mounted_on and (
+                e.mounted_on in self.entities or self.sits_on_wreck(e)):
             sd = self.slot_def(e.mounted_on, e.mount_slot)
             if not (isinstance(sd, dict)
                     and str(sd.get("region", "")).strip()):
@@ -37874,9 +38098,19 @@ class Match:
         Raises when the footprint, a located part or a snake segment has no
         room there, or (`mode` "tp") a cell blocks a teleport."""
         body = self.carried_body(e)
-        ids = tuple(u.id for u in body)
         self.check_map_nesting(body, dest, f"Moving `{e.id}`")
         self._validate_placement(e, x, y, mode, dest)
+        located, offsets = self._carried_landing(e, x, y, dest, body)
+        return body, located, offsets
+
+    def _carried_landing(self, e: "Entity", x: int, y: int, dest: "Map",
+                         body: List["Entity"]
+                         ) -> Tuple[List["Entity"],
+                                    Dict[str, Tuple[int, int]]]:
+        """The located parts among `body` (what `e` carries to (x, y) of map
+        `dest`) and their landing anchors. Raises when one, or a snake
+        segment, has no room there."""
+        ids = tuple(u.id for u in body)
         # Every snake segment needs a cell on the destination too (all or
         # nothing, like the located parts below).
         for head in [u for u in body if self.snake_segments(u.id)]:
@@ -37902,7 +38136,28 @@ class Match:
                         cx, cy, ids, dest) is not None:
                     raise Occupied(f"part `{p.id}` would land on ({cx},{cy}) "
                                    f"of map `{dest.name}`, which is taken.")
-        return body, located, offsets
+        return located, offsets
+
+    def _body_to_map(self, body: List["Entity"], src: "Map",
+                     dest: "Map") -> None:
+        """Put every unit of `body` on map `dest`, with the auras anchored to
+        it (zone names are unique across the match, so they can't clash).
+        The callers place it there."""
+        moving = {u.id for u in body}
+        for zname in [n for n, z in src.zones.items()
+                      if isinstance(z, dict) and z.get("anchor") in moving]:
+            dest.zones[zname] = src.zones.pop(zname)
+            # The old map's cells mean nothing here; the aura is stamped anew
+            # by the caller (a unit moved while it dies stamps none).
+            dest.zones[zname]["cells"] = set()
+            src.zone_touch(zname)
+            dest.zone_touch(zname)
+        for u in body:
+            u.map = dest.name
+        # A board following a unit stays on its last map if it then goes.
+        for rec in self.last_actors.values():
+            if rec and rec[0] in moving:
+                rec[1] = dest.name
 
     def move_to_map(self, e: "Entity", x: int, y: int, map_name: str, *,
                     fire_hooks: bool = True) -> List[str]:
@@ -37945,23 +38200,7 @@ class Match:
             except VTTError as ex:
                 log.append(self.move_stays_line(e, ex))
                 return log
-        # Auras anchored to anything in the body move to the new map (zone
-        # names are unique across the match, so they can't clash).
-        moving = {u.id for u in body}
-        for zname in [n for n, z in src.zones.items()
-                      if isinstance(z, dict) and z.get("anchor") in moving]:
-            dest.zones[zname] = src.zones.pop(zname)
-            # The old map's cells mean nothing here; the aura is stamped anew
-            # below (a unit moved while it dies stamps none).
-            dest.zones[zname]["cells"] = set()
-            src.zone_touch(zname)
-            dest.zone_touch(zname)
-        for u in body:
-            u.map = dest.name
-        # A board following a unit stays on its last map if it then goes.
-        for rec in self.last_actors.values():
-            if rec and rec[0] in moving:
-                rec[1] = dest.name
+        self._body_to_map(body, src, dest)
         for p in located:
             p.move_to(*offsets[p.id])
         e.move_to(x, y)
@@ -38043,9 +38282,16 @@ class Match:
         # head. First, so the parts glued to a segment, its riders and its
         # auras follow the segment's new cell below.
         self._restamp_carried(entity_id)
+        log: List[str] = []
+        if e.mounted_on and e.mounted_on not in self.entities:
+            # It left the wreck it was kept on (mount_on_wreck free).
+            mx, my, mm = e.x, e.y, e.map
+            log = self._detach_rider(e)
+            if e.map != mm or self._left_its_seat(e, mx, my):
+                return log
         # Status-granting zones (#136) follow the move and the auras it
         # carried, before the passives observe it.
-        log: List[str] = self.sync_zone_grants(self.grant_scope(entity_id))
+        log = log + self.sync_zone_grants(self.grant_scope(entity_id))
         if entity_id not in self.entities:
             return log
         from formula import FormulaEngine, EvalCtx
@@ -40363,6 +40609,8 @@ class Match:
             lost_pairs = self.statuses_sourced_by(entity_id)
             for part in self.entity_part_subtree(entity_id):
                 lost_pairs += self.statuses_sourced_by(part.id)
+            seats = {r.id: self.rider_cell(entity_id, r)
+                     for r in self.vehicle_riders(entity_id)}
             e.remove(despawn=False, corpse_kept=(result == "corpse"),
                      defer_riders=True)
             # Cascade: the creature is gone, so its body parts go with it
@@ -40394,7 +40642,8 @@ class Match:
             # or an occupant (or a unit near it) runs that death, credited
             # to this death's killer (L71).
             log.extend(self._mount_vehicle_died(entity_id, dead_vars,
-                                                dead_box, dead_map))
+                                                dead_box, dead_map,
+                                                seats=seats))
             for pid, pvars, pbox, pmap in dead_vehicles:
                 log.extend(self._mount_vehicle_died(pid, pvars, pbox, pmap))
             log.extend(self._map_vehicle_died(entity_id, dead_vars,
@@ -41356,8 +41605,7 @@ class Match:
         loc = self.find_corpse(eid)
         if loc is None:
             return False
-        loc[3].take_corpse(eid)
-        self.corpses_gone([eid])
+        self.corpses_gone({str(eid): loc[3].take_corpse(eid)})
         return True
 
     # ---- corpse writes and moves (#268, #329) ---------------------------
@@ -41463,7 +41711,10 @@ class Match:
         node[keys[-1]] = self.schema_checked(
             f"corpse `{cid}`", cur, path, _own_value(value))
         self._track_corpse_write(corpse, cur, path, False)
+        was = (self.corpse_vars_of(cid) or {}).get("slots")
         self._store_corpse_vars(cid, mp, corpse, cur)
+        if keys[0] == "slots":
+            self.surface_log(self._wreck_seats_gone(cid, was))
         return old
 
     def corpse_var_del(self, cid: str, path: str) -> bool:
@@ -41490,7 +41741,10 @@ class Match:
             return False
         del node[keys[-1]]
         self._track_corpse_write(corpse, cur, path, True)
+        was = (self.corpse_vars_of(cid) or {}).get("slots")
         self._store_corpse_vars(cid, mp, corpse, cur)
+        if keys[0] == "slots":
+            self.surface_log(self._wreck_seats_gone(cid, was))
         return True
 
     def corpse_move(self, cid: str, x: int, y: int,
@@ -41498,9 +41752,10 @@ class Match:
         """Move the corpse of `cid` so its body's top-left cell is (x, y) of
         map `map_name` (None: the map it lies on) (#329): the whole body on
         the map and off void cells; units and other corpses don't stop it
-        (a corpse occupies no cell), and no tile or zone hook fires (a known
-        limitation: dragging a body over a trap triggers nothing). Returns
-        the map it lies on now."""
+        (a corpse occupies no cell), and no tile or zone hook fires for it (a
+        known limitation: dragging a body over a trap triggers nothing). The
+        riders sitting on the wreck go along (_wreck_dragged), those free to
+        leave it stay behind. Returns the map it lies on now."""
         ox, oy, corpse, src = self._corpse_rec(cid)
         dest = src if map_name is None else self.get_map(map_name)
         held = corpse.get("maps") if isinstance(corpse, dict) else None
@@ -41512,6 +41767,7 @@ class Match:
                 raise OutOfBounds(
                     f"corpse `{cid}`: ({cx},{cy}) {dest.off_text(cx, cy)} "
                     f"(its body would cover it).")
+        ride = self._wreck_drag_plan(cid, ox, oy, src, int(x), int(y), dest)
         rec = dict(corpse)
         # The body moves whole (R3): its located parts and snake segments
         # keep their offset from the anchor, and a snake's trail moves
@@ -41548,7 +41804,63 @@ class Match:
         else:
             src.take_corpse(cid)
             dest.lay_corpse(cid, rec, int(x), int(y))
+        if dest is not src or dx or dy:
+            self.surface_log(self._wreck_dragged(cid, ride, src, dest))
         return dest
+
+    def _wreck_drag_plan(self, cid: str, ox: int, oy: int, src: "Map",
+                         x: int, y: int, dest: "Map"
+                         ) -> List[Tuple["Entity", Tuple[int, int], Any]]:
+        """The riders sitting on the wreck of `cid` as it is dragged from
+        (ox, oy) of map `src` to (x, y) of `dest`: (rider, its new cell, on
+        another map what it carries there: its body, the located parts in it
+        and their cells). Raises when what a rider carries has no room."""
+        out: List[Tuple["Entity", Tuple[int, int], Any]] = []
+        for r in self._turn_sorted(self.vehicle_riders(cid)):
+            if not r.is_aboard:
+                continue
+            spot = (r.x + x - ox, r.y + y - oy)
+            if not dest.in_bounds(*spot):
+                spot = (x, y)
+            plan = None
+            if dest is not src:
+                body = self.carried_body(r)
+                self.check_map_nesting(
+                    body, dest, f"Dragging the wreck of `{cid}` with "
+                                f"`{r.id}` on it")
+                plan = (body,) + self._carried_landing(r, *spot, dest, body)
+            out.append((r, spot, plan))
+        return out
+
+    def _wreck_dragged(self, cid: str,
+                       ride: List[Tuple["Entity", Tuple[int, int], Any]],
+                       src: "Map", dest: "Map") -> List[str]:
+        """The wreck of `cid` was dragged: the riders sitting on it (`ride`,
+        _wreck_drag_plan) are carried as by a living vehicle, with the zone
+        hooks of a carried rider; one free to leave it (mount_on_wreck free)
+        stays where it stands, off it."""
+        before: List[Tuple[str, str, List[Tuple[int, int]]]] = []
+        for r, _spot, _plan in ride:
+            if not r.is_hidden_rider:
+                before.append((r.id, r.map, list(self.entity_cells(r))))
+            before += self.carried_rider_cells(r.id)
+        for r, spot, plan in ride:
+            if plan is not None:
+                body, located, offsets = plan
+                self._body_to_map(body, src, dest)
+                for p in located:
+                    p.move_to(*offsets[p.id])
+            r.move_to(*spot)
+            self._restamp_carried(r.id)
+        log = self.carry_riders(cid, before, True) if before else []
+        for r, _spot, _plan in ride:
+            if self.entities.get(r.id) is r:
+                self._record_vision(getattr(r, "team", None))
+        for r in self._turn_sorted(self.vehicle_riders(cid)):
+            if self.entities.get(r.id) is r and r.mounted_on == cid \
+                    and not r.is_aboard:
+                log = log + self._detach_rider(r)
+        return log
 
     @_holds_arrivals
     def revive_corpse(self, eid: str) -> Tuple[str, List[str]]:
@@ -41598,6 +41910,7 @@ class Match:
         entity_dict["x"] = x
         entity_dict["y"] = y
         e = Entity.from_dict(entity_dict)
+        aboard = self.carried_rider_cells(eid)
         # Taken FIRST: its id is free for the spawn, which refuses an id a
         # corpse holds.
         cmap.take_corpse(eid)
@@ -41804,15 +42117,19 @@ class Match:
                 death_log.append(f"⚠️ `{e.id}` doesn't carry map `{name}` "
                                  f"again: {ex}")
         # The riders kept on the wreck are aboard again: each on its seat's
-        # cell of where the vehicle stands now, or off it when it left for
-        # another map or the seat is gone.
-        for vid in [i for i in back if i in self.entities]:
-            for r in self.vehicle_riders(vid):
-                if r.map != self.entities[vid].map \
-                        or self.slot_def(vid, r.mount_slot) is None:
-                    r.mounted_on = None
-                    r.mount_slot = None
-            self._restamp_riders_for(vid)
+        # cell of where the vehicle stands now (the zones' hooks where that
+        # is another cell), or off it when it left for another map or the
+        # seat is gone.
+        for vid in sorted(i for i in back if i in self.entities):
+            for r in self._turn_sorted(self.vehicle_riders(vid)):
+                if vid not in self.entities:
+                    break
+                if r.mounted_on == vid and (
+                        r.map != self.entities[vid].map
+                        or self.slot_def(vid, r.mount_slot) is None):
+                    death_log += self._off_the_wreck(r, corpse)
+            if vid in self.entities:
+                death_log += self._reseat_others(vid, aboard, "")
         return e.id, spawn_log + revive_log + death_log
 
     # ---------- polymorph / transform (identity-preserving statblock swap) -----
@@ -46473,7 +46790,7 @@ class Match:
             # to a priority pass below. Mounted riders are aboard: hidden
             # ones don't draw (the vehicle does); visible (region-slot) ones
             # draw over the vehicle in the priority pass below.
-            if e.is_glued_part or e.is_region_part or e.is_mounted \
+            if e.is_glued_part or e.is_region_part or e.is_aboard \
                     or e.map != mp.name:
                 continue
             if not self.entity_visible_to(e.id, pov_team):
@@ -47081,7 +47398,7 @@ class Match:
             for e in self.entities.values():
                 if not getattr(e, "is_alive", True):
                     continue
-                if e.is_glued_part or e.is_region_part or e.is_mounted \
+                if e.is_glued_part or e.is_region_part or e.is_aboard \
                         or e.map != mp.name:
                     continue
                 if not self.entity_visible_to(e.id, pov_team):
@@ -47485,7 +47802,7 @@ class Match:
         carries it), refused when it isn't."""
         # Mounts: a member riding a vehicle has its position controlled by
         # the vehicle, not the group, so it must not be force-moved here.
-        mounted = [eid for eid in members if self.entities[eid].is_mounted]
+        mounted = [eid for eid in members if self.entities[eid].is_aboard]
         if mounted:
             mode = str(self.rules.get("mount_group_move_mode", "skip"))
             if mode == "abort":
