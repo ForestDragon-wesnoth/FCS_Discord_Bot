@@ -64920,3 +64920,40 @@ The match came back under today's `kid`, and its journal still held the
 systems from before the wipe, so a replay ran the commands after it under the
 old rules. A match restored from the trash kept its link to `h`, removed since.
 
+
+SCENARIO 1622 — `-` clears a status's formula fields; a label of several words; nothing to remove is a refusal
+--------------------------------------------------------------------------------
+!match new g G 8 8
+!match use g
+!ent add a Ann 10 2 2 5 team=red
+!status def wet
+!status team_while wet blue
+!status team_label wet soaked and confused
+!status apply a wet
+!ent info a short
+?? Team: blue (soaked and confused; will return to team red
+!status visibility wet "pov_team == 'red'"
+!status visibility wet -
+?? Cleared `wet`'s visibility condition
+!status tick wet "entity[self].hp -= 1"
+!status tick wet -
+?? Cleared `wet` tick formula.
+!status immune_to_actions_with_tag wet fire
+!status immune_to_actions_with_tag_unless wet "1 == 1"
+!status immune_to_actions_with_tag_unless wet -
+?? Cleared
+!status hook wet on_added "None"
+!status hook wet on_added -
+?? Cleared
+!tile set 3 3 heat 1
+!batch strict tile unset 3 3 heat ; tile hook remove 3 3 on_enter
+?? ❌
+!assert "tile_get(3, 3, 'heat') == 1"
+!status info frozen
+?? ❌ No status definition `frozen`.
+
+Expected:
+`team_label` took one word (its usage said `<text ...|->`), `-` was read as a
+formula by the fields whose other forms it clears, and `!tile hook remove` of a
+hook that isn't there answered without refusing, so a strict batch went on.
+HARNESS-ALLOWS-ERRORS

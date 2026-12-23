@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 import copy
 import re
 import contextvars
-from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Callable, Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
 from logic import (Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
                    ACTIONS_USED_MAX,

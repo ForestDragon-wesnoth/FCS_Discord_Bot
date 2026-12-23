@@ -3535,7 +3535,7 @@ def _check_action_name(aname: str) -> None:
 
 
 ZONE_ACTION_USAGE = ("list | remove <action> | reach <n|-> | tags "
-                     "<tag ...|-> | <action> <field> <value ...>")
+                     "<<tag ...> | -> | <action> <field> <value ...>")
 
 
 def _json_quotes_hint(raw: str) -> str:
@@ -3596,7 +3596,8 @@ def _zone_action_edit(holder: Dict[str, Any], words: List[str], what: str,
             raise VTTError(f"Usage: `{usage}`.")
         if words[1] in ("-", "default", "clear"):
             holder.pop("action_reach", None)
-            return (f"{what}'s action reach cleared (its definition's, else "
+            inherit = "" if "definition" in what else "its definition's, else "
+            return (f"{what}'s action reach cleared ({inherit}"
                     f"1: inside it or next to it).")
         try:
             n = int(words[1])
@@ -5689,6 +5690,12 @@ async def _help_fallback(ctx: ReplyContext, path: List[str],
         title, body = registry.help_for(path)
         return await ctx.send(f"**{title}**\n{body}")
     return await refuse(ctx, _unknown_sub_text(registry, path, token))
+
+def _clearable_body(words: List[str]) -> str:
+    """A formula typed after a field that no formula, or `-`, clears."""
+    body = normalize_body_source(" ".join(words).strip())
+    return "" if body == "-" else body
+
 
 async def return_help_if_not_enough_args(
     ctx: ReplyContext,
@@ -13802,6 +13809,7 @@ async def _match_replay(ctx: ReplyContext, args: List[str],
         # As `!match use` would: an active match without a binding of the
         # channel is missing from `!match channels` and its team view.
         m.bind_channel(ctx.channel_key)
+        _drop_dead_links(mgr, m)        # matches of the recording's server
         _journal_catch_up(mgr, m)
     mgr.active_by_channel[ctx.channel_key] = mid
     head = (f"📼 Replayed {ran} journal entr{'y' if ran == 1 else 'ies'} of "
@@ -17925,7 +17933,7 @@ registry.annotate_sub(
         "sprite <system> <name> <key|-> [<facing>] | "
         + " | ".join(f"effect <system> <name> {f}" for f in (
             "add <name> <effect> [<field>=<value> ...]", "remove <name>",
-            "hide <name>", "list", "clear")) + " | "
+            "list", "clear")) + " | "
         "face <system> <name> <dir|-> | layer <system> <name> <n|-> | "
         "shape <system> <name> [<offsets-json> | <w>x<h> | -] | "
         "looks <system> <name> [<json> | -] | "
@@ -17938,11 +17946,11 @@ registry.annotate_sub(
         "action <system> <name> list | "
         "action <system> <name> remove <action> | "
         "action <system> <name> reach <n|-> | "
-        "action <system> <name> tags <tag ...|-> | "
+        "action <system> <name> tags <<tag ...> | -> | "
         "action <system> <name> <action> <field> <value ...> | "
         "grant <system> <name> <status> [level=<n>] [linger=<n>] "
         "[<key>=<value> ...] | ungrant <system> <name> <status> | "
-        "grant_condition <system> <name> [<formula ...>] | "
+        "grant_condition <system> <name> [<formula ...> | -] | "
         "grant_bodies <system> <name> <root|all|-> | "
         "rename <system> <name> <new_name> [templates=yes] | "
         "copy <system> <name> <new_name> | "
@@ -17967,11 +17975,12 @@ registry.annotate_sub(
         "!system status <list <system> | info <system> <name> | "
         "def <system> <name> | "
         "rename <system> <name> <new_name> [templates=yes] | "
-        "copy <system> <name> <new_name> | tick <system> <name> <formula ...> | "
-        "hook <system> <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...>] | "
+        "copy <system> <name> <new_name> | "
+        "tick <system> <name> <<formula ...> | -> | "
+        "hook <system> <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...> | -] | "
         "message <system> <name> <gained|lost|changed|blocked|suppressed|resumed> [<format ...>|none|-] | "
         "display <system> <name> [<format ...>] | "
-        "visibility <system> <name> [<formula ...>] | "
+        "visibility <system> <name> [<formula ...> | -] | "
         "when <system> <name> <turn_end|turn_start|round_start|round_end|source_turn_start|source_turn_end|never> | "
         "sprite <system> <name> <key|clear> [opacity=<n>] [tint=<color>] [layer=<n>] | "
         "stack <system> <name> <layered|layered_sum|refresh|add_level|extend|replace|none> | "
@@ -17987,7 +17996,7 @@ registry.annotate_sub(
         "[los] [los=<kind>] [shape=<burst|cone>] [arc=<deg>] "
         "[toward=<front|back|left|right>] | aura <system> <name> - | "
         "team_priority <system> <name> <n|-> | "
-        "team_label <system> <name> <text ...|-> | "
+        "team_label <system> <name> <<text ...> | -> | "
         "on_team_write <system> <name> <keep|remove|-> | "
         "on_death <system> <name> <keep|remove|-> | "
         "removed_on_damage <system> <name> <on|off> | "
@@ -18002,14 +18011,14 @@ registry.annotate_sub(
         "forbids_actions_with_name <system> <name> [<name ...>] | "
         "immune_to_actions_with_tag <system> <name> [<tag ...>] | "
         "immune_to_actions_with_name <system> <name> [<name ...>] | "
-        "forbids_actions_with_tag_unless <system> <name> [<formula ...>] | "
-        "forbids_actions_with_name_unless <system> <name> [<formula ...>] | "
-        "immune_to_actions_with_tag_unless <system> <name> [<formula ...>] | "
-        "immune_to_actions_with_name_unless <system> <name> [<formula ...>] | "
+        "forbids_actions_with_tag_unless <system> <name> [<formula ...> | -] | "
+        "forbids_actions_with_name_unless <system> <name> [<formula ...> | -] | "
+        "immune_to_actions_with_tag_unless <system> <name> [<formula ...> | -] | "
+        "immune_to_actions_with_name_unless <system> <name> [<formula ...> | -] | "
         "must_target_source <system> <name> [<filter ...> | true] | "
         "cannot_target_source <system> <name> [<filter ...> | true] | "
-        "must_target_source_unless <system> <name> [<formula ...>] | "
-        "cannot_target_source_unless <system> <name> [<formula ...>] | "
+        "must_target_source_unless <system> <name> [<formula ...> | -] | "
+        "cannot_target_source_unless <system> <name> [<formula ...> | -] | "
         "grants_unit_tags <system> <name> [<tag ...>] | "
         "cannot_affect_units_with_tag <system> <name> [<filter ...>] | "
         "glyph <system> <name> <glyph|clear> | "
@@ -31816,12 +31825,11 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 return await refuse(ctx,
                     f"❌ Unknown tile hook '{when}'. Allowed: {allowed}."
                 )
-            try:
-                mp.tile_del_path(x, y, f"hooks.{when}")
-            except NotFound:
-                return await ctx.send(
-                    f"tile ({x},{y}) has no `{when}` hook."
-                )
+            own = (mp.tiles.get((x, y)) or {}).get("hooks")
+            if not isinstance(own, dict) or when not in own:
+                return await refuse(
+                    ctx, f"❌ tile ({x},{y}) has no `{when}` hook.")
+            mp.tile_del_path(x, y, f"hooks.{when}")
             return await ctx.send(f"Removed tile ({x},{y}) `{when}` hook.")
 
         if hsub == "list":
@@ -32018,9 +32026,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if name not in m.tile_templates:
                 return await refuse(ctx, f"❌ template `{name}` not found.")
             if when not in m.tile_templates[name].hooks:
-                return await ctx.send(
-                    f"template `{name}` has no `{when}` hook."
-                )
+                return await refuse(
+                    ctx, f"❌ template `{name}` has no `{when}` hook.")
             del m.tile_templates[name].hooks[when]
             return await ctx.send(f"Removed template `{name}` `{when}` hook.")
 
@@ -34026,8 +34033,10 @@ def _grant_edit(target: Dict[str, Any], args: List[str], label: str,
         v = args[2].lower()
         if v in ("-", "default", "clear"):
             target.pop("grant_bodies", None)
-            return (f"{label} grants per its definition or the "
-                    f"zone_status_grant_bodies rule again.")
+            its = "" if "definition" in label or "template" in label \
+                else "its definition or "
+            return (f"{label} grants per {its}the zone_status_grant_bodies "
+                    f"rule again.")
         if v not in ZONE_GRANT_BODIES:
             raise VTTError("grant_bodies is `root` (a body's root unit, "
                            f"once), `all` (every unit with a cell {inside}) or "
@@ -34145,7 +34154,7 @@ def _look_field_edit(holder: Dict[str, Any], sub: str, words: List[str],
     if len(words) == 1 and words[0].lower() in _LOOK_CLEAR:
         if key in holder:
             (deleter or (lambda k: holder.pop(k, None)))(key)
-        return f"Cleared {what}'s {sub}."
+        return f"Cleared {what[:1].lower()}{what[1:]}'s {sub}."
     if sub == "looks":
         value: Any = _looks_arg(m, words)
     elif sub == "variants":
@@ -34600,11 +34609,11 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
 for _sub, _usage in (
         ("def", "!status def <name>"),
         ("remove", "!status remove <name> [confirm]"),
-        ("tick", "!status tick <name> <formula ...>"),
-        ("hook", "!status hook <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...>]"),
+        ("tick", "!status tick <name> <<formula ...> | ->"),
+        ("hook", "!status hook <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...> | -]"),
         ("display", "!status display <name> [<format ...>]"),
         ("message", "!status message <name> <gained|lost|changed|blocked|suppressed|resumed> [<format ...>|none|-]"),
-        ("visibility", "!status visibility <name> [<formula ...>]"),
+        ("visibility", "!status visibility <name> [<formula ...> | -]"),
         ("suspended_while", "!status suspended_while <name> [<formula ...>|-]"),
         ("suspended_by", "!status suspended_by <name> [<tokens ...>|-]"),
         ("suppressed_countdown", "!status suppressed_countdown <name> <counts|pauses|->"),
@@ -34745,7 +34754,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "status", "team_label",
-    usage="!status team_label <name> <text ...|->",
+    usage="!status team_label <name> <<text ...> | ->",
     desc=("#344: what the team line calls the effect while the status "
           "decides the unit's team: charmed, mind-controlled, possessed, "
           "bribed (default: the status's name). The line is the "
@@ -35391,9 +35400,11 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`. Use `{prefix.format(sub='def')} {name}` first.")
-        body = normalize_body_source(" ".join(args[2:]).strip())
+        body = _clearable_body(args[2:])
         warn = check(body, "tick") if body else None
         m.status_definitions[name]["tick"] = body
+        if not body:
+            return f"Cleared `{name}` tick formula."
         return f"Set `{name}` tick formula." + (f"\n{warn}" if warn else "")
 
     if sub == "hook":
@@ -35406,7 +35417,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         if hook not in names:
             return Refusal(f"❌ hook must be one of: "
                                   f"{', '.join(names)}.")
-        body = normalize_body_source(" ".join(args[3:]).strip())
+        body = _clearable_body(args[3:])
         sdef = m.status_definitions[name]
         hooks = sdef.get("hooks") if isinstance(sdef.get("hooks"), dict) else {}
         if not body:
@@ -36129,7 +36140,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
-        body = normalize_body_source(" ".join(args[2:]).strip())
+        body = _clearable_body(args[2:])
         if not body:
             if m.status_definitions[name].pop(sub, None) is None:
                 return Refusal(f"❌ `{name}` has no {sub} formula.")
@@ -36181,7 +36192,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
-        body = normalize_body_source(" ".join(args[2:]).strip())
+        body = _clearable_body(args[2:])
         if not body:
             if m.status_definitions[name].pop(STATUS_VISIBILITY_FIELD,
                                               None) is None:
@@ -36637,7 +36648,7 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         name = args[1]
         d = m.status_definitions.get(name)
         if d is None:
-            return await ctx.send(f"No status definition `{name}`.")
+            return await refuse(ctx, f"❌ No status definition `{name}`.")
         return await ctx.send(
             f"**status def `{name}`**\n```json\n{json.dumps(_hide_formula_fields(d), indent=2, sort_keys=True)}\n```"
         )
@@ -37487,7 +37498,7 @@ _ZONE_DEF_USAGE = (
     "!zone def action <name> list | "
     "!zone def action <name> remove <action> | "
     "!zone def action <name> reach <n|-> | "
-    "!zone def action <name> tags <tag ...|-> | "
+    "!zone def action <name> tags <<tag ...> | -> | "
     "!zone def action <name> <action> <field> <value ...> | "
     "!zone def grant <name> <status> [level=<n>] [linger=<n>] "
     "[<key>=<value> ...] | !zone def ungrant <name> <status> | "
@@ -37666,7 +37677,7 @@ registry.annotate_sub(
     "zone", "action",
     usage=("!zone action <name> list | !zone action <name> remove <action> "
            "| !zone action <name> reach <n|-> | !zone action <name> tags "
-           "<tag ...|-> | !zone action <name> <action> <field> "
+           "<<tag ...> | -> | !zone action <name> <action> <field> "
            "<value ...>"),
     desc=(
         "#338: actions a zone grants the units in reach, as a seat grants "
