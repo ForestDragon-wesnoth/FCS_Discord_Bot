@@ -33267,7 +33267,7 @@ SCENARIO 985 — Map-wide modifiers: darkness on one map, a multi-tile body, a m
 !mod show ogre sight 6
 ?? add -4 (pri 0) [map:cave.dark]
 ?? → base 6 becomes 2
-!assert "apply_mods('ohead', 'sight', 6) == 3"
+!assert "apply_mods('ohead', 'sight', 6) == 2"
 !assert "apply_mods('scout', 'sight', 6) == 6"
 !ent tp ogre 5 5 main
 !assert "apply_mods('ogre', 'sight', 6) == 6"
@@ -33285,8 +33285,7 @@ SCENARIO 985 — Map-wide modifiers: darkness on one map, a multi-tile body, a m
 Expected: HARNESS-ALLOWS-ERRORS. A `modifiers` bundle in a map's vars
 reaches the units on that map, labelled `map:<name>.<key>`. Its value
 formula reads with self = the unit judged: the 2x2 ogre gets -2 - 2 = -4
-(6 -> 2), its 1x1 body part on the same map -3 (6 -> 3), and the scout on `main`
-none.
+(6 -> 2), the part glued to it the same, and the scout on `main` none.
 Teleported to `main`, the ogre and the part it carries lose it; the scout
 moved into the cave gains it. With `!map var` opened to players and
 formula_text_visibility host, a player reads the record's value formula

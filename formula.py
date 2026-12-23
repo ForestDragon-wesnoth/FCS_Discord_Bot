@@ -7187,9 +7187,9 @@ class FormulaEngine:
                 )
 
         def _loop_charge(n: int, what: str) -> None:
-            """Charge `n` steps of a built-in's own loop to
-            formula_loop_limit (X26: chain_targets scanned every unit per
-            link, uncharged)."""
+            """Charge `n` steps of a built-in's own loop, or a `!func`
+            call, to formula_loop_limit (X26: chain_targets scanned every
+            unit per link, uncharged)."""
             self._loop_iters += n
             if self._loop_iters > loop_limit:
                 raise FormulaError(
@@ -8758,13 +8758,15 @@ class FormulaEngine:
 
         def _footprint_width(eid_t: Any) -> int:
             """footprint_width(eid): the unit's body width in cells (1 for a
-            one-cell unit)."""
-            return match.entity_footprint(_require_e(eid_t, "footprint_width"))[0]
+            one-cell unit; a glued part's is the body's it sits on)."""
+            return match.entity_footprint(match.unglued_body(
+                _require_e(eid_t, "footprint_width")))[0]
 
         def _footprint_height(eid_t: Any) -> int:
             """footprint_height(eid): the unit's body height in cells (1 for a
-            one-cell unit)."""
-            return match.entity_footprint(_require_e(eid_t, "footprint_height"))[1]
+            one-cell unit; a glued part's is the body's it sits on)."""
+            return match.entity_footprint(match.unglued_body(
+                _require_e(eid_t, "footprint_height")))[1]
 
         def _unit_cells(e: Any, cells: Any) -> Any:
             """A unit's cell(s), [x, y, map] when the unit is on a map
@@ -8775,15 +8777,17 @@ class FormulaEngine:
 
         def _footprint_cells(eid_t: Any) -> list:
             """footprint_cells(eid): every cell the unit's body covers, anchor
-            first (loopable; [x, y, map] cells for a unit on another map)."""
+            first (loopable; [x, y, map] cells for a unit on another map).
+            A glued part's are those of the body it sits on."""
             # List of (x,y) the entity covers; loopable + coord-readable.
             e = _require_e(eid_t, "footprint_cells")
             return _unit_cells(e, [(cx, cy) for cx, cy in
-                                   match.entity_cells(e)])
+                                   match.body_cells(e)])
 
         def _occupies(eid_t: Any, x: Any, y: Any) -> bool:
-            """occupies(eid, x, y): whether the unit's body covers the cell."""
-            e = _require_e(eid_t, "occupies")
+            """occupies(eid, x, y): whether the unit's body covers the cell
+            (a glued part's is the body it sits on)."""
+            e = match.unglued_body(_require_e(eid_t, "occupies"))
             return match.entity_occupies(
                 e, _coord_int(x, "occupies", "x"), _coord_int(y, "occupies", "y"))
 
@@ -8813,7 +8817,7 @@ class FormulaEngine:
             # center cell or its anchor, per the aoe_origin_mode rule.
             e = _require_e(eid_t, "aoe_origin")
             if str(match.rules.get("aoe_origin_mode", "center")) == "anchor":
-                return _unit_cells(e, match.entity_cells(e)[0])
+                return _unit_cells(e, match.body_cells(e)[0])
             return _unit_cells(e, match.body_center(e))
 
         ns["footprint_width"] = _footprint_width
@@ -8852,7 +8856,7 @@ class FormulaEngine:
             cell past the opposite corner. None when it is off the map or a
             void, when `origin` is on another map, or when `origin` is inside
             the body."""
-            e = _require_e(target_t, "cell_behind")
+            e = match.unglued_body(_require_e(target_t, "cell_behind"))
             mp = match.map_of(e)
             if isinstance(origin, (list, tuple)):
                 if len(origin) not in (2, 3) or not all(
@@ -8863,7 +8867,7 @@ class FormulaEngine:
                     return None
                 ox, oy = float(origin[0]), float(origin[1])
             else:
-                o = _require_e(origin, "cell_behind")
+                o = match.unglued_body(_require_e(origin, "cell_behind"))
                 if o.map != e.map:
                     return None
                 if o.is_region_part:
@@ -9230,16 +9234,18 @@ class FormulaEngine:
             if rounding is not None and rounding not in RESIST_ROUNDINGS:
                 raise FormulaError(f"{fname}(...): rounding= takes "
                                    f"{', '.join(RESIST_ROUNDINGS)}.")
+            refused: List[str] = []
             try:
                 match.surface_log(match.apply_status(eid, name, lv, du,
                                                      force=force,
                                                      rounding=rounding,
                                                      source=src,
-                                                     stack=stack))
+                                                     stack=stack,
+                                                     refused=refused))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
             self._note_affected(eid)
-            return True
+            return not refused
 
         def _status_apply(eid_t: Any, name: Any,
                           level: Any = None, duration: Any = None,
@@ -9262,7 +9268,9 @@ class FormulaEngine:
             status holding layers extend lengthens every layer, add_level
             raises the top / newest one, refresh and replace act on the
             layer at the applied level: `stack='extend'` adds turns to
-            every layer of a buff). Returns True."""
+            every layer of a buff). Returns whether it landed: False when
+            it was refused (immune, resisted, blocked by another status or
+            by a tag), as status_apply_block_reason explains."""
             return _do_status_apply("status_apply", eid_t, name, level,
                                     duration, False, rounding, source, stack)
 
@@ -9363,7 +9371,7 @@ class FormulaEngine:
             level/increment lands at full strength regardless (cross-status
             blocked_by and the part immune/redirect rules are still honored).
             The 'forced affliction' counterpart to status_apply; `source` as
-            there, `stack` as status_apply's. Returns True."""
+            there, `stack` and the result as status_apply's."""
             return _do_status_apply("status_force", eid_t, name, level,
                                     duration, True, None, source, stack)
 
@@ -12494,8 +12502,8 @@ class FormulaEngine:
                 match.cell_in_zone(xi, yi, zn)
 
         def _in_zone(eid_t: Any, name: Any) -> bool:
-            """in_zone(eid, name): True iff the entity's current cell is
-            in the zone."""
+            """in_zone(eid, name): True iff any cell of the unit's body is
+            in the zone (a glued part's body is the one it sits on)."""
             eid = _eid(eid_t)
             zn = _zone_name(name, "in_zone")
             return _known_zone(zn, "in_zone") and \
@@ -14513,7 +14521,9 @@ class FormulaEngine:
             origin_x/origin_y + radius, only parts with a cell within radius
             (Chebyshev) of the origin are hit — a blast that doesn't reach the
             whole body (located + footprint-region parts; a glued part is as
-            near as its body). No (eligible) parts -> full total to main. Loop entities_in_area(...) per entity.
+            near as its body). No (eligible) parts -> full total to main; a
+            blast that reaches nothing of the unit deals 0. Loop
+            entities_in_area(...) per entity.
             `quiet` / `message` as deal_damage, for each part's packet."""
             tid, _te = _resolve_entity(target_token, "damage_spread")
             if isinstance(total, bool) or not isinstance(total, (int, float)):
@@ -15974,7 +15984,7 @@ class FormulaEngine:
                 _, o = _resolve_entity(a, "nearest_cell")
                 if o.map != e.map:
                     return None                # no nearest cell across maps
-                targets = match.entity_cells(match.unglued_body(o))
+                targets = match.body_cells(o)
             elif b is None:
                 cm = _coord_map(a)
                 if cm is not None and cm != e.map:
@@ -15985,7 +15995,7 @@ class FormulaEngine:
                 targets = [(_cell_arg(a, "nearest_cell", "x"),
                             _cell_arg(b, "nearest_cell", "y"))]
             best, best_d = None, None
-            for cx, cy in match.entity_cells(match.unglued_body(e)):
+            for cx, cy in match.body_cells(e):
                 d = min((cx - tx) ** 2 + (cy - ty) ** 2 for tx, ty in targets)
                 if best_d is None or d < best_d:
                     best, best_d = [cx, cy], d
@@ -16351,7 +16361,7 @@ class FormulaEngine:
             e = match.entities.get(eid)
             if e is None:
                 raise FormulaError(f"{fname}(...): no unit `{eid}`.")
-            return list(match.entity_cells(e)), eid, match.map_of(e)
+            return list(match.body_cells(e)), eid, match.map_of(e)
 
         def _body_corners(eid_t: Any) -> List[Any]:
             """body_corners(eid): every grid corner of the unit's body
@@ -16597,6 +16607,9 @@ class FormulaEngine:
                             f"'{fdef.name}' — likely an unbounded "
                             f"recursive function."
                         )
+                    # A call is a step of the loop limit: a function that
+                    # calls itself twice doubles at every level.
+                    _loop_charge(1, f"calls of `{fdef.name}`")
                     body_code, expr_code = self._compile_function_body(fdef)
                     # Fresh per-call namespace so parameter bindings from
                     # one call don't leak into siblings. Inherits all the

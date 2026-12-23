@@ -1608,6 +1608,15 @@ async def _body_phase(env: _Env, seq: int) -> str:
     origin = (int(ex.get("depth", 0)), True)
     if ex.get("cancelled"):
         return await _cancelled(env, seq, act, origin)
+    # A body part destroyed since it began the action doesn't finish it
+    # (destroyed_parts_act).
+    from action import destroyed_actor
+    dead = (None if ex.get("part_down")
+            else destroyed_actor(m, act, ex["eff_actor"]))
+    if dead is not None:
+        ex["cancelled"] = True
+        ex["cancel_reason"] = f"`{dead}` was destroyed"
+        return await _cancelled(env, seq, act, origin)
     if not ex.get("reread"):
         had = unit_targets(ex["target_type"], ex.get("target"))
         _reread(m, ex, act, ex.get("mount") or None, env.out)
@@ -2066,6 +2075,11 @@ def _new_exchange(m: Any, action: Any, *, actor_id: str, eff: str,
         "picks": [], "pick_seq": 0, "channel": channel,
         "by": COMMAND_USER.get() or "",
     }
+    if any(u is not None and u.vars.get("__part_destroyed")
+           for u in (m.entities.get(eff), m.entities.get(action.holder or ""))):
+        # Destroyed already and let act (its own on_death's action, or
+        # destroyed_parts_act): that isn't judged again at the body.
+        ex["part_down"] = True
     if APPROVED_BY.get():
         ex["approved_by"] = APPROVED_BY.get()
     if count_use is not None:

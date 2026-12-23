@@ -22887,7 +22887,7 @@ def _preview_point(ctx, m, toks: List[str], i: int, what: str,
                            f"`{mp.name}`.")
         # The cell aoe_origin gives (a region part's own cells, K8+).
         if str(m.rules.get("aoe_origin_mode", "center")) == "anchor":
-            ox, oy = m.entity_cells(e)[0]
+            ox, oy = m.body_cells(e)[0]
         else:
             ox, oy = m.body_center(e)
         return ox, oy, i + 1
@@ -22923,7 +22923,7 @@ def _body_burst_cells(ctx, m, token: str, r: Any, metric: str,
     if not isinstance(r, (int, float)) or r < 0:
         raise VTTError("`!map preview`: the radius must be 0 or more.")
     w, h, voids = bounds
-    body = m.entity_cells(m.unglued_body(e))
+    body = m.body_cells(e)
     xs = [c[0] for c in body]
     ys = [c[1] for c in body]
     reach = int(math.ceil(r))
@@ -43190,8 +43190,12 @@ def _action_forbid_note(m: Match, actor_id: str, act: Any,
     # The actor tag filters (#356) and own-turn actions (#308), judged on
     # the unit `!action` runs a seat action as (L75: mount_action_actor
     # `vehicle` read the vehicle's tags there and the rider's here).
-    from action import actor_tag_lines, own_turn_refusal
+    from action import actor_tag_lines, destroyed_actor, own_turn_refusal
     eff = _action_eval_actor(m, actor_id, act, vehicle)[0]
+    dead = destroyed_actor(m, act, eff)
+    if dead is not None:
+        out.append("destroyed" if dead == actor_id
+                   else f"`{dead}` is destroyed")
     if actor_tag_lines(act, eff, m):
         out.append(f"`{eff}`'s tags don't fit")
     if own_turn_refusal(m, act, eff) is not None:

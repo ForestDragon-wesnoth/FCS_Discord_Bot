@@ -224,6 +224,11 @@ ACTION_ORIGIN: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = \
 # passive answering its own action went on to Python's stack limit.
 ACTION_HOOK_DEPTH: "contextvars.ContextVar[int]" = \
     contextvars.ContextVar("vtt_action_hook_depth", default=0)
+# The actions one top-level action has started so far, a one-number list
+# (action_chain_limit): one that starts itself twice doubles at every level,
+# within action_recursion_limit.
+ACTION_RUNS: "contextvars.ContextVar[Optional[List[int]]]" = \
+    contextvars.ContextVar("vtt_action_runs", default=None)
 # Set while a typed `!action` (or `!ent action`) runs (#308): the action
 # and the actions its programs start with use_action are judged by
 # actions_need_own_turn / own_turn; passives, hooks, watchers, `!eval` and
@@ -946,7 +951,7 @@ def face_action_targets(match: "Match", actor_id: str, target: Any) -> None:
             # Toward the zone's cell nearest the actor's body (#311).
             if t.map != e.map:
                 continue
-            body = set(map(tuple, match.entity_cells(e)))
+            body = set(map(tuple, match.body_cells(e)))
             cells = [c for c in t.cells if tuple(c) not in body]
             if not cells:
                 continue
@@ -1274,7 +1279,7 @@ def zone_reach_distance(match: "Match", e: "Entity", zname: str,
     cells = mp.zones[zname].get("cells") or ()
     if not cells:
         return None
-    body = match.entity_cells(e)
+    body = match.body_cells(e)
     if within is not None and (2 * within + 1) ** 3 * len(body) \
             < len(cells):
         bset = set(body)
@@ -3102,6 +3107,17 @@ async def _run_action_impl(
             f"in a chain — break the cycle or raise "
             f"`action_recursion_limit`."
         )
+    runs = ACTION_RUNS.get()
+    if depth_now == 0 or runs is None:
+        ACTION_RUNS.set([0])
+    else:
+        runs[0] += 1
+        most = int(match.rules.get("action_chain_limit", 500))
+        if runs[0] > most:
+            raise ActionEngineFault(
+                f"one action started more than {most} others "
+                f"(action_chain_limit): an action that starts itself more "
+                f"than once multiplies at every level.")
 
     actor = match.entities.get(actor_id)
     if actor is None:
@@ -3404,6 +3420,14 @@ async def _run_action_impl(
         )
         return False, (af.reason, af.message)
 
+    # A destroyed body part doesn't act (destroyed_parts_act); a reaction
+    # needs a living unit already (reactions.available, _half).
+    if not skip_checks and not reaction_half:
+        dp_msg = destroyed_refusal(match, action, actor_id)
+        if dp_msg is not None:
+            return _finish_action_fail(ActionFail(dp_msg,
+                                                  reason="destroyed"))
+
     # The action's precondition (Y4), before its prepare and the status
     # checks.
     if not skip_checks and action.condition:
@@ -3547,6 +3571,7 @@ async def _run_action_impl(
             if is_top_level:
                 match._choice_cursor = 0
                 match._summon_count = summon_at_start
+                ACTION_RUNS.set([0])
                 _restore_rng(match, rng_state)
                 # Each attempt replays from the top: react points count
                 # again from the first use_action (#36).
@@ -4374,13 +4399,48 @@ def done_refusal(match: "Match", action: Action,
         lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
 
 
+def destroyed_actor(match: "Match", action: Action,
+                    actor_id: str) -> Optional[str]:
+    """The destroyed body part that keeps this action from being used
+    (destroyed_parts_act): the acting unit, or the part holding a seat's
+    action; None when nothing does. A part whose destruction is running its
+    hooks may still act."""
+    from logic import PARTS_DYING
+    for uid in dict.fromkeys((actor_id, action.holder)):
+        e = match.entities.get(uid) if uid else None
+        if e is None or not e.is_part \
+                or not e.vars.get("__part_destroyed") \
+                or uid in PARTS_DYING.get():
+            continue
+        own = e.vars.get("__acts_when_destroyed")
+        if not (own if isinstance(own, bool)
+                else match.rules.get("destroyed_parts_act", False)):
+            return uid
+    return None
+
+
+def destroyed_refusal(match: "Match", action: Action,
+                      actor_id: str) -> Optional[str]:
+    """The refusal of a destroyed body part's action
+    (action_destroyed_part_message_format), or None."""
+    part = destroyed_actor(match, action, actor_id)
+    if part is None:
+        return None
+    fmt = str(match.rules.get("action_destroyed_part_message_format")
+              or "") \
+        or RULES_REGISTRY["action_destroyed_part_message_format"]["default"]
+    fixed = {"actor": actor_id, "part": part, "action": action.name}
+    return match._MSG_FMT_RE.sub(
+        lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+
+
 def usable_actions(match: "Match", eid: str,
                    tag: Any = None) -> List[str]:
     """The names of the actions unit `eid` could start now, judged without
     a target (team turns, docs/team_turns_design.md §3): not a body-less
     reaction, matching `tag` (a tag filter) when given, and passing what a
-    use checks before its target: a done mark, the cooldown, the own-turn
-    check, its condition (no target, no args), the statuses forbidding it
+    use checks before its target: a done mark, a destroyed body part, the
+    cooldown, the own-turn check, its condition (no target, no args), the statuses forbidding it
     and the actor tag filters. A suppressed status's actions aren't
     discovered. Targets and range aren't judged (they live in the GM's
     target_condition)."""
@@ -4395,7 +4455,8 @@ def usable_actions(match: "Match", eid: str,
                 continue
             if tag is not None and not tag_filter_matches(act.tags, tag):
                 continue
-            if cooldown_refusal(match, act, eid) is not None:
+            if cooldown_refusal(match, act, eid) is not None \
+                    or destroyed_actor(match, act, eid) is not None:
                 continue
             if own_turn_refusal(match, act, eid) is not None:
                 continue

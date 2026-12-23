@@ -1277,7 +1277,7 @@ UNIT_ZONE_HOOKS = {"on_enter": "on_zone_entered", "on_exit": "on_zone_exited",
 UNIT_TILE_HOOKS = {"on_enter": "on_tile_entered", "on_exit": "on_tile_exited",
                    "on_stop": "on_tile_stopped"}
 # How the unit whose movement hooks fire now got there (#390): walk, tp,
-# push, pull, swap, carried, zone or map, bound as `move_kind` in
+# push, pull, swap, mount, dismount, carried, zone or map, bound as `move_kind` in
 # on_entity_moved, on_entity_step, the tile and zone enter / exit / stop
 # hooks and the unit-side on_zone_* / on_tile_* hooks (#386). Set by each
 # moving verb for its own extent, so a push set off by a walk's hook
@@ -6059,7 +6059,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "loop-within-a-loop can't hang the bot. Default 10000 is "
             "ample for any realistic spell area; hitting it likely means "
             "an O(n²) pattern on a large board. Each iteration of any "
-            "for-loop counts toward the total."
+            "for-loop counts toward the total, and so does each call of a "
+            "`!func` (one that calls itself twice doubles at every level)."
         ),
     },
     "formula_cell_limit": {
@@ -7806,6 +7807,19 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     # are all surfaced as available actions on the entity. The four
     # rules below shape that discovery and the body's command-dispatch
     # surface; see also Match.discover_actions and the !action command.
+    "action_chain_limit": {
+        "default": 500,
+        "schema": {"type": "int", "min": 1, "max": 100000, "ceiling": True},
+        "desc": (
+            "Max actions one top-level action may start in all: the "
+            "use_action() calls of its programs, those of the actions they "
+            "start, and the actions its hooks start meanwhile. "
+            "action_recursion_limit bounds how deep they nest, but an action "
+            "that starts itself three times ran 3280 actions within a depth "
+            "of 8, with the bot frozen for every server. Past this count the "
+            "whole action is refused and rolled back."
+        ),
+    },
     "action_recursion_limit": {
         "default": 8,
         "schema": {"type": "int", "min": 1, "max": 64, "ceiling": True},
@@ -7910,6 +7924,33 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Placeholders: {target}, {actor}, {action}, {field}, {filter}, "
             "{target_tags}, {fails} (`don't match `animal`` / `match "
             "`undead``). Empty = the default text."
+        ),
+    },
+    "destroyed_parts_act": {
+        "default": False,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Whether a destroyed body part can still use actions. Off (the "
+            "default): an action of a part that lies destroyed is refused, "
+            "typed or started with use_action, worded by "
+            "action_destroyed_part_message_format; so is a rider's action "
+            "from a seat on a destroyed part, and an action whose part a "
+            "reaction destroyed before it resolved is cancelled. What the "
+            "part's destruction itself sets off (its on_death passives, "
+            "on_part_destroyed on its body) may still start its actions, "
+            "so an ammo rack can cook off. A part's "
+            "`__acts_when_destroyed` var (true / false) overrides the rule "
+            "for it. Reactions always need a living unit."
+        ),
+    },
+    "action_destroyed_part_message_format": {
+        "default": "`{part}` is destroyed and can't use `{action}`.",
+        "schema": {"type": "str"},
+        "desc": (
+            "The refusal of an action of a destroyed body part "
+            "(destroyed_parts_act). Placeholders: {actor}, {part} (the "
+            "destroyed part: the actor, or the part holding the seat's "
+            "action), {action}. Empty = the default text."
         ),
     },
     "actions_need_own_turn": {
@@ -12982,7 +13023,13 @@ ENGINE_UNIT_VAR_KEYS: "frozenset[str]" = frozenset("__" + k for k in (
     "passive_sources", "passive_sources_add", "modifier_sources",
     "modifier_sources_add", "roster_show", "source", "layers",
     "zone_grant", "zone_linger", "zone_lingering", "zone_spec",
-    "delete_when_empty", "home_team", "turns_with_body"))
+    "delete_when_empty", "home_team", "turns_with_body",
+    "acts_when_destroyed"))
+
+# The body parts whose destruction is running its hooks: what those hooks
+# start may still use the part's actions (destroyed_parts_act).
+PARTS_DYING: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar(
+    "vtt_parts_dying", default=frozenset())
 
 # The fields of an action record that hold formulas (#371 reads them).
 ACTION_FORMULA_KEYS: "frozenset[str]" = frozenset({
@@ -16427,6 +16474,9 @@ class Entity:
         # caller sees everything in chronological order.
         with _outside_derivation():
             event_log = self._fire_var_events(ancestor_events + leaf_events)
+            if self._match is not None and path.split(".", 1)[0] == "slots":
+                event_log += self._match._seats_gone(self, path,
+                                                     old_post_attempt)
         combined = attempt_log + event_log
         if self._match is not None and self.id in self._match.entities \
                 and _size_trigger(self._match, path, self):
@@ -16645,6 +16695,8 @@ class Entity:
         events = [] if quiet else _diff_subtree(path, old, _MISSING)
         with _outside_derivation():
             log = self._fire_var_events(events)
+            if self._match is not None and path.split(".", 1)[0] == "slots":
+                log += self._match._seats_gone(self, path, old)
         if self._match is not None and self.id in self._match.entities \
                 and _size_trigger(self._match, path, self):
             log += self._match.sync_body_size(self)
@@ -25496,6 +25548,140 @@ class Match:
         return (e is not None and e.is_mounted and e.mounted_on == vid
                 and e.mount_slot == slot)
 
+    # Getting on and off (user call): a unit boarding from the ground leaves
+    # its cells as a mover does (the tiles' on_exit, the zones it won't stand
+    # in on its seat), and one getting off lands as a teleport does (tiles'
+    # and zones' enter and stop). Between seats, and for the riders it
+    # carries, only the zones' hooks: a seat isn't the ground. move_kind is
+    # `mount` / `dismount` (`carried` when its vehicle's fate put it down).
+    def _rider_ground(self, e: "Entity") -> List[Tuple[int, int]]:
+        """The cells unit `e` is on for the zones: its body's, none inside
+        a vehicle."""
+        return [] if e.is_hidden_rider else list(self.entity_cells(e))
+
+    def _nested_riders(self, e: "Entity"
+                       ) -> List[Tuple[str, str, List[Tuple[int, int]]]]:
+        """The units riding `e`, theirs too, each with its map and cells
+        (none for one hidden inside), before `e` takes or leaves a seat."""
+        out, todo, seen = [], [e.id], {e.id}
+        while todo:
+            for r in self.vehicle_riders(todo.pop(0)):
+                if r.id not in seen:
+                    seen.add(r.id)
+                    todo.append(r.id)
+                    out.append((r.id, r.map, self._rider_ground(r)))
+        return out
+
+    def _seat_cells(self, rider: "Entity", vid: str, slot: str
+                    ) -> List[Tuple[int, int]]:
+        """The cells `rider` would cover in `slot` of `vid`."""
+        was = (rider.mounted_on, rider.mount_slot)
+        rider.mounted_on, rider.mount_slot = vid, slot
+        try:
+            if rider.is_hidden_rider:
+                return []
+            return list(self.entity_cells(rider,
+                                          *self.rider_cell(vid, rider)))
+        finally:
+            rider.mounted_on, rider.mount_slot = was
+
+    def _reseat_zone_hooks(self, eid: str, old: List[Tuple[int, int]],
+                           omp: Optional["Map"], left: bool = False
+                           ) -> List[str]:
+        """The zone hooks of a unit that went from cells `old` of map `omp`
+        to where it is now: exits (`left`: they fired already), enters and
+        stops."""
+        e = self.entities.get(eid)
+        if e is None or not e.is_alive:
+            return []
+        mp, new = self.map_of(e), self._rider_ground(e)
+        same = omp is mp
+        if same and set(old) == set(new):
+            return []
+        mark = self.move_mark(e)
+        log: List[str] = []
+        if old and omp is not None and not left:
+            log = self.fire_footprint_zone_exit(eid, old,
+                                                new if same else [], omp)
+        if new and not self.move_settled(e, mark):
+            log = log + self.fire_footprint_zone_enter(
+                eid, old if same else [], new, True, mp)
+        return log
+
+    def _carried_along(self, nested: List[Tuple[str, str,
+                                                List[Tuple[int, int]]]]
+                       ) -> List[str]:
+        """The zone hooks of the units (`nested`, _nested_riders) a unit took
+        along onto or off a seat."""
+        log: List[str] = []
+        tok = MOVE_KIND.set("carried")
+        try:
+            for rid, mname, old in nested:
+                log.extend(self._reseat_zone_hooks(rid, old,
+                                                   self.maps.get(mname)))
+        finally:
+            MOVE_KIND.reset(tok)
+        return log
+
+    def _leave_the_ground(self, rider: "Entity", vid: str, slot: str
+                          ) -> Tuple[List[str], bool]:
+        """The exit hooks of `rider` about to board from where it stands, and
+        whether the boarding goes on: a hook that moved, seated or removed
+        it, or changed what the seat takes, ends it there."""
+        mp, old = self.map_of(rider), list(self.entity_cells(rider))
+        seat = self._seat_cells(rider, vid, slot)
+        mark = self.move_mark(rider)
+        tok = MOVE_KIND.set("mount")
+        try:
+            log = self.fire_footprint_tile_exit(rider.id, old, [], mp)
+            if not self.move_settled(rider, mark):
+                log = log + self.fire_footprint_zone_exit(rider.id, old,
+                                                          seat, mp)
+        finally:
+            MOVE_KIND.reset(tok)
+        if self.move_settled(rider, mark):
+            return log, False
+        ok, reason = self.can_mount(rider.id, vid, slot)
+        if not ok:
+            log = log + [self.unit_line(
+                rider.id, f"🛑 `{rider.id}` doesn't board `{vid}` after its "
+                          f"exit hooks: {reason}")]
+        return log, ok
+
+    def _land_from_seat(self, rider: "Entity", seat: List[Tuple[int, int]],
+                        omp: Optional["Map"], ox: int, oy: int,
+                        nested: List[Any], kind: str) -> List[str]:
+        """The hooks of `rider`, off its seat (cells `seat` of map `omp`,
+        its anchor (ox, oy)) and standing where it landed: zones left, tile
+        enter / stop, zone enter / stop, its own riders' zones,
+        on_entity_moved. Each only while those before left it there."""
+        rid = rider.id
+        for restamp in (self._restamp_anchors_for, self._restamp_parts_for,
+                        self._restamp_riders_for):
+            restamp(rid)
+        mp, new = self.map_of(rider), list(self.entity_cells(rider))
+        same = omp is mp
+        mark = self.move_mark(rider)
+        log: List[str] = []
+        tok = MOVE_KIND.set(kind)
+        try:
+            for fire in (
+                    lambda: (self.fire_footprint_zone_exit(
+                        rid, seat, new if same else [], omp)
+                        if seat and omp is not None else []),
+                    lambda: self.fire_footprint_tile_enter(rid, [], new, mp),
+                    lambda: self.fire_footprint_tile_stop(rid, new, mp),
+                    lambda: self.fire_footprint_zone_enter(
+                        rid, seat if same else [], new, True, mp),
+                    lambda: self._carried_along(nested)):
+                log.extend(fire())
+                if self.move_settled(rider, mark):
+                    return log
+            log.extend(self.fire_entity_moved(rid, ox, oy, rider.x, rider.y))
+        finally:
+            MOVE_KIND.reset(tok)
+        return log
+
     def _reseat(self, rider: "Entity", vid: str, slot: str) -> List[str]:
         """Leave the seat `rider` has (on_dismounted) before taking `slot` of
         `vid`. The hooks can undo the ground the boarding stood on: a rider
@@ -25506,6 +25692,8 @@ class Match:
         None and `can_mount` holds, which the ⚠️ line says otherwise."""
         old = rider.mounted_on
         ox, oy = rider.x, rider.y
+        seat, omp = self._rider_ground(rider), self.map_of(rider)
+        nested = self._nested_riders(rider)
         log = self._detach_rider(rider)
         if self.entities.get(rider.id) is not rider or rider.mounted_on:
             return log
@@ -25521,20 +25709,29 @@ class Match:
             spot = self._find_dismount_cell(rider, veh)
             if spot is not None:
                 rider.move_to(*spot)
-                log.extend(self.fire_entity_moved(rider.id, ox, oy, *spot))
+                log.extend(self._land_from_seat(rider, seat, omp, ox, oy,
+                                                nested, "dismount"))
         self._rebuild_turn_order()
         return log
 
     def mount_entity(self, rider_id: str, vid: str, slot: str) -> List[str]:
         """Board `rider_id` into `vid`'s `slot`. Validates via can_mount
         (raises VTTError on failure). If the rider was already mounted
-        elsewhere it dismounts first. Fires on_mounted. Returns hook log."""
+        elsewhere it dismounts first. One on the ground fires the exit hooks
+        of its cells before it boards (_leave_the_ground). Fires on_mounted.
+        Returns hook log."""
         ok, reason = self.can_mount(rider_id, vid, slot)
         if not ok:
             raise VTTError(reason)
         rider = self.entities[rider_id]
         log: List[str] = []
         left = rider.mounted_on
+        stood, omp = self._rider_ground(rider), self.map_of(rider)
+        nested = self._nested_riders(rider)
+        if not left:
+            log, goes_on = self._leave_the_ground(rider, vid, slot)
+            if not goes_on:
+                return log
         was = {v: self.carried_rider_cells(v) for v in (left, vid)
                if v and v in self.entities}
         if rider.mounted_on and not (rider.mounted_on == vid
@@ -25558,8 +25755,28 @@ class Match:
         self._rebuild_turn_order()
         for v, before in was.items():
             log.extend(self._reseat_others(v, before, rider_id))
-        log.extend(self.fire_hook("on_mounted", target_ids=[rider_id],
-                                  extras={"vehicle": vid, "slot": slot}))
+        return log + self._took_seat(rider, vid, slot, stood, omp, nested,
+                                     left=not left)
+
+    def _took_seat(self, rider: "Entity", vid: str, slot: str,
+                   stood: List[Tuple[int, int]], omp: Optional["Map"],
+                   nested: List[Any], left: bool = False) -> List[str]:
+        """`rider` sits in `slot` of `vid`: the zones of its seat's cells
+        (and of the riders it took along), then on_mounted, while it still
+        sits there."""
+        log: List[str] = []
+        tok = MOVE_KIND.set("mount")
+        try:
+            if self.sits_in(rider.id, vid, slot):
+                log = self._reseat_zone_hooks(rider.id, stood, omp, left)
+            if self.sits_in(rider.id, vid, slot):
+                log = log + self._carried_along(nested)
+        finally:
+            MOVE_KIND.reset(tok)
+        if self.sits_in(rider.id, vid, slot):
+            log = log + self.fire_hook(
+                "on_mounted", target_ids=[rider.id],
+                extras={"vehicle": vid, "slot": slot})
         return log
 
     def switch_slot(self, rider_id: str, new_slot: str) -> List[str]:
@@ -25576,6 +25793,8 @@ class Match:
         if not ok:
             raise VTTError(reason)
         was = self.carried_rider_cells(vid)
+        stood, omp = self._rider_ground(rider), self.map_of(rider)
+        nested = self._nested_riders(rider)
         log = self._reseat(rider, vid, new_slot)  # on_dismounted (old slot)
         if self.entities.get(rider_id) is not rider or rider.mounted_on \
                 or not self.can_mount(rider_id, vid, new_slot)[0]:
@@ -25588,16 +25807,15 @@ class Match:
         self._restamp_parts_for(rider_id)
         self._restamp_riders_for(rider_id)
         log.extend(self._reseat_others(vid, was, rider_id))
-        log.extend(self.fire_hook("on_mounted", target_ids=[rider_id],
-                                  extras={"vehicle": vid, "slot": new_slot}))
-        return log
+        return log + self._took_seat(rider, vid, new_slot, stood, omp, nested)
 
     def dismount_entity(self, rider_id: str,
                         x: Optional[int] = None,
                         y: Optional[int] = None) -> List[str]:
         """Disembark a rider to a free cell. Uses (x, y) if given (must be a
         valid placement); otherwise searches outward from the vehicle for the
-        nearest cell that fits the rider's footprint. Fires on_dismounted."""
+        nearest cell that fits the rider's footprint. Fires on_dismounted,
+        then the hooks of landing there (_land_from_seat)."""
         rider = self.entities.get(rider_id)
         if rider is None or not rider.is_mounted:
             raise VTTError(f"'{rider_id}' isn't riding anything.")
@@ -25623,6 +25841,8 @@ class Match:
                 raise VTTError(
                     f"no free cell to dismount '{rider_id}' near the vehicle.")
         ox, oy = rider.x, rider.y
+        seat, omp = self._rider_ground(rider), self.map_of(rider)
+        nested = self._nested_riders(rider)
         log = self._detach_rider(rider)
         if self._left_its_seat(rider, ox, oy, veh):
             self._rebuild_turn_order()
@@ -25642,8 +25862,8 @@ class Match:
                 return log
         rider.move_to(*dest)
         self._rebuild_turn_order()
-        log.extend(self.fire_entity_moved(rider_id, ox, oy, dest[0], dest[1]))
-        return log
+        return log + self._land_from_seat(rider, seat, omp, ox, oy, nested,
+                                          "dismount")
 
     def _find_dismount_cell(self, rider: "Entity",
                             veh: Optional["Entity"]) -> Optional[Tuple[int, int]]:
@@ -25964,13 +26184,58 @@ class Match:
         self._rebuild_turn_order()
         return log
 
+    def _seats_gone(self, veh: "Entity", path: str, old: Any) -> List[str]:
+        """After a write or delete of `path` (it held `old`) under `veh`'s
+        `slots`: a rider whose seat isn't there any more is put down beside
+        the vehicle (user call), as when a transform loses the seat. Returns
+        log."""
+        log: List[str] = []
+        if veh.id not in self.entities:
+            return log
+        was_slots = (old if path == "slots" else
+                     {path.split(".", 1)[1]: old})
+        lost = [r for r in self._turn_sorted(self.vehicle_riders(veh.id))
+                if self.slot_def(veh.id, r.mount_slot) is None]
+        for rider in lost:
+            if self.entities.get(veh.id) is not veh:
+                break
+            if self.entities.get(rider.id) is not rider \
+                    or rider.mounted_on != veh.id \
+                    or self.slot_def(veh.id, rider.mount_slot) is not None:
+                continue
+            slot = rider.mount_slot
+            sd = was_slots.get(slot) if isinstance(was_slots, dict) else None
+            got = self._eject_rider(
+                rider, self.map_of(veh),
+                (veh.x, veh.y) + self.entity_footprint(veh),
+                sd if isinstance(sd, dict) else {})
+            if self.entities.get(rider.id) is rider \
+                    and not rider.is_mounted:
+                got.insert(0, self.unit_line(
+                    rider.id, f"⤵️ `{rider.id}`'s seat `{slot}` on "
+                              f"`{veh.id}` is gone: it stands at "
+                              f"({rider.x},{rider.y})."))
+            log += got
+        return log
+
     def _eject_rider(self, rider: "Entity", mp: "Map",
-                     box: Tuple[int, int, int, int]) -> List[str]:
+                     box: Tuple[int, int, int, int],
+                     sat_in: Optional[Dict[str, Any]] = None) -> List[str]:
         """Dismount `rider` (on_dismounted) and put it on the free cell of
         map `mp` nearest the vehicle body `box` (x, y, w, h), its own riders
-        carried; with no room it stays where it is, with a ⚠️."""
+        carried, with the hooks of landing there; with no room it stays
+        where it is, with a ⚠️. `sat_in`: the definition of the seat it had,
+        when the vehicle doesn't hold it any more (it died, the seat was
+        deleted)."""
         vid = rider.mounted_on
         ox, oy, was_on = rider.x, rider.y, rider.map
+        omp = self.map_of(rider)
+        if sat_in is None:
+            seat = self._rider_ground(rider)
+        else:
+            seat = (list(self.entity_cells(rider))
+                    if str(sat_in.get("region") or "").strip() else [])
+        nested = self._nested_riders(rider)
         log = self._detach_rider(rider)
         if rider.map != was_on or self._left_its_seat(rider, ox, oy):
             return log
@@ -25982,13 +26247,8 @@ class Match:
             return log
         ox, oy = rider.x, rider.y
         rider.move_to(*spot)
-        tok = MOVE_KIND.set("carried")
-        try:
-            log.extend(self.fire_entity_moved(rider.id, ox, oy, spot[0],
-                                              spot[1]))
-        finally:
-            MOVE_KIND.reset(tok)
-        return log
+        return log + self._land_from_seat(rider, seat, omp, ox, oy, nested,
+                                          "carried")
 
     _MOUNT_FATES = ("eject", "kill", "keep")
 
@@ -26073,7 +26333,7 @@ class Match:
                         pass
                 continue
             if mp is not None:
-                log.extend(self._eject_rider(u, mp, box))
+                log.extend(self._eject_rider(u, mp, box, slot_of(slot)))
             else:
                 log.extend(self._detach_rider(u))
         self._rebuild_turn_order()
@@ -27896,7 +28156,7 @@ class Match:
         e = self.entities.get(eid)
         if e is None:
             return set()
-        return self._zones_over(self.entity_cells(e), self.map_of(e))
+        return self._zones_over(self.body_cells(e), self.map_of(e))
 
     def entities_in_zone(self, name: str,
                          mp: Optional["Map"] = None) -> List[str]:
@@ -28030,7 +28290,7 @@ class Match:
             return False
         mp = self.map_of(e)
         return any(self._team_sees(pov_team, cx, cy, mp, los=los)
-                   for cx, cy in self.entity_cells(e))
+                   for cx, cy in self.body_cells(e))
 
     def _team_has_los_entity(self, pov_team: Optional[str], eid: str) -> bool:
         """Any alive member of `pov_team` has a clear line to ANY of
@@ -28040,7 +28300,7 @@ class Match:
             return False
         mp = self.map_of(e)
         return any(self._team_has_los(pov_team, cx, cy, mp)
-                   for cx, cy in self.entity_cells(e))
+                   for cx, cy in self.body_cells(e))
 
     def team_sees_entity(self, pov_team: Optional[str], eid: str) -> bool:
         """RANGE team vision of entity `eid` (any footprint cell). False
@@ -28561,7 +28821,7 @@ class Match:
         if e.map != mp.name:
             return False
         r = self._vision_radius_of(e)
-        for (ex, ey) in self.entity_cells(e):
+        for (ex, ey) in self.body_cells(e):
             if self._within_vision(ex, ey, x, y, r) and (
                     (not los) or self.has_los(e.id, ex, ey, x, y, mp)):
                 return True
@@ -28622,7 +28882,7 @@ class Match:
         if e.map != mp.name:
             return False
         return any(self.has_los(eid, ex, ey, x, y, mp)
-                   for (ex, ey) in self.entity_cells(e))
+                   for (ex, ey) in self.body_cells(e))
 
     def _fog_team_sees(self, pov_team: Optional[str], x: int, y: int,
                        mp: "Map") -> bool:
@@ -28970,9 +29230,9 @@ class Match:
             return False
         mp = self.map_of(viewer)
         r = self._vision_radius_of(viewer)
-        vcells = self.entity_cells(viewer)
+        vcells = self.body_cells(viewer)
         seen = False
-        for tx, ty in self.entity_cells(other):
+        for tx, ty in self.body_cells(other):
             for vx, vy in vcells:
                 if not self._within_vision(vx, vy, tx, ty, r):
                     continue
@@ -29014,7 +29274,7 @@ class Match:
         left = budget
         mp = self.map_of(viewer)
         r = self._vision_radius_of(viewer)
-        body = self.entity_cells(viewer)
+        body = self.body_cells(viewer)
         xs = [c[0] for c in body]
         ys = [c[1] for c in body]
         x0, x1 = max(1, min(xs) - r), min(mp.grid_width, max(xs) + r)
@@ -29065,7 +29325,7 @@ class Match:
         # in fog.
         mp = self.map_of(e)
         if not any(self._fog_entity_visible(pov_team, cx, cy, mp)
-                   for cx, cy in self.entity_cells(e)):
+                   for cx, cy in self.body_cells(e)):
             return False
         return self._visibility_visible(
             "entity_visibility_condition", pov_team, target=eid)
@@ -29813,6 +30073,13 @@ class Match:
         w, h = self.entity_footprint(e)
         return [(ax + dx, ay + dy) for dy in range(h) for dx in range(w)]
 
+    def body_cells(self, e: "Entity") -> List[Tuple[int, int]]:
+        """The cells `e` is on for a question asked about it by id (its
+        zones, what it sees and who sees it, footprint_cells): its body's,
+        and for a glued part, which has no cell of its own, those of the
+        body it sits on (user call)."""
+        return self.entity_cells(self.unglued_body(e))
+
     def standing_cells(self, e: "Entity") -> List[Tuple[int, int]]:
         """The cells `e` needs to exist (a resize, a void edit): its body's,
         none for a rider hidden inside its vehicle, which is off the ground
@@ -29879,7 +30146,9 @@ class Match:
     def body_center(self, e: "Entity") -> Tuple[int, int]:
         """The centre cell of `e`'s body, rounded down for an even size; for
         a region part the region cell nearest its bounding box's centre
-        (ties in row order), so the result is always a covered cell."""
+        (ties in row order), so the result is always a covered cell; for a
+        glued part, of the body it sits on."""
+        e = self.unglued_body(e)
         if not e.is_region_part:
             w, h = self.entity_footprint(e)
             return (e.x + (w - 1) // 2, e.y + (h - 1) // 2)
@@ -36363,7 +36632,8 @@ class Match:
                      rounding: Optional[str] = None,
                      source: Optional[str] = None,
                      report_block: bool = True,
-                     stack: Optional[str] = None) -> List[str]:
+                     stack: Optional[str] = None,
+                     refused: Optional[List[str]] = None) -> List[str]:
         """Apply status `name` to entity `eid`, honoring the definition's
         `stack` mode (else the status_default_stack rule) when the status
         is already present. A FIRST application seeds the definition's
@@ -36389,7 +36659,8 @@ class Match:
         An application that doesn't land (immunity, full resistance,
         blocked_by, a tag block, a part's immunity) prints the blocked line
         and fires on_status_blocked (#389) unless `report_block` is False
-        (a zone's grant, tried again at every settle).
+        (a zone's grant, tried again at every settle). `refused` (a list)
+        gets the reason, so a caller can tell it from one that landed.
 
         `stack` (#625) names this application's own stack mode (one of
         STACK_OVERRIDE_MODES) in place of the definition's; on a status
@@ -36399,6 +36670,8 @@ class Match:
 
         def blocked(reason: str, extra: Optional[List[str]] = None
                     ) -> List[str]:
+            if refused is not None:
+                refused.append(reason)
             return (extra or []) + self.status_blocked(
                 eid, name, reason, level, duration, source, report_block)
         e = self.entities.get(eid)
@@ -36417,6 +36690,8 @@ class Match:
         # grant: report_block False).
         if name not in self.status_definitions and self.undefined_status(
                 name, eid, grant=not report_block):
+            if refused is not None:
+                refused.append("undefined")
             return []
         # Body-part status rules: a part can be immune to some statuses
         # (no-op) or redirect them to its parent (per-entity DoT). Raw
@@ -36432,7 +36707,7 @@ class Match:
                                              force=force, seed_data=seed_data,
                                              source=source,
                                              report_block=report_block,
-                                             stack=stack)
+                                             stack=stack, refused=refused)
                 return []
         sdef = self.status_definitions.get(name) or {}
         new_level = None if level is None else int(level)
@@ -40628,6 +40903,35 @@ class Match:
                        p.vars, part_of=p.part_of or "", map_name=p.map,
                        extra=self.death_line_extra(p.id))
         killer, cause_src = self.kill_credit(p.id)
+        dying = PARTS_DYING.set(PARTS_DYING.get() | {p.id})
+        try:
+            log = self._part_death_hooks(p, killer, cause_src, cascade)
+        finally:
+            PARTS_DYING.reset(dying)
+        # A destroyed limb LINGERS attached (it doesn't route through
+        # Entity.remove), so resolve its anchored auras here too — same
+        # delete/freeze/suspend rule as any anchor loss. Idempotent if a
+        # later cascade removes the part.
+        self._release_anchored_zones(p.id)
+        if not cascade:
+            vital = bool(p.vars.get("vital",
+                                    self.rules.get("part_vital_default", False)))
+            if vital and p.part_of in self.entities:
+                _, klog = self.kill_entity(p.part_of)
+                log += klog
+            # Snake segment: apply the sever behavior (cascade / split). Done
+            # after the vital check — if `vital` already killed the head, the
+            # whole-creature death cascade removed the parts and is_segment is
+            # now false, so this is a no-op.
+            if p.is_segment:
+                log += self._sever_segment(p, died=True)
+        return log
+
+    def _part_death_hooks(self, p: "Entity", killer: Any, cause_src: str,
+                          cascade: bool) -> List[str]:
+        """What a part's destruction sets off: its on_death, its riders'
+        fate, the statuses that end with it, and on_part_destroyed on its
+        body."""
         log = self.fire_hook("on_death", target_ids=[p.id],
                              extras={"killer": killer,
                                      "death_cause": cause_src})
@@ -40654,23 +40958,6 @@ class Match:
                             "part_parent": p.part_of,
                             "killer": killer,
                             "death_cause": cause_src}))
-        # A destroyed limb LINGERS attached (it doesn't route through
-        # Entity.remove), so resolve its anchored auras here too — same
-        # delete/freeze/suspend rule as any anchor loss. Idempotent if a
-        # later cascade removes the part.
-        self._release_anchored_zones(p.id)
-        if not cascade:
-            vital = bool(p.vars.get("vital",
-                                    self.rules.get("part_vital_default", False)))
-            if vital and p.part_of in self.entities:
-                _, klog = self.kill_entity(p.part_of)
-                log += klog
-            # Snake segment: apply the sever behavior (cascade / split). Done
-            # after the vital check — if `vital` already killed the head, the
-            # whole-creature death cascade removed the parts and is_segment is
-            # now false, so this is a no-op.
-            if p.is_segment:
-                log += self._sever_segment(p, died=True)
         return log
 
     def _sever_segment(self, p: "Entity", mode: Optional[str] = None,
@@ -40841,7 +41128,9 @@ class Match:
         cell within `radius` (Chebyshev) of the origin are eligible — a blast
         that doesn't reach the whole body (matters for located + footprint-
         region parts; a glued part is as near as the body it sits on). If
-        the filter leaves no parts, the total goes to main."""
+        the filter leaves no parts, the total goes to main; a blast that
+        reaches no cell of the body or its parts deals nothing (user
+        call)."""
         target = self.entities.get(target_id)
         if target is None:
             raise NotFound(f"Entity '{target_id}' not found.")
@@ -40868,6 +41157,10 @@ class Match:
             r = int(radius)
             parts = [p for p in parts
                      if self.cell_entity_distance(ox, oy, p) <= r]
+            if not parts and self.cell_entity_distance(ox, oy, target) > r:
+                return 0, [self.unit_line(
+                    target_id, f"The blast at ({ox},{oy}) reaches no part of "
+                               f"`{target_id}`.")]
 
         def _hit_main(amount: int) -> Tuple[int, List[str]]:
             """Fallback: deal `amount` straight to the target as a damage
