@@ -1712,15 +1712,15 @@ async def _body_phase(env: _Env, seq: int) -> str:
         return "ok"
     ex["outcome"] = ex["ended"] = "resolved"
     body_vals, _dropped = _storable_locals(bout)
-    # A local the body never touched still holds what it was given (the
-    # action's own copy): the copies keep theirs, or a unit's after half
-    # read the full power where its before half had set 3.
-    body_vals = {n: v for n, v in body_vals.items()
-                 if n not in CONTROL_KEYS
-                 and not (n in preset and same_value(v, preset[n]))}
+    # A local the body never touched still holds what it was given: the
+    # units' copies keep theirs, or a unit's after half read the full power
+    # where its before half had set 3. The action's own copy takes them all.
+    body_vals = {n: v for n, v in body_vals.items() if n not in CONTROL_KEYS}
+    touched = {n: v for n, v in body_vals.items()
+               if not (n in preset and same_value(v, preset[n]))}
     for k in list(ex.get("incoming") or {}):
         c = ex["incoming"][k]
-        for name, v in body_vals.items():
+        for name, v in (touched if k else body_vals).items():
             c[name] = jcopy(v)
     # The exchange keeps a cell as [x, y, map, named]: the line reads the
     # target as the action did (a Coord), or it would list those four.
