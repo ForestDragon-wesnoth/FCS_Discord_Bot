@@ -65154,3 +65154,60 @@ capital: each reads as what it stands for outside quotes, and a formula names
 the sign to write. `!Match New` was refused, since only the command's own word
 took capitals.
 HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+
+
+SCENARIO 1627 — A kept match copy goes only once its match is back for good
+--------------------------------------------------------------------------------
+
+!match new m27 M 9 9
+!match new q27 Q 9 9
+!match use q27
+!ent add a Ann 5 1 1 5
+!match remove q27 confirm
+!match use m27
+!dry !match restore q27
+?? is back with its 1 undo snapshot
+!match trash
+?? `q27` **Q**
+!simulate 2 !match restore q27
+!match trash
+?? `q27` **Q**
+!batch strict match restore q27 ; zzz
+?! Server-wide changes stay
+!server audit
+?! a deleted match restored
+!batch match restore q27 ; match trash
+?? No match was deleted in the last 24 hours.
+!match trash
+?? No match was deleted in the last 24 hours.
+!as restart
+!match use q27
+!assert "entity[a].hp == 5"
+!ent hp a 3
+!dry !match rerun q27
+!match rerun undo q27
+?? ❌ No match `q27` replaced by a rerun
+!match rerun q27
+!ent hp a 2
+!dry !match rerun undo q27
+?? vars.hp: 2 -> 3
+!batch strict match rerun undo q27 ; zzz
+!assert "entity[a].hp == 2"
+!match rerun undo q27
+!assert "entity[a].hp == 3"
+!match rerun undo q27
+?? ❌ No match `q27` replaced by a rerun
+!batch strict match remove q27 confirm ; zzz
+!match trash
+?? No match was deleted in the last 24 hours.
+!dry !map autoupdate on
+?? ❌ `!dry` can't run `!map autoupdate`
+
+Expected:
+`!match restore` and `!match rerun undo` deleted the copy they read at once:
+a dry run, a simulation or a strict batch that failed afterwards put the match
+back to deleted and left no copy, so it was gone. The copy goes once the match
+it brought back is saved; one made by a deletion or a rerun that was put back
+goes too (`!match rerun undo` could bring back an old state for a rerun that
+never happened). The trash's size counter follows both.
+HARNESS-ALLOWS-ERRORS

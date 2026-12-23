@@ -14,7 +14,8 @@ from logic import Refusal, refuse, is_refusal, Lines, REFUSAL_PREFIXES
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
-from storage import storage_of, valid_id, fmt_bytes, server_label_file
+from storage import (storage_of, valid_id, fmt_bytes, server_label_file,
+                     kept_copy_name)
 from prefab import capture_prefab, check_prefab, check_prefab_name, stamp_prefab, system_allows, Turn, PREFAB_KINDS, map_levels, carried_maps_lines
 
 #used for Gamesystem-related commands
@@ -2435,6 +2436,7 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
     handled = getattr(mgr, "_journal_handled", None)
     mgr._journal_handled = None
     if st is None:
+        _settle_kept_copies(mgr)
         return
     ws = getattr(mgr, "workspaces", None)
     if ws is not None and ws.peek(mgr.guild_key) is not mgr:
@@ -2450,6 +2452,7 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
                 _journal_outside(mgr, handled,
                                  st.last_changed.get(mgr.guild_key) or set())
         st.write_journals(mgr)
+        _settle_kept_copies(mgr)
         # The matches a surface with live boards still has to redraw (a
         # transfer changes one no channel here shows).
         redraw = getattr(mgr, "matches_to_redraw", None)
@@ -2995,6 +2998,10 @@ def _may_offer() -> bool:
 
 _AUDIT_NOTES: "contextvars.ContextVar[Optional[List[str]]]" = \
     contextvars.ContextVar("vtt_audit_notes", default=None)
+
+
+# The notes about a match itself, which a rollback puts back.
+_MATCH_NOTES = ("deleted match ", "!match restore ", "!match rerun ")
 
 
 def audit_note(text: str) -> None:
@@ -14048,6 +14055,60 @@ def _rerun_trash_dir(mgr: MatchManager, kind: str = "reruns"
     return os.path.join(st._trash_root(), mgr.guild_key, kind)
 
 
+def _kept_copy(mgr: MatchManager, made: bool, m: Match,
+               path: Optional[str], rec: Dict[str, Any],
+               before: Optional[Dict[str, Any]] = None) -> None:
+    """Note a kept copy the running command made (of match `m`, which it
+    deletes or replaces) or used (to bring `m` back): settled once the
+    command is over and saved (_settle_kept_copies). `before`: the rerun
+    copy in memory this one took the place of."""
+    pend = getattr(mgr, "_kept_pending", None)
+    if pend is None:
+        pend = mgr._kept_pending = []
+    pend.append((made, m, path, rec, before))
+    if not made and path is not None:
+        storage_of(mgr).restoring.add(path)
+
+
+def _kept_in_use(mgr: MatchManager) -> List[Any]:
+    """The files (records, in memory) of the kept copies the running command
+    has restored a match from."""
+    return [path if path is not None else rec
+            for made, m, path, rec, _b
+            in getattr(mgr, "_kept_pending", None) or ()
+            if not made and mgr.matches.get(m.id) is m]
+
+
+def _settle_kept_copies(mgr: MatchManager) -> None:
+    """Drop the kept copies whose match is on the server after all: one a
+    match was restored from, now saved, and one of a match whose deletion
+    or rerun was put back (`!dry`, a strict batch that failed). The copy a
+    `!dry !match restore` read stays: it was deleted, and the match with
+    it."""
+    pend = getattr(mgr, "_kept_pending", None)
+    if not pend:
+        return
+    mgr._kept_pending = []
+    st = storage_of(mgr)
+    for _made, m, path, rec, before in pend:
+        if path is not None:
+            st.restoring.discard(path)
+        if mgr.matches.get(m.id) is not m:
+            continue
+        if path is not None:
+            st.drop_kept_copy(path)
+            continue
+        trash = getattr(mgr, "_match_trash", None)
+        if trash:
+            mgr._match_trash = [r for r in trash if r is not rec]
+        kept = getattr(mgr, "_rerun_kept", None) or {}
+        if kept.get(m.id) is rec:
+            if before is not None:
+                kept[m.id] = before
+            else:
+                del kept[m.id]
+
+
 # ---- match trash (#440) ----------------------------------------------------
 _MATCH_TRASH_DIR = "deleted_matches"
 
@@ -14098,9 +14159,14 @@ def _match_trash_keep(mgr: MatchManager, m: Match) -> Optional[str]:
         keep[:] = [r for r in keep
                    if time.time() - r["at"] <= _RERUN_KEEP_SECONDS]
         keep.append(rec)
+        _kept_copy(mgr, True, m, None, rec)
         return None
-    return storage_of(mgr).keep_trash_copy(mgr.guild_key, _MATCH_TRASH_DIR,
+    note = storage_of(mgr).keep_trash_copy(mgr.guild_key, _MATCH_TRASH_DIR,
                                            m.id, rec)
+    if note is None:
+        _kept_copy(mgr, True, m, os.path.join(
+            d, kept_copy_name(rec, m.id)), rec)
+    return note
 
 
 def _match_trash_entries(mgr: MatchManager
@@ -14110,9 +14176,11 @@ def _match_trash_entries(mgr: MatchManager
     an unreadable one is skipped."""
     out: List[Tuple[Dict[str, Any], Optional[str]]] = []
     d = _rerun_trash_dir(mgr, _MATCH_TRASH_DIR)
+    used = _kept_in_use(mgr)
     if d is None:
         for r in getattr(mgr, "_match_trash", None) or []:
-            if time.time() - r["at"] <= _RERUN_KEEP_SECONDS:
+            if time.time() - r["at"] <= _RERUN_KEEP_SECONDS and not any(
+                    r is u for u in used):
                 out.append((r, None))
     elif os.path.isdir(d):
         for f in os.listdir(d):
@@ -14125,6 +14193,8 @@ def _match_trash_entries(mgr: MatchManager
                     not rest.endswith(".json"):
                 continue
             p = os.path.join(d, f)
+            if p in used:
+                continue
             try:
                 with open(p, encoding="utf-8") as fh:
                     rec = json.load(fh)
@@ -14205,13 +14275,7 @@ async def _match_trash_cmd(ctx: ReplyContext, args: List[str],
     handled = getattr(mgr, "_journal_handled", None)
     if handled is not None:
         handled.add(mid)
-    if path is not None:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-    else:
-        mgr._match_trash = [r for r in mgr._match_trash if r is not rec]
+    _kept_copy(mgr, False, m, path, rec)
     audit_note(f"!match restore {mid}: a deleted match restored")
     snaps = _snapshot_count(m)
     return await ctx.send(
@@ -14233,19 +14297,26 @@ def _rerun_keep(mgr: MatchManager, old: Match) -> Optional[str]:
         keep = getattr(mgr, "_rerun_kept", None)
         if keep is None:
             keep = mgr._rerun_kept = {}
-        keep[old.id] = rec
+        before, keep[old.id] = keep.get(old.id), rec
+        _kept_copy(mgr, True, old, None, rec, before)
         return None
-    return storage_of(mgr).keep_trash_copy(mgr.guild_key, "reruns", old.id,
+    note = storage_of(mgr).keep_trash_copy(mgr.guild_key, "reruns", old.id,
                                            rec)
+    if note is None:
+        _kept_copy(mgr, True, old, os.path.join(
+            d, kept_copy_name(rec, old.id)), rec)
+    return note
 
 
 def _rerun_kept(mgr: MatchManager, mid: str
                 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """The newest kept copy of match `mid` within 24 h, and its file."""
     d = _rerun_trash_dir(mgr)
+    used = _kept_in_use(mgr)
     if d is None:
         rec = (getattr(mgr, "_rerun_kept", None) or {}).get(mid)
-        if rec and time.time() - rec["at"] <= _RERUN_KEEP_SECONDS:
+        if rec and time.time() - rec["at"] <= _RERUN_KEEP_SECONDS \
+                and not any(rec is u for u in used):
             return rec, None
         return None, None
     if not os.path.isdir(d):
@@ -14253,7 +14324,7 @@ def _rerun_kept(mgr: MatchManager, mid: str
     best = None
     for f in os.listdir(d):
         stamp, _, rest = f.partition("-")
-        if rest != f"{mid}.json":
+        if rest != f"{mid}.json" or os.path.join(d, f) in used:
             continue
         try:
             t = float(stamp)
@@ -14584,13 +14655,7 @@ async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
     done = _JOURNALED_IN.get()
     if done is not None:
         done.add(mid)       # recorded: no entry of the command beside it
-    if path is not None:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-    else:
-        (getattr(mgr, "_rerun_kept", None) or {}).pop(mid, None)
+    _kept_copy(mgr, False, old, path, rec)
     audit_note(f"!match rerun undo {mid}: the pre-rerun match restored")
     await ctx.send(f"↩️ `{mid}` is back as it was before the rerun (its "
                    f"undo history from then is gone)."
@@ -38368,6 +38433,7 @@ def _snapshot_all_matches(mgr: MatchManager) -> Dict[str, Any]:
                        m._atb_round_warned)
                  for mid, m in mgr.matches.items()},
         "kw_said": set(getattr(mgr, "_kw_warned", None) or ()),
+        "audit": len(_AUDIT_NOTES.get() or ()),
     }
 
 
@@ -38382,6 +38448,13 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
     # A reaction window the undone lines opened isn't posted (R5).
     if getattr(mgr, "_window_posts", None):
         mgr._window_posts = []
+    # A match deleted, restored or rerun by them is as it was: no news for
+    # `!server audit`.
+    audit = _AUDIT_NOTES.get()
+    if audit is not None:
+        noted = snap.get("audit", len(audit))
+        audit[noted:] = [t for t in audit[noted:]
+                         if not t.startswith(_MATCH_NOTES)]
     from action import _rollback_match
     pre = snap["matches"]
     for mid in [mid for mid in mgr.matches if mid not in pre]:
@@ -38438,7 +38511,7 @@ _DRY_TEMPLATE_OK = frozenset({"spawn", "give", "resync", "detach", "list",
 def _dry_reaches_out(name: str, args: List[str]) -> Optional[str]:
     """Why an otherwise match-bound command would change something a
     rollback can't undo: a rename or a replace told to rewrite the game
-    system or the server's libraries too. Previews are fine."""
+    system or the server's libraries too, a board. Previews are fine."""
     low = [str(a).lower() for a in args]
     if name == "search":
         reach = [w for w in low[1:] if w in _SEARCH_SCOPE_WORDS]
@@ -38448,6 +38521,8 @@ def _dry_reaches_out(name: str, args: List[str]) -> Optional[str]:
                     f"which a rollback can't undo (without `confirm` it "
                     f"only shows the changes)")
         return None
+    if name in ("map", "list", "state") and "autoupdate" in low[:1]:
+        return "the board it posts or takes down would stay so"
     if "rename" in low[:2]:
         if name == "var" and "system" in low[3:]:
             return ("`system` changes the game system, which a rollback "
@@ -39293,10 +39368,6 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if sink is not None:
                 sink.clear()
             skipped = len(parts) - i - 1
-            if audit is not None:
-                # A match the batch deleted is back.
-                audit[noted:] = [t for t in audit[noted:]
-                                 if not t.startswith("deleted match ")]
             stay = []
             if mgr.server_state_text() != server_before:
                 stay.append("changes to the systems (`!system undo` takes "

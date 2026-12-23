@@ -206,6 +206,11 @@ def _temp_files(folder: str) -> List[str]:
             for f in files if _TEMP_FILE_RE.fullmatch(f)]
 
 
+def kept_copy_name(rec: Dict[str, Any], mid: str) -> str:
+    """The file name of a kept match copy: its time stamp and the match."""
+    return f"{rec['at']:.3f}-{mid}.json"
+
+
 def _remove_path(path: str) -> bool:
     """Delete a file or folder; False when the disk refused."""
     try:
@@ -264,6 +269,9 @@ class Storage:
         self._unsure: Dict[str, Set[str]] = {}
         # Files a commit couldn't delete, per server (_retry_removals).
         self._undeleted: Dict[str, Set[str]] = {}
+        # Kept match copies a running command restored a match from: they go
+        # once that match is saved, and count for nothing until then.
+        self.restoring: Set[str] = set()
         # The matches whose files the last commit of each server rewrote:
         # a journaled match changed from outside its channel shows up here.
         self.last_changed: Dict[str, set] = {}
@@ -2203,9 +2211,11 @@ class Storage:
             if not os.path.isdir(d):
                 continue
             for f in os.listdir(d):
+                path = os.path.join(d, f)
+                if path in self.restoring:
+                    continue
                 try:
-                    out.append((float(f.partition("-")[0]),
-                                os.path.join(d, f)))
+                    out.append((float(f.partition("-")[0]), path))
                 except ValueError:
                     continue
         out.sort()
@@ -2232,6 +2242,12 @@ class Storage:
             n += 1
             freed += size
         return n, freed
+
+    def drop_kept_copy(self, path: str) -> None:
+        """Delete one kept match copy and take it off the trash's usage."""
+        size = _file_size(path)
+        if _remove_path(path) and TRASH_DIR in self._usage:
+            self._usage[TRASH_DIR] = max(0, self._usage[TRASH_DIR] - size)
 
     def _room_by_kept(self, key: str, need: Any) -> int:
         """Cut kept copies, oldest first, while growing server `key` by
@@ -2283,7 +2299,7 @@ class Storage:
                     + (f" (the {cut} older kept match copies were cut)"
                        if cut else "") + ".")
         try:
-            _write_text(os.path.join(d, f"{rec['at']:.3f}-{mid}.json"), text)
+            _write_text(os.path.join(d, kept_copy_name(rec, mid)), text)
         except OSError as ex:
             raise self._no_copy(mid, ex)
         self._usage[TRASH_DIR] = self._usage.get(TRASH_DIR, 0) + size
