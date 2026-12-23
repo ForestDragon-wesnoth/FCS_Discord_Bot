@@ -885,7 +885,7 @@ class CommandRegistry:
         if jstate is not None and (
                 name in _JOURNAL_STATE_ROOTS or (name, str(args[0]).lower()
                                                  if args else "")
-                in _JOURNAL_STATE_SUBS):
+                in _JOURNAL_STATE_LINES):
             jstate[0] = True
         if _DRY_ACTIVE.get():
             refusal = _dry_refusal(name, args)
@@ -2060,6 +2060,10 @@ _JOURNAL_STATE_ROOTS = frozenset({"undo", "history", "run"})
 # the commands held while paused.
 _JOURNAL_STATE_SUBS = frozenset({("ent", "transfer"), ("match", "resume"),
                                  ("match", "link"), ("match", "remove")})
+# Lines of a batch, macro or sweep that turn the lines after them to another
+# match: replayed where that match isn't, those would run on this one.
+_JOURNAL_STATE_LINES = _JOURNAL_STATE_SUBS | {("match", "use"),
+                                              ("match", "bind")}
 # Bookkeeping of the match's manual saves: it changes no state, but a later
 # `!history restore` needs it, so it is journaled all the same (a save, a
 # note and a delete run again in a replay too).
@@ -8525,11 +8529,10 @@ def _wipe_blockers(mgr: MatchManager, scope: str) -> List[str]:
             out.append("game systems " + ", ".join(f"`{n}`" for n in extra)
                        + " (`!system remove <name>`)")
         d = mgr.systems.get("default")
-        if d is not None and (d.settings or d.tile_templates
-                              or d.formula_functions or d.aliases
-                              or d.parent or d.removed):
-            out.append("changes to the `default` system (its rules, tile "
-                       "templates, functions or aliases)")
+        if d is not None and not same_value(
+                d.to_dict(), GameSystem("default", settings={}).to_dict()):
+            out.append("changes to the `default` system (its rules, "
+                       "libraries or description)")
         sdir = server_saves_dir(mgr)
         if os.path.isdir(sdir) and any(os.scandir(sdir)):
             out.append("files in this server's saves folder")
@@ -8537,7 +8540,33 @@ def _wipe_blockers(mgr: MatchManager, scope: str) -> List[str]:
             out.append("templates " + ", ".join(
                 f"`{n}`" for n in sorted(mgr.templates))
                 + " (`!template remove <name>`)")
+        if mgr.prefabs:
+            out.append("prefabs " + ", ".join(
+                f"`{n}`" for n in sorted(mgr.prefabs))
+                + " (`!prefab remove <name>`)")
     return out
+
+
+def _wipe_lost_systems(mgr: MatchManager, path: str) -> List[str]:
+    """The game systems a wiped server's matches (trash entry `path`) run
+    on that this server no longer has: brought back without them, the
+    matches would have no rules and the server would lock."""
+    lost: Dict[str, List[str]] = {}
+    folder = os.path.join(path, "matches")
+    names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    for f in names:
+        if not f.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(folder, f), encoding="utf-8") as fh:
+                name = json.load(fh).get("system_name")
+        except (OSError, ValueError, AttributeError):
+            continue            # the load says what it can't read
+        if isinstance(name, str) and name not in mgr.systems:
+            lost.setdefault(name, []).append(f[:-5])
+    return [f"`{n}` ({', '.join(f'`{m}`' for m in ms[:6])}"
+            + (f" and {len(ms) - 6} more" if len(ms) > 6 else "") + ")"
+            for n, ms in sorted(lost.items())]
 
 
 @registry.command(
@@ -8678,6 +8707,12 @@ async def server_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 "This server has things made after the wipe, which the undo "
                 "would overwrite. Remove them first: " + "; ".join(blockers)
                 + ".")
+        lost = _wipe_lost_systems(mgr, path) if scope == "matches" else []
+        if lost:
+            raise VTTError(
+                "The wiped matches run on game systems this server no longer "
+                "has: " + "; ".join(lost) + ". Bring those back first "
+                "(`!system undo`, or `!system new <name>`).")
         st.restore_from_trash(mgr, path, scope)
         audit_note(f"undid the wipe ({scope})")
         return await ctx.send(
@@ -13656,7 +13691,21 @@ async def _match_replay(ctx: ReplyContext, args: List[str],
         ns = [e.get("n", 0) for e in j.entries()]
         j.next_n = (max(ns) + 1 if ns
                     else j.segments[-1]["start"].get("first_n", 1))
+        old_id = str(raw.get("match") or start.get("match") or "")
+        if old_id and old_id != mid:
+            # Its own commands name it by its new id from here on.
+            for e in j.entries():
+                if e.get("cmd") and str(e["cmd"][0]).lower() == "match":
+                    e["cmd"] = [mid if t == old_id else t for t in e["cmd"]]
         m.journal = j
+        if any(x.uid == m.uid for x in mgr.matches.values() if x is not m):
+            # The recorded match is here too: this one is another match, for
+            # the links other matches made (as a clone).
+            m.uid = new_rng_seed()
+        # As `!match use` would: an active match without a binding of the
+        # channel is missing from `!match channels` and its team view.
+        m.bind_channel(ctx.channel_key)
+        _journal_catch_up(mgr, m)
     mgr.active_by_channel[ctx.channel_key] = mid
     head = (f"📼 Replayed {ran} journal entr{'y' if ran == 1 else 'ies'} of "
             f"`{path}` into `{mid}`"
@@ -13990,8 +14039,10 @@ async def _match_trash_cmd(ctx: ReplyContext, args: List[str],
         ns = [e.get("n", 0) for e in j.entries()]
         j.next_n = max(ns) + 1 if ns else 1
         m.journal = j
+    if any(x.uid == m.uid for x in mgr.matches.values()):
+        m.uid = new_rng_seed()      # a replay of its journal is here
     mgr.matches[mid] = m
-    mgr.apply_system_rules(m)
+    notes = mgr.apply_system_rules(m)
     _journal_returned(mgr, ctx, m, ["match", "restore", mid])
     handled = getattr(mgr, "_journal_handled", None)
     if handled is not None:
@@ -14008,7 +14059,8 @@ async def _match_trash_cmd(ctx: ReplyContext, args: List[str],
     return await ctx.send(
         f"♻️ `{mid}` (**{m.name}**) is back with its {snaps} undo "
         f"snapshot{'s' if snaps != 1 else ''}, bound to no channel: "
-        f"`!match use {mid}` shows it here.")
+        f"`!match use {mid}` shows it here."
+        + "".join(f"\n{n}" for n in notes))
 
 
 def _rerun_keep(mgr: MatchManager, old: Match) -> Optional[str]:
@@ -14284,6 +14336,7 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
         mgr.matches[mid] = old
         raise
     _rerun_live(old, mgr.matches[mid])
+    _journal_catch_up(mgr, mgr.matches[mid])
     _RERUN_FRESH.set(id(mgr.matches[mid]))
     audit_note(f"!match rerun {mid}: rebuilt from system `{sysname}` "
                     f"and its journal ({ran} command(s))")
@@ -14357,7 +14410,7 @@ async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
         _rerun_handover(mgr, m, old)
         _rerun_live(m, old)
     mgr.matches[mid] = old
-    mgr.apply_system_rules(old)
+    notes = mgr.apply_system_rules(old)
     _journal_returned(mgr, ctx, old, ["match", "rerun", "undo", mid])
     handled = getattr(mgr, "_journal_handled", None)
     if handled is not None:
@@ -14374,7 +14427,8 @@ async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
         (getattr(mgr, "_rerun_kept", None) or {}).pop(mid, None)
     audit_note(f"!match rerun undo {mid}: the pre-rerun match restored")
     await ctx.send(f"↩️ `{mid}` is back as it was before the rerun (its "
-                   f"undo history from then is gone).")
+                   f"undo history from then is gone)."
+                   + "".join(f"\n{n}" for n in notes))
 
 
 async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,

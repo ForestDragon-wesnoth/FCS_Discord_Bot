@@ -64693,3 +64693,70 @@ Expected:
 A give, a resync and a detach change units only, so a dry run shows them and
 puts the match back; it refused them as library writes.
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1616 — `!server wipe undo` refuses what it can't put back: a game system gone since, prefabs and libraries made since
+--------------------------------------------------------------------------------
+!system new kid
+!match new g G 6 6 system=kid
+!match use g
+!ent add a Ann 5 1 1
+!server wipe matches
+!server wipe confirm wipe matches of local
+!system delete kid
+!server wipe undo
+?? run on game systems this server no longer has: `kid` (`g`)
+!system undo 1 confirm
+!server wipe undo
+?? 1 match(es) back
+!match use g
+!ent hp a -1
+!assert "entity[a].hp == 4"
+!prefab save hut 1 1 2 2
+!server wipe all
+!server wipe confirm wipe all of local
+!match new n N 6 6
+!match use n
+!prefab save shed 1 1 2 2
+!match remove n confirm
+!system table def default loot a,b
+!server wipe undo
+?? changes to the `default` system
+?? prefabs `shed`
+!prefab remove shed
+!system table remove default loot
+!server wipe undo
+?? with the game systems, saves and templates
+!prefab list
+?? hut
+!match use g
+!assert "entity[a].hp == 4"
+
+Expected:
+Undoing a matches-only wipe after deleting the system its matches ran on
+brought back matches without rules, and the next start locked the server.
+Undoing a full wipe replaced prefabs made since and the libraries of the new
+`default` (its tables, statuses, zones, macros) without a word.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1617 — A batch whose lines switch matches is journaled as the state it left
+--------------------------------------------------------------------------------
+!store save blank1617
+!match new other Other 6 6
+!match use other
+!ent add a Ann 10 1 1 5
+!match new g G 6 6
+!match use g
+!ent add a Ann 20 1 1 5
+!batch match use other ; ent hp a -4 ; match use g ; ent hp a -1
+!assert "entity[a].hp == 19"
+!match journal 1
+?? stored state after `!batch match use other
+!match journal export g1617.json
+!store load blank1617
+!match replay g1617.json
+?? The state matched the recording after every command.
+!assert "entity[a].hp == 19"
+
+Expected:
+Replayed where `other` isn't, the line `match use other` fails and the ones
+after it ran on `g`: the replay left Ann at 15.

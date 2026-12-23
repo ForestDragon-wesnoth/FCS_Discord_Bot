@@ -15522,8 +15522,9 @@ class Entity:
         # Now that the entity is registered, apply any deferred max_hp
         # default via write_var so any passives watching max_hp see the
         # initial creation event.
+        vital_log: List[str] = []
         if needs_max_hp_default:
-            self.write_var(max_hp_var, default_max_hp_value)
+            vital_log = self.write_var(max_hp_var, default_max_hp_value)
         # Inject the system's default passives BEFORE on_entity_spawned
         # fires, so a default passive can itself react to the spawn. Skip
         # any whose id the entity already carries — keeps revive (which
@@ -15550,7 +15551,7 @@ class Entity:
         with _outside_derivation():
             spawn_log = match.fire_hook("on_entity_spawned",
                                         target_ids=[self.id])
-        log = rename_notes + size_log + grant_log + spawn_log
+        log = rename_notes + vital_log + size_log + grant_log + spawn_log
         # Template hooks (W22): the partials it arrives holding (a revive
         # and a transfer bring nothing new: the unit already had them).
         route = TEMPLATE_ROUTE.get()
@@ -40645,7 +40646,9 @@ class Match:
             tmpl = self.rules.get("segment_split_head_template")
         self._fill_missing_vars(seg, tmpl)
         if seg.initiative is None and old_head.initiative is not None:
-            seg.initiative = old_head.initiative
+            # With its hooks' lines (the property drops them).
+            self.surface_log(seg.write_var(
+                seg._vital_var_names()[2], int(old_head.initiative)))
         seg.vars["__seg_last"] = [seg.x, seg.y]
         seg.mark_changed()
 
