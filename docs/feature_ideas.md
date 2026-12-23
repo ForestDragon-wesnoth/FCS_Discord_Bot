@@ -2,8 +2,10 @@
 
 The open idea list, kept in the repo so it survives between sessions. Numbers
 stay fixed so the user can pick by number; new ideas take the next free number
-(the highest so far is #654). #264-#615 come from review passes by
-another model; #264-#348 share their numbers with the GitHub issues filed for them. Items marked (§8) come from CLAUDE.md's deferred
+(the highest so far is #687). #264-#615 come from review passes by
+another model; #264-#348 share their numbers with the GitHub issues filed for them. #656-#687 are new ideas the
+user picked from a list of 37; their "today" statements were tried or read in
+the code on `e160e4d`. Items marked (§8) come from CLAUDE.md's deferred
 list. #200-#255 come from the audit fork's review of three tabletop combat
 systems built inside the bot (Solis Hunting Lodge 2, FCS1 and the New Combat
 System); their background, the rule terms they use and the limits and costs
@@ -24,6 +26,7 @@ capabilities `!server perms` and per-role `!host access ... role=`).
 
 **Off the list:**
 - Rejected: edge-aware boarding.
+- Proposed beside #656-#687 and left out by the user: letter coordinates (`C7`), team sketches on a board, practice copies of a match as one team sees it, emoji maps, matches across two Discord servers. The full army-list feature became #684's building blocks.
 - Merged into another entry: #563 (layer-aware status writes, into #625), #517 (non-stacking modifier groups, into #640's stack groups, user design W41).
 - Covered by what shipped: #251 (template values worked out at spawn: a `level` spawn arg and on_spawn code writing the stats from it, #627, scenario 1525), #129 (`!ent export` / `import`: `!template save` + `!template show` on one server, `!template import` + `!template spawn` on the other, scenario 1526), #6 (a map marker is a zone of a definition with a glyph, a legend, `expires_in` and a visibility condition), #462 (a one-shot passive is a condition on `this_passive` / `this_passive_unit` plus a formula setting it, scenario 1358), #23 (range, sight and relation are a `target_condition` reading the action's own data, scenario 1357), #287 (a list target's count limit is a `condition` on `len(target)`, scenario 1357), #247, #420, #421 (hp change lines, hp following max hp, spawn / despawn / mount / transform lines are global passives with `say()`, scenario 1358), #73 (a rest is a `!func` run by `!foreach`, scenario 1359), #35 (a preset is a parent system), #85 (`!history
   export` + `!history import` into a new match), #137 (a reach aura: a zone
@@ -237,6 +240,64 @@ capabilities `!server perms` and per-role `!host access ... role=`).
 - **#643 `move_step` kinds and `can_step`** (W44, proposal, 4e fit check). `move_step` always walks: a push along a chosen path binds `move_kind` walk, checks `block_walk` and turns the unit each step, and testing a step fires its hooks. Proposed: `move_step(eid, dir, kind='walk')` with walk / push / pull / a new `slide` (a forced kind checks `block_push` and keeps the unit's facing, as push and pull do since L115), and a read-only `can_step(eid, dir, kind='walk')` judging the whole swept footprint without hooks. Open: the kinds (rec: those four); the block rule a slide checks (rec: `block_push`); `can_step` as its own ARG_SAFE function (rec: yes); "each square farther away" (rec: the GM's).
 - **#650 Naming an action by its container** (W50, proposal). With every card a copy of its own, two copies in hand share an action name, and a copy is named only by its full path (`held.c1.actions.slash`). Proposed: `!action <eid> <word>` tries a full path, an action name, then a container path (`held.c1`), then a container's own key (`c1`), each when exactly one action sits directly in it; a key several containers hold gives the path menu, which prints the short form beside each path; `!action info` and `use_action` share the resolver. Open: precedence when a container key equals an action name (rec: the action name).
 - **#654 Re-laying a shaped object when it turns** (bundle 8 Q17, user: a possible later addition). A zone placed from a definition with a `shape` (#559) keeps its cells when `!zone face` / `zone_face` turns it; today the reply warns and the GM places it again. Proposed: turning a zone whose definition holds a shape re-lays the shape around its placed cell (recorded at placement), refused whole when a turned cell is off the map, a void or blocked (the zone's move check), with the hooks a zone growing and shrinking fires on the units it newly covers or leaves (#118).
+- **#656 Formulas kept in data.** `eval_at(owner, path, default=None, **args)` runs the formula text stored at a path and returns its value.
+  - Today a var holding `"roll('1d20') + 3"` reads back as text. Only actions, passives, watchers and hooks run text held in data, so a weapon can't keep its own to-hit formula for one shared attack action to use; the helper has to be a match-level `!func`.
+  - Proposed: `owner` is a unit id or a store name (`zone:`, `team:`, `map:`, `match`), `self` the unit (the caller's `self` for a store), `source` the container holding the text, each keyword bound by its name (`eval_at(hero, 'equipped.sword.formulas.to_hit', target=gob)`). A missing path gives `default`. A call counts as a `!func` call does (`formula_function_recursion_limit`, a step of `formula_loop_limit`), and is refused in `$()` as `!func`s are.
+  - Open: which texts may run. Rec: those under a `formulas` key of a container, the shape `actions`, `passives` and `watchers` have, so the formula index knows them as formula slots and search, lint, renames and `formula_text_visibility` cover them from the start.
+- **#657 Do-over.** `!retry [<word>=<new> ...]` undoes your last command and runs it again with the same dice, a word swapped if you typed the wrong target.
+  - Today: `!again` after an undo repeats the undo, and a command typed again after an undo rolls new dice, since an undo leaves the RNG where it was.
+  - Proposed: only while your command is still the match's newest step (else refused, naming the one after it); the RNG goes back to where it stood before the command; the swaps are `!again`'s; one undo step remains.
+  - Open: 1. who may use it: a player who has seen the roll could pick a better target for it (rec: a host command like `!undo`, opened with an access override); 2. a `new_dice` word for hosts (rec: yes).
+- **#658 Fixing a typo by editing the message** (Discord). Editing a message whose command was refused runs the corrected version; the adapter ignores edits today.
+  - Proposed: for a message holding one command whose reply was a refusal (`logic.Refusal`, so nothing changed) or an unknown command, an edit by its author within `edited_command_minutes` (rule, default 5, 0 = off) runs the new text as a typed command and replaces the old ❌ reply. A message whose command ran is left alone.
+  - Open: messages of several commands (rec: skipped at first; later the refused lines only).
+- **#659 Commands from an attached text file** (Discord). A `.json` or `.txt` file sent with a command becomes its last argument.
+  - Today a command is its message's text, which Discord caps, so a large template, prefab or macro can't be sent at all.
+  - Proposed: for the commands ending in a raw text (`!template import`, `!prefab import`, `!macro set`, `!func def`, `!map shape`), plus `!run` and `!system import` where they take a saves file, with the capabilities they need now. UTF-8 text only, an owner limit on its size (rec: 256 KB), and the same checks as typed text. `?attach <file>` in the harness.
+  - Images stay out: in-chat sprite uploads are rejected (CLAUDE.md §8). The upload twin of #283.
+- **#660 Areas that spread.** `cells_spread(x, y, n, los='move', map=None)` gives the `n` cells nearest to a point that can be reached through open cells, going round corners: 20 cells of gas reach far down a corridor and stay a small blob in the open.
+  - Today the area builders follow straight lines, and `zone_grow(..., blocked)` spreads ring by ring with no limit on the number of cells.
+  - Proposed: a flood over the cells the line kind (#107) lets through, charged to `formula_cell_limit`; `steps=` caps the distance too; a `spread <x> <y> <n>` word in the shape grammar, so `!zone fill`, `!map preview` and `!tile place_area` take it.
+  - Open: a last ring larger than what is left (rec: cut in row order, so the count holds and replays agree).
+- **#661 Zones that move units.** A raft, lift or train takes along whoever stands on it, and a crushing wall shoves them.
+  - Today `!zone move` leaves the units where they are.
+  - Proposed: a zone field `moves_units` (the zone's own, else its definition's), read by `zone_move` / `zone_step`: `carry` moves every body standing on the zone by the same step (parts, riders and auras with it, `move_kind` `carried`, no enter / exit hooks of that zone); `push` shoves a unit the zone would newly cover one step ahead. A unit with no room stops the zone, after an `on_crushed` hook with `self` = that unit, which can kill it and let the zone through.
+  - Open: a body partly on the platform (rec: carried when its anchor cell is on it); turning a platform (rec: left out, with #654).
+- **#662 Zones as a network.** `zone_neighbors(zone, tag=None)` lists the zones touching a zone and `zone_route(a, b, tag=None)` the shortest chain of zones between two (empty when none): room-to-room distance, region maps, an overworld's provinces.
+  - Today `zone_distance` measures from a unit to a zone, and nothing compares two zones.
+  - Proposed: neighbours share an edge (`corners=True` counts diagonals); a zone's data `links: [vault]` adds a connection without contact (a tunnel, a sea route), also across maps; `tag=` keeps to rooms or roads. Charged by the cells read.
+  - Open: links in both directions (rec: yes, unless written `{to: vault, one_way: true}`).
+- **#663 The event log in formulas.** `events(type=None, since='round', unit=None, team=None)` lists matching event-log entries as dicts and `event_count(...)` counts them: "an ally died this round", "first blood", "damage dealt by blue this turn".
+  - Today no formula reads the log, so each such rule needs a passive keeping its own counter.
+  - Proposed: `since` takes `actions_used`'s words (own_turn / turn / round / ever, `round` refused under ATB). The log is undo state already. It only knows what the rules `event_log_enabled`, `event_log_events` and `event_log_retention` keep: a type switched off is refused by name, so a condition can't quietly read empty.
+  - Open: `team=` needs the team at that moment on the entry (rec: stored when the entry is written, beside #376's viewers).
+- **#664 Parts crossed by a shot.** `parts_on_line(eid, x1, y1, x2, y2)` lists what a line passes through inside one body, in order: the front armour, the engine, the rear plate.
+  - Today a line search over a 3×2 body with a `front` region part names the body alone, and `hit_location` picks one part at random by weight.
+  - Proposed: each entry `[part, cells]`, region and located parts by their cells and the body itself for cells no part covers; glued parts have no cells and stay out. With it `body_cell(eid, x, y)`, a cell's place in the body counted from its front left whichever way it faces, and `body_cell_at(eid, row, col)` back, so a hull can be stored per cell (`hull.2_1`).
+  - Open: riders in a region seat (rec: listed, marked as riders). #37's part bands give the same question a vertical axis.
+- **#665 Bouncing lines.** `cells_in_bounce(x, y, tx, ty, length, bounces=1, los='sight')` returns the ordered cells of a line that turns off what stops it: ricochets, lasers, mirrors.
+  - Today `raycast` ends at the first blocked cell.
+  - Proposed: the line leaves a blocking cell mirrored on the side it hit (straight back from a corner). `reflects: true` in tile or zone data marks what bounces it, anything else ends it; `bounce_all=True` bounces off every blocker. A `bounce` word in the shape grammar.
+  - Open: whether the map's edge reflects (rec: no).
+- **#666 Examples on functions.** `!func example <name> "dmg(2) == 4"` keeps checked examples with a function.
+  - Shown in `!help function <name>`; run read-only by `!system lint`, after the function is redefined and after a rename; a failing one is named with its values, as `!assert` does. Stored with the function, so systems, exports and prefabs carry them.
+  - Smaller than #155 (a whole macro of checks on a clone): one line next to what it documents.
+  - Open: functions that roll (rec: an example may name a seed, `seed=5 "hit(3) == 17"`).
+- **#667 Recording a macro.** `!macro record <name>`, type the commands, `!macro record stop` (or `cancel`).
+  - The recorder's own commands in that channel run as usual and are kept in order; refused ones, reads and any undone again are left out. `!macro record heal hero=$1` writes `$1` wherever a recorded word is `hero`.
+  - Runtime state per user and channel; the result is an ordinary macro with its author recorded, and the reply shows its body.
+- **#668 Worn item sprites.** An equipped item's `worn_sprite` (per facing `worn_sprites`) is drawn on its wearer in images.
+  - Today overlays come from statuses and the unit's `overlays` var.
+  - Proposed: read from containers under an `overlay_sources` rule (default `equipped`, per-unit `__overlay_sources` / `_add`, as `sprite_effect_sources`), an overlay record with its own layer, opacity and effects; drawn under status overlays; hidden under a disguise that fools the view and, for a reader who may not read it, in a private container.
+- **#669 Portraits.** A unit's `portrait` (a sprite key) shows on its Discord card.
+  - `!ent info` posts the picture beside the text, with the team's colour; `say(..., portrait=True)` does the same for a spoken line; a disguise shows its own portrait or none. Files come from the sprites folder. Other surfaces print the text alone.
+  - Open: a Discord embed with a thumbnail, or a plain attached image (rec: an embed when the text fits its limits, else the attachment). #449 posts lines under the unit's own name through a webhook; this keeps the bot's.
+- **#670 Luck report.** `!log luck [<unit>|<player>]`: how far above or below average the dice have landed, with natural highs and lows.
+  - Today `!roll` and an action's rolls leave no entry in the log.
+  - Proposed: a saved tally per rolling unit and per user, each roll adding its count, its total minus `roll_mean(spec)` and its variance, so the report reads "Hero: 14 rolls, +9.5 over average". Forecasts, `!dry` and `!simulate` don't count. Units the view can't see and private rolls stay out of a player's report.
+- **#671 GUI clicks fill the input.** Clicking a cell puts its coordinates in the input line at the cursor, clicking a unit its id.
+  - Today a left-drag pans the canvas and a plain click does nothing.
+  - Proposed: a press and release without a drag; with Shift the unit's cell, with Ctrl a right-hand card of the unit (`!ent info`) in the log. The click-to-cell mapping is what #687 paints with.
 
 ## Medium (a subsystem slice)
 
@@ -507,6 +568,60 @@ capabilities `!server perms` and per-role `!host access ... role=`).
 - **#655 Ceilings and stacked floors in one cell** (user: a separate medium feature built on #37, after it). Several solid spans per cell for ceilings, upper floors, bridges, overhangs and tunnels, so a small building's floors share one map (separate maps, #40, stay the tool for large interiors).
   - Proposed (`docs/height_design.md` Q21): a cell's solid ground is a list `solids: [[bottom, top], ...]`, `elevation: 3` the shorthand for one span from below the map up to 3. The floor under a unit is the top of the highest span at or below its z + step-up height; a span above a unit is a ceiling: a body that would overlap it can't enter (a low tunnel stops a tall unit, a flyer can't rise through a roof); rays and sight stop inside any span. Drawing as #37's Q19 (the highest unit in a cell shown, the rest in the legend); `!map heights` lists a cell's spans.
   - #37 routes every floor lookup through one helper, so this changes one place.
+- **#672 Linked effects.** What a spell creates (statuses, zones, tiles, summons, schedules, watchers) belongs to one effect and ends with it: concentration, sustained spells, dispelling, one shared duration.
+  - Today it composes per spell: an `on_removed` hook on a "concentrating" status loops over `entities_with_status` and `status_source`, and over the zones the caster owns. Each spell that makes another kind of thing extends that loop, and a summon needs its own mark.
+  - Proposed: `effect_start(name, owner=self, tags=None, data=None)` returns an id kept in `Match.effects` (saved, undo state); what the running program creates until `effect_close()` is recorded on it, and `effect_add(id, ...)` records something by hand. `effect_end(id)` takes each piece away through its usual path (a status with removed_by `effect`, a despawn, a zone or tile expiring) and emits `effect_ended`. A piece lost on its own leaves the effect; an effect with none left ends. Reads: `effects_of(owner, tag=)`, `effect_get / effect_set` for its data, `!effect list | info | end`.
+  - Concentration stays with the GM: the action ends the caster's other effects tagged `concentration` before starting its own.
+  - Open: 1. an action field `effect: {name, tags}` opening it around the whole body (rec: yes, beside the functions); 2. duration (rec: `expires_in` / `expires_when`, as zones have); 3. the owner dying or leaving (rec: `if_owner_lost` end / keep, default end); 4. a transferred unit's pieces (rec: they leave the effect).
+- **#673 Several partials on one container.** `sword` + `flaming` + `rusty`, `goblin` + `elite`: affixes, runes, monster variants.
+  - Today a container has one partial: giving `flaming` onto a `sword` replaced the sword.
+  - Proposed: an ordered list of layers in the marker (file form `"__template": ["sword", "flaming"]`), later layers winning key by key. `!template give <partial> <unit> <path> add` / `give_template(..., add=True)` puts one on, `!template take <unit> <path> <partial>` / `take_template` peels one off, keeping what the unit changed itself; resync, saves, `refs`, `usedby` and the template hooks work per layer.
+  - Open: 1. numbers that add up ("+2 damage"): layers replace values, so rec: affixes carry modifier records, which stack already, and layering stays a plain merge; 2. the same partial twice (rec: refused); 3. reordering (rec: take and give again).
+- **#674 Portals.** A move, push or shot that enters one portal goes on from the linked one.
+  - Today a teleporting `on_enter` hook ends the walk: 5 steps through one stopped after 2.
+  - Proposed: a zone field `portal: <zone>` linking two zones of the same shape, cell to cell, on one map or two. A step onto a portal cell lands on its twin and the remaining steps go on, turned by the difference between the two zones' facings. `portal_lines: true` lets sight and line walks pass too. The exit and enter hooks of both sides fire with `move_kind` kept and a `through_portal` binding.
+  - Open: 1. multi-tile bodies (rec: only when the whole body enters and fits at the twin; else the portal acts as ordinary ground); 2. distances (rec: ignore portals); 3. loops (rec: one hop per step, and the move-hook limits); 4. riders and snakes (rec: carried and re-laid as by a teleport).
+- **#675 Zones that react to each other.** Fire ignites oil, water puts fire out, two clouds of one kind merge.
+  - Today a zone's hooks answer to units, time, events and its own moves; laying fire over oil does nothing.
+  - Proposed: a zone / definition hook `on_overlap`, fired on both zones when one newly covers cells of the other (made, placed, stamped, filled, grown, moved), with `other_zone` and `overlap_cells` bound, once per pair and change, through `run_in_hook_chain`. A definition field `merge_same: true` joins zones of one definition that meet into the older one.
+  - Open: 1. auras re-stamping as their unit walks (rec: they fire too, behind a rule, off by default for cost); 2. a zone laid over a tile (rec: a tile hook `on_covered` with `zone_name`); 3. merged data (rec: the older zone's, with the longer `expires_in`).
+- **#676 Templates that bring their definitions.** A template carries the `!func`s, statuses, tables and zone definitions its unit uses, as prefabs do.
+  - Today a goblin saved in one match and spawned in another arrived with two warnings (`dmg` has no `!func`, `burn` no definition) and its attack failed.
+  - Proposed: `!template save ... definitions=used|none` (rule `template_save_definitions`, default used) through prefab.py's `_collect_definitions`, leaving out what the system already defines the same way. A spawn or give adds the missing ones to the match; one the match holds differently stays the match's, with a ⚠️. Import checks them as a prefab's.
+  - Open: a definition edited after the save (rec: the template keeps its copy until saved again; `!template diff` names the drift).
+- **#677 Sweeps over the template library.** `!foreach templates:tag:sword ; template set $id vars.damage 6`: one command per matching template or partial.
+  - Today `!foreach` sweeps units, corpses and cells; library edits go one template at a time.
+  - Proposed: `templates` and `prefabs` as a leading word with `!template list`'s filters (`tag:`, `kind:`, `by:`, `has:`, `folder:`, a name prefix), `$id`, `$kind` and `$folder` as tokens, the caller's edit rights checked per entry. A `preview` word lists each changed path, old → new, and writes nothing (`!dry` refuses library writes).
+  - Open: taking a sweep back (rec: the reply names a sweep id and `!template restore sweep:<id>` puts the old versions back from the trash).
+- **#678 Templates from a spreadsheet.** One row per weapon, item or monster, imported and exported as CSV.
+  - Proposed: `!template import_csv <file> [kind=partial|entity] [base=<partial>] [folder=<f>] [preview]` from the saves folder or an attachment (#659). The header names `name` and var paths (`damage`, `modifiers.hit.value`, `tags`); values are read as `!ent set_var` reads them; an empty cell leaves the path out. All rows are checked before the first is written; a name already in the library is updated. `!template export_csv <file> <filters> columns=<path,...>` writes the same shape back, so a table can be edited in a spreadsheet and imported again.
+  - Open: formula columns (rec: allowed under the known formula fields, checked as they are when typed).
+- **#679 Custom boards.** A message with a GM's own text and live values that refreshes itself: objectives, a scoreboard, resources, whose turn it is.
+  - Today the boards that update themselves are the map, the roster and the state.
+  - Proposed: `!board def <name> "<text>"` (`{$(formula)}` pieces and `{unit.placeholder}`), `show | list | remove | rename`, `!board <name> autoupdate [on|off]` posting it through the roster boards' machinery. Read as a player of that channel reads (its team view, private vars, `formula_text_visibility`). A system library, so new matches bring theirs. Formula readings per refresh are bounded by an owner limit.
+  - Covers much of #405 and #301, and is where #71's clocks would show.
+  - Open: conditional lines (rec: the `{?key?}...{/?}` form the message formats have).
+- **#680 Button panels** (Discord). GM-made buttons that run a macro, an action or any command as whoever clicks.
+  - Proposed: `!panel def <name> "<title>" "<label>=<command>" ...`, `!panel post <name>`. A click runs its command as typed by the clicker, through the gate, the pause and the approval queue (`_run_as_click`), so `me` names the clicker's unit. At most 25 buttons; a system library. Other surfaces print the list, and the harness presses one with `?choose`.
+  - Relates to #42 (slash commands, pings, timers remain there), #633's buttons for one unit's actions, and #545 for panels that survive a restart.
+  - Open: a condition hiding or greying a button (rec: judged at the click, with a refusal, since a posted message can't differ per reader).
+- **#681 Heat maps.** `!map heat "<formula>" [cells:<shape ...>] [min=] [max=]` colours each cell by a value: danger, cover, light, noise, how many enemies reach it.
+  - Proposed: the formula runs per cell with `tile_x` / `tile_y` / `tile_map` bound, read-only, in the reader's view. Images draw a colour scale over the map; text maps print a digit 0-9 per cell; the reply names the highest and lowest cells. A cell giving None stays plain. Unseen cells are skipped under a team view.
+  - Cost: about 2 ms per formula, so the window's cells only, up to an owner limit; past it the reply asks for a smaller shape.
+- **#682 The last action on the map** (images). An arrow from the actor to each target, damage and healing numbers over the units, and the path of the last move.
+  - Proposed: a rule `action_overlay` (off / actions / moves / all). The marks come from what the command did (its packets, statuses and moves, runtime only), last until the next action, and are filtered per view like the lines they repeat. Built as a scene layer of its own, so `!map scene list` prints them.
+  - Relates to #146 (everything changed since the turn began) and #147 (standing labels and bars).
+  - Open: text maps (rec: nothing drawn; the reply has the lines).
+- **#683 Roll calls.** The GM asks several units for a check, each player presses Roll, and the answers arrive in one table a macro can read.
+  - Proposed: `!rollcall <selector ...> "<formula>" [dc=<n>] [label=<text>] [into=<match var>]`. One prompt goes to each channel whose view holds one of the units (#442's post queue); a click rolls that unit's formula (`self` = the unit) on the match RNG and fills its row; the host's `!rollcall finish` rolls for the rest. `into=` stores `{unit: total}`, which the next `!macro step` reads.
+  - Open: 1. who may press for a unit (rec: its controller or seat once #28 / #294 exist, until then a user whose `me` it is, or a host); 2. hidden results (rec: a `secret` word: each roller sees their own, hosts the table). #530's question windows ask from inside an action's body; the two should share their window.
+- **#684 Saved unit lists** (user: help for army lists without hardcoding one). A named list of templates with counts, kept in the library, summed, checked and deployed by the GM's own formulas.
+  - Composes today inside one match, checked in a probe: a match var `{"knight": 2, "archer": 3}`, a `!func` adding `template_data(n, 'vars.cost')` times the count, and `summon_template_in` per entry. Missing: a list that outlives its match, entries with spawn args or overrides, a check at the time it is written, and lists players keep themselves.
+  - Proposed: a third library kind beside entity and partial templates, `{"kind": "list", "units": [{"template": "knight", "count": 2, "args": {}, "set": {}}], "data": {}}`, with the library's owners, folders, tags, notes and trash; a rename of a template follows into it and `usedby` names it.
+    - `!template spawn <list> in=<zone> [set.team=red]` and `summon_template_in` deploy it whole or not at all.
+    - `template_units(list)` (loopable) and `template_sum(list, path)` read it: `template_sum('red_army', 'vars.cost')`.
+    - The engine knows no points: a system rule `template_list_check` (an expression, empty by default, the list bound) answers true or a text saying what is wrong, judged when a list is saved and when it is deployed.
+  - Open: 1. players saving lists (rec: a rule, off by default; a player's list is theirs to edit, and only a host deploys it); 2. lists inside lists (rec: yes, for a squad in an army, bounded in depth); 3. a list growing from its result, survivors and wounds after a battle (rec: later, with #158).
 
 ## Large (arcs of several PRs)
 
@@ -602,6 +717,22 @@ capabilities `!server perms` and per-role `!host access ... role=`).
     4. What a behaviour does: it calls an action by name; the walk is the GM's own "approach" action using `find_path` (#16) and #17's step-by-step walk. Rec: no built-in move kind, since the engine has no movement-points concept and a built-in move would have to invent one.
     5. Where behaviours live: on the unit (a `behaviours` var), and also from statuses and equipped items as held passives do (a "berserk" status adds its own behaviour); holding at least one is the opt-in. A per-unit switch (`!auto off <unit>`) pauses one unit without deleting its list. Rec: as described.
     6. Reaction windows: an automated action that opens a window for a person's units waits there, and the remaining automated turns go on after it's answered; automated units answer their own windows in auto mode. Rec: as described.
+- **#685 Changing the past.** `!history amend <entry> insert|replace|drop [<command ...>]` changes one earlier command and plays the rest again: "we forgot the poison tick three turns ago".
+  - Today the ways back are undoing everything since and typing it again, or fixing the numbers by hand. `!match rerun` already replays a whole journal from the match's creation.
+  - Proposed: the match goes back to the state before that journal entry (the nearest snapshot or segment start, played forward), the change is made, and the later entries run again as their authors, as a rerun does. Without `confirm` it only reports: each later command that is refused now or ends differently, and the board's differences at the end. With it the new line replaces the old one, which is kept 24 hours as a rerun's is.
+  - Limits: as far back as the journal reaches. An entry stored as a state (an undo, a restore, a resume, a transfer) can't be played again on another board; the amend stops before it and says so.
+  - Open: 1. dice (rec: an inserted command rolls from its own seed and every later command keeps the dice it had, so one fix doesn't reroll the fight); 2. choices and reaction picks that no longer fit (rec: reported, the entry skipped); 3. server-wide edits in between (rec: the system as it is now, as in a rerun).
+  - Deeper undo through the journal is #564; both need "state at entry n".
+- **#686 Systems as source files.** A ruleset as a folder of readable text files, converted to a system file and back.
+  - Today `!system export` writes one JSON file whose formulas are single escaped lines, so systems get generated by code (`docs/building_a_game_system.md`), and a diff between two versions is hard to read.
+  - Proposed: one file per kind or per entry (rules, functions, statuses, tables, macros, zone and tile definitions, templates), formulas as real multi-line text. `python tools/system_files.py pack <folder>` / `unpack <file>` convert to and from the `fcs-system` format, and a round trip gives the same system. An import error names the file and line. `!system import` takes such a folder from the saves folder; the CLI and GUI can watch one and import it again when a file changes.
+  - Open: 1. the format (rec: TOML, whose multi-line literal strings need no escaping and which Python reads itself; the writer is ours); 2. comments surviving a round trip (rec: kept in the source, lost by an unpack, so the folder is the original once a team works that way); 3. tests beside the source (rec: a scenario file per system, run by `run_scenarios.py`).
+  - Relates to #249 (a match's definitions as text) and #162 (versioned packs).
+- **#687 Map editor in the GUI.** Paint tiles, zones, voids and units with the mouse, then save the result as a prefab.
+  - Today the GUI shows the map and takes typed commands; building a map means `!tile`, `!zone` and `!map shape` commands or an outside tool (#191 Tiled import, #30 ASCII import).
+  - Proposed: an edit mode with a palette (the match's tile templates and zone definitions, the entity templates, void, eraser) and brush, line, rectangle and fill tools. Every stroke runs ordinary commands (`!tile place_area`, `!zone fill`, `!zone place`, `!template spawn`, `!map void`) as one undo step, so the editor holds no rules of its own. A selection saves as a prefab, and its JSON goes to a Discord server with `!prefab import`, by attachment (#659).
+  - Builds on #671's click-to-cell mapping; panning moves to the middle button in edit mode.
+  - Open: hooks while painting (rec: a spawn's hooks fire as they do for the command, and arrivals stay quiet unless `arrival_fires_enter_hooks` is on).
 
 ## Suggested groupings
 
@@ -746,3 +877,14 @@ From the #610-#615 review:
 From the FCS3 stealth discussion:
 
 - **Stealth and detection:** #6 (team markers) → #617 → #616, then #618, #619, #620; with #424, #435 and #277
+
+From the user's picks out of 37 new ideas (#656-#687):
+
+- **Behaviour and rules kept in data:** #656, #666, #673, #676
+- **Spells and objects:** #672, then #660, #661, #674, #675
+- **The template library:** #676, #677, #678, #684; with #659
+- **Fixing mistakes at the table:** #657, #658, then #685; with #66 and #564
+- **Discord table comfort:** #658, #659, #669, #679, #680, #683
+- **Pictures:** #668, #669, #681, #682
+- **Formula reads:** #662, #663, #664, #665
+- **Building systems and maps outside the chat:** #686, #671 → #687
