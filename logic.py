@@ -12983,6 +12983,14 @@ WARNED_ONCE: "contextvars.ContextVar[Optional[Set[Any]]]" = (
     contextvars.ContextVar("vtt_warned_once", default=None))
 
 
+def whole_number(v: Any) -> Any:
+    """A computed float as a formula should get it: a whole value as a
+    whole number (`2`, usable in a dice text and a line, for `2.0`)."""
+    if isinstance(v, float) and abs(v) < 1e15 and v == int(v):
+        return int(v)
+    return v
+
+
 def keyword_var_paths(path: str, value: Any = None,
                       limit: int = 3) -> List[Tuple[str, str]]:
     """L118 / L124: the dotted paths at or under `path` (the keys of a dict
@@ -26592,8 +26600,6 @@ class Match:
         ops apply in the modifier_op_order tiebreak order. A whole result
         comes back as a whole number (`13`, usable in a dice text and a
         line; it read `13.0`)."""
-        def whole(v: float) -> Any:
-            return int(v) if abs(v) < 1e15 and v == int(v) else v
         try:
             running = float(base)
         except (TypeError, ValueError):
@@ -26603,7 +26609,7 @@ class Match:
                            f"finite number, got {running}.")
         mods = self.gather_modifiers(eid, stat, tags, context)
         if not mods:
-            return whole(self._apply_stat_cap(stat, running))
+            return whole_number(self._apply_stat_cap(stat, running))
         # Typed stacking (#640): each group keeps one of its records.
         mods, _left = self.stack_group_picks(eid, stat, running, mods,
                                              context)
@@ -26619,7 +26625,7 @@ class Match:
                 f"{base} folds to {result} (" + ", ".join(
                     f"{m['op']} {m['value']:g} [{m['source']}]"
                     for m in mods) + ").")
-        return whole(result)
+        return whole_number(result)
 
     def _apply_stat_cap(self, stat: str, value: float) -> float:
         """Clamp the folded value to the per-stat [lo, hi] from the
@@ -36111,6 +36117,7 @@ class Match:
         line about `e`. A missing field is never named (records are built
         a field at a time)."""
         from action import ALLOWED_TARGET_TYPES, REACTS_ON
+        from formula_index import ACTION_FIELD_MODES, stored_problem
         leaves: List[Tuple[List[str], Any]] = []
         keys: List[str] = [k for k in path.split(".") if k.startswith("__")]
         budget = [2000]
@@ -36159,6 +36166,10 @@ class Match:
                     elif field == "reacts_on" and v not in REACTS_ON:
                         prob = (f"reacts_on is {' / '.join(REACTS_ON)}, "
                                 f"not `{v}`")
+                    elif isinstance(v, str) and field in ACTION_FIELD_MODES:
+                        prob = stored_problem(v, *ACTION_FIELD_MODES[field])
+                    elif field == "body" and not isinstance(v, str):
+                        prob = "an action's body is a formula text"
             if prob is None and "modifiers" in segs and field == "op" \
                     and v not in MODIFIER_OPS:
                 prob = (f"`{v}` isn't a modifier op "
@@ -36211,20 +36222,35 @@ class Match:
 
     def arrival_notes(self, e: "Entity") -> List[str]:
         """#371: a ⚠️ naming the `!func`s unit `e`'s formulas call that this
-        match lacks (data_warnings), tagged as a line about it."""
+        match lacks, and one naming its action formulas that can't run
+        (data_warnings), tagged as lines about it."""
         if not self.rules.get("data_warnings", True) or e.id not in \
                 self.entities:
             return []
         from formula import unknown_calls
+        from formula_index import ACTION_FIELD_MODES, stored_problem
         known = frozenset(self.formula_functions)
         missing: Dict[str, str] = {}
+        broken: List[str] = []
         for where, src in self.unit_formula_texts(e):
             for fn in unknown_calls(src, known):
                 missing.setdefault(fn, where)
+            if ".actions." in f".{where}":
+                why = stored_problem(src, *ACTION_FIELD_MODES.get(
+                    where.rsplit(".", 1)[-1], ("exec", True)))
+                if why is not None:
+                    broken.append(f"`{where}`: {why}")
+        out: List[str] = []
+        if broken and warn_once(("broken", self.id, e.id, tuple(broken))):
+            more = len(broken) - 3
+            out.append(self.unit_tag(e.id) + f"⚠️ `{e.id}` holds formulas "
+                       f"that can't run: " + "; ".join(broken[:3])
+                       + (f"; and {more} more" if more > 0 else "")
+                       + " (data_warnings).")
         if not missing or not warn_once(("arrival", self.id, e.id,
                                          tuple(sorted(missing)))):
-            return []
-        return [self.unit_tag(e.id)
+            return out
+        return out + [self.unit_tag(e.id)
                 + f"⚠️ `{e.id}` calls function(s) this match has no `!func` "
                   f"for: " + ", ".join(f"`{fn}` ({w})"
                                        for fn, w in missing.items())

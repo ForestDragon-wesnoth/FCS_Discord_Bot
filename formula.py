@@ -385,6 +385,7 @@ passives still fire.)
 from __future__ import annotations
 import ast
 import gc
+import functools
 import inspect
 import keyword as _pykeyword
 import copy
@@ -403,6 +404,7 @@ from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURR
 from logic import segment_pieces as _segment_pieces
 from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
+from logic import whole_number
 from logic import HOOK_SPENT, run_in_hook_chain
 
 # Every evaluation builds a namespace of closures that refer to each other,
@@ -561,6 +563,45 @@ def _known_unit(name: str, match: Any = None) -> bool:
     return False
 
 
+# What to write in the place of Python that formulas don't have, by the
+# node a "Disallowed syntax" refusal names.
+_DISALLOWED_RE = re.compile(r"Disallowed syntax: (\w+)")
+_LIST_BUILD_HINT = ("Build it with `map_with(items, lambda x: ...)`, "
+                    "`filter_with(items, lambda x: ...)` or a `for` loop.")
+_DISALLOWED_HINTS = {
+    "Is": "Compare with `==`: `x == None`.",
+    "IsNot": "Compare with `!=`: `x != None`.",
+    "While": "Loop with `for i in range(n):`; `break` ends it.",
+    "ListComp": _LIST_BUILD_HINT, "SetComp": _LIST_BUILD_HINT,
+    "DictComp": _LIST_BUILD_HINT, "GeneratorExp": _LIST_BUILD_HINT,
+    "Set": "Write a list: `[1, 2]`.",
+    "FunctionDef": "A function is defined with `!func def`.",
+    "Import": "`!help functions` lists what a formula can call.",
+    "ImportFrom": "`!help functions` lists what a formula can call.",
+    "Delete": "A var goes with `var_del(eid, 'path')`, a list's item with "
+              "`remove_at(items, i)`.",
+    "BitAnd": "Write `and` for `&`.", "BitOr": "Write `or` for `|`.",
+    "BitXor": "A power is `x ** 2`.", "Invert": "Write `not x` for `~x`.",
+    "AnnAssign": "Write `x = 3`, without the type.",
+    "Raise": "An action stops with `fail('why')`.",
+    "Try": "Test first (`exists(eid)`, `var_has(eid, 'path')`), or read "
+           "with a default (`get(d, 'key', 0)`).",
+    "Starred": "Pass the list itself.",
+}
+_METHOD_HINTS = {
+    "append": "A list grows with `xs = xs + [x]`.",
+    "extend": "A list grows with `xs = xs + ys`.",
+    "insert": "Write `insert_at(xs, i, x)` for `xs.insert(i, x)`.",
+    "pop": "Write `remove_at(xs, i)`, which gives the shorter list.",
+    "remove": "Write `remove_at(xs, index_of(xs, x))`, which gives the "
+              "shorter list.",
+    "index": "Write `index_of(xs, x)` for `xs.index(x)`.",
+    "sort": "Write `sorted(xs)`, which gives the sorted list.",
+    "update": "Write `merge(a, b)`, which gives the merged dict.",
+    "format": "Write `fmt(text, ...)` or an f'...' text.",
+}
+
+
 def mistake_hints(src: str, msg: str, mode: str = "exec",
                   match: Any = None) -> List[str]:
     """The hints (#537) for formula `src` failing with `msg`."""
@@ -577,19 +618,29 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
             pairs.append("`not x` for `!x`")
         if pairs:
             out.append("Write " + ", ".join(pairs) + ".")
-        inc = re.search(r"([\w\]\.]+)\s*(\+\+|--)\s*(?:$|[\n;)])", code,
+        inc = re.search(r"([\w\[\]\.]+)\s*(\+\+|--)\s*(?:$|[\n;)])", code,
                         re.M)
         if inc:
             v, op = inc.group(1), inc.group(2)
             out.append(f"Write `{v} {op[0]}= 1` for `{v}{op}`.")
         if "?" in code and ":" in code:
             out.append("Write `b if a else c` for `a ? b : c`.")
+        die = re.search(r"(?<!\w)\d*d\d+(?!\w)", code)
+        if die and "decimal literal" in msg:
+            out.append(f"Dice are text: `roll('{die.group(0)}')`.")
+        if re.search(r"\bthen\b", code) or re.search(
+                r"^\s*if\b[^\n]*:[^\n]*\S[^\n]*\b(?:else|elif)\b", code, re.M):
+            out.append("`else` starts a line of its own (`if a:\\n    "
+                       "...\\nelse:\\n    ...`), or write `b if a else c`.")
         if "f-string" in msg:
             out.append("Inside the `{...}` of an f'...' text, quotes must "
                        "be the other kind: `f'{get(d, \"hp\")}'`.")
         if mode == "eval" and re.search(r"(?<![=!<>:+\-*/%])=(?!=)", code):
             out.append("A condition compares with `==`; `=` stores a "
                        "value.")
+    dis = _DISALLOWED_RE.match(msg)
+    if dis and dis.group(1) in _DISALLOWED_HINTS:
+        out.append(_DISALLOWED_HINTS[dis.group(1)])
     m_ = _UNKNOWN_ID_RE.search(msg)
     if m_:
         word = m_.group(1)
@@ -602,9 +653,25 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
             out.append(f"`{word}` is a unit: write it in quotes "
                        f"(`'{word}'`) where a function takes a unit, or "
                        f"`entity[{word}].<var>` for its vars.")
+    call = re.search(r"([\w\])\"'])\.([a-z]\w*)\(", code)
+    if call and msg.startswith(("Attribute access is only allowed",
+                                "Only direct function calls")):
+        meth = call.group(2)
+        if meth in _METHOD_HINTS:
+            out.append(_METHOD_HINTS[meth])
+            return out
+        if meth in _ALLOWED_FUNCS or meth in _MATCH_FUNC_NAMES:
+            out.append(f"`{meth}` is a function: `{meth}(x, ...)` for "
+                       f"`x.{meth}(...)`.")
+            return out
     if msg.startswith("Attribute access is only allowed"):
         if re.search(r"\.length\b", code):
             out.append("Write `len(x)` for `x.length`.")
+        dot = re.search(r"(?<![\w.])entity\.(\w+)\.(\w+)", code)
+        if dot:
+            out.append(f"`entity.{dot.group(1)}.{dot.group(2)}` is written "
+                       f"`entity[{dot.group(1)}].{dot.group(2)}`.")
+            return out
         for w in dict.fromkeys(re.findall(r"(?<![\w.\]])(\w+)\.\w", code)):
             if _known_unit(w, match):
                 out.append(f"`{w}.<var>` is written `entity[{w}].<var>`.")
@@ -12244,6 +12311,12 @@ class FormulaEngine:
 
         def _say_text(fname: str, text: Any, args: Tuple[Any, ...],
                       kwargs: Dict[str, Any]) -> str:
+            if not isinstance(text, str) or text in match.entities \
+                    or match.find_corpse(text) is not None:
+                # Something other than a text (say(entity[self].hp)) or a
+                # unit (say(self, 'hits', target)) is a value like the ones
+                # after it.
+                text, args = "", (text,) + tuple(args)
             t = _text_arg(text, fname, "text")
             kw = {k: _say_value(v) for k, v in kwargs.items()}
             if "self" not in kw and ctx.target:
@@ -12274,7 +12347,8 @@ class FormulaEngine:
             (actions, passives, ticks, tile and zone hooks, watchers,
             schedules). {name} / {0} fields are filled as fmt() fills them;
             in a text without a {0}-style field the values after it follow
-            it, spaces between (say('hp is', entity[self].hp)); a value
+            it, spaces between (say('hp is', entity[self].hp)), and a value
+            may stand in the text's place (say(self, 'hits', target)); a value
             that is a unit's id prints its name as each channel's view
             sees it (a disguise's name to a view it fools), a list of ids
             each name. {self} is the formula's unit. The line is about
@@ -13028,16 +13102,16 @@ class FormulaEngine:
         def _slot_capacity(vehicle: Any, slot: Any) -> float:
             """slot_capacity(vehicle, slot): the slot's numeric budget. A
             slot the vehicle doesn't have is refused."""
-            return match.slot_capacity(_known_vehicle(vehicle, slot,
-                                                      "slot_capacity"),
-                                       str(slot))
+            return whole_number(match.slot_capacity(
+                _known_vehicle(vehicle, slot, "slot_capacity"), str(slot)))
 
         def _slot_free(vehicle: Any, slot: Any) -> float:
             """slot_free(vehicle, slot): remaining budget (capacity minus
             what current occupants consume). A slot the vehicle doesn't
             have is refused."""
             vid, s = _known_vehicle(vehicle, slot, "slot_free"), str(slot)
-            return match.slot_capacity(vid, s) - match.slot_used_capacity(vid, s)
+            return whole_number(match.slot_capacity(vid, s)
+                                - match.slot_used_capacity(vid, s))
 
         def _can_mount(rider: Any, vehicle: Any, slot: Any) -> bool:
             """can_mount(rider, vehicle, slot): whether the mount would
@@ -14659,7 +14733,8 @@ class FormulaEngine:
                 raise FormulaError("list_mods(...): stat must be a non-empty string.")
             # Every field the record holds, the known ones resolved, plus
             # its `key` (#640); the engine's own working keys stay out.
-            return [{k: v for k, v in r.items() if not k.startswith("_")}
+            return [{k: whole_number(v) if k in ("value", "priority") else v
+                     for k, v in r.items() if not k.startswith("_")}
                     for r in match.gather_modifiers(
                         eid, stat, _norm_mod_tags(tags, "list_mods"),
                         _mod_context(target, attacker, defender, other))]
@@ -15748,7 +15823,7 @@ class FormulaEngine:
         def _entities_at(x: Any, y: Any) -> list:
             """entities_at(x, y): ids of every alive unit whose body covers
             the cell — stackable ones too (cell_entity returns only the one
-            that blocks it) — in turn order, then in the order added. Attached body
+            that blocks it) — in turn order, then in the order added. Glued body
             parts and riders hidden inside a vehicle are left out, as in the
             other spatial queries. Loopable."""
             cx = _cell_arg(x, "entities_at", "x")
@@ -17008,34 +17083,34 @@ class FormulaEngine:
         except SyntaxError as e:
             raise _hinted(FormulaError(_syntax_error_text(e, src)), src,
                           "exec", self._match)
-        _refuse_engine_names(full)
-
-        known = self._known_funcs()
-        trailing_expr = None
-        if full.body and isinstance(full.body[-1], ast.Expr):
-            trailing_expr = full.body.pop().value
-
-        # Every program binds bare-name locals (actions always did). The
-        # trailing-expr branch parses the trailing piece separately below;
-        # collect locals from THAT too so a body whose trailing expr
-        # references an earlier-assigned local validates.
-        full_locals = _collect_program_locals(full, known, action_mode)
-        if trailing_expr is not None:
-            full_locals = full_locals | _collect_program_locals(
-                ast.Expression(body=trailing_expr), known, action_mode)
-        # Locals given before the program runs (an action's body starts
-        # with its `prepare`'s locals, #36): readable from the first line.
-        preset = {k: v for k, v in (locals_in or {}).items()
-                  if isinstance(k, str) and k.isidentifier()
-                  and not k.startswith("__")}
-        full_locals = full_locals | frozenset(preset)
-
-        full = _EntityAccessTransformer(
-            full_locals | attr_roots, action_mode=action_mode,
-            locals_ok=True, attr_roots=attr_roots,
-        ).visit(full)
-        ast.fix_missing_locations(full)
         try:
+            _refuse_engine_names(full)
+
+            known = self._known_funcs()
+            trailing_expr = None
+            if full.body and isinstance(full.body[-1], ast.Expr):
+                trailing_expr = full.body.pop().value
+
+            # Every program binds bare-name locals (actions always did). The
+            # trailing-expr branch parses the trailing piece separately below;
+            # collect locals from THAT too so a body whose trailing expr
+            # references an earlier-assigned local validates.
+            full_locals = _collect_program_locals(full, known, action_mode)
+            if trailing_expr is not None:
+                full_locals = full_locals | _collect_program_locals(
+                    ast.Expression(body=trailing_expr), known, action_mode)
+            # Locals given before the program runs (an action's body starts
+            # with its `prepare`'s locals, #36): readable from the first line.
+            preset = {k: v for k, v in (locals_in or {}).items()
+                      if isinstance(k, str) and k.isidentifier()
+                      and not k.startswith("__")}
+            full_locals = full_locals | frozenset(preset)
+
+            full = _EntityAccessTransformer(
+                full_locals | attr_roots, action_mode=action_mode,
+                locals_ok=True, attr_roots=attr_roots,
+            ).visit(full)
+            ast.fix_missing_locations(full)
             _validate_tree(
                 full, known_funcs=known,
                 known_params=full_locals | attr_roots,
@@ -17280,13 +17355,77 @@ def normalize_body_source(src: str) -> str:
     real newlines pass through unchanged because they don't contain
     the two-character `\\n` sequence.
 
-    Trade-off: a formula whose source literally contains `"a\\nb"`
-    (a string literal with an embedded backslash-n that the GM wants
-    to KEEP as two characters) can't be expressed this way — that
-    matches the harness's behavior and is an accepted limitation."""
+    A line break inside a string literal (`say('a\\nb')`, a body handed
+    to schedule() as text) stays an escape there: the plain translation
+    is taken when it parses, else the one that leaves string literals
+    alone when THAT parses (body_text_map)."""
     if not isinstance(src, str):
         return src
-    return src.replace("\\n", "\n").replace("\\t", "\t")
+    return _normalized(src)
+
+
+@functools.lru_cache(maxsize=4096)
+def _normalized(src: str) -> str:
+    plain = src.replace("\\n", "\n").replace("\\t", "\t")
+    if "\n" not in plain or not ("'" in plain or '"' in plain):
+        return plain
+    if _parses(plain):
+        return plain
+    aware = body_text_map(src, True)[0]
+    return aware if aware != plain and _parses(aware) else plain
+
+
+def _parses(src: str) -> bool:
+    try:
+        ast.parse(src.strip())
+        return True
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+
+
+def body_text_map(src: str, in_strings: bool) -> Tuple[str, List[int]]:
+    """`src` with the two-character `\\n` / `\\t` read as a line break and
+    a tab, and each result character's offset in `src`. With `in_strings`
+    a string literal keeps its escapes, and a real line break inside a
+    one-line literal becomes one."""
+    out: List[str] = []
+    back: List[int] = []
+    quote, comment, i, n = "", False, 0, len(src)
+
+    def put(text: str, at: int) -> None:
+        out.append(text)
+        back.extend([at] * len(text))
+    while i < n:
+        c, two = src[i], src[i:i + 2]
+        if quote and c == "\\":
+            put(two, i)
+            i += 2
+        elif quote:
+            if src.startswith(quote, i):
+                put(quote, i)
+                i += len(quote)
+                quote = ""
+                continue
+            put("\\n" if c == "\n" and len(quote) == 1 else c, i)
+            i += 1
+        elif two in ("\\n", "\\t"):
+            put("\n" if two == "\\n" else "\t", i)
+            comment = comment and two != "\\n"
+            i += 2
+        else:
+            if c == "\n":
+                comment = False
+            elif c == "#":
+                comment = True
+            elif in_strings and c in "'\"" and not comment:
+                quote = c * 3 if src.startswith(c * 3, i) else c
+                put(quote, i)
+                i += len(quote)
+                continue
+            put(c, i)
+            i += 1
+    back.append(n)
+    return "".join(out), back
 
 
 def validate_program(

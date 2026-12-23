@@ -1634,22 +1634,11 @@ class _Text:
 
     def __init__(self, stored: str):
         self.stored = stored
-        norm: List[str] = []
-        back: List[int] = []
-        i = 0
-        while i < len(stored):
-            two = stored[i:i + 2]
-            if two in ("\\n", "\\t"):
-                norm.append("\n" if two == "\\n" else "\t")
-                back.append(i)
-                i += 2
-                continue
-            norm.append(stored[i])
-            back.append(i)
-            i += 1
-        back.append(len(stored))
-        self.norm = "".join(norm)
-        self.back = back
+        want = normalize_body_source(stored)
+        self.norm, self.back = _formula.body_text_map(stored, False)
+        if self.norm != want:
+            # Escapes left inside string literals.
+            self.norm, self.back = _formula.body_text_map(stored, True)
         self.line_starts = [0]
         for j, c in enumerate(self.norm):
             if c == "\n":
@@ -2988,6 +2977,41 @@ def compile_problem(text: str, sl: Slot) -> Optional[str]:
     except Exception as ex:  # noqa: BLE001 - every refusal is a reason
         return "wouldn't compile: " + str(ex).split("\n")[0]
     return None
+
+
+_COMPILES: Dict[Tuple[str, str, bool], bool] = {}
+# An action field's (mode, action_mode), for a text judged as it is stored.
+ACTION_FIELD_MODES: Dict[str, Tuple[str, bool]] = {
+    key: (mode, am) for key, mode, am, _s in _ACTION_KEYS}
+
+
+def stored_problem(text: Any, mode: str, action_mode: bool = False
+                   ) -> Optional[str]:
+    """compile_problem for a text being stored, remembering the ones that
+    compile (a spawn of a hundred goblins judges their actions once)."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    key = (text, mode, bool(action_mode))
+    if key in _COMPILES:
+        return None
+    why = compile_problem(text, Slot("", text, mode, action_mode=action_mode))
+    if why is None:
+        if len(_COMPILES) >= MEMO_LIMIT:
+            _COMPILES.clear()
+        _COMPILES[key] = True
+        return None
+    return why.rstrip(". ")      # it goes into a longer line
+
+
+def broken_slots(slots: Iterable[Slot]) -> List[Tuple[str, str]]:
+    """(where, why) of each linted formula among `slots` that can't run."""
+    out = []
+    for sl in slots:
+        if sl.lint and sl.mode in ("eval", "exec"):
+            why = stored_problem(sl.text, sl.mode, bool(sl.action_mode))
+            if why is not None:
+                out.append((sl.where, why))
+    return out
 
 
 def rewrite_problem(sl: Slot, new_text: str) -> Optional[str]:

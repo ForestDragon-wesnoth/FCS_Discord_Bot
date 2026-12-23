@@ -10087,6 +10087,16 @@ def _store_template(ctx: ReplyContext, mgr: MatchManager, name: str,
         else:
             data[k] = str(v)
     notes: List[str] = list(schema_notes or [])
+    broken = formula_index.broken_slots(
+        formula_index.template_slots(name, data))
+    if broken:
+        # Stored as typed (a GM may be building it a piece at a time), and
+        # named: an action body with `x is None` failed at its first use.
+        notes.append("⚠️ " + "; ".join(
+            f"{w.replace(f'template `{name}`', '').strip() or name}: {why}"
+            for w, why in broken[:5])
+            + (f"; and {len(broken) - 5} more" if len(broken) > 5 else "")
+            + ".")
     st = storage_of(mgr)
     was = mgr.lib_folder("templates", name) if old is not None else None
     if st is not None:
@@ -40473,7 +40483,7 @@ def shape_cells_text(m: Match, text: str, mp: "Map") -> List[Tuple[int, int]]:
                        f"{', '.join(SHAPE_OPTIONS)}).")
     _desc, cells = _shape_cells(_FormulaQueryCtx(), m, toks, skv, mp,
                                 shorthand=("cell", "rect"))
-    return cells
+    return sorted(cells, key=lambda c: (c[1], c[0]))
 
 
 def select_ids(m: Match, name: str, dead: bool = False) -> List[str]:
