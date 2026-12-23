@@ -3527,3 +3527,55 @@ hand; `run_commands.py` 200 boards.
     `tile_keys` left out the ground's; refusals of coordinates name the
     word that isn't a number; unknown roots (`!move`, `!attack`) name the
     command that does it.
+
+## Pass 70 (games played by hand, and what the suite never uses; scenarios 1683-1691)
+
+- What ran: fifteen small games typed from scratch and read reply by reply
+  (a squad shooter, a heist, a necromancer, football, a shop, an ATB race,
+  chess, an investigation, ships with decks, an auto-battle under
+  `!simulate`, overwatch reactions, a tower defence, mechs with limbs and a
+  pilot, a siege, a card duel); every gamerule, formula function, command
+  form and option no scenario names (90, 26, 20 and about 60 of them; listed
+  by a script over the registries and test_sequences.txt) used once by hand;
+  the regression in both modes and under the spatial and binding checks;
+  replies against the board, forecasts against acts, run_commands,
+  run_discord and run_disk on new seeds; main's build against this one over
+  main's 1,661 scenarios (four commands left another state, each a fix meant;
+  584 undid one command too many since, and was corrected).
+- Found and fixed:
+  - **A refused action was an undo step** (1684): its event-log line counted
+    as a change, so `!undo command 1` took back the refusal (and the turns
+    since), and a one-use access override was spent on it.
+  - **An expired zone's status outlived it** (1685) to the end of the
+    command: the next round's ticks ran on it, and the turn's autosave held
+    it, so `!undo turn 1` said it undid a turn and nothing changed.
+  - **A transform gave a teamless unit the form's team** (1686), and a unit
+    outside the turn order the form's initiative; a revert left both.
+  - **The default ground was missing from `tiles_with_tag` and
+    `tile_template_of`** (1687), which `tile_has_tag` and `tile_get` read.
+  - **say() printed raw ids** (1688) for a limb whose body died and for a unit
+    the same formula removed.
+  - **Refusals that couldn't name the unit** (1683): an action's own messages
+    printed nothing for `{self.<var>}` / `{target.<var>}`, and seven of the
+    engine's refusal formats took ids only. `action_choice_limit` didn't
+    count answers typed up front, which is how every menu pick arrives.
+  - **Mistakes found late or worded badly** (1690): a default var's broken
+    formula, an action calling a missing function; `can_see(self, target)`,
+    an empty id, an argument of the wrong kind; `incoming.cancelled = true`.
+  - **Copies and lists** (1689): a copied status, zone definition or tile
+    template whose formulas act on the first one says so; a status's passive
+    list hid its condition, joiner and group-turn settings; a rename's
+    "left as written" lines showed the text before the rename.
+  - **`!part add|segment ... x=1` refused and left the part** (1691).
+    run_commands had typed `[key=value ...]` as the literal `key=`, so it
+    never tried a name the engine reserves; it draws from `FREE_KEYS` now
+    (9 findings on the old code, none on the new).
+  - Smaller: `!undo round 1` asked to confirm an undo that then changed
+    nothing; "No one is left to take a turn." came before what emptied the
+    order; `!turn why` printed 24.999999999999986; `!find var:hp>5` matched
+    nothing; `!map list` didn't say a map waits in a wreck; `!simulate`
+    tallied an empty text as nothing; `!status max_level` / `max_duration` /
+    `blocked_by`, the names `!status info` shows, weren't commands.
+- Read and left: the settings of the 90 rules did what their descriptions
+  say; a kept var spent while transformed comes back on a revert
+  (documented; asked).

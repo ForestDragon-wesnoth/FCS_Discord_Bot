@@ -1821,7 +1821,7 @@ class CommandRegistry:
             # Pausing and the system's rules are things an undo leaves alone
             # (see _restore_snapshot), so a change to them alone is not an
             # undo step.
-            if _differs_in_undo_state(pre_state, post_state):
+            if _changed_for_undo(pre_state, post_state):
                 # Build a short, human-meaningful label. The full args
                 # list can be very long (multi-line passive formulas);
                 # cap it so the !history list output stays readable.
@@ -1845,7 +1845,7 @@ class CommandRegistry:
         if once is not None:
             om = mgr.matches.get(once[0])
             if om is not None and once[1] in om.access_overrides and \
-                    _differs_in_undo_state(
+                    _changed_for_undo(
                         once[2], om.to_dict(include_history=False)):
                 om.access_overrides.pop(once[1], None)
                 om.access_limits.pop(once[1], None)
@@ -1927,7 +1927,7 @@ class CommandRegistry:
                 om = mgr.matches.get(omid)
                 if opre is None or om is None:
                     continue
-                if _differs_in_undo_state(
+                if _changed_for_undo(
                         opre, om.to_dict(include_history=False)):
                     om.history.record_command(
                         om, _command_label(name, args), pre_state=opre,
@@ -2553,7 +2553,8 @@ def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
         if not m.side_key:
             if not fire_log:
                 return _no_turn_order_text(ctx, m)
-            return "No side is left to take a turn.\n" + "\n".join(fire_log)
+            return Lines("\n".join(fire_log + [
+                "No side is left to take a turn."]))
         now = _side_now_line(m, _query_pov(ctx, m))
         lines = list(fire_log) + ([now] if now else [])
         return Lines("\n".join(lines) if lines else "✅")
@@ -2562,7 +2563,8 @@ def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
             return _no_turn_order_text(ctx, m)
         # The transition ran (hooks fired, units may have died on their
         # turn start) and left no one to take the turn.
-        return "No one is left to take a turn.\n" + "\n".join(fire_log)
+        return Lines("\n".join(fire_log + [
+            "No one is left to take a turn."]))
     e = m.entities.get(eid)
     pov = _query_pov(ctx, m)
     if e is None:
@@ -3487,15 +3489,12 @@ def edit_held_passives(words: List[str], bundle: Any, what: str,
             if p is None:
                 lines.append(f"- `{pid}` ⚠️ can't run: {problem}")
                 continue
-            extra = ""
-            if p.priority:
-                extra += f", priority {p.priority:g}"
-            if p.var_hooks:
-                extra += f", target `{p.target or '(root)'}` scope {p.scope}"
-            if p.extra_turns is not None:
-                extra += (f", extra turns "
-                          f"{_extra_turns_text(p.extra_turns)}")
-            lines.append(f"- `{pid}` ({p.when}{extra}): "
+            # Every setting `!passive list` shows (its condition and the
+            # joiner and group-turn settings were left out here).
+            at = (f" on `{p.target or '(root)'}` scope=`{p.scope}`"
+                  if p.var_hooks else "")
+            lines.append(f"- `{pid}`{'' if p.enabled else ' (off)'} "
+                         f"({p.when}{at}{_priority_text(p)}): "
                          f"`{formula_text(p.formula)}`")
         return _UNCHANGED, "\n".join(lines)
     if act == "clear":
@@ -4662,6 +4661,28 @@ def _differs_in_undo_state(pre: Dict[str, Any], post: Dict[str, Any],
     return not same_value(
         {k: v for k, v in pre.items() if k not in ignored},
         {k: v for k, v in post.items() if k not in ignored})
+
+
+def _changed_for_undo(pre: Dict[str, Any], post: Dict[str, Any]) -> bool:
+    """Whether a command that took a match from `pre` to `post` is an undo
+    step. An action that was refused leaves its line in the event log and
+    nothing else: that is no step (`!undo` offered to take back a refusal,
+    and turns that had passed since went with it), and a one-use access
+    override isn't spent on it. The line itself stays part of the state."""
+    if not _differs_in_undo_state(pre, post):
+        return False
+    was, now = pre.get("event_log") or [], post.get("event_log") or []
+    kept = len(now)
+    while kept and now[kept - 1].get("type") == "action_failed":
+        kept -= 1
+        # The log keeps its newest entries, so the oldest may have gone.
+        head = now[:kept]
+        if len(head) <= len(was) and \
+                same_value(was[len(was) - len(head):], head) and \
+                not _differs_in_undo_state(
+                    {**pre, "event_log": None}, {**post, "event_log": None}):
+            return False
+    return True
 
 
 # Host-only READS: gated to hosts (they show hidden data) but they change
@@ -10635,6 +10656,19 @@ def _template_read_note(reader: Optional[VarReader]) -> List[str]:
             f"channel without a team view."]
 
 
+def _broken_formula_notes(slots: Iterable[Any], owner: str,
+                          whole: str) -> List[str]:
+    """One ⚠️ naming each formula among `slots` that can't run (at most 5),
+    `owner` (the start of each slot's label) left out; none = []."""
+    broken = formula_index.broken_slots(slots)
+    if not broken:
+        return []
+    return ["⚠️ " + "; ".join(
+        f"{w.replace(owner, '').strip() or whole}: {why}"
+        for w, why in broken[:5])
+        + (f"; and {len(broken) - 5} more" if len(broken) > 5 else "") + "."]
+
+
 def _store_template(ctx: ReplyContext, mgr: MatchManager, name: str,
                     data: Dict[str, Any], saver: Optional[Tuple[Any, Any]] = None,
                     check_saver: bool = True,
@@ -10678,16 +10712,10 @@ def _store_template(ctx: ReplyContext, mgr: MatchManager, name: str,
         else:
             data[k] = str(v)
     notes: List[str] = list(schema_notes or [])
-    broken = formula_index.broken_slots(
-        formula_index.template_slots(name, data))
-    if broken:
-        # Stored as typed (a GM may be building it a piece at a time), and
-        # named: an action body with `x is None` failed at its first use.
-        notes.append("⚠️ " + "; ".join(
-            f"{w.replace(f'template `{name}`', '').strip() or name}: {why}"
-            for w, why in broken[:5])
-            + (f"; and {len(broken) - 5} more" if len(broken) > 5 else "")
-            + ".")
+    # Stored as typed (a GM may be building it a piece at a time), and
+    # named: an action body with `x is None` failed at its first use.
+    notes += _broken_formula_notes(
+        formula_index.template_slots(name, data), f"template `{name}`", name)
     st = storage_of(mgr)
     was = mgr.lib_folder("templates", name) if old is not None else None
     if st is not None:
@@ -25140,6 +25168,10 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         # each shows to a team that hasn't seen it.
         listed = m.listed_maps(view)
         lines = [f"**Maps of {m.name}** ({len(listed)}):"]
+        # A wreck's maps wait in its corpse (a revive carries them again).
+        wrecks = {name: cid for cmap, x, y, cid, c in m.every_corpse()
+                  for name in (c.get("maps") or [])
+                  if m.corpse_visible_to(cid, c, x, y, pov, cmap)}
         for mp in listed:
             mark = " ← this channel" if mp is here else ""
             shown = m.map_display(mp, view)
@@ -25157,6 +25189,8 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
                     and not _pov_hides(m, pov, mp.vehicle):
                 bits.append(f"carried by `{mp.vehicle}`"
                             + (f" as `{mp.role}`" if mp.role else ""))
+            elif mp.name in wrecks and not mp.vehicle:
+                bits.append(f"in the wreck of `{wrecks[mp.name]}`")
             if m.fog_on(mp):
                 bits.append("fog")
                 if view is None and m.map_unseen_mode(mp) != "show":
@@ -26568,6 +26602,10 @@ def _parse_find_predicate(token: str) -> Tuple[str, str, Optional[str]]:
         if len(parts) != 3 or not all(parts):
             raise VTTError("`within:` predicate needs `within:<x>:<y>:<radius>`.")
         return "within", f"{parts[0]}:{parts[1]}", parts[2]
+    if token.startswith("var:"):
+        # `var:hp>5`, the other words' shape: the comparison itself (its
+        # path read as `var:hp`, which no unit holds, it matched nothing).
+        token = token[len("var:"):]
     # Try operators longest-first so `<=` isn't misread as `<`.
     for op in _FIND_OPS:
         idx = token.find(op)
@@ -29138,7 +29176,7 @@ def _confirm_message(action_label: str, n: int, scope: str,
         f"⚠️ {action_label} would undo **{n} {scope}**. This will "
         f"discard the {removed_estimate} autosave(s) taken after that "
         f"restore point.\n"
-        f"• To proceed:  `!history undo {re_run_args} confirm`\n"
+        f"• To proceed:  `!undo {re_run_args} confirm`\n"
         f"• To bookmark current state first:  "
         f"`!history save <name>`  then re-run the undo command."
     )
@@ -29391,7 +29429,11 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if "preview" in (a.lower() for a in args[2:]):
                 return await _undo_preview(ctx, m, snap, f"undo turn {n}")
             threshold = int(m.rules.get("undo_confirmation_turn_threshold", 3))
-            if _confirmation_required(threshold, n) and not confirmed:
+            # Judged first: a confirm was asked for an undo that then
+            # said it changes nothing.
+            same = _undo_changes_nothing(ctx, m, snap)
+            if not same and not confirmed \
+                    and _confirmation_required(threshold, n):
                 erased = sum(1 for x in m.history.round_saves if x.sequence > snap.sequence) + \
                          sum(1 for x in m.history.turn_saves if x.sequence > snap.sequence) + \
                          sum(1 for x in m.history.command_saves if x.sequence > snap.sequence)
@@ -29399,7 +29441,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     "Undoing turns", n, "turn(s)",
                     f"turn {n}", erased,
                 ))
-            if _undo_changes_nothing(ctx, m, snap):
+            if same:
                 # T13: back to the start of this turn, and nothing has
                 # changed since it began: offer the turn before.
                 more = await _offer_further(
@@ -29436,7 +29478,11 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if "preview" in (a.lower() for a in args[2:]):
                 return await _undo_preview(ctx, m, snap, f"undo round {n}")
             threshold = int(m.rules.get("undo_confirmation_round_threshold", 1))
-            if _confirmation_required(threshold, n) and not confirmed:
+            # Judged first: a confirm was asked for an undo that then
+            # said it changes nothing.
+            same = _undo_changes_nothing(ctx, m, snap)
+            if not same and not confirmed \
+                    and _confirmation_required(threshold, n):
                 erased = sum(1 for x in m.history.round_saves if x.sequence > snap.sequence) + \
                          sum(1 for x in m.history.turn_saves if x.sequence > snap.sequence) + \
                          sum(1 for x in m.history.command_saves if x.sequence > snap.sequence)
@@ -29444,7 +29490,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     "Undoing rounds", n, "round(s)",
                     f"round {n}", erased,
                 ))
-            if _undo_changes_nothing(ctx, m, snap):
+            if same:
                 more = await _offer_further(
                     ctx, m, "round", n,
                     f"Nothing has changed since round "
@@ -32085,6 +32131,17 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
     def _read_vars() -> Dict[str, Any]:
         return dict(mgr.system_value(sysobj, rule) or {})
 
+    def broken_of(path: str, value: Any) -> List[str]:
+        # A formula in the value that can't run, named as on a unit.
+        if not mgr.system_value(sysobj, "data_warnings"):
+            return []
+        node: Any = value
+        for seg in reversed(path.split(".")):
+            node = {seg: node}
+        return _broken_formula_notes(
+            formula_index.walk_data("default var", node), "default var",
+            f"`{path}`")
+
     def _write_vars(new_map: Dict[str, Any]) -> int:
         mgr.system_rule_write(sysobj, rule, new_map)
         return mgr.refresh_match_rules(sys_name)
@@ -32106,7 +32163,8 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
                 f"Default {kind} var `{path}` = {value!r} on system "
                 f"`{sys_name}` [refreshed {refreshed} live "
                 f"match{'es' if refreshed != 1 else ''}]. Applies to {made} "
-                f"created from now on (fills only when the var is missing).")
+                f"created from now on (fills only when the var is missing)."
+                + "".join(f"\n{n}" for n in broken_of(path, value)))
         if path.split(".", 1)[0] in RESERVED_VAR_PATHS:
             return await refuse(ctx,
                 f"❌ `{path.split('.', 1)[0]}` is a reserved var path (read from "
@@ -32126,7 +32184,8 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
         refreshed = _write_vars(existing)
         kw = _keyword_lines(
             mgr, ("defvar", sys_name), None, path, value,
-            on=bool(mgr.system_value(sysobj, "data_warnings")))
+            on=bool(mgr.system_value(sysobj, "data_warnings"))) + broken_of(
+            path, value)
         return await ctx.send("\n".join([
             f"Default var `{path}` = {value!r} on system `{sys_name}` "
             f"[refreshed {refreshed} live "
@@ -33383,8 +33442,11 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             tpl = SpecialTileTemplate.from_dict(m.tile_templates[src].to_dict())
             tpl.name = dst
             m.tile_templates[dst] = tpl
-            return await ctx.send(f"Copied tile template `{src}` to `{dst}` "
-                                  f"(placed `{src}` tiles stay `{src}`).")
+            return await ctx.send(
+                f"Copied tile template `{src}` to `{dst}` (placed `{src}` "
+                f"tiles stay `{src}`)."
+                + _fi_copy_note(m, "tile_template", src, dst,
+                                f"tile template `{dst}`"))
 
         if dsub == "list":
             if not m.tile_templates:
@@ -35538,7 +35600,9 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
         check_zone_def_name(args[2])
         _copy_entry(lib, name, args[2], "zone definition")
         return (f"Copied zone definition `{name}` to `{args[2]}` (zones of "
-                f"`{name}` stay `{name}`).")
+                f"`{name}` stay `{name}`)."
+                + _fi_copy_note(m, "zone_def", name, args[2],
+                                f"zone definition `{args[2]}`"))
     d = lib.get(name)
     if d is None:
         raise NotFound(f"No zone definition `{name}`. Make it with "
@@ -36640,8 +36704,9 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         _check_tail(args, 3, (), "!status copy <name> <new_name>")
         check_status_name(args[2])
         _copy_entry(m.status_definitions, args[1], args[2], "status definition")
-        return (f"Copied status definition `{args[1]}` to "
-                              f"`{args[2]}`.")
+        return (f"Copied status definition `{args[1]}` to `{args[2]}`."
+                + _fi_copy_note(m, "status", args[1], args[2],
+                                f"status `{args[2]}`"))
 
     if sub == "remove":
         if await return_help_if_not_enough_args(ctx, args, 2, "status", "remove"):
@@ -38088,6 +38153,37 @@ for _subs, _usage in (
     registry.annotate_sub('part', *_subs, usage=_usage)
 
 
+def _part_with_vars(m: Match, make: Callable[[], Tuple[Any, List[str]]],
+                    toks: List[str]) -> Tuple[Any, List[str], List[str]]:
+    """`!part add|segment ... [key=value ...]`: the part `make()` creates
+    with those vars written on it, as (part, log, var names). All or
+    nothing: a var it can't take used to refuse the command and leave the
+    part on the board."""
+    pairs: List[Tuple[str, str]] = []
+    for tok in toks:
+        k, eq, v = tok.partition("=")
+        if not eq:
+            raise VTTError(f"extra var `{tok}` must be in key=value form.")
+        if not k:
+            raise VTTError(f"extra var `{tok}` has an empty key.")
+        pairs.append((k, v))
+    made: List[Any] = []
+    applied: List[str] = []
+
+    def run() -> List[str]:
+        e, log = make()
+        made.append(e)
+        log = list(log or [])
+        for k, v in pairs:
+            if m.entities.get(e.id) is not e:
+                break                   # a hook removed it as it arrived
+            log += e.write_var(k, _parse_scalar(v, k)) or []
+            applied.append(k)
+        return log
+    log = m._undone_if_refused(run, guard=bool(pairs))
+    return made[0], log, applied
+
+
 @registry.command(
     "part",
     usage="!part <add|segment|attach|detach|locate|region|glue|remove|list|info> ...",
@@ -38141,19 +38237,11 @@ async def part_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                      f"body's (`{parent}`); leave "
                                      f"`{team_v}=` out.")
         try:
-            e, log = m.create_part(parent, part_id, name, hp, maxhp)
+            e, log, applied = _part_with_vars(
+                m, lambda: m.create_part(parent, part_id, name, hp, maxhp),
+                args[6:])
         except (NotFound, DuplicateId, VTTError) as ex:
             return await refuse(ctx, f"❌ {ex}")
-        applied: List[str] = []
-        for tok in args[6:]:
-            if "=" not in tok:
-                return await refuse(ctx,
-                    f"❌ extra var `{tok}` must be in key=value form.")
-            k, _, v = tok.partition("=")
-            if not k:
-                return await refuse(ctx, f"❌ extra var `{tok}` has an empty key.")
-            log = list(log or []) + (e.write_var(k, _parse_scalar(v, k)) or [])
-            applied.append(k)
         extra = f" Set: {', '.join(applied)}." if applied else ""
         tail = ("\n" + "\n".join(log)) if log else ""
         return await ctx.send(
@@ -38177,19 +38265,11 @@ async def part_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                      f"body's (`{head}`); leave "
                                      f"`{team_v}=` out.")
         try:
-            e, log = m.add_segment(head, seg_id, name, hp, maxhp)
+            e, log, applied = _part_with_vars(
+                m, lambda: m.add_segment(head, seg_id, name, hp, maxhp),
+                args[6:])
         except (NotFound, DuplicateId, VTTError) as ex:
             return await refuse(ctx, f"❌ {ex}")
-        applied: List[str] = []
-        for tok in args[6:]:
-            if "=" not in tok:
-                return await refuse(ctx,
-                    f"❌ extra var `{tok}` must be in key=value form.")
-            k, _, v = tok.partition("=")
-            if not k:
-                return await refuse(ctx, f"❌ extra var `{tok}` has an empty key.")
-            log = list(log or []) + (e.write_var(k, _parse_scalar(v, k)) or [])
-            applied.append(k)
         extra = f" Set: {', '.join(applied)}." if applied else ""
         n = len(m.snake_segments(head))
         tail = ("\n" + "\n".join(log)) if log else ""
@@ -39965,7 +40045,7 @@ def _sim_value_text(v: Any) -> str:
     if v is None:
         return "None"
     if isinstance(v, str):
-        return v
+        return v if v.strip() else repr(v)      # '' printed as nothing
     return json.dumps(v, sort_keys=True) if isinstance(v, (list, dict)) \
         else str(v)
 
@@ -46372,10 +46452,15 @@ def _fi_rename_report(noun: str, old: str, new: str, plan: Any,
                    "are in the trash):")
         out += _fi_capped(tpl_done, limit)
     if plan.left:
+        # The line as it stands now: another mention on it may have been
+        # rewritten.
+        now = {(rw.slot.where, ln): txt.strip()
+               for rw in plan.rewrites for ln, txt in rw.lines}
         out.append(f"⚠️ Left as written ({len(plan.left)}): `{old}` outside "
                    f"a known position, or text the rename couldn't edit:")
-        out += _fi_capped([_fi_line(h) + f" — {h.via}"
-                           for h in plan.left], limit)
+        out += _fi_capped([
+            _fi_line(h._replace(text=now.get((h.where, h.line), h.text)))
+            + f" — {h.via}" for h in plan.left], limit)
     if tpl_listed:
         out.append(f"⚠️ Server templates / prefabs naming `{old}`, left as "
                    f"written (`templates=yes` rewrites those you may "
@@ -46910,6 +46995,24 @@ def _fi_still_used(ctx: ReplyContext, mgr: MatchManager,
         out.append(tail)
     out.append(f"`{retry}` deletes it anyway.")
     return Refusal("\n".join(out))
+
+
+def _fi_copy_note(m: Match, kind: str, old: str, new: str,
+                  own: str) -> str:
+    """A definition copied as `new` (its slots' labels start with `own`)
+    whose own formulas name `old`: they act on the one it was copied from (a
+    poison counting itself down by name, copied, counted the poison down).
+    A line for the reply, "" when none does."""
+    slots = [sl for sl in formula_index.match_slots(m)
+             if sl.where.startswith(own)]
+    hits = [h for h in formula_index.find(
+        slots, ("name", kind, old), _fi_funcs(m, None)).hits if h.certain]
+    if old == new or not hits:
+        return ""
+    out = [f"⚠️ Its formulas still name `{old}` ({len(hits)}), so they act "
+           f"on that one:"]
+    out += _fi_capped([_fi_line(h) for h in hits], 5)
+    return "\n" + "\n".join(out)
 
 
 def _fi_renamed_note(ctx: ReplyContext, mgr: MatchManager, kind: str,
@@ -48122,7 +48225,11 @@ for _root, _canon, _aliases in (
         ("table", "remove", ("del", "rm")),
         ("watch", "remove", ("del", "rm")),
         ("macro", "remove", ("del", "rm")),
-        ("team", "clear", ("del",))):
+        ("team", "clear", ("del",)),
+        # A definition's fields under the names `!status info` shows.
+        ("status", "maxlevel", ("max_level",)),
+        ("status", "maxduration", ("max_duration",)),
+        ("status", "blockedby", ("blocked_by",))):
     for _alias in _aliases:
         _SUB_ALIASES[(_root, _alias)] = _canon
 # Reading one thing is `show` on half the commands and `info` on the other

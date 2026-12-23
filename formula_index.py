@@ -2691,6 +2691,10 @@ def find(slots: List[Slot], query: Tuple[Any, ...],
                     hits.append(Hit(f"function `{fname}` default of `{p}`",
                                     0, f"{p}={dv!r}", (0, 0), True,
                                     "default"))
+    # In reading order: the analysis meets a program's calls inside out, so
+    # a formula's second line came before its first.
+    at = {sl.where: i for i, sl in reversed(list(enumerate(slots)))}
+    hits.sort(key=lambda h: (at.get(h.where, 0), h.span[0]))
     return Found(hits, unf)
 
 

@@ -131,7 +131,10 @@ class IncomingProxy(DataProxy):
         *way, last = name.split(".")
         if (way or [last])[0] in READ_ONLY_KEYS:
             raise AttributeError(f"`incoming.{name}` is the engine's to "
-                                 f"set: read it, don't write it.")
+                                 f"set: read it, don't write it."
+                                 + (" A before half cancels the action with "
+                                    "`incoming.cancel = true`."
+                                    if last == "cancelled" else ""))
         if name.startswith("_"):
             raise AttributeError(f"`incoming.{name}`: a key can't start "
                                  f"with `_`.")

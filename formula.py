@@ -747,6 +747,36 @@ def _noted(err: "FormulaError", note: str) -> "FormulaError":
         err.args = (msg,) + tuple(err.args[1:])
     if note:
         err._line_noted = True
+    return _no_unit_hint(err)
+
+
+_NO_UNIT_RE = re.compile(r"Entity '' not found|unknown entity id ''"
+                         r"|index must be an entity id string, got NoneType")
+
+
+_BAD_ARG_RE = re.compile(r"(\w+)\(\.\.\.\): (?:\w+ |expected ).*"
+                         r"(?:must |takes |expected )", re.S)
+
+
+def _no_unit_hint(err: "FormulaError") -> "FormulaError":
+    """`err` with the call form of a function given a wrong argument, and
+    naming the fix when a formula used a "no unit" answer as a
+    unit: cell_entity(), nearest_entity(), mount_of() and such give '' (some
+    None) when nobody is there, and the refusal read `Entity '' not
+    found`."""
+    msg = err.args[0] if err.args else ""
+    bad = _BAD_ARG_RE.match(msg) if isinstance(msg, str) else None
+    if bad:
+        # `status_counter_add(...): delta must be a number` names no order:
+        # the call form does.
+        form = _call_form(bad.group(1))
+        if form:
+            msg = form + msg[len(bad.group(1)) + len("(...)"):]
+            err.args = (msg,) + tuple(err.args[1:])
+    if isinstance(msg, str) and "💡" not in msg and _NO_UNIT_RE.search(msg):
+        err.args = (msg + " 💡 The value is empty: a function that looks "
+                    "for a unit gives '' or none when nobody is there, so "
+                    "test it first (`if u:`).",) + tuple(err.args[1:])
     return err
 
 
@@ -2780,10 +2810,19 @@ def _runtime_msg(e: BaseException) -> str:
         form = _call_form(ma.group(1))
         if form:
             return (f"{ma.group(1)}() {ma.group(2)}; it is called `{form}`."
-                    + (" It measures two cells; between units (or a unit "
-                       "and a cell) it is `entity_distance(a, b)`."
-                       if ma.group(1) == "distance" else ""))
+                    + _UNITS_FORM.get(ma.group(1), ""))
     return msg
+
+
+# A function between cells called with units: the one that takes them.
+_UNITS_FORM = {
+    "distance": " It measures two cells; between units (or a unit and a "
+                "cell) it is `entity_distance(a, b)`.",
+    "can_see": " Whether a unit sees another: `b in visible_entities(a)`.",
+    "has_los": " It takes two cells; between units it is "
+               "`has_los_corners(a, b)`, and whether one sees the other "
+               "`b in visible_entities(a)`.",
+}
 
 
 _ARITY_RE = re.compile(
@@ -10502,6 +10541,11 @@ class FormulaEngine:
             over var_add. Returns the new amount."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("item_add(eid, path, amount, field): path must be a non-empty string.")
+            if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+                raise FormulaError(
+                    "item_add(eid, path, amount=1): amount must be a number"
+                    + (" (the item's data is written first: `var_set(eid, "
+                       "path, data)`)." if isinstance(amount, dict) else "."))
             fld = field if (isinstance(field, str) and field) else _amount_field()
             return _var_add(eid_t, path + "." + fld, amount)
 
@@ -11089,14 +11133,18 @@ class FormulaEngine:
 
         def _tile_template_of(x: Any, y: Any) -> Any:
             """tile_template_of(x, y): the name of the tile template the cell
-            was placed from (`!tile place`, tile_place), or None."""
+            reads: the one it was placed from (`!tile place`, tile_place),
+            else the map's default ground (`!map ground`), or None."""
             for n, v in (("x", x), ("y", y)):
                 if isinstance(v, bool) or not isinstance(v, int):
                     raise FormulaError(f"tile_template_of: {n} must be int, "
                                        f"got {type(v).__name__}.")
-            data = _cur_map().tiles.get((x, y))
+            mp = _cur_map()
+            data = mp.tiles.get((x, y))
             name = data.get("_template") if isinstance(data, dict) else None
-            return name if isinstance(name, str) else None
+            if isinstance(name, str):
+                return name
+            return match.ground_name(mp) if mp.in_bounds(x, y) else None
         ns["tile_template_of"] = _tile_template_of
 
         def _tile_xy(fname: str, x: Any, y: Any) -> Tuple[int, int]:
@@ -12634,19 +12682,16 @@ class FormulaEngine:
         def _say_value(v: Any) -> Any:
             # A unit or corpse id prints its name as each view sees it; a
             # list of values prints each, joined with commas.
-            if isinstance(v, str) and (v in match.entities
-                                       or match.find_corpse(v) is not None):
+            if match.names_unit(v):
                 return match.say_name(v)
             if isinstance(v, (list, tuple)) and any(
-                    isinstance(x, str) and (x in match.entities)
-                    for x in v):
+                    match.names_unit(x) for x in v):
                 return ", ".join(str(_say_value(x)) for x in v)
             return v
 
         def _say_text(fname: str, text: Any, args: Tuple[Any, ...],
                       kwargs: Dict[str, Any]) -> str:
-            if not isinstance(text, str) or text in match.entities \
-                    or match.find_corpse(text) is not None:
+            if not isinstance(text, str) or match.names_unit(text):
                 # Something other than a text (say(entity[self].hp)) or a
                 # unit (say(self, 'hits', target)) is a value like the ones
                 # after it.
@@ -12998,9 +13043,22 @@ class FormulaEngine:
 
         def _tiles_with_tag(tag: Any) -> list:
             """tiles_with_tag(filter): the cells whose tile's tags match the
-            tag filter, as [x, y] (sorted by row; loopable)."""
+            tag filter, as [x, y] (sorted by row; loopable). The bare cells
+            of a map's default ground (`!map ground`) carry its template's
+            tags."""
             f = _tag_filter_arg(tag, "tiles_with_tag")
             mp = _cur_map()
+            ground = match.ground_template(mp)
+            if ground is not None and tag_filter_matches(
+                    list(ground.tags or []), f):
+                # Every bare cell matches: tile_has_tag says so for each.
+                _cell_budget(mp.grid_width * mp.grid_height,
+                             "tiles_with_tag", cell_limit)
+                return sorted(
+                    [[x, y] for x, y in match.ground_cells(mp)]
+                    + [[x, y] for x, y in mp.tiles if mp.in_bounds(x, y)
+                       and tag_filter_matches(match.tile_tags(x, y, mp), f)],
+                    key=lambda c: (c[1], c[0]))
             # It reads every tile with data: charged like an area walk.
             _cell_budget(len(mp.tiles), "tiles_with_tag", cell_limit)
             return [[x, y] for (x, y) in sorted(mp.tiles,
@@ -17563,8 +17621,8 @@ class FormulaEngine:
             ns.update(attr_bindings)
         try:
             return eval(code, ns)
-        except FormulaError:
-            raise
+        except FormulaError as e:
+            raise _no_unit_hint(e)
         except Exception as e:
             # Action-system exceptions (ActionFail / ActionEngineFault)
             # propagate unwrapped — they carry user-visible messages the

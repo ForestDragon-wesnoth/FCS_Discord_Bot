@@ -4256,7 +4256,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "schema": {"type": "str"},
         "desc": (
             "Under turn_mode team: the refusal of an action typed for a "
-            "unit marked done for the side's turn ({actor}, {action})."
+            "unit marked done for the side's turn ({actor}, {action}, "
+            "and the unit's own: {name}, {x}, {y}, {team}, its vars)."
         ),
     },
     "side_start_message_format": {
@@ -4529,7 +4530,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "are built a field at a time); a unit arriving in a match (a "
             "spawn, summon, give, `!ent copy` / `transfer`) whose actions, "
             "passives or held records call `!func`s the match lacks "
-            "(#371). Off: none of them."
+            "(#371), or an action or stored formula calling one written on "
+            "a unit in play. Off: none of them."
         ),
     },
     "status_default_suppressed_countdown": {
@@ -7928,7 +7930,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "acting unit, its body root, or the vehicle / rider of a mount "
             "action). Placeholders: {actor}, {action}, {status}, {unit} "
             "(the unit bearing the status), {matched} (`ranged` actions / "
-            "`aimed_shot`), {tags} (the action's tags), {field}. Empty = the "
+            "`aimed_shot`), {tags} (the action's tags), {field}. The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the "
             "default text."
         ),
     },
@@ -7942,7 +7946,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "target or its body root), and the note naming a unit dropped "
             "from an entity_list target. Placeholders: {target}, {actor}, "
             "{action}, {status}, {unit} (the unit bearing the status), "
-            "{matched}, {tags}, {field}. Empty = the default text."
+            "{matched}, {tags}, {field}. The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "action_target_source_message_format": {
@@ -7958,7 +7964,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "unit bearing the status), {source} (the unit that applied it, "
             "named as the channel's view sees it), {rule} (`makes it target "
             "<source>` / `keeps it from targeting <source>`), {kind} (must / "
-            "cannot), {field}, {tags}. Empty = the default text."
+            "cannot), {field}, {tags}. The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "action_target_tags_message_format": {
@@ -7971,7 +7979,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "the note naming a unit dropped from a list target. "
             "Placeholders: {target}, {actor}, {action}, {field}, {filter}, "
             "{target_tags}, {fails} (`don't match `animal`` / `match "
-            "`undead``). Empty = the default text."
+            "`undead``). The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "destroyed_parts_act": {
@@ -7998,7 +8008,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "The refusal of an action of a destroyed body part "
             "(destroyed_parts_act). Placeholders: {actor}, {part} (the "
             "destroyed part: the actor, or the part holding the seat's "
-            "action), {action}. Empty = the default text."
+            "action), {action}. The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "actions_need_own_turn": {
@@ -8023,7 +8035,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "The refusal of an own-turn action used off its actor's turn "
             "(#308, actions_need_own_turn). Placeholders: {actor}, "
-            "{action}. Empty = the default text."
+            "{action}. The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "action_actor_tags_message_format": {
@@ -8035,7 +8049,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "actor_requires_tags or actor_refuses_tags filter (#356; a "
             "reaction failing it isn't offered). Placeholders: {actor}, "
             "{action}, {field}, {filter}, {actor_tags}, {fails} (`don't "
-            "match `flyer`` / `match `undead``). Empty = the default text."
+            "match `flyer`` / `match `undead``). The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "action_cooldown_start_formula": {
@@ -8177,8 +8193,10 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "an expression judged before its prepare and body, self = the "
             "acting unit, `source` its container, `target` / `args` as "
             "typed) reads false. An action's own `condition_message` "
-            "replaces it. Placeholders: {actor}, {action}, {target}, and "
-            "the acting unit's ({name}, {x}, {y}, {team}, its vars). "
+            "replaces it. Placeholders: {actor}, {action}, {target}, the "
+            "acting unit's ({name}, {x}, {y}, {team}, its vars), and in "
+            "an action's own message also its say_format's {self.<var>}, "
+            "{target.<var>} and {source.<path>}. "
             "`!action list` marks an action whose condition is unmet now. "
             "A reaction's `condition` decides when it is offered instead. "
             "Empty = the default text."
@@ -15966,6 +15984,9 @@ class Entity:
             m._gone_units.clear()
         m._gone_units[self.id] = (str(self.name), int(self.x), int(self.y),
                                   str(self.map or ""))
+        said = WARNED_ONCE.get()
+        if said is not None:
+            said.add(("gone", m.id, self.id))     # names_unit reads it
         # The riders it carries leave it while `self` is still in the match,
         # so the eject search can use its footprint. A death defers them
         # (`defer_riders`): Match._mount_vehicle_died runs their effects
@@ -34387,10 +34408,14 @@ class Match:
                            if eid in self.round_acted else
                            "It hasn't had its turn this round yet.")
         if atb:
+            def tidy(x: float) -> Any:
+                # A bar's stored 24.999999999999986 reads 25 (the stored
+                # number stays: it orders the turns).
+                return self._atb_clean_num(round(x, 6))
             out.append(
                 f"ATB: bar `{self.rules.get('atb_charge_var', 'atb_charge')}`"
-                f" = {self._atb_clean_num(self._atb_charge(e))}, rate "
-                f"{self._atb_clean_num(self._atb_charge_rate(e))} per tick "
+                f" = {tidy(self._atb_charge(e))}, rate "
+                f"{tidy(self._atb_charge_rate(e))} per tick "
                 f"(atb_charge_formula), threshold "
                 f"{self._atb_clean_num(self._atb_threshold_value())}: the "
                 f"bar that fills soonest acts (ties: higher rate, then id).")
@@ -35330,6 +35355,12 @@ class Match:
                 log.extend(self.expire_zone(key, mp))
             else:
                 log.extend(self.expire_tile(key[0], key[1], mp))
+        if due and self._grants_present():
+            # What an expired zone or tile granted ends with it, as with one
+            # a formula deletes: it lasted to the end of the command, so the
+            # next turn's ticks still ran on it and the turn's autosave held
+            # it (`!undo turn 1` came back to the board it left).
+            log.extend(self.sync_zone_grants())
         return log
 
     def _lifetime_clocks_held(self) -> bool:
@@ -36231,8 +36262,7 @@ class Match:
                  "status": status, "unit": hit["unit"],
                  "target": target_id or "", "matched": what,
                  "tags": ", ".join(action_tags), "field": hit["field"]}
-        text = self._MSG_FMT_RE.sub(
-            lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+        text = self.actor_message(fmt, actor_id, fixed)
         if hit["error"]:
             text += (f" (its `{hit['field']}{UNLESS_SUFFIX}` formula failed: "
                      f"{hit['error']})")
@@ -36304,8 +36334,7 @@ class Match:
                           else f"keeps it from targeting {src}"),
                  "kind": hit["kind"], "field": hit["field"],
                  "tags": ", ".join(action_tags)}
-        text = self._MSG_FMT_RE.sub(
-            lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+        text = self.actor_message(fmt, actor_id, fixed)
         if hit["error"]:
             text += (f" (its `{hit['field']}{UNLESS_SUFFIX}` formula failed: "
                      f"{hit['error']})")
@@ -36917,6 +36946,7 @@ class Match:
         line about `e`. A missing field is never named (records are built
         a field at a time)."""
         from action import ALLOWED_TARGET_TYPES, REACTS_ON
+        from formula import unknown_calls
         from formula_index import ACTION_FIELD_MODES, stored_problem
         leaves: List[Tuple[List[str], Any]] = []
         keys: List[str] = [k for k in path.split(".") if k.startswith("__")]
@@ -36990,6 +37020,23 @@ class Match:
             if prob and warn_once(("data", self.id, e.id, where)):
                 out.append(f"⚠️ `{e.id}`.{where}: {prob}; the engine "
                            f"can't use it (data_warnings).")
+            elif prob is None and isinstance(v, str) and (
+                    FORMULAS_KEY in segs or "actions" in segs
+                    and field in ACTION_FIELD_MODES
+                    and segs[-3:-2] == ["actions"]):
+                # A call to a function the match lacks, as a unit arriving
+                # with one is named (#371): it failed at its first use.
+                lacks = unknown_calls(v, self.formula_functions)
+                if lacks and warn_once(("lacks", self.id, e.id,
+                                        tuple(lacks))):
+                    out.append(
+                        f"⚠️ `{e.id}`.{where} calls "
+                        + ", ".join(f"`{fn}`" for fn in lacks)
+                        + f", which {'is' if len(lacks) == 1 else 'are'} "
+                        f"neither built in nor a `!func` of this match: it "
+                        f"fails until `!func def` makes "
+                        f"{'it' if len(lacks) == 1 else 'them'} "
+                        f"(data_warnings).")
         tag = self.unit_tag(e.id)
         return [tag + ln for ln in out]
 
@@ -41617,6 +41664,19 @@ class Match:
             text = new
         return self._MSG_FMT_RE.sub(sub, text)
 
+    def actor_message(self, fmt: str, actor_id: Optional[str],
+                      extra: Dict[str, Any]) -> str:
+        """A refusal format of an action: the `extra` placeholders, then
+        the acting unit's ({name}, {x}, {y}, {team}, its vars), as every
+        action_*_message_format takes them."""
+        e = self.entities.get(actor_id or "")
+        if e is None:
+            return self.render_unit_message(fmt, actor_id or "",
+                                            actor_id or "", "", "", {},
+                                            extra=extra)
+        return self.render_unit_message(fmt, e.id, e.name, e.x, e.y, e.vars,
+                                        e.part_of or "", extra=extra)
+
     def var_schema_set(self) -> Optional["SchemaSet"]:
         """#192: this match's system's var schemas (read live through the
         command's workspace), compiled once per state of the system chain;
@@ -43498,6 +43558,9 @@ class Match:
         # Preserve team membership + turn-order slot (identity), overriding
         # whatever the statblock carried. The new form keeps its allegiance
         # and initiative; a GM who wants a slow form sets it explicitly after.
+        # A unit of no team, or outside the turn order, stays so: it took the
+        # form's team and initiative, and kept them once reverted.
+        new_vars.pop(team_var, None)
         if old_team is not None:
             new_vars[team_var] = old_team
         # The unit's own team (#344) is identity too; the swapped statuses
@@ -43505,6 +43568,7 @@ class Match:
         new_vars.pop(HOME_TEAM_KEY, None)
         if HOME_TEAM_KEY in e.vars:
             new_vars[HOME_TEAM_KEY] = copy.deepcopy(e.vars[HOME_TEAM_KEY])
+        new_vars.pop(turnorder_var, None)
         if old_init is not None:
             new_vars[turnorder_var] = old_init
         # A unit's place in a snake chain is identity too (like part_of,
@@ -49174,6 +49238,19 @@ class Match:
             sink.extend(lines)
 
     # ---- say() lines (#215) ----
+    def names_unit(self, v: Any) -> bool:
+        """Whether a text value printed by say() or a say_format is a unit's
+        id, so its name prints: a unit, a corpse, a body part a corpse holds,
+        or a unit that left during this command (`remove_entity(u)`, then
+        `say('takes', u)`; an id gone earlier is a text again)."""
+        if not isinstance(v, str):
+            return False
+        if v in self.entities or self.find_corpse(v) is not None \
+                or any(mp.corpse_holds_part(v) for mp in self.maps.values()):
+            return True
+        said = WARNED_ONCE.get()
+        return said is not None and ("gone", self.id, v) in said
+
     def say_name(self, eid: str) -> str:
         """`eid`'s name inside a say() line: a marker the reply filter prints
         as the channel's view sees the unit (vtt_commands._filter_unit_lines);
@@ -49184,6 +49261,15 @@ class Match:
         else:
             loc = self.find_corpse(eid)
             if loc is None:
+                for mp in self.maps.values():
+                    # A body part the corpse of its body holds: named by its
+                    # own name, seen where the corpse is.
+                    cid = mp._corpse_index().parts.get(eid)
+                    if cid is None:
+                        continue
+                    for pd in mp.corpses[cid].get("parts") or []:
+                        if isinstance(pd, dict) and pd.get("id") == eid:
+                            return self._name_marker(cid, pd.get("name", eid))
                 gone = self._gone_units.get(eid)
                 if gone is None:
                     return eid

@@ -944,6 +944,8 @@ class MatchHistory:
                 f"{len(self.command_saves)} command snapshot(s) retained. "
                 f"Adjust autosave_command_retention_turns / "
                 f"autosave_command_retention_max to keep more."
+                + (" `!undo turn` goes back by turns." if self.turn_saves
+                   else "")
             )
         return self.command_saves[-n]
 

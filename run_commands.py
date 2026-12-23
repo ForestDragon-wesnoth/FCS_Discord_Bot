@@ -246,6 +246,14 @@ TEXTS = ['""', '" "', '"é🜁"', r'"a\nb"', "-", "none", "clear", "default",
          "(3,4)", "3,4"] + FORMULAS
 UNITS = ["gob", "imp", "dragon", "head", "horse", "hero", "worm", "s1",
          "claw", "dead", "boy", "girl", "cart", "self", "current", "nobody"]
+# Keys for a `[key=value ...]` slot: the engine's own names (some a command
+# must refuse), paths and plain words.
+FREE_KEYS = ["x", "y", "name", "hp", "max_hp", "initiative", "team", "tags",
+             "size_num", "size_total", "footprint_w", "footprint_h", "facing",
+             "map", "slots", "actions", "status", "glyph", "color", "block",
+             "grants", "expires_in", "a", "a.b", "a..b", "hp.b", "note",
+             "gold", "__template", "__part_region", "_template", "class",
+             "cells", "set.hp", "set.x", "owner", "level", "duration"]
 NEW_NAMES = ["nu1", "nu2", "gob", "z", "fire", "lava", "burn"]
 _NUMBER_SLOT = re.compile(
     r"(x|y|n|w|h|dx|dy|x1|x2|y1|y2|radius|r|count|level|amount|index|turns"
@@ -401,6 +409,9 @@ class Board:
             out.append(node[1] + (rnd.choice(["grp", "x", "3"])
                                   if node[1].endswith(":") else ""))
         elif kind == "slot":
+            if ">=<" in node[1]:            # `<field>=<value>`
+                out.append(self._pair())
+                return
             word = self._fill(node[1], root, out[0].lower() if out else None,
                               binds)
             binds.setdefault(node[1], word.strip('"'))
@@ -422,12 +433,22 @@ class Board:
                 self._derive(node[1], out, root, binds)
         elif kind == "keys":
             for key in node[1]:
+                if key == "key":            # `[key=value ...]`: any word
+                    if rnd.random() < 0.6:
+                        out += [self._pair()
+                                for _ in range(rnd.choice([1, 1, 2, 3]))]
+                    continue
                 if rnd.random() >= 0.35 or not re.fullmatch(r"\w+", key):
                     continue
                 fixed = completion._option_words(root, key)
                 out.append(f"{key}=" + rnd.choice(
                     fixed if fixed and rnd.random() < 0.8
                     else NUMBERS + TEXTS))
+
+    def _pair(self) -> str:
+        """A `key=value` word of a command that takes any key."""
+        return (self.rnd.choice(FREE_KEYS) + "="
+                + self.rnd.choice(NUMBERS + TEXTS + UNITS))
 
     def command(self) -> str:
         while True:

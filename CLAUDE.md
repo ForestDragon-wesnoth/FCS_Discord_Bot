@@ -323,7 +323,8 @@ match, system, template and prefab as it was, the state survives JSON,
 comes back with `run_commands.py <board> --seed <seed>`; `--only zone` types
 one root's commands, `-v` prints every reply. Try a few seeds. It reaches a
 new command by itself through its usage string; a new part of the board goes
-into its `BOARD`.
+into its `BOARD`, a name the engine reserves into `FREE_KEYS` (the keys it
+tries in a `[key=value ...]` slot).
 
 ### Don't trust your own scenario expected-text
 
@@ -661,7 +662,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-69 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-70 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -1134,7 +1135,11 @@ message. `!system lint` shows the same hints for stored formulas
 `_METHOD_HINTS`: `is None`, comprehensions, `while`, `x.upper()`, `1d6`,
 an inline `else`; `_TYPED_SIGNS`: `≥`, `×`, `−`, `²`), in a program's
 assignments too, and a call with the wrong arguments names its call form
-(`_runtime_msg` / `_call_form`; 1623-1624).
+(`_runtime_msg` / `_call_form`; 1623-1624), as does the refusal of an
+argument of the wrong kind (`_BAD_ARG_RE`: its `name(...)` becomes the
+form). Two units given to a cell function (`_UNITS_FORM`) and an empty id
+used as a unit (`_no_unit_hint`: cell_entity() gives '' when nobody is
+there) name the fix (1690).
 
 **Garbage.** An evaluation leaves a few thousand objects in cycles;
 formula.py raises Python's collection threshold to 10,000 at import, since
@@ -1930,9 +1935,11 @@ hardcodes**.
   given) with formulas calling a `!func` the match lacks is named with
   each formula's path (`arrival_notes`, `unit_formula_texts`,
   `formula.unknown_calls`). An action formula that can't compile is named
-  when it is written, when a unit arrives with it and when a template holding
-  it is saved (`formula_index.stored_problem` / `broken_slots`,
-  `ACTION_FIELD_MODES`; 1624). Each is tagged as a line about the unit, so a
+  when it is written, when a unit arrives with it and when a template or a
+  default var holding it is stored (`formula_index.stored_problem` /
+  `broken_slots`, `ACTION_FIELD_MODES`; 1624); an action or stored formula
+  written on a unit that calls a function the match lacks is named too
+  (1690). Each is tagged as a line about the unit, so a
   team view that can't see it drops it, and said once per command
   (`logic.WARNED_ONCE` / `warn_once(key)`, a set `_run_top` gives each
   outer command).
@@ -2436,8 +2443,9 @@ hardcodes**.
   argument could forge lines). Fields as `fmt()`; in a text without a
   {0}-style field the positional values follow it, spaces between, as
   Python's print (user call, 1570: they were dropped). A value that is a unit
-  or corpse id becomes a name marker (`Match.say_name`, `logic.
-  SAY_NAME_RE`) which the reply filter (`vtt_commands._filter_unit_lines`)
+  or corpse id becomes a name marker (`Match.say_name`, `logic.SAY_NAME_RE`;
+  `Match.names_unit` says which texts are ids: a unit, a corpse, a body
+  part a corpse holds, a unit this command removed, 1688) which the reply filter (`vtt_commands._filter_unit_lines`)
   prints as the channel's view sees the unit: its disguise's name to a
   view it fools, `say_hidden_unit_name` (`someone`) to a view that can't
   see it. `Match.say`: a line is tagged with `about` (default the
@@ -3628,8 +3636,10 @@ hardcodes**.
   action_tags / action_path / vehicle / rider / slot
   (`expression_extras`), so a gun's reach is `source.range`. Both refusal
   messages and say_format fill `{source.<path>}` through the reader
-  (`source_field`; one the body used up prints as it was at the start) and
-  `{source_zone}` (1665-1666). `run_action` reads the
+  (`source_field`; one the body used up prints as it was at the start) and `{source_zone}` (1665-1666), and `{self.<path>}` /
+  `{target.<path>}` as say_format does (`_format_values`); every
+  action_*_message_format takes the acting unit's placeholders beside its
+  own (`Match.actor_message`, 1683). `run_action` reads the
   checks in order on what the last kept: `_restriction_refusal`, then
   the target_condition (it was skipped once a list had dropped an
   immune unit), then taunt and fear (§7.4, `action.
@@ -3700,7 +3710,8 @@ hardcodes**.
   `prompt_choice`; the harness must pre-supply; answers the body never asks
   for are named in a ⚠️, user call). Per attempt the RNG, output
   buffer and summon budget are reset, so side effects before a choice apply
-  once. `cancel` aborts; `action_choice_limit` (394-395). A top-level
+  once. `cancel` aborts; `action_choice_limit` bounds an action's
+  choices, answers typed up front included (394-395, 1683). A top-level
   action refused (a choice left unanswered, a fail(), an error) puts the
   RNG back where it stood before (`action._restore_rng`, L121), so the
   retry sees the same options and rolls; the needs_choice refusal lists
@@ -4012,7 +4023,8 @@ hardcodes**.
   share it) plus a work counter `formula.QUERY_WORK` charged by the list
   budget (1439); a runtime error is no match,
   counted in one ⚠️, and a comparison whose value names a var the units
-  hold (`hp<max_hp`) ends with a ⚠️ naming `where:` (`_selector_notes`).
+  hold (`hp<max_hp`) ends with a ⚠️ naming `where:` (`_selector_notes`);
+  `var:hp>5` is the comparison `hp>5`.
   A `|` inside a `where:` formula is formula text.
 - **Cell sweeps** (#455, 1366): `!foreach cells:<x1>:<y1>:<x2>:<y2> |
   cells:zone:<name> | cells:tag:<filter> | cells:all | cells:free ; ...`
@@ -4368,7 +4380,7 @@ hardcodes**.
   Helpers `maps_carried_by`, `outer_map_of`, `map_depth`, `maps_inside`;
   formulas `map_carrier(map)`, `inner_maps(eid)` (loopable),
   `outer_map(map)`. Inner maps are ordinary maps otherwise (lists,
-  boards, unseen rules, `map=`); `!map list` says "carried by `x`" only
+  boards, unseen rules, `map=`); `!map list` says "carried by `x`" (or "in the wreck of `x`") only
   when the view can see x. Boarding is composed (an action in, a hatch
   tile out; `!help map attach`). `on_map_vehicle_moved` fires from
   `fire_entity_moved` for the units on every map the moved body carries
@@ -5151,7 +5163,8 @@ and carried maps' handling; L71). Message and log conditionals nest
 - **Transform** (`!ent transform <id> <ref> [stash]`, `transform` /
   `revert`; `!ent replace`, `replace_form`): swaps name, vars, passives,
   clamps and the part subtree; keeps id, position, facing, team, turn slot
-  and the unit's own segment linkage; hp per `transform_hp_mode` (percent
+  (having none included: a unit of no team or no initiative takes neither
+  from the form, 1686) and the unit's own segment linkage; hp per `transform_hp_mode` (percent
   / keep / full); the vars `transform_keep_vars` (default `@atb_charge`:
   an `@<rule>` entry is the var a VAR_NAME_RULES rule names, so it
   follows a rename) and the unit's `__transform_keep_vars` list (which
@@ -5213,7 +5226,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   renderers draw `ground_cells`, the window's only, `_tile_render_items`),
   block, opaque, tags, grants (`_desired_tile_grants`, `_grants_present`)
   and movement hooks (`fire_tile_hook`); `tile_get` / `tile_has` read its
-  data under the cell's own. Turn and round hooks are left out (user call:
+  data under the cell's own, `tile_template_of` names it and
+  `tiles_with_tag` lists its bare cells (1687). Turn and round hooks are left out (user call:
   every cell would fire each turn; known limitation): a template holding
   one is refused as ground (`time_hooks_of`), one added later never fires
   from it. A template rename follows into the ground var; deleting the
@@ -5345,7 +5359,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   then unless the hook removed it or set expires_in above 0, the zone is
   deleted / the tile's data cleared, and `expires_into` (#404) makes a
   zone of that definition on the same cells (the owner carried) or places
-  that tile template. Counting is plain: 1 placed in a round ends at that
+  that tile template; what the expired ones granted ends at once, before
+  the next turn begins (1685). Counting is plain: 1 placed in a round ends at that
   round's end. A tick formula of the shape `expires_in - <n>` (the
   default) is worked out without the formula engine (`_LIFETIME_FAST`);
   any other reads at most the owner limit `lifetime_formula_checks`
@@ -6449,7 +6464,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   position. A rollback (`!dry`, `!batch strict`, a failed action) rewinds
   the history to a mark taken before it (`MatchHistory.mark` / `rewind`):
   autosaves of turns that never happened go, autosaves pruned meanwhile
-  come back (816). `!alias`, `!table` and `!turn set` are undo steps.
+  come back (816). `!alias`, `!table` and `!turn set` are undo steps. An
+  action that was refused leaves its line in the event log and is no step
+  (`_changed_for_undo`), nor does it spend a `once` access override
+  (1684).
   Storage (#197): a manual save and a chain's first autosave hold the
   full state; every other autosave a diff against the autosave before it
   by sequence (`state_diff`: top-level fields whole, units by id, maps by
@@ -8023,6 +8041,9 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   name). Rule `search_result_limit` (50, ceiling 500). `system` /
   `server` need an administrator or `systems`; refused in a team-view
   channel.
+- **Copies:** `!status copy`, `!zone def copy` and `!tile def copy` name
+  the copy's formulas that still name the first one and act on it
+  (`_fi_copy_note`, 1689).
 - **Delete warnings:** `!func`, `!status`, `!table`, `!macro`, `!watch`
   remove, `!tile def remove`, `!zone def remove`, `!template remove`,
   `!prefab remove` and the `!system func|status|zone|tile|table|macro|

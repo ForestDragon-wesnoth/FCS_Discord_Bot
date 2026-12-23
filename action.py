@@ -3097,7 +3097,7 @@ def parse_target(
 # `team=blue` is an action arg).
 SELECTOR_KINDS = frozenset({
     "status", "group", "action", "tag", "map", "size", "near", "chain",
-    "within", "zone", "part_of", "riding", "sees", "where", "find"})
+    "within", "zone", "part_of", "riding", "sees", "where", "find", "var"})
 
 
 def selector_word(token: str) -> bool:
@@ -3533,6 +3533,19 @@ async def _run_action_impl(
         return bool(action.private_choice
                     or getattr(match, "_choice_private", False))
 
+    def _next_choice() -> Tuple[int, List[Any]]:
+        """This prompt's number and the answers given so far, answers typed
+        up front (`answer=`, a menu's pick) held to action_choice_limit as
+        those asked for are."""
+        cur = match._choice_cursor
+        limit = int(match.rules.get("action_choice_limit", 20))
+        if cur >= limit:
+            raise ActionEngineFault(
+                f"action_choice_limit reached ({limit}): the body asked for "
+                f"more choices than the limit (likely an unbounded choose "
+                f"loop).")
+        return cur, match._choice_answers
+
     def _choose(prompt: Any, options: Any) -> Any:
         """choose(prompt, options): present `options` (a list) and return
         the chosen element. Consumes the next pre-supplied answer if any,
@@ -3548,8 +3561,7 @@ async def _run_action_impl(
             raise ActionFail(
                 f"choose('{prompt}', ...): the options list is empty.",
                 reason="usage")
-        cur = match._choice_cursor
-        ans = match._choice_answers
+        cur, ans = _next_choice()
         if cur < len(ans):
             raw = ans[cur]
             match._choice_cursor = cur + 1
@@ -3581,8 +3593,7 @@ async def _run_action_impl(
             raise ActionFail(
                 f"choose_number('{prompt}', {lo_i}, {hi_i}): lo > hi.",
                 reason="usage")
-        cur = match._choice_cursor
-        ans = match._choice_answers
+        cur, ans = _next_choice()
         if cur < len(ans):
             raw = ans[cur]
             match._choice_cursor = cur + 1
@@ -4137,7 +4148,18 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
                     args: Dict[str, Any], body_locals: Dict[str, Any],
                     source: Optional[Callable[[str], Any]] = None,
                     seat: Optional[Dict[str, Any]] = None) -> str:
-    """An action's say_format with its placeholders filled (#215): the
+    """An action's say_format with its placeholders filled (#215)."""
+    value = _format_values(match, actor_id, target, args, body_locals,
+                           source, seat)
+    return _SAY_FIELD_RE.sub(lambda mo: value(mo.group(1)), fmt)
+
+
+def _format_values(match: "Match", actor_id: str, target: Any,
+                   args: Dict[str, Any], body_locals: Dict[str, Any],
+                   source: Optional[Callable[[str], Any]] = None,
+                   seat: Optional[Dict[str, Any]] = None
+                   ) -> Callable[[str], str]:
+    """What each placeholder of an action's own format prints: the
     body's locals, `self` (the actor), `target`, `args.<key>`,
     `source.<path>` (its container, through `source`), a seat action's
     `vehicle` / `rider` / `slot` and a zone action's `source_zone`
@@ -4151,9 +4173,7 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
     hidden_text = str(match.rules.get("private_var_text", "?"))
 
     def is_unit(v: Any) -> bool:
-        return isinstance(v, str) and not isinstance(v, ZoneTarget) \
-            and (v in match.entities
-                                       or match.find_corpse(v) is not None)
+        return not isinstance(v, ZoneTarget) and match.names_unit(v)
 
     def unit_path(eid: str, path: str) -> str:
         if path in ("", "name"):
@@ -4244,7 +4264,7 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
             cur = cur[seg]
         return text_of(cur)
 
-    return _SAY_FIELD_RE.sub(lambda mo: value(mo.group(1)), fmt)
+    return value
 
 
 def _restriction_refusal(action: Action, actor_id: str, target: Any,
@@ -4470,6 +4490,22 @@ def source_fields(match: "Match", action: Action, actor_id: str,
     return out
 
 
+def _refusal_fields(match: "Match", action: Action, actor_id: str,
+                    target: Any, fmt: str) -> Dict[str, Any]:
+    """The values of a refusal's own placeholders beside the acting unit's:
+    {actor}, {action}, {target}, `{source.<path>}`, and, written as in the
+    action's say_format, `{self}`, `{self.<path>}` and `{target.<path>}`
+    (pass 70: `{self.name} is out of ammo` printed no name)."""
+    value = _format_values(match, actor_id, target, {}, {})
+    return {"actor": actor_id, "action": action.name,
+            "target": _log_target_str(target) if target is not None else "",
+            **{key: value(key) for key in _UNIT_FIELD_RE.findall(fmt or "")},
+            **source_fields(match, action, actor_id, fmt)}
+
+
+_UNIT_FIELD_RE = re.compile(r"\{\??(self|(?:self|target)\.[\w.]+)\??\}")
+
+
 def action_condition_ok(action: Action, actor_id: str, match: "Match", *,
                         target: Any = None,
                         args: Optional[Dict[str, Any]] = None,
@@ -4557,21 +4593,19 @@ def action_condition_text(action: Action, actor_id: str, match: "Match",
                           target: Any = None, err: str = "") -> str:
     """The refusal of an action whose precondition isn't met: its own
     `condition_message`, else action_condition_message_format, filled
-    with the actor's placeholders plus {actor}, {action}, {target}."""
+    as _refusal_fields says."""
     from logic import RULES_REGISTRY, formula_text
     fmt = action.condition_message or str(
         match.rules.get("action_condition_message_format") or "") \
         or RULES_REGISTRY["action_condition_message_format"]["default"]
     actor = match.entities.get(actor_id)
-    tgt = _log_target_str(target) if target is not None else ""
     if actor is None:
         text = fmt
     else:
         text = match.render_unit_message(
             fmt, actor_id, actor.name, actor.x, actor.y, actor.vars,
             actor.part_of or "",
-            extra={"actor": actor_id, "action": action.name, "target": tgt,
-                   **source_fields(match, action, actor_id, fmt)})
+            extra=_refusal_fields(match, action, actor_id, target, fmt))
     if err:
         text += f" (its condition formula failed: {formula_text(err)})"
     return text
@@ -4612,15 +4646,13 @@ def target_condition_text(action: Action, actor_id: str, match: "Match",
     a formula that failed is named after either (`failed` words it, else
     "its formula failed: <err>")."""
     from logic import formula_text
-    tgt = _log_target_str(tid) if tid is not None else ""
     fmt = action.target_condition_message
     actor = match.entities.get(actor_id)
     if fmt and actor is not None:
         text = match.render_unit_message(
             fmt, actor_id, actor.name, actor.x, actor.y, actor.vars,
             actor.part_of or "",
-            extra={"actor": actor_id, "action": action.name, "target": tgt,
-                   **source_fields(match, action, actor_id, fmt)}
+            extra=_refusal_fields(match, action, actor_id, tid, fmt)
         ).rstrip().rstrip(".")
     else:
         text = (f"{shown or f'`{tid}`'} doesn't meet `{action.name}`'s "
@@ -4730,8 +4762,7 @@ def _target_tag_lines(action: Action, actor_id: str, tid: str,
                  "target_tags": ", ".join(seen) or "none",
                  "fails": (f"don't match {shown}" if want
                            else f"match {shown}")}
-        text = match._MSG_FMT_RE.sub(
-            lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+        text = match.actor_message(fmt, actor_id, fixed)
         if err:
             text += f" (its `{key}` doesn't parse: {err})"
         out.append(text)
@@ -4747,8 +4778,7 @@ def done_refusal(match: "Match", action: Action,
     fmt = str(match.rules.get("action_done_message_format") or "") \
         or RULES_REGISTRY["action_done_message_format"]["default"]
     fixed = {"actor": actor_id, "action": action.name}
-    return match._MSG_FMT_RE.sub(
-        lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+    return match.actor_message(fmt, actor_id, fixed)
 
 
 def destroyed_actor(match: "Match", action: Action,
@@ -4782,8 +4812,7 @@ def destroyed_refusal(match: "Match", action: Action,
               or "") \
         or RULES_REGISTRY["action_destroyed_part_message_format"]["default"]
     fixed = {"actor": actor_id, "part": part, "action": action.name}
-    return match._MSG_FMT_RE.sub(
-        lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+    return match.actor_message(fmt, actor_id, fixed)
 
 
 def usable_actions(match: "Match", eid: str,
@@ -4845,8 +4874,7 @@ def own_turn_refusal(match: "Match", action: Action,
     fmt = str(match.rules.get("action_own_turn_message_format") or "") \
         or RULES_REGISTRY["action_own_turn_message_format"]["default"]
     fixed = {"actor": actor_id, "action": action.name}
-    return match._MSG_FMT_RE.sub(
-        lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+    return match.actor_message(fmt, actor_id, fixed)
 
 
 def actor_tag_lines(action: Action, actor_id: str,
@@ -4887,8 +4915,7 @@ def actor_tag_lines(action: Action, actor_id: str,
                  "filter": shown, "actor_tags": ", ".join(seen) or "none",
                  "fails": (f"don't match {shown}" if want
                            else f"match {shown}")}
-        text = match._MSG_FMT_RE.sub(
-            lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+        text = match.actor_message(fmt, actor_id, fixed)
         if err:
             text += f" (its `{key}` doesn't parse: {err})"
         out.append(text)
