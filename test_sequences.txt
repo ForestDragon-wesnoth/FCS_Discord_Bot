@@ -65352,3 +65352,380 @@ Expected: `a` halved its own share, and its after half reads that 3, with the
 body's new `kind`. A corpse's vars and cell fill a say_format; cells print as
 everywhere else. The gunner fires the turret in its seat.
 HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1632 — A glued part reads as the body it sits on
+----------------------------------------------------------------------
+A head glued to a 3x3 dragon has no cells of its own: every question about
+where it stands is answered for the dragon.
+!match new r1632 R 12 12
+!match use r1632
+!ent add dragon Dragon 50 4 4 footprint_w=3 footprint_h=3 fog_vision_radius=3
+!part add dragon head Head 10 10
+!ent set_var head fog_vision_radius 3
+!zone new lair
+!zone fill lair 6,6 8,8
+!assert "entity_center('head') == entity_center('dragon') and aoe_origin('head') == aoe_origin('dragon')"
+!assert "in_zone('head', 'lair') and entity_zones('head') == ['lair'] and occupies('head', 6, 6)"
+!assert "len(footprint_cells('head')) == 9 and footprint_width('head') == 3 and footprint_height('head') == 3"
+!assert "cell_behind('head', [1, 5]) == cell_behind('dragon', [1, 5]) and can_see('head', 9, 6)"
+
+A located part keeps its own cell:
+!part locate head 9 9
+!assert "entity_center('head') == [9, 9] and not in_zone('head', 'lair') and footprint_width('head') == 1"
+
+Expected: the glued head is in the lair the dragon's far corner touches; once
+it stands on a cell of its own, it isn't.
+
+
+SCENARIO 1633 — Getting on and off a vehicle leaves and enters the ground
+----------------------------------------------------------------------
+Boarding fires the exit hooks of the cells the rider leaves, dismounting the
+enter and stop hooks of the cells it lands on, as a walk would (move_kind
+`mount` / `dismount`).
+!match new r1633 R 12 12
+!match use r1633
+!ent add horse Horse 20 5 5 footprint_w=2
+!ent set_var horse slots {"back": {"capacity": 2, "region": "all"}, "bag": {"capacity": 2}}
+!ent add ann Ann 9 3 5
+!zone fill camp rect 1 1 4 12
+!batch zone hook camp on_exit "say('camp exit', move_kind)" ; zone hook camp on_enter "say('camp enter', move_kind)"
+!tile hook 3 5 on_exit "say('ground exit', move_kind)"
+!tile hook 4 5 on_enter "entity[self].hp -= 2\nsay('trap', move_kind)"
+!mount ann horse back
+?? ground exit mount
+?? camp exit mount
+!mount dismount ann 4 5
+?? trap dismount
+?? camp enter dismount
+!assert "entity[ann].hp == 7"
+
+A horse's death puts the rider in its bag down the same way, `carried`:
+!mount ann horse bag
+!tile fill 1 1 12 12 kind mud
+!tile hook 4 4 on_enter "say('mud', move_kind)"
+!tile hook 4 6 on_enter "say('mud', move_kind)"
+!ent kill horse
+!assert "not is_mounted('ann')"
+
+A hook that kills the unit as it lands, or moves it before it is aboard:
+!ent add cart Cart 20 8 8 footprint_w=3 footprint_h=2
+!ent set_var cart slots.bed.capacity 2
+!ent add imp Imp 5 8 7
+!mount imp cart bed
+!tile hook 7 7 on_enter "kill(self)"
+!mount dismount imp 7 7
+?? died
+!ent add cat Cat 5 11 11
+!tile hook 11 11 on_exit "move_entity(self, 1, 12)"
+!mount cat cart bed
+?! mounted `cart`
+!assert "not is_mounted('cat') and entity[cat].x == 1"
+
+Expected: the trap costs the rider 2 hp when it gets off onto it. The imp
+dies on the cell it is set down on. The cat's exit hook takes it away, so it
+never boards.
+
+
+SCENARIO 1634 — A seat that goes puts its rider down
+----------------------------------------------------------------------
+!match new r1634 R 12 12
+!match use r1634
+!ent add horse Horse 20 8 2 footprint_w=2
+!ent set_var horse slots {"back": {"capacity": 2, "region": "all"}}
+!batch ent add r1 R1 5 11 11 ; ent add r2 R2 5 12 11
+!batch mount r1 horse back ; mount r2 horse back
+!ent unset_var horse slots.back
+?? `r1`'s seat `back` on `horse` is gone
+?? `r2`'s seat `back` on `horse` is gone
+!assert "not is_mounted('r1') and not is_mounted('r2') and len(entities_at(entity[r1].x, entity[r1].y)) == 1"
+
+A write that keeps the seat keeps the rider; a formula's write counts too:
+!ent set_var horse slots {"a": {"capacity": 1}, "b": {"capacity": 1}}
+!mount r1 horse a
+!ent set_var horse slots.a.capacity 3
+!assert "mount_of('r1') == 'horse'"
+!eval "entity['horse'].slots = {'b': {'capacity': 1}}"
+?? seat `a` on `horse` is gone
+!assert "not is_mounted('r1')"
+
+Expected: each rider of a deleted seat stands on a free cell beside the
+horse; a seat that only changes keeps its rider.
+
+
+SCENARIO 1635 — status_apply() answers whether the status landed
+----------------------------------------------------------------------
+!match new r1635 R 9 9
+!match use r1635
+!ent add hero Hero 30 2 2 status_immune=burn
+!ent add orc Orc 30 4 4
+!status def burn
+!status def frost
+!status blockedby frost burn
+!assert "status_level('hero', 'burn') == 0"
+!eval "[status_apply('hero', 'burn', 2), status_apply('orc', 'burn', 2), status_apply('orc', 'frost')]"
+?? [False, True, False]
+!eval "[status_force('hero', 'burn', 2), status_force('orc', 'frost')]"
+?? [True, False]
+
+An action that only pays off when its status lands:
+!ent set_var orc actions.ignite {"target": "entity", "body": "if status_apply(target, 'burn', 1):\n    say('it burns')\nelse:\n    fail('it does not burn')"}
+!ent unset_var hero status_immune
+!ent status hero remove burn
+!action orc ignite hero
+?? it burns
+!ent set_var hero status_immune burn
+!action orc ignite hero
+?? it does not burn
+
+Expected: False for the immune hero and for the frost the burn blocks, True
+where the status landed (force passes the immunity, not blocked_by).
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1636 — A blast that misses, a function and an action that multiply
+----------------------------------------------------------------------
+damage_spread with an origin and a radius that reach neither the body nor a
+part deals nothing.
+!match new r1636 R 12 12
+!match use r1636
+!ent add dragon Dragon 50 4 4 footprint_w=3 footprint_h=3
+!part add dragon wing Wing 10 10
+!part locate wing 8 4
+!ent damage dragon 10 spread origin=1,12 radius=2
+?? reaches no part of `dragon`
+!assert "entity[dragon].hp == 50 and entity[wing].hp == 10"
+!eval "damage_spread('dragon', 10, origin_x=9, origin_y=4, radius=1)"
+!assert "entity[dragon].hp == 50 and entity[wing].hp < 10"
+
+A function calling itself twice runs 2^n times: its calls count toward
+formula_loop_limit, so it stops there.
+!func def f n "if n <= 0:\n  1\nelse:\n  f(n-1) + f(n-1)"
+!eval f(10)
+?? 1024
+!eval f(30)
+?? formula_loop_limit
+
+One action starts at most action_chain_limit others, whatever its depth:
+!system set default action_chain_limit 50
+!ent set_var dragon n 0
+!ent set_var dragon actions.echo.target none
+!ent set_var dragon actions.echo.body "entity[self].n += 1\nif get(args, 'd', 0) < 6:\n  for i in range(3):\n    use_action(self, 'echo', None, {'d': get(args, 'd', 0) + 1})"
+!action dragon echo
+?? action_chain_limit
+!assert "entity[dragon].n == 0"
+
+Expected: the wing alone takes the blast that reaches it. f(30) is refused,
+and so is the echo, with nothing left of it.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1637 — A destroyed body part doesn't act
+----------------------------------------------------------------------
+!match new r1637 R 12 12
+!match use r1637
+!ent add dragon Dragon 40 2 2 team=red
+!ent add hero Hero 60 5 5 team=blue
+!part add dragon tail Tail 10 10
+!part add dragon rack Rack 5 5
+!ent set_var tail actions.slap {"target": "entity", "tags": "attack", "body": "deal_damage(target, 3)"}
+!ent set_var dragon actions.sweep {"target": "entity", "body": "use_action('tail', 'slap', target)"}
+!ent damage tail 50
+!action tail slap hero
+?? `tail` is destroyed and can't use `slap`
+!action dragon sweep hero
+?? `tail` is destroyed
+!action list tail
+?? 🚫 destroyed
+!assert "entity[hero].hp == 60 and usable_actions('tail') == []"
+
+Its own `__acts_when_destroyed` lets it; so does the rule destroyed_parts_act:
+!ent set_var tail __acts_when_destroyed true
+!action tail slap hero
+!assert "entity[hero].hp == 57"
+!ent unset_var tail __acts_when_destroyed
+
+What its destruction sets off still acts, as an ammo rack cooking off does:
+!ent set_var rack actions.cook_off {"target": "none", "body": "deal_damage(parent, 9)"}
+!passive add rack boom on_death "use_action(self, 'cook_off')"
+!ent damage rack 5
+!assert "entity[dragon].hp < 40"
+!action rack cook_off
+?? `rack` is destroyed
+
+A reaction that destroys the part cancels its action:
+!ent hp tail +10
+!ent set_var hero actions.parry {"reacts_to": "attack", "before": "deal_damage(actor, 99)"}
+!action tail slap hero
+!react hero parry
+?? is cancelled: `tail` was destroyed
+!assert "entity[hero].hp == 57"
+
+A seat on a destroyed part gives its rider no actions:
+!ent add tank Tank 80 8 8
+!part add tank turret Turret 10 10
+!ent set_var turret slots.gunner {"capacity": 1, "actions": {"fire": {"target": "none", "body": "say('bang')"}}}
+!system set default mount_on_vehicle_death keep
+!ent add gunner Gunner 9 9 9
+!mount gunner turret gunner
+!action gunner fire
+?? bang
+!ent damage turret 10
+!action gunner fire
+?? `turret` is destroyed
+
+Expected: the tail at 0 hp slaps nobody, typed or through the dragon's sweep.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1638 — A JSON value is stored as data
+----------------------------------------------------------------------
+!match new r1638 R 9 9
+!match use r1638
+!ent add horse Horse 20 4 4 bag='{"gold": 5, "gems": [1, 2]}'
+!ent set_var horse slots {"back": {"capacity": 2, "region": "all"}}
+!ent add imp Imp 5 6 6
+!mount imp horse back
+!assert "mount_of('imp') == 'horse' and entity[horse].bag.gems == [1, 2]"
+!ent set_vars horse a='{"b": {"c": 1}}' d=[3, 4]
+!assert "entity[horse].a.b.c == 1 and entity[horse].d == [3, 4]"
+!team set red loot {"gold": 3}
+!match var set board [[1, 2], [3, 4]]
+!tile set 1 1 chest {"gold": 3}
+!zone fill den rect 7 7 8 8
+!zone set den loot {"gold": 4}
+!assert "team_get('red', 'loot.gold') + tile_get(1, 1, 'chest.gold') + zone_get('den', 'loot.gold') == 10"
+!assert "get(get(match_var_get('board'), 1), 0) == 3"
+
+A formula keeps its text, a word that only looks like JSON is named:
+!ent set_var horse actions.kick.affects "[target]"
+!assert "is_text(entity[horse].actions.kick.affects)"
+!ent set_var horse note "{'back': 2}"
+?? isn't valid JSON
+!assert "is_text(entity[horse].note)"
+
+Vitals, reserved names and references are refused as before:
+!ent set_var horse hp [1]
+?? must be a finite number
+!ent set_var horse bag '{"__template": "zzz"}'
+?? names a partial template
+
+Expected: dicts and lists, with or without quotes around the JSON.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1639 — Formulas in code marks
+----------------------------------------------------------------------
+A ``` block is one argument, its quotes and line breaks as typed; backticks
+around a whole formula are dropped.
+!match new r1639 R 9 9
+!match use r1639
+!ent add hero Hero 40 5 5 5
+!passive add hero low on_turn_start ```py\nif entity[self].hp < 50:\n    say('low "hp"')\n``` priority=3
+!turn next
+?? low "hp"
+!passive info hero low
+?? Priority: 3
+!eval `upper('a b')`
+?? 'A B'
+!eval ```entity[hero].hp + len('a b')```
+?? 43
+!ent set_var hero actions.hit.body `deal_damage(self, len('ab'))`
+!action hero hit
+!assert "entity[hero].hp == 38"
+!func def add2 a,b `a + b + 2`
+!eval add2(1, 2)
+?? 5
+!match var set j ```json\n{"a": [1, 2]}\n```
+!assert "len(get(match_var_get('j'), 'a')) == 2"
+
+A `;` inside one cuts no batch, and a rename reads what is stored:
+!batch eval `len('x ; y')` ; eval `1 + 1`
+?? = `5`
+?? = `2`
+!macro set m ```\nent hp hero 7\neval add2(0, 0)\n```
+!macro run m
+!assert "entity[hero].hp == 7"
+!watch add w `entity[hero].hp < add2(1, 2)` `say('hurt')`
+!func rename add2 plus2
+!ent hp hero 4
+?? hurt
+
+A text keeps its backticks:
+!say `hero` waits
+?? `hero` waits
+
+Expected: every formula runs as if typed in quotes.
+
+
+SCENARIO 1640 — Cells typed the way the bot prints them
+----------------------------------------------------------------------
+!match new r1640 R 12 12
+!match use r1640
+!ent add hero Hero 40 (5,5)
+!ent tp hero (6, 6)
+!assert "entity[hero].x == 6 and entity[hero].y == 6"
+!ent tp hero 6,5
+!ent face hero toward 3,5
+!assert "facing_of('hero') == 'left'"
+!dist hero (9,9)
+?? **4**
+!dist 1,1 (4,5) euclidean
+?? **5**
+!tile set 3,4 kind mud
+!tile fill 1,1 2,2 kind mud
+!tile fill burst (8,8) 1 kind mud
+!assert "tile_get(3, 4, 'kind') == 'mud' and tile_get(2, 2, 'kind') == 'mud' and tile_get(9, 9, 'kind') == 'mud'"
+!zone new z
+!zone add z 3,4
+!zone fill z rect (7,7) (8,8)
+!zone move z 1,0
+!assert "zone_size('z') == 5 and cell_in_zone(4, 4, 'z')"
+!map cell (4,4)
+?? Cell (4, 4)
+!map preview line 1,1 5,5
+?? 5 cell(s)
+
+An action's location targets too:
+!ent set_var hero actions.dash {"target": "location", "body": "move_entity(self, target)"}
+!action hero dash (4,3)
+!assert "entity[hero].x == 4 and entity[hero].y == 3"
+!ent set_var hero actions.mark {"target": "location_list", "body": "say(len(target), args.at)"}
+!action hero mark 1,1 (2,2) 3 3 (4, 4) at=5,5
+?? 4 5,5
+
+A name or a value of that shape stays one:
+!ent rename hero 3,4
+!ent set_var hero note 3,4
+!assert "entity[hero].name == '3,4' and entity[hero].note == '3,4'"
+!ent tp hero 5.5,3
+?? is missing arguments
+
+Expected: `(3,4)`, `(3, 4)` and `3,4` read as `3 4` where a command takes a cell.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1641 — Refused commands that had changed something
+----------------------------------------------------------------------
+Found by run_commands.py.
+!match new r1641 R 9 9
+!match use r1641
+!zone def new fire
+!zone place fire 3 3 owner=nobody
+?? not found
+!assert "not zone_exists('fire')"
+
+A refused spawn left the id's earlier holder without its record:
+!ent add wolf Wolf 9 2 2 5
+!turn next
+!zone place fire 4 4 owner=wolf
+!ent focus wolf
+!ent remove wolf
+!ent add wolf Wolf 9 2 99
+?? outside
+!undo command 1
+!assert "entity[wolf].hp == 9 and zone_owner('fire') == 'wolf'"
+
+Expected: no zone after the first refusal; the undo gives the wolf back with
+its zone.
+HARNESS-ALLOWS-ERRORS

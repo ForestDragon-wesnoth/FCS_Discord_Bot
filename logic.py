@@ -15520,16 +15520,6 @@ class Entity:
                 f"Entity id '{self.id}' already exists in this match "
                 f"(as a living unit or a corpse)."
             )
-        # A new unit under an id counts its own turns from 0 (#539).
-        if not REVIVING.get():
-            match.own_turn_counts.pop(self.id, None)
-            # Zones still naming the id's earlier holder as owner forget it
-            # (#358): no unit or corpse holds the id, so the link is stale.
-            match._forget_stale_owner(self.id)
-            # ... and has used nothing yet (L66: the action and reaction
-            # logs are keyed by id), and isn't anyone's `me` (L72).
-            match.forget_unit_history(self.id)
-
         # Fill missing vars from the system's default_entity_vars BEFORE
         # validating placement and vital vars — a default may legitimately
         # supply the required hp var OR the footprint size, so the
@@ -15642,6 +15632,16 @@ class Entity:
         if initiative is not None:
             self.initiative = initiative
 
+        # A new unit under an id counts its own turns from 0 (#539).
+        # (Here, past every check: a spawn refused above changes nothing.)
+        if not REVIVING.get():
+            match.own_turn_counts.pop(self.id, None)
+            # Zones still naming the id's earlier holder as owner forget it
+            # (#358): no unit or corpse holds the id, so the link is stale.
+            match._forget_stale_owner(self.id)
+            # ... and has used nothing yet (L66: the action and reaction
+            # logs are keyed by id), and isn't anyone's `me` (L72).
+            match.forget_unit_history(self.id)
         match.entities[self.id] = self
         # Its arrival hooks (#557) wait for the end of the spawn (this
         # method holds them) or of the body being built; a zone appearing

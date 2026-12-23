@@ -7660,6 +7660,12 @@ class FormulaEngine:
         ns["self"]    = ctx.target
         ns["this"]    = ctx.this
         ns["current"] = ctx.this
+        # The body `self` is a part of (None when it is no part): a bare
+        # `parent` named nothing, though entity[parent] read it.
+        holder = (self._match.entities.get(ctx.target)
+                  if self._match is not None and ctx.target else None)
+        ns["parent"] = (holder.part_of or None) if holder is not None \
+            else None
         if ctx.this is None and _team_side_acts(self._match):
             # L104: under team turns a bare `this` / `current` refuses as
             # `entity[this]` does (it read None, a silent fallback).

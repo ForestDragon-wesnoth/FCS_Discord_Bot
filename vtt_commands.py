@@ -33782,6 +33782,8 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         zname = opts.get("name")
         owner = _resolve_eid(m, opts["owner"]) if opts.get("owner") \
             else None
+        if owner is not None and owner not in m.entities:
+            raise NotFound(f"Entity '{owner}' not found.")
         x, y = _parse_xy(args, 2)
         zmp = _one_map(ctx, m, mapspec, strict=True)
         if not zmp.in_bounds(x, y):
