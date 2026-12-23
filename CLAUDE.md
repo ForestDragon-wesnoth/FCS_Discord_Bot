@@ -832,7 +832,9 @@ plus `data/bot_settings.json` (owner limits + rule ceilings), `data/errors.json`
   deleted. Each file is atomic (temp + rename); no journal (user-accepted:
   a crash can leave two files of one command a command apart). New files
   are written before old ones are deleted (`_apply_plan`), systems.json
-  first, workspace.json after the matches, the history indexes last, so a
+  first (a system that leaves, by a rename or an undone one, stays in it
+  until the match files that named it are written:
+  `_with_leaving_systems`), workspace.json after the matches, the history indexes last, so a
   stop between leaves extra files, never a match without its system (which
   locks the server), a channel showing a match that isn't there, or an index
   naming missing snapshots. A snapshot whose file is missing or
@@ -998,7 +1000,9 @@ plus `data/bot_settings.json` (owner limits + rule ceilings), `data/errors.json`
 - **`!server wipe matches|all`** (admin; refused inside batch / macro / alias
   / action / `!again`: `_SERVER_TYPED_ONLY`): prints a phrase, accepted from the
   same admin in the same channel within 2 minutes (case / spaces ignored);
-  `Storage.move_to_trash`; channels then point at no match and Discord boards
+  `Storage.move_to_trash` (a move the disk refuses puts back what was moved:
+  nothing wiped, and an undo refused partway leaves the data in the trash;
+  an undo moves systems.json back first); channels then point at no match and Discord boards
   are retired (`retire_server_boards`). `!server wipe undo` restores the
   newest trash entry within 24 h, refused while anything made since exists
   (`_wipe_blockers` lists it, prefabs and any change of `default` included)
@@ -1212,7 +1216,11 @@ fails with a map's name among its plain arguments says where a map
 goes (877). `get(container, key)`
 reads a list index / dict key / dotted path (subscripts are banned). Stored
 values are deep copies with string dict keys (`_own_value`), and only JSON
-values (numbers, text, bools, None, lists, dicts) can be stored.
+values (numbers, text, bools, None, lists, dicts) can be stored. A float
+within 1e-9 of a whole number counts as that number wherever the engine
+rounds (`logic.near_whole`: vitals, sizes, `whole_number`, damage rounding,
+`floor` / `ceil` / `int`): 100 * 0.57 is 56.99999999999999 to Python, and
+57% of 100 took 56 hp (1630).
 
 **Resource bounds.** `_ArithGuardTransformer` rewrites `** * + %` into bounded
 helpers before every compile (huge ints, huge strings / lists refused;
@@ -1586,6 +1594,17 @@ descriptions (pass numbers point at `docs/audit_history.md`):
   scenario, the server's usage counter equals its folder's bytes on disk.
 - **A docstring is a claim** (65): each formula function's documented
   example and wording typed as an expression with the value it promises.
+- **Predicate against act** (65): after each command of every scenario, each
+  question a formula answers (`fits_at`, `cell_blocked`, `can_mount`,
+  `status_apply_block_reason`, `damage_forecast`, `has_los`, ...) compared
+  with doing the thing on a copy (43,000 pairs).
+- **Replies against the board** (65): every "`x` at (3,4)" and "hp 7/10" a
+  reply prints compared with the match after the command.
+- **Old build against new** (65): main's build and the branch run every
+  scenario main has under fixed seeds, comparing state and reply after each
+  command and reading every group of differences; and the data folders
+  main's build saved loaded and their journals replayed in the new one. Each
+  difference is a fix meant or a bug.
 - **What a rollback leaves behind** (65): each command under `!dry` and in a
   strict batch that fails, comparing the data folder, the manager's
   attributes and the matches' runtime fields before and after.
@@ -1791,7 +1810,8 @@ hardcodes**.
   Engine vars (VAR_NAME_RULES' names) and x / y / name / map take none.
   `Match.schema_checked` holds a write to it per the rule
   `var_schema_mode` (refuse default / warn / off): `Entity.write_var`
-  (after the store checks), `Entity.spawn` (not a revive: a schema added
+  (after the store checks and the clamps, so a clamp can bring a value
+  within the schema; 1630), `Entity.spawn` (not a revive: a schema added
   since changes nothing), `apply_statblock` (transform),
   `corpse_var_set`, and `_library_schema_check` for template / prefab
   saves and imports (the channel's system; a `unit` schema takes any text
@@ -2354,8 +2374,9 @@ hardcodes**.
   locals (`eval_program(locals_out=)`), `{self}` / `{target}` (lists
   joined with commas, a location as its cell), `{<unit>.name}` /
   `.<var path>` (through the command's VAR_READER; a disguise's decoys
-  aren't read, only the name is per view) and `{args.<key>}`; unknown
-  placeholders print nothing. The rule `hook_output_lines` (all /
+  aren't read, only the name is per view; a corpse's vars through its
+  reader; `.x` / `.y` / `.map` of a unit, corpse or cell) and
+  `{args.<key>}`; cells print `(x,y)`, unknown placeholders nothing (1631). The rule `hook_output_lines` (all /
   with_result / none; `logic.hook_output`) decides which `⚙️ ... fired`
   lines passives, status definition hooks and tile / zone hooks print (a
   tile or zone hook now shows `→ value` too); errors always show, under
@@ -3661,8 +3682,9 @@ hardcodes**.
   (two refused, naming them). `!zone action <name> list | remove | reach |
   tags | <action> <field> <value>` (`_zone_action_edit`), `!zone def
   action`, `!system zone action`. Reactions held by zones aren't offered.
-- **Rider actions:** a rider gets its slot's actions plus the vehicle's
-  actions whose `allowed_slots` list its slot; `mount_action_actor` decides
+- **Rider actions:** a rider gets its slot's actions, those of containers
+  inside the slot (`slots.gunner.turret.actions.fire`, 1631), plus the
+  vehicle's actions whose `allowed_slots` list its slot; `mount_action_actor` decides
   who is `source`; `vehicle` / `rider` / `slot` are always bound.
 - **Status actions** (#412, 1301-1302): `discover_actions` adds each
   held status's `actions` (`status_field`, level entries included) with
@@ -3954,6 +3976,9 @@ hardcodes**.
 - **`!assert [--as eid] "<expr>" [msg]`**: read-only; a failure raises
   `AssertionStop`, and batch / run / foreach / macro stop on the `ASSERT_STOP`
   sentinel; in an action, `cmd('assert ...')` fails the action (601-603).
+  A formula with spaces typed without quotes is refused (`_FORMULA_GLUE`:
+  only its first word was checked, the rest read as the message, so it
+  passed).
   A false assert names the part that was false and the values it read
   (`_assert_detail`, #426, 1334).
 - **`!dry <command ...>`** (hosts only) runs a command, shows its replies and
@@ -4563,7 +4588,8 @@ hardcodes**.
   `fits_at(eid, x, y, mode='tp')` (`Match.body_fits_at`: the footprint on
   the map, free and not blocking `mode`; on another map the located parts
   at their offsets too, as `move_to_map` carries them; a same-map move
-  leaves them standing; #540) (1181, 1184-1185).
+  leaves them standing, so the unit's own located parts are in the way
+  there, as for a teleport, 1631; #540) (1181, 1184-1185).
   Cones (L114, #639, user calls, 1447, 1453): the cone's source body
   (`Match.cone_source(mp, x, y, caster)`: the occupant of the origin
   cell, or `caster=` / `from=<eid>`, its body root and parts on the map,
@@ -7331,7 +7357,11 @@ lists what isn't built; 1093-1122).
   and the body only. In a reaction's formulas `actor`, `target`, `args`,
   `action_name`, `action_tags` are the incoming action's; its own are
   `reaction_target` / `reaction_args` (`_ACTION_BINDING_NAMES`).
-  `incoming_of(eid)` and `redirect(old, new)` are action builtins;
+  `incoming_of(eid)` and `redirect(old, new)` are action builtins. A
+  redirect onto a unit already affected lists it once and merges the two
+  copies (`_merged_copy`: what a before half changed on either stays), and
+  one onto a unit another redirect took out puts it back among the targets
+  unless it avoided the action (1629).
   `incoming_of(x).k` is an attribute chain the transformer passes
   through; `affected` is loopable in action mode.
 - **Actions a formula starts** (`formula.use_action` ->
@@ -7364,11 +7394,15 @@ lists what isn't built; 1093-1122).
   stay as they are, Y6). An exchange whose actor leaves for good
   (`Entity.remove`, a transfer) is marked `actor_gone`: it doesn't
   resolve, and the window names "a departed unit" (H2: a unit added
-  under the id answered with its own action).
+  under the id answered with its own action). A queued action whose unit,
+  action or every target is gone when its turn comes opens no window
+  (`_overtaken`: nobody can answer for an attack on a dead unit, 1629).
 - **Windows:** `open_window` fixes the units (candidates in turn order,
   `__reaction_mode` / `reaction_mode` ask / auto / never; auto picks at
   once: a reaction with no target of its own, or one taking one unit,
-  which gets the incoming action's actor, user call). A unit the acting
+  which gets the incoming action's actor, user call; the conditions are
+  read again after each auto pick, so a limit on `reactions_picked` holds
+  for them too). A unit the acting
   unit's body team can't see (`entity_visible_to`; `_unseen_by_side`) is
   offered per `__reactions_while_hidden` / `reactions_while_hidden`
   (`hidden_mode`; user call, L54, 1219): all (default), affected (only
@@ -7433,7 +7467,9 @@ lists what isn't built; 1093-1122).
   (`_cancelled`: `cancelled_action_cost`, on_action_failed reason
   `cancelled`; also when every unit target the action named dropped
   out, `cancel_reason`, user call, L54, 1108, 1218) or the body (`_body_phase`: one affected unit's copy as
-  preset locals, else `""`; body locals merged into every copy;
+  preset locals, else `""`; the locals the body changed go into every
+  copy, all of them into `""`, so an after half reads what its own before
+  half set, 1631;
   `fail(refund)` rolls back to the state at resolution start in this
   drive, `_Env.start`, and marks every pick refunded; after a pause it
   can't, and says so). After window for after-only reactions of units
@@ -7497,7 +7533,10 @@ in full: 1123-1139).
   `*_component_floor` (number or `none`), rounded once by `*_rounding`
   (`pool_totals`); a pool the unit lacks is dropped; each pool written
   once through write_var with the unit's death check deferred
-  (`_death_check_deferred_ids`) to one check after the last; an
+  (`_death_check_deferred_ids`) to one check after the last; a packet on
+  several pools asks each write first (`Match.check_pool_write`), so one a
+  var schema refuses does nothing at all (it left the unit standing at
+  0 hp, 1630); an
   indestructible unit's hp var isn't written. Records: `Match.
   damage_records[eid]` (`damage_taken` / `damage_dealt` / `healing_received`
   / `healing_given`, `packet_record`), saved, undo state, dropped in

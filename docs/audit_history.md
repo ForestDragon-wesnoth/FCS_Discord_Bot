@@ -3345,7 +3345,29 @@ Fixed:
   - **Friction** (1623, 1626): `!turn roll` with an empty order, `13.0` from
     apply_mods() in a dice text, non-breaking spaces and long dashes from a
     phone, `!Match New`, wrong-argument errors that didn't show the call form.
+  - **Reactions** (1629, 1631): two redirects that met ended the attack as
+    cancelled; a redirect onto a unit already in the area hit it twice at full
+    strength; an attack queued on a unit dead by its turn opened a window
+    nobody could answer; an after half read the whole attack where its own
+    before half had changed the unit's share.
+  - **Rounding** (1630): `100 * 0.57` took 56 hp.
+  - **Pools a schema refuses** (1630): the hp was written, the second pool
+    refused, and the unit stood at 0 hp. Clamps now run before the schema.
+  - **A stop during a system rename** (run_disk.py 775 --seed 652): or during
+    its undo left a match naming a system the file no longer held, and the
+    server locked at the next start.
+  - **A wipe the disk refuses partway** (run_disk.py, 1616): the matches were
+    in the trash while the bot went on as if they were in place, their undo
+    history unreadable.
+  - **Smaller** (1631): `!assert` without quotes checked only its first word
+    and passed; say_format on a corpse or a cell; actions of a container
+    inside a seat; `fits_at` with the unit's own part on the cell.
 
-Checked clean: run_discord.py on 543 scenarios, run_disk.py on 818, 172,000
+Checked clean: run_discord.py on 1,005 scenarios, run_disk.py on 1,417, 172,000
 random commands over several matches, 38,900 with time jumps, 2,200 commands
-under `!dry` and as many in failing strict batches.
+under `!dry` and as many in failing strict batches; 43,000 answers of
+predicates against the act itself (one mismatch, `fits_at`); 4,000 positions
+and 230 hp values named in replies against the board; main's 1545 scenarios on
+main's build and this one, state and reply after each command (every
+difference a fix); the data folders main's build saved, loaded and replayed
+here.

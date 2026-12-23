@@ -223,6 +223,24 @@ def _remove_path(path: str) -> bool:
     return True
 
 
+def _move_if_there(src: str, dest: str, moved: List[Tuple[str, str]]) -> None:
+    """Move a file or folder that exists, noting it in `moved`."""
+    if os.path.exists(src):
+        shutil.move(src, dest)
+        moved.append((src, dest))
+
+
+def _move_back(moved: List[Tuple[str, str]]) -> bool:
+    """Put back what _move_if_there moved; False when the disk refused one."""
+    ok = True
+    for src, dest in reversed(moved):
+        try:
+            shutil.move(dest, src)
+        except OSError:
+            ok = False
+    return ok
+
+
 def fmt_bytes(n: float) -> str:
     if n >= MB:
         return f"{n / MB:.1f} MB"
@@ -1837,7 +1855,8 @@ class Storage:
         return msgs
 
     def _apply_plan(self, key: str, plan: Dict[str, Optional[str]]) -> None:
-        """Write the new files (systems.json first; after the matches
+        """Write the new files (systems.json first, holding the systems that
+        leave until the matches are written; after the matches
         workspace.json, then the history indexes), then delete the old: a
         stop in between leaves extra files, never a match whose system isn't
         there yet (which would lock the server), a channel showing a match
@@ -1853,6 +1872,17 @@ class Storage:
             3 if os.path.basename(pt[0]) == "index.json"
             else rank.get(pt[0], 1)))
         self._unsure.setdefault(key, set()).update(p for p, _t in writes)
+        # A system that goes (renamed, or an undone rename) stays in the file
+        # until the matches that named it on disk are written: a stop in
+        # between left a match naming a system that isn't there.
+        syspath = os.path.join(sdir, "systems.json")
+        both = self._with_leaving_systems(key, plan.get(syspath))
+        if both is not None:
+            _write_text(syspath, both)
+            i = next((i for i, (p, _t) in enumerate(writes)
+                      if rank.get(p, 1) > 1
+                      or os.path.basename(p) == "index.json"), len(writes))
+            writes = writes[1:i] + writes[:1] + writes[i:]
         for path, text in writes:
             _write_text(path, text)
         self._unsure.pop(key, None)
@@ -1862,6 +1892,17 @@ class Storage:
             print(f"⚠️ [{key}] the disk refused to delete {len(left)} old "
                   f"file(s); trying again with the next save.")
             self._undeleted.setdefault(key, set()).update(left)
+
+    def _with_leaving_systems(self, key: str,
+                              text: Optional[str]) -> Optional[str]:
+        """`text`, the systems.json about to be written, with the systems it
+        drops from the file on disk; None when it drops none."""
+        old = (self._written.get(key) or {}).get("systems")
+        if text is None or old is None:
+            return None
+        new, was = json.loads(text), json.loads(old)
+        leaving = {n: d for n, d in was.items() if n not in new}
+        return json.dumps({**new, **leaving}) if leaving else None
 
     def _sweep_temp(self, key: str) -> None:
         """Delete the temp files a stop in the middle of a write left in
@@ -2347,18 +2388,26 @@ class Storage:
         if name:
             self._write_label(os.path.join(self._trash_root(), key), key,
                               str(name), TRASH_DIR)
-        moved = ["matches"] + (["systems.json", "saves", "templates",
+        ws = os.path.join(sdir, "workspace.json")
+        names = ["matches"] + (["systems.json", "saves", "templates",
                                 "prefabs"]
                                if scope == "all" else [])
-        for name in moved:
-            src = os.path.join(sdir, name)
-            if os.path.exists(src):
-                shutil.move(src, os.path.join(entry, name))
-        ws = os.path.join(sdir, "workspace.json")
-        if os.path.exists(ws):
-            shutil.copy2(ws, os.path.join(entry, "workspace.json"))
-            if scope == "all":
+        moved: List[Tuple[str, str]] = []
+        try:
+            if os.path.exists(ws):
+                shutil.copy2(ws, os.path.join(entry, "workspace.json"))
+            for name in names:
+                _move_if_there(os.path.join(sdir, name),
+                               os.path.join(entry, name), moved)
+            if scope == "all" and os.path.exists(ws):
                 os.remove(ws)
+        except OSError as e:
+            if not _move_back(moved):
+                self.forget(key)        # written anew by the next save
+            else:
+                _remove_path(entry)
+            raise VTTError(f"The disk refused ({e.strerror or e}): nothing "
+                           f"was wiped.")
         self._usage[key] = _dir_size(sdir) if os.path.isdir(sdir) else 0
         self._usage[TRASH_DIR] = _dir_size(self._trash_root())
         self.forget(key)
@@ -2382,14 +2431,32 @@ class Storage:
         key = mgr.guild_key
         sdir = self.server_dir(key)
         os.makedirs(sdir, exist_ok=True)
-        for name in ("matches", "systems.json", "saves", "templates",
-                     "prefabs"):
-            src = os.path.join(entry, name)
-            if not os.path.exists(src):
-                continue
-            dest = os.path.join(sdir, name)
-            _remove_path(dest)
-            shutil.move(src, dest)
+        # The systems come first: a stop between would leave matches without
+        # theirs, which locks the server.
+        moved: List[Tuple[str, str]] = []
+        try:
+            for name in ("systems.json", "matches", "saves", "templates",
+                         "prefabs"):
+                src, dest = os.path.join(entry, name), os.path.join(sdir, name)
+                if os.path.exists(src) and not _remove_path(dest):
+                    raise OSError(f"{name} is in the way")
+                _move_if_there(src, dest, moved)
+            self._restore_workspace_file(mgr, entry, scope)
+        except OSError as e:
+            _move_back(moved)
+            self.forget(key)            # written anew by the next save
+            raise VTTError(f"The disk refused ({e.strerror or e}): the wipe "
+                           f"wasn't undone. Its data is still in the trash.")
+        _remove_path(entry)
+        self.forget(key)
+        self.load_server(mgr)
+        self._usage[key] = _dir_size(sdir)
+        self._usage[TRASH_DIR] = _dir_size(self._trash_root())
+
+    def _restore_workspace_file(self, mgr: MatchManager, entry: str,
+                                scope: str) -> None:
+        """The workspace.json part of restore_from_trash."""
+        sdir = self.server_dir(mgr.guild_key)
         ws_src = os.path.join(entry, "workspace.json")
         ws_dest = os.path.join(sdir, "workspace.json")
         if os.path.exists(ws_src):
@@ -2401,7 +2468,7 @@ class Storage:
                     old["role_perms"] = {c: list(ids) for c, ids in
                                          sorted(mgr.role_perms.items())}
                     _write_text(ws_dest, json.dumps(old, sort_keys=True))
-                except (OSError, ValueError, AttributeError):
+                except (ValueError, AttributeError):
                     shutil.copy2(ws_src, ws_dest)
             else:
                 # A matches-only wipe kept the defaults; restore the channel
@@ -2411,13 +2478,8 @@ class Storage:
                     cur = self._read_json(ws_dest)
                     cur["active_by_channel"] = old.get("active_by_channel") or {}
                     _write_text(ws_dest, json.dumps(cur, sort_keys=True))
-                except (OSError, ValueError):
+                except ValueError:
                     pass
-        _remove_path(entry)
-        self.forget(key)
-        self.load_server(mgr)
-        self._usage[key] = _dir_size(sdir)
-        self._usage[TRASH_DIR] = _dir_size(self._trash_root())
 
 
 DATA_DIR_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")

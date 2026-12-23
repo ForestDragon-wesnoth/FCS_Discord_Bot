@@ -8795,12 +8795,12 @@ async def server_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                            f"`!server wipe confirm {pend['phrase']}`")
         mgr._wipe_pending = None
         scope = pend["scope"]
-        retire = getattr(ctx, "retire_server_boards", None)
-        if retire is not None:
-            await retire(mgr)
         n = len(mgr.matches)
         if st is not None:
             st.move_to_trash(mgr, scope)
+        retire = getattr(ctx, "retire_server_boards", None)
+        if retire is not None:
+            await retire(mgr)
         mgr.matches = {}
         mgr.active_by_channel = {}
         if scope == "all":

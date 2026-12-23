@@ -367,9 +367,12 @@ class Play:
                 if f.endswith(".tmp"):
                     self.report(f"a start leaves the half-written "
                                 f"{os.path.relpath(base, self.root)}/{f}")
-        # Clearing away a file the stop cut short is part of a start.
+        # Clearing away a file the stop cut short is part of a start, and a
+        # unit keeping its old var names (var_name_collision refuse) is said
+        # at every start of such a match.
         return fresh, "\n".join(
-            ln for ln in said.getvalue().splitlines() if "half-written" not in ln)
+            ln for ln in said.getvalue().splitlines()
+            if "half-written" not in ln and "keeps its old var names" not in ln)
 
     async def type(self, line: str, ctx=None) -> List[str]:
         """A command, as typed; its replies."""
@@ -454,6 +457,10 @@ class Play:
                 continue
             if piece[0].startswith("folder of "):
                 continue                  # moves with its entry's own file
+            if self.at.startswith("!server wipe ") and (
+                    got is None or was is None
+                    or piece[0] == "active matches"):
+                continue                  # folders go and come one at a time
             if piece[0] == "journal entry" and got is not None and \
                     json.loads(got).get("cmd") == LOADED_ENTRY:
                 continue                  # the match saved, its entry not
