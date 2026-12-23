@@ -18523,7 +18523,7 @@ SCENARIO 676 — words past the end of a command's usage are refused
 !map pna up
 ?? `pna` isn't a `!map` subcommand either
 !ent status a add burn level=3
-?? Unexpected `level=3`
+?? Unknown option `level=` for `!ent status`
 !ent status a add burn extra
 ?? Unexpected `extra`
 !undo command zz
@@ -21663,7 +21663,7 @@ SCENARIO 750 — History, macro and usage replies say what happened
 ?? ❌ Unknown list kind 'nope'.
 !macro set m "repeat -1\nent hp a -1\nend"
 !macro run m
-?? `repeat` count `-1` is -1; it can't be negative.
+?? `repeat` count `-1` is -1; it can't be negative (the macro stops here)
 !assert "entity[a].hp == 19"
 !map mode pdf
 ?? ❌ Usage: `!map mode text|image|default`.
@@ -21673,8 +21673,8 @@ says it replaced the old save (it said "Saved" either way). `!history
 import` refuses a word other than `as <name>` after the path (it ignored
 it). An unknown `!history list` kind and the usage refusals of `!map` /
 `!match fog` subcommands now carry ❌ like every other refusal. A macro's
-`repeat` with a negative count is refused (it ran the block zero times
-and replied nothing).
+`repeat` with a negative count is refused and stops the macro (it ran
+the block zero times and replied nothing).
 
 SCENARIO 751 — List targets merge repeats; macro args past those given; unused answers
 ----------------------------------------------------------------------
@@ -21886,7 +21886,7 @@ SCENARIO 755 — GameSystem inheritance: refusals, flattening, persistence
 !system delete skirm
 ?? ❌ GameSystem 'skirm' is inherited by `night`.
 !system new solo parent=default extra=1
-?? `!system new <name>` takes only `parent=<system>`.
+?? Unknown option `extra=` for `!system new`
 !system unset skirm flanking_min_angle
 ?? sets nothing for `flanking_min_angle` itself
 !owner ceiling system_chain_depth 3
@@ -22541,7 +22541,7 @@ SCENARIO 767 — Renames (status, zone, table, macro) and copies
 !passive add a p1 on_turn_start "status_apply(self, 'burn', 1)"
 !ent kill b
 !status rename burn fire
-?? Renamed status `burn` to `fire` (with 2 live instance(s), 1 corpse(s), 1 other definition(s)' removes / blocked_by).
+?? Renamed status `burn` to `fire` (with 2 live instance(s), 1 corpse(s), 1 other definition(s) naming it).
 ?? 🔁 Rewrote 1 stored formula(s) naming status `burn`:
 ?? - `a` passive `p1` line 1: `status_apply(self, 'fire', 1)`
 !assert "status_has('a', 'fire') and status_has('oarm', 'fire') and not status_has('a', 'burn')"
@@ -25614,9 +25614,9 @@ SCENARIO 830 — Snapshots and live forms carry the part subtree and segments
 !assert "parts('ogre2') == ['ogre2_claw'] and parts('ogre2_claw') == ['nail2']"
 !assert "entity[ogre2_claw].x == 6 and entity[ogre2_claw].y == 8"
 !eval "summon(entity_snapshot('worm'), 8, 8)"
-!assert "parts('worm2') == ['w12', 'w22'] and [entity[w12].x, entity[w12].y, entity[w22].x, entity[w22].y] == [8, 7, 7, 7]"
+!assert "parts('worm2') == ['w1_2', 'w2_2'] and [entity[w1_2].x, entity[w1_2].y, entity[w2_2].x, entity[w2_2].y] == [8, 7, 7, 7]"
 !ent move worm2 1 down
-!assert "[entity[w12].x, entity[w12].y, entity[w22].x, entity[w22].y] == [8, 8, 8, 7]"
+!assert "[entity[w1_2].x, entity[w1_2].y, entity[w2_2].x, entity[w2_2].y] == [8, 8, 8, 7]"
 !ent add x X 4 8 4
 !ent store_entity_into_var ogre x form
 !ent transform x form st
@@ -25630,7 +25630,7 @@ Expected: `!ent transform hero hero` keeps hero's arm `arm` at its cell
 offsets from the anchor, so a summoned ogre comes with its claw and the
 claw's nail, the claw one cell right of the new ogre. A part id under
 the unit's (`ogre_claw`) follows the new unit's (`ogre2_claw`); another
-id is kept, or minted anew when taken (`nail2`, `w12`, `w22`). A summoned
+id is kept, or minted anew when taken (`nail2`, `w1_2`, `w2_2`). A summoned
 worm brings both segments, trailing behind it as the original's do, and
 moves as one. `store_entity_into_var`
 stores the same form, so transforming X into it gives X the claw at its
@@ -26591,7 +26591,7 @@ value of its own `__mount_on_vehicle_death`, its slot's
 rule: the driver dies with the cab (slot kill), the boss steps out (its
 own eject beats the van's keep), the crate stays aboard the corpse (the
 van's keep), and the pup's typo is reported and skipped, so the van's
-keep applies to it too. Kept riders read as unmounted while the van is
+keep applies to it too. Kept riders sit on the wreck while the van is
 a corpse; the revive brings the van back with both aboard.
 A van that leaves no corpse (`__death_result` delete) ejects even kept
 riders. A cart with no settings uses the rules: the rule's death effect
@@ -27021,7 +27021,7 @@ SCENARIO 859 — Teams stored as text; corpses vs place_random and resize; a str
 !ent set_var b team.x 1
 ?? ❌ Cannot nest under the team var
 !ent kill c
-!tile def new grass glyph=,
+!tile def new grass
 !tile place_random grass 3
 ?? Placed template `grass` at 3 random cell(s): (1,1), (2,1), (3,1).
 !assert "has_corpse('c') and tile_get(3, 1, '_template') == 'grass'"
@@ -33267,7 +33267,7 @@ SCENARIO 985 — Map-wide modifiers: darkness on one map, a multi-tile body, a m
 !mod show ogre sight 6
 ?? add -4 (pri 0) [map:cave.dark]
 ?? → base 6 becomes 2
-!assert "apply_mods('ohead', 'sight', 6) == 3"
+!assert "apply_mods('ohead', 'sight', 6) == 2"
 !assert "apply_mods('scout', 'sight', 6) == 6"
 !ent tp ogre 5 5 main
 !assert "apply_mods('ogre', 'sight', 6) == 6"
@@ -33285,8 +33285,7 @@ SCENARIO 985 — Map-wide modifiers: darkness on one map, a multi-tile body, a m
 Expected: HARNESS-ALLOWS-ERRORS. A `modifiers` bundle in a map's vars
 reaches the units on that map, labelled `map:<name>.<key>`. Its value
 formula reads with self = the unit judged: the 2x2 ogre gets -2 - 2 = -4
-(6 -> 2), its 1x1 body part on the same map -3 (6 -> 3), and the scout on `main`
-none.
+(6 -> 2), the part glued to it the same, and the scout on `main` none.
 Teleported to `main`, the ogre and the part it carries lose it; the scout
 moved into the cave gains it. With `!map var` opened to players and
 formula_text_visibility host, a player reads the record's value formula
@@ -33475,8 +33474,8 @@ SCENARIO 990 — A partial built on another partial, pins and force deletes keep
 !assert "entity[orc2].health == 7 and not var_has('orc2', 'hp')"
 !system set default hp_var hp
 !template spawn orc2 8 8
-!assert "entity[orc22].hp == 7 and not var_has('orc22', 'health')"
-!template refs orc22
+!assert "entity[orc2_2].hp == 7 and not var_has('orc2_2', 'health')"
+!template refs orc2_2
 ?? ← `mid` (unchanged)
 !system set default hp_var health
 !template delete base force
@@ -38214,7 +38213,7 @@ SCENARIO 1079 — Edits made in place reach the save (#197): tile template renam
 !match new ip Ip 8 6
 !match use ip
 !map new cellar 4 4
-!tile def new mud map=main
+!tile def new mud
 !tile place mud 2 2 map=main
 !tile def rename mud bog
 !zone new gust map=main
@@ -38583,7 +38582,7 @@ SCENARIO 1087 — An action's say_format: locals, self / target, args, list and 
 !ent set_var hero actions.leap.body "move_entity(self, target)"
 !ent set_var hero actions.leap.say_format "{self} leaps to {target} (x {target.x})"
 !action hero leap 2 3
-?? Hero leaps to (2, 3) (x 2)
+?? Hero leaps to (2,3) (x 2)
 !action info hero leap
 ?? Says:        {self} leaps to {target} (x {target.x})
 !ent set_var orc disguise.name Bush
@@ -44637,7 +44636,7 @@ SCENARIO 1219 — reactions_while_hidden: what a unit the acting side can't see 
 !react set spy hidden=sometimes
 ?? ❌ `hidden=` takes all, affected, none or default, not `sometimes`.
 !react set spy color=red
-?? ❌ Unexpected `color=red`
+?? ❌ Unknown option `color=` for `!react set`
 !react set nobody
 ?? ❌ Entity 'nobody' not found.
 !system set default reactions_while_hidden all
@@ -45409,7 +45408,7 @@ SCENARIO 1234 — `!ent clone` without coordinates finds a cell for the body and
 !assert "abs(entity[big2_big_arm].x - entity[big2].x) == 2 and entity[big2_big_arm].y == entity[big2].y"
 !ent clone big big4 count=2 near=6
 ?? 2 copies
-!assert "exists('big41_big_arm') and exists('big42_big_arm')"
+!assert "exists('big4_1_big_arm') and exists('big4_2_big_arm')"
 !ent clone big big5 count=40 near=1
 ?? ❌
 HARNESS-ALLOWS-ERRORS
@@ -48962,7 +48961,7 @@ SCENARIO 1304 — Tile grants from a system, on a body with a part, lingering, a
 ?? Hero gains slowed level 2.
 !ent move hero 1 right
 !ent status hero list
-?? - `slowed` (__zone_lingering=True, duration=1, level=2)
+?? - `slowed` (__zone_level=2, __zone_lingering=True, duration=1, level=2)
 !status rename slowed mired
 !tile def info marsh
 ?? "mired": {
@@ -52008,7 +52007,7 @@ SCENARIO 1363 — group_tp: a recall action, a portal hook, the return value, re
 !zone def hook portal on_enter "if self == 'hero':\n  group_tp('party', 2, 2, map='main')"
 !zone place portal 5 5 map=vault
 !ent tp hero 5 5
-?? Teleported `hero` to (5,5)
+?? `hero` is at (5,6) on `main` after the triggered effects, not at (5,5).
 !assert "map_of('hero') == 'main' and map_of('elf') == 'main' and entity[hero].x == 5 and entity[hero].y == 6 and entity[ogre].x == 2 and entity[ogre].y == 3"
 !ent info $(group_tp('party', 4, 4)) short
 ?? banned in a $() inline argument
@@ -52644,7 +52643,10 @@ SCENARIO 1374 — Optional slots by name, zone hooks name-first, a vehicle's onl
 !status apply gob burn level=2 duration=3
 !assert "status_level('gob', 'burn') == 2 and status_duration('gob', 'burn') == 3"
 !status apply gob burn duration=4
-?? `duration=` needs `level` before it
+!assert "status_level('gob', 'burn') == 2 and status_duration('gob', 'burn') == 4"
+!zone new mist
+!zone anchor mist gob metric=manhattan
+?? `metric=` needs `radius` before it
 !status apply gob burn level=2 4
 ?? `level` is given twice
 !zone new gas
@@ -52667,9 +52669,10 @@ SCENARIO 1374 — Optional slots by name, zone hooks name-first, a vehicle's onl
 !prefab show whole text
 ?? 8x6
 
-Expected: `level=` / `duration=` fill the optional slots of `!status
-apply` by name; a later slot named while an earlier one stays empty is
-refused, as is a slot given both ways. `!zone hook <name> <when>
+Expected: `!status apply` takes its level and duration by name, each
+alone too; elsewhere a later optional slot named while an earlier one
+stays empty is refused (an aura's metric without its radius), as is a slot
+given both ways. `!zone hook <name> <when>
 <formula>` sets a hook without `add`, and `!zone hook <name>` lists them.
 `!mount imp cart` picks the cart's only seat (the 2x2 cart), and is
 refused once the cart has two. `!prefab save <name>` with no rectangle
@@ -54207,7 +54210,7 @@ SCENARIO 1409 — Status auras: spawns and stamps make their own, copies and pre
 !status aura holy holy_ring radius=1 metric=bad
 ?? ❌ metric must be one of
 !status aura holy holy_ring speed=3
-?? ❌ Unexpected `speed=3`
+?? ❌ Unknown option `speed=` for `!status aura`
 
 Expected: A unit spawned from a template holding the status gets its
 own aura zone (`holy_ring2`, owned by `ogre_t`). `!zone copy` of an
@@ -57808,7 +57811,7 @@ SCENARIO 1473 — Nested carried maps in a prefab (#509): a ship's deck holds a 
 !map attach cabin rowboat_with_a_rather_long_id_123456 as=captains_cabin
 !prefab save longboat 1 8 1 8
 !prefab stamp longboat 12 8 map=main
-?? ❌ Prefab `longboat`: map `cabin`, which `rowboat_with_a_rather_long_id_123456` carries as `captains_cabin`, would be rebuilt as `rowboat_with_a_rather_long_id__captains_cabin` (45 characters)
+?? ❌ Prefab `longboat`: map `cabin`, which `rowboat_with_a_rather_long_id_123456` carries as `captains_cabin`, would be rebuilt as `rowboat_with_a_rather_long_id_captains_cabin` (44 characters)
 ?? past the 40 a map name may hold
 !assert "len(maps()) == 6"
 !prefab stamp fleet 6 1 map=main
@@ -59275,7 +59278,7 @@ HARNESS-ALLOWS-ERRORS
 !var rename stats.str stats.might
 ?? `gob`: kept its existing `stats.might`; `stats.str` stays.
 ?? ⚠️ System `vs` still names `stats.str` in `default_entity_vars`, `private_vars` (add `system` to rename it there).
-?? ⚠️ Server templates / prefabs whose saved units hold `stats.str`, left as saved (a spawn brings the old name; re-save them from a renamed unit):
+?? ⚠️ Server templates / prefabs whose saved units hold `stats.str`, left as saved (a spawn brings the old name; `templates=yes` moves it in those you may edit):
 ?? - template `ogretpl`
 !assert "entity[gob].stats.str == 4 and entity[gob].stats.might == 1"
 !assert "entity[ogre].stats.might == 7"
@@ -59340,7 +59343,7 @@ HARNESS-ALLOWS-ERRORS
 ?? `strength(u)` → entity[u].stats.str * 2
 !search "* 2" replace="* ("
 ?? ⚠️ Left as written (1):
-?? - function `strength` line 1: `entity[u].stats.str * 2` — the replacement wouldn't parse
+?? - function `strength` line 1: `entity[u].stats.str * 2` — the replacement wouldn't parse ('(' was never closed)
 !search call:strength replace=x
 ?? ❌ `replace=` takes plain text: a name is renamed with its own command, which also renames the thing itself (`!func rename`, `!status rename`, `!var rename`, `!zone rename`, ...).
 !search stats i replace=x
@@ -61588,7 +61591,7 @@ SCENARIO 1542 — Cone auras turn with their unit (#446)
 !zone anchor shield ogre 3 shape=ring
 ?? ❌ An aura's shape is burst or cone, got 'ring'.
 !zone anchor shield ogre 3 bogus=1
-?? ❌ Unexpected `bogus=1`
+?? ❌ Unknown option `bogus=` for `!zone anchor`
 !assert "zone_cells('shield') == [[5, 7], [6, 7]]"
 Expected: HARNESS-ALLOWS-ERRORS. `shape=cone` (#446) draws an aura as a
 cone from the edge of its unit's body, round-ended at the radius. The
@@ -61756,3 +61759,4242 @@ auras redraw only when their unit moves (closing the wall leaves both
 as they were, the ogre's walk redraws its own). Back at the default,
 the elf's aura loses (6,4) after the next command. A prefab carries the
 auras with their line kind.
+
+SCENARIO 1546 — Pass 56 fixes: a named selector holding a quoted `where:`, its failures named, `__home_team` kept by the engine, a body burst given a point
+------------------------------------------------------------------------
+!match new ps ps 12 10
+!match use ps
+!ent add ogre Ogre 40 4 4 10 footprint_w=2 footprint_h=2 team=red
+!ent add hero Hero 20 9 4 5 team=blue
+!ent add rat Rat 5 9 8 3 team=red
+!selector def tough where:"entity[self].hp > 15"
+!selector show tough
+?? where:"entity[self].hp > 15"
+!find @tough ids
+?? ogre
+?? hero
+?! rat
+!selector def risky where:"entity[self].hp / (entity[self].hp - 40) > 0"
+!find @risky ids
+?? ⚠️ `@risky`:
+!selector def mixed team=red where:"entity[self].hp > 15"
+!foreach @mixed ; ent hp $id 39
+!assert "entity['ogre'].hp == 39 and entity['rat'].hp == 5 and entity['hero'].hp == 20"
+!status def charm
+!status team_while charm blue
+!status apply ogre charm
+!assert "entity['ogre'].team == 'blue' and home_team('ogre') == 'red'"
+!ent set_var ogre __home_team blue
+?? the engine keeps it (on `ogre`)
+!ent unset_var ogre __home_team
+?? the engine keeps it (on `ogre`)
+!assert "home_team('ogre') == 'red'"
+!ent set_var ogre team green
+!assert "home_team('ogre') == 'green' and entity['ogre'].team == 'blue'"
+!template save rat ratt
+!template spawn ratt 1 9 set.__home_team=blue
+?? the engine keeps it
+!status dispel ogre charm 1
+!assert "entity['ogre'].team == 'green'"
+!map preview burst 5 5 2 from=ogre
+?? takes no point: `burst from=ogre 2`
+!map preview burst from=ogre 2
+Expected: a named selector stored with a quoted `where:` formula keeps
+the quotes (`!selector show` prints `where:"entity[self].hp > 15"`) and
+reads back as one word: `!find @tough` lists the 2x2 ogre and the hero
+(it answered "💥 No closing quotation" before, its words split as a
+command line). A `where:` failing inside a named selector is named with
+the selector (`⚠️ `@risky`: `where:` failed on 1 candidate ...`), as a
+typed one is; a sweep over a named selector mixing words acts on the
+red ogre alone. `__home_team` is the engine's: writing or deleting it is
+refused naming the team var, so the charmed ogre keeps `red` as its home
+until its team var is written (`green`, while the charm keeps it blue);
+a spawn override `set.__home_team=` is refused the same way. Dispelling
+the charm returns the ogre to `green`. `burst 5 5 2 from=ogre` is refused
+naming the form `burst from=ogre 2`, which previews the burst from the
+whole 2x2 body.
+
+SCENARIO 1547 — Pass 56 fixes: journals that replay a side passed by a system edit, a binding that followed its team, and a rename rewriting a template and a unit
+------------------------------------------------------------------------
+!match new js js 10 8
+!match use js
+!system set default turn_mode team
+!ent add hero Hero 20 1 1 15 team=blue
+!ent add ogre Ogre 40 5 5 12 footprint_w=2 footprint_h=2 team=red
+!turn next
+!turn done hero
+!system set default side_auto_end true
+?? ⏭ side_auto_end: every unit of `blue` is done.
+!turn
+!match journal export js.json
+?file copy saves/js.json ../rp/saves/js.json
+!as server rp
+!match replay js.json
+?? ✅ The state matched the recording after every command.
+!assert "current_team() == 'red'"
+!as server local
+!system unset default side_auto_end
+!system unset default turn_mode
+!match new town Town 8 6
+!match new keep Keep 8 6
+!match use keep
+!match link town
+!match use town
+!ent add hero Hero 20 2 2 9 footprint_w=2 footprint_h=2 team=party
+!ent add orc Orc 10 6 5 3 team=foes
+!as channel partyc
+!match use town
+!match bind pov=party follow=team
+!as channel CLI
+!match use town
+!eval "transfer_entity('hero', 'keep', 2, 2)"
+!match channels town
+?! partyc
+!ent hp orc 5
+!match journal export town.json
+?file copy saves/town.json ../rp2/saves/town.json
+!as server rp2
+!match replay town.json
+?? ✅ The state matched the recording after every command.
+!as server local
+!match new rn rn 10 8
+!match use rn
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2
+!status def burn
+!ent set_var ogre gear.axe.actions.swing.target entity
+!ent set_var ogre gear.axe.actions.swing.body "status_apply(target, 'burn')"
+!template save ogre axe path=gear.axe
+!template give axe ogre bag.axe
+!status rename burn fire templates=yes
+?? 🔁 Rewrote server templates / prefabs
+!template refs ogre
+?? `bag.axe` ← `axe` (unchanged)
+!match journal export rn.json
+?file copy saves/rn.json ../rp3/saves/rn.json
+!as server rp3
+!match replay rn.json
+?? ✅ The state matched the recording after every command.
+!as server local
+Expected: `!system set default side_auto_end true` passes blue's side
+(its only unit is done), and the journal's `systems` entry records it: a
+replay in another server runs the edit's settling (the command's channel
+showed the match, so `here` is set) and matches the recording, ending on
+red's turn; it stopped matching at #7 before. A party binding following
+its team out of `town` is stored in town's journal (the move came after
+the command's entry and was lost), so the replay matches through the
+next command. `!status rename burn fire templates=yes` rewrites the
+server template before the unit's copy of it, so the copy reads as back
+to the norm (`(unchanged)`, it read `changed actions.swing.body` with
+the unit rewritten first) and the replay, which applies the template's
+journal entries before the command, matches.
+
+SCENARIO 1548 — Riders carried into and out of zones get the zones' hooks (pass 56, user call): walks, teleports, group walks and a move to another map
+------------------------------------------------------------------------
+!match new rz rz 14 10
+!match use rz
+!map new two 10 10
+!ent add horse Horse 30 2 2 10 footprint_w=2 footprint_h=2 map=main
+!ent set_var horse slots.saddle.capacity 1
+!ent set_var horse slots.saddle.region front
+!ent set_var horse slots.saddle.controls_movement true
+!ent set_var horse slots.hold.capacity 1
+!ent add hero Hero 20 5 8 5 map=main
+!ent add imp Imp 5 6 8 4 map=main
+!ent set_var hero slots.shoulder.capacity 1
+!ent set_var hero slots.shoulder.region all
+!mount hero horse saddle
+!mount imp hero shoulder
+!ent add cargo Cargo 5 7 8 1 map=main
+!mount cargo horse hold
+!zone new mud map=main
+!zone fill mud rect 6 1 8 8 map=main
+!zone hook mud on_enter "say(f'{self} enters mud ({move_kind})')"
+!zone hook mud on_exit "say(f'{self} leaves mud ({move_kind})')"
+!zone hook mud on_stop "say(f'{self} stops in mud')"
+!tile hook 6 2 on_enter "say(f'{self} on the ground at (6,2)')" map=main
+!passive add imp seen on_zone_entered "entity[self].muddy = zone_name"
+!ent move hero 4 right
+?? hero enters mud (carried)
+?? imp enters mud (carried)
+?? hero stops in mud
+?? horse on the ground at (6,2)
+?! hero on the ground
+?! cargo
+!assert "entity['imp'].muddy == 'mud' and in_zone('hero', 'mud')"
+!ent tp horse 1 6
+?? hero leaves mud (carried)
+?? imp leaves mud (carried)
+!ent group new herd
+!ent group add herd horse
+!ent move group:herd 4 right
+?? horse enters mud (walk)
+?? hero enters mud (carried)
+?? hero stops in mud
+?? imp stops in mud
+!ent tp horse 7 7
+!zone new deck map=two
+!zone fill deck rect 1 1 4 4 map=two
+!zone hook deck on_enter "say(f'{self} boards the deck ({move_kind})')"
+!ent tp horse 2 2 two
+?? hero boards the deck (carried)
+?? imp boards the deck (carried)
+?! cargo boards
+Expected: the hero rides in the 2x2 horse's front seat (it drives) with
+an imp on its shoulder; cargo rides inside, hidden. Driving 4 steps right
+walks the horse into the mud: the horse gets the mud's on_enter (move_kind
+`walk`), and each rider standing on the horse's cells gets its own, with
+move_kind `carried`, the step its seat's cell enters (the hero, then the
+imp riding the hero), then on_stop when the walk ends; the imp's own
+on_zone_entered passive fires. The tile hook at (6,2) fires for the horse
+alone (the ground is the mount's), and the hidden cargo gets nothing. A
+teleport out fires the riders' on_exit; a group walk (now `walk`, it bound
+no move kind before) carries them in again; a move to another map fires
+exit on the old map and enter on the new for each visible rider.
+
+SCENARIO 1549 — A walk stops short when a hook drops a unit on its end (pass 56, user call): a 3x3 mount, a snake, a group walk and a push
+------------------------------------------------------------------------
+!match new ws ws 16 12
+!match use ws
+!ent add horse Horse 30 2 2 10 footprint_w=3 footprint_h=3
+!ent set_var horse slots.saddle.region back_left
+!ent set_var horse slots.croup.region left
+!ent add hero Hero 20 8 8 5 footprint_w=2 footprint_h=2
+!ent add imp Imp 5 12 8 4
+!mount hero horse saddle
+!mount imp horse croup
+!zone new acid
+!zone fill acid rect 7 1 9 4
+!zone hook acid on_enter "kill(self) if self == 'imp' else (dismount(self) if self == 'hero' else None)"
+!zone hook acid on_stop "say(f'{self} stops in the acid')"
+!ent move horse 5 right
+?? Moved `horse` 4 step(s) to (6,2)
+?? 🛑 `horse` stops at (6,2), short of (7,2): (9,3) is occupied by `hero` now.
+?? horse stops in the acid
+!assert "entity['horse'].x == 6 and [entity['hero'].x, entity['hero'].y] == [9, 3] and not is_alive('imp')"
+!assert "cell_entity(9, 3) == 'hero' and cell_entity(8, 3) == 'horse'"
+!ent add rock Rock 50 14 11 1
+!ent add w Worm 30 2 9 5
+!part segment w w1 W1 5 5
+!part segment w w2 W2 5 5
+!zone new pit
+!zone fill pit rect 6 9 6 9
+!zone hook pit on_enter "move_entity('rock', 7, 9) if self == 'w' else None"
+!ent move w 7 right
+?? 🛑 `w` stops at (6,9), short of (9,9): (7,9) is occupied by `rock` now.
+!assert "[entity['w'].x, entity['w1'].x, entity['w2'].x] == [6, 5, 4]"
+!ent tp rock 14 11
+!ent add a A 10 2 6 5
+!ent add b B 10 2 7 5
+!ent group new herd
+!ent group add herd a b
+!zone new trap
+!zone fill trap rect 5 6 5 6
+!zone hook trap on_enter "move_entity('rock', 9, 7)"
+!ent move group:herd 7 right
+?? 🛑 `b` stops at (8,7), short of (9,7): (9,7) is occupied by `rock` now.
+!assert "[entity['a'].x, entity['b'].x, entity['rock'].x, entity['rock'].y] == [9, 8, 9, 7]"
+!ent add p P 10 1 12 5
+!zone new gust
+!zone fill gust rect 4 12 4 12
+!zone hook gust on_enter "summon({'name': 'Wall', 'vars': {'hp': 9}}, 7, 12)"
+!ent push p right 7
+?? Pushed `p` 5 cell(s) to (6,12).
+?? 🛑 `p` stops at (6,12), short of (8,12): (7,12) is occupied by `wall` now.
+!assert "entity['p'].x == 6"
+Expected: a 3x3 horse carries the 2x2 hero and an imp; its walk of 5
+was checked before it began, and the acid's hooks dismount the hero
+beside it and kill the imp on the horse's step to (6,2). The hero landed
+on (9,3), inside the cells the horse would end on, so the horse stops
+where it stands (the furthest cell short of its end where its body
+fits), with a 🛑 line and the acid's on_stop; the reply counts the 4
+steps taken. A snake's walk stops where its last segment would have
+ended on the rock a pit's hook put there, the segments trailing behind.
+In a group walk the member walking second (b) finds the rock a's hook
+moved onto its end and stops a cell short. A push stops in front of a
+wall a gust's hook summoned in its path, as a push stops at any unit in
+its way, and the reply counts the 5 cells it moved.
+
+SCENARIO 1550 — A walk or push whose hooks grow the walker's body stops where the new body fits (pass 57)
+------------------------------------------------------------------------
+!match new gw gw 12 6
+!match use gw
+!ent add w Walker 10 1 2 5
+!ent add r Rock 50 7 3 1
+!zone new swell
+!zone fill swell rect 3 1 3 6
+!zone hook swell on_enter "entity[self].footprint_w = 2"
+!zone hook swell on_cell_enter "entity[self].footprint_h = 2"
+!ent move w 5 right
+?? Moved `w` 4 step(s) to (5,2)
+?? 🛑 `w` stops at (5,2), short of (6,2): (7,3) is occupied by `r` now.
+!assert "[entity['w'].x, entity['w'].y, footprint_width('w'), footprint_height('w'), cell_entity(7, 3)] == [5, 2, 2, 2, 'r']"
+!ent add v Vine 10 1 5 4
+!zone new sprout
+!zone fill sprout rect 2 5 2 5
+!zone hook sprout on_enter "entity[self].footprint_w = 3"
+!ent move v 10 right
+?? 🛑 `v` stops at (10,5), short of (11,5): (13,5) outside 12x6.
+!assert "[entity['v'].x, footprint_width('v')] == [10, 3]"
+!ent add s Slug 10 1 6 3
+!zone new goo
+!zone fill goo rect 2 6 2 6
+!zone hook goo on_enter "entity[self].footprint_w = 3"
+!tile set 9 6 block true
+!ent move s 7 right
+?? 🛑 `s` stops at (6,6), short of (8,6): (9,6) blocks `s`.
+!assert "entity['s'].x == 6"
+!ent add p Puff 10 1 1 2
+!zone new gust
+!zone fill gust rect 2 1 2 1
+!zone hook gust on_cell_enter "entity[self].footprint_w = 3"
+!ent push p right 10
+?? Pushed `p` 9 cell(s) to (10,1).
+?? 🛑 `p` stops at (10,1), short of (11,1): (13,1) outside 12x6.
+!assert "[entity['p'].x, footprint_width('p')] == [10, 3]"
+Expected: a walk checks its whole path for the body it has when it
+starts, so a hook that grows the walker mid-walk could take it past a
+unit, off the map or onto a blocking tile. Now a step after the body
+changed shape judges the rest of the path for the new body, as a hook
+dropping a unit there does (1549): the 1x1 walker grown to 2x2 stops at
+(5,2), since at (6,2) it would cover the rock at (7,3); a vine grown 3
+wide stops at the map's edge; a slug grown 3 wide stops before the
+blocking tile at (9,6); a push stops the grown puff at the edge. Each
+stop prints its 🛑 line and the reply counts the steps taken.
+
+SCENARIO 1551 — `!var rename` follows per-unit path lists, the system's rules and libraries, corpse parts and var schemas (pass 57)
+------------------------------------------------------------------------
+!match new vr vr 12 8
+!match use vr
+!match bind pov=red
+!ent add hero Hero 20 2 2 5 team=blue secret=7 stats.str=5 stats.cap=8 gear.ring.modifiers.m1.stat=str gear.ring.modifiers.m1.op=add gear.ring.modifiers.m1.value=2
+!eval "var_set('hero', '__private_vars', ['secret'])"
+!eval "var_set('hero', '__modifier_sources', ['gear'])"
+!as player ann
+!ent info hero
+?! secret
+!as host
+!var rename secret hidden
+!as player ann
+!ent info hero
+?! hidden
+!as host
+!match unbind
+!match use vr
+!assert "var_get('hero', '__private_vars') == ['hidden']"
+!var rename gear kit
+!assert "var_get('hero', '__modifier_sources') == ['kit'] and apply_mods('hero', 'str', 5) == 7"
+!system schema set default stats.str int min=1 max=stats.cap
+!system labels set default stats.str Strength
+!system set default turnorder_tiebreak_var stats.str
+!var rename stats attrs
+?? ⚠️ System `default` still names `stats` in `turnorder_tiebreak_var`, `var_schemas library`, `var_labels library` (add `system` to rename it there).
+!var rename attrs stats
+!var rename stats attrs system
+?? 🔁 System `default`: renamed in `turnorder_tiebreak_var`, `var_schemas library`, `var_labels library`.
+!system schema list default
+?? `attrs.str`: int min=1 max=attrs.cap
+!system labels list default
+?? `attrs.str` (path): Strength
+!assert "rule_get('turnorder_tiebreak_var') == 'attrs.str'"
+!ent set_var hero attrs.str 99
+?? ❌ `hero`.attrs.str must be a whole number at most 8 (`attrs.cap`) (var schema `attrs.str`), got 99.
+!ent add ogre Ogre 30 6 4 3 footprint_w=2 footprint_h=2 loot=3 attrs.str=4 attrs.cap=8
+!part add ogre ogre_arm Arm 10 10 loot=1
+!template import axe '{"kind": "partial", "data": {"damage": 5}}'
+!template give axe ogre_arm gear.axe
+!ent kill ogre
+!template usedby axe
+?? - `ogre` part `ogre_arm` (corpse): `gear.axe`
+!var rename loot spoils
+?? on 0 unit(s) and 1 corpse(s)
+!ent revive ogre
+!assert "var_get('ogre_arm', 'spoils') == 1 and var_get('ogre', 'spoils') == 3"
+!ent set_var hero bonus 99
+!var rename bonus attrs.str
+?? ❌ `hero`.attrs.str must be a whole number at most 8 (`attrs.cap`) (var schema `attrs.str`), got 99. Nothing was renamed.
+!assert "var_get('hero', 'bonus') == 99 and var_get('hero', 'attrs.str') == 5"
+Expected: HARNESS-ALLOWS-ERRORS. `!var rename` moved a var but left the
+path lists naming it: a unit's `__private_vars` kept `secret`, so the
+renamed `hidden` showed to players (it stays hidden now), and its
+`__modifier_sources` kept `gear`, so the ring's +2 stopped counting
+(the lists `__team_private_vars`, `__transform_keep_vars` and every
+`__<rule>` / `__<rule>_add` of the sources rules follow too). The
+system's rules that name var paths (the sources rules,
+turnorder_tiebreak_var, transform_keep_vars, action_container_paths,
+the description lists, private_vars) and its var schemas (bounds
+included) and labels follow with `system`, and are named without it.
+A corpse's stored parts are renamed with it (the arm's `loot` is
+`spoils` after the revive), and `!template usedby` lists a corpse part
+holding the partial. A rename that would store a value its var schema
+refuses is refused whole.
+
+SCENARIO 1552 — `!search replace=` leaves formulas that wouldn't compile; macro control flow reads `$( )` pieces and stops on a bad `repeat` (pass 57)
+------------------------------------------------------------------------
+!match new sr sr 10 6
+!match use sr
+!ent add hero Hero 20 2 2 5
+!func def dmg x "x * 2"
+!passive add hero p1 on_turn_start "say(dmg(3))"
+!macro set m1 "!eval dmg(4)"
+!search dmg replace=__read confirm
+?? 🔁 Replaced `dmg` with `__read` in 0 stored text(s).
+?? - `hero` passive `p1` line 1: `say(dmg(3))` — the replacement wouldn't compile: `__read` isn't a name a formula can use (names starting with `__` are the engine's).
+?? - macro `m1` line 1: `!eval dmg(4)` — the replacement wouldn't compile
+!passive list hero
+?? `p1` (on_turn_start): `say(dmg(3))`
+!macro show m1
+?? 1 | !eval dmg(4)
+!search dmg replace=dmg2 confirm
+?? 🔁 Replaced `dmg` with `dmg2` in 2 stored text(s):
+!macro set m2 "let n = $(entity[hero].hp - 18)\nrepeat $n\nent hp hero -1\nend\nif $(entity[hero].hp) < 19 and \"$(\" != ''\nent set_var hero note low\nend"
+!macro run m2
+!assert "entity['hero'].hp == 18 and entity['hero'].note == 'low'"
+!macro set m3 "repeat $(entity[hero].zz)\nent hp hero -1\nend\nent set_var hero after yes"
+!macro run m3
+?? ❌ macro `m3` line 1: bad `repeat` count `entity[hero].zz`
+?? (the macro stops here)
+!assert "entity['hero'].hp == 18 and not var_has('hero', 'after')"
+Expected: HARNESS-ALLOWS-ERRORS. `!search ... replace=` re-checked only
+that a rewritten formula parses, so `replace=__read` stored
+`say(__read(3))` and the macro line `!eval __read(4)`, which the engine
+refuses when they run. Each rewrite is now compiled as its slot runs it
+(a macro's `$()` pieces and `!eval` bodies too) and one that wouldn't is
+left as written with the reason. A macro's `let`, `if` / `elif` and
+`repeat` read `$( ... )` written around a formula or pieces of it as
+parentheses (`if $(entity[hero].hp) < 19` was refused as a bad `$()`
+argument); a `$(` inside a string literal stays text. A `repeat` whose
+count can't be read stops the macro, as a bad `if` or `let` does (it
+skipped the block and ran the lines after it).
+
+SCENARIO 1553 — a name ending in a digit takes `_` before its counter: templates, summons, clones, stamps, zones
+------------------------------------------------------------------------
+!match new nu nu 24 14
+!match use nu
+!ent add src Golem 20 1 1 5 footprint_w=2 footprint_h=2
+!part add src src_core Core 5 5
+!template save src mk2
+?? `!template spawn mk2 <x> <y>` makes `mk2`, `mk2_2`, ...
+!ent remove src
+!template spawn mk2 1 1
+!template spawn mk2 4 1
+?? Spawned `mk2_2` from template `mk2` at (4,1) with 1 body part(s).
+!template spawn mk2 7 1 count=2
+?? `mk2_3` (7,1), `mk2_4` (9,1)
+!assert "part_of('mk2_2_core') == 'mk2_2' and part_of('mk2_core') == 'mk2'"
+!eval "summon_template('mk2', 13, 1)"
+?? 'mk2_5'
+!eval "summon({'name': 'Rat', 'vars': {'hp': 5, 'max_hp': 5, 'initiative': 1}}, 20, 1)"
+!eval "summon({'name': 'Rat', 'vars': {'hp': 5, 'max_hp': 5, 'initiative': 1}}, 21, 1)"
+?? 'rat2'
+!ent clone rat ogre2 count=2
+?? `ogre2_1`
+?? `ogre2_2`
+!ent clone rat ogre count=2
+?? `ogre1`
+?? `ogre2`
+!ent remove mk2_3
+!ent info mk3
+?! Did you mean
+!prefab save p1 4 1 5 2
+!prefab stamp p1 1 10
+?? Stamped prefab `p1` at (1,10): `mk2_3`.
+!ent add orc_1 Orc 5 20 10 1
+!prefab save p2 20 10 20 10
+!prefab stamp p2 22 10
+?? Stamped prefab `p2` at (22,10): `orc`.
+!assert "part_of('mk2_3_core') == 'mk2_3'"
+!eval "summon({'name': '7', 'vars': {'hp': 5, 'max_hp': 5, 'initiative': 1}}, 23, 14)"
+!eval "summon({'name': '7', 'vars': {'hp': 6, 'max_hp': 6, 'initiative': 1}}, 24, 14)"
+?? '72'
+!assert "entity[72].hp == 6"
+!zone def new fire2
+!zone new def=fire2
+!zone new def=fire2
+?? Created empty zone `fire2_2` of definition `fire2`
+Expected: a counter added to a name that ends in a digit gets `_` before
+it, so units of template `mk2` are `mk2`, `mk2_2`, `mk2_3` (they were
+`mk2`, `mk22`, `mk23`, which read as copies of `mk`), their body parts
+following (`mk2_2_core`). Summons, `!ent clone ... count=` (`ogre2_1`,
+`ogre2_2`), prefab stamps and zones made from a definition number the same
+way; other names keep the plain counter (`rat2`, `ogre1`), and so does a
+name of digits alone (`7`, `72`: `entity[7_2]` is the number 72). A stamp
+drops such a counter as it drops `orc3`'s: a saved `mk2_2` that is taken becomes
+the next free `mk2_<n>`, and a saved `orc_1` stamps as `orc` (it stamped as
+`orc_`). Ids that differ only in their counter still never suggest each
+other (`mk3` offers no `mk2_2`).
+
+SCENARIO 1554 — A zone keeps its looks and sprite effects, and a team its colour, across a restart, an undo and a prefab (pass 58)
+---------------------------------------------------------------------------------------------------------------------------------
+
+!match new lk58 Looks 10 8
+!match use lk58
+!ent add ogre Ogre 30 6 5 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre team red
+!map teamcolor red [200,40,10] ascii=red
+!zone def new trap
+!zone def looks trap [{"glyph":"^","condition":"data.armed == True"},{"glyph":"_"}]
+!zone def effect trap add dim opacity amount=0.5
+!zone place trap 2 2 name=t1
+!zone set t1 armed true
+!zone new pit
+!zone cell add pit 4 2
+!zone looks pit [{"glyph":"O"}]
+!zone effect pit add dim opacity amount=0.4
+!map
+?? ^
+?? O
+!as restart
+!match use lk58
+!map
+?? ^
+?? O
+!zone info pit full
+?? "sprite_effects"
+!zone info t1 full
+?? "looks"
+!map teamcolor list
+?? 200
+!zone set t1 armed false
+!ent hp ogre -1
+!undo command 2
+!map
+?? ^
+?? O
+!prefab save corner 1 1 5 3
+!map new annex from=corner
+!map annex
+?? O
+!prefab import bad {"kind":"prefab","width":1,"height":1,"system":"default","zones":{"z":{"cells":[[0,0]],"looks":[{"glyphy":"x"}]}}}
+?? look 1 holds `glyphy`
+HARNESS-ALLOWS-ERRORS
+
+Expected: a zone's own `looks` and `sprite_effects`, a zone definition's
+`looks`, and a team colour given as [r,g,b] with its text colour come back
+after a restart and an undo (they were left out of the saved form, so the
+trap turned back into a plain zone and the team lost its colour), and a
+prefab carries them. `!zone info ... full` lists them. An imported prefab's
+looks are checked as `!zone looks` checks them.
+
+SCENARIO 1555 — Renaming a status or a definition takes along everything that names it (pass 58)
+------------------------------------------------------------------------------------------------
+
+!match new rn58 Renames 12 8
+!match use rn58
+!zone def new ring
+!zone def data ring n 1
+!zone def new ash
+!zone def data ring expires_into ash
+!zone def hook ring on_enter "match_var_set('entered', match_var_get('entered', 0) + 1)"
+!status def burn
+!status def wet
+!status aura burn ring radius=1
+!status suspended_by wet burn
+!status level wet 2 status_immune burn
+!status passive burn add p on_turn_start "this_passive_unit.n = get(this_passive_unit, 'n', 0) + 1"
+!ent add ogre Ogre 30 6 4 5
+!ent set_var ogre footprint_w 2
+!ent set_var ogre footprint_h 2
+!ent set_var ogre equipped.ring.grants.burn.level 1
+!assert "status_has('ogre', 'burn') and zone_exists('ring')"
+!zone set ring n 7
+!turn next
+!turn next
+!match var set entered 0
+!status rename burn fire
+?? unit var(s) naming it
+?! loses
+?! gains
+!assert "status_has('ogre', 'fire') and not status_has('ogre', 'burn') and zone_get('ring', 'n') == 7"
+!assert "match_var_get('entered') == 0 and passive_get('ogre', 'p', 'n', unit='ogre') == 2"
+!status info wet
+?? "suspended_by": "fire"
+?? "status_immune": "fire"
+!zone def rename ash dust
+!zone def info ring
+?? "expires_into": "dust"
+!tile def new lava
+!tile def new rock
+!tile def data lava expires_into rock
+!tile def rename rock stone
+!tile def info lava
+?? "expires_into": "stone"
+!func def dbl x "x * 2"
+!func describe dbl Doubles a number.
+!macro set odd "if len('$(') > 1\nlog dbl\nend"
+!func rename dbl twice
+?? Renamed formula function `dbl` to `twice`.
+!func info twice
+?? Doubles a number.
+!var rename equipped worn
+?? Ogre loses fire.
+!var rename worn equipped
+?? Ogre gains fire.
+!system new base
+!system new kid parent=base
+!system status def base burn
+!system zone new base pool
+!system zone grant base pool burn level=1
+!system tile new base ember
+!system tile grant base ember burn
+!system status def kid mud
+!system status removes kid mud burn
+!system status rename base burn fire
+?? ↪ `base`: zone definition `pool`; tile template `ember` name `fire` now.
+?? ↪ `kid`: status `mud` names `fire` now.
+!match new fresh Fresh 6 6 kid
+!match use fresh
+!ent add hero Hero 10 1 1 5
+!zone place pool 2 2
+!ent tp hero 2 2
+!assert "status_has('hero', 'fire') and not status_has('hero', 'burn')"
+
+Expected: `!status rename` renames the status in item grants, in other
+statuses' suspended_by and level entries, on its aura zone and in the data
+its passive kept; the ogre holds it throughout, so nothing is gained or
+lost, no enter hook fires, and the zone's data stays. A zone definition's
+or tile template's `expires_into` follows its rename. A function keeps its
+description, and a macro line holding "$(" as text stops no rename.
+Renaming the var an item hangs under takes its grant off and back in the
+same command. A system's rename follows into the system's other libraries
+and into the systems inheriting from it.
+
+SCENARIO 1556 — A macro's error inside a batch, and what a dry run or a strict batch may not do (pass 58)
+---------------------------------------------------------------------------------------------------------
+
+!match new sc58 Script 10 8
+!match use sc58
+!ent add hero Hero 20 1 1 5
+!macro set bad "ent hp hero -1\nif nosuch > 1\nent hp hero -5\nend"
+!batch macro run bad ; ent hp hero -2
+?? ❌ line 1
+?? macro `bad`
+?! 💥
+!assert "entity['hero'].hp == 17"
+!batch strict ent hp hero -3 ; macro run bad ; ent hp hero -2
+?? ⏹ strict batch stopped at line 2
+?! 💥
+!assert "entity['hero'].hp == 17"
+!foreach all ; macro run bad
+?? macro `bad`
+?! 💥
+!assert "entity['hero'].hp == 16"
+!ent set_var hero actions.pick.target none
+!ent set_var hero actions.pick.body "x = choose('Which?', ['fire', 'ice'])\nentity[self].el = x"
+!dry action hero pick
+?? needs a choice ('Which?': fire, ice)
+?! 🔽 menu
+!simulate 2 action hero pick
+?! 🔽 menu
+!batch strict ent hp hero -1 ; action hero pick
+?? ⏹ strict batch stopped at line 2
+!assert "entity['hero'].hp == 16 and not var_has('hero', 'el')"
+!action hero pick
+?? 🔽 menu
+?choose ice
+!assert "entity['hero'].el == 'ice'"
+!dry var rename el element system
+?? `system` changes the game system, which a rollback can't undo
+!dry search entity replace=unit templates confirm
+?? rewrites formulas outside the match
+!dry var rename el element
+?? Renamed var `el` to `element`
+!assert "var_has('hero', 'el')"
+!dry template import rat {"name":"Rat","vars":{"hp":3,"max_hp":3}}
+?? ❌ `!dry` can't run `!template import`
+!batch template import rat {"name":"Rat","vars":{"hp":3,"max_hp":3,"initiative":1}}
+?! ❌
+!dry ent looks hero [{"glyph":"@"}]
+?? `hero` looks
+!batch ent looks hero [{"glyph":"@"}]
+!map
+?? @
+HARNESS-ALLOWS-ERRORS
+
+Expected: a macro whose `if` can't be read refuses with its line inside a
+batch, a strict batch and a sweep (it used to crash the batch and undo all
+of it); the other lines of a plain batch run, a strict batch goes back.
+A choice menu isn't posted from a dry run, a simulation or a strict batch:
+its click acted for real, and a strict batch went on past the open choice;
+the refusal lists the options. A dry run refuses a rename or replace that
+would write the game system or the server's libraries, and tries the
+match's part. A one-line batch or dry run keeps a JSON argument whole.
+
+SCENARIO 1557 — Prefabs keep a rider on a rider, a unit on a wreck, summed layers and a unit reference (pass 58)
+----------------------------------------------------------------------------------------------------------------
+
+!system schema set default target unit
+!match new pf58 Rigs 14 10
+!match use pf58
+!ent add horse Horse 30 2 2 5
+!ent set_var horse footprint_w 3
+!ent set_var horse footprint_h 3
+!ent set_vars horse slots.saddle.capacity=1 slots.saddle.region=center
+!ent add hero Hero 20 6 2 7
+!ent set_vars hero slots.shoulder.capacity=1 slots.shoulder.region=all
+!ent add imp Imp 5 7 2 3
+!mount hero horse saddle
+!mount imp hero shoulder
+!status def bleed
+!status stack bleed layered_sum
+!status apply imp bleed 2 3
+!status apply imp bleed 1 2
+!ent add cart Cart 10 6 6
+!ent set_var cart slots.seat.capacity 1
+!ent add jo Jo 5 7 7
+!mount jo cart seat
+!system set default mount_on_vehicle_death keep
+!ent kill cart
+!ent add ally Ally 10 1 6 4
+!ent set_var ally target horse
+!prefab save camp 1 1 8 8
+?! rides the corpse of
+!prefab show camp
+?? 3 units
+!match new pf58b Rigs2 14 10
+!match use pf58b
+!prefab stamp camp 3 2
+?? 🧱 Stamped prefab `camp`
+!assert "mount_of('imp') == 'hero' and mount_of('hero') == 'horse' and status_level('imp', 'bleed') == 3"
+!assert "entity['jo'].x == 8 and entity['ally'].target == 'horse'"
+!assert "has_corpse('cart') and mount_of('jo') == 'cart' and slot_of('jo') == 'seat'"
+!assert "in_bounds(4, 3) and occupies('horse', 6, 5)"
+
+Expected: the imp rides the hero who rides the horse, all three on the
+horse's cells, and the stamp seats them again (it refused with "Cell
+already occupied", and the prefab couldn't even be shown). Jo sits on the
+wreck of the cart: the prefab takes both along, Jo still aboard (they used
+to be left out without a word). A status stacking
+by summed layers is carried, and a var holding a unit's id may name a
+unit of the same stamp that arrives later.
+
+SCENARIO 1558 — Every stored formula reads as hidden to players under formula_text_visibility host (pass 58)
+------------------------------------------------------------------------------------------------------------
+
+!system set default formula_text_visibility host
+!system linekind set default rad when:7001<0
+!match new ft58 Hidden 10 8
+!match use ft58
+!ent add a A 10 5 1 1
+!ent set_var a __done_condition "7002 < 0"
+!ent set_vars a actions.hit.target=none actions.hit.body="entity[self].n=1" actions.hit.cooldown="7003 - 7000"
+!status def burn
+!status suspended_while burn "7004 < 0"
+!zone new z1
+!zone cell add z1 2 2
+!zone set z1 move_block "7005 < 0"
+!zone new au
+!zone anchor au a 2 los=when:7006<0
+!zone looks z1 [{"glyph":"g","condition":"7007 > 0"}]
+!as player ana
+!ent get a __done_condition
+?! 7002
+!ent get a actions.hit
+?! 7003
+!ent get a actions.hit.cooldown
+?! 7003
+!action info a hit
+?! 7003
+!status info burn
+?! 7004
+!zone list
+?! 7006
+!zone info z1
+?! 7005
+!help rule line_kinds
+?! 7001
+!system linekind list default
+?! 7001
+!as host
+!zone list
+?? los=when:7006<0
+!status info burn
+?? 7004
+HARNESS-ALLOWS-ERRORS
+
+Expected: a zone's move_block, a status's suspended_while, a unit's
+__done_condition, an action's cooldown expression and a `when:` line kind
+(an aura's, the line_kinds rule's) are GM formulas too: a player reads
+them as `(hidden)` wherever they show, a host in full.
+
+SCENARIO 1559 — A clone and a copy start without history or zone-held statuses, and a transfer keeps facing (pass 59)
+---------------------------------------------------------------------------------------------------------------------
+
+!match new ch59 Clones 12 10
+!match use ch59
+!status def burn
+!zone def new lava
+!zone def grant lava burn level=2
+!zone place lava 3 3 name=pool
+!zone cell add pool 4 3
+!zone cell add pool 3 4
+!zone cell add pool 4 4
+!ent add ogre Ogre 30 3 3 5 footprint_w=2 footprint_h=2
+!passive add ogre count on_turn_start "this_passive_unit.n = get(this_passive_unit, 'n', 0) + 1"
+!ent face ogre left
+!ent status ogre set calm level 1
+!turn next
+!assert "status_level('ogre', 'burn') == 2 and passive_get('ogre', 'count', 'n', 0, unit='ogre') == 1"
+!ent clone ogre twin 8 6
+!assert "status_level('twin', 'burn') == 0 and status_level('twin', 'calm') == 1"
+!assert "passive_get('twin', 'count', 'n', 0, unit='twin') == 0 and facing_of('twin') == 'left'"
+!match new ch59b Other 12 10
+!match use ch59
+!ent copy ogre ch59b 2 5
+!ent transfer twin ch59b 8 5
+!match use ch59b
+!assert "facing_of('ogre') == 'left' and facing_of('twin') == 'left'"
+!assert "status_level('ogre', 'burn') == 0 and passive_get('ogre', 'count', 'n', 0, unit='ogre') == 0"
+
+Expected: the lava holds the ogre's burn, so the clone standing clear of
+it arrives without one, and with the calm the ogre has of its own; its
+passive counts from zero. A copy or a transfer to another match brings
+the ogre facing left as it stood (it used to turn toward the middle of the
+new map) and leaves the counts of the old match behind.
+
+SCENARIO 1560 — Whatever a hidden passenger carries is inside the vehicle with them (pass 59)
+---------------------------------------------------------------------------------------------
+
+!match new hp59 Passengers 12 8
+!match use hp59
+!ent add van Van 40 4 3 0 footprint_w=3 footprint_h=2 glyph=V
+!ent set_var van slots.cabin.capacity 2
+!ent add hero Hero 20 9 6 5 glyph=H
+!ent set_var hero slots.shoulder.capacity 1
+!ent set_var hero slots.shoulder.region center
+!part add hero hero_arm Arm 6 6
+!part region hero_arm center
+!ent set_var hero_arm glyph a
+!ent add imp Imp 4 10 6 3 glyph=i
+!mount imp hero shoulder
+!zone new gas
+!zone cell add gas 7 4
+!zone hook gas on_enter "say('{self} breathes gas')"
+!map
+?? a
+!mount hero van cabin
+!map
+?! H
+?! i
+?! a
+!assert "len(entities_at(4, 3)) == 1 and nearest_entity('van') == ''"
+!eval --as van "len(entities_in_rect(1, 1, 8, 8))"
+?? = `1`
+!ent move van 2 right 1 down
+?? Van breathes gas
+?! Hero breathes gas
+?! Imp breathes gas
+!mount dismount hero
+!map
+?? a
+!assert "entities_at(entity['hero'].x, entity['hero'].y) != []"
+
+Expected: the hero in the cabin is off the map, and so are the hero's
+custom-drawn arm and the imp on the hero's shoulder (both used to be drawn
+on the van, could be targeted there, and got zone hooks as the van drove).
+Everyone shows again once the hero climbs out.
+
+SCENARIO 1561 — A passenger bigger than the van's last cells doesn't stop a resize or a void edit (pass 59)
+-----------------------------------------------------------------------------------------------------------
+
+!match new rz59 Resize 10 8
+!match use rz59
+!ent add van Van 40 8 3 0 glyph=V
+!ent set_var van slots.hold.capacity 1
+!ent add bear Bear 30 2 5 0 footprint_w=2 footprint_h=2
+!mount bear van hold
+!map resize 8 8
+?! cut
+!assert "grid_width() == 8 and mount_of('bear') == 'van' and entity['bear'].x == 8"
+!map new cave 10 8
+!ent tp van 5 5 cave
+!map void add 6 5 map=cave
+!assert "is_void(6, 5, map='cave') and mount_of('bear') == 'van'"
+!mount dismount bear
+!map void add rect 1 1 4 8 map=cave
+!ent info bear short
+
+Expected: a 2x2 bear in the hold of a one-cell van is off the ground, so
+the van's own cell decides whether the map can shrink or a cell beside it
+can turn into a void. Both used to be refused naming the bear.
+
+SCENARIO 1562 — A transform merges a layered status layer by layer (pass 59)
+----------------------------------------------------------------------------
+
+!match new tl59 Layers 10 8
+!match use tl59
+!status def burn
+!ent add wolf Wolf 20 7 3 5 footprint_w=2
+!status apply wolf burn 3 duration=2
+!status apply wolf burn 1 duration=5
+!ent add man Man 20 2 3 5
+!status apply man burn 1 duration=1
+!ent store_entity_into_var wolf man forms.wolf
+!ent transform man forms.wolf
+!status layers man burn
+?? 1. level 3, 2 turns
+!assert "status_layers('man', 'burn') == [[3, 2], [1, 5]]"
+!status counter man burn add -2
+!assert "status_level('man', 'burn') == 1 and status_duration('man', 'burn') == 3"
+
+Expected: the wolf form burns at level 3 for 2 turns, then level 1 for 3
+more, and so does the man who takes the form: each layer arrives as its
+own application (it used to arrive as level 3 for the whole 5 turns).
+
+SCENARIO 1563 — A stamped zone's running cooldown counts down for the stamped unit, or by itself (pass 59)
+----------------------------------------------------------------------------------------------------------
+
+!match new cd59 Cooldowns 14 8
+!match use cd59
+!zone new well
+!zone cell add well 3 3
+!zone action well drink body "heal(self, 2)"
+!zone action well drink cooldown 3
+!zone new altar
+!zone cell add altar 5 5
+!zone action altar pray body "heal(self, 1)"
+!zone action altar pray cooldown 2
+!ent add ana Ana 10 2 3 5 max_hp=20
+!ent add far Far 10 9 5 4 max_hp=20
+!action ana drink
+!ent tp far 6 5
+!action far pray
+!ent tp far 12 7
+!prefab save wells59 1 1 6 6
+!map new second 6 6
+!prefab stamp wells59 1 1 map=second
+!assert "zone_get('well2', 'action_data.drink.cooldown_user') == 'ana2'"
+!assert "zone_get('altar2', 'action_data.pray.cooldown_user', 'nobody') == 'nobody'"
+!turn next
+!turn next
+!turn next
+!assert "zone_get('altar2', 'action_data.pray.cooldown_left', 0) == 0"
+!assert "zone_get('well2', 'action_data.drink.cooldown_left') == 2"
+
+Expected: the well's cooldown counts on the turns of whoever drank, so in
+the stamp that is Ana's copy, `ana2`. Far, who prayed, wasn't in the
+rectangle: nobody is recorded for the stamped altar and its cooldown runs
+down on any turn (it used to stay on cooldown for good).
+
+SCENARIO 1564 — A rename names saved templates whose data holds the old name (pass 59)
+--------------------------------------------------------------------------------------
+
+!match new rn59 Renames 10 8
+!match use rn59
+!status def scald59
+!ent add cook Cook 10 5 3 5 footprint_w=2
+!status apply cook scald59 1
+!template save cook cook59
+!ent add plain Plain 10 3 6 5
+!template save plain plain59
+!status rename scald59 sear59
+?? saved data names `scald59`
+?? template `cook59`
+?! plain59
+!assert "status_has('cook', 'sear59')"
+!system tile new default slab59
+!match sync tiles
+!tile place slab59 8 7
+!prefab save floor59 8 7 9 7
+!system tile rename default slab59 flag59
+?? prefab `floor59`
+
+Expected: a template and a prefab keep the names they were saved with, so
+what they make later brings the old name. The rename used to say nothing
+about it; now it lists them, as `!var rename` does for a saved var path.
+
+SCENARIO 1565 — A system import checks zone looks as `!zone def` would (pass 59)
+--------------------------------------------------------------------------------
+
+!system new imp59
+!system zone new imp59 fog59
+!system export imp59 imp59.json
+?file set saves/imp59.json systems.0.zone_definitions.fog59.looks [{"glyph":"x","condition":"1 +"}]
+!system import imp59.json as=imp59b
+?? zone definition `fog59`
+!system list
+?! imp59b
+
+HARNESS-ALLOWS-ERRORS
+
+Expected: a look condition that doesn't parse refuses the import naming
+the definition, and no system is made. It used to be stored and to fail
+silently on every render.
+
+SCENARIO 1566 — A definition command without its name shows its help, and a map shape without a mask keeps the map's name (pass 59)
+-----------------------------------------------------------------------------------------------------------------------------------
+
+!match new hc59 Help 10 8
+!match use hc59
+!status action
+?? Help: status action
+!status action_tags
+?? Help: status action_tags
+!status passive
+?? Help: status passive
+!status effect
+?? Help: status effect
+!status overlay_effect
+?? Help: status overlay_effect
+!zone map=main
+?? Help: zone
+!map shape main
+?? Usage: `!map shape <map> <mask ...>`
+?! `mai`
+!map shape main ####
+!assert "is_void(5, 1) and not is_void(4, 1)"
+
+HARNESS-ALLOWS-ERRORS
+
+Expected: each of the first six commands answered with an unexpected
+error (ref n); they show their help now. `!map shape main` without a mask
+took the last letter of the name for the mask and said no map `mai`
+exists; it names what is missing.
+
+SCENARIO 1567 — `!turn roll` reads named selectors, prints the query's notes and keeps to a player's view (pass 59)
+-------------------------------------------------------------------------------------------------------------------
+
+!match new tr59 Rolls 20 12
+!match use tr59
+!system set default initiative_roll_formula "roll('1d20')"
+!ent add red1 Red1 10 2 2 9 team=red fog_vision_radius=4
+!ent add red2 Red2 10 4 2 8 team=red fog_vision_radius=4
+!ent add ogre Ogre 10 16 9 7 team=blue footprint_w=2 footprint_h=2
+!ent add imp Imp 10 15 9 6 team=blue
+!selector def reds team=red
+!turn roll @reds
+?? Rolled initiative for 2 unit(s)
+?! ogre
+!turn roll hp<max_hp
+?? To compare two vars use `where:`
+!match fog on
+!host access set turn all
+!host access set eval all
+!match bind pov=red
+!as player ana
+!turn roll near:ogre:60
+?? reference entity `ogre` not found
+!turn roll team=blue
+?? No units match; nothing rolled.
+!turn roll
+?? Rolled initiative for 2 unit(s)
+?! ogre
+!eval "ogre"
+?? Unknown identifier 'ogre'.
+?! is a unit
+!eval "red1"
+?? `red1` is a unit
+!as host
+!turn roll team=blue
+?? for no unit this channel's view can see
+
+HARNESS-ALLOWS-ERRORS
+
+Expected: `@reds` rolls the units the selector names (it was refused as an
+unknown unit), and a comparison with a var's name warns as `!find` does.
+Ana reads through the red view: a selector naming the ogre reads it as
+missing, one matching only hidden units matches none, and rolling the
+whole order rolls everyone while the reply counts the units red sees. A
+formula hint doesn't confirm a hidden unit's id. A host's roll still
+reaches the hidden units; in this channel the reply says nothing of them.
+
+SCENARIO 1568 — Leaving a granting zone takes only what the zone gave: a stronger application on top of it stays
+-----------------------------------------------------------------------------------------------------------------
+
+!match new og60 Own 12 8
+!match use og60
+!status def burn60
+!status tick burn60 "status_counter_add(self, 'burn60', -1)"
+!zone def new lava60
+!zone def grant lava60 burn60 level=1
+!zone place lava60 3 3 name=pool60
+!ent add ogre Ogre 30 3 3 5 footprint_w=2
+!status apply ogre burn60 3 duration=4
+!status layers ogre burn60
+?? 1. level 3, 4 turns
+?? 2. level 1, permanent
+!status why ogre burn60
+?? Applied beside them, and kept when they let go: level 3 for 4 turns.
+!turn next
+!turn next
+!status why ogre burn60
+?? level 3 for 3 turns.
+!ent tp ogre 7 6
+?! loses burn60
+!status layers ogre burn60
+?? `ogre`'s `burn60`: level 3, duration 3 (highest level first):
+!assert "len(status_held_by('ogre', 'burn60')) == 0"
+!ent remove ogre
+!ent add imp Imp 10 3 3 5
+!zone def grant lava60 burn60 level=5
+!status apply imp burn60 2 duration=2
+!assert "status_level('imp', 'burn60') == 5"
+!turn next
+!turn next
+!status why imp burn60
+?? level 2 for 1 turn.
+!turn next
+!status why imp burn60
+?! Applied beside them
+!ent tp imp 7 6
+?? Imp loses burn60.
+!assert "not status_has('imp', 'burn60')"
+!ent add elf Elf 10 9 2 4
+!ent set_var elf equipped.ring.grants.burn60 {"level":1,"linger":2}
+!status apply elf burn60 4 duration=6
+!ent unset_var elf equipped.ring
+!status layers elf burn60
+?? 1. level 4, 6 turns
+!assert "len(status_layers('elf', 'burn60')) == 1"
+
+Expected: the bolt's burn 3 for 4 turns lands on the lava's burn 1. The
+2x1 ogre burns at 3 with the lava's permanent 1 under it, both count
+down, and stepping out leaves the bolt's burn with the turns it has left.
+It used to lose the whole burn. An application weaker than the zone's
+(burn 2 under a lava of 5) is kept out of sight, counts down there, and
+once it has run out leaving the zone ends the status. An item's grant
+follows the same rule, its linger included.
+
+SCENARIO 1569 — A grant and what was applied beside it, per stack mode, through a transform, a lost source and a corpse
+-----------------------------------------------------------------------------------------------------------------------
+
+!match new og61 Own 14 8
+!match use og61
+!status def sum61
+!status stack sum61 layered_sum
+!status def add61
+!status stack add61 add_level
+!status def hex61
+!status if_source_lost hex61 remove
+!zone def new mire61
+!zone def grant mire61 sum61 level=2
+!zone def grant mire61 add61 level=2
+!zone def grant mire61 hex61 level=1
+!zone place mire61 3 3 name=mire
+!ent add mage Mage 10 10 3 4 team=red
+!ent add ogre Ogre 30 3 3 5 footprint_w=2 team=blue
+!status apply ogre sum61 3 duration=4
+!status apply ogre add61 3 duration=4
+!status apply ogre hex61 3 duration=5 source=mage
+!assert "status_level('ogre', 'sum61') == 5 and status_level('ogre', 'add61') == 5"
+!assert "status_level('ogre', 'hex61') == 3"
+!ent kill mage
+?? Ogre's hex61 is now level 1 (was 3).
+!status why ogre hex61
+?! Applied beside them
+!ent add wolf Wolf 20 10 6 2
+!ent replace ogre wolf form.old
+!assert "status_level('ogre', 'sum61') == 2 and status_level('ogre', 'add61') == 2"
+!ent revert ogre form.old
+!assert "status_level('ogre', 'sum61') == 5"
+!ent tp ogre 7 6
+!assert "status_level('ogre', 'sum61') == 3 and status_duration('ogre', 'sum61') == 4"
+!assert "status_level('ogre', 'add61') == 3 and status_duration('ogre', 'add61') == 4"
+!assert "not status_has('ogre', 'hex61')"
+!ent add imp Imp 10 3 3 1
+!status apply imp sum61 1 duration=3
+!ent clone imp imp2 9 2
+!assert "status_level('imp2', 'sum61') == 1 and status_duration('imp2', 'sum61') == 3"
+!ent kill imp
+!assert "corpse_status_get('imp', 'sum61', 'level') == 1"
+!as restart
+!match use og61
+!assert "status_level('ogre', 'sum61') == 3"
+
+Expected: under layered_sum and add_level the zone's 2 and the spell's 3
+show as 5, and stepping out leaves 3 for its own 4 turns. When the caster
+of a hex that ends with its source dies, only the caster's part ends: the
+mire goes on holding level 1. A `!ent replace` drops what was applied and
+keeps what the zone holds, and reverting brings it back. A clone and a
+corpse take the unit's own part and none of the zone's.
+
+SCENARIO 1570 — say() and print() put values after a text without {0} fields
+----------------------------------------------------------------------------
+
+!match new sy60 Say 10 8
+!match use sy60
+!ent add ogre Ogre 30 3 3 5 footprint_w=2
+!ent add elf Elf 12 6 6 3
+!eval --as ogre "say('hp is', entity[self].hp)"
+?? hp is 30
+!eval --as ogre "print('{self} against', 'elf', 1.5, ['ogre', 'elf'])"
+?? Ogre against Elf 1.5 Ogre, Elf
+!eval --as ogre "print('{0} only', 'elf', 1.5)"
+?? Elf only
+?! 1.5
+!eval --as ogre "say('{n} left', 'elf', n=2)"
+?? 2 left Elf
+!eval --as ogre "say_to('red', 'secret', 3)"
+?? secret 3
+!match rename sy60 sy61
+!log 3
+?? Ogre against Elf 1.5 Ogre, Elf
+!help function say
+?? the values after it follow
+
+Expected: `say('hp is', x)` reads as Python's print does; the value used
+to be dropped without a word. A unit id among the values prints as its
+name for each view, as in a field. A text with a {0}-style field places
+its values itself.
+
+SCENARIO 1571 — `templates=yes` on a rename moves what saved templates and prefabs hold under the old name
+----------------------------------------------------------------------------------------------------------
+
+!match new tm60 Moves 12 10
+!match use tm60
+!status def burn62
+!status def wet62
+!status removes wet62 burn62
+!zone def new lava62
+!zone def grant lava62 burn62 level=1
+!ent add ogre Ogre 30 3 3 5 footprint_w=2
+!ent set_var ogre equipped.ring.grants.burn62.level 2
+!template save ogre ring62 path=equipped.ring
+!ent set_var ogre status_immune "wet62, ice62"
+!part add ogre ogre_head Head 5 5
+!status apply ogre_head burn62 2 duration=4
+!template save ogre ogre62
+!ent add gob Gob 10 8 6 5
+!template give ring62 gob equipped.ring
+!ent set_var gob equipped.ring.grants.burn62.level 5
+!template save gob gob62
+!ent add ship Ship 50 6 8 1
+!map new deck62 4 4
+!map attach deck62 ship as=deck
+!zone place lava62 2 2 name=brazier map=deck62
+!template save ship ship62
+!zone place lava62 10 9 name=pool62 map=main
+!prefab save room62 1 1 12 10 map=main
+!status rename burn62 sear62
+?? ⚠️ Server templates / prefabs whose saved data names `burn62`, left as saved (what they make brings the old name; `templates=yes` moves it in those you may edit):
+?? - template `ring62`
+!undo command 1
+!status rename burn62 sear62 templates=yes
+?? - template `ring62`: 1 name(s) in the saved data
+?? - template `ogre62`: 2 name(s) in the saved data
+?? - prefab `room62`:
+?! left as saved
+!template refs gob
+?? - `equipped.ring` ← `ring62`: changed `grants`
+!zone def rename lava62 magma62 templates=yes
+?? - template `ship62`: 1 name(s) in the saved data
+?? - prefab `room62`:
+!template spawn gob62 2 7 map=main
+!assert "status_level('gob62', 'sear62') == 5"
+!template spawn ogre62 5 1 map=main
+!assert "status_level('ogre62_head', 'sear62') == 2"
+!template spawn ship62 9 2 map=main
+!assert "zone_def_of(get(zone_names(map='ship62_deck'), 0)) == 'magma62'"
+!prefab show room62
+?? status `sear62`
+?! burn62
+!template trash ring62
+?? ring62
+
+Expected: without `templates=yes` the saved entries are named and left.
+With it a unit's statuses, an item's grants, a partial's data and what a
+template changed of it, a part's status, the zones of a carried map and
+the definitions a prefab carries all take the new name, so what they make
+matches the match. The old versions stay in the trash.
+
+SCENARIO 1572 — `!var rename ... templates=yes` moves the var in saved units and in a whole-vars partial
+--------------------------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new tv60 Moves 12 10
+!match use tv60
+!ent add orc Orc 20 3 3 5 footprint_w=2
+!ent set_var orc stats.str 3
+!ent set_var orc stats.dex 1
+!clamp add orc stats.str max=9
+!template save orc base63 path=.
+!template import orc63 {"name": "Orc", "vars": {"__template": "base63", "stats": {"dex": 4}}}
+!template import brute63 {"name": "Brute", "vars": {"__template": "base63", "stats": {"str": 7}}}
+!template import meek63 {"name": "Meek", "vars": {"__template": "base63", "__removed": ["stats.str"]}}
+!template save orc own63
+!template spawn brute63 7 3
+!ent add rank Rank 5 9 9 1 rank=3 stats.str=2
+!var rename stats.str rank.str templates=yes
+?? ❌ `rank`: value at 'rank' is int, not a dict — cannot set a nested key under it without clobbering. Nothing was renamed.
+!assert "entity[rank].rank == 3 and entity[orc].stats.str == 3"
+!var rename stats.str stats.might templates=yes
+?? - template `base63`: 1 saved unit(s)
+?? - template `brute63`: 1 saved unit(s)
+?? - template `own63`: 1 saved unit(s)
+?! left as saved
+!template show brute63 compact
+?? "stats":{"might":7}
+!template refs brute63
+?? changed `stats.might`
+!template spawn orc63 7 6 id=third
+!assert "entity[third].stats.might == 3 and entity[third].stats.dex == 4"
+!template spawn meek63 2 7
+!template show meek63 compact
+?? "__removed":["stats.might"]
+!assert "var_keys('meek63', 'stats') == ['dex']"
+!template show own63 compact
+?? "stats.might":{"max":9
+
+Expected: the partial every orc is built on moves its data, so a
+template that inherits the var gets it under the new name, one that
+changed it keeps its change, and one that removed it still lacks it. A
+path under a var holding a plain number is refused before anything moves:
+the rename used to replace the 3 with a dict.
+
+SCENARIO 1573 — `!search` and renames read the formulas on carried maps, in a corpse's parts and in a system tile's grant_condition
+------------------------------------------------------------------------------------------------------------------------------------
+
+!match new fi60 Index 10 8
+!match use fi60
+!status def burn64
+!ent add ship Ship 50 6 6 1
+!map new hold64 4 4
+!map attach hold64 ship as=hold
+!tile set 2 2 hooks.on_enter "status_apply(self, 'burn64', 1)" map=hold64
+!template save ship ship64
+!ent add ogre Ogre 5 3 3 1 footprint_w=2 map=main
+!part add ogre ogre_arm Arm 5 5
+!ent set_var ogre_arm actions.jab.body "status_apply(target, 'burn64', 1)"
+!ent kill ogre
+!system tile new default mud64
+!system tile grant default mud64 burn64
+!system tile grant_condition default mud64 "not status_has(self, 'burn64')"
+!search name:status:burn64 templates system
+?? template `ship64` map `hold` tile
+?? corpse `ogre` part `ogre_arm`
+?? tile template `mud64` grant_condition
+!status rename burn64 sear64 templates=yes
+?? corpse `ogre` part `ogre_arm`
+?? - template `ship64`: 1 formula(s)
+!ent revive ogre
+!ent get ogre_arm actions.jab.body
+?? sear64
+
+Expected: the search lists all three, and the rename rewrites the two
+outside the system. They were read by none of the index's tools, so a
+rename left them calling a status that no longer exists.
+
+SCENARIO 1574 — An aura's cells can't be edited by a formula either, and a corpse's vars take `!ent var_add` / `clear_var` (pass 60)
+------------------------------------------------------------------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new pa60 Parity 12 10
+!match use pa60
+!ent add ogre Ogre 30 3 3 5 footprint_w=2
+!zone new mist
+!zone anchor mist ogre 1
+!eval "zone_add_cell('mist', 9, 9)"
+?? is an aura of `ogre`: its cells follow its anchor
+!eval "zone_shift('mist', 1, 1)"
+?? its cells follow its anchor
+!eval "zone_fill('mist', 1, 1, 9, 9)"
+?? its cells follow its anchor
+!assert "zone_size('mist') == 12"
+!zone unanchor mist
+!eval "zone_add_cell('mist', 9, 9)"
+!assert "cell_in_zone(9, 9, 'mist')"
+!ent set_var ogre bag.gem 2
+!ent kill ogre
+!ent var_add ogre bag.gem 3
+?? Corpse `ogre` vars.bag.gem: 2 -> 5
+!ent clear_var ogre bag
+?? removed `gem`; the container stays, empty
+!assert "corpse_has('ogre', 'bag') and not corpse_has('ogre', 'bag.gem')"
+!undo command 1
+!assert "corpse_var('ogre', 'bag.gem') == 5"
+!ent revive ogre
+!assert "entity[ogre].bag.gem == 5"
+
+Expected: `!zone cell add`, `!zone fill` and `!zone shift` refuse an aura,
+whose cells come from its anchor; their formula twins edited it until the
+next move undid it. `!ent var_add` and `!ent clear_var` reach a corpse's
+vars, as var_add() and var_clear() do.
+
+SCENARIO 1575 — A match that takes over another's id leaves none of its files
+---------------------------------------------------------------------------
+!match new m Board 6 6
+!match use m
+!ent add old Old 9 1 1 3
+!turn next
+!ent hp old 5
+!match new q Q 4 4
+!match use q
+!batch match remove m confirm ; match new m Fresh 5 5 ; match use m ; ent add fresh Fresh 7 2 2 3 footprint_w=2 footprint_h=2 ; turn next ; ent hp fresh 6
+!match use m
+!undo turn 1 confirm
+!list
+?? Fresh (fresh)
+?! Old
+!map list
+?? 5x5
+!system set default command_journal_limit 4
+!ent hp fresh 5
+!ent hp fresh 4
+!ent hp fresh 3
+!ent hp fresh 2
+!ent hp fresh 1
+?file list matches/m/journal
+!match new r Again 6 6
+!match use r
+!ent add hero Hero 9 1 1 3
+!system set default command_journal_limit 200
+!ent hp hero 9
+!ent hp hero 7
+!ent hp hero 6
+!system set default command_journal_limit 3
+!ent hp hero 8
+!match rerun
+?file list matches/r/journal
+?! 2.json
+!system set default command_journal_limit 200
+!as restart
+!match use r
+!ent hp hero 6
+?file corrupt matches/r/journal/1.jsonl
+!as restart
+!match use r
+!ent hp hero 5
+!ent hp hero 4
+!as restart
+!match use r
+!match journal 3
+?? `!ent hp hero 4`
+?? `!ent hp hero 5`
+!assert "entity[hero].hp == 4"
+
+Expected:
+- A match deleted and made again under its id in ONE command starts its undo
+  history from 1 again: undoing a turn restores the new board, where the old
+  match's snapshot file was read before.
+- `!match rerun` replaces the journal's files with its own: a second segment of
+  the old journal stayed, and a restart read it after the new one.
+- A journal file cut off in the middle of its last entry (a stop during the
+  save) loses that entry alone; the entries after it are kept across later
+  restarts.
+
+SCENARIO 1576 — A side held by a stun passes the turn on, as a unit does
+---------------------------------------------------------------------------
+!match new m Board 10 10
+!match use m
+!system set default turn_mode team
+!system set default status_default_duration_mode auto
+!status def stun
+!status data stun skips_turn true
+!ent add ogre Ogre 20 1 1 5 footprint_w=2 footprint_h=2 team=red
+!ent add gob Gob 5 5 1 6 team=blue
+!status apply gob stun
+!turn set red
+!turn next
+?? It is now **red**'s turn
+?? `blue`'s turn passes
+!turn next
+?? It is now **red**'s turn
+?! every side is skippable
+!eval "[own_turns('gob'), own_turns('gob', acted=True), own_turns('ogre')]"
+?? [3, 0, 3]
+!ent status gob remove stun
+!ent remove gob
+!status apply ogre stun duration=3
+!turn next
+?? It is now **red**'s turn
+!assert "not status_has('ogre', 'stun') and round_number() == 6"
+
+Expected:
+- Red opens the round, jumping over blue, which is stunned. `!turn next` meets
+  blue twice, at the end of round 1 and as the first side of round 2, and goes
+  back to red. Two passes in a match of two sides counted as "every side" and
+  left the turn on blue.
+- A turn a stun passes over counts as begun for its unit: own_turns('gob') is 3,
+  0 of them acted.
+- A side alone in the match runs its stun down round after round in one
+  `!turn next`, as a unit alone does.
+
+SCENARIO 1577 — !turn set starts a turn as !turn next does, also as the first one
+---------------------------------------------------------------------------
+!match new m Board 10 10
+!match use m
+!match var set log []
+!status def burn
+!status when burn turn_start
+!status tick burn "match_var_set('log', match_var_get('log') + ['tick'])"
+!status def stun
+!status data stun skips_turn true
+!gpassive add g on_turn_start "match_var_set('log', match_var_get('log') + [self])"
+!ent add ogre Ogre 20 1 1 5 footprint_w=2 footprint_h=2
+!ent add gob Gob 5 5 1 3
+!system set default initiative_roll_formula "entity[self].initiative"
+!system set default initiative_reroll_each_round true
+!status apply gob stun
+!turn set gob
+?? It is now `gob`'s turn
+!assert "current_id() == 'gob' and round_number() == 1"
+!ent status gob remove stun
+!status apply ogre burn
+!status apply gob burn
+!match var set log []
+!turn next
+!turn set gob
+!assert "match_var_get('log') == ['ogre', 'tick', 'gob', 'tick']"
+!system set default turn_mode atb
+!match var set log []
+!turn set ogre
+!assert "match_var_get('log') == ['ogre', 'tick']"
+
+Expected:
+- Before the first turn, `!turn set gob` opens round 1 with gob, though the
+  round's initiative roll puts ogre on top and gob is stunned.
+- A turn's start runs the on_turn_start passives, then the turn_start ticks,
+  whoever starts it: `!turn next`, `!turn set` or ATB (the last two ran the
+  ticks first).
+
+SCENARIO 1578 — The forecast knows stunned sides, split groups and jumped sides
+---------------------------------------------------------------------------
+!match new m Board 10 10
+!match use m
+!system set default turn_mode team
+!system set default turnorder_change_policy deferred
+!status def stun
+!status data stun skips_turn true
+!status visibility stun "pov_team == 'red'"
+!ent add ogre Ogre 20 1 1 5 footprint_w=2 footprint_h=2 team=red
+!ent add gob Gob 5 5 1 4 team=blue
+!ent add elf Elf 9 7 1 3 team=green
+!ent add dog Dog 9 9 1 2 team=gold
+!turn next
+!status apply gob stun
+!turn forecast 4
+?? 1. **blue** — skipped (stun)
+!eval "next_turns(4)"
+?? ['green', 'gold', 'red']
+!as view blue
+!turn forecast 4
+?? 1. **blue**
+?! stun
+!turn next
+?? `gob`'s turn skipped.
+?! (stun)
+!undo command 1 confirm
+!as view red
+!status apply gob stun
+!turn next
+?? `gob`'s turn skipped (stun).
+!as view full
+!undo command 1 confirm
+!turn set green
+!eval "next_turns(2)"
+?? ['gold', 'blue']
+!turn next
+?? It is now **gold**'s turn
+!turn grant elf,dog
+!turn forecast 3
+!system set default turn_mode unit
+!turn grant ogre,gob
+!ent set_var gob team red
+!turn grant ogre,gob
+!ent set_var gob team blue
+!turn forecast 5
+
+Expected:
+- A side none of whose units can act is marked skipped in the forecast
+  (turn_forecast_skips `next`: its next turn only) and next_turns() leaves it
+  out; the forecast listed it as acting.
+- A status hidden from a view isn't named to it, in the forecast or in the line
+  saying a turn was skipped.
+- Under `deferred`, a side `!turn set` jumped over (blue) acts after the sides
+  ahead (gold), as a unit does in unit mode.
+- A queued group turn whose units are on two teams by now is listed as the turns
+  it will split into.
+
+SCENARIO 1579 — A wide line across a big map costs its own cells
+---------------------------------------------------------------------------
+!match new m Board 500 500
+!match use m
+!ent add gun Gun 10 1 1 5
+!ent add ogre Ogre 20 250 251 3 footprint_w=2 footprint_h=2
+!ent add far Far 5 480 20 1
+!eval --as gun "len(cells_in_line(1, 1, 500, 500, width=5))"
+?! over the formula_cell_limit
+!eval --as gun "entities_in_line_until(1, 1, 500, 500, 3, viewer='gun', width=5)"
+?? ['gun', 'ogre']
+!eval --as gun "entities_on_los(1, 1, 500, 500, width=5)"
+?? ['ogre']
+!tile set 200 200 opaque true
+!tile set 201 200 opaque true
+!tile set 200 201 opaque true
+!tile set 199 200 opaque true
+!tile set 200 199 opaque true
+!eval --as gun "entities_in_line_until(1, 1, 500, 500, 3, viewer='gun', width=1)"
+?? ['gun']
+
+Expected:
+- A strip five cells wide from corner to corner of a 500x500 map holds a few
+  thousand cells, and is charged for those (it was charged for its bounding
+  box, the whole map, and refused).
+- The searches judge only the cells that hold a unit, so a very wide strip no
+  longer stalls the bot.
+
+SCENARIO 1580 — One unit's status can carry an aura of its own
+---------------------------------------------------------------------------
+!match new m Board 10 10
+!match use m
+!zone def new fire
+!status def rage
+!ent add ogre Ogre 20 4 4 5 footprint_w=2 footprint_h=2
+!ent add gob Gob 5 1 1 3
+!status apply ogre rage
+!status apply gob rage
+!ent status ogre set rage aura.definition fire
+!ent status ogre set rage aura.radius 1
+!assert "zone_size('fire') == 16 and zone_owner('fire') == 'ogre'"
+!ent move ogre 1 right
+!assert "cell_in_zone(7, 6, 'fire') and not cell_in_zone(3, 3, 'fire')"
+!ent status ogre unset rage aura
+!assert "not zone_exists('fire')"
+
+Expected:
+- An aura set on one unit's instance of a status gives that unit alone the zone,
+  around its whole 2x2 body. It worked only while some status definition of
+  the match had an aura too.
+
+SCENARIO 1581 — A save cut short between an undo step's file and the index
+---------------------------------------------------------------------------
+!match new pm PM 8 6
+!match use pm
+!system set default autosave_command_retention_max 2
+!system set default autosave_round_retention 1
+!ent add a A 20 1 1 5 footprint_w=2 footprint_h=2
+!turn next
+!ent hp a -1
+!ent hp a -2
+!ent hp a -3
+?file copy matches/pm/history/index.json old/index.json
+?file copy matches/pm/history/5.json old/5.json
+!ent hp a -4
+!as restart
+?file delete matches/pm/history/7.json
+?file move old/5.json matches/pm/history/5.json
+?file move old/index.json matches/pm/history/index.json
+!as restart
+!match use pm
+!turn next
+!undo command 1 confirm
+!log 3
+?? spawned at (1,1)
+!assert "entity[a].hp == 17"
+!ent hp a -5
+!ent hp a -6
+!undo command 2 confirm
+!log 4
+?? showing 3 of 3
+!assert "entity[a].hp == 17"
+
+Expected:
+- The files are put as a stop leaves them: `!ent hp a -4` pruned the step before
+  `-2`, so the step before `-3` was written anew, building on an earlier one,
+  and the index still says what it built on before.
+- A start believes the step's own file. It believed the index, and the undo
+  brought back a board where the first hit was logged twice.
+- Pruning older steps afterwards (`!turn next`) keeps the step right too.
+
+SCENARIO 1582 — Journals and the systems file after a restore, a crash and a first save that stopped
+---------------------------------------------------------------------------
+!match new js Js 10 8
+!match use js
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2
+!as channel red
+!match use js
+!match bind pov=red
+!as channel CLI
+!ent hp ogre -3
+!match remove js confirm
+!match restore js
+!as restart
+!match use js
+!match journal 2
+?? stored state after `!match restore js`
+!ent hp ogre -4
+!match journal export js.json
+?file copy saves/js.json ../rj/saves/js.json
+!as server rj
+!match replay js.json
+?? ✅ The state matched the recording after every command.
+!assert "entity[ogre].hp == 23"
+!as server local
+!as player bob
+!ent set_var ogre gold 5
+!as host
+!batch approve r1 ; as crash boom
+!assert "not var_has('ogre', 'gold')"
+!ent hp ogre -1
+!match journal export jc.json
+?file copy saves/jc.json ../rc/saves/jc.json
+!as server rc
+!match replay jc.json
+?? ✅ The state matched the recording after every command.
+!assert "entity[ogre].hp == 22 and not var_has('ogre', 'gold')"
+!as server fresh
+!system set default corpse_line_format gone
+?file delete systems.json
+!as restart
+!match new a A 5 5
+?file list
+?? systems.json
+!as restart
+!match use a
+
+Expected:
+- A match brought back from the trash comes back bound to no channel, and its
+  journal records that as the restore's doing; the next start found the
+  journal behind the match and noted it as `(loaded from disk)`.
+- A batch that approves a request and then crashes takes the approved change
+  back; the journal records the state after it (the approved command has an
+  entry of its own).
+- A server whose systems.json isn't there (a stop during its first save, no
+  match yet) gets the file with its next save. The bot took it for written,
+  and the start after the first match locked the server.
+
+SCENARIO 1583 — Pulling a big body: the drag goes by the body's nearest side (a 3x3 ogre hooked from straight ahead comes straight), stops once the body covers the point, and cell_behind reads an even-sized origin at its true middle
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new pb Pull 14 10
+!match use pb
+!system set default allow_diagonal_movement true
+!ent add ogre Ogre 30 8 4 5 footprint_w=3 footprint_h=3
+!ent add hook Hook 10 2 5 4
+!ent pull ogre 2 5 3
+?? Pulled `ogre` 3 cell(s) toward (2,5) to (5,4).
+!assert "[entity[ogre].x, entity[ogre].y] == [5, 4]"
+!ent pull ogre 2 5 9
+!assert "[entity[ogre].x, entity[ogre].y] == [3, 4] and entity_distance('ogre', 'hook') == 1"
+!ent pull ogre 10 6 9
+!assert "[entity[ogre].x, entity[ogre].y] == [8, 4] and occupies('ogre', 10, 6)"
+!eval "pull_entity('ogre', 9, 5, 4)"
+?? = `0`
+!ent pull ogre 13 9 2
+!assert "[entity[ogre].x, entity[ogre].y] == [10, 6]"
+!ent add cart Cart 10 5 1 2 footprint_w=2
+!ent add wall Wall 10 3 3 1 footprint_w=3
+!assert "cell_behind('wall', 'cart') == [2, 4]"
+!assert "cell_behind('wall', [5, 1]) == [5, 4] and cell_behind('wall', [6, 1]) == [2, 4]"
+
+Expected: the hook stands level with the ogre's middle row, so each step of
+the pull is straight to the left: from (8,4) to (5,4), then to (3,4), beside
+the hook, where the hook's own cell stops it. (Measured from the ogre's
+top-left cell, it was a row off, and the ogre drifted down on the way.) A
+point ahead of the ogre stops the drag once its body covers it, so a pull
+toward a cell it already covers moves it 0 cells; a point past its corner
+pulls it diagonally. The cart covers (5,1) and (6,1): its middle lies on the
+line between them, right of the wall's last cell, so the cell behind the wall
+is past its lower left corner. (Its middle was rounded down to (5,1), level
+with the wall, and the answer was straight below.)
+
+SCENARIO 1584 — Regions and seats on thin bodies: the front of a body one cell deep is its whole front edge, and riders keep their places when the vehicle turns
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new rs Seats 12 10
+!match use rs
+!ent add boat Boat 40 3 3 5 footprint_h=3
+!part add boat bow Bow 5 5
+!part region bow front
+!part add boat rail Rail 5 5
+!part region rail left
+!ent face boat up
+!assert "footprint_cells('bow') == [[3, 3]] and footprint_cells('rail') == [[3, 3], [3, 4], [3, 5]]"
+!ent face boat down
+!assert "footprint_cells('bow') == [[3, 5]] and footprint_cells('rail') == [[3, 3], [3, 4], [3, 5]]"
+!ent face boat right
+!assert "footprint_cells('bow') == [[3, 3], [3, 4], [3, 5]] and footprint_cells('rail') == [[3, 3]]"
+!ent face boat left
+!assert "footprint_cells('rail') == [[3, 5]]"
+!ent add wagon Wagon 40 7 4 4 footprint_w=2 footprint_h=2
+!ent set_var wagon slots.bench.capacity 2
+!ent set_var wagon slots.bench.region front
+!ent add ann Ann 10 1 9 3
+!ent add bob Bob 10 2 9 2
+!mount ann wagon bench
+!mount bob wagon bench
+!ent face wagon up
+!assert "[[entity[ann].x, entity[ann].y], [entity[bob].x, entity[bob].y]] == [[7, 4], [8, 4]]"
+!ent face wagon down
+!assert "[[entity[ann].x, entity[ann].y], [entity[bob].x, entity[bob].y]] == [[8, 5], [7, 5]]"
+!ent face wagon right
+!assert "[[entity[ann].x, entity[ann].y], [entity[bob].x, entity[bob].y]] == [[8, 4], [8, 5]]"
+
+Expected: a boat 1 wide and 3 long. Its bow follows the facing: the end cell
+it faces, or the whole side when it lies across. No cell lies left of a body
+1 wide, so its left rail runs along all of it; lying across, the rail is the
+end on its left. (A region no cell matched used to fall back to the body's
+top-left cell, which is the bow at one facing and the stern at another.) On
+the wagon Ann sits front left and Bob front right at every facing. (The seats
+were given out in map order, so the two swapped sides when it turned round.)
+
+SCENARIO 1585 — A message format of two lines, and a name of two lines: a channel that can't see the unit reads neither line, and names stay names
+--------------------------------------------------------------------------------------------------------------------------------------------------
+!match new ml Lines 12 6
+!match use ml
+!system set default death_message_format "💀 {name} falls\nThe earth shakes under {id}."
+!system set default status_gained_message_format "{name} gains {status}\nMark on {id}"
+!system set default damage_message_format "{name} is hit for {amounts}\nBlood on {id}{?breakdown?}\n({breakdown}){/?}"
+!system set default damage_breakdown_visibility hosts
+!ent add scout Scout 10 1 1 5 team=blue fog_vision_radius=2
+!ent add spy Spy 10 11 5 4 team=red
+!ent rename spy "Red\nBaron"
+!status def burn
+!match fog on
+!eval "deal_damage('spy', 2)"
+?? Blood on spy
+?? (2
+!eval "say('{n} waits', n='spy', about=None)"
+?? Baron waits
+?! #ml|
+!match bind pov=blue
+!eval "deal_damage('spy', 1)"
+?! Blood on
+?! Baron
+!eval "status_apply('spy', 'burn')"
+?! Mark on
+!eval "say('{n} waits', n='spy', about=None)"
+?? someone waits
+?! Baron
+!eval "say_to('red', 'one\\ntwo')"
+?! two
+!eval "kill('spy')"
+?! earth
+!eval "deal_damage('scout', 1)"
+?? Blood on scout
+?! (1
+
+Expected: in the open channel each message prints both its lines. In blue's
+channel, which can't see the spy, neither line shows: before, only the first
+line carried the mark that hides it, and "Blood on spy" or "The earth shakes
+under spy." told blue what happened. A name typed over two lines stays inside
+its marker, so blue reads `someone` and the open channel both lines of the
+name (it printed the marker with the unit's id). Blue's own scout's message
+shows both lines without the breakdown, which only hosts read.
+
+SCENARIO 1586 — Zones keep the order they were made in through a formula taken back, an undo, a restart, a clone and a prefab: of two on one draw layer the later one draws on top
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new zo Order 6 3
+!match use zo
+!zone new water
+!zone fill water 1 1 3 1
+!zone glyph water W
+!zone new bridge
+!zone fill bridge 2 1 4 1
+!zone glyph bridge B
+!map
+?? 1 W B B B . .
+!ent add a A 5 6 3 1
+!eval "entity[a].hp = 3\nfire_nothing = entity[a].nope"
+?? Nothing was changed
+!map
+?? 1 W B B B . .
+!undo command 1 confirm
+!map
+?? 1 W B B B . .
+!as restart
+!match use zo
+!map
+?? 1 W B B B . .
+!match clone zo2
+!match use zo2
+!map
+?? 1 W B B B . .
+!match use zo
+!prefab save ford 1 1 6 3
+!map new ford2 from=ford
+!map ford2
+?? 1 W B B B . .
+
+Expected: the bridge was made after the water, so it draws over it, and it
+still does after a formula that is taken back, an undo, a restart, in a
+clone and in a prefab's copy. (The
+saved form listed zones by name, so `water` came back after `bridge` and
+covered it.)
+
+SCENARIO 1587 — A line's sight check starts and ends where the line does: from a void cell, across a void under los=move, and `los` on !reveal_fog's cone and line
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+!match new lv Voids 12 8
+!match use lv
+!tile set 7 4 opaque true
+!eval "cells_in_line(5, 5, 12, 3, los='sight')"
+?? = `[[5, 5], [6, 5], [7, 5], [7, 4]]`
+!map void add 5 5
+!eval "cells_in_line(5, 5, 12, 3, los='sight')"
+?? = `[[6, 5], [7, 5], [7, 4]]`
+!eval "shape_cells('line 5 5 12 3 los')"
+?? = `[[7, 4], [6, 5], [7, 5]]`
+!map void add 4 1
+!assert "cells_in_line(1, 1, 9, 1, los='move') == [[1, 1], [2, 1], [3, 1]]"
+!assert "len(cells_in_line(1, 1, 9, 1, los='sight')) == 8"
+!reveal_fog red line 5 5 12 3 los
+?? Revealed 3 cell(s) to team `red`
+!reveal_fog red cone 5 5 right 6 30 los
+?? Revealed
+!reveal_fog red line 1 1 9 1 los=move turns=2
+?? Revealed 3 cell(s) to team `red` for 2 round(s)
+
+Expected: the wall at (7,4) stops the line from (5,5) whether its first cell
+exists or not. (A void or off-map end was dropped before the check, which
+then traced the line between the cells left: one that passed beside the
+wall.) A void stops a move line, and nothing past it counts. !reveal_fog
+takes `los` after a cone's half angle and after a line, as every other area
+command does.
+
+SCENARIO 1588 — Body parts turn with their body (parts_turn_with_body): a dragon's head and tail, a turret's own aim, a walk, a formula, an undo, a restart, and hits judged by side
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pt Parts 20 20
+!match use pt
+!ent add dragon Dragon 40 8 8 10 footprint_w=3 footprint_h=3
+!part add dragon head Head 10 10
+!part add dragon tail Tail 10 10
+!part region tail back
+!part add head fang Fang 2 2
+!assert "facing_of('head') == facing_of('dragon') and facing_of('tail') == facing_of('dragon') and facing_of('fang') == facing_of('head')"
+!ent face dragon up
+!assert "facing_of('dragon') == 'up' and facing_of('head') == 'up' and facing_of('tail') == 'up' and facing_of('fang') == 'up'"
+!assert "side_hit('dragon', 10, 5) == 'front' and side_hit('head', 10, 5) == 'front' and side_hit('head', 10, 13) == 'back'"
+!assert "side_hit('dragon', 11, 9) == side_hit('head', 11, 9)"
+!ent face head left
+!assert "facing_of('dragon') == 'up' and facing_of('head') == 'left' and facing_of('fang') == 'left' and facing_of('tail') == 'up'"
+!ent face dragon cw
+!assert "facing_of('dragon') == 'right' and facing_of('head') == 'up' and facing_of('fang') == 'up' and facing_of('tail') == 'right'"
+!ent move dragon 1 down
+?? facing down
+!assert "facing_of('head') == 'right' and facing_of('fang') == 'right' and facing_of('tail') == 'down'"
+!eval "set_facing('dragon', 'left')"
+!assert "facing_of('head') == 'down' and facing_of('fang') == 'down' and facing_of('tail') == 'left'"
+!undo command 1
+!assert "facing_of('dragon') == 'down' and facing_of('head') == 'right' and facing_of('fang') == 'right' and facing_of('tail') == 'down'"
+!as restart
+!assert "facing_of('dragon') == 'down' and facing_of('head') == 'right' and facing_of('tail') == 'down'"
+!ent push dragon left 1
+!assert "facing_of('dragon') == 'down' and facing_of('head') == 'right'"
+!system set default allow_diagonal_facing true
+!ent face dragon down_left
+!assert "facing_of('head') == 'down_right' and facing_of('tail') == 'down_left'"
+
+Expected: parts start out facing the way their body does. The dragon turns
+up and every part with it, so a hit from ahead is a hit to the front of the
+head too, measured on the whole body. (The head kept the facing it spawned
+with, so the same hit read as its back.) The head turns left by itself, its
+fang with it; when the dragon turns a quarter clockwise the head does as
+well, still looking to the dragon's left. A walk turns them the same way, a
+push turns nobody. With diagonal facings on, an eighth of a turn carries
+over too.
+
+SCENARIO 1589 — Turned parts on every road a body takes: clone, template, prefab turned a quarter, summon, transform and revert, revive, another match
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new other Other 12 12
+!match new pr Roads 24 24
+!match use pr
+!ent add tank Tank 30 3 3 10 footprint_w=2 footprint_h=2
+!part add tank turret Turret 10 10
+!ent face tank up
+!ent face turret left
+!ent clone tank tankb 8 3
+!assert "facing_of('tankb') == 'up' and facing_of('tankb_turret') == 'left'"
+!template save tank tanky
+!template spawn tanky 12 3
+!assert "facing_of('tanky') == 'up' and facing_of(parts('tanky')[0]) == 'left'"
+!prefab save pad 3 3 4 4
+!prefab stamp pad 16 3 rotate=90
+!assert "facing_of('tank2') == 'right' and facing_of(parts('tank2')[0]) == 'up'"
+!ent add orc Orc 10 3 10 1
+!ent face orc down
+!ent transform orc tank stash
+!assert "facing_of('orc') == 'down' and facing_of(parts('orc')[0]) == 'right'"
+!ent face orc left
+!ent store_entity_into_var orc orc form
+!ent revert orc stash
+!assert "facing_of('orc') == 'left' and len(parts('orc')) == 0"
+!system set default spawn_face_toward_center false
+!system set default spawn_default_facing right
+!ent store_entity_into_var tank orc form
+!eval --as orc "summon_from('form', 20, 20)"
+!assert "facing_of('tank3') == 'right' and facing_of(parts('tank3')[0]) == 'up'"
+!eval "summon({'name': 'golem', 'vars': {'hp': 9, 'max_hp': 9}, 'parts': {'arm': {'facing': 'left', 'vars': {'hp': 3, 'max_hp': 3}}, 'leg': {'vars': {'hp': 3, 'max_hp': 3}}}}, 20, 12)"
+!assert "facing_of('golem') == 'right' and facing_of('arm') == 'up' and facing_of('leg') == 'right'"
+!ent kill tank
+!ent revive tank
+!assert "facing_of('tank') == 'up' and facing_of('turret') == 'left'"
+!ent transfer tank other 5 5
+!match use other
+!assert "facing_of('tank') == 'up' and facing_of('turret') == 'left'"
+
+Expected: every copy keeps the turret pointing to the tank's left. A unit
+that ends up facing another way than the form did (a transform keeps the
+unit's own facing, a summon faces as any new unit) turns the form's parts
+along: the turret of a tank that looks down points right. (They kept the
+direction the form had them in.) A part of a hand-written form is read
+relative to a form that faces up, and one that names no facing looks where
+its body does.
+
+SCENARIO 1590 — Parts that keep their own aim: __turns_with_body on a turret and on a located part, the rule off, an acting part's facing, a group turn, a turret's cone aura, a howdah's seats
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new pa Aim 20 20
+!match use pa
+!ent add tank Tank 30 8 8 10 footprint_w=2 footprint_h=3
+!part add tank turret Turret 10 10
+!ent add gob Gob 9 15 9 3
+!ent face tank up
+!ent face turret left
+!zone new arc
+!zone anchor arc turret 2 shape=cone arc=90
+!assert "cell_in_zone(7, 9, 'arc') and not cell_in_zone(8, 7, 'arc')"
+!ent face tank right
+!assert "facing_of('turret') == 'up' and cell_in_zone(8, 7, 'arc') and not cell_in_zone(7, 9, 'arc')"
+!ent set_var turret actions.shot.target entity
+!ent set_var turret actions.shot.body "say('bang')"
+!ent face tank up
+!action turret shot gob
+!assert "facing_of('tank') == 'right' and facing_of('turret') == 'right'"
+!ent set_var turret __turns_with_body false
+!ent face tank up
+!assert "facing_of('tank') == 'up' and facing_of('turret') == 'right'"
+!ent face turret down
+!action turret shot gob
+!assert "facing_of('tank') == 'up' and facing_of('turret') == 'right'"
+!ent unset_var turret __turns_with_body
+!ent group add crew turret tank
+!ent face group:crew cw
+!assert "facing_of('tank') == 'right' and facing_of('turret') == 'down'"
+!ent face group:crew left
+!assert "facing_of('tank') == 'left' and facing_of('turret') == 'left'"
+!part locate turret 14 14
+!ent face tank up
+!assert "facing_of('turret') == 'left'"
+!ent set_var turret __turns_with_body true
+!ent face tank right
+!assert "facing_of('turret') == 'up'"
+!ent unset_var turret __turns_with_body
+!part glue turret
+!assert "facing_of('turret') == 'right'"
+!ent add elephant Elephant 50 3 15 2
+!part add elephant howdah Howdah 10 10 footprint_w=3 footprint_h=3
+!ent face elephant up
+!ent set_vars howdah slots.lookout.region=front
+!ent add rat Rat 5 1 1 1
+!mount rat howdah lookout
+!assert "entity[rat].y == 15"
+!ent face elephant down
+!assert "facing_of('howdah') == 'down' and entity[rat].y == 17"
+!system set default parts_turn_with_body false
+!ent face tank down
+!assert "facing_of('tank') == 'down' and facing_of('turret') == 'right'"
+
+Expected: the turret's cone aura points where the turret does and swings
+round with the tank. When the turret fires, the tank turns toward the target
+and the turret with it. With `__turns_with_body` false the turret holds its
+aim while the tank turns, and firing turns it alone. A group turned `cw`
+turns each member once (the turret went round twice), and an absolute
+direction reaches the body before its part. A part on its own cell keeps its
+facing unless the var says true; glued back, it faces the tank's way. The
+howdah's lookout moves to the new front as the elephant turns. With the rule
+off, parts keep the facing they have.
+
+SCENARIO 1591 — A glued part is as far away as the body it sits on: entity_distance, !dist, near:, nearest_cell, zone_distance and a burst from it; an action's range check
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new gd Reach 14 12
+!match use gd
+!ent add dragon Dragon 30 4 4 10 footprint_w=3 footprint_h=3 team=red
+!part add dragon head Head 10 10
+!part add head fang Fang 3 3
+!part add dragon wing Wing 5 5
+!part locate wing 3 4
+!ent add hero Hero 10 7 7 8 team=blue
+!assert "entity_distance('hero', 'dragon') == 1 and entity_distance('hero', 'head') == 1 and entity_distance('fang', 'hero') == 1"
+!assert "entity_distance('hero', 'wing') == 4"
+!assert "nearest_cell('head', 'hero') == [6, 6] and nearest_cell('hero', 'head') == [7, 7]"
+!dist hero head
+?? **1**
+!dist head 9 6
+?? **3**
+!find near:head:1 ids
+?? hero
+!zone new pit
+!zone add pit 6 8
+!assert "zone_distance('head', 'pit') == zone_distance('dragon', 'pit') and zone_distance('head', 'pit') == 2"
+!assert "shape_cells('burst from=head 1') == shape_cells('burst from=dragon 1') and len(shape_cells('burst from=head 1')) == 25"
+!ent set_var hero actions.stab.target entity
+!ent set_var hero actions.stab.target_condition "entity_distance(self, target) <= 1"
+!ent set_var hero actions.stab.body "damage_part(target, 4)"
+!action hero stab head
+!assert "entity[head].hp == 6"
+!action hero stab wing
+?! used action
+!assert "entity[wing].hp == 5"
+!eval "damage_spread('dragon', 4, 'uniform', origin_x=7, origin_y=7, radius=1)"
+!assert "entity[head].hp == 2 and entity[wing].hp == 5 and entity[dragon].hp == 30"
+
+Expected: the hero stands at the dragon's lower right corner, one cell from
+it, so its glued head and the fang on the head are one cell away too and the
+stab reaches them. (They were measured to the dragon's top-left cell, 3
+away.) The wing has a cell of its own and is measured there. nearest_cell
+gives the body's cell the distance is measured to, and a burst measured from
+the head covers what one from the dragon does. A blast of radius 1 at the
+hero's cell reaches the dragon, so the head takes it and the wing doesn't.
+
+SCENARIO 1592 — A move ends where its exit hooks leave the unit: seated by one, sent elsewhere, its landing cell taken, a swap partner gone, a big body over two portal cells, a death on the way to another map
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new sh Hooks 12 12
+!match use sh
+!ent add horse Horse 20 8 8 3
+!ent set_var horse slots.saddle.capacity 1
+!ent add hero Hero 10 2 2 9
+!tile hook 2 2 on_exit "mount(self, 'horse', 'saddle')"
+!ent move hero 3 right
+?? 0 step(s) to (8,8)
+!assert "mount_of('hero') == 'horse' and entity[hero].x == 8 and entity[hero].y == 8"
+!mount dismount hero 4 4
+!tile hook 4 4 on_exit "move_entity(self, 10, 2)\nmatch.exits = match_var_get('exits', 0) + 1"
+!ent tp hero 4 9
+?? `hero` is at (10,2) after the triggered effects, not at (4,9).
+!assert "entity[hero].x == 10 and entity[hero].y == 2 and match_var_get('exits') == 1"
+!ent add rat Rat 5 6 6 4
+!tile hook 6 6 on_exit "move_entity('horse', 6, 9)"
+!ent tp rat 6 9
+?? 🛑 `rat` stays at (6,6)
+!assert "entity[rat].y == 6 and cell_entity(6, 9) == 'horse'"
+!ent add cat Cat 5 1 11 4
+!tile hook 1 11 on_exit "remove_entity('rat')"
+!ent swap cat rat
+?? `cat` and `rat` didn't swap.
+!assert "entity[cat].x == 1 and entity[cat].y == 11 and not exists('rat')"
+!ent add ogre Ogre 30 1 5 4 footprint_w=2 footprint_h=2
+!tile hook 4 5 on_enter "move_entity(self, 9, 4)\nmatch.jumps = match_var_get('jumps', 0) + 1"
+!tile hook 4 6 on_enter "move_entity(self, 9, 4)\nmatch.jumps = match_var_get('jumps', 0) + 1"
+!ent move ogre 5 right
+?? 2 step(s) to (9,4)
+!assert "entity[ogre].x == 9 and entity[ogre].y == 4 and match_var_get('jumps') == 1"
+!map new cave 6 6
+!ent add wolf Wolf 8 1 1 2 map=main
+!tile hook 1 1 on_exit "kill(self)" map=main
+!zone new den map=main
+!zone cell add den 1 1
+!zone hook den on_exit "match.howls = match_var_get('howls', 0) + 1"
+!ent tp wolf 3 3 cave
+?? was then removed by a triggered effect
+!assert "corpse_cell('wolf') == [1, 1, 'main'] and match_var_get('howls', 0) == 0"
+
+Expected: the walk that a hook turned into a ride ends in the saddle with 0
+steps taken (the hero used to walk on, still seated). The hero's teleport ends
+where the exit hook sent it, and that hook runs once (it set itself off 16
+times). The rat's landing cell is taken by the horse its own hook moved, so it
+stays, with a line saying why (both stood on it). The cat has nobody left to
+swap with and stays. The ogre covers two portal cells at once and jumps once.
+The wolf dies on its way out of `main`: its corpse lies there and the den's
+exit hook doesn't run for a dead wolf.
+
+SCENARIO 1593 — Seats: a dismount onto a taken cell, seat mates placed anew, hooks that throw the rider off or destroy the vehicle, unknown slots
+----------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new st Seats 12 12
+!match use st
+!ent add cart Cart 40 4 4 5 footprint_w=2 footprint_h=2
+!ent set_var cart slots.bench.capacity 2
+!ent set_var cart slots.bench.region front
+!ent set_var cart slots.hold.capacity 2
+!ent add ann Ann 10 1 1 9
+!ent add bob Bob 10 1 2 8
+!ent add cid Cid 10 1 3 7
+!ent add post Post 10 9 9 1
+!mount cid cart hold
+!mount dismount cid 9 9
+?? already occupied
+!assert "mount_of('cid') == 'cart'"
+!mount ann cart bench
+!mount bob cart bench
+!assert "entity[ann].x == 5 and entity[ann].y == 5 and entity[bob].x == 4 and entity[bob].y == 5"
+!mount dismount ann 1 1
+!assert "entity[bob].x == 5 and entity[bob].y == 5"
+!ent set_var cart slots.bench.region back
+!assert "entity[bob].y == 4"
+!assert "slot_capacity('cart', 'bench') == 2"
+!passive add ann bail on_mounted "dismount(self)"
+!mount ann cart bench
+?? `ann` started to mount; after the triggered effects it stands at
+!assert "mount_of('ann') == ''"
+!eval "match.seated = mount('ann', 'cart', 'bench')"
+!assert "match_var_get('seated') == False"
+!passive remove ann bail
+!passive add ann doom on_mounted "remove_entity('cart')"
+!mount ann cart bench
+?! mounted `cart` in slot
+!assert "not exists('cart') and mount_of('ann') == '' and mount_of('bob') == '' and mount_of('cid') == ''"
+!ent add cart Crate 5 11 11 1
+!assert "riders('cart') == []"
+
+Expected: cid rides hidden in the hold and can't be put down on the post's
+cell (both ended up there). Two riders share the front bench; when ann steps
+down bob slides to the first place, and a bench moved to the back takes him
+along at once. A rider thrown off by its own boarding hook is reported where
+it stands, and `mount()` answers False. When the boarding hook destroys the
+cart, everyone on it gets off, and a new unit named `cart` carries nobody.
+
+SCENARIO 1594 — A slot that doesn't exist is named
+--------------------------------------------------
+
+HARNESS-ALLOWS-ERRORS (two misspelled slots on purpose)
+
+!match new sl Slots 8 8
+!match use sl
+!ent add cart Cart 40 4 4 5
+!ent set_var cart slots.bench.capacity 2
+!ent set_var cart slots.hold.capacity 1
+!ent add post Post 10 6 6 1
+!eval "slot_capacity('cart', 'benhc')"
+?? slot_capacity: `cart` has no slot `benhc` (slots: `bench`, `hold`).
+!eval "slot_free('post', 'bench')"
+?? slot_free: `post` has no slot `bench` (slots: none).
+
+Expected: a misspelled slot is refused with the slots the unit has (it read
+as an empty slot).
+
+SCENARIO 1595 — Copies whose arrival hooks move or remove them: a template with parts, a clone, a snake missing a segment
+------------------------------------------------------------------------------------------------------------------------
+
+!match new cp Copies 14 14
+!match use cp
+!ent add dragon Dragon 30 2 2 5
+!part add dragon head Head 10 10
+!part add dragon wing Wing 5 5
+!part locate wing 4 2
+!template save dragon wyrm
+!gpassive add gate on_entity_spawned "move_entity(self, 12, 12) if self == 'wyrm' else None"
+!template spawn wyrm 8 8
+?? at (12,12)
+!assert "entity[wyrm].x == 12 and entity[wyrm_wing].x == 14 and entity[wyrm_wing].y == 12 and part_of('wyrm_head') == 'wyrm'"
+!gpassive remove gate
+!gpassive add gate on_entity_spawned "remove_entity(self)"
+!ent clone dragon drake 8 8
+?? (gone on arrival)
+!assert "not exists('drake') and not exists('drake_wing') and not exists('drake_head')"
+!template spawn wyrm 8 4 id=wisp
+?? (gone on arrival)
+!assert "not exists('wisp') and not exists('wisp_wing') and not exists('wisp_head')"
+!ent add moth Moth 1 7 7 1
+?? (gone on arrival)
+!gpassive remove gate
+!ent add worm Worm 10 2 10 4
+!part segment worm s1 S1 5 5
+!part segment worm s2 S2 5 5
+!part segment worm s3 S3 5 5
+!gpassive add cull on_entity_spawned "remove_entity(self) if self == 'asp_s2' else None"
+!ent clone worm asp 9 5
+!assert "entity[asp_s1].__follows == 'asp' and entity[asp_s3].__follows == 'asp_s1' and not exists('asp_s2')"
+!ent move asp 2 up
+!assert "exists('asp_s3')"
+
+Expected: the wyrm's hook moves it to (12,12) before its parts exist, and
+they are made around where it stands now. A clone, a template spawn and an
+added unit that remove themselves on arrival bring no parts, and each reply
+says the unit is gone. When a snake's copy loses its middle segment on
+arrival, the last one follows the one ahead of it (it followed the lost id).
+
+SCENARIO 1596 — Riders kept on a wreck: a revive takes them back to their seats, a wreck that is gone lets them go
+----------------------------------------------------------------------------------------------------------------
+
+!match new wr Wreck 14 14
+!match use wr
+!ent add cart Cart 20 4 4 5 footprint_w=2 footprint_h=2
+!ent set_var cart slots.bench.capacity 2
+!ent set_var cart slots.bench.region front
+!ent set_var cart __mount_on_vehicle_death keep
+!ent add ann Ann 10 1 1 9
+!ent add bob Bob 10 1 2 8
+!mount ann cart bench
+!mount bob cart bench
+!ent kill cart
+!ent revive cart
+!assert "mount_of('ann') == 'cart' and mount_of('bob') == 'cart' and entity[ann].x == 5 and entity[ann].y == 5 and entity[bob].x == 4"
+!ent kill cart
+!corpse remove cart
+!assert "mount_of('ann') == '' and mount_of('bob') == ''"
+!ent add cart Barrel 5 12 2 1
+!assert "riders('cart') == [] and mount_of('ann') == ''"
+!ent tp cart 12 6
+!assert "entity[ann].x != 12 and entity[bob].x != 12"
+
+Expected: the riders stay with the wreck and sit on the bench again once the
+cart is revived. When the wreck is removed they are free units, so a barrel
+later given the id `cart` has no riders and pulls nobody along (it took both
+with it).
+
+SCENARIO 1597 — ATB: the unit whose bar fills first is removed by the hook on its own charge
+-------------------------------------------------------------------------------------------
+
+!match new at Bars 10 10
+!match use at
+!system set default turn_mode atb
+!system set default atb_charge_formula "entity[self].speed"
+!ent add fast Fast 10 1 1 5 speed=30
+!ent add slow Slow 10 3 3 5 speed=10
+!ent add mid Mid 10 5 5 5 speed=20
+!passive add fast fuse on_var_written "remove_entity(self) if entity[self].atb_charge >= 100 else None" target=atb_charge
+!turn next
+?? passive `fast.fuse` fired on `fast`
+!assert "not exists('fast') and current_id() == 'mid'"
+!turn next
+!assert "current_id() in ['mid', 'slow']"
+
+Expected: `fast` fills its bar first, and the hook watching that bar removes
+it, so the turn goes to `mid`, whose bar fills next (the turn went to a unit
+that had left). The hook's line shows.
+
+SCENARIO 1598 — Hooks that multiply: hook_chain_limit, a damage step that deals damage, a kill effect that kills, a death effect that revives and kills
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new ch Chains 12 12
+!match use ch
+!ent add hero Hero 1000 5 5 5 a=0
+!gpassive add twice on_var_changed "entity[self].a = entity[self].a + 1\nentity[self].a = entity[self].a + 1" target=a
+!system set default hook_chain_limit 40
+!ent set_var hero a 1
+?? Hooks set off 40 more in one chain (hook_chain_limit)
+!assert "entity[hero].a == 83"
+!system unset default hook_chain_limit
+!ent set_var hero a 1
+?? Hooks set off 1000 more in one chain
+!gpassive remove twice
+!damage step add echo side=defender "deal_damage(defender, 1)\ndeal_damage(defender, 1)"
+!system set default hook_chain_limit 60
+!ent damage hero 5
+?? damage step `echo` was passed over: steps dealing damage nested 16 deep
+!damage step edit echo filter="not echo" "deal_damage(defender, 1, packet_tags='echo')"
+!ent set_var hero hp 100
+!ent damage hero 5
+?! was passed over
+!assert "entity[hero].hp == 94"
+!damage step remove echo
+!system set default default_kill_function_effects "entity[self].hp = 0\nkill(self)"
+!ent add rat Rat 5 1 1 1
+!ent kill rat
+!assert "has_corpse('rat')"
+!system unset default default_kill_function_effects
+!ent add cat Cat 5 1 3 1
+!ent kill cat
+!ent add horse Horse 10 8 8 3 footprint_w=2 footprint_h=2
+!ent set_var horse slots.saddle.capacity 1
+!mount hero horse saddle
+!system set default mount_death_effect "for q in all_corpses():\n  revive(q)\n  kill(q)"
+!ent damage horse 50
+?? hook_chain_limit
+!assert "entity[hero].hp == 94 and entity[hero].x > 0 and mount_of('hero') == ''"
+
+Expected: a passive writing the var it watches twice doubles at every level
+and never ended (64 levels deep): now 40 hooks past the first run (each of
+the 41 writes twice, 1 + 82), then one warning. By default the limit is 1000.
+A damage step that deals damage sets itself off, 16 deep at most; tagging its
+packet and filtering that tag out makes it run once (5 + 1). `kill(self)` in
+the kill effects does nothing more. A death effect that revives and kills
+every corpse, the horse's too, stops at the limit (a unit it revived last
+stays up, its kill() refused), and the rider gets off unhurt.
+
+SCENARIO 1599 — A replace stamp leaves an aura whole; step_ functions have a help entry
+--------------------------------------------------------------------------------------
+
+!match new pf Stamps 12 12
+!match use pf
+!prefab save spot 9 9 10 10
+!ent add mage Mage 10 10 5 3
+!zone new glow
+!zone add glow 10 5
+!zone anchor glow mage 4
+!assert "zone_size('glow') == 63"
+!zone new mud
+!zone add mud 10 8
+!zone hook mud on_enter "match.mud = 1"
+!prefab stamp spot 10 8 mode=replace confirm
+!assert "zone_size('glow') == 63 and not zone_exists('mud')"
+!ent move mage 1 left
+!assert "zone_size('glow') == 72"
+!help function step_reduce
+?? takes n off the matched components as a whole
+
+Expected: a replace stamp clears its rectangle: the mud there goes, and the
+mage's aura keeps the cells it had in the rectangle, since they follow the
+mage (it had a hole until the mage's next move). The step helpers explain
+themselves in `!help function`.
+
+SCENARIO 1600 — A refused command changes nothing: a transform whose stash path can't hold the old form, ejected riders of a form that doesn't stand, a rename with a bad option, a half-good group add, an empty level entry, a zone path
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new rf Refuse 12 12
+!match use rf
+!system set default transform_rider_mismatch_mode eject
+!ent add horse Horse 30 4 4 9 footprint_w=2 footprint_h=2
+!ent set_var horse slots.back.capacity 2
+!ent add bear Bear 60 9 9 3
+!ent add hero Hero 12 1 1 7
+!mount hero horse back
+!ent transform horse bear hp
+?? must be a finite number
+!assert "entity[horse].max_hp == 30 and mount_of('hero') == 'horse'"
+!ent transform horse slots
+?? the new form has no `hp`
+!assert "mount_of('hero') == 'horse' and riders('horse') == ['hero']"
+!ent transform horse bear old
+!assert "entity[horse].max_hp == 60 and mount_of('hero') == ''"
+!ent revert horse old
+!assert "entity[horse].max_hp == 30"
+!func def dbl x "x * 2"
+!func rename dbl twice templates=maybe
+?? `templates=` takes yes or no.
+!eval "dbl(4)"
+?? 8
+!ent group new pack
+!ent group add pack bear nobody
+?? not found
+!assert "group_size('pack') == 0"
+!ent group add pack bear bear hero
+?? added `bear`, `hero`
+!status def burn
+!status level burn 3 remove
+?? has no `3` level entry
+!undo command 1 confirm
+?? !status def burn
+!zone set mist a..b 5
+?? empty segment
+!zone set mist dmg 3
+?? There was no zone `mist`: made it, with no cells yet
+
+Expected: a stash path named like a vital refuses the transform, and the
+horse is a horse again with its rider up (it stayed a bear, its rider on the
+ground, under a ❌). A form without hp refuses before the riders are put down
+for good. A bad `templates=` word refuses before the function is renamed, a
+group add with an unknown unit adds nobody, and a level entry that isn't
+there leaves nothing to undo: the undo takes back the definition. A refused
+zone write makes no zone; a write to a missing one says it made it.
+
+SCENARIO 1601 — Commands that crashed or went wrong: clearing a zone's colour, removing a tag twice, an empty hp amount, a board without cells, a misspelled hook, quoted commands in a batch
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+HARNESS-ALLOWS-ERRORS (a usage refusal on purpose)
+
+!match new none None 0 5
+?? width and height must be at least 1, not 0x5
+!match new none None -3 5
+?? width and height must be at least 1
+!match new cr Crash 12 12
+!match use cr
+!ent add hero Hero 12 1 1 7
+!zone new pit
+!zone color pit red
+!zone color pit -
+?? Cleared color for zone `pit`.
+!zone hook pit on_entr "None"
+?? Unknown zone hook 'on_entr'
+!tile hook 3 3 on_entr "None"
+?? Unknown tile hook 'on_entr'
+!system tags add default fire warm
+!system tags remove default fire fire
+?? fire
+!system schema set default mana int
+!system schema remove default mana mana
+?? mana
+!ent hp hero ""
+?? hp amount must be a whole number
+!batch "ent hp hero 5" ; "!ent hp hero 6"
+!assert "entity[hero].hp == 6"
+!dry "ent hp hero 1"
+?? 6 -> 1
+!assert "entity[hero].hp == 6"
+!foreach "hp>0 ; ent hp $id 7"
+!assert "entity[hero].hp == 7"
+!ent looks hero "[{"glyph": "a"}]"
+?? always: glyph "a"
+!passive add hero p on_turn_start "None"
+!passive data hero p a "{x: 1}"
+?? wrap the JSON in single quotes
+!passive data hero p a {"x": 1}
+!assert "passive_get('hero', 'p', 'a') == {'x': 1}"
+!ent set_var hero actions.stab.target none
+!ent set_var hero actions.stab.body "None"
+!ent set_var hero kit.actions.stab.target none
+!ent set_var hero kit.actions.stab.body "None"
+!action hero stab
+?? ❌ There are 2 actions named `stab`
+!help rule
+?? Usage: `!help rule <rule>`
+!store save camp
+!store save old/camp2
+?tab "!store load "
+?? candidates: camp  old/camp2
+?tab "!damage step info "
+?! explain
+
+Expected: each of these crashed or misled before: a zone's colour couldn't be
+cleared, a tag or schema named twice and an empty hp amount crashed, a match
+could be made 0 or -3 cells wide, a misspelled hook was reported as a missing
+subcommand, and a command in quotes gave "No closing quotation". An action
+name two containers hold is a refusal, so a strict batch stops on it. JSON
+whose quotes the command line took says how to keep them. Tab lists the saved
+files.
+
+SCENARIO 1602 — A zone's grant edited to give no level: the unit inside keeps its level, across a restart and an undo
+------------------------------------------------------------------------------------------------------------------
+
+!match new gr Grants 8 8
+!match use gr
+!status def haze
+!ent add hero Hero 12 3 3 7
+!zone new fog
+!zone add fog 3 3
+!zone grant fog haze level=1
+!assert "status_level('hero', 'haze') == 1"
+!zone grant fog haze
+!assert "status_level('hero', 'haze') == 1"
+!as restart
+!match use gr
+!assert "status_level('hero', 'haze') == 1 and len(status_held_by('hero', 'haze')) == 1"
+!zone grant fog haze level=3
+!assert "status_level('hero', 'haze') == 3"
+!undo command 1 confirm
+!assert "status_level('hero', 'haze') == 1"
+!ent move hero 2 right
+!assert "not status_has('hero', 'haze')"
+
+Expected: a grant without a level leaves the hero's haze at the level it has.
+What the zone gives is recorded in the status either way (run under
+FCS_SPATIAL_CHECK=1: the record changed without its saved copy following, so
+a save kept the old one), a restart and an undo keep the level, and walking
+out ends the haze.
+
+
+SCENARIO 1603 — A var removed silently keeps every check a removal has
+----------------------------------------------------------------------
+
+!match new g Game 12 12
+!match use g
+!ent add horse Horse 10 2 2 5 footprint_w=2 inv={}
+!zone new aura
+!zone anchor aura horse 1
+!gpassive add seen on_var_removed "entity[self].seen = 1"
+!ent unset_var_silent horse size_text
+?? ❌ `size_text` is derived from `size_num`
+!ent unset_var_silent horse hp
+?? ❌ Cannot remove vital var 'hp'
+!assert "zone_size('aura') == 12"
+!ent unset_var_silent horse footprint_w
+!assert "zone_size('aura') == 9 and not var_has('horse', 'seen')"
+
+Expected: the silent removal fires no var hook, and otherwise removes as
+`!ent unset_var` does: a derived size and a vital are refused, and the aura
+is laid out again around the smaller body (it kept the old body's ring, and
+took the derived size away).
+
+
+SCENARIO 1604 — A strict batch that stops says which server-wide changes stay
+-----------------------------------------------------------------------------
+
+!match new g Game 12 12
+!match new h Other 12 12
+!match use g
+!ent add horse Horse 10 2 2 5
+!batch strict system describe default "abc" ; template save horse ; ent hp horse 3 ; assert "False"
+?? ⚠️ Server-wide changes stay: changes to the systems (`!system undo` takes them back); template `horse` saved.
+!assert "entity[horse].hp == 10 and has_template('horse')"
+!batch strict match remove h confirm ; assert "False"
+?! Server-wide changes stay
+!server audit
+?! deleted match `h`
+!match list
+?? `h`
+
+Expected (HARNESS-ALLOWS-ASSERT-FAIL): the match is as it was; the system's description and the saved
+template stay, and the reply says so (it said the lines were undone). A
+match the batch deleted is back, so the audit doesn't list it as deleted.
+
+
+SCENARIO 1605 — Map edits and undo replies count what the channel can't see
+---------------------------------------------------------------------------
+
+!match new g Game 12 12
+!match use g
+!system set default map_void_occupied_mode kill
+!system set default map_resize_shrink_mode kill
+!ent add hero Hero 10 2 2 5 team=red fog_vision_radius=2
+!ent add ogre Ogre 10 3 2 4 team=blue
+!ent add spy Spy 10 9 9 9 team=blue
+!ent add imp Imp 10 9 8 7 team=blue
+!ent add dead Dead 5 10 8 1 team=blue
+!ent add dead2 Dead2 5 2 3 1 team=blue
+!ent kill dead
+!ent kill dead2
+!zone new vault
+!zone cell add vault 9 9
+!zone new den
+!zone cell add den 2 2
+!prefab save camp 1 1 9 9 only=units
+!match fog on
+!match bind g pov=red
+!map void add rect 1 2 12 12
+?? kills `hero`, `ogre`, 2 units this channel's view can't see
+?? drops the corpses of `dead2`, 1 unit this channel's view can't see
+?? cuts cells from zones `den`, 1 zone this channel's view can't see
+!map copy main two
+?? `den` → `den_two`. (1 more this channel's view can't see.)
+?! vault
+!prefab stamp camp 1 1 map=main
+?? `hero`, `ogre`, 2 units this channel's view can't see stand(s)
+!prefab stamp camp 1 1 mode=replace map=main
+?? deleting units `hero`, `ogre`, 2 units this channel's view can't see
+?! spy
+!turn next
+!undo turn 1
+?? someone's turn began
+?! spy
+!system set default turnorder_change_policy deferred
+!passive add spy fast on_turn_start "entity[self].initiative = 1"
+!passive add hero fast on_turn_end "entity[self].initiative = 1"
+!passive add imp fast on_turn_start "entity[self].initiative = 30"
+!turn next
+?! imp
+!turn next
+!turn next
+?? ⏳ turn order change deferred (`hero`.initiative: 5 → 1)
+!map resize 8 8 map=main
+?? killed 2 units this channel's view can't see
+?! spy
+
+Expected: in the red players' channel the confirm prompts, refusals and
+replies of map edits and stamps name the units, corpses and zones red sees
+and count the rest; the undo reply says someone's turn; the deferred
+turn-order line of a hidden unit doesn't show, the hero's does.
+
+
+SCENARIO 1606 — What holds a body together survives raw var edits
+-----------------------------------------------------------------
+
+!match new g Game 12 12
+!match use g
+!ent add dragon Dragon 30 4 4 10 footprint_w=2 footprint_h=2
+!part add dragon claw Claw 8 8
+!part locate claw 7 4
+!part add dragon head Head 8 8
+!ent add worm Worm 30 4 8 10
+!part segment worm s1 S1 5 5
+!ent set_var claw sharp 3
+!eval "[var_clear('claw'), var_clear('s1')]"
+!assert "entity[claw].x == 7 and not var_has('claw', 'sharp') and var_get('s1', '__follows') == 'worm'"
+!ent set_var head __part_located true
+?? ❌ Writing '__part_located' on `head`: `!part locate head <x> <y>` gives a part a cell of its own.
+!ent set_var head __part_region sideways
+?? unknown region 'sideways'
+!ent unset_var claw __part_located
+!assert "[entity[claw].x, entity[claw].y] == [4, 4] and entities_at(7, 4) == []"
+?tab "!part region claw f"
+?? candidates: front  front_left  front_right
+
+Expected: clearing all of a part's vars leaves its place and a segment's
+link; a glued part can't become a second occupant of its body's cell by a
+raw write; a part that loses its own cell goes back onto its body (it stayed
+where it stood, glued). Tab offers the regions (it offered none).
+
+
+SCENARIO 1607 — Keywords the help shows work, and a renamed zone is followed into random_cell()
+-----------------------------------------------------------------------------------------------
+
+!match new g Game 12 12
+!match use g
+!ent add hero Hero 5 6 6 1
+!zone new vault
+!zone cell add vault 3 3
+!assert "join(list=['a', 'b'], sep='-') == 'a-b' and slice(list=[1, 2, 3], start=1, end=2) == [2]"
+!assert "take(list=[1, 2, 3], n=1) == [1] and replace(text='abc', old='b', new='x') == 'axc'"
+!assert "random_cell(zone='vault') == [3, 3] and random_cell(x1=2, y1=2, x2=2, y2=2) == [2, 2]"
+!assert "random_free_cell('vault', eid='hero') == [3, 3]"
+!func def f - "random_cell('vault')"
+!func def f2 - "random_free_cell('vault', 'hero')"
+!search name:zone:vault
+?? 2 hit(s)
+!zone rename vault crypt
+?? 🔁 Rewrote 2 stored formula(s)
+!eval "[f(), f2()]"
+?? = `[[3, 3], [3, 3]]`
+
+Expected: the list and text helpers and the random cells take the names
+`!help function` shows as keywords; the formula index knows the first word
+of random_cell() and random_free_cell() as a zone (it read it as a map), so
+the rename rewrites them.
+
+
+SCENARIO 1608 — Stray words behind an alternation, options before a subcommand, Tab after a full form
+-----------------------------------------------------------------------------------------------------
+
+!match new g Game 12 12
+!match use g
+!ent add hero Hero 5 2 2 5 team=red
+!tile def new lava
+!turn grant hero 2 junk
+?? ❌ Unexpected `junk`
+!turn grant list junk
+?? ❌ Unexpected `junk`
+!assert "extra_turn_queue() == []"
+!list as=red full
+?? Preview: team `red`'s view
+!map as=red main
+?? Preview: team `red`'s view
+!ent damage hero 2 radius=2
+?? ❌ `radius=` goes with `spread`
+!remind 3 hello
+?tab "!remind remove "
+?? candidates: 1
+?tab "!action list hero "
+?? candidates: (none)
+?tab "!map legend "
+?? candidates: off  on
+?tab "!ent damage hero 3 sp"
+?? candidates: spread  spread=
+?tab "!tile find "
+?? candidates: lava
+?tab "!tile hook 2 2 on_ex"
+?? candidates: on_exit  on_expire
+
+Expected (HARNESS-ALLOWS-ERRORS): words past the end of `!turn grant <id> [n]` are refused (a bare
+`|` in the usage took one word each, so the grant ran); an option may stand
+before the subcommand or flag it goes with; Tab offers only the words the
+command takes at that place.
+
+SCENARIO 1609 — A journal replay rolls a system edit's settling as the edit did (the dice were rolled between the entries)
+--------------------------------------------------------------------------------
+!store save blank1609
+!match new jr JR 8 6
+!match use jr
+!match rng set seedy 0
+!ent add a Ann 10 2 2 5
+!watch add storm "rule_get('fog_memory_mode') == 'terrain'" "match_var_set('r', roll('1d1000'))"
+!roll 3d6
+!roll 2d6
+!system set default fog_memory_mode terrain
+!assert "match_var_get('r') == 678"
+!ent hp a -1
+!match journal export jr1609.json
+!store load blank1609
+!match replay jr1609.json
+?? The state matched the recording after every command.
+!assert "match_var_get('r') == 678"
+!system set default fog_memory_mode full
+
+Expected:
+`!roll` changes nothing on the match, so it leaves no journal entry, but it
+moves the dice. The system edit then fires the watcher, which rolls. The
+edit's `systems` entry carries where the dice stood, so the replay rolls the
+same number (it rolled from where the last entry left them before, and the
+rest of the replay stopped matching).
+
+SCENARIO 1610 — `!match rerun` rebuilds its own match only: other matches, templates and systems stay as they are now
+--------------------------------------------------------------------------------
+!match new town Town 6 6
+!match new rr RR 8 8
+!match use rr
+!ent add a Ann 10 1 1 5
+!batch match remove town confirm ; ent hp a -1
+!batch template save a ann_t ; ent hp a -1
+!batch match new side Side 6 6 ; match use side ; ent add b Bob 5 2 2 ; match use rr ; ent hp a -1
+!template delete ann_t confirm
+!match new town Town2 6 6
+!match rerun
+?? Left out by the rerun: `!match remove` (it reaches past the match)
+?? Left out by the rerun: `!template save` (the template library stays as it is now)
+!assert "entity[a].hp == 7"
+!match list
+?? **Town2** — `town`
+!template list
+?! ann_t
+!match use side
+!assert "exists('b') and not exists('b2') and not exists('a')"
+!match use rr
+!tile set 3 3 lava 1
+!match clone rr2
+!match use rr2
+!ent remove a
+!match clone rr3
+!match use rr3
+!match rerun
+?? already held
+
+Expected:
+A rerun runs whole journaled batches again. Their lines used to act on the
+server as it stands: `!match remove town` deleted the new match under that
+name, `!template save` brought the deleted template back, and a line run on
+another match ran there a second time. Lines that write a library, the
+systems or a file, or remove a match, are left out and named; every other
+match goes back as it was. A clone is refused whatever it held when its
+journal began (one with tiles and no units came back empty).
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1611 — `!match rerun` keeps manual saves, held commands, queued requests, the pause and the bindings
+--------------------------------------------------------------------------------
+!system set default pause_affects_hosts true
+!match new rk RK 8 8
+!match use rk
+!as channel reds
+!match use rk
+!match bind pov=red
+!as channel CLI
+!ent add a Ann 20 1 1 5 team=red
+!history save early
+!ent hp a -3
+!history restore early confirm
+!match pause
+!ent hp a -4
+?? held
+!match resume
+?? Damaged `a` by 4.
+!as player bob
+!ent hp a -5
+!as host
+!approve r1 always
+!as player bob
+!ent add c Cat 5 3 3
+!as host
+!system set default pause_affects_hosts false
+!match pause tea
+!match rerun
+?? none refused
+!assert "entity[a].hp == 11"
+!pending
+?? `r2`
+!match info
+?? is paused by cli: tea
+!match channels
+?? reds
+!match resume
+!as player bob
+!ent hp a -1
+?? Damaged `a` by 1.
+!as host
+!match rerun undo
+!assert "entity[a].hp == 11"
+!pending
+?? `r2`
+
+Expected:
+`!history save` changes nothing on the match, so it left no journal entry and
+a rerun refused the restore after it; it is journaled now. A resume runs the
+commands its pause held as their holders again. `!approve r1 always` brings
+its override back. The pause, the queued requests with their numbering and
+the bound channels are the table's: they carry over, as an undo carries them.
+
+SCENARIO 1612 — A replay under another id: the recording's own `!match use` means the new match, and the action log holds plain names
+--------------------------------------------------------------------------------
+!match new tt TT 12 12
+!match use tt
+!match bind label=main
+!match use tt
+!ent add knight Knight 40 2 2 10 team=blue
+!ent add orc Orc 30 6 6 5 team=red
+!ent add goblin Goblin 20 8 8 4 team=blue
+!ent set_var orc actions.attack.target entity
+!ent set_var orc actions.attack.body "deal_damage(target, 3)"
+!status def taunt
+!status must_target_source taunt all
+!status apply orc taunt 1 3 source=knight
+!action orc attack goblin
+!log 1
+?? makes it target Knight
+!match journal export tt1612.json
+!match replay tt1612.json as=tt2
+?? The state matched the recording after every command.
+!match use tt
+!assert "entity[goblin].hp == 20"
+
+Expected:
+Replayed with `as=tt2`, `!match use tt` in the recording points at `tt2` (it
+used to bind the live `tt` again). The refused attack's log entry held the
+knight's name as an invisible marker carrying the match id, which made every
+replay under another id stop matching.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1613 — Action hooks' passives print their lines, and actions they start count toward action_recursion_limit
+--------------------------------------------------------------------------------
+!match new ah AH 8 8
+!match use ah
+!ent add hero Hero 60 2 2 5 team=red
+!ent add ogre Ogre 60 3 2 4 team=blue
+!ent set_var hero actions.hit.target entity
+!ent set_var hero actions.hit.body "deal_damage(target, 1)"
+!ent set_var ogre actions.hit.target entity
+!ent set_var ogre actions.hit.body "deal_damage(target, 1)"
+!passive add hero note on_action_used "entity[self].used = 1"
+!action hero hit ogre
+?? passive `hero.note` fired on `hero` (on_action_used)
+!passive remove hero note
+!passive add hero bad on_action_used "entity[self].nothing + 1"
+!action hero hit ogre
+?? (on_action_used) FAILED
+!passive remove hero bad
+!passive add ogre counter on_action_used_on_target "use_action(self, 'hit', actor)"
+!action hero hit ogre
+?? passive `ogre.counter` fired on `ogre` (on_action_used_on_target)
+!assert "entity[hero].hp == 59"
+!passive add hero counter on_action_used_on_target "use_action(self, 'hit', actor)"
+!ent hp hero 60
+!ent hp ogre 60
+!action hero hit ogre
+?? action recursion limit reached (8)
+?! 💥
+!assert "entity[hero].hp == 56 and entity[ogre].hp == 56"
+!system set default action_recursion_limit 3
+!ent hp hero 60
+!ent hp ogre 60
+!action hero hit ogre
+!assert "entity[hero].hp == 59 and entity[ogre].hp == 58"
+
+Expected:
+The lines of on_action_used, on_action_used_on_target and on_action_failed
+passives were dropped, their errors too. Two units countering each other's
+counters went on to Python's stack limit, some fifty exchanges, and stopped
+with nothing said; each counter now counts as a nested action.
+
+SCENARIO 1614 — A hook chain reaches var_hook_recursion_limit when its passive calls a function
+--------------------------------------------------------------------------------
+!match new hf HF 8 8
+!match use hf
+!func def bump u "entity[u].k = entity[u].k + 1"
+!ent add b Bob 10 4 4 5
+!passive add b loop on_var_changed "if changed_key == 'k':\n    bump(self)"
+!ent set_var b k 1
+!ent set_var b k 2
+?? var-hook recursion limit (64) reached
+!assert "entity[b].k == 66"
+!system set default var_hook_recursion_limit 120
+!ent set_var b k 2
+?? var-hook recursion limit (120) reached
+!assert "entity[b].k == 122"
+
+Expected:
+Python's own stack (1000 frames) ended this chain after 58 hooks, before the
+rule's default. The bot now asks Python for 3000.
+
+SCENARIO 1615 — `!dry` runs the template forms that only change the match
+--------------------------------------------------------------------------------
+!match new dt DT 8 8
+!match use dt
+!template import axe1615 {"kind": "partial", "data": {"damage": 6}}
+!ent add orc Orc 10 2 2
+!dry !template give axe1615 orc gear.axe
+?? damage
+!assert "not var_has('orc', 'gear')"
+!template give axe1615 orc gear.axe
+!template set axe1615 data.damage 9
+!dry !template resync orc
+!assert "entity[orc].gear.axe.damage == 6"
+!dry !template detach orc gear.axe
+!assert "template_of('orc', 'gear.axe') == 'axe1615'"
+!dry !template save orc orc1615
+?? the template library is written straight to disk
+
+Expected:
+A give, a resync and a detach change units only, so a dry run shows them and
+puts the match back; it refused them as library writes.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1616 — `!server wipe undo` refuses what it can't put back: a game system gone since, prefabs and libraries made since
+--------------------------------------------------------------------------------
+!system new kid
+!match new g G 6 6 system=kid
+!match use g
+!ent add a Ann 5 1 1
+!server wipe matches
+!server wipe confirm wipe matches of local
+!system delete kid
+!server wipe undo
+?? run on game systems this server no longer has: `kid` (`g`)
+!system undo 1 confirm
+!server wipe undo
+?? 1 match(es) back
+!match use g
+!ent hp a -1
+!assert "entity[a].hp == 4"
+!prefab save hut 1 1 2 2
+!server wipe all
+!server wipe confirm wipe all of local
+!match new n N 6 6
+!match use n
+!prefab save shed 1 1 2 2
+!match remove n confirm
+!system table def default loot a,b
+!server wipe undo
+?? changes to the `default` system
+?? prefabs `shed`
+!prefab remove shed
+!system table remove default loot
+!server wipe undo
+?? with the game systems, saves and templates
+!prefab list
+?? hut
+!match use g
+!assert "entity[a].hp == 4"
+
+Expected:
+Undoing a matches-only wipe after deleting the system its matches ran on
+brought back matches without rules, and the next start locked the server.
+Undoing a full wipe replaced prefabs made since and the libraries of the new
+`default` (its tables, statuses, zones, macros) without a word.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1617 — A batch whose lines switch matches is journaled as the state it left
+--------------------------------------------------------------------------------
+!store save blank1617
+!match new other Other 6 6
+!match use other
+!ent add a Ann 10 1 1 5
+!match new g G 6 6
+!match use g
+!ent add a Ann 20 1 1 5
+!batch match use other ; ent hp a -4 ; match use g ; ent hp a -1
+!assert "entity[a].hp == 19"
+!match journal 1
+?? stored state after `!batch match use other
+!match journal export g1617.json
+!store load blank1617
+!match replay g1617.json
+?? The state matched the recording after every command.
+!assert "entity[a].hp == 19"
+
+Expected:
+Replayed where `other` isn't, the line `match use other` fails and the ones
+after it ran on `g`: the replay left Ann at 15.
+
+SCENARIO 1618 — A mistyped option is refused, in every command that names its options
+--------------------------------------------------------------------------------
+!match new g G 10 6
+!match use g
+!ent add a Ann 10 1 1 5
+!tile def new grass glyph=,
+?? ❌ Unknown option `glyph=` for `!tile def` — usage: `!tile def new <name>`
+!tile def list
+?! grass
+!log 5 typ=damage
+?? (did you mean `type=`?)
+!zone new z mpa=main
+?? (did you mean `map=`?)
+!turn next foo=1
+?? Unknown option `foo=` for `!turn next`
+!assert "turns_elapsed() == 0"
+!system status def default burn stak=none
+?? Unknown option `stak=`
+!undo command 1 confrm=yes
+?? Unknown option `confrm=`
+!ent set_var a note x=3
+!assert "entity[a].note == 'x=3'"
+!schedule round 1 "x=1"
+?? Scheduled
+!batch strict ent hp a 5 ; ent info a sort=hp
+?? Unknown option `sort=`
+!assert "entity[a].hp == 10"
+
+Expected:
+An option no usage form takes used to be dropped without a word (`!tile def
+new grass glyph=,` made an empty template). A `key=value` word standing in a
+value's place stays a value: the note `x=3`, a formula `x=1`.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1619 — part_indestructible_default is about body parts; emit() counts handlers; an empty seed
+--------------------------------------------------------------------------------
+!match new g G 10 6
+!match use g
+!system set default part_indestructible_default true
+!ent add ogre Ogre 40 2 2 5 footprint_w=2 footprint_h=2
+!part add ogre arm Arm 10 10
+!ent damage arm 100
+!ent damage ogre 5
+!assert "entity[arm].hp == 10 and entity[ogre].hp <= 35"
+!gpassive add g1 event:ping "1"
+!gpassive add g2 event:ping "2" condition="False"
+!passive add ogre p1 event:ping "say('hi')"
+!assert "True"
+!emit ping to=ogre
+?? 2 handler(s) fired
+!system set default hook_output_lines none
+!emit ping to=ogre
+?? 2 handler(s) fired
+!eval "emit('ping', {}, 'ogre')"
+?? = `2`
+!match rng set ""
+?? A seed is a word or a number
+!status def burn
+!status stack burn none
+!status apply ogre burn 2 3
+!status apply ogre burn 5 9
+?? `ogre` keeps `burn` as it was (level=2, duration=3)
+
+Expected:
+With part_indestructible_default on, whole units were indestructible too. The
+emit count followed the printed lines: a skipped passive's none, a say()'s
+extra one, 0 under `hook_output_lines none`. An application that changes
+nothing said "Applied".
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1620 — Formulas in default vars: searched, linted, renamed and hidden like a unit's
+--------------------------------------------------------------------------------
+!match new g G 10 6
+!match use g
+!system func def default shout who "say('hey')"
+!defvar add actions.yell.target none
+!defvar add actions.yell.body "shout(self)"
+!defvar match add modifiers.k.condition "'mk_m' == 'x'"
+!system set default segment_split_head_template '{"passives": {"p": {"when": "on_turn_start", "formula": "shout(self)"}}}'
+!system effect default team add glowy glow color=red condition="'mk_g' == 'mk_g'"
+!search call:shout system
+?? default var action `actions.yell` line 1: `shout(self)`
+?? split head var passive `p`
+!search mk_ system
+?? default match var modifier `modifiers.k` condition
+?? rule `team_sprite_effects` effect
+!system func remove default shout
+?? ❌
+!system func rename default shout holler
+?? - default var action `actions.yell` line 1: `holler(self)`
+!ent add a Ann 10 1 1 5
+!eval "entity[a].actions.yell.body"
+?? holler(self)
+!defvar add status_immune burn
+!defvar add gear.ring.grants.burn.level 2
+!system status def default burn
+!system status rename default burn scorch
+?? default unit vars
+!defvar list
+?? - `gear.ring.grants.scorch.level` = 2
+?? - `status_immune` = 'scorch'
+!system set default segment_split_head_template red
+?? takes a JSON object of var paths and values
+!system set default default_clamps x
+?? `!gclamp <add|remove|list>`
+!system set default formula_text_visibility host
+!as player bob
+!system info default
+?? 'actions.yell.body': '(hidden)'
+?! holler
+!help rule default_entity_vars
+?! holler
+!defvar list
+?! holler
+!as host
+
+Expected:
+default_entity_vars, default_match_vars, default_map_vars and
+segment_split_head_template hold actions, passives and modifiers that new
+units, matches, maps and split snake heads get: the formula index read none of
+them, a system's status rename left their names behind, and `!system info` and
+`!help rule` showed their formulas to players under formula_text_visibility
+host. segment_split_head_template had no command that could set it.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1621 — A wipe undone after its system was edited replays; a restored match drops dead links
+--------------------------------------------------------------------------------
+!store save blank1621
+!system new kid parent=default
+!match new g G 8 8 system=kid
+!match use g
+!ent add a Ann 10 1 1 5
+!server wipe matches
+!server wipe confirm wipe matches of local
+!system set kid size_enabled true
+!server wipe undo
+!match use g
+!ent add b Bo 10 2 2 4
+!assert "size_of('b') == 100"
+!match journal export g1621.json overwrite
+!store load blank1621
+!match replay g1621.json
+?? The state matched the recording after every command.
+!match new h H 6 6
+!match new k K 6 6
+!match use k
+!match link h
+!match remove k confirm
+!match remove h confirm
+!match restore k
+!match use k
+!match links
+?! `h`
+
+Expected:
+The match came back under today's `kid`, and its journal still held the
+systems from before the wipe, so a replay ran the commands after it under the
+old rules. A match restored from the trash kept its link to `h`, removed since.
+
+
+SCENARIO 1622 — `-` clears a status's formula fields; a label of several words; nothing to remove is a refusal
+--------------------------------------------------------------------------------
+!match new g G 8 8
+!match use g
+!ent add a Ann 10 2 2 5 team=red
+!status def wet
+!status team_while wet blue
+!status team_label wet soaked and confused
+!status apply a wet
+!ent info a short
+?? Team: blue (soaked and confused; will return to team red
+!status visibility wet "pov_team == 'red'"
+!status visibility wet -
+?? Cleared `wet`'s visibility condition
+!status tick wet "entity[self].hp -= 1"
+!status tick wet -
+?? Cleared `wet` tick formula.
+!status immune_to_actions_with_tag wet fire
+!status immune_to_actions_with_tag_unless wet "1 == 1"
+!status immune_to_actions_with_tag_unless wet -
+?? Cleared
+!status hook wet on_added "None"
+!status hook wet on_added -
+?? Cleared
+!tile set 3 3 heat 1
+!batch strict tile unset 3 3 heat ; tile hook remove 3 3 on_enter
+?? ❌
+!assert "tile_get(3, 3, 'heat') == 1"
+!status info frozen
+?? ❌ No status definition `frozen`.
+
+Expected:
+`team_label` took one word (its usage said `<text ...|->`), `-` was read as a
+formula by the fields whose other forms it clears, and `!tile hook remove` of a
+hook that isn't there answered without refusing, so a strict batch went on.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1623 — What playing a home-made system trips over
+--------------------------------------------------------------------------------
+
+!match new g3 Gm 9 9
+!match use g3
+!ent add a A 5 1 1
+!ent add b B 5 3 3
+!ent add o Ogre 20 6 6
+!ent set_vars o footprint_w=2 footprint_h=2
+!system set default initiative_roll_formula "roll('1d20')"
+!turn next
+!turn roll
+?? Rolled initiative for 3 unit(s)
+?? `o`
+!turn
+?? (initiative
+!func def dmg w "roll(w.dice)"
+?? A dict in `w` is read `w['<key>']`
+!func def dmg w "roll(w['dice'])"
+!eval "dmg({'dice': '2d1+1'})"
+?? = `3`
+!ent set_var a modifiers.s.stat dice
+!ent set_var a modifiers.s.op add
+!ent set_var a modifiers.s.value 2
+!eval "f'{apply_mods('a', 'dice', 1)}d1'"
+?? 💡
+!eval "roll(str(apply_mods('a', 'dice', 1)) + 'd1')"
+?? = `3`
+!eval "apply_mods('a', 'dice', 0.5)"
+?? = `2.5`
+!eval "has_los('a', 'b')"
+?? it is called `has_los(x1,y1,x2,y2,
+!eval "is_alive('a', 'b')"
+?? it is called `is_alive(eid)`
+!system tile def default mud
+!system tile info default mud
+?! ❌
+
+Expected:
+`!turn roll` with nobody in the turn order answered "No units match", though
+`!turn next` sends the GM there to get everyone in; apply_mods() gave `13.0`
+for a whole result, which no dice text takes; `w.dice` on a dict and a call
+with the wrong arguments now say how they are written; `!system tile def` works
+as `!system status def` does.
+HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+
+
+SCENARIO 1624 — Formulas that can't run are named where they are stored
+--------------------------------------------------------------------------------
+
+!match new f4 Bodies 9 9
+!match use f4
+!ent add a Ann 9 1 1 5
+!ent add b Bob 9 3 3 4
+!ent set_var a sword.actions.hit.target entity
+!ent set_var a sword.actions.hit.body "if entity[target].hp is None: fail('gone')"
+?? `a`.sword.actions.hit.body: wouldn't compile: Disallowed syntax: Is 💡 Compare with `==`: `x == None`
+!ent set_var a sword.actions.hit.body "if entity[target].hp == None: fail('gone')\nsay(self, 'hits', target)"
+?! ⚠️
+!ent set_var a sword.actions.hit.condition "hp = 3"
+?? wouldn't parse
+!ent set_var a sword.actions.hit.condition "source.dmg != 3"
+?! ⚠️
+!ent set_var a sword.dmg 1
+!action a hit b
+?? Ann hits Bob
+!template import k {"kind":"partial","path":"card","data":{"actions":{"play":{"target":"none","body":"while 1: pass"}}}}
+?? action `actions.play`: wouldn't compile: Disallowed syntax: While 💡 Loop with `for i in range(n):`
+!template give k b
+?? ⚠️
+!ent add c Cid 5 5 5
+!eval "say(entity[c].hp)"
+?? 5
+!eval "say('one\ntwo')"
+?? one
+!eval "schedule_on('a', 1, 'x = 2\nsay(\"later {0}\", x)')"
+!turn next
+?? later 2
+!func def two x "y = x\nreturn 'a\nb' + str(y)"
+!eval "two(3)"
+?? 'a\nb3'
+!ent set_var b watchers.low.condition "entity[self].hp < 5"
+!ent set_var b watchers.low.effect "x = entity[self].hp\nsay('low: {0}', x)"
+!ent hp b 3
+?? low: 3
+!eval "[x for x in [1]]"
+?? 💡 Build it with `map_with(items, lambda x: ...)`
+!eval "roll(1d6)"
+?? 💡 Dice are text: `roll('1d6')`
+!eval "'a'.upper()"
+?? 💡 `upper` is a function: `upper(x, ...)` for `x.upper(...)`
+
+Expected:
+An action body with a mistake (`x is None`, a `while`) was stored without a
+word and failed at its first use; it is named when it is written, imported or
+given (data_warnings), with what to write in its place. A line break inside a
+text of a formula (`'one\ntwo'`, a body handed to schedule()) was refused as
+an unterminated string; it stays part of the text. A held watcher's effect
+over two lines, typed in chat, failed when it fired: every formula read out
+of data takes its line breaks as typed now. say() takes a value where
+its text goes.
+HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+
+
+SCENARIO 1625 — A parent system's rename or delete reaches what its children add
+--------------------------------------------------------------------------------
+
+!system func def default shout u "say(u)"
+!system status def default burn
+!system table def default loot "a, b"
+!system new kid parent=default
+!system new grandkid parent=kid
+!system new own parent=default
+!system func def kid yell u "shout(u)\nshout(u)"
+!system defpassive add grandkid p on_turn_start "shout(self)"
+!system status def kid wet
+!system status tick kid wet "x = 1\nstatus_apply(self, 'burn')"
+!system func def own shout u "say('own', u)"
+!system func def own roar u "shout(u)"
+!match new g1 G1 8 8 system=grandkid
+!match use g1
+!ent add a Ann 5 1 1 5
+!system func remove default shout
+?? system `kid` function `yell` line 1: `shout(u)`
+?? system `grandkid` default passive `p` line 1: `shout(self)`
+?? Match(es) `g1` use their own copy of it
+?! `own`
+!system status remove default burn
+?? system `kid` status `wet` tick line 2
+!system func rename default shout bark
+?? - system `kid` function `yell` line 2: `bark(u)`
+?? - system `grandkid` default passive `p` line 1: `bark(self)`
+!system status rename default burn fire
+?? system `kid` status `wet` tick line 2: `status_apply(self, 'fire')`
+!system func list own
+?? `roar(u)` → bark(u)
+!system func list grandkid
+?? bark(u)
+!system lint grandkid
+!match sync funcs
+!turn next
+?! CRASHED
+!system undo
+!system func list kid
+?? bark(u)
+!system undo
+!system func list kid
+?? shout(u)
+
+Expected:
+Deleting or renaming an entry of a parent system read only the parent's own
+formulas: a child whose function, default passive or status tick used the
+inherited entry was left calling something that no longer exists, without a
+word. A child holding an entry of its own under that name (`own`) isn't
+using the parent's, so a delete doesn't name it; a rename takes its override
+along (#555), its formulas with it.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1626 — Lines as a phone or a paste types them
+--------------------------------------------------------------------------------
+
+!Match New ph Phone 9 9
+!Match Use ph
+!Ent Add a “Ann Lee” 9 1 1 5
+!ent add b Bob 9 3 3 4
+!ent hp a 4
+?? Set `a` hp to 4
+!ent hp a –1
+?? Damaged `a` by 1
+!Ent Hp a −1
+?? Damaged `a` by 1
+!eval —as a "entity[self].hp"
+?? = `2`
+!assert —as a "entity[self].hp == 2"
+!roll 1d1–1
+?? **0**
+!ent rename b Jean–Luc
+?? Renamed `b` to **Jean–Luc**
+!eval "say('wait — what')"
+?? wait — what
+!eval "entity[a].hp ≥ 2 and 2 × 3 ≠ 5"
+?? 💡 Write `>=` for `≥`, `!=` for `≠`, `*` for `×`.
+!eval "2 \* 3"
+?? 💡 Drop the `\`
+!Ent Looks a [{"glyph": "Q"}]
+?? glyph "Q"
+
+Expected:
+A line copied from a page or typed on a phone brings non-breaking spaces,
+dashes for minus signs and `—as` for `--as`, and a phone starts words with a
+capital: each reads as what it stands for outside quotes, and a formula names
+the sign to write. `!Match New` was refused, since only the command's own word
+took capitals.
+HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+
+
+SCENARIO 1627 — A kept match copy goes only once its match is back for good
+--------------------------------------------------------------------------------
+
+!match new m27 M 9 9
+!match new q27 Q 9 9
+!match use q27
+!ent add a Ann 5 1 1 5
+!match remove q27 confirm
+!match use m27
+!dry !match restore q27
+?? is back with its 1 undo snapshot
+!match trash
+?? `q27` **Q**
+!simulate 2 !match restore q27
+!match trash
+?? `q27` **Q**
+!batch strict match restore q27 ; zzz
+?! Server-wide changes stay
+!server audit
+?! a deleted match restored
+!batch match restore q27 ; match trash
+?? No match was deleted in the last 24 hours.
+!match trash
+?? No match was deleted in the last 24 hours.
+!as restart
+!match use q27
+!assert "entity[a].hp == 5"
+!ent hp a 3
+!dry !match rerun q27
+!match rerun undo q27
+?? ❌ No match `q27` replaced by a rerun
+!match rerun q27
+!ent hp a 2
+!dry !match rerun undo q27
+?? vars.hp: 2 -> 3
+!batch strict match rerun undo q27 ; zzz
+!assert "entity[a].hp == 2"
+!match rerun undo q27
+!assert "entity[a].hp == 3"
+!match rerun undo q27
+?? ❌ No match `q27` replaced by a rerun
+!batch strict match remove q27 confirm ; zzz
+!match trash
+?? No match was deleted in the last 24 hours.
+!dry !map autoupdate on
+?? ❌ `!dry` can't run `!map autoupdate`
+
+Expected:
+`!match restore` and `!match rerun undo` deleted the copy they read at once:
+a dry run, a simulation or a strict batch that failed afterwards put the match
+back to deleted and left no copy, so it was gone. The copy goes once the match
+it brought back is saved; one made by a deletion or a rerun that was put back
+goes too (`!match rerun undo` could bring back an old state for a rerun that
+never happened). The trash's size counter follows both.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1628 — a strict batch that fails gives back the requests it approved
+------------------------------------------------------------------------------
+!match new r1628 R 6 6
+!match use r1628
+!ent add a A 5 1 1
+!ent add b B 5 1 2
+!as player bob
+!ent hp a 3
+!ent hp b 2
+!as host
+!batch strict approve r1 ; deny r2 no ; ent hp nobody 1
+?? it failed, so the 2 line(s) before it were undone
+!pending
+?? `!ent hp a 3`
+?? `!ent hp b 2`
+!assert "entity[a].hp == 5 and entity[b].hp == 5"
+!approve all
+!assert "entity[a].hp == 3 and entity[b].hp == 2"
+
+HARNESS-ALLOWS-ERRORS: the batch's last line names no unit.
+Expected: the batch approves one player's request and denies another, then
+fails and undoes both. The two requests wait in the queue again, and
+approving them runs them.
+
+SCENARIO 1629 — redirects that meet each other, and queued attacks on the dead
+-------------------------------------------------------------------------------
+!match new r1629 R 9 9
+!match use r1629
+!ent add orc Orc 10 1 1
+!ent add a A 10 2 1
+!ent add b B 10 3 1
+!batch ent set_var orc actions.slash.target entity ; ent set_var orc actions.slash.body "deal_damage(target, 3)"
+!batch ent set_var b actions.guard.target none ; ent set_var b actions.guard.reacts_on any ; ent set_var b actions.guard.priority 5 ; ent set_var b actions.guard.condition "target == 'a'" ; ent set_var b actions.guard.before "redirect('a', 'b')"
+!batch ent set_var a actions.pull.target none ; ent set_var a actions.pull.reacts_on any ; ent set_var a actions.pull.condition "target in ['a', 'b']" ; ent set_var a actions.pull.before "if target == 'b':\n  redirect('b', 'a')"
+!action orc slash a
+!react b guard
+!react a pull
+?! cancelled
+!assert "entity[a].hp == 7 and entity[b].hp == 10"
+
+Redirected onto a unit in the area that blocked its own share first:
+!batch ent set_var orc actions.boom.target entity ; ent set_var orc actions.boom.prepare "power = 8" ; ent set_var orc actions.boom.affects "entities_within(target, 1) + [target]" ; ent set_var orc actions.boom.body "say(affected)\nfor u in affected:\n  deal_damage(u, incoming_of(u).power)"
+!batch ent set_var b actions.block.target none ; ent set_var b actions.block.priority 90 ; ent set_var b actions.block.before "incoming.power = incoming.power // 2" ; ent set_var b __reactions_per_window -1
+!action orc boom a
+!react b block
+!react b guard
+!react a pass
+?? takes 4 damage from Orc
+!assert "entity[b].hp == 6 and entity[a].hp == 7"
+
+Attacks a passive queues: the second one's target is dead when its turn comes.
+!ent set_var b actions.guard.condition "True"
+!ent set_var b actions.guard.before "say('looks')"
+!ent unset_var a actions
+!ent add c C 3 5 5
+!gpassive add go event:go "use_action('orc', 'slash', 'c')\nuse_action('orc', 'slash', 'c')\nuse_action('orc', 'slash', 'b')"
+!emit go
+!react b pass
+?? its target dropped out
+?? `!react b guard`
+!react b pass
+!assert "entity[b].hp == 3 and not exists('c')"
+
+Expected: the guard takes the hit for `a`, `a` pulls it back and takes it (the
+attack ended as cancelled before). The burst redirected onto `b` lands once, at
+the half `b` had blocked it to. The queued slash on the dead `c` opens no
+window; the slash on `b` does.
+
+SCENARIO 1630 — sums a hair off a whole number, and pools a schema refuses
+----------------------------------------------------------------------------
+!match new r1630 R 6 6
+!match use r1630
+!ent add a A 200 1 1 stamina=3
+!eval "entity['a'].hp = 100 * 0.57"
+!assert "entity[a].hp == 57"
+!assert "floor(100 * 0.29) == 29 and int(100 * 0.57) == 57 and ceil(1.1 * 1.1 * 100) == 121"
+!ent hp a max
+!damage step add thick side=defender "step_scale(0.57)"
+!ent damage a 100
+!assert "entity[a].hp == 143"
+!damage step remove thick
+!system schema set default stamina int min=0
+!gpassive add z event:z "deal_damage('a', [{'amount': 500}, {'amount': 5, 'pool': 'stamina'}])"
+!emit z
+?? must be a whole number at least 0
+!assert "entity[a].hp == 143 and entity[a].stamina == 3"
+!clamp add a stamina min=0 mode=hard
+!emit z
+?? died
+!assert "not exists('a')"
+
+Expected: 57% of 100 is 57, wherever the engine rounds. A hit on two pools
+with one refused by a var schema does nothing at all (it used to leave the unit
+standing at 0 hp); with a clamp holding stamina at 0 the schema has nothing to
+refuse.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1631 — an after half reads its own copy; say_format on corpses and cells
+----------------------------------------------------------------------------------
+!match new r1631 R 9 9
+!match use r1631
+!ent add orc Orc 20 1 1
+!ent add a A 20 3 3
+!ent add d D 5 5 5 gold=7
+!batch ent set_var orc actions.boom.target location ; ent set_var orc actions.boom.prepare "power = 6\nkind = 'fire'" ; ent set_var orc actions.boom.affects "entities_in_area(target, 1)" ; ent set_var orc actions.boom.body "for u in affected:\n  deal_damage(u, incoming_of(u).power)\nkind = 'spent'"
+!batch ent set_var a actions.half.target none ; ent set_var a actions.half.before "incoming.power = 3" ; ent set_var a actions.half.after "say('after', incoming.power, incoming.kind)"
+!action orc boom 3 3
+!react a half
+?? after 3 spent
+!assert "entity[a].hp == 17"
+
+!ent kill d
+!batch ent set_var a actions.loot.target corpse ; ent set_var a actions.loot.body "x = 1" ; ent set_var a actions.loot.say_format "{self} takes {target.gold} gold at {target.x},{target.y} on {target.map}"
+!action a loot d
+?? A takes 7 gold at 5,5 on main
+!batch ent set_var a actions.mark.target location_list ; ent set_var a actions.mark.body "x = 1" ; ent set_var a actions.mark.say_format "{self} marks {target}"
+!action a mark 2 2 3 3
+?? A marks (2,2), (3,3)
+
+A seat's turret holds an action of its own:
+!ent add tank Tank 50 7 7
+!ent set_var tank slots.gunner.capacity 1
+!batch ent set_var tank slots.gunner.turret.actions.fire.target none ; ent set_var tank slots.gunner.turret.actions.fire.body "say('bang')"
+!mount a tank gunner
+!action a fire
+?? bang
+
+`fits_at` answers as a teleport does: a part standing on its own cell is in the way.
+!ent add bot Bot 20 1 5
+!part add bot arm Arm 5 5
+!part locate arm 3 5
+!assert "not fits_at('bot', 3, 5) and fits_at('bot', 2, 6)"
+!ent tp bot 3 5
+?? already occupied
+
+Expected: `a` halved its own share, and its after half reads that 3, with the
+body's new `kind`. A corpse's vars and cell fill a say_format; cells print as
+everywhere else. The gunner fires the turret in its seat.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1632 — A glued part reads as the body it sits on
+----------------------------------------------------------------------
+A head glued to a 3x3 dragon has no cells of its own: every question about
+where it stands is answered for the dragon.
+!match new r1632 R 12 12
+!match use r1632
+!ent add dragon Dragon 50 4 4 footprint_w=3 footprint_h=3 fog_vision_radius=3
+!part add dragon head Head 10 10
+!ent set_var head fog_vision_radius 3
+!zone new lair
+!zone fill lair 6,6 8,8
+!assert "entity_center('head') == entity_center('dragon') and aoe_origin('head') == aoe_origin('dragon')"
+!assert "in_zone('head', 'lair') and entity_zones('head') == ['lair'] and occupies('head', 6, 6)"
+!assert "len(footprint_cells('head')) == 9 and footprint_width('head') == 3 and footprint_height('head') == 3"
+!assert "cell_behind('head', [1, 5]) == cell_behind('dragon', [1, 5]) and can_see('head', 9, 6)"
+
+A located part keeps its own cell:
+!part locate head 9 9
+!assert "entity_center('head') == [9, 9] and not in_zone('head', 'lair') and footprint_width('head') == 1"
+
+Expected: the glued head is in the lair the dragon's far corner touches; once
+it stands on a cell of its own, it isn't.
+
+
+SCENARIO 1633 — Getting on and off a vehicle leaves and enters the ground
+----------------------------------------------------------------------
+Boarding fires the exit hooks of the cells the rider leaves, dismounting the
+enter and stop hooks of the cells it lands on, as a walk would (move_kind
+`mount` / `dismount`).
+!match new r1633 R 12 12
+!match use r1633
+!ent add horse Horse 20 5 5 footprint_w=2
+!ent set_var horse slots {"back": {"capacity": 2, "region": "all"}, "bag": {"capacity": 2}}
+!ent add ann Ann 9 3 5
+!zone fill camp rect 1 1 4 12
+!batch zone hook camp on_exit "say('camp exit', move_kind)" ; zone hook camp on_enter "say('camp enter', move_kind)"
+!tile hook 3 5 on_exit "say('ground exit', move_kind)"
+!tile hook 4 5 on_enter "entity[self].hp -= 2\nsay('trap', move_kind)"
+!mount ann horse back
+?? ground exit mount
+?? camp exit mount
+!mount dismount ann 4 5
+?? trap dismount
+?? camp enter dismount
+!assert "entity[ann].hp == 7"
+
+A horse's death puts the rider in its bag down the same way, `carried`:
+!mount ann horse bag
+!tile fill 1 1 12 12 kind mud
+!tile hook 4 4 on_enter "say('mud', move_kind)"
+!tile hook 4 6 on_enter "say('mud', move_kind)"
+!ent kill horse
+!assert "not is_mounted('ann')"
+
+A hook that kills the unit as it lands, or moves it before it is aboard:
+!ent add cart Cart 20 8 8 footprint_w=3 footprint_h=2
+!ent set_var cart slots.bed.capacity 2
+!ent add imp Imp 5 8 7
+!mount imp cart bed
+!tile hook 7 7 on_enter "kill(self)"
+!mount dismount imp 7 7
+?? died
+!ent add cat Cat 5 11 11
+!tile hook 11 11 on_exit "move_entity(self, 1, 12)"
+!mount cat cart bed
+?! mounted `cart`
+!assert "not is_mounted('cat') and entity[cat].x == 1"
+
+Expected: the trap costs the rider 2 hp when it gets off onto it. The imp
+dies on the cell it is set down on. The cat's exit hook takes it away, so it
+never boards.
+
+
+SCENARIO 1634 — A seat that goes puts its rider down
+----------------------------------------------------------------------
+!match new r1634 R 12 12
+!match use r1634
+!ent add horse Horse 20 8 2 footprint_w=2
+!ent set_var horse slots {"back": {"capacity": 2, "region": "all"}}
+!batch ent add r1 R1 5 11 11 ; ent add r2 R2 5 12 11
+!batch mount r1 horse back ; mount r2 horse back
+!ent unset_var horse slots.back
+?? `r1`'s seat `back` on `horse` is gone
+?? `r2`'s seat `back` on `horse` is gone
+!assert "not is_mounted('r1') and not is_mounted('r2') and len(entities_at(entity[r1].x, entity[r1].y)) == 1"
+
+A write that keeps the seat keeps the rider; a formula's write counts too:
+!ent set_var horse slots {"a": {"capacity": 1}, "b": {"capacity": 1}}
+!mount r1 horse a
+!ent set_var horse slots.a.capacity 3
+!assert "mount_of('r1') == 'horse'"
+!eval "entity['horse'].slots = {'b': {'capacity': 1}}"
+?? seat `a` on `horse` is gone
+!assert "not is_mounted('r1')"
+
+Expected: each rider of a deleted seat stands on a free cell beside the
+horse; a seat that only changes keeps its rider.
+
+
+SCENARIO 1635 — status_apply() answers whether the status landed
+----------------------------------------------------------------------
+!match new r1635 R 9 9
+!match use r1635
+!ent add hero Hero 30 2 2 status_immune=burn
+!ent add orc Orc 30 4 4
+!status def burn
+!status def frost
+!status blockedby frost burn
+!assert "status_level('hero', 'burn') == 0"
+!eval "[status_apply('hero', 'burn', 2), status_apply('orc', 'burn', 2), status_apply('orc', 'frost')]"
+?? [False, True, False]
+!eval "[status_force('hero', 'burn', 2), status_force('orc', 'frost')]"
+?? [True, False]
+
+An action that only pays off when its status lands:
+!ent set_var orc actions.ignite {"target": "entity", "body": "if status_apply(target, 'burn', 1):\n    say('it burns')\nelse:\n    fail('it does not burn')"}
+!ent unset_var hero status_immune
+!ent status hero remove burn
+!action orc ignite hero
+?? it burns
+!ent set_var hero status_immune burn
+!action orc ignite hero
+?? it does not burn
+
+Expected: False for the immune hero and for the frost the burn blocks, True
+where the status landed (force passes the immunity, not blocked_by).
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1636 — A blast that misses, a function and an action that multiply
+----------------------------------------------------------------------
+damage_spread with an origin and a radius that reach neither the body nor a
+part deals nothing.
+!match new r1636 R 12 12
+!match use r1636
+!ent add dragon Dragon 50 4 4 footprint_w=3 footprint_h=3
+!part add dragon wing Wing 10 10
+!part locate wing 8 4
+!ent damage dragon 10 spread origin=1,12 radius=2
+?? reaches no part of `dragon`
+!assert "entity[dragon].hp == 50 and entity[wing].hp == 10"
+!eval "damage_spread('dragon', 10, origin_x=9, origin_y=4, radius=1)"
+!assert "entity[dragon].hp == 50 and entity[wing].hp < 10"
+
+A function calling itself twice runs 2^n times: its calls count toward
+formula_loop_limit, so it stops there.
+!func def f n "if n <= 0:\n  1\nelse:\n  f(n-1) + f(n-1)"
+!eval f(10)
+?? 1024
+!eval f(30)
+?? formula_loop_limit
+
+One action starts at most action_chain_limit others, whatever its depth:
+!system set default action_chain_limit 50
+!ent set_var dragon n 0
+!ent set_var dragon actions.echo.target none
+!ent set_var dragon actions.echo.body "entity[self].n += 1\nif get(args, 'd', 0) < 6:\n  for i in range(3):\n    use_action(self, 'echo', None, {'d': get(args, 'd', 0) + 1})"
+!action dragon echo
+?? action_chain_limit
+!assert "entity[dragon].n == 0"
+
+Expected: the wing alone takes the blast that reaches it. f(30) is refused,
+and so is the echo, with nothing left of it.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1637 — A destroyed body part doesn't act
+----------------------------------------------------------------------
+!match new r1637 R 12 12
+!match use r1637
+!ent add dragon Dragon 40 2 2 team=red
+!ent add hero Hero 60 5 5 team=blue
+!part add dragon tail Tail 10 10
+!part add dragon rack Rack 5 5
+!ent set_var tail actions.slap {"target": "entity", "tags": "attack", "body": "deal_damage(target, 3)"}
+!ent set_var dragon actions.sweep {"target": "entity", "body": "use_action('tail', 'slap', target)"}
+!ent damage tail 50
+!action tail slap hero
+?? `tail` is destroyed and can't use `slap`
+!action dragon sweep hero
+?? `tail` is destroyed
+!action list tail
+?? 🚫 destroyed
+!assert "entity[hero].hp == 60 and usable_actions('tail') == []"
+
+Its own `__acts_when_destroyed` lets it; so does the rule destroyed_parts_act:
+!ent set_var tail __acts_when_destroyed true
+!action tail slap hero
+!assert "entity[hero].hp == 57"
+!ent unset_var tail __acts_when_destroyed
+
+What its destruction sets off still acts, as an ammo rack cooking off does:
+!ent set_var rack actions.cook_off {"target": "none", "body": "deal_damage(parent, 9)"}
+!passive add rack boom on_death "use_action(self, 'cook_off')"
+!ent damage rack 5
+!assert "entity[dragon].hp < 40"
+!action rack cook_off
+?? `rack` is destroyed
+
+A reaction that destroys the part cancels its action:
+!ent hp tail +10
+!ent set_var hero actions.parry {"reacts_to": "attack", "before": "deal_damage(actor, 99)"}
+!action tail slap hero
+!react hero parry
+?? is cancelled: `tail` was destroyed
+!assert "entity[hero].hp == 57"
+
+A seat on a destroyed part gives its rider no actions:
+!ent add tank Tank 80 8 8
+!part add tank turret Turret 10 10
+!ent set_var turret slots.gunner {"capacity": 1, "actions": {"fire": {"target": "none", "body": "say('bang')"}}}
+!system set default mount_on_vehicle_death keep
+!ent add gunner Gunner 9 9 9
+!mount gunner turret gunner
+!action gunner fire
+?? bang
+!ent damage turret 10
+!action gunner fire
+?? `turret` is destroyed
+
+Expected: the tail at 0 hp slaps nobody, typed or through the dragon's sweep.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1638 — A JSON value is stored as data
+----------------------------------------------------------------------
+!match new r1638 R 9 9
+!match use r1638
+!ent add horse Horse 20 4 4 bag='{"gold": 5, "gems": [1, 2]}'
+!ent set_var horse slots {"back": {"capacity": 2, "region": "all"}}
+!ent add imp Imp 5 6 6
+!mount imp horse back
+!assert "mount_of('imp') == 'horse' and entity[horse].bag.gems == [1, 2]"
+!ent set_vars horse a='{"b": {"c": 1}}' d=[3, 4]
+!assert "entity[horse].a.b.c == 1 and entity[horse].d == [3, 4]"
+!team set red loot {"gold": 3}
+!match var set board [[1, 2], [3, 4]]
+!tile set 1 1 chest {"gold": 3}
+!zone fill den rect 7 7 8 8
+!zone set den loot {"gold": 4}
+!assert "team_get('red', 'loot.gold') + tile_get(1, 1, 'chest.gold') + zone_get('den', 'loot.gold') == 10"
+!assert "get(get(match_var_get('board'), 1), 0) == 3"
+
+A formula keeps its text, a word that only looks like JSON is named:
+!ent set_var horse actions.kick.affects "[target]"
+!assert "is_text(entity[horse].actions.kick.affects)"
+!ent set_var horse note "{'back': 2}"
+?? isn't valid JSON
+!assert "is_text(entity[horse].note)"
+
+Vitals, reserved names and references are refused as before:
+!ent set_var horse hp [1]
+?? must be a finite number
+!ent set_var horse bag '{"__template": "zzz"}'
+?? names a partial template
+
+Expected: dicts and lists, with or without quotes around the JSON.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1639 — Formulas in code marks
+----------------------------------------------------------------------
+A ``` block is one argument, its quotes and line breaks as typed; backticks
+around a whole formula are dropped.
+!match new r1639 R 9 9
+!match use r1639
+!ent add hero Hero 40 5 5 5
+!passive add hero low on_turn_start ```py\nif entity[self].hp < 50:\n    say('low "hp"')\n``` priority=3
+!turn next
+?? low "hp"
+!passive info hero low
+?? Priority: 3
+!eval `upper('a b')`
+?? 'A B'
+!eval ```entity[hero].hp + len('a b')```
+?? 43
+!ent set_var hero actions.hit.body `deal_damage(self, len('ab'))`
+!action hero hit
+!assert "entity[hero].hp == 38"
+!func def add2 a,b `a + b + 2`
+!eval add2(1, 2)
+?? 5
+!match var set j ```json\n{"a": [1, 2]}\n```
+!assert "len(get(match_var_get('j'), 'a')) == 2"
+
+A `;` inside one cuts no batch, and a rename reads what is stored:
+!batch eval `len('x ; y')` ; eval `1 + 1`
+?? = `5`
+?? = `2`
+!macro set m ```\nent hp hero 7\neval add2(0, 0)\n```
+!macro run m
+!assert "entity[hero].hp == 7"
+!watch add w `entity[hero].hp < add2(1, 2)` `say('hurt')`
+!func rename add2 plus2
+!ent hp hero 4
+?? hurt
+
+A `!run` file's block holds blank, `#` and `!` lines too:
+?file write saves/code.txt !macro set n ```\n# to 9\n\n!ent hp hero 9\n```\n!passive add hero up on_turn_end ```py\nif True:\n\n    say('up "now"')\n``` priority=2
+!run code.txt
+!macro run n
+!assert "entity[hero].hp == 9"
+!passive info hero up
+?? Priority: 2
+!turn next
+?? up "now"
+
+A selector's formula:
+!find where:`entity[self].hp > 3 and entity[self].name == 'Hero'` count
+?? **1** match
+!selector def hale where:`entity[self].hp > 3`
+!assert "select('hale') == ['hero']"
+
+A text keeps its backticks:
+!say `hero` waits
+?? `hero` waits
+
+Expected: every formula runs as if typed in quotes.
+
+
+SCENARIO 1640 — Cells typed the way the bot prints them
+----------------------------------------------------------------------
+!match new r1640 R 12 12
+!match use r1640
+!ent add hero Hero 40 (5,5)
+!ent tp hero (6, 6)
+!assert "entity[hero].x == 6 and entity[hero].y == 6"
+!ent tp hero 6,5
+!ent face hero toward 3,5
+!assert "facing_of('hero') == 'left'"
+!dist hero (9,9)
+?? **4**
+!dist 1,1 (4,5) euclidean
+?? **5**
+!tile set 3,4 kind mud
+!tile fill 1,1 2,2 kind mud
+!tile fill burst (8,8) 1 kind mud
+!assert "tile_get(3, 4, 'kind') == 'mud' and tile_get(2, 2, 'kind') == 'mud' and tile_get(9, 9, 'kind') == 'mud'"
+!zone new z
+!zone add z 3,4
+!zone fill z rect (7,7) (8,8)
+!zone move z 1,0
+!assert "zone_size('z') == 5 and cell_in_zone(4, 4, 'z')"
+!map cell (4,4)
+?? Cell (4, 4)
+!map preview line 1,1 5,5
+?? 5 cell(s)
+
+An action's location targets too:
+!ent set_var hero actions.dash {"target": "location", "body": "move_entity(self, target)"}
+!action hero dash (4,3)
+!assert "entity[hero].x == 4 and entity[hero].y == 3"
+!ent set_var hero actions.mark {"target": "location_list", "body": "say(len(target), args.at)"}
+!action hero mark 1,1 (2,2) 3 3 (4, 4) at=5,5
+?? 4 5,5
+
+A name or a value of that shape stays one:
+!ent rename hero 3,4
+!ent set_var hero note 3,4
+!assert "entity[hero].name == '3,4' and entity[hero].note == '3,4'"
+!ent tp hero 5.5,3
+?? is missing arguments
+
+Expected: `(3,4)`, `(3, 4)` and `3,4` read as `3 4` where a command takes a cell.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1641 — Refused commands that had changed something
+----------------------------------------------------------------------
+Found by run_commands.py.
+!match new r1641 R 9 9
+!match use r1641
+!zone def new fire
+!zone place fire 3 3 owner=nobody
+?? not found
+!assert "not zone_exists('fire')"
+
+A refused spawn left the id's earlier holder without its record:
+!ent add wolf Wolf 9 2 2 5
+!turn next
+!zone place fire 4 4 owner=wolf
+!ent focus wolf
+!ent remove wolf
+!ent add wolf Wolf 9 2 99
+?? outside
+!undo command 1
+!assert "entity[wolf].hp == 9 and zone_owner('fire') == 'wolf'"
+
+Expected: no zone after the first refusal; the undo gives the wolf back with
+its zone.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1642 — Riders kept on a wreck stay seated: they dismount first, and dragging the wreck takes them along
+----------------------------------------------------------------------------------------------------------------
+!match new r1642 R 16 12
+!match use r1642
+!zone new fire
+!zone fill fire 10 2 13 6
+!zone hook fire on_enter "say(self, 'enters the fire,', move_kind)"
+!ent add van Van 20 4 4 5 footprint_w=2 footprint_h=2
+!ent set_var van slots {"cab": {"capacity": 1, "controls_movement": true}, "bench": {"capacity": 2, "region": "front"}}
+!ent set_var van __mount_on_vehicle_death keep
+!ent add dan Dan 10 1 1 9
+!ent add ann Ann 10 1 2 8
+!ent add bob Bob 10 1 3 7
+!ent add foe Foe 10 1 9 1
+!ent face van down
+!mount dan van cab
+!mount ann van bench
+!mount bob van bench
+!ent kill van
+!mount list
+?? - `van` (a wreck): cab: `dan`; bench: `ann`, `bob`
+!assert "mount_of('ann') == 'van' and slot_of('dan') == 'cab' and riders('van') == ['dan', 'ann', 'bob']"
+
+The bench is open, the cab isn't: Dan is still inside.
+!assert "'ann' in entities_at(5, 5) and 'dan' not in entities_at(4, 4)"
+
+Nobody moves off without getting off first, by any verb:
+!ent move ann 1 right
+?? ❌ 'ann' sits on the wreck of 'van' in slot 'bench' and can't move on its own — dismount first.
+!ent move dan 1 right
+?? dismount first
+!ent push ann right 1
+?? dismount first
+!ent swap ann foe
+?? dismount first
+!mount switch ann cab
+?? 'van' is a wreck; nobody can board it.
+
+They are off the ground, so a unit may stand on the wreck:
+!ent tp foe 4 4
+!ent tp foe 1 9
+
+Dragging the wreck takes them along, with the zone hooks of a carried rider
+for those in the open:
+!ent tp van 10 3
+?? Moved the corpse of `van` to (10,3), with `dan`, `ann` and `bob` aboard.
+?? Ann enters the fire, carried
+?! Dan enters
+!assert "entity[ann].x == 11 and entity[ann].y == 4 and entity[bob].x == 10 and entity[dan].x == 10"
+!eval "corpse_move('van', 4, 4)"
+!assert "entity[ann].x == 5 and entity[ann].y == 5"
+!as restart
+
+Ann gets off beside the wreck and is a unit like any other; a revive has the
+others aboard again.
+!mount dismount ann
+!assert "not is_mounted('ann') and not corpses_within(entity[ann].x, entity[ann].y, 0)"
+!ent move ann 1 right
+!ent revive van
+!assert "riders('van') == ['dan', 'bob'] and is_mounted('dan') and not is_mounted('ann')"
+!ent move dan 2 down
+!assert "entity[van].y == 6 and entity[bob].y == 7"
+
+Expected: mount_on_wreck is `seated` by default, so a kept rider sits on the
+wreck as it sat on the vehicle: hidden in a closed seat, off the ground, moved
+only by the wreck. It could walk away before while still linked to it.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1643 — mount_on_wreck free: the first move ends the link, and the order rider > seat > vehicle > rule
+--------------------------------------------------------------------------------------------------------------
+!match new r1643 R 16 12
+!match use r1643
+!gpassive add off on_dismounted "say(self, 'is off', vehicle)"
+!ent add bus Bus 20 6 6 5 footprint_w=2
+!ent set_var bus slots {"deck": {"capacity": 4, "region": "all", "on_wreck": "seated"}, "hold": {"capacity": 4}}
+!ent set_var bus __mount_on_vehicle_death keep
+!ent set_var bus __mount_on_wreck free
+!ent add ann Ann 10 1 1 9
+!ent add bob Bob 10 1 2 8
+!ent add cy Cy 10 1 3 7
+!ent add di Di 10 1 4 6
+!mount ann bus deck
+!mount bob bus deck
+!mount cy bus hold
+!mount di bus hold
+!ent set_var ann __mount_on_wreck free
+!ent set_var di __mount_on_wreck fre
+!ent kill bus
+?? ⚠️ `di`'s __mount_on_wreck is 'fre'; it takes seated / free, so it was skipped.
+!assert "not is_mounted('ann') and is_mounted('bob') and not is_mounted('cy') and not is_mounted('di')"
+!assert "riders('bus') == ['ann', 'bob', 'cy', 'di']"
+
+Ann walks off, which ends the link; Bob can't.
+!ent move ann 2 up
+?? Ann is off Bus
+!assert "riders('bus') == ['bob', 'cy', 'di']"
+!ent move bob 2 up
+?? dismount first
+
+The wreck is dragged from under Cy; Bob goes along.
+!mount dismount di 9 9
+!assert "entity[di].x == 9 and riders('bus') == ['bob', 'cy']"
+!ent tp bus 10 6
+?? with `bob` aboard
+?? Cy is off Bus
+!assert "entity[cy].x == 6 and riders('bus') == ['bob']"
+
+Under the rule alone, a rider who hasn't moved is aboard again after a revive.
+!ent add cart Cart 20 2 11 5
+!ent set_var cart slots.seat.capacity 2
+!ent set_var cart __mount_on_vehicle_death keep
+!system set default mount_on_wreck free
+!mount cy cart seat
+!mount ann cart seat
+!ent kill cart
+!assert "not is_mounted('cy') and not is_mounted('ann')"
+!ent tp ann 1 1
+!ent revive cart
+!assert "riders('cart') == ['cy'] and is_mounted('cy')"
+
+Expected: under `free` a kept rider stands where its seat was, a unit like any
+other, until it moves or the wreck is dragged from under it. The rider's own
+var beats its seat's key, which beats the vehicle's var, which beats the rule;
+a value that is neither is named when the vehicle dies and skipped.
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1644 — A wreck dragged to another map, a wreck that loses a seat or goes for good, riders thrown off as it dies
+------------------------------------------------------------------------------------------------------------------------
+!match new r1644 R 16 12
+!match use r1644
+!map new cave 14 10
+!tile def new trap
+!tile def hook trap on_enter "say(self, 'steps in the trap,', move_kind)"
+!tile place trap 3 3 map=cave
+!ent add ogre Ogre 40 4 4 5 map=main footprint_w=2 footprint_h=2
+!ent set_var ogre slots {"back": {"capacity": 1, "region": "center"}, "sack": {"capacity": 1}}
+!ent set_var ogre __mount_on_vehicle_death keep
+!ent add gus Gus 10 1 1 9 map=main
+!part add gus tail Tail 5 5
+!part locate tail 3 4
+!ent add dan Dan 10 1 2 8 map=main
+!zone new halo map=main
+!mount gus ogre back
+!mount dan ogre sack
+!zone anchor halo gus 1
+!ent kill ogre
+
+Everything Gus has goes along: the tail in its place beside them, the aura.
+!ent tp ogre 3 3 cave
+?? on map `cave` (from `main`), with `gus` and `dan` aboard.
+!assert "map_of('gus') == 'cave' and map_of('tail') == 'cave' and entity[tail].x == 2 and zone_size('halo') == 9"
+!ent tp ogre 1 5 main
+?? ❌ part `tail` would land at (0,5), outside map `main` (16x12).
+!assert "map_of('gus') == 'cave' and corpse_cell('ogre') == [3, 3, 'cave']"
+
+The wreck loses a seat: its rider is put down beside it.
+!ent unset_var ogre slots.back
+!assert "not is_mounted('gus') and corpses_within(entity[gus].x, entity[gus].y, 0, map='cave') == []"
+
+The wreck goes: Dan, hidden in the sack until now, lands on the trap there.
+!corpse remove ogre
+?? Dan steps in the trap, carried
+!assert "mount_of('dan') == '' and 'dan' in entities_at(3, 3, map='cave')"
+
+A rider's hook as the vehicle dies throws it clear, whatever its fate:
+!ent add cart Cart 10 8 8 map=main
+!ent set_var cart slots.seat.capacity 1
+!ent tp dan 2 2 main
+!mount dan cart seat
+!passive add dan leap on_mount_vehicle_death "move_entity(self, 12, 8)"
+!ent kill cart
+!assert "entity[dan].x == 12 and entity[dan].y == 8 and riders('cart') == []"
+
+Expected: a dragged wreck carries its riders' parts and auras to another map
+or stays where it is; a rider whose seat or wreck is gone comes down on the
+ground there with its hooks; an ejected rider that leapt off in its death hook
+stays where it landed (it was put back beside the wreck).
+HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1645 — Kept riders in prefabs, and a vehicle that dies in the middle of its move
+-----------------------------------------------------------------------------------------
+!match new r1645 R 20 12
+!match use r1645
+!system set default mount_on_vehicle_death keep
+!ent add van Van 20 2 2 5 footprint_w=2 footprint_h=2
+!ent set_var van slots {"cab": {"capacity": 1, "controls_movement": true}, "bench": {"capacity": 2, "region": "front"}}
+!ent add dan Dan 10 1 8 9
+!ent add ann Ann 10 1 9 8
+!ent add bob Bob 10 1 10 7
+!ent face van down
+!mount dan van cab
+!mount ann van bench
+!mount bob van bench
+
+The driver takes the van onto deadly ground: all of them are there with the wreck.
+!tile set 6 3 deadly 1
+!tile hook 6 3 on_enter "kill(self)"
+!zone new mire
+!zone fill mire 4 1 8 8
+!zone hook mire on_enter "say(self, 'enters the mire,', move_kind)"
+!ent tp dan 5 2
+?? 💀 **Van** (`van`) died.
+?? Ann enters the mire, carried
+!assert "corpse_cell('van') == [5, 2] and entity[dan].x == 5 and entity[ann].x == 6 and entity[ann].y == 3 and entity[bob].x == 5"
+
+A prefab of the wreck keeps them on it, each on its own place of the bench:
+!prefab save scene 5 2 6 3
+?? 3 units
+!prefab stamp scene 12 4
+!assert "riders('van2') == ['dan2', 'ann2', 'bob2'] and entity[ann2].x == 13 and entity[dan2].x == 12"
+!ent revive van2
+!assert "entity[ann2].x == 13 and entity[bob2].x == 12 and is_mounted('dan2')"
+
+Without the wreck they are saved standing on their own:
+!prefab save crew 5 2 6 3 only=units
+?? ⚠️ `ann` rides the corpse of `van`, which isn't saved; the prefab saves it standing on its own.
+
+Expected: the riders sit where the van died (they were left on the cells it
+came from); a stamped wreck has its riders aboard, and a revive of the copy
+finds them in their seats.
+
+
+SCENARIO 1646 — Two older bugs beside it: an aura cut by voids, a seat past the map's edge
+------------------------------------------------------------------------------------------
+!match new r1646 R 10 10
+!match use r1646
+!ent add mage Mage 10 5 5 5
+!zone new halo
+!zone anchor halo mage 1
+!map void add 6 6
+!assert "zone_size('halo') == 8"
+!map void remove 6 6
+!assert "zone_size('halo') == 9"
+
+A 2x2 cart inside a barge at the map's corner:
+!ent add barge Barge 10 10 10
+!ent set_var barge slots.hold.capacity 1
+!ent add cart Cart 10 2 2 footprint_w=2 footprint_h=2
+!ent set_var cart slots {"bed": {"capacity": 1, "region": "back"}}
+!ent face cart up
+!mount cart barge hold
+!ent add imp Imp 5 1 8 3
+!mount imp cart bed
+!assert "in_bounds(entity[imp].x, entity[imp].y)"
+
+Expected: the aura gets its cell back once the void is gone (it kept the hole
+until the mage moved); the imp's place is on the map (it was at row 11).

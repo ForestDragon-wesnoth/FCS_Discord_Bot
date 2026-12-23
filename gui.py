@@ -34,7 +34,7 @@ from sprite_render import (
 from logic import LOCAL_WORKSPACE
 from storage import open_workspaces, load_local_settings, local_persistence_note
 from vtt_commands import (registry, _view_pov, split_command_line,
-                          quote_unclosed, shape_command)
+                          quote_unclosed, in_fence, shape_command)
 from completion import apply_completion, format_candidates
 
 
@@ -266,6 +266,7 @@ class GuiApp:
         self._search_entry.bind("<Control-r>", self._search_older)
         self._search_entry.bind("<Control-R>", self._search_older)
         self._search_entry.bind("<Return>", self._search_accept)
+        self._search_entry.bind("<KP_Enter>", self._search_accept)
         self._search_entry.bind("<Escape>", self._search_cancel)
         # Clicking away takes the match shown, as Enter does.
         self._search_entry.bind("<FocusOut>", self._search_leave)
@@ -558,11 +559,17 @@ class GuiApp:
         self._update_map_pick(m, pov, listed, mp)
         # A redraw is a read: its formulas may not write (L70).
         from formula import READ_ONLY_EVAL
+        from logic import VAR_READER, VarReader
         rtoken = READ_ONLY_EVAL.set("map")
+        # Under a team's view a private var (a unit's `legend` label) stays
+        # unread, as in the `!map` reply.
+        vtoken = VAR_READER.set(VarReader(team=pov, host=True)
+                                if pov is not None else None)
         try:
             scene = m.render_scene(pov_team=pov, hidden_layers=hidden,
                                    legend=legend, mp=mp)
         finally:
+            VAR_READER.reset(vtoken)
             READ_ONLY_EVAL.reset(rtoken)
         if coords is not None:
             scene["coords"] = coords
@@ -635,8 +642,12 @@ class GuiApp:
         # JSON spans lines), wherever it sits in the block, and so does a
         # line whose quote is still open (a multi-line body).
         lines: List[str] = []
-        for raw in block.splitlines():
+        every = block.splitlines()
+        for at, raw in enumerate(every):
             ln = raw.strip()
+            if lines and in_fence(lines[-1], every[at:]):
+                lines[-1] += "\n" + raw.rstrip()   # a ``` block, as typed
+                continue
             if (lines and not ln.startswith("!")
                     and shape_command(lines[-1].split("\n", 1)[0])):
                 # A shape mask's rows keep their indentation (a space is a

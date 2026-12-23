@@ -36,9 +36,9 @@ import math
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from logic import (VTTError, NotFound, jcopy, check_tag, check_tag_filter,
+from logic import (VTTError, NotFound, jcopy, soft_breaks, check_tag, check_tag_filter,
                    tag_filter_matches, VAR_NAME_RULES, _check_var_path_rule,
-                   _dict_path_get, view_piece, group_piece)
+                   _dict_path_get, view_piece, group_piece, near_whole)
 
 
 def unit_var(e: Any, path: str) -> Any:
@@ -111,6 +111,10 @@ PACKET_EXCHANGE: "contextvars.ContextVar[Optional[Tuple[str, int]]]" = (
 
 # The step being run: its matched components, the whole packet and the
 # kind, for the step_ helpers. None outside a step.
+# How many step formulas are under way inside one another (a step dealing
+# damage runs that packet's steps).
+STEP_DEPTH: "contextvars.ContextVar[int]" = contextvars.ContextVar(
+    "vtt_damage_step_depth", default=0)
 STEP_FRAME: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = (
     contextvars.ContextVar("vtt_damage_step", default=None))
 
@@ -371,6 +375,7 @@ class ComponentProxy:
 # ----------------------------------------------------------------------
 
 def _rounded(total: float, mode: str) -> int:
+    total = near_whole(total)
     if mode == "ceil":
         return int(math.ceil(total))
     if mode == "round":
@@ -407,6 +412,15 @@ def _step_error(ex: BaseException) -> str:
     return msg if msg else type(ex).__name__
 
 
+def hook_depth_limit(m: Any) -> int:
+    """damage_hook_recursion_limit: how deep packets dealt from damage /
+    healing hooks, and those dealt from steps, nest."""
+    try:
+        return int(m.rules.get("damage_hook_recursion_limit", 16))
+    except (TypeError, ValueError):
+        return 16
+
+
 def _run_step(m: Any, kind: str, name: str, step: Dict[str, Any],
               comps: List[Dict[str, Any]], packet: Dict[str, Any],
               trace: Optional[List[Dict[str, Any]]],
@@ -432,6 +446,13 @@ def _run_step(m: Any, kind: str, name: str, step: Dict[str, Any],
                           "status": "error", "error": str(ex)})
         return comps
     before = jcopy(comps)
+    depth = STEP_DEPTH.get()
+    if matched and depth >= hook_depth_limit(m):
+        notes.append(f"⚠️ {info['noun']} step `{name}` was passed over: steps "
+                     f"dealing {info['noun']} nested {depth} deep "
+                     f"(damage_hook_recursion_limit). Tag the packet a step "
+                     f"deals and give the step a filter without that tag.")
+        matched = []
     if not matched:
         if trace is not None:
             trace.append({"step": name, "side": side, "filter": flt,
@@ -458,13 +479,17 @@ def _run_step(m: Any, kind: str, name: str, step: Dict[str, Any],
                       for c in comps],
         "incoming": _step_incoming(m, packet["target"]),
     }
+    from logic import run_in_hook_chain
     token = STEP_FRAME.set(frame)
+    depth_tok = STEP_DEPTH.set(depth + 1)
     try:
-        FormulaEngine(m).eval_program(
+        # A step dealing damage sets off steps in turn: hook_chain_limit
+        # (past it this one is passed over).
+        run_in_hook_chain(m, lambda: FormulaEngine(m).eval_program(
             step["formula"],
             EvalCtx(this=m.current_entity_id(), target=self_id,
                     extras=extras),
-            action_mode=True, action_bindings={})
+            action_mode=True, action_bindings={}))
     except (FormulaError, VTTError, AttributeError, TypeError,
             ValueError, ZeroDivisionError) as ex:
         comps[:] = saved
@@ -477,6 +502,7 @@ def _run_step(m: Any, kind: str, name: str, step: Dict[str, Any],
         return comps
     finally:
         STEP_FRAME.reset(token)
+        STEP_DEPTH.reset(depth_tok)
     if trace is not None:
         trace.append({"step": name, "side": side, "filter": flt,
                       "status": "ran", "before": before,
@@ -875,6 +901,29 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
     target = e.id
     hp_var = str(m.rules.get("hp_var", "hp"))
     skip_hp = m.is_indestructible(e)
+
+    def after(p: str, amount: Any) -> Tuple[Any, Any]:
+        """(what pool `p` holds, what the packet writes there), (None,
+        None) when it isn't written."""
+        e = m.entities[target]
+        old = unit_var(e, p)
+        if (p == hp_var and skip_hp) or isinstance(old, bool) \
+                or not isinstance(old, (int, float)):
+            return None, None
+        new = old - amount if kind == "damage" else old + amount
+        if kind == "damage" and p == hp_var and e.is_part and new < 0 \
+                and old >= 0:
+            # A body part's hp stops at 0 (a destroyed limb lingers).
+            new = 0
+        return old, new
+    if len(result["taken"]) > 1:
+        # A schema that refuses one pool refuses the packet before anything
+        # is written: hp went to 0 and the refused stamina ended it there,
+        # the unit standing with no death check.
+        for p, amount in result["taken"].items():
+            old, new = after(p, amount)
+            if old is not None:
+                m.check_pool_write(e, p, new)
     token = PACKET_WRITE.set((m.id, target))
     try:
         for p, amount in result["taken"].items():
@@ -884,15 +933,10 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
             if p == hp_var and skip_hp:
                 result["lost"][p] = 0
                 continue
-            old = unit_var(e, p)
-            if isinstance(old, bool) or not isinstance(old, (int, float)):
+            old, new = after(p, amount)
+            if old is None:
                 continue
             result.setdefault("before", {})[p] = old
-            new = old - amount if kind == "damage" else old + amount
-            if kind == "damage" and p == hp_var and e.is_part and new < 0 \
-                    and old >= 0:
-                # A body part's hp stops at 0 (a destroyed limb lingers).
-                new = 0
             log.extend(e.write_var(p, new) or [])
             now = unit_var(m.entities[target], p) \
                 if target in m.entities else new
@@ -1234,7 +1278,7 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
     text = m.render_unit_message(fmt, e.id, e.name, e.x, e.y, e.vars,
                                  part_of=e.part_of or "", extra=extra)
     result["line"] = text
-    m.surface_log([m.unit_tag(e.id) + text])
+    m.surface_log([m.unit_tag(e.id) + soft_breaks(text)])
 
 
 def _source_text(m: Any, result: Dict[str, Any], about: str) -> str:
@@ -1396,8 +1440,9 @@ def _group_line(m: Any, kind: str, fr: Dict[str, Any],
         gfmt, "", hidden_name, "", "", {},
         extra={"actor": hidden_name, "action": "",
                "targets": GROUP_TARGETS_MARK, "count": GROUP_COUNT_MARK})
-    return (unit_choice(m.id, fr["actor"], seen, hidden)
-            + GROUP_TARGETS_OPEN + "".join(pieces) + GROUP_TARGETS_OPEN)
+    return soft_breaks(
+        unit_choice(m.id, fr["actor"], seen, hidden)
+        + GROUP_TARGETS_OPEN + "".join(pieces) + GROUP_TARGETS_OPEN)
 
 
 def _log_packet(m: Any, kind: str, result: Dict[str, Any]) -> None:
@@ -1445,10 +1490,7 @@ def _fire_hooks(m: Any, kind: str, result: Dict[str, Any]) -> None:
     from these hooks nests one deeper, and past the limit packets fire no
     hooks (one warning per chain)."""
     log: List[str] = result["log"]
-    try:
-        limit = int(m.rules.get("damage_hook_recursion_limit", 16))
-    except (TypeError, ValueError):
-        limit = 16
+    limit = hook_depth_limit(m)
     if m._damage_hook_depth >= limit:
         if not m._damage_hook_warned:
             m._damage_hook_warned = True
@@ -1519,6 +1561,8 @@ def frame() -> Dict[str, Any]:
 
 
 def step_scale(f: Any) -> None:
+    """step_scale(factor): multiplies every matched component's amount by
+    `factor` (0.5 halves the hit, 0 cancels it)."""
     fr = frame()
     k = _number(f, "step_scale(factor)")
     for c in fr["matched"]:
@@ -1526,6 +1570,8 @@ def step_scale(f: Any) -> None:
 
 
 def step_add(n: Any) -> None:
+    """step_add(n): adds n to EACH matched component's amount (a negative n
+    takes it off each; step_reduce takes n off them as a whole)."""
     fr = frame()
     k = _number(n, "step_add(n)")
     for c in fr["matched"]:
@@ -1533,8 +1579,9 @@ def step_add(n: Any) -> None:
 
 
 def step_reduce(n: Any) -> float:
-    """Takes n off the matched components as a whole, in order, until n is
-    used up (never below 0); returns what it took."""
+    """step_reduce(n): takes n off the matched components as a whole, in
+    order, until n is used up (never below 0; armor once per hit); returns
+    what it took."""
     fr = frame()
     left = _number(n, "step_reduce(n)")
     if left <= 0:
@@ -1551,10 +1598,13 @@ def step_reduce(n: Any) -> float:
 
 
 def step_total() -> float:
+    """step_total(): the sum of the matched components' amounts."""
     return sum(c["amount"] for c in frame()["matched"])
 
 
 def step_move(pool: Any) -> None:
+    """step_move(pool): sends every matched component to another pool: a var
+    path of the target, or `@<var rule>`."""
     fr = frame()
     p = resolve_pool(fr["m"], pool, fr["kind"])
     for c in fr["matched"]:
@@ -1562,6 +1612,9 @@ def step_move(pool: Any) -> None:
 
 
 def step_new(amount: Any, pool: Any = None, tags: Any = None) -> None:
+    """step_new(amount, pool=None, tags=None): adds a component to the packet
+    (the default pool when none is named); the step's later helpers act on it
+    too."""
     fr = frame()
     comp = build_components(fr["m"], fr["kind"],
                             [{"amount": _number(amount, "step_new(amount)"),
@@ -1573,6 +1626,7 @@ def step_new(amount: Any, pool: Any = None, tags: Any = None) -> None:
 
 
 def step_drop() -> None:
+    """step_drop(): takes every matched component out of the packet."""
     fr = frame()
     gone = {id(c) for c in fr["matched"]}
     fr["comps"][:] = [c for c in fr["comps"] if id(c) not in gone]
@@ -1580,8 +1634,9 @@ def step_drop() -> None:
 
 
 def step_mods(stat: Any) -> None:
-    """Each matched component folded through the step's unit's modifiers
-    for `stat`, with the component's filter tags (apply_mods)."""
+    """step_mods(stat): folds each matched component's amount through the
+    step's unit's modifiers for `stat` (as apply_mods), with the component's
+    tags, the packet's and its `pool:<var>` tag."""
     fr = frame()
     if not isinstance(stat, str) or not stat:
         raise VTTError("step_mods(stat): stat is a name.")

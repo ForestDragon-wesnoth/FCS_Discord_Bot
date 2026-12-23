@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from match_history import _now_iso
 
@@ -100,6 +100,9 @@ class Journal:
         # (segment no, entry n or 0, state): the newest segment's last
         # stored state (stored_state), runtime-only.
         self._last: Optional[Tuple[int, int, Dict[str, Any]]] = None
+        # Segments whose entries file on disk ends in a write cut short
+        # (storage.write_journals puts them down anew), runtime-only.
+        self.torn: Set[int] = set()
 
     def stored_state(self) -> Optional[Dict[str, Any]]:
         """The newest segment's last stored match state: its start's, or
@@ -201,6 +204,16 @@ def chain_systems(mgr: Any, m: Any) -> Dict[str, Any]:
     if s is None:
         return {}
     return {x.name: x.to_dict() for x in mgr.system_chain(s)}
+
+
+def known_systems(j: "Journal") -> Dict[str, Any]:
+    """The system chain a journal last recorded."""
+    for seg in reversed(j.segments):
+        for e in reversed(seg["entries"]):
+            if e.get("kind") == "systems":
+                return e.get("systems") or {}
+        return seg["start"].get("systems") or {}
+    return {}
 
 
 def start_header(mgr: Any, m: Any, reason: str,

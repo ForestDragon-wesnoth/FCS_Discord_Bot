@@ -87,11 +87,35 @@ def _body_tree(m: Match, top: Entity) -> List[Entity]:
     return out
 
 
+def _rig_ids(m: Match, d: Dict[str, Any]) -> Tuple[str, ...]:
+    """The units saved unit `d` (its links already naming the units of `m`)
+    may share cells with when it is placed: when it rides something, or is
+    a part of a rider, everything placed so far of the whole rig (a rider
+    of a rider stands on the lowest vehicle's cells too, two riders of one
+    seat on the same ones), for one kept on a wreck the riders it shares it
+    with. () for a unit on the ground."""
+    top, riding, seen = None, False, set()
+    wreck = d.get("mounted_on")
+    if wreck and wreck not in m.entities:
+        return tuple(u.id for r in m.vehicle_riders(wreck)
+                     for u in _body_tree(m, r))
+    link = d.get("mounted_on") or d.get("part_of")
+    riding = bool(d.get("mounted_on"))
+    while link and link in m.entities and link not in seen:
+        seen.add(link)
+        top = m.entities[link]
+        riding = riding or bool(top.mounted_on)
+        link = top.part_of or top.mounted_on
+    if top is None or not riding:
+        return ()
+    return tuple(u.id for u in _body_tree(m, top))
+
+
 def _hidden_rider(m: Match, u: Entity) -> bool:
-    """Whether `u` rides inside its vehicle (a slot with no region): off
-    the ground, carried with its vehicle."""
+    """Whether `u` rides inside its vehicle (a slot with no region), or is
+    carried by a unit that does: off the ground, carried with it."""
     try:
-        return bool(u.mounted_on) and bool(u.is_hidden_rider)
+        return bool(u.is_hidden_rider)
     except Exception:  # noqa: BLE001 - a malformed seat reads as visible
         return False
 
@@ -210,16 +234,30 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
     if voids:
         data["voids"] = voids
     carriers: List[str] = []
+    kept: List[Dict[str, Any]] = []
     if "units" in kinds:
+        # A rider kept on a wreck (mount_on_vehicle_death keep) is a top of
+        # its own; its link goes with it when its wreck is saved too (below).
         tops = [e for e in m.entities.values()
-                if e.map == mp.name and not e.part_of and not e.mounted_on]
-        for top in sorted(tops, key=lambda e: (e.y, e.x, e.id)):
+                if e.map == mp.name and not e.part_of
+                and (not e.mounted_on or e.mounted_on not in m.entities)]
+        # The riders of one wreck in the order they sit in.
+        nth = {eid: i for i, eid in enumerate(m.entities)}
+
+        def place(e: Entity) -> Tuple[Any, ...]:
+            wreck = m.wreck_of(e)
+            if wreck is not None:
+                return (wreck[1], wreck[0], str(e.mounted_on), nth[e.id])
+            return (e.y, e.x, e.id, 0)
+        for top in sorted(tops, key=place):
             tree = _body_tree(m, top)
             # A rider hidden inside its vehicle covers no ground cell: it
             # goes with the vehicle (L152: measured at its own size from
             # the vehicle's anchor, it left both out at a map's edge).
             cells = [c for u in tree if not _hidden_rider(m, u)
                      for c in _unit_cells(m, u)]
+            if top.mounted_on and _hidden_rider(m, top):
+                cells.append((top.x, top.y))    # inside a wreck
             ins = [inside(*c) for c in cells]
             if not any(ins):
                 continue
@@ -231,8 +269,10 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
             tok = logic._SAVING_TO_LIBRARY.set(True)
             try:
                 for u in tree:
-                    data["units"].append(saved_unit_dict(m, u, xa, ya,
-                                                         notes))
+                    d = saved_unit_dict(m, u, xa, ya, notes)
+                    if u.mounted_on and u.mounted_on not in m.entities:
+                        kept.append(d)
+                    data["units"].append(d)
                     saved_ids.add(u.id)
                     if m.maps_carried_by(u.id):
                         carriers.append(u.id)
@@ -260,6 +300,14 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
                              f"corpse without it.")
             data["corpses"].append([tx - xa, ty - ya, cid, c])
             saved_corpses.add(cid)
+    wrecks = {c[2] for c in data["corpses"]}
+    for d in kept:
+        if d.get("mounted_on") not in wrecks:
+            notes.append(f"`{d['id']}` rides the corpse of "
+                         f"`{d['mounted_on']}`, which isn't saved; the "
+                         f"prefab saves it standing on its own.")
+            d.pop("mounted_on", None)
+            d.pop("mount_slot", None)
     # The maps the saved units carry (#509), before the zones: an aura
     # goes only with a saved anchor, and that may be a unit inside.
     records: List[Dict[str, Any]] = []
@@ -274,7 +322,7 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
     if records:
         data["maps"] = records
     if "zones" in kinds:
-        for zname, z in sorted(mp.zones.items()):
+        for zname, z in mp.zones.items():
             if not isinstance(z, dict):
                 continue
             cells = [c for c in z.get("cells") or () if inside(*c)]
@@ -286,6 +334,8 @@ def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
             if not cells and not anchor and not whole_map:
                 continue
             zd = Map._zone_to_dict(z)
+            # Its actions' cooldown stamps are this match's clock (L73).
+            logic.strip_cooldown_stamps(zd)
             zd["cells"] = [[x - xa, y - ya] for (x, y) in sorted(cells)]
             # An owner (#358) goes only with its unit, or its corpse (a
             # dead crew unit's zone kept naming it in every copy, while
@@ -365,8 +415,7 @@ def carried_maps_lines(recs: Any, indent: str = "") -> List[str]:
     for r in recs or []:
         if not isinstance(r, dict):
             continue
-        roots = [u for u in r.get("units") or [] if isinstance(u, dict)
-                 and not u.get("part_of") and not u.get("mounted_on")]
+        roots = saved_tops(r)
         bits = [f"{r.get('width')}x{r.get('height')}"]
         for n, word in ((len(roots), "unit"),
                         (len(r.get("zones") or {}), "zone"),
@@ -389,6 +438,16 @@ def map_levels(pf: Dict[str, Any]) -> List[Dict[str, Any]]:
         out += [r for r in out[i].get("maps") or [] if isinstance(r, dict)]
         i += 1
     return out
+
+
+def saved_tops(level: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The saved units of `level` (a prefab or a carried map record) that
+    are part of no body and ride no other saved unit; one kept on a saved
+    wreck counts."""
+    units = [u for u in level.get("units") or [] if isinstance(u, dict)]
+    ids = {u.get("id") for u in units}
+    return [u for u in units if not u.get("part_of")
+            and u.get("mounted_on") not in ids]
 
 
 def record_height(rec: Dict[str, Any]) -> int:
@@ -603,21 +662,7 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
             elif lib == "status_definitions":
                 _check_status_definition(entry, name, ename)
             elif lib == "zone_definitions":
-                logic.check_zone_def_name(ename)
-                _check_grant_condition(
-                    entry, f"{who}: zone definition `{ename}`")
-                logic.check_sprite_effects(
-                    entry.get(logic.SPRITE_EFFECTS_KEY),
-                    f"{who}: zone definition `{ename}`: "
-                    f"`{logic.SPRITE_EFFECTS_KEY}`")
-                if isinstance(entry, dict) and entry.get(
-                        logic.ZONE_SHAPE_KEY) is not None:
-                    try:
-                        logic.checked_zone_shape(entry[logic.ZONE_SHAPE_KEY])
-                    except VTTError as ex:
-                        raise VTTError(f"{who}: zone definition `{ename}`: "
-                                       f"{ex}")
-                entries[ename] = logic.normalize_zone_def(entry)
+                entries[ename] = _check_zone_definition(entry, ename, who)
     return d
 
 
@@ -749,8 +794,11 @@ def check_level(d: Dict[str, Any], name: str, who: str, where: str,
         cell(u.get("x"), u.get("y"), f"unit `{u['id']}`")
         _check_unit_dict(u, name, where, label)
     by_id = {u["id"]: u for u in d["units"]}
+    wrecks = {c[2] for c in d["corpses"]}
     for u in d["units"]:
         for link in ("part_of", "mounted_on"):
+            if link == "mounted_on" and u.get(link) in wrecks:
+                continue        # kept on the wreck of its vehicle
             if u.get(link) and u[link] not in level_ids:
                 raise VTTError(f"{who}: unit `{u['id']}`'s "
                                f"{link} `{u[link]}` isn't a unit of "
@@ -788,6 +836,10 @@ def check_level(d: Dict[str, Any], name: str, who: str, where: str,
             cell(c[0], c[1], f"a cell of zone `{zname}`")
             not_void(c[0], c[1], f"a cell of zone `{zname}`")
         _check_grant_condition(z, f"{who}: zone `{zname}`")
+        logic.check_sprite_effects(
+            z.get(logic.SPRITE_EFFECTS_KEY),
+            f"{who}: zone `{zname}`: `{logic.SPRITE_EFFECTS_KEY}`")
+        _check_zone_looks(z, f"{who}: zone `{zname}`")
     if d.get("maps") is not None:
         check_map_records(d["maps"], name, who, where, by_id, ids, depth,
                           label)
@@ -865,6 +917,44 @@ def _check_grant_condition(z: Dict[str, Any], who: str) -> None:
     except SyntaxError as ex:
         raise VTTError(f"{who}: its grant_condition doesn't parse "
                        f"({ex.msg}).")
+
+
+def _check_zone_definition(entry: Dict[str, Any], ename: str,
+                           who: str) -> Dict[str, Any]:
+    """A carried zone definition (a prefab's, an imported system's) in its
+    stored shape, holding what `!zone def` would store."""
+    logic.check_zone_def_name(ename)
+    where = f"{who}: zone definition `{ename}`"
+    _check_grant_condition(entry, where)
+    logic.check_sprite_effects(entry.get(logic.SPRITE_EFFECTS_KEY),
+                               f"{where}: `{logic.SPRITE_EFFECTS_KEY}`")
+    _check_zone_looks(entry, where)
+    if entry.get(logic.ZONE_SHAPE_KEY) is not None:
+        try:
+            logic.checked_zone_shape(entry[logic.ZONE_SHAPE_KEY])
+        except VTTError as ex:
+            raise VTTError(f"{where}: {ex}")
+    return logic.normalize_zone_def(entry)
+
+
+def _check_zone_looks(z: Dict[str, Any], who: str) -> None:
+    """A carried zone's, zone definition's or tile template's `looks`
+    (#264) is a list `!zone looks` would take, its conditions parsing as
+    expressions."""
+    looks = z.get(logic.LOOKS_KEY)
+    if looks is None:
+        return
+    problem = logic.check_looks(looks)
+    if problem:
+        raise VTTError(f"{who}: {problem}")
+    for i, ent in enumerate(looks, 1):
+        cond = ent.get("condition")
+        if isinstance(cond, str) and cond.strip():
+            try:
+                ast.parse(cond, mode="eval")
+            except SyntaxError as ex:
+                raise VTTError(f"{who}: look {i}'s condition doesn't parse "
+                               f"({ex.msg}).")
 
 
 def _check_unit_dict(u: Any, name: str, where: str,
@@ -951,6 +1041,7 @@ def _check_tile_template(entry: Dict[str, Any], name: str,
         raise VTTError(f"{who}: grant_condition must be text.")
     logic.check_sprite_effects(data.get(logic.SPRITE_EFFECTS_KEY),
                                f"{who}: `{logic.SPRITE_EFFECTS_KEY}`")
+    _check_zone_looks(data, who)
     try:
         data = logic._own_value(data)
         if logic.FACING_FIELD in data:
@@ -1002,11 +1093,10 @@ def _check_formula_function(entry: Dict[str, Any], name: str,
 
 
 # The values a status definition's fields take (`!status stack|when|...`).
-_STATUS_STACK_MODES = ("layered", "refresh", "add_level", "extend",
-                       "replace", "none")
-_STATUS_TICK_WHENS = ("turn_end", "turn_start", "round_start", "round_end",
-                      "source_turn_start", "source_turn_end",
-                      "never")
+# The engine's own lists: a copy here refused `layered_sum` (#625), so a
+# prefab carrying such a status couldn't be stamped or loaded.
+_STATUS_STACK_MODES = logic.STACK_MODES
+_STATUS_TICK_WHENS = logic.STATUS_TICK_WHENS
 
 
 def _check_status_definition(entry: Dict[str, Any], name: str,
@@ -1069,7 +1159,10 @@ def _check_status_definition(entry: Dict[str, Any], name: str,
                        ("on_transform", logic.TRANSFORM_STATUS_FLAGS),
                        ("if_source_lost", logic.STATUS_SOURCE_LOST_MODES),
                        ("duration_mode", logic.STATUS_DURATION_MODES),
-                       ("duration_when", logic.STATUS_TICK_WHENS)):
+                       ("duration_when", logic.STATUS_TICK_WHENS),
+                       ("suppressed_countdown", logic.SUPPRESSED_COUNTDOWNS),
+                       (logic.TEAM_WRITE_FIELD, logic.TEAM_WRITE_MODES),
+                       (logic.STATUS_DEATH_FIELD, logic.STATUS_DEATH_MODES)):
         if entry.get(k) is not None and entry[k] not in choices:
             raise VTTError(f"{who}: `{k}` must be one of "
                            f"{', '.join(choices)}.")
@@ -1245,9 +1338,9 @@ def _mint(base: str, taken: Set[str]) -> str:
             and not logic.unreachable_id(base):
         return base
     n = 2
-    while f"{base}{n}" in taken:
+    while logic.numbered_id(base, n) in taken:
         n += 1
-    return f"{base}{n}"
+    return logic.numbered_id(base, n)
 
 
 def _keep_or_mint(oid: str, taken: Set[str]) -> str:
@@ -1259,9 +1352,10 @@ def _keep_or_mint(oid: str, taken: Set[str]) -> str:
 
 
 def _id_base(oid: str) -> str:
-    """The minting base of a saved id: its trailing digits dropped (`orc3`
-    stamps as `orc`, `orc2`, ...)."""
-    base = re.sub(r"\d+$", "", oid)
+    """The minting base of a saved id: its counter dropped (`orc3` stamps as
+    `orc`, `orc2`, ...; `herot2_3` as `herot2`, `herot2_2`, ...; `orc_3` as
+    `orc`, where it stamped as `orc_`)."""
+    base = re.sub(r"[_-]?\d+$", "", oid)
     return base or oid
 
 
@@ -1351,12 +1445,13 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
         victims, gone_corpses = replace_victims(m, mp, x, y, W, H)
         if (victims or gone_corpses) and not confirm:
             bits = []
+            unseen = m.unseen_names(victims, gone_corpses)
             if victims:
-                bits.append("units " + ", ".join(f"`{v}`" for v in victims)
+                bits.append("units " + m.view_names_text(victims, unseen)
                             + " (with their parts and riders)")
             if gone_corpses:
-                bits.append("the corpses of "
-                            + ", ".join(f"`{c}`" for c in gone_corpses))
+                bits.append("the corpses of " + m.view_names_text(
+                    gone_corpses, unseen))
             raise NeedsConfirm(
                 f"A replace stamp of `{name}` at ({x},{y}) clears its "
                 f"{W}x{H} rectangle first, deleting " + " and ".join(bits)
@@ -1374,7 +1469,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
     # New ids: a unit keeps its saved id while that is free; a part named
     # after its root takes the root's new id as its prefix (`orc_head` of
     # `orc` -> `orc2_head`); anything else mints from its saved id without
-    # trailing digits (`orc3` -> `orc`, `orc2`, ...).
+    # its counter (`orc3` -> `orc`, `orc2`, ...).
     victim_ids: Set[str] = set()
     for v in victims:
         victim_ids |= {u.id for u in _body_tree(m, m.entities[v])}
@@ -1430,7 +1525,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
                             blockers.append(occ)
     if blockers:
         raise VTTError(f"Prefab `{name}` can't be stamped at ({x},{y}): "
-                       + ", ".join(f"`{b}`" for b in blockers)
+                       + m.units_named_text(blockers)
                        + " stand(s) where its units go. Move them, stamp "
                          "elsewhere, or use `mode=replace`.")
     inner_units = sum(len(r.get("units") or []) for r, _n in plan)
@@ -1452,6 +1547,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
                 + " already exist. Choose another prefix, or rename or "
                   "remove them.")
 
+    unseen = m.unseen_names(victims)
     pre = m.to_dict(include_history=False)
     log: List[str] = []
     notes: List[str] = []
@@ -1509,7 +1605,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
         planning.__exit__(None, None, None)
     return {"units": roots, "all_units": all_units, "zones": new_zones,
             "renamed": renamed, "log": log, "notes": notes,
-            "removed": victims, "size": (W, H), "maps": made_maps}
+            "removed": victims, "unseen": unseen, "size": (W, H), "maps": made_maps}
 
 
 def assign_ids(units: List[Dict[str, Any]], idmap: Dict[str, str],
@@ -1517,7 +1613,7 @@ def assign_ids(units: List[Dict[str, Any]], idmap: Dict[str, str],
     """New ids for saved unit dicts, into `idmap`: a unit keeps its saved
     id while that is free; a part named after its root takes the root's
     new id as its prefix (`orc_head` of `orc` -> `orc2_head`); anything
-    else mints from its saved id without trailing digits (`orc3` -> `orc`,
+    else mints from its saved id without its counter (`orc3` -> `orc`,
     `orc2`, ...). `minted` collects the ids given."""
     by_old = {u["id"]: u for u in units}
 
@@ -1682,7 +1778,8 @@ def _clear_rect(m: Match, mp: Map, x: int, y: int, w: int, h: int,
                 victims: List[str], log: List[str]) -> None:
     """A replace stamp's clearing: the victims despawned, tile data and
     corpses of the rectangle wiped, zones lose their cells there (a zone
-    left without cells is removed, unless it is an aura)."""
+    left without cells is removed). An aura keeps its cells: they follow
+    the unit it is anchored to, which outlived the clearing."""
     for v in victims:
         if v not in m.entities:
             continue
@@ -1695,18 +1792,19 @@ def _clear_rect(m: Match, mp: Map, x: int, y: int, w: int, h: int,
         for cy in range(y, y + h):
             mp.tiles.pop((cx, cy), None)
             for cid in mp.corpse_ids_at(cx, cy):
-                mp.take_corpse(cid)
-                m.corpses_gone([cid])
+                m.corpses_gone({str(cid): mp.take_corpse(cid)})
     for zname in list(mp.zones):
         z = mp.zones[zname]
+        if z.get("anchor"):
+            continue
         cells = z.get("cells") or set()
         keep = {c for c in cells
                 if not (x <= c[0] < x + w and y <= c[1] < y + h)}
         if keep != cells:
             z["cells"] = keep
-            if not keep and not z.get("anchor"):
-                del mp.zones[zname]
             mp.zone_touch(zname)
+            if not keep:
+                m.delete_zone(zname)
 
 
 def _merge_definitions(m: Match, pf: Dict[str, Any],
@@ -1910,7 +2008,7 @@ def _spawn_each(m: Match, mp: Map, pf: Dict[str, Any],
                 log.append(note)
         ne = Entity.from_dict(d)
         ne.map = None
-        token = logic.PLACEMENT_IGNORE.set((vehicle,) if vehicle else ())
+        token = logic.PLACEMENT_IGNORE.set(_rig_ids(m, d))
         try:
             _, slog = ne.spawn(m, x + int(u["x"]), y + int(u["y"]),
                                map_name=mp.name)
@@ -1929,7 +2027,8 @@ def _spawn_each(m: Match, mp: Map, pf: Dict[str, Any],
                 m.set_entity_facing(ne2, want)
             except VTTError as ex:
                 log.append(f"⚠️ `{ne2.id}` keeps facing {ne2.facing}: {ex}")
-        if not d.get("part_of") and not d.get("mounted_on"):
+        if not d.get("part_of") and not (
+                vehicle and vehicle in m.entities):
             roots.append(d["id"])
 
 
@@ -1940,7 +2039,7 @@ def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
                  namer: Optional[Any] = None) -> List[str]:
     made: List[str] = []
     missing: Set[str] = set()
-    for zname, zd in sorted((pf.get("zones") or {}).items()):
+    for zname, zd in (pf.get("zones") or {}).items():
         z = mp._zone_from_dict(dict(zd, cells=[]))
         if z is None:
             continue
@@ -1971,6 +2070,16 @@ def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
                 z["owner"] = owner
             else:
                 z.pop("owner", None)
+        # Whoever a running cooldown of its actions counts for (#338): the
+        # stamped unit under its new id, nobody when it isn't here.
+        acts = z["data"].get("action_data")
+        for rec in (acts.values() if isinstance(acts, dict) else ()):
+            if isinstance(rec, dict) and rec.get("cooldown_user"):
+                user = idmap.get(rec["cooldown_user"])
+                if user in m.entities:
+                    rec["cooldown_user"] = user
+                else:
+                    rec.pop("cooldown_user")
         mp.zones[new] = z
         mp.zone_touch(new)
         if anchor:

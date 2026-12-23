@@ -1,20 +1,21 @@
 ## vtt_commands.py (framework‑agnostic commands + registry)
 # vtt_commands.py
 from __future__ import annotations
-from typing import Callable, Dict, Iterable, List, Optional, Protocol, Any, Set, Tuple
-from logic import STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, checked_zone_shape, turn_zone_shape
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Protocol, Any, Sequence, Set, Tuple
+from logic import STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, UNIT_HISTORY_KEYS, drop_zone_held, zone_draw_fields, zone_action_fields, checked_zone_shape, turn_zone_shape
 from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    TEAM_LABEL_FIELD, TEAM_LABEL_MAX, TEAM_WRITE_FIELD,
                    TEAM_WRITE_MODES, STATUS_DEATH_FIELD, STATUS_DEATH_MODES,
                    HOME_TEAM_KEY)
 from logic import held_arrivals as logic_held_arrivals, ID_RE
 from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
-from logic import _rel_get, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
+from logic import _rel_get, _rel_set, _rel_del, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
 from logic import Refusal, refuse, is_refusal, Lines, REFUSAL_PREFIXES
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
-from storage import storage_of, valid_id, fmt_bytes, server_label_file
+from storage import (storage_of, valid_id, fmt_bytes, server_label_file,
+                     kept_copy_name)
 from prefab import capture_prefab, check_prefab, check_prefab_name, stamp_prefab, system_allows, Turn, PREFAB_KINDS, map_levels, carried_maps_lines
 
 #used for Gamesystem-related commands
@@ -34,19 +35,19 @@ from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY
                    folder_within)
 from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
 from logic import var_schema_path_problem, parse_var_schema, checked_var_schema, var_schema_text, schema_check, SchemaSet, schema_problem_text
-from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
+from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, DEFAULT_VAR_RULES, fill_default_vars, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
 import formula_index
-from formula_index import (_watcher_slots, _status_watchers, _status_passive_slots, _passive_slots, _action_slots,
-                           _match_formula_slots, _function_or_none, _system_formula_slots, _status_level_formulas)
-from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
+from formula_index import (_function_or_none, _status_level_formulas,
+                           _system_formula_slots)
+from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, known_systems, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
-from logic import is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
+from logic import cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
-from formula import resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL
+from formula import code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL
 
 import os
 import difflib
@@ -56,6 +57,7 @@ import asyncio
 import contextlib
 import contextvars
 import json
+import textwrap
 import shlex
 import math
 import random
@@ -767,6 +769,13 @@ class CommandRegistry:
                 if len(first) > 90:
                     first = first[:89].rstrip() + "…"
                 lines.append(f"`!{root}`" + (f" — {first}" if first else ""))
+            lines += [
+                "",
+                "**Typing:** quote what holds spaces (`\"burning aura\"`), or "
+                "put a formula or a longer text in a code block "
+                "(three backticks around it): it is one argument, its quotes and line breaks "
+                "as typed. A list or an object is JSON "
+                "(`{\"capacity\": 2}`). A cell is `3 4`, `(3,4)` or `3,4`."]
             return ("Help", "\n".join(lines))
         root = path[0]
         if root not in self._handlers:
@@ -885,13 +894,20 @@ class CommandRegistry:
         if jstate is not None and (
                 name in _JOURNAL_STATE_ROOTS or (name, str(args[0]).lower()
                                                  if args else "")
-                in _JOURNAL_STATE_SUBS):
+                in _JOURNAL_STATE_LINES):
             jstate[0] = True
         if _DRY_ACTIVE.get():
             refusal = _dry_refusal(name, args)
             if refusal:
                 await ctx.send(refusal)
                 return
+        if _RERUNNING.get():
+            args = _rerun_own_part(name, args)
+            refusal = _rerun_refusal(name, args)
+            if refusal:
+                await ctx.send(refusal)
+                return
+        args = _typed_cells(self, name, args)
         args, slot_err = _slot_keywords(self, name, args)
         if slot_err:
             await refuse(ctx, slot_err)
@@ -1333,18 +1349,25 @@ class CommandRegistry:
                     and self._resolve_alias(name, args, mgr, ctx)[0].lower()
                     not in ("again", "as", "server")):
                 _remember_command(mgr, ctx, name, args)
+            follow = False
             try:
                 result = await self._run(name, args, ctx, mgr)
                 # X41: only after a command that may change a match (a
                 # read moves no team).
-                if outer and not _DRY_ACTIVE.get() \
-                        and _changes_match(name, args):
-                    await _follow_team_bindings(ctx, mgr)
+                follow = (outer and not _DRY_ACTIVE.get()
+                          and _changes_match(name, args))
             finally:
                 if outer:
                     _record_server_changes(mgr, ctx, name, args, pre_text,
                                            pre_matches, _AUDIT_NOTES.get())
-                    _journal_after(mgr)
+                    # After the journal's entries (a `systems` entry's hash
+                    # is the edit's): what a binding's move changes is
+                    # stored as the state it left.
+                    try:
+                        if follow:
+                            await _follow_team_bindings(ctx, mgr)
+                    finally:
+                        _journal_after(mgr)
             await _flush_formula_log(ctx)
             if outer:
                 await _post_window_elsewhere(ctx, mgr)
@@ -1406,6 +1429,14 @@ class CommandRegistry:
         if name == "server" and typed.lower() != "server":
             await ctx.send(_SERVER_TYPED_ONLY)
             return
+        if _RERUNNING.get():
+            args = _rerun_own_part(name, args)
+            if typed == name:
+                typed_args = _rerun_own_part(name, typed_args)
+            refusal = _rerun_refusal(name, args)
+            if refusal:
+                await ctx.send(refusal)
+                return
         if _is_system_undo(name, args) and typed.lower() != "system":
             await ctx.send(_SYSTEM_UNDO_TYPED_ONLY)
             return
@@ -1418,6 +1449,7 @@ class CommandRegistry:
             await refuse(ctx, self._unknown_command_message(name, mgr, ctx))
             return
 
+        args = _typed_cells(self, name, args)
         args, slot_err = _slot_keywords(self, name, args)
         if slot_err:
             await refuse(ctx, slot_err)
@@ -1614,6 +1646,12 @@ class CommandRegistry:
                 FORMULA_TEXT_HIDDEN.reset(ftoken)
                 VAR_READER.reset(rtoken)
                 TEMPLATE_VIEWER.reset(ttoken)
+        if pre_active_mid in mgr.matches:
+            # Where the dice stood as the handler began, for the `systems`
+            # entry of a server-wide edit (its settling may roll).
+            jr = mgr.matches[pre_active_mid]
+            mgr._journal_rng = (pre_active_mid, effective_seed(jr),
+                                jr.rng_position())
 
         # The runs this one nests (an approval, `!again`) report the
         # matches they journaled here; the parent run's set gets ours.
@@ -1680,7 +1718,11 @@ class CommandRegistry:
                                    else jpre, pre_pending)
             note += _crash_left_note(mgr, pre_active_mid,
                                      MATCHES_TOUCHED.get() or set())
-            await ctx.send(f"💥 Unexpected error{ref}: {e}{note}")
+            # An OSError names the host's file it failed on (the error log
+            # keeps its last part).
+            text = (e.strerror or redact_paths(str(e))
+                    if isinstance(e, OSError) else e)
+            await ctx.send(f"💥 Unexpected error{ref}: {text}{note}")
         finally:
             if touched_token is not None:
                 MATCHES_TOUCHED.reset(touched_token)
@@ -2029,6 +2071,15 @@ _JOURNAL_STATE_ROOTS = frozenset({"undo", "history", "run"})
 # the commands held while paused.
 _JOURNAL_STATE_SUBS = frozenset({("ent", "transfer"), ("match", "resume"),
                                  ("match", "link"), ("match", "remove")})
+# Lines of a batch, macro or sweep that turn the lines after them to another
+# match: replayed where that match isn't, those would run on this one.
+_JOURNAL_STATE_LINES = _JOURNAL_STATE_SUBS | {("match", "use"),
+                                              ("match", "bind")}
+# Bookkeeping of the match's manual saves: it changes no state, but a later
+# `!history restore` needs it, so it is journaled all the same (a save, a
+# note and a delete run again in a replay too).
+_JOURNAL_ALWAYS = frozenset({("history", "save"), ("history", "note"),
+                             ("history", "delete"), ("history", "import")})
 # Set by a line of the running command (a batch / macro / foreach line, an
 # action's cmd()) that is one of those: the command is journaled as its
 # state too, since replaying it would redo that line without its context.
@@ -2060,7 +2111,8 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
         return          # a nested run journaled it / a replay copies its own
     if post is None or post_m is not jm:
         post = post_m.to_dict(include_history=False)
-    if not _differs_in_undo_state(jpre, post, JOURNAL_IGNORED):
+    if (name, sub) not in _JOURNAL_ALWAYS \
+            and not _differs_in_undo_state(jpre, post, JOURNAL_IGNORED):
         return
     # A typed command started every journal before it ran
     # (_journal_before); a Discord button's approval has no typed command
@@ -2091,7 +2143,18 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
     if answers and name == "action":
         # Answers typed at a prompt replay as `answer=` tokens.
         entry["cmd"] += [answer_token(a) for a in answers]
-    if (as_state or name in _JOURNAL_STATE_ROOTS
+    meant = getattr(mgr, "_journal_cmd_as", None)
+    if meant and name in ("undo", "history"):
+        # A yes typed at a prompt (`!undo`, the step before): the command
+        # it stood for, which a rerun can run without asking.
+        entry["cmd"] = list(meant)
+    held = getattr(mgr, "_journal_held", None)
+    if held and (name, sub) == ("match", "resume"):
+        # The commands the pause held, each as its holder: a rerun never
+        # pauses, so it runs them here.
+        entry["held"] = held
+    if (as_state or (name in _JOURNAL_STATE_ROOTS and (name, sub) not in (
+            ("history", "save"), ("history", "note"), ("history", "delete")))
             or (name, sub) in _JOURNAL_STATE_SUBS):
         entry["kind"] = "state"
         if effective_seed(post_m) != jrng[0]:
@@ -2373,6 +2436,7 @@ async def _flush_formula_log(ctx: ReplyContext) -> None:
     if lines:
         await ctx.send(Lines("\n".join(lines)))
 
+
 async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> None:
     """Write what the command just changed to disk (storage.Storage.commit),
     once per top-level command, and show what the commit reports: autosaves
@@ -2382,6 +2446,7 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
     handled = getattr(mgr, "_journal_handled", None)
     mgr._journal_handled = None
     if st is None:
+        _settle_kept_copies(mgr)
         return
     ws = getattr(mgr, "workspaces", None)
     if ws is not None and ws.peek(mgr.guild_key) is not mgr:
@@ -2389,11 +2454,20 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
         # the old one's state must not be written over what was loaded.
         return
     try:
-        msgs = st.commit(mgr)
-        if handled is not None:
-            _journal_outside(mgr, handled,
-                             st.last_changed.get(mgr.guild_key) or set())
+        try:
+            msgs = st.commit(mgr)
+        finally:
+            # A disk refusing the save doesn't take back what changed.
+            if handled is not None:
+                _journal_outside(mgr, handled,
+                                 st.last_changed.get(mgr.guild_key) or set())
         st.write_journals(mgr)
+        _settle_kept_copies(mgr)
+        # The matches a surface with live boards still has to redraw (a
+        # transfer changes one no channel here shows).
+        redraw = getattr(mgr, "matches_to_redraw", None)
+        if redraw is not None:
+            redraw |= st.last_changed.get(mgr.guild_key) or set()
     except Exception as ex:  # noqa: BLE001 - a disk error must not crash a command
         print(f"⚠️ [{mgr.guild_key}] saving to disk failed: {ex!r}")
         # A disk that keeps failing is one entry, counting the repeats,
@@ -2465,7 +2539,7 @@ def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
             return "No side is left to take a turn.\n" + "\n".join(fire_log)
         now = _side_now_line(m, _query_pov(ctx, m))
         lines = list(fire_log) + ([now] if now else [])
-        return "\n".join(lines) if lines else "✅"
+        return Lines("\n".join(lines) if lines else "✅")
     if not eid:
         if not fire_log:
             return _no_turn_order_text(ctx, m)
@@ -2484,7 +2558,8 @@ def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
         return out
     now = _turn_now_line(m, pov, eid)
     lines = list(fire_log) + ([now] if now else [])
-    return "\n".join(lines) if lines else "✅"
+    # A hook's own ❌ line may come first (an action a passive tried).
+    return Lines("\n".join(lines) if lines else "✅")
 
 
 def _changes_match(name: str, args: List[str]) -> bool:
@@ -2577,14 +2652,6 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager,
             return
         auto = _side_auto_end_due(m)
     await _settle_extra_turns(ctx, m)
-
-
-async def _flush_formula_log(ctx: ReplyContext) -> None:
-    """Send the lines formulas surfaced so far in this command, so a turn
-    pass's header follows them."""
-    pending = _take_formula_log()
-    if pending:
-        await ctx.send(Lines("\n".join(pending)))
 
 
 def _side_auto_end_due(m: Optional[Match]) -> bool:
@@ -2708,25 +2775,42 @@ def _journal_outside(mgr: MatchManager, handled: set, changed: set) -> None:
     """A journaled match the command changed without it being the channel's
     match (a unit transferred in, a batch line that switched matches) gets
     its state stored: no command of its own replays that change."""
-    label = getattr(mgr, "_journal_label", None) or ["?"]
     for mid in sorted(changed - handled):
-        m = mgr.matches.get(mid)
-        if m is None or m.journal is None or mid == _REPLAYING.get():
-            continue
-        post = m.to_dict(include_history=False)
-        if state_hash(post, m) == m.journal.last_state_hash():
-            continue    # only what an undo leaves alone moved (the RNG)
-        m.journal.add_state({"kind": "state", "at": _now_iso(),
-                             "by": getattr(mgr, "_journal_by", "") or "",
-                             "cmd": list(label), "outside": True,
-                             "rng": [effective_seed(m), m.rng_position(),
-                                     m.rng_position()],
-                             "hash": state_hash(post, m)}, post)
+        _journal_catch_up(mgr, mgr.matches.get(mid))
+
+
+def _journal_catch_up(mgr: MatchManager, m: Optional[Match]) -> None:
+    """Store `m`'s state in its journal where the state recorded last is
+    another."""
+    if m is None or m.journal is None or m.id == _REPLAYING.get():
+        return
+    post = m.to_dict(include_history=False)
+    if state_hash(post, m) == m.journal.last_state_hash():
+        return      # only what an undo leaves alone moved (the RNG)
+    m.journal.add_state({"kind": "state", "at": _now_iso(),
+                         "by": getattr(mgr, "_journal_by", "") or "",
+                         "cmd": list(getattr(mgr, "_journal_label", None)
+                                     or ["?"]), "outside": True,
+                         "rng": [effective_seed(m), m.rng_position(),
+                                 m.rng_position()],
+                         "hash": state_hash(post, m)}, post)
 
 
 # Whether this asyncio task holds its manager's command lock (see run()).
 _HOLDS_COMMAND_LOCK: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
     "vtt_holds_command_lock", default=False)
+
+
+@contextlib.asynccontextmanager
+async def holding_click_change(mgr: MatchManager,
+                               ctx: Optional[ReplyContext] = None):
+    """holding_command_lock for a click that changes a match without
+    running a command (a held command dropped): the matches it changed go
+    into their journals as a stored state, so a replay goes on from it."""
+    async with holding_command_lock(mgr, ctx):
+        if getattr(mgr, "_journal_handled", None) is None:
+            mgr._journal_handled = set()
+        yield
 
 
 @contextlib.asynccontextmanager
@@ -2910,9 +2994,24 @@ _DRY_ACTIVE: "contextvars.ContextVar[str]" = contextvars.ContextVar(
 # crash's note on what stays (W9). "" outside one.
 _SERVER_PRE_TEXT: "contextvars.ContextVar[str]" = contextvars.ContextVar(
     "vtt_server_pre_text", default="")
+# True while a line of a `!batch strict` runs.
+_STRICT_BATCH: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_strict_batch", default=False)
+
+
+def _may_offer() -> bool:
+    """Whether a menu or button may be posted for the command running now.
+    Under `!dry` / `!simulate` its click would act for real after the
+    rollback; in a strict batch the line waits for it while the next lines
+    run. There the refusal names the options (`answer=<option>`)."""
+    return not _DRY_ACTIVE.get() and not _STRICT_BATCH.get()
 
 _AUDIT_NOTES: "contextvars.ContextVar[Optional[List[str]]]" = \
     contextvars.ContextVar("vtt_audit_notes", default=None)
+
+
+# The notes about a match itself, which a rollback puts back.
+_MATCH_NOTES = ("deleted match ", "!match restore ", "!match rerun ")
 
 
 def audit_note(text: str) -> None:
@@ -3022,11 +3121,25 @@ def _journal_systems(mgr: MatchManager, ctx: ReplyContext,
         if not (chain & changed) and pre_matches.get(mid) == m.system_name:
             continue
         now = chain_systems(mgr, m)
-        if now == _journal_known_systems(m.journal):
+        if now == known_systems(m.journal):
             continue                # it already holds these (a replay)
+        handled = getattr(mgr, "_journal_handled", None)
+        rng = getattr(mgr, "_journal_rng", None)
+        # The dice before the settling ran on this match; a command with an
+        # entry of its own (a batch holding the edit) has them there.
+        rolled = ({"rng": [rng[1], rng[2], m.rng_position()]}
+                  if rng and rng[0] == mid
+                  and not (handled and mid in handled) else {})
         m.journal.add({"kind": "systems", "at": _now_iso(),
                        "by": COMMAND_USER.get() or "", "uid": ctx_user(ctx),
-                       "cmd": [name] + list(args),
+                       "ch": ctx.channel_key,
+                       # Whether the command's channel showed this match:
+                       # then the command's settling (end_turn() and
+                       # side_auto_end, the watcher poll) ran on it before
+                       # the hash, and a replay runs it too.
+                       "here": mgr.active_by_channel.get(ctx.channel_key)
+                       == mid,
+                       "cmd": [name] + list(args), **rolled,
                        "system_name": m.system_name,
                        "systems": now,
                        # The match after the edit (a var-name rule moved
@@ -3034,25 +3147,17 @@ def _journal_systems(mgr: MatchManager, ctx: ReplyContext,
                        # with it (J16).
                        "hash": state_hash(m.to_dict(include_history=False),
                                           m)})
-        handled = getattr(mgr, "_journal_handled", None)
         if handled is not None:
             handled.add(mid)
-
-
-def _journal_known_systems(j: Journal) -> Dict[str, Any]:
-    """The system chain a journal last recorded."""
-    for seg in reversed(j.segments):
-        for e in reversed(seg["entries"]):
-            if e.get("kind") == "systems":
-                return e.get("systems") or {}
-        return seg["start"].get("systems") or {}
-    return {}
 
 
 def _journal_before(mgr: MatchManager) -> None:
     """Before a typed command: every match with its journal on has one
     (started from its state now, before the command) and room in it."""
     mgr._journal_handled = set()
+    mgr._journal_rng = None
+    mgr._journal_cmd_as = None
+    mgr._journal_held = None
     for m in list(mgr.matches.values()):
         if m.journal is None:
             ensure_journal(mgr, m, "started")
@@ -3431,14 +3536,9 @@ def _refuse_anchored_edit(m: "Match", name: str) -> None:
     """L90: an anchored zone (an aura) takes its cells from its anchor:
     `!zone shift`, `!zone cell add|remove` and `!zone fill` are refused,
     as zone_move refuses it (they reshaped it until the next move)."""
-    why = m.status_aura_refusal(name, "reshaped")
+    why = m.aura_cells_refusal(name)
     if why:
         raise VTTError(why)
-    z = m.find_zone(name)
-    if isinstance(z, dict) and z.get("anchor"):
-        raise VTTError(f"Zone `{name}` is an aura of `{z['anchor']}`: its "
-                       f"cells follow its anchor (`!zone unanchor {name}` "
-                       f"first).")
 
 
 def _check_action_name(aname: str) -> None:
@@ -3452,7 +3552,15 @@ def _check_action_name(aname: str) -> None:
 
 
 ZONE_ACTION_USAGE = ("list | remove <action> | reach <n|-> | tags "
-                     "<tag ...|-> | <action> <field> <value ...>")
+                     "<<tag ...> | -> | <action> <field> <value ...>")
+
+
+def _json_quotes_hint(raw: str) -> str:
+    """For a JSON word without a `"`: the command line took its quotes."""
+    if '"' in raw or not re.search(r"[A-Za-z]", raw):
+        return ""
+    return (" The command line drops double quotes: wrap the JSON in "
+            "single quotes ('...').")
 
 
 def _zone_action_edit(holder: Dict[str, Any], words: List[str], what: str,
@@ -3505,7 +3613,8 @@ def _zone_action_edit(holder: Dict[str, Any], words: List[str], what: str,
             raise VTTError(f"Usage: `{usage}`.")
         if words[1] in ("-", "default", "clear"):
             holder.pop("action_reach", None)
-            return (f"{what}'s action reach cleared (its definition's, else "
+            inherit = "" if "definition" in what else "its definition's, else "
+            return (f"{what}'s action reach cleared ({inherit}"
                     f"1: inside it or next to it).")
         try:
             n = int(words[1])
@@ -3543,7 +3652,8 @@ def _zone_action_edit(holder: Dict[str, Any], words: List[str], what: str,
         try:
             value = json.loads(raw)
         except ValueError as ex:
-            raise VTTError(f"`{field}`: not valid JSON ({ex}).")
+            raise VTTError(f"`{field}`: not valid JSON ({ex})."
+                           + _json_quotes_hint(raw))
     else:
         value = _parse_scalar(raw) if len(words) == 3 else raw
     rec = dict(acts.get(aname) or {}) \
@@ -3763,18 +3873,27 @@ def _form_literals(tail: str) -> List[str]:
 
 def _rank_forms(tails: List[str], words: List[str]) -> List[str]:
     """#562: the one or two usage forms closest to the typed words: the
-    most literal words of the form typed, then a form the words fit."""
+    most opening words typed in place, then the most literal words of the
+    form typed, then a form the words fit."""
     typed = {w.lower() for w in words}
     scored = []
     for i, t in enumerate(tails):
         hits = sum(1 for lit in _form_literals(t) if lit in typed)
         fits = _usage_reach([t], words, 0) >= len(words)
-        scored.append(((hits, fits), i, t))
+        # The words the form opens with, typed in their places: `def
+        # remove` is `def remove <name>`, though `def clamp <name> remove
+        # <path>` holds both words too.
+        lead = 0
+        for tok, w in zip(_usage_tokens(t), words):
+            if tok.lower() != w.lower():
+                break
+            lead += 1
+        scored.append(((lead, hits, fits), i, t))
     if not scored:
         return []
-    scored.sort(key=lambda x: (-x[0][0], -int(x[0][1]), x[1]))
+    scored.sort(key=lambda x: (-x[0][0], -x[0][1], -int(x[0][2]), x[1]))
     best = scored[0][0]
-    return [t for sc, _i, t in scored if sc == best][:2]
+    return list(dict.fromkeys(t for sc, _i, t in scored if sc == best))[:2]
 
 
 def _reordered(tail: str, words: List[str]) -> Optional[List[str]]:
@@ -3839,8 +3958,9 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
                              "delete": "remove", "rm": "remove"}),
     ("tile", ("def",), 1, _DEF_DATA_ALIAS_MAP),
     ("zone", ("def",), 1, _DEF_DATA_ALIAS_MAP),
-    ("system", ("tile",), 1, _DEF_DATA_ALIAS_MAP),
-    ("system", ("zone",), 1, _DEF_DATA_ALIAS_MAP),
+    # `!system status def`, `!system func def`: `def` makes one here too.
+    ("system", ("tile",), 1, {**_DEF_DATA_ALIAS_MAP, "def": "new"}),
+    ("system", ("zone",), 1, {**_DEF_DATA_ALIAS_MAP, "def": "new"}),
     ("status", ("level",), 3, {**_REMOVE_ALIAS_MAP, "del": "unset"}),
     ("system", ("status", "level"), 5, {**_REMOVE_ALIAS_MAP, "del": "unset"}),
     ("template", ("folder",), 1, _REMOVE_ALIAS_MAP),
@@ -3857,14 +3977,53 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
                   "linekind", "schema")]
 
 
+def _names_form(name: str, word: str) -> bool:
+    """Whether `word` is a subcommand of `name` or a flag its root usage
+    names (`[full]`)."""
+    meta = registry._help.get(name) or {}
+    if registry._raw_args.get(name) or not meta:
+        return False
+    mgr = CURRENT_WORKSPACE.get()
+    if name == "map" and mgr is not None and any(
+            word == n.lower() for m in mgr.matches.values() for n in m.maps):
+        return True                  # `!map as=red cave` renders that map
+    return (word in (meta.get("subs") or {}) or (name, word) in _SUB_ALIASES
+            or (word in _FLAG_WORDS and any(
+                f"[{word}]" in _usage_tokens(t)
+                for t in _usage_tails(meta.get("usage") or "", name))))
+
+
+def _lowered_sub(name: str, args: List[str]) -> List[str]:
+    """`args` with a subcommand typed in capitals (`!Match New`) written as
+    the tables have it, unless a unit or a map of the server is named so
+    (`!action Info strike`, `!map View`)."""
+    word = str(args[0])
+    low = word.lower()
+    if word == low or low not in (
+            (registry._help.get(name) or {}).get("subs") or {}):
+        return args
+    mgr = CURRENT_WORKSPACE.get()
+    if mgr is not None and any(word in m.entities or word in m.maps
+                               for m in mgr.matches.values()):
+        return args
+    return [low] + list(args[1:])
+
+
 def _canonical_sub(name: str, args: List[str]) -> List[str]:
     """`args` with an alias subcommand word replaced by its canonical one
     (_SUB_ALIASES; #561: `!match delete` runs `!match remove`), and the
     alias words deeper in (_NESTED_ALIASES: `!map var del` runs `!map var
     unset`), so the handlers, the access tables and the usage strings
-    read one word."""
+    read one word. Options typed before the subcommand (or before a flag of
+    the root, `!list as=red full`) go behind it."""
     if not args:
         return args
+    if name != "find" and _OPTION_WORD.match(str(args[0])):
+        i = next((i for i, a in enumerate(args)
+                  if not _OPTION_WORD.match(str(a))), None)
+        if i is not None and _names_form(name, str(args[i]).lower()):
+            args = [args[i]] + list(args[:i]) + list(args[i + 1:])
+    args = _lowered_sub(name, args)
     canon = _SUB_ALIASES.get((name, str(args[0]).lower()))
     if canon is not None:
         args = [canon] + list(args[1:])
@@ -3966,7 +4125,7 @@ def _stray_check(registry: "CommandRegistry", name: str,
             return None, None    # an unknown subcommand: the handler says so
     reach = _usage_reach(tails, words, 0)
     if reach >= len(words):
-        return None, None
+        return _unknown_option(name, tails, words, args, from_root), None
     extra = words[reach:]
     if words and any(_leading_word(t) == words[0].lower() for t in tails):
         tails = [t for t in tails if _leading_word(t) == words[0].lower()]
@@ -3974,6 +4133,98 @@ def _stray_check(registry: "CommandRegistry", name: str,
         tails = [t for t in tails if _leading_word(t) is None] or tails
     return _stray_refusal_parts(name, tails, words, args, extra, subs,
                                 from_root)
+
+
+def _expanded_forms(tail: str, depth: int = 0) -> List[str]:
+    """A usage form with its groups of alternatives written out:
+    `tile <new <name> | info <name>>` gives `tile new <name>` and `tile
+    info <name>` (a `<a|b>` of single words stays one token)."""
+    toks = _usage_tokens(tail)
+    for i, tok in enumerate(toks):
+        if tok[0] != "<" or " " not in tok or depth > 4:
+            continue
+        alts = _split_top(tok[1:-1])
+        if len(alts) < 2:
+            continue
+        return [f for alt in alts for f in _expanded_forms(
+            " ".join(toks[:i] + [alt] + toks[i + 1:]), depth + 1)]
+    return [tail]
+
+
+def _literals_typed(tail: str, words: List[str]) -> bool:
+    """Whether the form's literal words stand where the words were typed,
+    as far as each token before them takes one word (`def new <name>` for
+    `def new grass`, not for `def data grass`)."""
+    i = 0
+    for tok in _usage_tokens(tail):
+        if i >= len(words):
+            break
+        if _is_option_group(tok):
+            continue
+        if tok[0] == "<" and " " not in tok and "|" not in tok \
+                and not _is_variadic(tok):
+            i += 1
+        elif tok[0] in "[<" or _is_variadic(tok):
+            break
+        elif words[i].lower() in tok.lower().split("|"):
+            i += 1
+        else:
+            return False
+    return True
+
+
+_FORMULA_SLOT_RE = re.compile(r"formula|expr|body|condition|value|text")
+_OPTION_KEY = re.compile(r"(?<![\w<])([A-Za-z_]\w*)(?:\.<[^<>]*>)?=")
+
+
+def _unknown_option(name: str, tails: List[str], words: List[str],
+                    args: List[str], from_root: bool) -> Optional[str]:
+    """The refusal of a `key=value` word none of the usage forms the typed
+    words fit takes as an option or as a word in a slot, or None: it used to
+    be dropped without a word (`!tile def new grass glyph=,` made an empty
+    template)."""
+    opts = [a for a in args if _OPTION_WORD.match(a)]
+    if not opts:
+        return None
+    if words and any(_leading_word(t) == words[0].lower() for t in tails):
+        tails = [t for t in tails if _leading_word(t) == words[0].lower()]
+    elif from_root:
+        tails = [t for t in tails if _leading_word(t) is None] or tails
+    shown = tails
+    tails = [t for form in tails for t in _expanded_forms(form)]
+    tails = [t for t in tails if _literals_typed(t, words)] or tails
+    tails = [t for t in tails
+             if _usage_reach([t], words, 0) >= len(words)] or tails
+    if len(tails) <= 3:
+        shown = tails
+    keys = {k.lower() for t in tails for k in _OPTION_KEY.findall(t)}
+    if keys & {"key", "k"} or any(re.search(r"<\w+>=", t) for t in tails):
+        return None                 # any `key=value`: the handler's own data
+
+    def known(a: str) -> bool:
+        k = a.split("=", 1)[0].lower()
+        return k in keys or k.split(".", 1)[0] in keys
+    bad = [a for a in opts if not known(a)]
+    if not bad:
+        return None
+    # A word such as `a=b` in a required slot, free text or a formula
+    # (`d=2\n...`) is a value, no option; any other optional one-word slot
+    # takes a number or a name.
+    rest = [a for a in args if not (_OPTION_WORD.match(a) and known(a))]
+    full = [" ".join(tok for tok in _usage_tokens(t)
+                     if tok[0] != "[" or " " in tok or _is_variadic(tok)
+                     or _FORMULA_SLOT_RE.search(tok))
+            for t in tails]
+    if _usage_reach(full, rest, 0) >= len(rest):
+        return None
+    key = bad[0].split("=", 1)[0]
+    near = near_names(key.lower(), sorted(keys), 60)
+    where = [name] + ([args[0].lower()] if args and not from_root else [])
+    return Refusal(
+        f"❌ Unknown option `{key}=` for `!{' '.join(where)}`"
+        + (f" (did you mean `{near[0]}=`?)" if near else "")
+        + " — usage: " + _forms_text(name, shown, words, len(shown),
+                                     name) + ".")
 
 
 def _stray_refusal_parts(name: str, tails: List[str], words: List[str],
@@ -4015,6 +4266,119 @@ def _stray_refusal_parts(name: str, tails: List[str], words: List[str],
 
 
 
+_X_SLOT = re.compile(r"<(d?)x(\d?)>")
+# The slots a word such as `3,4` may stand in as itself (a name, a value, a
+# text); any other one takes an id, a number or a fixed word.
+_ANY_WORD_SLOT = re.compile(
+    r"name|value|text|formula|expr|json|colou?r|char|glyph|sprite|row|legend"
+    r"|reason|message|label|spec|dice|answer|arg|file|filter|tag|path")
+
+
+def _takes_cells(tok: str) -> bool:
+    """Whether a variadic usage token is a shape or a list of cells."""
+    return tok[1:].startswith("shape") or "<x> <y>" in tok
+
+
+class _CellReading:
+    """How the usage forms read `words` with some cell words split into the
+    `<x> <y>` they stand for: `best` gives the indices to split, the fewest
+    that make every word and every required slot of a form fit."""
+
+    def __init__(self, words: List[str]):
+        self.words = words
+        self.cells = {i for i, w in enumerate(words) if cell_of_word(w)}
+        self.memo: Dict[Tuple[Tuple[str, ...], int],
+                        Optional[Tuple[int, ...]]] = {}
+
+    def best(self, tails: List[str]) -> Tuple[int, ...]:
+        got = [r for t in tails
+               if (r := self.read(tuple(_usage_tokens(t)), 0)) is not None]
+        return min(got, key=len) if got else ()
+
+    def read(self, toks: Tuple[str, ...], i: int
+             ) -> Optional[Tuple[int, ...]]:
+        key = (toks, i)
+        if key not in self.memo:
+            self.memo[key] = None       # a form that reads itself: no
+            self.memo[key] = min(
+                (r for r in self._read(toks, i) if r is not None),
+                key=len, default=None)
+        return self.memo[key]
+
+    def _read(self, toks: Tuple[str, ...], i: int
+              ) -> Iterator[Optional[Tuple[int, ...]]]:
+        n = len(self.words)
+        if not toks:
+            yield () if i == n else None
+            return
+        tok, rest = toks[0], toks[1:]
+        if _is_option_group(tok):
+            yield self.read(rest, i)
+            return
+        if tok[0] not in "<[":
+            if i < n and self.words[i].lower() in tok.lower().split("|"):
+                yield self.read(rest, i + 1)
+            return
+        if tok[0] == "[":
+            yield self.read(rest, i)
+        if i >= n:
+            return
+        if _is_variadic(tok):
+            split = _takes_cells(tok)
+            for end in range(n, i, -1):
+                after = self.read(rest, end)
+                if after is not None:
+                    yield (tuple(k for k in range(i, end) if k in self.cells)
+                           if split else ()) + after
+            return
+        pair = _X_SLOT.fullmatch(tok)
+        if pair and i in self.cells and rest \
+                and rest[0] == f"<{pair[1]}y{pair[2]}>":
+            after = self.read(rest[1:], i + 1)
+            yield (i,) + after if after is not None else None
+            return
+        inner = tok[1:-1].strip()
+        alts = _split_top(inner)
+        if any(" " in a or a[:1] in "<[" for a in alts):
+            for alt in alts:
+                sub = _usage_tokens(alt)
+                if sub == ["x", "y"]:
+                    sub = ["<x>", "<y>"]
+                yield self.read(tuple(sub) + rest, i)
+            return
+        if i in self.cells and not _ANY_WORD_SLOT.search(inner.lower()):
+            return
+        yield self.read(rest, i + 1)
+
+
+def _typed_cells(registry: "CommandRegistry", name: str,
+                 args: List[str]) -> List[str]:
+    """`args` with a cell typed as the bot prints it (`(3,4)`, `3,4`) split
+    in two where the command's usage takes `<x> <y>`: `!ent tp orc (3,4)`,
+    `!tile set 3,4 color red`, `!reveal_fog red rect 1,1 4,4`. A word that
+    may stand there as itself (a name, a value) stays."""
+    if not any("," in a for a in args):
+        return args
+    joined = join_cell_words(args)
+    at = [i for i, a in enumerate(joined) if not _OPTION_WORD.match(a)]
+    words = [joined[i] for i in at]
+    if not any(cell_of_word(w) for w in words):
+        return args
+    meta = registry._help.get(name) or {}
+    subs = meta.get("subs") or {}
+    usage = ((subs.get(words[0].lower()) or {}).get("usage")
+             or meta.get("usage") or "")
+    split = {at[k] for k in _CellReading(words).best(
+        _usage_tails(usage, name))}
+    if not split:
+        return args
+    out: List[str] = []
+    for i, a in enumerate(joined):
+        cell = cell_of_word(a) if i in split else None
+        out += list(cell) if cell else [a]
+    return out
+
+
 _SLOT_TOKEN = re.compile(r"\[([A-Za-z_]\w*)\]$")
 # Bracketed bare words of the usage strings that are literal flags, not
 # slots a `name=value` fills (#598).
@@ -4022,7 +4386,8 @@ _FLAG_WORDS = frozenset({
     "always", "compact", "confirm", "diff", "drop", "each", "expanded",
     "face", "force", "free", "full", "list", "los", "move", "once",
     "overwrite", "quiet", "reapply", "reset", "short", "strict", "trust",
-    "verbose", "dealt", "given", "side"})
+    "verbose", "dealt", "given", "side", "preview", "off", "cover",
+    "blocked", "i", "system", "templates", "prefabs", "server", "spread"})
 
 
 def _slot_keywords(registry: "CommandRegistry", name: str,
@@ -4614,8 +4979,9 @@ def _entity_line(e: Entity, pov_team: Optional[str] = None) -> str:
             sctx["parent_name"] = parent.name if parent is not None else (e.part_of or "")
             line += _render_template(suffix, sctx)
     # Rider suffix: a mounted entity's row shows which vehicle/slot it's in,
-    # via mount_entity_line_suffix ({vehicle}/{vehicle_name}/{slot}).
-    elif e.is_mounted:
+    # via mount_entity_line_suffix ({vehicle}/{vehicle_name}/{slot}); one
+    # sitting on a wreck the dead vehicle's.
+    elif e.is_aboard:
         suffix = None
         if e._match is not None:
             suffix = e._match.rules.get("mount_entity_line_suffix")
@@ -4626,7 +4992,11 @@ def _entity_line(e: Entity, pov_team: Optional[str] = None) -> str:
             sctx["vehicle"] = e.mounted_on or ""
             sctx["slot"] = e.mount_slot or ""
             veh = e._match.entities.get(e.mounted_on) if e._match else None
-            sctx["vehicle_name"] = veh.name if veh is not None else (e.mounted_on or "")
+            wreck = e._match.wreck_of(e) if e._match else None
+            sctx["vehicle_name"] = (
+                veh.name if veh is not None else
+                (wreck[2].get("entity") or {}).get("name") or e.mounted_on
+                if wreck is not None else (e.mounted_on or ""))
             line += _render_template(suffix, sctx)
     return line
 
@@ -5156,6 +5526,16 @@ def _entity_description(e: Entity, pov_team: Optional[str] = None) -> str:
                 vctx["slot"] = e.mount_slot or ""
                 riding = _render_template(_description_rule(
                     m, "entity_description_riding_format"), vctx)
+            wreck = m.wreck_of(e) if e.is_aboard else None
+            if wreck is not None and m.corpse_visible_to(
+                    e.mounted_on, wreck[2], wreck[0], wreck[1], pov_team,
+                    wreck[3]):
+                vctx = _corpse_template_context(
+                    m, wreck[0], wreck[1], e.mounted_on, wreck[2])
+                vctx["slot"] = e.mount_slot or ""
+                riding = _render_template(_description_rule(
+                    m, "entity_description_riding_format"), vctx)
+                riding += " (a wreck)" if riding else ""
             rfmt = _description_rule(m, "entity_description_rider_format")
             riders = []
             for r in sorted(m.vehicle_riders(e.id), key=lambda u: u.id):
@@ -5474,6 +5854,12 @@ async def _help_fallback(ctx: ReplyContext, path: List[str],
         return await ctx.send(f"**{title}**\n{body}")
     return await refuse(ctx, _unknown_sub_text(registry, path, token))
 
+def _clearable_body(words: List[str]) -> str:
+    """A formula typed after a field that no formula, or `-`, clears."""
+    body = normalize_body_source(" ".join(words).strip())
+    return "" if body == "-" else body
+
+
 async def return_help_if_not_enough_args(
     ctx: ReplyContext,
     args: List[str],
@@ -5542,20 +5928,14 @@ def _typed_unit_view(ctx: ReplyContext, mgr: MatchManager,
 # (every entry), block / opaque conditions, status ticks, passive formulas,
 # action bodies, watcher and slot conditions / effects / costs, and the
 # `<field>_unless` restriction formulas.
-_FORMULA_FIELD_KEYS = frozenset({"block", "opaque", "tick", "formula", "body",
-                                 "condition", "effect", "cost",
-                                 "visibility_condition",
-                                 # An action's other programs and a
-                                 # reaction's (#36).
-                                 "prepare", "affects", "target_condition",
-                                 "before", "after", "auto_when",
-                                 "grant_condition",
-                                 "death_effect", "__death_condition",
-                                 "__map_vehicle_death_effect",
-                                 "__mount_death_effect",
-                                 # A partial's give code, an entity
-                                 # template's spawn code (#627).
-                                 "on_give", "on_spawn", "list_note"})
+# One list with the formula index's (FIELD_MODES), so a new formula field
+# is hidden from the day it is indexed (move_block, suspended_while and
+# __done_condition were readable).
+_FORMULA_FIELD_KEYS = frozenset(formula_index.FIELD_MODES)
+# Fields holding a line kind (#107): text led by `when:` is an expression.
+_LINE_KIND_KEYS = frozenset({"los", "anchor_los", "line_kinds"})
+# The programs that mark a stored dict as an action.
+_ACTION_MARK_KEYS = ("body", "before", "after")
 
 
 def _hide_formula_at(path: str, value: Any, root: Any = None) -> Any:
@@ -5577,9 +5957,10 @@ def _hide_formula_at(path: str, value: Any, root: Any = None) -> Any:
             parent = parent[int(seg)]
         else:
             parent = None
-    # The parent's `stat` / `op` mark a modifier record; nothing else of
-    # it decides.
-    tree: Dict[str, Any] = {k: parent[k] for k in ("stat", "op")
+    # The parent's `stat` / `op` mark a modifier record, its body or
+    # halves an action; nothing else of it decides.
+    tree: Dict[str, Any] = {k: parent[k]
+                            for k in ("stat", "op", *_ACTION_MARK_KEYS)
                             if isinstance(parent, dict) and k in parent}
     tree[segs[-1]] = value
     for seg in reversed(segs[:-1]):
@@ -5588,6 +5969,17 @@ def _hide_formula_at(path: str, value: Any, root: Any = None) -> Any:
     for seg in segs:
         out = out[seg]
     return out
+
+
+def _hide_default_vars(vals: Dict[str, Any]) -> Dict[str, Any]:
+    """A default vars rule ({dotted path -> value}) with its formulas
+    hidden from this caller, each value read inside the vars the other
+    paths make (`actions.bite.body`, a modifier's `value`)."""
+    if not FORMULA_TEXT_HIDDEN.get() or not isinstance(vals, dict):
+        return vals
+    tree: Dict[str, Any] = {}
+    fill_default_vars(tree, vals)
+    return {k: _hide_formula_at(k, v, tree) for k, v in vals.items()}
 
 
 def _formula_hidden_at(path: str, value: Any, root: Any) -> bool:
@@ -5608,20 +6000,28 @@ def _hide_formula_fields(value: Any) -> Any:
 
     def walk(v: Any, key: Optional[str] = None) -> Any:
         if isinstance(v, dict):
+            if key == "line_kinds":
+                return {k: walk(x, key) for k, x in v.items()}
             if key == "hooks":
                 return {k: formula_text(x) if isinstance(x, str) else walk(x)
                         for k, x in v.items()}
             # A modifier record's `value` may be a formula (`stat` + `op`
             # mark one).
             modifier = "stat" in v and "op" in v
-            return {k: (formula_text(x) if modifier and k == "value"
-                        and isinstance(x, str) else walk(x, k))
+            # An action's `cooldown` may be an expression (#22).
+            act = any(k in v for k in _ACTION_MARK_KEYS)
+            return {k: (formula_text(x) if isinstance(x, str)
+                        and ((modifier and k == "value")
+                             or (act and k == "cooldown")) else walk(x, k))
                     for k, x in v.items()}
         if isinstance(v, list):
             return [walk(x) for x in v]
         if isinstance(v, str) and key is not None and (
                 key in _FORMULA_FIELD_KEYS or key.endswith(UNLESS_SUFFIX)):
             return formula_text(v)
+        if isinstance(v, str) and key in _LINE_KIND_KEYS \
+                and v.strip().lower().startswith("when:"):
+            return "when:" + formula_text(v)
         return v
     return walk(value)
 
@@ -5797,7 +6197,52 @@ def _reject_group_token(token: str, subcommand: str) -> None:
 
 
 
-def _parse_scalar(token: str):
+def _json_value(token: str, field: str) -> Any:
+    """`token` as the list or dict it writes in JSON, or None when it is
+    text (`field`: the path it is stored under). A word that looks like a
+    JSON object and isn't one is stored as text with a warning in the
+    command's reply."""
+    text = token.strip()
+    if text[:1] + text[-1:] not in ("{}", "[]"):
+        return None
+    last = str(field or "").rsplit(".", 1)[-1]
+    if last in formula_index.FIELD_MODES:
+        return None             # the text of a formula: `[target]`
+
+    def no_const(word: str) -> Any:
+        raise ValueError(f"{word} isn't a JSON value")
+    try:
+        # (strict=False: a real line break inside a JSON text is one.)
+        value = json.loads(text, parse_constant=no_const, strict=False)
+        return value if isinstance(value, (dict, list)) else None
+    except RecursionError:
+        raise VTTError(f"That JSON nests too deep; a stored value holds at "
+                       f"most {STORE_DEPTH_LIMIT} levels.")
+    except ValueError as ex:
+        if _JSON_LIKE_RE.match(text) and not last.endswith(
+                ("format", "message", "label")):
+            sink = FORMULA_LOG_SINK.get()
+            if sink is not None:
+                sink.append(
+                    "⚠️ " + (f"`{field}`" if field else "That value")
+                    + f" is stored as text: it isn't valid JSON ({ex})."
+                    + (_json_quotes_hint(text) if '"' not in text
+                       and "'" not in text else
+                       " JSON puts double quotes around keys and texts: "
+                       "wrap it in single quotes, "
+                       "'{\"key\": \"text\", \"n\": 2}'."))
+        return None
+
+
+# What a JSON object typed without its quotes, or with single ones, starts
+# as: `{key: ...}`, `{'key': ...}`.
+_JSON_LIKE_RE = re.compile(r"""\{\s*(["']?)[\w.\- ]+\1\s*:""")
+
+
+def _parse_scalar(token: str, field: str = ""):
+    """A typed value as stored: a bool, a number, a whole JSON list or
+    object, else the text. `field` is the path it goes to (a formula
+    field keeps its text)."""
     # bool → int → float → str. Only EXACT "true"/"false" (case-
     # sensitive) becomes a Python bool — "yes"/"no" are conventionally
     # used as string values across existing scenarios (see scenario 10's
@@ -5815,6 +6260,14 @@ def _parse_scalar(token: str):
         return {}
     if token == "[]":
         return []
+    if token[:1] == "`" and field.rsplit(".", 1)[-1] in \
+            formula_index.FIELD_MODES:
+        # A formula written as `code`.
+        start, end = formula_code_range(token)
+        return token[start:end]
+    data = _json_value(token, field)
+    if data is not None:
+        return data
     try:
         return int(token, 10)
     except ValueError:
@@ -5836,17 +6289,6 @@ def _parse_scalar(token: str):
 # set/delete that bypasses hooks for some new purpose, use the existing
 # remove_var_silent escape hatch or add a write_var_silent if the need is
 # strong enough to justify another escape API.
-
-
-def _format_vars_blob(vars_dict: dict) -> str:
-    if not vars_dict:
-        return "**vars**: (empty)"
-    try:
-        blob = json.dumps(vars_dict, indent=2, ensure_ascii=False)
-    except Exception:
-        # Fallback if something unserializable sneaks in
-        blob = str(vars_dict)
-    return "**vars**:\n```json\n" + blob + "\n```"
 
 
 def _passive_opts(tokens: List[str]):
@@ -5965,7 +6407,8 @@ def _passive_field_edit(sub: str, p: Any, words: List[str], label: str,
         try:
             value = json.loads(raw)
         except ValueError as ex:
-            raise VTTError(f"`{raw}` isn't JSON: {ex}")
+            raise VTTError(f"`{raw}` isn't JSON: {ex}."
+                           + _json_quotes_hint(raw))
     else:
         value = _parse_scalar(raw)
     cur = p.data
@@ -6267,6 +6710,17 @@ def _on_map(m: "Match", mp: "Map") -> str:
     return f" on `{mp.name}`" if len(m.maps) > 1 else ""
 
 
+def _stands_at(m: "Match", eid: str, x: int, y: int, mp: "Map") -> str:
+    """` at (x,y) on `<map>`` for the reply of a command that just made
+    unit `eid`: where it stands after its arrival's hooks; for one they
+    killed or removed, that (`x`, `y`, `mp`: where it was put)."""
+    e = m.entities.get(eid)
+    if e is not None:
+        return f" at ({e.x},{e.y}){_on_map(m, m.maps.get(e.map) or mp)}"
+    fate = "died on arrival" if m.find_corpse(eid) else "gone on arrival"
+    return f" at ({x},{y}){_on_map(m, mp)} ({fate})"
+
+
 async def _fan_out(ctx: ReplyContext, handler, mgr: "MatchManager",
                    args: List[str], maps: List["Map"]) -> None:
     """Run a per-map edit once for each map, each under a `Map <name>:`
@@ -6297,6 +6751,8 @@ def _check_tail(args: List[str], n: int, allowed, usage: str) -> None:
     note hello world` stored just "hello", `!ent add ... team=red` added a
     unit with no team."""
     _check_options(args[n:], allowed, usage.split(" <")[0])
+    if "templates" in allowed:
+        _fi_templates_opt(args[n:])     # a bad value refuses before a rename
     stray = [a for a in args[n:] if "=" not in a]
     if stray:
         raise VTTError(
@@ -6326,13 +6782,18 @@ def _parse_clamp_args(tokens: List[str]) -> Dict[str, Any]:
 
 def _format_clamp_line(path: str, c: "ClampSpec") -> str:
     """One-line clamp summary for !clamp list / !gclamp list output."""
+    return f"- `{path}`: {_clamp_text(c)}"
+
+
+def _clamp_text(c: "ClampSpec") -> str:
+    """`max=10, mode=soft`: a clamp's bounds and mode."""
     parts = []
     if c.max is not None:
         parts.append(f"max={c.max!r}")
     if c.min is not None:
         parts.append(f"min={c.min!r}")
     parts.append(f"mode={c.mode}")
-    return f"- `{path}`: {', '.join(parts)}"
+    return ", ".join(parts)
 
 
 def _map_info_row(m: "Match", mp: "Map", view: Optional[str]) -> str:
@@ -6461,6 +6922,14 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                f"longer a host.")
                 continue
             await ctx.send(f"▶ `{cmd}` ({h['user_name']})")
+            ran = {"cmd": [h["name"]] + list(h["args"]),
+                   "by": h.get("user_name") or "", "uid": h.get("user"),
+                   "ch": h["channel_key"], "auth": _auth_record(run_ctx),
+                   "rng": [effective_seed(m), m.rng_position()]}
+            if ctx_role_ids(run_ctx):
+                ran["roles"] = list(ctx_role_ids(run_ctx))
+            mgr._journal_held = (getattr(mgr, "_journal_held", None)
+                                 or []) + [ran]
             utoken = COMMAND_USER.set(h.get("user_name") or "")
             try:
                 # Against THIS match, even if the holder's channel now
@@ -7028,6 +7497,10 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             raise VTTError("Usage: `!match rng [set <seed> [<pos>]]` "
                            "(seed `auto` = a fresh one).")
         seed = new_rng_seed() if args[2].lower() == "auto" else args[2]
+        if not str(seed).strip():
+            # An empty seed reads as none: a restart would make a new one.
+            raise VTTError("A seed is a word or a number (`auto` makes a "
+                           "fresh one).")
         pos = None
         if len(args) == 4:
             try:
@@ -7063,7 +7536,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if await return_help_if_not_enough_args(ctx, args, 4, "match", "var"):
                 return
             path = args[2]
-            value = _parse_scalar(args[3])
+            value = _parse_scalar(args[3], path)
             value = m.match_var_write(path, value)
             return await ctx.send(f"match var `{path}` = {value!r}")
         if vsub == "get":
@@ -8376,11 +8849,10 @@ def _wipe_blockers(mgr: MatchManager, scope: str) -> List[str]:
             out.append("game systems " + ", ".join(f"`{n}`" for n in extra)
                        + " (`!system remove <name>`)")
         d = mgr.systems.get("default")
-        if d is not None and (d.settings or d.tile_templates
-                              or d.formula_functions or d.aliases
-                              or d.parent or d.removed):
-            out.append("changes to the `default` system (its rules, tile "
-                       "templates, functions or aliases)")
+        if d is not None and not same_value(
+                d.to_dict(), GameSystem("default", settings={}).to_dict()):
+            out.append("changes to the `default` system (its rules, "
+                       "libraries or description)")
         sdir = server_saves_dir(mgr)
         if os.path.isdir(sdir) and any(os.scandir(sdir)):
             out.append("files in this server's saves folder")
@@ -8388,7 +8860,33 @@ def _wipe_blockers(mgr: MatchManager, scope: str) -> List[str]:
             out.append("templates " + ", ".join(
                 f"`{n}`" for n in sorted(mgr.templates))
                 + " (`!template remove <name>`)")
+        if mgr.prefabs:
+            out.append("prefabs " + ", ".join(
+                f"`{n}`" for n in sorted(mgr.prefabs))
+                + " (`!prefab remove <name>`)")
     return out
+
+
+def _wipe_lost_systems(mgr: MatchManager, path: str) -> List[str]:
+    """The game systems a wiped server's matches (trash entry `path`) run
+    on that this server no longer has: brought back without them, the
+    matches would have no rules and the server would lock."""
+    lost: Dict[str, List[str]] = {}
+    folder = os.path.join(path, "matches")
+    names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    for f in names:
+        if not f.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(folder, f), encoding="utf-8") as fh:
+                name = json.load(fh).get("system_name")
+        except (OSError, ValueError, AttributeError):
+            continue            # the load says what it can't read
+        if isinstance(name, str) and name not in mgr.systems:
+            lost.setdefault(name, []).append(f[:-5])
+    return [f"`{n}` ({', '.join(f'`{m}`' for m in ms[:6])}"
+            + (f" and {len(ms) - 6} more" if len(ms) > 6 else "") + ")"
+            for n, ms in sorted(lost.items())]
 
 
 @registry.command(
@@ -8488,12 +8986,12 @@ async def server_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                            f"`!server wipe confirm {pend['phrase']}`")
         mgr._wipe_pending = None
         scope = pend["scope"]
-        retire = getattr(ctx, "retire_server_boards", None)
-        if retire is not None:
-            await retire(mgr)
         n = len(mgr.matches)
         if st is not None:
             st.move_to_trash(mgr, scope)
+        retire = getattr(ctx, "retire_server_boards", None)
+        if retire is not None:
+            await retire(mgr)
         mgr.matches = {}
         mgr.active_by_channel = {}
         if scope == "all":
@@ -8529,6 +9027,12 @@ async def server_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 "This server has things made after the wipe, which the undo "
                 "would overwrite. Remove them first: " + "; ".join(blockers)
                 + ".")
+        lost = _wipe_lost_systems(mgr, path) if scope == "matches" else []
+        if lost:
+            raise VTTError(
+                "The wiped matches run on game systems this server no longer "
+                "has: " + "; ".join(lost) + ". Bring those back first "
+                "(`!system undo`, or `!system new <name>`).")
         st.restore_from_trash(mgr, path, scope)
         audit_note(f"undid the wipe ({scope})")
         return await ctx.send(
@@ -8808,7 +9312,7 @@ _BACKUP_ROWS = 25
 
 
 registry.annotate_sub("server", "backups",
-                      usage="!server backups [file] | restore <n>",
+                      usage="!server backups [[file] | restore <n>]",
                       desc="The dated copies of this server's critical files "
                            "(systems, workspace, system undo history, audit "
                            "log), taken each time one changes and kept for "
@@ -8874,9 +9378,9 @@ _RAW_JSON_TAIL = re.compile(r"^\s*(import)\s+(\S+)\s+(.+?)\s*$",
 # (or a ```json fence around it), then any options after it.
 _RAW_LOOKS_TAIL = re.compile(
     r"^(\s*(?:def\s+|zone\s+)?looks\s[^\[`]*?)((?:```[a-zA-Z]*\s*)?\[.*\]"
-    r"(?:\s*```)?)(\s*'?(?:\s+\S+=\S+)*\s*)$", re.DOTALL)
+    r"(?:\s*```)?)(\s*['\"]?(?:\s+\S+=\S+)*\s*)$", re.IGNORECASE | re.DOTALL)
 _RAW_SHAPE_TAIL = re.compile(
-    r"^\s*shape[ \t]+(\S+)[ \t]*(.*?\S.*?)(?:[ \t]+(confirm))?[ \t]*$",
+    r"^\s*shape[ \t]+(\S+)(?=\s)[ \t]*(.*?\S.*?)(?:[ \t]+(confirm))?[ \t]*$",
     re.IGNORECASE | re.DOTALL)
 _RAW_NEW_SHAPE_TAIL = re.compile(r"^\s*new[ \t]+(\S+)[ \t]+shape=(.*)$",
                                  re.IGNORECASE | re.DOTALL)
@@ -8884,7 +9388,8 @@ _RAW_NEW_SHAPE_TAIL = re.compile(r"^\s*new[ \t]+(\S+)[ \t]+shape=(.*)$",
 
 def _split_semicolons(text: str) -> List[str]:
     """`text` cut at every `;` standing as a word of its own outside quotes
-    (the separator `!batch` / `!foreach` use), as raw text pieces."""
+    and code spans (the separator `!batch` / `!foreach` use), as raw text
+    pieces."""
     # Smart quotes count as the quotes they stand for, as the line splitter
     # reads them (_straight_quotes).
     text = _straight_quotes(text)
@@ -8901,6 +9406,10 @@ def _split_semicolons(text: str) -> List[str]:
                 i += 1
             elif ch == quote:
                 quote = None
+        elif ch == "`" and (span := _code_span(text, i)) is not None:
+            cur.append(text[i:span[0]])
+            i = span[0]
+            continue
         elif ch in "'\"":
             quote = ch
             cur.append(ch)
@@ -8915,14 +9424,33 @@ def _split_semicolons(text: str) -> List[str]:
     return pieces
 
 
+# `!simulate`'s own words (the run count and its `key=` options, a quoted
+# formula one word), then the command it runs.
+_SIMULATE_HEAD = re.compile(
+    r"""^\s*(\d+(?:\s+\w+=(?:"[^"]*"|'[^']*'"""
+    r"""|\$\((?:[^()]|\([^()]*\))*\)|[^\s"'])+)*)\s+(\S.*)$""",
+    re.DOTALL)
+
+
 def split_command_args(root: str, tail: str) -> List[str]:
     """A command's arguments from the text after its root word: shlex, except
     that `!template import <name> <json>` keeps the JSON as one argument (a
     surrounding ```json fence or single quotes are dropped) — also as a
     command inside `!batch` / `!foreach`, whose `;`-separated commands are
-    each split like a typed line."""
+    each split like a typed line, and as the command of a `!dry` or a
+    `!simulate`."""
     low = root.strip().lower()
-    if low in ("batch", "foreach") and re.search(r"(?:^|\s);(?:\s|$)", tail):
+    if low in ("dry", "batch", "foreach"):
+        tail = _unquoted_line(tail)
+    if low == "dry":
+        return split_command_line(tail.strip().lstrip("!"))
+    if low == "simulate":
+        mo = _SIMULATE_HEAD.match(tail)
+        if mo:
+            return _split_words(mo.group(1)) + split_command_line(
+                mo.group(2).lstrip("!"))
+    if low == "batch" or (low == "foreach" and re.search(
+            r"(?:^|\s);(?:\s|$)", tail)):
         out: List[str] = []
         for i, piece in enumerate(_split_semicolons(tail)):
             if i:
@@ -8956,9 +9484,12 @@ def split_command_args(root: str, tail: str) -> List[str]:
             fence = re.match(r"^```[a-zA-Z]*\s*(.*?)\s*```$", raw, re.DOTALL)
             if fence:
                 raw = fence.group(1)
-            head = mo.group(1).rstrip().rstrip("'")
-            return _split_words(head) + [raw] + _split_words(
-                mo.group(3).lstrip("'"))
+            # The quote right before the `[` wraps the JSON (`'[...]'`).
+            head, tail3 = mo.group(1), mo.group(3)
+            wrap = head[-1:] if head[-1:] in ("'", '"') else ""
+            if wrap:
+                head, tail3 = head[:-1], tail3.lstrip().removeprefix(wrap)
+            return _split_words(head) + [raw] + _split_words(tail3)
     if low in ("template", "prefab"):
         m = _RAW_JSON_TAIL.match(tail)
         if m:
@@ -9001,10 +9532,91 @@ def answer_token(value: Any) -> str:
     return "answer=" + str(value).replace("$(", "\\$(")
 
 
+class OpenFence(ValueError):
+    """A ``` block a line opens and doesn't close."""
+
+    def __init__(self) -> None:
+        super().__init__("No closing quotation: a ``` block is still open "
+                         "(close it with ```)")
+
+
+_FENCE_LANG = re.compile(r"[\w+#-]*(?:\n|\\n)")
+
+
+def _code_span(text: str, i: int) -> Optional[Tuple[int, str]]:
+    """The code Discord marks starting at `text[i]` (outside quotes): where
+    it ends and the argument text it stands for, or None. A ``` block is
+    its text as typed, quotes included, without its language word and the
+    line breaks around it; an inline `code` word keeps its backticks (a
+    text may want them; a formula drops them, formula.code_range)."""
+    if text.startswith("```", i):
+        end = text.find("```", i + 3)
+        if end < 0:
+            raise OpenFence()
+        inner = text[i + 3:end]
+        lang = _FENCE_LANG.match(inner)
+        if lang:
+            inner = inner[lang.end():]
+        lines = inner.split("\n")
+        while len(lines) > 1 and not lines[0].strip():
+            lines.pop(0)
+        while len(lines) > 1 and not lines[-1].strip():
+            lines.pop()
+        inner = textwrap.dedent("\n".join(lines)).rstrip()
+        return end + 3, re.sub(r"(?:\\n)+\Z", "", inner)
+    if i and not (text[i - 1].isspace() or text[i - 1] in "=:"):
+        return None
+    tick = "``" if text.startswith("``", i) else "`"
+    end = text.find(tick, i + len(tick))
+    if end <= i + len(tick) or "\n" in text[i:end]:
+        return None
+    end += len(tick)
+    if end < len(text) and not text[end].isspace():
+        return None
+    return end, text[i:end]
+
+
+def _json_span(text: str, i: int) -> Optional[int]:
+    """Where the JSON object or list typed without quotes around it from
+    `text[i]` on ends (a word of its own, or the value of a `key=`), or
+    None when what stands there is no JSON: its double quotes and spaces
+    are part of it (`slots {"back": {"capacity": 2}}`)."""
+    if i and not (text[i - 1].isspace() or text[i - 1] == "="):
+        return None
+    depth, in_str, j, n = 0, False, i, len(text)
+    while j < n:
+        ch = text[j]
+        if in_str:
+            if ch == "\\":
+                j += 1
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth == 0:
+                break
+        elif ch == "'":
+            return None
+        j += 1
+    j += 1
+    if j > n or (j < n and not text[j].isspace()):
+        return None
+    try:
+        json.loads(text[i:j], strict=False)
+    except (ValueError, RecursionError):
+        return None
+    return j
+
+
 def _split_words(text: str) -> List[str]:
-    """shlex words of `text`, except that an inline `$(...)` outside quotes
-    keeps its inner text as typed (#11: `$(len('abc'))` lost its quotes
-    and read `abc` as a name)."""
+    """shlex words of `text`, except that some pieces outside quotes keep
+    their text as typed: an inline `$(...)` (#11: `$(len('abc'))` lost its
+    quotes and read `abc` as a name), code spans (_code_span: a ``` block
+    is one argument) and a JSON object or list (_json_span)."""
     text = _straight_quotes(text)
     kept: List[str] = []
     out: List[str] = []
@@ -9045,6 +9657,18 @@ def _split_words(text: str) -> List[str]:
                 out.append(f"\x00{len(kept) - 1}\x00")
                 i = end + 1
                 continue
+        if ch == "`" and (span := _code_span(text, i)) is not None:
+            kept.append(span[1])
+            out.append(f"\x00{len(kept) - 1}\x00")
+            i = span[0]
+            continue
+        if ch in "{[" and (stop := _json_span(text, i)) is not None:
+            kept.append(text[i:stop])
+            out.append(f"\x00{len(kept) - 1}\x00")
+            i = stop
+            continue
+        if ch in "\u2212\u2013\u2014":
+            ch = _typed_dash(text, i)
         out.append(ch)
         i += 1
     words = shlex.split("".join(out))
@@ -9081,10 +9705,28 @@ def _dollar_end(text: str, i: int) -> Optional[int]:
 def _straight_quotes(text: str) -> str:
     """Phone keyboards type “ ” and ‘ ’ (iOS Smart Punctuation, passed on
     by Discord): read them as the quotes they stand for. A lone ’ is an
-    apostrophe (Bob’s) and stays."""
+    apostrophe (Bob’s) and stays. The spaces a paste brings along (a
+    non-breaking one) are spaces, and characters without a width go."""
+    text = text.translate(_PASTED_SPACES)
     text = text.replace("\u201c", '"').replace("\u201d", '"') \
                .replace("\u201e", '"')
     return re.sub("\u2018([^\u2019]*)\u2019", r"'\1'", text)
+
+
+_PASTED_SPACES = {0xA0: " ", 0x2007: " ", 0x202F: " ", 0x200B: None,
+                  0xFEFF: None, 0x2060: None}
+# A phone writes `--as` as `—as`, and a paste brings `−1` or `–1`.
+_TYPED_FLAG = re.compile(r"[\u2013\u2014](as-passive|as|trace)(?=\s)")
+
+
+def _typed_dash(text: str, i: int) -> str:
+    """What the dash at `text[i]`, outside quotes, stands for: `--` before
+    a flag word, a minus before a digit, else itself."""
+    if (i == 0 or text[i - 1].isspace()) and _TYPED_FLAG.match(text, i):
+        return "--"
+    if text[i] == "\u2212" or text[i + 1:i + 2].isdigit():
+        return "-"
+    return text[i]
 
 
 _IMPORT_HEAD = re.compile(r"!?\s*(?:template|prefab)\s+import\s+\S+\s*(.*)\Z",
@@ -9092,13 +9734,35 @@ _IMPORT_HEAD = re.compile(r"!?\s*(?:template|prefab)\s+import\s+\S+\s*(.*)\Z",
 
 
 def quote_unclosed(line: str) -> bool:
-    """Whether `line` leaves a quote open: a quoted body typed over several
-    lines (Shift+Enter on Discord or in the GUI) continues on the next."""
+    """Whether `line` leaves a quote or a ``` block open: a quoted body
+    typed over several lines (Shift+Enter on Discord or in the GUI)
+    continues on the next."""
     try:
         split_command_line(line)
     except ValueError as ex:
         return "closing quotation" in str(ex)
     return False
+
+
+def fence_unclosed(line: str) -> bool:
+    """Whether `line` leaves a ``` block open: every line up to the closing
+    ``` belongs to it, blank ones, `#` ones and `!` ones too."""
+    if "```" not in line:
+        return False
+    try:
+        split_command_line(line)
+    except OpenFence:
+        return True
+    except ValueError:
+        pass
+    return False
+
+
+def in_fence(line: str, rest: Sequence[str]) -> bool:
+    """Whether the first line of `rest` (the lines after `line`) belongs to
+    a ``` block `line` leaves open. Only when the block closes somewhere in
+    `rest`: a stray ``` doesn't swallow the commands after it."""
+    return fence_unclosed(line) and any("```" in ln for ln in rest)
 
 
 _SHAPE_HEAD = re.compile(r"!?\s*map\s+(?:shape\s+\S+|new\s+\S+\s+shape=)(.*)\Z",
@@ -9145,9 +9809,31 @@ def import_unfinished(line: str) -> bool:
     return depth > 0
 
 
+def _unquoted_line(line: str) -> str:
+    """The command inside `line` when all of it is one quoted text, else
+    `line`: its first quote read as part of the command's name left the last
+    one open ("No closing quotation")."""
+    text = _straight_quotes(line.strip())
+    if len(text) < 3 or text[0] not in "\"'":
+        return line
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        return line
+    # One word, and no quoted piece ends before the line does.
+    if len(words) != 1 or not re.fullmatch(
+            r'"(?:[^"\\]|\\.)*"' if text[0] == '"' else r"'[^']*'",
+            text, re.DOTALL):
+        return line
+    return words[0].strip().lstrip("!")
+
+
 def split_command_line(line: str) -> List[str]:
-    """[root, args...] of a command line (no leading `!`)."""
-    parts = line.strip().split(None, 1)
+    """[root, args...] of a command line (no leading `!`). A line typed as
+    one quoted text (`!batch "ent hp hero 5" ; "turn next"`) is the command
+    inside the quotes."""
+    line = line.translate(_PASTED_SPACES)
+    parts = _unquoted_line(line).strip().split(None, 1)
     if not parts:
         return []
     return [parts[0]] + split_command_args(parts[0],
@@ -9472,7 +10158,7 @@ def _copy_folder(ctx: ReplyContext, mgr: MatchManager, lib: str, src: str,
 _LIB_FOLDER_USAGE = {
     "move": "<name> <folder>",
     "folders": "[<folder>]",
-    "folder": "<new|delete|rename> <folder> [<new_folder>]",
+    "folder": "<new|remove|rename> <folder> [<new_folder>]",
 }
 
 
@@ -9755,6 +10441,16 @@ def _store_template(ctx: ReplyContext, mgr: MatchManager, name: str,
         else:
             data[k] = str(v)
     notes: List[str] = list(schema_notes or [])
+    broken = formula_index.broken_slots(
+        formula_index.template_slots(name, data))
+    if broken:
+        # Stored as typed (a GM may be building it a piece at a time), and
+        # named: an action body with `x is None` failed at its first use.
+        notes.append("⚠️ " + "; ".join(
+            f"{w.replace(f'template `{name}`', '').strip() or name}: {why}"
+            for w, why in broken[:5])
+            + (f"; and {len(broken) - 5} more" if len(broken) > 5 else "")
+            + ".")
     st = storage_of(mgr)
     was = mgr.lib_folder("templates", name) if old is not None else None
     if st is not None:
@@ -9940,6 +10636,16 @@ def _live_holders(mgr: MatchManager, m: Match, name: str,
         held = _held_partials((c.get("entity") or {}).get("vars"), closure)
         if held:
             corpses.append(_holder_line(cid, held, name, corpse=True))
+        # The body parts the corpse holds (pass 57: a dead creature's
+        # limb holding the partial went unnamed).
+        for pd in c.get("parts") or []:
+            if not isinstance(pd, dict):
+                continue
+            held = _held_partials(pd.get("vars"), closure)
+            if held:
+                corpses.append(_holder_line(
+                    f"{cid}` part `{pd.get('id', '?')}", held, name,
+                    corpse=True))
     return units, corpses
 
 
@@ -10168,6 +10874,8 @@ def _crash_rollback(mgr: MatchManager, mid: Optional[str],
         # earlier in the command stays, and the match must follow it).
         if m.system_name in mgr.systems:
             mgr.apply_system_rules(m, sync_defaults=True)
+        # A request the command approved has an entry of its own by now.
+        _journal_catch_up(mgr, m)
     except Exception:   # noqa: BLE001 - the crash is already reported
         return ""
     back = [rid for rid in (pre_pending or {})
@@ -10436,15 +11144,19 @@ def _expanded_template(tpl: Dict[str, Any], m: Match) -> Dict[str, Any]:
     return m.expand_template(tpl)
 
 
+def _outside_turn_order(m: Match) -> List[str]:
+    """The living units (body parts aside) that take no turns."""
+    return [e.id for _i, e in sorted(m.entities.items())
+            if e.is_alive and not e.is_part and e.id not in m.turn_order]
+
+
 def _no_turn_order_text(ctx: ReplyContext, m: Match) -> str:
     """`!turn next` with an empty turn order (#538): which units stand
     outside it (no initiative var; those the channel's view shows) and the
     ways in."""
     pov = _query_pov(ctx, m)
     init_var = str(m.rules.get("turnorder_var", "initiative"))
-    out = [e.id for _i, e in sorted(m.entities.items())
-           if e.is_alive and not e.is_part and e.id not in m.turn_order
-           and not _pov_hides(m, pov, e.id)]
+    out = [i for i in _outside_turn_order(m) if not _pov_hides(m, pov, i)]
     if not out:
         return "No turn order yet: the match has no units that take turns."
     names = ", ".join(f"`{i}`" for i in out[:10]) + (
@@ -10457,16 +11169,16 @@ def _no_turn_order_text(ctx: ReplyContext, m: Match) -> str:
 
 
 def _clone_spot(m: Match, src: Entity, mp: "Map",
-                near: Optional[int]) -> Optional[Tuple[int, int]]:
+                near: Optional[int],
+                located: List[Entity]) -> Optional[Tuple[int, int]]:
     """Where `!ent clone` without coordinates puts a copy of `src` (#590):
     the anchor nearest the source's body centre (rings outward, ties by y
     then x, as a dismount) where its whole footprint is on map `mp`, clear
     of every unit (the source's own body included) and not tp-blocked;
-    with `near`, within that many cells of the source's body."""
+    with `near`, within that many cells of the source's body. `located`:
+    the source's parts on cells of their own."""
     w, h = m.entity_footprint(src)
     avoid = set(m.entity_cells(src)) if src.map == mp.name else set()
-    located = [p for p in m.entity_part_subtree(src.id)
-               if p.id != src.id and p.vars.get("__part_located")]
     for p in located:
         if p.map == mp.name:
             avoid.update(m.entity_cells(p))
@@ -10608,7 +11320,8 @@ def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
         "ENTITY template is a unit as JSON — vars (current hp included), "
         "statuses, passives, clamps, facing and its body-part tree — without an "
         "id or position; its NAME is the id spawned units take (`guardsman`, "
-        "`guardsman2`, ...). A PARTIAL template is a reusable container (an "
+        "`guardsman2`, ...; `mk2`, `mk2_2`, ... for a name ending in a "
+        "digit). A PARTIAL template is a reusable container (an "
         "`axe_common` item, an `orc_base` statblock) that units and templates "
         "reference: a unit holds a full copy plus a record of what it changed, "
         "and saving the unit stores only those changes. `save <unit> [name] "
@@ -10618,7 +11331,7 @@ def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
         "`show <name> [path] [compact] [expanded] [part=]`, `import <name> "
         "<json>`, `set` / `unset`, `tags`, `part remove`, `rename`, `copy`, `delete`, "
         "`trash` / `restore`, `resync <unit> [path]`, `detach <unit> [path]`, "
-        "`refs <unit>`, `move`, `folders`, `folder new|delete|rename` "
+        "`refs <unit>`, `move`, `folders`, `folder new|remove|rename` "
         "(folders organize the library; a name is unique across them). "
         "Only whoever saved a template, or a server "
         "administrator, can change or delete it. Formulas: summon_template / "
@@ -10913,7 +11626,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             msg = (f"💾 {verb} template `{name}` from `{e.id}`"
                    + (f" with {len(parts)} body part(s)" if parts else "")
                    + f". `!template spawn {name} <x> <y>` makes `{name}`, "
-                     f"`{name}2`, ...")
+                     f"`{numbered_id(name, 2)}`, ...")
         return await ctx.send("\n".join([msg] + carried_lines
                                         + [f"⚠️ {n}" for n in notes]
                                         + more))
@@ -10974,7 +11687,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         new = copy.deepcopy(tpl)
         target, where = _template_edit_target(new, name, part, path)
         if sub == "set":
-            value = _parse_scalar(args[3])
+            value = _parse_scalar(args[3], path)
             if path in ("name", "facing") and not _is_partial(tpl):
                 value = str(value)
             check_no_value_ancestor(target, path, f"Template {where}")
@@ -11026,7 +11739,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         else:
             from formula import normalize_body_source
             new[TEMPLATE_NOTES_KEY] = checked_template_notes(
-                normalize_body_source(text), f"Template `{name}`")
+                normalize_body_source(text, code=False), f"Template `{name}`")
             if new[TEMPLATE_NOTES_KEY] == have:
                 return await ctx.send(f"Template `{name}` already has "
                                       f"those notes.")
@@ -11214,12 +11927,10 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _reserve_template_room(mgr, [after[d] for d in deps])
         notes = []
         st = storage_of(mgr)
-        if old is not None:
-            if st is not None and st.trash_template(mgr, new_name):
-                notes.append(f"The `{new_name}` it replaced is kept 24 hours "
-                             f"(`!template restore {new_name}`).")
-        if st is not None:
-            st.rename_template_file(mgr, name, new_name)
+        if st is not None and st.rename_template_file(mgr, name, new_name) \
+                and old is not None:
+            notes.append(f"The `{new_name}` it replaced is kept 24 hours "
+                         f"(`!template restore {new_name}`).")
         before = _lib_renamed(mgr, "templates", name, new_name)
         mgr.templates[new_name] = mgr.templates.pop(name)
         if old is not None and before != mgr.lib_folder("templates",
@@ -11246,7 +11957,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             [f"🏷️ Renamed template `{name}` to `{new_name}`"
              + (" (replacing the old one)." if old is not None else ".")
              + ("" if _is_partial(mgr.templates[new_name]) else
-                f" New spawns are `{new_name}`, `{new_name}2`, ...")] + notes))
+                f" New spawns are `{new_name}`, `{numbered_id(new_name, 2)}`, ...")] + notes))
 
     if sub in ("delete", "del", "rm", "remove"):
         if await return_help_if_not_enough_args(ctx, args, 2, "template", "remove"):
@@ -11352,12 +12063,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 inline_roots(mgr.templates[d]), inline)
         _reserve_template_room(mgr, list(inlined.values()))
         st = storage_of(mgr)
-        kept = st is not None and st.trash_template(mgr, name)
-        del mgr.templates[name]
-        _lib_removed(ctx, mgr, "templates", name)
-        invalidate_partial_cache()
-        _template_changed(mgr, name, "deleted")
         notes = []
+        # The dependents first: a disk refusing one of them then leaves the
+        # partial they still reference in place.
         for d, new in inlined.items():
             dt = mgr.templates[d]
             _v, more = _store_template(
@@ -11365,6 +12073,12 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 saver=(dt.get("saved_by"), dt.get("saved_by_name")),
                 check_saver=False)
             notes += [n for n in more if "previous version" not in n]
+        kept = (st is not None
+                and st.trash_template(mgr, name) is not None)
+        del mgr.templates[name]
+        _lib_removed(ctx, mgr, "templates", name)
+        invalidate_partial_cache()
+        _template_changed(mgr, name, "deleted")
         if deps:
             notes.append(f"Wrote `{name}`'s contents into "
                          f"{', '.join(f'`{d}`' for d in deps)} in place of the "
@@ -11562,7 +12276,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     raise VTTError(f"`set.{path}` is given twice.")
                 if raw.startswith("$("):
                     raw = resolve_arg_token(raw, m)
-                overrides[path] = _parse_scalar(raw)
+                overrides[path] = _parse_scalar(raw, path)
                 continue
             if low == "id":
                 want_id = raw
@@ -11658,8 +12372,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 + ([_built_maps_line(m, built)] if built else []) + log))
         new_id = ids[0]
         e = m.entities.get(new_id)
-        where = (f" at ({e.x},{e.y}){_on_map(m, smp)}" if e is not None
-                 else "")
+        where = (_stands_at(m, new_id, e.x, e.y, smp) if e is not None
+                 else " (died on arrival)" if m.find_corpse(new_id)
+                 else " (gone on arrival)")
         parts = m.entity_part_subtree(new_id) if e is not None else []
         lines = [f"✨ Spawned `{new_id}` from template `{name}`{where}"
                  + (f" with {len(parts)} body part(s)" if parts else "")
@@ -12094,7 +12809,7 @@ for _subs, _usage, _desc in (
          "A partial template's default var path, where a give without a "
          "path puts it (`ammo.frost`). No path shows it, `-` clears it. Its "
          "saver or an administrator."),
-        (("arg",), "!template arg <name> list | add <arg> [default=<value>] [type=<number|text|bool|unit|any>] [description=<text>] | remove <arg>",
+        (("arg",), "!template arg <name> <list | add <arg> [default=<value>] [type=<number|text|bool|unit|any>] [description=<text>] | remove <arg>>",
          "The args a partial template's give takes (`!template give <name> "
          "<unit> amount=4`), read by its on_give code as `args.<arg>`, or "
          "an entity template's spawn (`!template spawn <name> <x> <y> "
@@ -12329,8 +13044,8 @@ def _built_maps_line(m: Match, names: List[str]) -> str:
 
 
 def _prefab_summary(name: str, pf: Dict[str, Any]) -> str:
-    roots = [u for u in pf.get("units") or []
-             if not u.get("part_of") and not u.get("mounted_on")]
+    from prefab import saved_tops
+    roots = saved_tops(pf)
     bits = [f"{pf.get('width')}x{pf.get('height')}"]
     for n, word in ((len(roots), "unit"), (len(pf.get("tiles") or []), "tile"),
                     (len(pf.get("zones") or {}), "zone"),
@@ -12651,8 +13366,8 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                  + (f"; zones {', '.join(f'`{z}`' for z in res['zones'])}"
                     if res["zones"] else "") + "."]
         if res["removed"]:
-            lines.append("Cleared first: " + ", ".join(
-                f"`{v}`" for v in res["removed"]) + ".")
+            lines.append("Cleared first: " + m.view_names_text(
+                res["removed"], res["unseen"]) + ".")
         if res["renamed"]:
             lines.append("Zone names taken here, so renamed: " + ", ".join(
                 f"`{a}` → `{b}`" for a, b in res["renamed"].items()) + ".")
@@ -13104,6 +13819,19 @@ def _always_key(req: dict) -> str:
     return name
 
 
+def _journal_override(mgr: MatchManager, m: Match,
+                      override: Dict[str, str]) -> None:
+    """Journal access overrides `!approve <id> always` stored on `m`: a
+    stored state, with the overrides themselves for a rerun (its request
+    is long answered)."""
+    if m.journal is None:
+        return
+    n = m.journal.next_n
+    _journal_catch_up(mgr, m)
+    if m.journal.next_n > n:
+        m.journal.segments[-1]["entries"][-1]["override"] = dict(override)
+
+
 def _approve_always(mgr: MatchManager, mid: str, req: dict,
                     ctx: ReplyContext) -> str:
     """Store the per-player override `!approve <id> always` asks for (#399;
@@ -13122,8 +13850,7 @@ def _approve_always(mgr: MatchManager, mid: str, req: dict,
     full = f"@{user} {key}"
     m.access_overrides[full] = "all"
     m.access_limits.pop(full, None)
-    if m.journal is not None:
-        _journal_outside(mgr, set(), {m.id})
+    _journal_override(mgr, m, {full: "all"})
     q = f'"{key}"' if " " in key else key
     return (f"🔓 {req['user_name']} may now run `!{key}` here without "
             f"approval (`!host access clear {q} user={user}` takes it back).")
@@ -13207,6 +13934,8 @@ class _ReplayCtx:
     tokens), replies collected instead of sent. Its admin / bot-owner
     flags are set per entry (the lower of the recorded author's and the
     replayer's), never passed through."""
+
+    is_replay = True
 
     def __init__(self, inner: ReplyContext, channel_key: str,
                  user_id: Optional[str], user_name: str):
@@ -13407,8 +14136,10 @@ async def _match_replay(ctx: ReplyContext, args: List[str],
     skips: List[str] = []
     skips_token = _REPLAY_SKIPS.set(skips)
     try:
-        last_n = await _replay_entries(ctx, mgr, mid, segs, upto, checks,
-                                       verbose, out)
+        with _one_match_only(mgr, mid):
+            last_n = await _replay_entries(
+                ctx, mgr, mid, segs, upto, checks, verbose, out,
+                recorded=str(raw.get("match") or start.get("match") or ""))
     finally:
         _REPLAYING.reset(replaying)
         _REPLAY_SKIPS.reset(skips_token)
@@ -13433,7 +14164,22 @@ async def _match_replay(ctx: ReplyContext, args: List[str],
         ns = [e.get("n", 0) for e in j.entries()]
         j.next_n = (max(ns) + 1 if ns
                     else j.segments[-1]["start"].get("first_n", 1))
+        old_id = str(raw.get("match") or start.get("match") or "")
+        if old_id and old_id != mid:
+            # Its own commands name it by its new id from here on.
+            for e in j.entries():
+                if e.get("cmd") and str(e["cmd"][0]).lower() == "match":
+                    e["cmd"] = [mid if t == old_id else t for t in e["cmd"]]
         m.journal = j
+        if any(x.uid == m.uid for x in mgr.matches.values() if x is not m):
+            # The recorded match is here too: this one is another match, for
+            # the links other matches made (as a clone).
+            m.uid = new_rng_seed()
+        # As `!match use` would: an active match without a binding of the
+        # channel is missing from `!match channels` and its team view.
+        m.bind_channel(ctx.channel_key)
+        _drop_dead_links(mgr, m)        # matches of the recording's server
+        _journal_catch_up(mgr, m)
     mgr.active_by_channel[ctx.channel_key] = mid
     head = (f"📼 Replayed {ran} journal entr{'y' if ran == 1 else 'ies'} of "
             f"`{path}` into `{mid}`"
@@ -13458,16 +14204,156 @@ _RERUN_OTHER_MATCH = {("ent", "transfer"), ("ent", "copy"),
                       ("match", "rename")}
 
 
+# True while a rerun runs a match's journal again.
+_RERUNNING: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_rerunning", default=False)
+
+
+def _rerun_refusal(name: str, args: List[str]) -> Optional[Refusal]:
+    """Why a rerun leaves out `!name args` (a line of a journaled batch,
+    macro or `!run` file too), or None: it rebuilds one match on the
+    server as it is now, so a line that would write the systems, a
+    library, a file or the bot's settings, or remove another match, would
+    undo what was done there since. A line acting on another match runs,
+    and that match goes back as it was after the rerun (_one_match_only)."""
+    args = _canonical_sub(name, list(args))
+    sub = args[0].lower() if args else ""
+    why = None
+    if name in ("store", "server", "owner", "as") \
+            or name == "history" and sub == "export":
+        why = "it reaches past the match"
+    elif name == "match" and sub in ("remove", "restore", "rerun", "replay",
+                                     "journal"):
+        why = "it reaches past the match"
+    elif name not in ("run", "history") and _admin_required(name, args):
+        why = "the rerun uses the server's systems as they are now"
+    elif name == "template" and sub not in _DRY_TEMPLATE_OK \
+            or name == "prefab" and sub not in ("stamp", "list", "show",
+                                                "trash", "folders"):
+        why = f"the {name} library stays as it is now"
+    if why is None:
+        return None
+    return Refusal(f"❌ Left out by the rerun: `!{name}"
+                   f"{' ' + sub if sub else ''}` ({why}).")
+
+
+def _rerun_own_part(name: str, args: List[str]) -> List[str]:
+    """`args` without the words that carry a rename or a replace on to the
+    game system or the libraries (`!var rename a b system`, `!search x
+    replace=y server confirm`): a rerun does the match's part."""
+    if name == "var" and args and str(args[0]).lower() == "rename":
+        return list(args[:3]) + [a for a in args[3:]
+                                 if str(a).lower() != "system"]
+    if name == "search" and any(str(a).lower().startswith("replace=")
+                                for a in args[1:]):
+        return list(args[:1]) + [a for a in args[1:] if str(a).lower()
+                                 not in _SEARCH_SCOPE_WORDS]
+    return list(args)
+
+
+@contextlib.contextmanager
+def _one_match_only(mgr: MatchManager, mid: str,
+                    order: Optional[List[str]] = None):
+    """While match `mid` is rebuilt from a journal: every other match (and
+    each channel's active match) goes back as it was afterwards. A batch
+    whose lines switched matches, or a unit sent through transfer_entity,
+    would act on them a second time. `order`: the listing order the
+    matches keep."""
+    order = list(mgr.matches) if order is None else order
+    mine = mgr.matches.pop(mid, None)
+    snap = _snapshot_all_matches(mgr)
+    if mine is not None:
+        mgr.matches[mid] = mine
+    try:
+        yield
+    finally:
+        mine = mgr.matches.pop(mid, None)
+        _restore_all_matches(mgr, snap)
+        if mine is not None:
+            mgr.matches[mid] = mine
+        now = dict(mgr.matches)
+        mgr.matches.clear()
+        for k in [k for k in order if k in now] + [
+                k for k in now if k not in order]:
+            mgr.matches[k] = now[k]
+
+
 def _rerun_handover(mgr: MatchManager, before: Match, after: Match) -> None:
     """A match taking over another's id (a rerun, its undo): its undo
     snapshots number on from the one it replaces, so none takes a sequence
-    whose file on disk is the other's, and the journal files are written
-    afresh (storage appends to a segment it thinks it has written)."""
+    whose file on disk is the other's (the journal's files follow the
+    Journal object, storage._write_journal_files)."""
     after.history._seq = max(after.history._seq, before.history._seq)
-    st = storage_of(mgr)
-    jw = getattr(st, "_jwritten", None) if st is not None else None
-    if isinstance(jw, dict):
-        jw.get(mgr.guild_key, {}).pop(before.id, None)
+
+
+def _rerun_live(before: Match, after: Match) -> None:
+    """What belongs to the table and no command replays, carried onto the
+    match a rerun (or its undo) puts in place, as an undo carries it: the
+    pause and the commands it holds, the queued requests and their count
+    (a Discord button still showing for an old `r1` would answer whatever
+    request took the id next), the channels bound and their cameras (a
+    channel left on the match without its binding shows a fogged board in
+    full), each user's focus."""
+    after.paused = before.paused
+    after.held_commands = before.held_commands
+    after.pending_requests = before.pending_requests
+    after._request_seq = before._request_seq
+    after.bound_channels = copy.deepcopy(before.bound_channels)
+    after.channel_views = {
+        ck: {mn: copy.deepcopy(v) for mn, v in views.items()
+             if mn in after.maps}
+        for ck, views in before.channel_views.items()
+        if isinstance(views, dict)}
+    after.channel_maps = {ck: mn for ck, mn in before.channel_maps.items()
+                          if mn in after.maps}
+    after.unit_focus = dict(before.unit_focus)
+
+
+# What a match just made may hold that differs from another made the same
+# way (its identity, its dice), or that the rerun carries itself.
+_RERUN_START_FREE = frozenset({
+    "id", "name", "uid", "owner", "cohosts", "rng_seed", "rng_pos",
+    "bound_channels", "channel_views", "channel_maps", "unit_focus",
+    "paused", "rules", "system_name", "system_backup"})
+
+
+def _rerun_start_extras(start: Dict[str, Any], mid: str, w: int, h: int
+                        ) -> List[str]:
+    """What the match held when its journal began past what `!match new`
+    gives on the system recorded there: a clone, or a match made and set up
+    in one command. A rerun builds a new match, so all of it would be
+    lost."""
+    st = start.get("state") or {}
+    if len(st.get("maps") or {}) != 1:
+        return ["several maps"]
+    if st.get("entities"):
+        return ["units"]
+    chain = start.get("systems")
+    name = st.get("system_name")
+    if not isinstance(chain, dict) or name not in chain:
+        return []
+    tmp = MatchManager()
+    try:
+        for n, d in chain.items():
+            tmp.systems[n] = GameSystem.from_dict(copy.deepcopy(d))
+        tmp.create_match(mid, "x", w, h, system_name=name)
+        fresh = tmp.matches[mid].to_dict(include_history=False)
+    except VTTError:
+        return []
+    out = []
+    for k in st:
+        if k in _RERUN_START_FREE or k not in fresh:
+            if k not in _RERUN_START_FREE and st[k]:
+                out.append(k)
+            continue
+        if k == "maps":
+            a, b = next(iter(st[k].values())), next(iter(fresh[k].values()))
+            out += [part for part in a
+                    if not same_value(a[part], b.get(part))
+                    and (a[part] or b.get(part))]
+        elif not same_value(st[k], fresh[k]):
+            out.append(k)
+    return [x.replace("_", " ") for x in out]
 
 
 def _rerun_trash_dir(mgr: MatchManager, kind: str = "reruns"
@@ -13476,6 +14362,60 @@ def _rerun_trash_dir(mgr: MatchManager, kind: str = "reruns"
     if st is None or not getattr(st, "persist", False):
         return None
     return os.path.join(st._trash_root(), mgr.guild_key, kind)
+
+
+def _kept_copy(mgr: MatchManager, made: bool, m: Match,
+               path: Optional[str], rec: Dict[str, Any],
+               before: Optional[Dict[str, Any]] = None) -> None:
+    """Note a kept copy the running command made (of match `m`, which it
+    deletes or replaces) or used (to bring `m` back): settled once the
+    command is over and saved (_settle_kept_copies). `before`: the rerun
+    copy in memory this one took the place of."""
+    pend = getattr(mgr, "_kept_pending", None)
+    if pend is None:
+        pend = mgr._kept_pending = []
+    pend.append((made, m, path, rec, before))
+    if not made and path is not None:
+        storage_of(mgr).restoring.add(path)
+
+
+def _kept_in_use(mgr: MatchManager) -> List[Any]:
+    """The files (records, in memory) of the kept copies the running command
+    has restored a match from."""
+    return [path if path is not None else rec
+            for made, m, path, rec, _b
+            in getattr(mgr, "_kept_pending", None) or ()
+            if not made and mgr.matches.get(m.id) is m]
+
+
+def _settle_kept_copies(mgr: MatchManager) -> None:
+    """Drop the kept copies whose match is on the server after all: one a
+    match was restored from, now saved, and one of a match whose deletion
+    or rerun was put back (`!dry`, a strict batch that failed). The copy a
+    `!dry !match restore` read stays: it was deleted, and the match with
+    it."""
+    pend = getattr(mgr, "_kept_pending", None)
+    if not pend:
+        return
+    mgr._kept_pending = []
+    st = storage_of(mgr)
+    for _made, m, path, rec, before in pend:
+        if path is not None:
+            st.restoring.discard(path)
+        if mgr.matches.get(m.id) is not m:
+            continue
+        if path is not None:
+            st.drop_kept_copy(path)
+            continue
+        trash = getattr(mgr, "_match_trash", None)
+        if trash:
+            mgr._match_trash = [r for r in trash if r is not rec]
+        kept = getattr(mgr, "_rerun_kept", None) or {}
+        if kept.get(m.id) is rec:
+            if before is not None:
+                kept[m.id] = before
+            else:
+                del kept[m.id]
 
 
 # ---- match trash (#440) ----------------------------------------------------
@@ -13528,9 +14468,14 @@ def _match_trash_keep(mgr: MatchManager, m: Match) -> Optional[str]:
         keep[:] = [r for r in keep
                    if time.time() - r["at"] <= _RERUN_KEEP_SECONDS]
         keep.append(rec)
+        _kept_copy(mgr, True, m, None, rec)
         return None
-    return storage_of(mgr).keep_trash_copy(mgr.guild_key, _MATCH_TRASH_DIR,
+    note = storage_of(mgr).keep_trash_copy(mgr.guild_key, _MATCH_TRASH_DIR,
                                            m.id, rec)
+    if note is None:
+        _kept_copy(mgr, True, m, os.path.join(
+            d, kept_copy_name(rec, m.id)), rec)
+    return note
 
 
 def _match_trash_entries(mgr: MatchManager
@@ -13540,9 +14485,11 @@ def _match_trash_entries(mgr: MatchManager
     an unreadable one is skipped."""
     out: List[Tuple[Dict[str, Any], Optional[str]]] = []
     d = _rerun_trash_dir(mgr, _MATCH_TRASH_DIR)
+    used = _kept_in_use(mgr)
     if d is None:
         for r in getattr(mgr, "_match_trash", None) or []:
-            if time.time() - r["at"] <= _RERUN_KEEP_SECONDS:
+            if time.time() - r["at"] <= _RERUN_KEEP_SECONDS and not any(
+                    r is u for u in used):
                 out.append((r, None))
     elif os.path.isdir(d):
         for f in os.listdir(d):
@@ -13555,6 +14502,8 @@ def _match_trash_entries(mgr: MatchManager
                     not rest.endswith(".json"):
                 continue
             p = os.path.join(d, f)
+            if p in used:
+                continue
             try:
                 with open(p, encoding="utf-8") as fh:
                     rec = json.load(fh)
@@ -13610,9 +14559,8 @@ async def _match_trash_cmd(ctx: ReplyContext, args: List[str],
                        f"({_mention(rec.get('owner'))}) or an administrator "
                        f"may restore it.")
     if mid in mgr.matches:
-        raise VTTError(f"A match `{mid}` exists now: delete or rename it "
-                       f"first (`!match rename` keeps its id, so delete "
-                       f"it), then restore.")
+        raise VTTError(f"A match `{mid}` exists now: remove it first "
+                       f"(`!match remove {mid}`), then restore.")
     mgr._check_match_id_case(mid)
     m = Match.from_dict(copy.deepcopy(rec["state"]))
     if m.system_name not in mgr.systems:
@@ -13627,24 +14575,23 @@ async def _match_trash_cmd(ctx: ReplyContext, args: List[str],
         ns = [e.get("n", 0) for e in j.entries()]
         j.next_n = max(ns) + 1 if ns else 1
         m.journal = j
+    if any(x.uid == m.uid for x in mgr.matches.values()):
+        m.uid = new_rng_seed()      # a replay of its journal is here
     mgr.matches[mid] = m
-    mgr.apply_system_rules(m)
+    _drop_dead_links(mgr, m)
+    notes = mgr.apply_system_rules(m)
+    _journal_returned(mgr, ctx, m, ["match", "restore", mid])
     handled = getattr(mgr, "_journal_handled", None)
     if handled is not None:
         handled.add(mid)
-    if path is not None:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-    else:
-        mgr._match_trash = [r for r in mgr._match_trash if r is not rec]
+    _kept_copy(mgr, False, m, path, rec)
     audit_note(f"!match restore {mid}: a deleted match restored")
     snaps = _snapshot_count(m)
     return await ctx.send(
         f"♻️ `{mid}` (**{m.name}**) is back with its {snaps} undo "
         f"snapshot{'s' if snaps != 1 else ''}, bound to no channel: "
-        f"`!match use {mid}` shows it here.")
+        f"`!match use {mid}` shows it here."
+        + "".join(f"\n{n}" for n in notes))
 
 
 def _rerun_keep(mgr: MatchManager, old: Match) -> Optional[str]:
@@ -13659,19 +14606,26 @@ def _rerun_keep(mgr: MatchManager, old: Match) -> Optional[str]:
         keep = getattr(mgr, "_rerun_kept", None)
         if keep is None:
             keep = mgr._rerun_kept = {}
-        keep[old.id] = rec
+        before, keep[old.id] = keep.get(old.id), rec
+        _kept_copy(mgr, True, old, None, rec, before)
         return None
-    return storage_of(mgr).keep_trash_copy(mgr.guild_key, "reruns", old.id,
+    note = storage_of(mgr).keep_trash_copy(mgr.guild_key, "reruns", old.id,
                                            rec)
+    if note is None:
+        _kept_copy(mgr, True, old, os.path.join(
+            d, kept_copy_name(rec, old.id)), rec)
+    return note
 
 
 def _rerun_kept(mgr: MatchManager, mid: str
                 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """The newest kept copy of match `mid` within 24 h, and its file."""
     d = _rerun_trash_dir(mgr)
+    used = _kept_in_use(mgr)
     if d is None:
         rec = (getattr(mgr, "_rerun_kept", None) or {}).get(mid)
-        if rec and time.time() - rec["at"] <= _RERUN_KEEP_SECONDS:
+        if rec and time.time() - rec["at"] <= _RERUN_KEEP_SECONDS \
+                and not any(rec is u for u in used):
             return rec, None
         return None, None
     if not os.path.isdir(d):
@@ -13679,7 +14633,7 @@ def _rerun_kept(mgr: MatchManager, mid: str
     best = None
     for f in os.listdir(d):
         stamp, _, rest = f.partition("-")
-        if rest != f"{mid}.json":
+        if rest != f"{mid}.json" or os.path.join(d, f) in used:
             continue
         try:
             t = float(stamp)
@@ -13716,6 +14670,107 @@ def _rerun_var_name_changes(mgr: MatchManager, sysname: str,
         if not same_value(then, now):
             out.append(f"`{rule}` `{then}` → `{now}`")
     return out
+
+
+async def _rerun_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
+                         entries: List[Dict[str, Any]], refused: List[str],
+                         skipped: List[str]) -> int:
+    """Run the journal `entries` on the match a rerun rebuilds; the ones
+    that refuse now or that a rerun can't run go into `refused` and
+    `skipped`. How many ran."""
+    ran = 0
+    for e in entries:
+        n = e.get("n")
+        kind = e.get("kind")
+        nm = mgr.matches.get(mid)
+        if nm is None:
+            skipped.append(f"#{n} and after (the match was deleted)")
+            break
+        toks = [str(t) for t in e.get("cmd") or []]
+        if kind in ("systems", "template"):
+            continue
+        if kind == "state" and (not toks or toks[0].startswith("(")):
+            skipped.append(f"#{n} (stored state, no command)")
+            continue
+        if not toks:
+            continue
+        key = (toks[0].lower(), toks[1].lower() if len(toks) > 1 else "")
+        if key[0] == "match" and key[1] in ("rerun", "replay"):
+            continue
+        if key in _RERUN_OTHER_MATCH:
+            skipped.append(f"#{n} `!{' '.join(toks)}`"[:80]
+                           + " (needs another match)")
+            continue
+        if isinstance(e.get("override"), dict):
+            # `!approve <id> always`: its request is long answered.
+            nm.access_overrides.update(e["override"])
+            mgr._journal_label = toks
+            mgr._journal_by = str(e.get("by") or "")
+            _journal_override(mgr, nm, e["override"])
+            ran += 1
+            continue
+        # A resume runs the commands its pause held, each as its holder.
+        for one in (e["held"] if isinstance(e.get("held"), list)
+                    else [e]):
+            nm = mgr.matches.get(mid)
+            toks = [str(t) for t in one.get("cmd") or []]
+            if nm is None or not toks:
+                break
+            if (toks[0].lower(), toks[1].lower() if len(toks) > 1
+                    else "") in _RERUN_OTHER_MATCH:
+                skipped.append(f"#{n} `!{' '.join(toks)}`"[:80]
+                               + " (needs another match)")
+                continue
+            bad = await _rerun_one(ctx, mgr, mid, nm, one, toks)
+            ran += 1
+            if bad is not None:
+                refused.append(f"#{n} `!{' '.join(toks)}`"[:90] + " → "
+                               + bad.strip().splitlines()[0][:150])
+        await asyncio.sleep(0)
+    return ran
+
+
+async def _rerun_one(ctx: ReplyContext, mgr: MatchManager, mid: str,
+                     nm: Match, e: Dict[str, Any],
+                     toks: List[str]) -> Optional[str]:
+    """Run one journaled command on the match a rerun rebuilds, as its
+    author in its channel, with the dice as they stood. The first refusal
+    or crash line it answered, else None."""
+    rng = e.get("rng")
+    if isinstance(rng, list) and len(rng) >= 2:
+        _replay_rng(nm, rng[:2])
+    nm.paused = None
+    rctx = _ReplayCtx(ctx, str(e.get("ch") or ctx.channel_key),
+                      e.get("uid"), str(e.get("by") or ""))
+    rctx.me_user = e.get("me")
+    auth = e.get("auth")
+    auth = auth if isinstance(auth, list) and len(auth) in (2, 3) \
+        else [False, False]
+    rctx.is_admin = bool(auth[0]) and ctx_is_admin(ctx)
+    rctx.is_bot_owner = bool(auth[1]) and ctx_is_bot_owner(ctx)
+    rctx.capabilities = [
+        c for c in (auth[2] if len(auth) == 3
+                    and isinstance(auth[2], list) else [])
+        if isinstance(c, str) and ctx_can(ctx, c)]
+    roles = e.get("roles")
+    rctx.role_ids = tuple(str(r) for r in roles) \
+        if isinstance(roles, list) else ()
+    cache_token = PARTIAL_CACHE.set({})
+    ab_token = APPROVED_BY.set(
+        str(e["approved_by"]) if e.get("approved_by") else None)
+    # An approved menu's pick (L130) ran unasked as its picker.
+    ma_token = MENU_APPROVAL.set(
+        {"name": toks[0], "args": list(toks[1:])}
+        if e.get("approved_by") else None)
+    try:
+        with _channel_pointed_at(mgr, rctx.channel_key, mid):
+            await registry.run(toks[0], toks[1:], rctx, mgr)
+    finally:
+        MENU_APPROVAL.reset(ma_token)
+        APPROVED_BY.reset(ab_token)
+        PARTIAL_CACHE.reset(cache_token)
+    return next((r for r in rctx.replies
+                 if is_refusal(r) or r.lstrip().startswith("💥")), None)
 
 
 async def _match_rerun(ctx: ReplyContext, args: List[str],
@@ -13761,22 +14816,26 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
               "needs every command from the start.")
     st = start.get("state") or {}
     smaps = st.get("maps") or {}
-    if len(smaps) != 1 or st.get("entities"):
-        raise VTTError(f"`{mid}` began as a copy of another match (it held "
-                       f"units or several maps when its journal started), "
-                       f"so a rerun can't rebuild it from its system alone.")
-    sysname = st.get("system_name") or m.system_name
-    if sysname not in mgr.systems:
-        raise VTTError(f"`{mid}` was made on system `{sysname}`, which this "
-                       f"server no longer has.")
-    mp0 = next(iter(smaps.values()))
+    mp0 = next(iter(smaps.values()), {})
     try:
         w, h = int(mp0.get("width") or mp0.get("grid_width")), \
             int(mp0.get("height") or mp0.get("grid_height"))
     except (TypeError, ValueError):
-        w, h = m.get_map().grid_width, m.get_map().grid_height
+        mp0 = next(iter(m.maps.values()))
+        w, h = mp0.grid_width, mp0.grid_height
+    extras = _rerun_start_extras(start, mid, w, h)
+    if extras:
+        raise VTTError(f"`{mid}` already held {', '.join(extras[:6])} when "
+                       f"its journal started (a copy of another match, or "
+                       f"one made and set up in a single command), so a "
+                       f"rerun can't rebuild it from its system alone.")
+    sysname = st.get("system_name") or m.system_name
+    if sysname not in mgr.systems:
+        raise VTTError(f"`{mid}` was made on system `{sysname}`, which this "
+                       f"server no longer has.")
     renamed = _rerun_var_name_changes(mgr, sysname, start.get("systems"))
     # The old match steps aside while the new one runs under its id.
+    order = list(mgr.matches)
     old = mgr.matches.pop(mid)
     refused: List[str] = []
     skipped: List[str] = []
@@ -13794,69 +14853,13 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
         handled = getattr(mgr, "_journal_handled", None)
         if handled is not None:
             handled.add(mid)
-        for e in entries:
-            n = e.get("n")
-            kind = e.get("kind")
-            nm = mgr.matches.get(mid)
-            if nm is None:
-                skipped.append(f"#{n} and after (the match was deleted)")
-                break
-            toks = [str(t) for t in e.get("cmd") or []]
-            if kind in ("systems", "template"):
-                continue
-            if kind == "state" and (not toks or toks[0].startswith("(")):
-                skipped.append(f"#{n} (stored state, no command)")
-                continue
-            if not toks:
-                continue
-            key = (toks[0].lower(), toks[1].lower() if len(toks) > 1 else "")
-            if key[0] == "match" and key[1] in ("rerun", "replay"):
-                continue
-            if key in _RERUN_OTHER_MATCH:
-                skipped.append(f"#{n} `!{' '.join(toks)}`"[:80]
-                               + " (needs another match)")
-                continue
-            rng = e.get("rng")
-            if isinstance(rng, list) and len(rng) >= 2:
-                _replay_rng(nm, rng[:2])
-            nm.paused = None
-            rctx = _ReplayCtx(ctx, str(e.get("ch") or ctx.channel_key),
-                              e.get("uid"), str(e.get("by") or ""))
-            rctx.me_user = e.get("me")
-            auth = e.get("auth")
-            auth = auth if isinstance(auth, list) and len(auth) in (2, 3) \
-                else [False, False]
-            rctx.is_admin = bool(auth[0]) and ctx_is_admin(ctx)
-            rctx.is_bot_owner = bool(auth[1]) and ctx_is_bot_owner(ctx)
-            rctx.capabilities = [
-                c for c in (auth[2] if len(auth) == 3
-                            and isinstance(auth[2], list) else [])
-                if isinstance(c, str) and ctx_can(ctx, c)]
-            roles = e.get("roles")
-            rctx.role_ids = tuple(str(r) for r in roles) \
-                if isinstance(roles, list) else ()
-            cache_token = PARTIAL_CACHE.set({})
-            ab_token = APPROVED_BY.set(
-                str(e["approved_by"]) if e.get("approved_by") else None)
-            # An approved menu's pick (L130) ran unasked as its picker.
-            ma_token = MENU_APPROVAL.set(
-                {"name": toks[0], "args": list(toks[1:])}
-                if e.get("approved_by") else None)
-            try:
-                with _channel_pointed_at(mgr, rctx.channel_key, mid):
-                    await registry.run(toks[0], toks[1:], rctx, mgr)
-            finally:
-                MENU_APPROVAL.reset(ma_token)
-                APPROVED_BY.reset(ab_token)
-                PARTIAL_CACHE.reset(cache_token)
-            ran += 1
-            bad = next((r for r in rctx.replies
-                        if is_refusal(r) or r.lstrip().startswith("💥")),
-                       None)
-            if bad is not None:
-                refused.append(f"#{n} `!{' '.join(toks)}`"[:90] + " → "
-                               + bad.strip().splitlines()[0][:150])
-            await asyncio.sleep(0)
+        token = _RERUNNING.set(True)
+        try:
+            with _one_match_only(mgr, mid, order):
+                ran = await _rerun_entries(ctx, mgr, mid, entries,
+                                           refused, skipped)
+        finally:
+            _RERUNNING.reset(token)
     except Exception:
         # The rebuild failed as a whole: the old match stays as it was.
         mgr.matches[mid] = old
@@ -13864,7 +14867,14 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
     if mid not in mgr.matches:
         mgr.matches[mid] = old
         raise VTTError(f"The rerun deleted `{mid}`; the old match stays.")
-    kept_note = _rerun_keep(mgr, old)
+    try:
+        kept_note = _rerun_keep(mgr, old)
+    except VTTError:
+        # Without the copy `!match rerun undo` has nothing to put back.
+        mgr.matches[mid] = old
+        raise
+    _rerun_live(old, mgr.matches[mid])
+    _journal_catch_up(mgr, mgr.matches[mid])
     _RERUN_FRESH.set(id(mgr.matches[mid]))
     audit_note(f"!match rerun {mid}: rebuilt from system `{sysname}` "
                     f"and its journal ({ran} command(s))")
@@ -13892,6 +14902,35 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
     await ctx.send("\n".join(out))
 
 
+def _drop_dead_links(mgr: MatchManager, m: Match) -> None:
+    """A match put back (an undo, the trash) keeps no link to a match
+    deleted since: deleting one drops it from every match's links."""
+    m.links = [i for i in m.links if i in mgr.matches]
+    m.link_stamps = {i: s for i, s in m.link_stamps.items() if i in m.links}
+
+
+def _journal_returned(mgr: MatchManager, ctx: ReplyContext, m: Match,
+                      cmd: List[str]) -> None:
+    """J19: a match put back from the trash comes back under today's rules
+    (a var-name rule changed meanwhile renames vars) and, restored, without
+    its channels: both are journaled, chain and state, so a replay goes on
+    from what the server holds."""
+    if m.journal is None or m.system_name not in mgr.systems:
+        return
+    now = chain_systems(mgr, m)
+    if now != known_systems(m.journal):
+        m.journal.add({"kind": "systems", "at": _now_iso(),
+                       "by": COMMAND_USER.get() or "",
+                       "uid": ctx_user(ctx), "cmd": list(cmd),
+                       "system_name": m.system_name, "systems": now})
+    post = m.to_dict(include_history=False)
+    m.journal.add_state({"kind": "state", "at": _now_iso(),
+                         "by": COMMAND_USER.get() or "", "cmd": list(cmd),
+                         "rng": [effective_seed(m), m.rng_position(),
+                                 m.rng_position()],
+                         "hash": state_hash(post, m)}, post)
+
+
 async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
                             m: Optional[Match]):
     rec, path = _rerun_kept(mgr, mid)
@@ -13914,47 +14953,29 @@ async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
         old.journal = j
     if m is not None:
         _rerun_handover(mgr, m, old)
+        _rerun_live(m, old)
     mgr.matches[mid] = old
-    mgr.apply_system_rules(old)
-    if old.journal is not None and old.system_name in mgr.systems:
-        # J19: the restore under today's rules (a var-name rule changed
-        # meanwhile renames vars) is journaled, chain and state, so a
-        # replay goes on from what the server holds.
-        now = chain_systems(mgr, old)
-        if now != _journal_known_systems(old.journal):
-            old.journal.add({"kind": "systems", "at": _now_iso(),
-                             "by": COMMAND_USER.get() or "",
-                             "uid": ctx_user(ctx),
-                             "cmd": ["match", "rerun", "undo", mid],
-                             "system_name": old.system_name,
-                             "systems": now})
-        post = old.to_dict(include_history=False)
-        old.journal.add_state({"kind": "state", "at": _now_iso(),
-                               "by": COMMAND_USER.get() or "",
-                               "cmd": ["match", "rerun", "undo", mid],
-                               "rng": [effective_seed(old),
-                                       old.rng_position(),
-                                       old.rng_position()],
-                               "hash": state_hash(post, old)}, post)
+    notes = mgr.apply_system_rules(old)
+    _drop_dead_links(mgr, old)
+    _journal_returned(mgr, ctx, old, ["match", "rerun", "undo", mid])
     handled = getattr(mgr, "_journal_handled", None)
     if handled is not None:
         handled.add(mid)
-    if path is not None:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-    else:
-        (getattr(mgr, "_rerun_kept", None) or {}).pop(mid, None)
+    done = _JOURNALED_IN.get()
+    if done is not None:
+        done.add(mid)       # recorded: no entry of the command beside it
+    _kept_copy(mgr, False, old, path, rec)
     audit_note(f"!match rerun undo {mid}: the pre-rerun match restored")
     await ctx.send(f"↩️ `{mid}` is back as it was before the rerun (its "
-                   f"undo history from then is gone).")
+                   f"undo history from then is gone)."
+                   + "".join(f"\n{n}" for n in notes))
 
 
 async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                           segs: List[Dict[str, Any]], upto: Optional[int],
                           checks: Dict[Any, Any], verbose: bool,
-                          out: List[str]) -> Dict[str, Any]:
+                          out: List[str], recorded: str = ""
+                          ) -> Dict[str, Any]:
     """Run a journal's entries on match `mid` (see _match_replay)."""
     ran = 0
     first_off: Optional[str] = None
@@ -13983,6 +15004,10 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                 toks = [str(t) for t in e.get("cmd") or []]
                 if not toks:
                     continue
+                if recorded and recorded != mid and toks[0].lower() == "match":
+                    # Replayed `as=<new id>`: the recording's own `!match
+                    # use g` means the match under its new id.
+                    toks = [mid if t == recorded else t for t in toks]
                 rctx = _ReplayCtx(ctx, str(e.get("ch") or ctx.channel_key),
                                   e.get("uid"), str(e.get("by") or ""))
                 rctx.me_user = e.get("me")
@@ -14048,6 +15073,16 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                 if verbose:
                     out.append(journal_entry_text(e))
             elif kind == "systems":
+                # The match before the edit, as the command's settling
+                # judged what it changed (a rule alone changes no undo
+                # state, so an occluded aura isn't redrawn for it).
+                sys_pre = (m.to_dict(include_history=False)
+                           if int(m.rules.get(
+                               "autosave_command_retention_turns", 10)) != 0
+                           else None)
+                # The dice as the edit met them (a refused command or a read
+                # before it rolled some): its settling may roll.
+                _replay_rng(m, e.get("rng"))
                 for sn, d in (e.get("systems") or {}).items():
                     mgr.systems[sn] = GameSystem.from_dict(copy.deepcopy(d))
                 if e.get("system_name") in mgr.systems:
@@ -14059,14 +15094,13 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                 # J20: the edit's command settled the match after it (the
                 # suppression judgement, the watcher poll) before the entry
                 # took its hash; the replay settles the same way and checks.
-                try:
-                    if m.suppress_trigger_names():
-                        m.judge_suppression()
-                    if m.has_watchers():
-                        m.fire_watchers()
-                    _release_holds(m)
-                except VTTError:
-                    pass
+                # A match the command's channel showed also went through
+                # the command's end_turn() / side_auto_end settle and the
+                # rest of the dispatcher's settling (a side the edit made
+                # done passed); one it didn't show only took the rules.
+                if e.get("here", True):
+                    await _replay_system_settle(ctx, mgr, mid, e, sys_pre)
+                m = mgr.matches.get(mid) or m
                 _take_formula_log()
                 if (first_off is None and e.get("hash")
                         and state_hash(m.to_dict(include_history=False))
@@ -14086,6 +15120,38 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
             continue
         break
     return {"ran": ran, "off": first_off}
+
+
+async def _replay_system_settle(ctx: ReplyContext, mgr: MatchManager,
+                                mid: str, e: Dict[str, Any],
+                                pre: Optional[Dict[str, Any]]) -> None:
+    """A replayed `systems` entry of a match the command's channel showed:
+    the settling the dispatcher ran after the edit, in its order (a
+    reaction window left unanswered, end_turn() and side_auto_end, the
+    end-of-command settling, the watcher poll, held deaths), in the
+    command's channel as its author."""
+    cmd = [str(w) for w in (e.get("cmd") or ["system"])]
+    rctx = _ReplayCtx(ctx, str(e.get("ch") or ctx.channel_key),
+                      e.get("uid"), str(e.get("by") or ""))
+    with _channel_pointed_at(mgr, rctx.channel_key, mid):
+        try:
+            await _close_unanswered_window(rctx, mgr, cmd[0], cmd[1:])
+            await _settle_end_turn(rctx, mgr, True)
+            await _settle_after(rctx, mgr, cmd[0], cmd[1:], mid, pre,
+                                set())
+            m = mgr.matches.get(mid)
+            if m is not None and m.has_watchers():
+                fired = getattr(m, "_watchers_fired", 0)
+                m.fire_watchers()
+                if getattr(m, "_watchers_fired", 0) != fired:
+                    if m._grants_present():
+                        m.surface_log(m.sync_zone_grants())
+                    await _close_unanswered_window(rctx, mgr, cmd[0],
+                                                   cmd[1:])
+                    await _settle_end_turn(rctx, mgr, True)
+            _release_holds(mgr.matches.get(mid))
+        except VTTError:
+            pass
 
 
 class _HolderCtx:
@@ -14421,7 +15487,9 @@ def _size_rule_problems(mgr: MatchManager, name: str) -> List[str]:
             if isinstance(v, (int, float)) and v < 0:
                 out.append(f"{who}{k} is {v}, a negative size, and "
                            f"size_allow_negative is off.")
-    return out
+    own = {p for p in out if not p.startswith("(in `")}
+    return [p for p in out if p in own
+            or p.split("which inherits it) ", 1)[-1] not in own]
 
 
 def _size_rule_effective(mgr: MatchManager, name: str) -> Dict[str, Any]:
@@ -14831,7 +15899,7 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             hide = (f" (removes inherited: {', '.join(map(str, gone))})"
                     if gone else "")
             groups.setdefault(src, []).append(
-                f"- `{k}` = {_rule_value_text(ctx, mgr, k, val) if k in SECRET_RULES or k in FORMULA_RULES else repr(_hide_formula_fields(val))}{hide}"
+                f"- `{k}` = {_rule_value_text(ctx, mgr, k, val) if k in SECRET_RULES or k in FORMULA_RULES else repr(_hide_rule_fields(k, val))}{hide}"
                 f" — {desc} (type: {t}{extra})")
         parts = [f"**{name}**{default_badge} — rule breakdown"]
         if s.description:
@@ -15001,7 +16069,8 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # rule set at the CLI parses/renders with real newlines. The
         # harness pre-translates these; the raw CLI does not. No-op on
         # plain scalars (numbers/bools/strings without the escape).
-        raw_value = normalize_body_source(raw_value)
+        raw_value = normalize_body_source(raw_value,
+                                          code=key in FORMULA_RULES)
         # hard block unknown keys (also guards against keys that exist in DEFAULT_SYSTEM_SETTINGS
         # but we haven't made safe yet)
         value = _coerce_rule_value(key, raw_value)
@@ -15379,7 +16448,7 @@ def _description_word_text(words: List[str]) -> Optional[str]:
     text = " ".join(words).strip()
     if text == "-":
         return ""
-    return checked_description(normalize_body_source(text))
+    return checked_description(normalize_body_source(text, code=False))
 
 
 def _describe_field(cur: Any, words: List[str], what: str,
@@ -15492,9 +16561,11 @@ def _lint_one(src: Any, mode: str, known: frozenset,
 def _child_renames(mgr: MatchManager, s: Any, kind: str, old: str,
                    new: str) -> str:
     """#555: the systems inheriting from `s` follow its rename of `old`
-    (their hides and own overrides), in the same `!system undo` step; the
-    lines saying what moved, or ""."""
+    (their hides and own overrides), and what names the entry in `s`'s and
+    their other libraries follows too, in the same `!system undo` step;
+    the lines saying what moved, or ""."""
     notes = mgr.follow_library_rename(s, kind, old, new)
+    notes += mgr.system_rename_refs(s, kind, old, new)
     return ("\n".join("↪ " + n for n in notes)) if notes else ""
 
 
@@ -15526,32 +16597,6 @@ _MENTION_KINDS = {"map": "map", "tile template": "tile_template",
                   "status": "status", "macro": "macro", "table": "table",
                   "function": "function", "template": "template",
                   "prefab": "prefab", "selector": "selector"}
-
-
-def _mentions_note(m: Match, name: str, what: str) -> Optional[str]:
-    """After a rename: a ⚠️ naming the stored formulas that still name
-    `what` `name`, found by the formula index (#568): names in known
-    argument positions (followed through locals, lists and `!func`
-    parameters), mentions in macro and alias text, and a count of the
-    references the index can't follow. They are left as written."""
-    mgr = CURRENT_WORKSPACE.get()
-    kind = _MENTION_KINDS.get(what)
-    if mgr is None or kind is None:
-        return None
-    hits, unf = _fi_uses(None, mgr, m, kind, name)
-    if not hits and not unf:
-        return None
-    limit = int(m.rules.get("search_result_limit", 50))
-    out: List[str] = []
-    if hits:
-        out.append(f"⚠️ {len(hits)} stored formula line(s) still name "
-                   f"{what} `{name}` and were left as written:")
-        out += _fi_capped([_fi_line(h) for h in hits], limit)
-    if unf:
-        out.append(f"⚠️ {len(unf)} reference(s) the formula index can't "
-                   f"follow may name {what} `{name}` too (`!search "
-                   f"name:{kind}:{name}`).")
-    return "\n".join(out)
 
 
 def _system_lint(mgr: MatchManager, s: Any) -> str:
@@ -16042,7 +17087,7 @@ async def _system_tile(ctx: ReplyContext, args: List[str],
                f"tile_templates:{name}` brings it back)." if hid else "."))
     warn = ""
     if action == "data":
-        path, value = args[4], _parse_scalar(args[5])
+        path, value = args[4], _parse_scalar(args[5], args[4])
         _template_data_set(name, tpl.data, path, value)
         reply = f"`{sys_name}` tile template `{name}`.{path} = {value!r}"
         if path in ("block", "opaque") and isinstance(value, str) \
@@ -16644,7 +17689,7 @@ async def _system_tags(ctx: ReplyContext, args: List[str],
             + (" (replaced the previous description)."
                if prior is not None and prior != desc else "."))
     gone = []
-    for raw in args[3:]:
+    for raw in dict.fromkeys(args[3:]):
         tag = check_tag(raw)
         if tag not in lib:
             raise VTTError(f"`{tag}` isn't declared on system `{sys_name}` "
@@ -16712,7 +17757,7 @@ async def _system_labels(ctx: ReplyContext, args: List[str],
             + "." + ("" if mgr.system_value(s, "var_labels_enabled") else
                      " Labels show once `var_labels_enabled` is on."))
     gone = []
-    for raw in args[3:]:
+    for raw in dict.fromkeys(args[3:]):
         if raw not in lib:
             raise VTTError(f"`{raw}` has no label on system `{sys_name}` "
                            f"(`!system labels list {sys_name}`).")
@@ -16816,7 +17861,7 @@ async def _system_schema(ctx: ReplyContext, args: List[str],
                  + f" (var_schema_mode {mode})."]
         return await ctx.send("\n".join(lines + _schema_breakers(mgr, s)))
     gone = []
-    for raw in args[3:]:
+    for raw in dict.fromkeys(args[3:]):
         if raw not in lib:
             raise VTTError(f"`{raw}` has no schema on system `{sys_name}` "
                            f"(`!system schema list {sys_name}`).")
@@ -16892,7 +17937,7 @@ async def _system_linekind(ctx: ReplyContext, args: List[str],
             + (f"\n{warn}" if warn else ""))
     if action in _SYSTEM_LIB_DELETES:
         gone = []
-        for raw in args[3:]:
+        for raw in dict.fromkeys(args[3:]):
             if raw not in cur:
                 raise VTTError(f"No line kind `{raw}` on system `{sys_name}` "
                                f"(`!system linekind list {sys_name}`).")
@@ -16972,7 +18017,7 @@ async def _system_modgroup(ctx: ReplyContext, args: List[str],
             f"match{'es' if refreshed != 1 else ''}].")
     if action in _SYSTEM_LIB_DELETES:
         gone = []
-        for raw in args[3:]:
+        for raw in dict.fromkeys(args[3:]):
             if raw not in cur:
                 raise VTTError(f"No stack group `{raw}` on system "
                                f"`{sys_name}` (`!system modgroup list "
@@ -17266,7 +18311,8 @@ registry.annotate_sub(
         "[<key>=<value> ...] | ungrant <system> <name> <status> | "
         "grant_condition <system> <name> [<formula ...> | -] | "
         "grant_bodies <system> <name> <root|all|-> | "
-        "rename <system> <name> <new_name> | copy <system> <name> <new_name> | "
+        "rename <system> <name> <new_name> [templates=yes] | "
+        "copy <system> <name> <new_name> | "
         "remove <system> <name> [confirm] | "
         "promote <system> <name>>"
     ),
@@ -17317,7 +18363,7 @@ registry.annotate_sub(
         "sprite <system> <name> <key|-> [<facing>] | "
         + " | ".join(f"effect <system> <name> {f}" for f in (
             "add <name> <effect> [<field>=<value> ...]", "remove <name>",
-            "hide <name>", "list", "clear")) + " | "
+            "list", "clear")) + " | "
         "face <system> <name> <dir|-> | layer <system> <name> <n|-> | "
         "shape <system> <name> [<offsets-json> | <w>x<h> | -] | "
         "looks <system> <name> [<json> | -] | "
@@ -17330,13 +18376,14 @@ registry.annotate_sub(
         "action <system> <name> list | "
         "action <system> <name> remove <action> | "
         "action <system> <name> reach <n|-> | "
-        "action <system> <name> tags <tag ...|-> | "
+        "action <system> <name> tags <<tag ...> | -> | "
         "action <system> <name> <action> <field> <value ...> | "
         "grant <system> <name> <status> [level=<n>] [linger=<n>] "
         "[<key>=<value> ...] | ungrant <system> <name> <status> | "
-        "grant_condition <system> <name> [<formula ...>] | "
+        "grant_condition <system> <name> [<formula ...> | -] | "
         "grant_bodies <system> <name> <root|all|-> | "
-        "rename <system> <name> <new_name> | copy <system> <name> <new_name> | "
+        "rename <system> <name> <new_name> [templates=yes] | "
+        "copy <system> <name> <new_name> | "
         "remove <system> <name> [confirm] | "
         "promote <system> <name>>"
     ),
@@ -17356,12 +18403,14 @@ registry.annotate_sub(
     "system", "status",
     usage=(
         "!system status <list <system> | info <system> <name> | "
-        "def <system> <name> | rename <system> <name> <new_name> | "
-        "copy <system> <name> <new_name> | tick <system> <name> <formula ...> | "
-        "hook <system> <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...>] | "
+        "def <system> <name> | "
+        "rename <system> <name> <new_name> [templates=yes] | "
+        "copy <system> <name> <new_name> | "
+        "tick <system> <name> <<formula ...> | -> | "
+        "hook <system> <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...> | -] | "
         "message <system> <name> <gained|lost|changed|blocked|suppressed|resumed> [<format ...>|none|-] | "
         "display <system> <name> [<format ...>] | "
-        "visibility <system> <name> [<formula ...>] | "
+        "visibility <system> <name> [<formula ...> | -] | "
         "when <system> <name> <turn_end|turn_start|round_start|round_end|source_turn_start|source_turn_end|never> | "
         "sprite <system> <name> <key|clear> [opacity=<n>] [tint=<color>] [layer=<n>] | "
         "stack <system> <name> <layered|layered_sum|refresh|add_level|extend|replace|none> | "
@@ -17377,7 +18426,7 @@ registry.annotate_sub(
         "[los] [los=<kind>] [shape=<burst|cone>] [arc=<deg>] "
         "[toward=<front|back|left|right>] | aura <system> <name> - | "
         "team_priority <system> <name> <n|-> | "
-        "team_label <system> <name> <text ...|-> | "
+        "team_label <system> <name> <<text ...> | -> | "
         "on_team_write <system> <name> <keep|remove|-> | "
         "on_death <system> <name> <keep|remove|-> | "
         "removed_on_damage <system> <name> <on|off> | "
@@ -17392,14 +18441,14 @@ registry.annotate_sub(
         "forbids_actions_with_name <system> <name> [<name ...>] | "
         "immune_to_actions_with_tag <system> <name> [<tag ...>] | "
         "immune_to_actions_with_name <system> <name> [<name ...>] | "
-        "forbids_actions_with_tag_unless <system> <name> [<formula ...>] | "
-        "forbids_actions_with_name_unless <system> <name> [<formula ...>] | "
-        "immune_to_actions_with_tag_unless <system> <name> [<formula ...>] | "
-        "immune_to_actions_with_name_unless <system> <name> [<formula ...>] | "
+        "forbids_actions_with_tag_unless <system> <name> [<formula ...> | -] | "
+        "forbids_actions_with_name_unless <system> <name> [<formula ...> | -] | "
+        "immune_to_actions_with_tag_unless <system> <name> [<formula ...> | -] | "
+        "immune_to_actions_with_name_unless <system> <name> [<formula ...> | -] | "
         "must_target_source <system> <name> [<filter ...> | true] | "
         "cannot_target_source <system> <name> [<filter ...> | true] | "
-        "must_target_source_unless <system> <name> [<formula ...>] | "
-        "cannot_target_source_unless <system> <name> [<formula ...>] | "
+        "must_target_source_unless <system> <name> [<formula ...> | -] | "
+        "cannot_target_source_unless <system> <name> [<formula ...> | -] | "
         "grants_unit_tags <system> <name> [<tag ...>] | "
         "cannot_affect_units_with_tag <system> <name> [<filter ...>] | "
         "glyph <system> <name> <glyph|clear> | "
@@ -17462,7 +18511,7 @@ for _sub, _write, _what, _gram in (
             f"!system {_sub} <list <system> | info <system> <name> | "
             f"show <system> <name> | {_write} | "
             f"describe <system> <name> [<text ...> | -] | "
-            f"rename <system> <name> <new_name> | "
+            f"rename <system> <name> <new_name> [templates=yes] | "
             f"copy <system> <name> <new_name> | "
             f"remove <system> <name> [confirm] | "
             f"promote <system> <name>" + (" [trust]" if _sub == "macro"
@@ -17677,15 +18726,15 @@ def _parse_hp_amount(raw: str, resolved: str, e, m,
     token before $() substitution — `$(expr)` resolving to -5 still sets."""
     tok = raw.strip()
     sign = 0
-    if tok[:1] in "+-" and tok[1:].startswith("$("):
+    if tok[:1] in ("+", "-") and tok[1:].startswith("$("):
         sign = 1 if tok[0] == "+" else -1
         tok = resolve_arg_token(tok[1:], m, self_id)
     elif tok.startswith("$("):
         tok = resolved
-    elif tok[:1] in "+-":
+    elif tok[:1] in ("+", "-"):
         sign = 1 if tok[0] == "+" else -1
         tok = tok[1:]
-        if tok[:1] in "+-":
+        if tok[:1] in ("+", "-"):
             # `+-5` / `--5`: a typo, whichever way it was meant.
             tok = ""
     if sign == 0:
@@ -17751,6 +18800,10 @@ async def _ent_group_dispatch(ctx, args, mgr, m, sub: str):
             targets = [x for x in targets if seen(x)]     # V34
         if not targets:
             return await ctx.send(f"Group `{group_name}` is empty; no-op.")
+        if sub == "face" and len(args) > 2:
+            targets = m.facing_order(
+                targets, str(args[2]).strip().lower()
+                in m._FACING_CW | m._FACING_CCW)
         # Per-member dispatch via recursion. Each iteration resolves its own
         # formula substitutions (self_id = the iterated member). Per-entity
         # errors are surfaced but don't abort the rest of the iteration —
@@ -17947,10 +19000,11 @@ async def _ent_group_subcmd(ctx, args, mgr, m):
         name = args[2]
         added: List[str] = []
         already: List[str] = []
-        for raw in args[3:]:
-            eid = _resolve_eid(m, raw)
+        ids = [_resolve_eid(m, raw) for raw in args[3:]]
+        for eid in ids:
             if eid not in m.entities:
                 raise NotFound(f"Entity '{eid}' not found.")
+        for eid in dict.fromkeys(ids):
             if m.add_to_group(name, eid):
                 added.append(eid)
             else:
@@ -17970,8 +19024,7 @@ async def _ent_group_subcmd(ctx, args, mgr, m):
             raise NotFound(f"Group '{name}' not found.")
         removed: List[str] = []
         not_in: List[str] = []
-        for raw in args[3:]:
-            eid = _resolve_eid(m, raw)
+        for eid in dict.fromkeys([_resolve_eid(m, r) for r in args[3:]]):
             if m.remove_from_group(name, eid):
                 removed.append(eid)
             else:
@@ -18082,7 +19135,7 @@ async def _ent_status_body(ctx: ReplyContext, args: List[str],
                     f"and <value>."
                 )
             path = args[4]
-            value = _parse_scalar(args[5])
+            value = _parse_scalar(args[5], path)
             check_store_path(path, "status path")
             value = checked_status_value(path, value, f"`{eid}.{name}`")
             check_status_self_grant(name, path, value)
@@ -18107,7 +19160,9 @@ async def _ent_status_body(ctx: ReplyContext, args: List[str],
                 cur = cur[key]
             cur[parts_path[-1]] = value
             after = copy.deepcopy(e.status[name])
-            event_log = m._emit_status_diff(eid, name, before, after)
+            event_log = m._emit_status_diff(
+                eid, name, before, after,
+                written=parts_path[0] in ("level", "duration"))
             # What is stored now: a level is held to max_level, and the
             # status hooks the change fired may have changed it again.
             stored: Any = (m.entities[eid].status.get(name)
@@ -18385,7 +19440,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 node = nxt
             if segs[-1] in node:
                 raise VTTError(f"`{key}` is given twice.")
-            node[segs[-1]] = _parse_scalar(raw)
+            node[segs[-1]] = _parse_scalar(raw, segs[-1])
         args = positional
         if await return_help_if_not_enough_args(ctx, args, 6, "ent", "add"):
             return
@@ -18413,9 +19468,10 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         initial_vars.update(extra_vars)
         e = Entity(id=eid, name=name, x=x, y=y, vars=initial_vars)
         _, spawn_log = e.spawn(m, x, y, map_name=amp.name)
-        # spawn_block_mode nearest (#556) may have moved it.
-        x, y = e.x, e.y
-        msg = f"Added `{name}` with id `{eid}` at ({x},{y}){_on_map(m, amp)}."
+        # Where it stands: spawn_block_mode nearest (#556) or a hook of its
+        # arrival may have moved or removed it.
+        msg = f"Added `{name}` with id `{eid}`" \
+              f"{_stands_at(m, eid, e.x, e.y, amp)}."
         if extra_vars:
             msg += " Vars: " + ", ".join(
                 f"{k}={_clip(repr(v), 30)}" for k, v in extra_vars.items()) \
@@ -18535,6 +19591,27 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             now = m.store_write(*sref, path, cur + delta)
             return await ctx.send(f"{m.store_label(*sref)} `{path}`: "
                                   f"{cur!r} -> {now!r}")
+        cid = _typed_corpse(ctx, m, args[1])
+        if cid is not None:
+            # A corpse's vars, as var_add() reaches them.
+            path = str(args[2])
+            check_store_path(path, "var path")
+            delta = _parse_scalar(args[3])
+            if isinstance(delta, bool) or not isinstance(
+                    delta, (int, float)) or not math.isfinite(delta):
+                raise VTTError("`<n>` must be a number (negative to "
+                               "subtract).")
+            found, cur = _resolve_dotted_var(m.corpse_vars_of(cid) or {},
+                                             path)
+            if not found:
+                cur = 0
+            elif isinstance(cur, bool) or not isinstance(cur, (int, float)):
+                raise VTTError(f"Corpse `{cid}` vars.{path} holds {cur!r}, "
+                               f"which isn't a number to add to.")
+            m.corpse_var_set(cid, path, cur + delta)
+            now = _resolve_dotted_var(m.corpse_vars_of(cid) or {}, path)[1]
+            return await ctx.send(f"Corpse `{cid}` vars.{path}: {cur!r} -> "
+                                  f"{now!r}")
         eid = _resolve_eid(m, args[1])
         if eid not in m.entities:
             raise NotFound(f"Entity '{args[1]}' not found.")
@@ -18591,11 +19668,12 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         new_id = _call_function(m, mgr, "summon_from", [path, x, y],
                                 {"map": mapspec, "id_prefix": prefix},
                                 self_id=holder)
-        if new_id in m.entities:
-            x, y = m.entities[new_id].x, m.entities[new_id].y
-        lines = [f"Spawned `{new_id}` at ({x},{y})"
-                 f"{_on_map(m, m.map_of(m.entities[new_id])) if new_id in m.entities else ''} "
-                 f"from `{holder}` vars.{path}."]
+        where = (_stands_at(m, new_id, x, y,
+                            m.map_of(m.entities[new_id]))
+                 if new_id in m.entities
+                 else " (died on arrival)" if m.find_corpse(new_id)
+                 else " (gone on arrival)")
+        lines = [f"Spawned `{new_id}`{where} from `{holder}` vars.{path}."]
         m._pull_surfaced(lines)
         return await ctx.send("\n".join(lines))
 
@@ -18658,6 +19736,26 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await ctx.send(
                 f"Cleared {label} `{path}`: removed "
                 + (", ".join(f"`{k}`" for k in removed) if removed
+                   else "nothing (it was empty)")
+                + "; the container stays, empty.")
+        cid = _typed_corpse(ctx, m, args[1])
+        if cid is not None:
+            path = str(args[2])
+            check_store_path(path, "var path")
+            found, cur = _resolve_dotted_var(m.corpse_vars_of(cid) or {},
+                                             path)
+            if not found:
+                raise NotFound(f"Corpse `{cid}` has no var at `{path}`.")
+            if not isinstance(cur, dict):
+                raise VTTError(f"Corpse `{cid}` vars.{path} holds {cur!r}, "
+                               f"not a container: `!ent unset_var {cid} "
+                               f"{path}` deletes it.")
+            gone = [str(k) for k in list(cur)]
+            for k in gone:
+                m.corpse_var_del(cid, f"{path}.{k}")
+            return await ctx.send(
+                f"Cleared corpse `{cid}` vars.{path}: removed "
+                + (", ".join(f"`{k}`" for k in gone) if gone
                    else "nothing (it was empty)")
                 + "; the container stays, empty.")
         eid = _resolve_eid(m, args[1])
@@ -18874,7 +19972,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         new_name = " ".join(args[2:])
         m.entities[eid].name = new_name
         m._rebuild_turn_order()
-        return await ctx.send(f"Renamed `{eid}` to **{new_name}**.")
+        return await ctx.send(
+            f"Renamed `{eid}` to **{m.entities[eid].name}**.")
 
     # !ent status <id> <action> [args...]
     # Statuses now carry their own data dicts. Actions:
@@ -18927,18 +20026,29 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             m.corpse_move(cid, x, y, tmp.name)
             return await ctx.send(
                 f"Moved the corpse of `{cid}` to ({x},{y})"
-                + (f" on map `{tmp.name}` (from `{before}`)."
-                   if tmp.name != before else "."))
+                + (f" on map `{tmp.name}` (from `{before}`)"
+                   if tmp.name != before else "")
+                + _wreck_riders_text(ctx, m, cid) + ".")
         eid = _resolve_eid(m, args[1]);
         if eid not in m.entities:
             raise NotFound(f"Entity '{eid}' not found.")
         # The unit's own map unless one is named (tier 2 of the hierarchy).
         tmp = _one_map(ctx, m, mapspec, unit=m.entities[eid])
         before = m.entities[eid].map
+        # A driver's move takes its vehicle: what lands on (x, y).
+        mover = m.entities[eid]._mount_move_redirect()
         hook_log = m.entities[eid].tp(x, y, map_name=tmp.name)
-        msg = (f"Teleported `{eid}` to ({x},{y})"
-               + (f" on map `{tmp.name}` (from `{before}`)."
-                  if tmp.name != before else "."))
+        if m.entities.get(mover.id) is not mover:
+            msg = (f"Teleported `{eid}`; `{mover.id}` was then removed by a "
+                   f"triggered effect.")
+        elif (mover.x, mover.y, mover.map) != (x, y, tmp.name):
+            msg = (f"`{mover.id}` is at ({mover.x},{mover.y})"
+                   + _on_map(m, m.map_of(mover))
+                   + f" after the triggered effects, not at ({x},{y}).")
+        else:
+            msg = (f"Teleported `{eid}` to ({x},{y})"
+                   + (f" on map `{tmp.name}` (from `{before}`)."
+                      if tmp.name != before else "."))
         if hook_log:
             msg = msg + "\n" + "\n".join(hook_log)
         return await ctx.send(msg)
@@ -18969,10 +20079,13 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
         total_steps = sum(max(1, int(n)) for _, n in moves)
         pre_map = m.entities[eid].map
+        taken: List[int] = []
         try:
-            hook_log = m.entities[eid].move_dirs(moves)
+            hook_log = m.entities[eid].move_dirs(moves, taken=taken)
         except VTTError as e:
             return await refuse(ctx, f"❌ {e}")
+        if taken and taken[0] < total_steps:
+            total_steps = taken[0]  # stopped short (the 🛑 line says why)
         e = m.entities.get(eid)
         if e is None:
             # A hook on the way (a lethal tile/zone on_enter) removed it.
@@ -19079,6 +20192,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         except VTTError as e:
             return await refuse(ctx, f"❌ {e}")
         if not swapped:
+            if hook_log:     # its exit hooks fired and stopped it
+                return await ctx.send(f"`{aid}` and `{bid}` didn't swap.\n"
+                                      + "\n".join(hook_log))
             return await ctx.send(
                 f"No swap: `{aid}` and `{bid}` already share a cell."
             )
@@ -19121,7 +20237,11 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             new_id, hook_log = m.revive_corpse(cid)
         except VTTError as e:
             return await refuse(ctx, f"❌ {e}")
-        msg = f"Revived corpse `{cid}` as `{new_id}`."
+        msg = f"Revived corpse `{cid}` as `{new_id}`"
+        if new_id not in m.entities:
+            msg += (" (died again at once)" if m.find_corpse(new_id)
+                    else " (gone on arrival)")
+        msg += "."
         if hook_log:
             msg = msg + "\n" + "\n".join(hook_log)
         return await ctx.send(msg)
@@ -19209,8 +20329,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 ack += "\n" + "\n".join(hook_log)
             return await ctx.send(ack)
         # One write through the chokepoint (clamps, var hooks, death) whose
-        # hook output reaches the reply; heal_entity / damage_entity go
-        # through the hp property, which drops it.
+        # hook output reaches the reply (the hp property drops it).
         hp_var, _, _ = e._vital_var_names()
         was_alive = e.is_alive
         hook_log = e.write_var(hp_var, before + delta)
@@ -19219,8 +20338,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             ack = _hp_ack(eid, mode, delta, before, before + delta, "")
         else:
             if e._match is not None and e.is_alive != was_alive:
-                # What heal_entity / damage_entity do: a revive by heal, or
-                # a death the death pipeline didn't take (a death_condition
+                # A revive by heal, or a death the death pipeline didn't take (a death_condition
                 # that ignores hp), changes who is in the turn order.
                 m._rebuild_turn_order()
             ack = _hp_ack(eid, mode, delta, before, e.hp, "")
@@ -19250,7 +20368,8 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # !ent clone <src> <new_id> <x> <y> [<x> <y> ...]
         # One coordinate pair clones to a single cell with id <new_id>
         # (the original behavior). Multiple pairs clone once per cell,
-        # auto-numbering the ids <new_id>1, <new_id>2, ... — handy for
+        # auto-numbering the ids <new_id>1, <new_id>2, ... (orc2_1, orc2_2
+        # for a new_id ending in a digit: numbered_id) — handy for
         # dropping a squad of identical mooks without retyping !ent add.
         # All-or-nothing: every target cell and every generated id is
         # validated before any clone is created.
@@ -19328,7 +20447,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         seen_cells = set()
         seen_ids = set()
         for i, (x, y) in enumerate(pairs, start=1):
-            cid = new_id_base if single else f"{new_id_base}{i}"
+            cid = new_id_base if single else numbered_id(new_id_base, i)
             if cid in taken_ids or cid in seen_ids:
                 return await refuse(ctx,
                     f"❌ entity id `{cid}` already exists (or is "
@@ -19375,13 +20494,22 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             _SAVING_TO_LIBRARY.reset(tok)
         pre_clone = m.to_dict(include_history=False)
         surfaced = m._surface_mark()
+        # The WHOLE part subtree (parents before children) so a multi-part
+        # creature keeps its limbs, as it stands now: a copy's spawn hooks
+        # may change or remove the source before the last copy is made.
+        whole = [src] + m.entity_part_subtree(src_id)
+        bodies = [(u.id, u.to_dict(), u.is_located_part, u.x - src.x,
+                   u.y - src.y, u.facing) for u in whole]
+        order = [b[0] for b in bodies]
+        located = [u for u in whole[1:] if u.vars.get("__part_located")]
+        src_init = src.initiative
         placed_plan: List[Tuple[str, int, int]] = []
         try:
             # Arrival hooks (#557) once every copy stands.
             with m.held_arrivals(logs):
                 for cid, x, y in plan:
                     if auto_place:
-                        spot = _clone_spot(m, src, cmap, clone_near)
+                        spot = _clone_spot(m, src, cmap, clone_near, located)
                         if spot is None:
                             raise VTTError(
                                 f"no free cell fits `{src_id}`'s body"
@@ -19390,18 +20518,11 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                 + f" for `{cid}`")
                         x, y = spot
                     placed_plan.append((cid, x, y))
-                    # Clone the WHOLE part subtree (parents before children) so a
-                    # multi-part creature keeps its limbs, remapping part_of / __follows
-                    # onto the new ids and STRIPPING the mount link (a clone is never
-                    # auto-mounted — it would bypass slot capacity / on_mounted). Mirror
-                    # of MatchManager.copy_entity, but same-match with clone's id-naming.
-                    order = [src_id]
-                    k = 0
-                    while k < len(order):
-                        pid = order[k]; k += 1
-                        for child in m.entities.values():
-                            if child.part_of == pid and child.id not in order:
-                                order.append(child.id)
+                    # The copy's part_of / __follows are remapped onto the new
+                    # ids and the mount link is STRIPPED (a clone is never
+                    # auto-mounted — it would bypass slot capacity / on_mounted).
+                    # Mirror of MatchManager.copy_entity, but same-match with
+                    # clone's id-naming.
                     # `taken` = ids already live (+ corpses); NOT the planned cid, which
                     # the planning phase validated unique and the root must take. Each
                     # created clone joins m.entities, so a later plan entry sees it.
@@ -19434,9 +20555,12 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     with m.planned_ids(set(idmap.values())
                                        | set(map_ids.values())):
                         map_names = {r.get("name"): n for r, n in map_plan}
-                        for oid in order:
-                            oe = m.entities[oid]
-                            payload = oe.to_dict()
+                        follows = {
+                            idmap[b[0]]: idmap.get(
+                                (b[1].get("vars") or {}).get("__follows"))
+                            for b in bodies}
+                        for oid, body, is_loc, dx, dy, face in bodies:
+                            payload = copy.deepcopy(body)
                             payload["id"] = idmap[oid]
                             if map_names:
                                 # Stored [x, y, map] values naming a carried
@@ -19447,24 +20571,36 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                             # Strip / remap relational fields.
                             payload.pop("mounted_on", None)
                             payload.pop("mount_slot", None)
-                            payload.pop("actions_seen", None)   # a new unit
+                            for k in UNIT_HISTORY_KEYS:   # a new unit
+                                payload.pop(k, None)
+                            payload["status"] = drop_zone_held(
+                                payload.get("status"))
                             if oid == src_id:
                                 payload.pop("part_of", None)  # root clone is standalone
                             elif payload.get("part_of") in idmap:
                                 payload["part_of"] = idmap[payload["part_of"]]
+                                if payload["part_of"] not in m.entities:
+                                    continue  # a spawn hook removed its body
                             fol = (payload.get("vars") or {}).get("__follows")
                             if fol in idmap:
-                                payload["vars"]["__follows"] = idmap[fol]
-                            if oid == src_id or not oe.is_located_part:
-                                px, py = x, y
-                            else:  # a located part keeps its offset from the anchor
-                                px, py = x + (oe.x - src.x), y + (oe.y - src.y)
+                                payload["vars"]["__follows"] = m.live_follow(
+                                    idmap[fol], follows)
+                            px, py, on_map = x, y, cmap.name
+                            if oid != src_id:
+                                # Where its body stands now (a spawn hook may
+                                # have moved it); a located part keeps its
+                                # offset from the anchor.
+                                on = (m.entities.get(cid) if is_loc else None
+                                      ) or m.entities[payload["part_of"]]
+                                px, py, on_map = on.x, on.y, on.map
+                                if is_loc:
+                                    px, py = px + dx, py + dy
                             clone = Entity.from_dict(payload)
                             with template_route("clone"):
                                 _, spawn_log = clone.spawn(
-                                    m, px, py, initiative=(src.initiative if oid == src_id else None),
-                                    map_name=cmap.name)
-                            clone.facing = oe.facing
+                                    m, px, py, initiative=(src_init if oid == src_id else None),
+                                    map_name=on_map)
+                            clone.facing = face
                             logs.extend(spawn_log)
                             if oid == src_id:
                                 # spawn_block_mode nearest may have moved it
@@ -19481,14 +20617,18 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await refuse(ctx, f"❌ {ex} — nothing was cloned.")
         # Where each copy stands (spawn_block_mode nearest, #556, may
         # have moved one).
-        plan = [(cid, m.entities[cid].x, m.entities[cid].y)
-                if cid in m.entities else (cid, px, py)
-                for cid, px, py in placed_plan]
+        plan = placed_plan
         if single:
             cid, x, y = plan[0]
-            msg = f"Cloned `{src_id}` → `{cid}` at ({x},{y}){_on_map(m, cmap)}."
+            msg = f"Cloned `{src_id}` → `{cid}`" \
+                  f"{_stands_at(m, cid, x, y, cmap)}."
         else:
-            placed = ", ".join(f"`{cid}`@({x},{y})" for cid, x, y in plan)
+            def spot(i: str) -> str:
+                if i in m.entities:
+                    return f"`{i}`@({m.entities[i].x},{m.entities[i].y})"
+                return (f"`{i}` (died on arrival)" if m.find_corpse(i)
+                        else f"`{i}` (gone on arrival)")
+            placed = ", ".join(spot(cid) for cid, _x, _y in plan)
             msg = (f"Cloned `{src_id}` → {len(plan)} copies"
                    f"{_on_map(m, cmap)}: {placed}.")
         built = [mp.name for c, _x, _y in plan
@@ -19514,7 +20654,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if cid is not None:
             # A corpse's var (#268): store checks only, no hooks or clamps.
             _check_tail(args, 4, (), "!ent set_var <id> <path> <value>")
-            m.corpse_var_set(cid, args[2], _parse_scalar(args[3]))
+            m.corpse_var_set(cid, args[2], _parse_scalar(args[3], args[2]))
             stored = _var_at(m.corpse_vars_of(cid), args[2])
             return await ctx.send(f"Corpse `{cid}` vars.{args[2]} = "
                                   f"{stored!r}")
@@ -19524,7 +20664,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
         key_path = args[2]                # dotted path: e.g., "parts.effects.slow.duration"
         raw_value = args[3]               # use quotes for spaces: "burning aura"
-        value = _parse_scalar(raw_value)  # int → float → str
+        value = _parse_scalar(raw_value, key_path)  # int → float → str
         if key_path == "color" and isinstance(value, str):
             value = _colour_word(value)   # an [r, g, b] list (W27)
 
@@ -19595,7 +20735,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 raise VTTError(f"`{key}` is given twice.")
             if raw.startswith("$("):
                 raw = resolve_arg_token(raw, m, self_id=eid)
-            pairs.append((key, _parse_scalar(raw)))
+            pairs.append((key, _parse_scalar(raw, key)))
         if not pairs:
             raise VTTError("Give at least one key=value.")
         from action import _rollback_match
@@ -19687,17 +20827,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if eid not in m.entities:
             raise NotFound(f"Entity '{eid}' not found.")
         key_path = args[2]
-        e = m.entities[eid]
-        top_key = key_path.split(".")[0]
-        protected = e.protected_var_names()
-        if top_key in protected:
-            hp_var, max_hp_var, init_var = e._vital_var_names()
-            raise VTTError(
-                f"Cannot delete '{key_path}': '{top_key}' is a vital variable "
-                f"for the current game system (protected vars: {hp_var}, {max_hp_var}, {init_var})."
-            )
-        e.remove_var_silent(key_path)
-        return await ctx.send(f"Deleted (silent) `{eid}` vars.{key_path}")
+        log = m.entities[eid].remove_var_silent(key_path)
+        return await ctx.send("\n".join(
+            [f"Deleted (silent) `{eid}` vars.{key_path}"] + log))
 
     # ---- !ent action <id> <name> [target] [k=v...] ----
     # Alias form for !action <id> <name> [...]. Routes through the
@@ -20094,7 +21226,11 @@ registry.annotate_sub(
         "only systems, 45° when diagonal facing is enabled. `toward <eid>` "
         "/ `toward <x> <y>` turns the unit to face a unit or a cell, "
         "measured from the centre of its body (nearest of 8 directions, or "
-        "the dominant axis when diagonal facing is off)."
+        "the dominant axis when diagonal facing is off). The body parts "
+        "sitting on the unit (glued and region parts) turn by the same "
+        "amount, so a turret keeps its aim relative to its tank "
+        "(parts_turn_with_body; a part's `__turns_with_body` var overrides "
+        "it)."
     ),
 )
 registry.annotate_sub(
@@ -20113,9 +21249,10 @@ registry.annotate_sub(
     usage="!ent pull <id> <x> <y> [n]",
     desc=(
         "Forced movement TOWARD a point: drag <id> up to n cells (default "
-        "1) toward (x,y), stopping at the first wall/occupied cell or on "
-        "reaching the target. The point-directed twin of !ent push — the "
-        "heading recomputes each step, so the path curves toward (x,y). "
+        "1) toward (x,y), stopping at the first wall/occupied cell or once "
+        "its body covers (x,y). The point-directed twin of !ent push — the "
+        "heading recomputes each step, from the side of the body nearest "
+        "the point, so the path curves toward (x,y). "
         "Honors 'allow_diagonal_movement'. Walks cell by cell, firing "
         "per-step tile hooks. Command equivalent of the pull_entity() "
         "formula primitive."
@@ -20204,7 +21341,8 @@ registry.annotate_sub(
         "Copy <id> to one or more cells. Without coordinates the copy lands "
         "on the free cell nearest <id>'s body where its whole body fits "
         "(as a dismount: rings outward); `count=<n>` makes n copies that "
-        "way (ids <new_id>1, <new_id>2, ...), `near=<r>` keeps them within "
+        "way (ids <new_id>1, <new_id>2, ..., or orc2_1, orc2_2, ... for a "
+        "<new_id> ending in a digit), `near=<r>` keeps them within "
         "r cells of the source, all or nothing. "
         "With a single x y pair, the copy "
         "gets id <new_id> (the original behavior). With multiple pairs, "
@@ -20349,7 +21487,9 @@ registry.annotate_sub(
     desc=(
         "Set a value in the entity's vars. <key> supports dotted paths (e.g. "
         "'!ent set_var adventurer inventory.sword.damage 10' creates "
-        "inventory/sword sub-dicts as needed); value auto-coerces int/float/string. "
+        "inventory/sword sub-dicts as needed); value auto-coerces int/float/string, "
+        "and a JSON object or list is stored as data (`!ent set_var horse "
+        "slots {\"back\": {\"capacity\": 2}}`). "
         "Fires `on_var_created` for any newly-created path levels and "
         "`on_var_changed` if the value differs from before. The catch-all "
         "`on_var_written` also fires alongside each. "
@@ -20380,7 +21520,7 @@ registry.annotate_sub(
     ),
 )
 
-@registry.command("turn", usage="!turn | !turn next | ...", desc="See/advance/set/etc. turns", snapshot=False)
+@registry.command("turn", usage="!turn | !turn next", desc="See/advance/set/etc. turns", snapshot=False)
 async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     m = active_match(mgr, ctx)
     if not args and m._team_turns():
@@ -20491,7 +21631,7 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return got
 
         lines = m.turn_why(eid, shows=lambda u: not _pov_hides(m, pov, u),
-                           read=_read)
+                           read=_read, pov=pov)
         if m._team_turns():
             lines = m.side_why(
                 eid, shows=lambda u: not _pov_hides(m, pov, u)) + lines
@@ -20503,8 +21643,8 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                            "or a unit (its side), and no option.")
         log = list(m.set_side(key)) + _take_formula_log()
         now = _side_now_line(m, _query_pov(ctx, m)) if m.side_key else ""
-        return await ctx.send("\n".join(log + ([now] if now else [])
-                                         ) or "✅")
+        return await ctx.send(Lines("\n".join(log + ([now] if now else [])
+                                               ) or "✅"))
     if sub == "set":
         if await return_help_if_not_enough_args(ctx, args, 2, "turn", "set"):
             return
@@ -20536,7 +21676,7 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             lines = log + ([now] if now else [])
         else:
             lines = log + ["No one is left to take a turn."]
-        return await ctx.send("\n".join(lines))
+        return await ctx.send(Lines("\n".join(lines)))
     if sub == "grant":
         return await ctx.send(_turn_grant(ctx, m, args[1:]))
     if sub == "reset":
@@ -20544,11 +21684,11 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _check_tail(args, 2, ("quiet",), "!turn reset [quiet]")
         quiet = len(args) > 1 and str(args[1]).lower() == "quiet"
         log = m.reset_turns(quiet=quiet)
-        return await ctx.send("\n".join(
+        return await ctx.send(Lines("\n".join(
             log + [f"⏹ Turns reset: no turn is under way and every unit may "
                    f"act. `!turn next` "
                    + ("starts the next turn." if m.rules.get("turn_mode")
-                      == "atb" else f"opens round {m.round_number}.")]))
+                      == "atb" else f"opens round {m.round_number}.")])))
     if sub == "done":
         # Team turns: a unit is done for the side's turn (or no longer).
         if len(args) < 2:
@@ -20566,10 +21706,16 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # the units a `!find` selector picks (default: the turn order).
         # L117: bare unit ids roll those units (one outside the order
         # too); the other words are a `!find` selector.
+        # A player's selector reads through the channel's view (as a
+        # sweep's); the count names only units that view shows.
         named: List[str] = []
         words: List[str] = []
+        notes: List[str] = []
+        view = _query_pov(ctx, m)
+        pov = None if _acts_as_host(ctx, m) else view
         for t in args[1:]:
-            if (":" not in t and not any(op in t for op in "=<>!")
+            if (":" not in t and not t.startswith("@")
+                    and not any(op in t for op in "=<>!")
                     and t not in ("dead", "all", "count", "ids")):
                 eid = _resolve_eid(m, t)
                 if eid not in m.entities:
@@ -20582,19 +21728,29 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 ctx, m, [_parse_find_selector(t) for t in words])
             with _selector_view(m, predicates):
                 ids = [e.id for e in m.entities_in_turn_order()
-                       if _find_match_entity(m, e, predicates, None)]
+                       if not _pov_hides(m, pov, e.id)
+                       and _find_match_entity(m, e, predicates, pov)]
+            notes = _selector_notes(m, predicates, pov)
             ids = named + [i for i in ids if i not in named]
         elif named:
             ids = named
         else:
-            ids = list(m.turn_order)
+            # An empty order: everyone rolls to get in it, as `!turn next`
+            # says.
+            ids = list(m.turn_order) or _outside_turn_order(m)
         if not ids:
-            return await ctx.send("No units match; nothing rolled.")
+            return await ctx.send("\n".join(
+                notes + ["No units match; nothing rolled."]))
+        shown = {i for i in ids if not _pov_hides(m, view, i)}
         done, log = m.roll_initiative(ids)
-        head = (f"🎲 Rolled initiative for {len(done)} unit(s)"
-                if len(done) == len(ids) else
-                f"🎲 Rolled initiative for {len(done)} of {len(ids)} unit(s)")
-        lines = [head + (":" if done else ".")]
+        n = sum(1 for eid, _o, _n in done if eid in shown)
+        head = (f"🎲 Rolled initiative for {n} unit(s)"
+                if n == len(shown) else
+                f"🎲 Rolled initiative for {n} of {len(shown)} unit(s)")
+        if done and not shown:
+            head = ("🎲 Rolled initiative, for no unit this channel's view "
+                    "can see")
+        lines = notes + [head + (":" if n else ".")]
         for eid, old, new in done:
             lines.extend(m.tag_lines(m.unit_tag(eid), [
                 f"- `{eid}`: {old!r} -> {new!r}"]))
@@ -20675,7 +21831,7 @@ def _grant_target(m: Match, word: str) -> Any:
 def _turn_grant(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
     """`!turn grant <id> [n] | list | clear [id]` (#224)."""
     if not rest:
-        raise VTTError("Usage: `!turn grant <id> [n] | list | clear [id]`.")
+        raise VTTError("Usage: `!turn grant <<id> [n] | list | clear [id]>`.")
     word = rest[0].lower()
     if word == "list":
         pov = _query_pov(ctx, m)
@@ -20715,6 +21871,20 @@ def _turn_grant(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         when = "after the first turn"
     return (f"⏩ `{eid}` gets {n} extra turn(s), {when} "
             f"({len(m.extra_turns)} queued in all).")
+
+
+def _forecast_skip(m: Match, pov: Optional[str], ent: Dict[str, Any]) -> str:
+    """The mark of a forecast turn its skips_turn statuses take, none when
+    the view can't see what holds one of its units."""
+    if not ent["skip"]:
+        return ""
+    held = [m.skips_seen(m.entities[u], pov) for u in ent["skip_units"]
+            if u in m.entities]
+    if not all(held):
+        return ""
+    return f" — skipped ({', '.join(sorted({n for x in held for n in x}))})"
+
+
 def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
     """`!turn forecast [n]`: Match.turn_forecast through the channel's
     view (turn_forecast_hidden_units)."""
@@ -20734,7 +21904,9 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         m.turn_forecast(n)                  # the same refusals
         n = owner_limit("turn_forecast_limit")
     if m._team_turns():
-        entries, notes = m.turn_forecast(want)
+        entries, notes = m.turn_forecast(n)
+        if want is not None and n != want:
+            notes = [x for x in notes if "turn_forecast_limit" not in x]
         lines: List[str] = []
         last_round = None
         k = 0
@@ -20761,11 +21933,14 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
                     " (extra)" if ent.get("extra") else "") + (
                     " (resumes)" if ent.get("resume") else "")
             if not ent["now"]:
+                if want is not None and k >= want:
+                    break
                 k += 1
             if ent["round"] is not None and ent["round"] != last_round:
                 last_round = ent["round"]
                 lines.append(f"— Round {last_round} —")
-            lines.append(f"{'➡️ now:' if ent['now'] else f'{k}.'} {label}")
+            lines.append(f"{'➡️ now:' if ent['now'] else f'{k}.'} {label}"
+                         + _forecast_skip(m, pov, ent))
         head = f"Turn forecast (team turns, {m._turn_policy()} side order):"
         return "\n".join([head, "\n".join(lines) or "(no turns to forecast)"]
                          + notes)
@@ -20794,7 +21969,8 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
                 last_round = ent["round"]
                 lines.append(f"— Round {last_round} —")
             mark = "➡️ now:" if ent["now"] else f"{k}."
-            lines.append(f"{mark} {label} (extra)")
+            lines.append(f"{mark} {label} (extra)"
+                         + _forecast_skip(m, pov, ent))
             continue
         e = m.entities.get(eid)
         if e is None:
@@ -20821,8 +21997,7 @@ def _turn_forecast_text(ctx: ReplyContext, m: Match, rest: List[str]) -> str:
         line = f"{mark} {_render_template(fmt, tctx)}"
         if ent.get("extra"):
             line += " (extra)"
-        if ent["skip"]:
-            line += f" — skipped ({', '.join(ent['skip'])})"
+        line += _forecast_skip(m, pov, ent)
         lines.append(line)
     head = "Turn forecast" + (" (ATB)" if atb else
                               f" ({m._turn_policy()} turn order)") + ":"
@@ -20898,7 +22073,8 @@ registry.annotate_sub(
     "turn", "roll",
     usage="!turn roll [<id> ...] [<selector> ...]",
     desc=(
-        "Roll a new initiative for each unit in the turn order (or the "
+        "Roll a new initiative for each unit in the turn order (with an "
+        "empty order, every living unit; or the "
         "units a `!find` selector picks: `!turn roll team=red`) from the "
         "initiative_roll_formula rule, self = the unit, and re-sort per the "
         "turnorder_change_policy rule. A unit whose roll fails keeps its "
@@ -20908,7 +22084,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "turn", "grant",
-    usage="!turn grant <id> [n] | list | clear [id]",
+    usage="!turn grant <<id> [n] | list | clear [id]>",
     desc=("Extra turns: give unit <id> [n] (default 1) extra turns. They "
           "run right after the turn under way ends (before the first turn, "
           "after the first), queued in grant order, then play goes on "
@@ -21161,6 +22337,12 @@ async def _follow_team_bindings(ctx: ReplyContext,
             continue
         m.unbind_channel(ck)
         dest.bind_channel(ck, label=meta.get("label"), pov=team)
+        # Both matches changed after their journal entries were taken: the
+        # storage commit stores what moved (_journal_outside).
+        handled = getattr(mgr, "_journal_handled", None)
+        if handled is not None:
+            handled.discard(m.id)
+            handled.discard(dest.id)
         if "follow" in meta:
             dest.bound_channels[ck]["follow"] = meta["follow"]
         if mgr.active_by_channel.get(ck) in (m.id, None):
@@ -21332,7 +22514,7 @@ def _filter_unit_lines_now(text: str, ctx: ReplyContext,
                             int(mo.group(3)), int(mo.group(4)),
                             mo.group(5)):
             out.append(UNIT_LINE_RE.sub("", line))
-    return "\n".join(out)
+    return "\n".join(out).replace(SOFT_BREAK, "\n")
 
 
 class _UnitLineCtx:
@@ -21354,7 +22536,8 @@ class _UnitLineCtx:
 
     async def send(self, message: Any = None, *a: Any, **k: Any) -> Any:
         inner = object.__getattribute__(self, "_inner")
-        if isinstance(message, str) and UNIT_LINE_TAG in message:
+        if isinstance(message, str) and (UNIT_LINE_TAG in message
+                                         or SOFT_BREAK in message):
             kind = type(message)
             message = _filter_unit_lines(
                 message, inner, object.__getattribute__(self, "_mgr"))
@@ -21375,6 +22558,19 @@ def _query_pov(ctx: ReplyContext, m: "Match") -> Optional[str]:
     if not m.rules.get("pov_filters_queries", True):
         return None
     return _view_pov(ctx, m, [])
+
+
+def _wreck_riders_text(ctx: ReplyContext, m: "Match", cid: str) -> str:
+    """`, with `ann` and `bob` aboard`: the riders sitting on the wreck of
+    `cid` the channel's view sees; "" for none."""
+    pov = _query_pov(ctx, m)
+    aboard = [f"`{r.id}`" for r in m.vehicle_riders(cid)
+              if r.is_aboard and not _pov_hides(m, pov, r.id)]
+    if not aboard:
+        return ""
+    return ", with " + (aboard[0] if len(aboard) == 1 else
+                        ", ".join(aboard[:-1]) + " and " + aboard[-1]) \
+        + " aboard"
 
 
 def _pov_hides(m: "Match", pov: Optional[str], eid: str) -> bool:
@@ -21567,7 +22763,8 @@ def _query_unit_or_corpse(ctx: ReplyContext, m: "Match", token: str
 
 # The `!ent` subcommands whose first id may name a corpse.
 _ENT_CORPSE_SUBS = frozenset({"info", "get", "set_var", "unset_var", "tp",
-                              "var_move", "var_copy"})
+                              "var_add", "clear_var", "var_move",
+                              "var_copy"})
 # The `!ent` container commands that take a store in a unit's place (#436:
 # `team:<t>`, `zone:<name>`, `map:<name>`, `match`).
 _ENT_STORE_SUBS = frozenset({"var_add", "clear_var", "var_move", "var_copy"})
@@ -22016,7 +23213,7 @@ def _preview_point(ctx, m, toks: List[str], i: int, what: str,
                            f"`{mp.name}`.")
         # The cell aoe_origin gives (a region part's own cells, K8+).
         if str(m.rules.get("aoe_origin_mode", "center")) == "anchor":
-            ox, oy = m.entity_cells(e)[0]
+            ox, oy = m.body_cells(e)[0]
         else:
             ox, oy = m.body_center(e)
         return ox, oy, i + 1
@@ -22052,8 +23249,9 @@ def _body_burst_cells(ctx, m, token: str, r: Any, metric: str,
     if not isinstance(r, (int, float)) or r < 0:
         raise VTTError("`!map preview`: the radius must be 0 or more.")
     w, h, voids = bounds
-    xs = [c[0] for c in m.entity_cells(e)]
-    ys = [c[1] for c in m.entity_cells(e)]
+    body = m.body_cells(e)
+    xs = [c[0] for c in body]
+    ys = [c[1] for c in body]
     reach = int(math.ceil(r))
     x0, x1 = max(1, min(xs) - reach), min(w, max(xs) + reach)
     y0, y1 = max(1, min(ys) - reach), min(h, max(ys) + reach)
@@ -22138,6 +23336,12 @@ def _preview_cells(ctx, m, toks: List[str],
             raise VTTError("`cover` measures a burst from a point (a cell, "
                            "a grid line x.5 or a unit's id), not from a "
                            "whole body.")
+        if len(toks) > 3 and toks[3].lower() not in _DIST_METRICS:
+            # `burst 5 5 2 from=ogre`: from= takes the point's place.
+            raise VTTError(f"`burst from=<eid> <r> [metric]` measures from "
+                           f"the unit's whole body, so it takes no point: "
+                           f"`burst from={origin} {toks[-1] if len(toks) > 1 else '<r>'}`"
+                           f" or `burst <x> <y> <r>`.")
         r = _preview_num(toks, 1, "the radius")
         metric = _default_metric(m)
         if len(toks) > 2:
@@ -22210,7 +23414,8 @@ def _preview_cells(ctx, m, toks: List[str],
                                     limit=limit, bounds=bounds, **cov))
         desc = f"line ({x1},{y1}) to ({x2},{y2})" + (
             f" width {width:g}" if width is not None else "")
-        info.update(origin=(x1, y1), caster=occupant(x1, y1),
+        info.update(origin=(x1, y1), end=(x2, y2),
+                    caster=occupant(x1, y1),
                     ordered=[tuple(c) for c in cells],
                     thin=width is None and shares is None)
     elif shape == "rect":
@@ -22425,7 +23630,8 @@ def _shape_los(m, mp: "Map", cells: List[Tuple[int, int]],
         body = list(m.cone_source(mp, ce.x, ce.y, caster)[0])
     if info.get("shape") == "line" and info.get("thin"):
         keep = set(m.los_line_prefix(
-            [c for c in info["ordered"] if mp.in_rect(*c)], blocks, mp))
+            [c for c in info["ordered"] if mp.in_rect(*c)], (ox, oy),
+            info["end"], blocks, mp))
         return [c for c in cells if c in keep]
     return m.los_keep(list(cells), (ox, oy), blocks, mp, body,
                       what="`los`")
@@ -22499,7 +23705,7 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
             continue
         if e.map != mp.name:
             continue
-        if e.is_mounted and not e.is_visible_rider:
+        if e.is_aboard and not e.is_visible_rider:
             continue
         if not m.entity_visible_to(e.id, pov):
             continue
@@ -22637,7 +23843,7 @@ async def _map_ent_sight(ctx, m, args: List[str]):
             continue
         if o.is_glued_part or o.is_region_part:
             continue
-        if o.is_mounted and not o.is_visible_rider:
+        if o.is_aboard and not o.is_visible_rider:
             continue
         if o.map != e.map:
             continue
@@ -22744,8 +23950,9 @@ def _parse_shape_mask(raw: str) -> List[str]:
     """The rows of a `!map shape` / `!map new ... shape=` mask: one
     character per cell, a space for a void, any other character a cell.
     Rows are lines (a ``` fence and its language word dropped, leading and
-    trailing blank lines too), or, on a single line, separated by `/`."""
-    text = raw.replace("\r", "")
+    trailing blank lines too; a typed `\\n` ends one, as in a formula), or,
+    on a single line, separated by `/`."""
+    text = raw.replace("\r", "").replace("\\n", "\n")
     st = text.strip()
     if st.startswith("```"):
         body = text[text.index("```") + 3:]
@@ -22803,14 +24010,15 @@ def _shape_text(mp: "Map") -> str:
 def _void_summary(m: "Match", mp: "Map", res: Dict[str, Any]) -> List[str]:
     lines = []
     if res["killed"]:
-        lines.append("Killed " + ", ".join(f"`{i}`" for i in res["killed"])
+        lines.append("Killed " + m.view_names_text(res["killed"],
+                                                   res["unseen"])
                      + " (map_void_occupied_mode kill).")
     if res["dropped_tiles"]:
         lines.append(f"Dropped the tile data of {res['dropped_tiles']} "
                      f"cell(s).")
     if res["dropped_corpses"]:
-        lines.append("Dropped the corpses of " + ", ".join(
-            f"`{c}`" for c in res["dropped_corpses"]) + ".")
+        lines.append("Dropped the corpses of " + m.view_names_text(
+            res["dropped_corpses"], res["unseen"]) + ".")
     if res["clipped_zone_cells"]:
         lines.append(f"Cut {res['clipped_zone_cells']} zone cell(s).")
     return lines
@@ -23021,7 +24229,7 @@ for _sub, _usage in (
                 "!map new <new_map> shape=<mask ...>"),
         ("list", "!map list"),
         ("remove", "!map remove <map>"),
-        ("rename", "!map rename <map> <new_map>"),
+        ("rename", "!map rename <map> <new_map> [templates=yes]"),
         ("copy", "!map copy <map> <new_map>"),
         ("use", "!map use [<map> | clear]"),
         ("var", "!map var <set <path> <value> | get <path> | unset <path> | list> [map=<map>]"),
@@ -23214,17 +24422,22 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         _check_tail(args, 3, (), "!map copy <name> <new_name>")
         if len(args) < 3:
             raise VTTError("Usage: `!map copy <name> <new_name>`.")
-        auras = sorted(z for z, d in m.get_map(args[1]).zones.items()
-                       if d.get("anchor"))
+        zones = m.get_map(args[1]).zones
+        auras = sorted(z for z, d in zones.items() if d.get("anchor"))
+        unseen = m.unseen_names(zones=list(zones))
         mp, renamed = m.copy_map(args[1], args[2])
         msg = (f"Copied map `{args[1]}` to `{mp.name}` ({mp.size_text()}): "
                f"terrain, zones and map vars; units and corpses stay behind.")
         if auras:
             msg += ("\nAuras stay with their units: "
-                    + ", ".join(f"`{z}`" for z in auras) + ".")
+                    + m.view_names_text(auras, unseen, "aura") + ".")
         if renamed:
             msg += "\nZones renamed (zone names are unique across the match): " \
-                + ", ".join(f"`{a}` → `{b}`" for a, b in renamed.items()) + "."
+                + ", ".join(f"`{a}` → `{b}`" for a, b in renamed.items()
+                            if a not in unseen) + "."
+            hidden = sum(1 for a in renamed if a in unseen)
+            if hidden:
+                msg += (f" ({hidden} more this channel's view can't see.)")
         return await ctx.send(msg)
     if sub == "attach":
         role = None
@@ -23282,7 +24495,7 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         _check_tail(args, 4, (), "!map var set <path> <value>")
         if len(args) < 4:
             raise VTTError("Usage: `!map var set <path> <value>`.")
-        value = _parse_scalar(args[3])
+        value = _parse_scalar(args[3], args[2])
         setting = {m.map_var_name(k): k for k in MAP_SETTING_RULES}.get(
             args[2].split(".")[0])
         if setting is not None:
@@ -23769,12 +24982,13 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                f"(anchor {summary['anchor']}).")
         notes: List[str] = []
         if summary["killed"]:
-            notes.append("killed " + ", ".join(f"`{i}`" for i in summary["killed"]))
+            notes.append("killed " + m.view_names_text(summary["killed"],
+                                                       summary["unseen"]))
         if summary["dropped_tiles"]:
             notes.append(f"dropped {summary['dropped_tiles']} tile cell(s)")
         if summary.get("dropped_corpses"):
-            notes.append("the corpses of " + ", ".join(
-                f"`{c}`" for c in summary["dropped_corpses"])
+            notes.append("the corpses of " + m.view_names_text(
+                summary["dropped_corpses"], summary["unseen"])
                 + " were on the cut cells and are gone")
         if summary["clipped_zone_cells"]:
             notes.append(f"clipped {summary['clipped_zone_cells']} zone cell(s)")
@@ -24024,11 +25238,11 @@ async def say_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return mt.group(0)
     text = _SAY_UNIT_RE.sub(_name, text)
     if team is None:
-        line = m.say_tag(None) + text
+        line = m.say_tag(None) + soft_breaks(text)
         m.log_event("say", message=say_plain_text(text))
     else:
         line = (f"{UNIT_LINE_TAG}@{team.replace(UNIT_LINE_TAG, '')}"
-                f"{UNIT_LINE_TAG}{text}")
+                f"{UNIT_LINE_TAG}{soft_breaks(text)}")
     here = ctx.channel_key
     posts = getattr(mgr, "_window_posts", None)
     if posts is None:
@@ -24082,7 +25296,7 @@ def _corpse_maps(ctx: ReplyContext, m: "Match", spec: Optional[str]
 
 @registry.command(
     "corpse",
-    usage="!corpse list [map=<map>|all] | info <id> [short] | get <id> <path> | set_var <id> <path> <value> | unset_var <id> <path> | tp <id> <x> <y> [<map>] | var_move <id> <path> <dest_id> [<dest_path>] | revive <id> | remove <id> [<id> ...] | clear [map=<map>|all]",
+    usage="!corpse list [map=<map>|all] | !corpse info <id> [short] | !corpse get <id> <path> | !corpse set_var <id> <path> <value> | !corpse unset_var <id> <path> | !corpse tp <id> <x> <y> [<map>] | !corpse var_move <id> <path> <dest_id> [<dest_path>] | !corpse revive <id> | !corpse remove <id> [<id> ...] | !corpse clear [map=<map>|all]",
     desc=(
         "Shorthands for the commands that act on corpses (W18): each form "
         "runs the `!ent` or `!find` form it is named after, so its checks, "
@@ -24169,7 +25383,8 @@ for _sub, _usage, _desc in (
          "Delete a corpse's var, as `!ent unset_var`."),
         ("tp", "!corpse tp <id> <x> <y> [<map>]",
          "Drag a corpse to a cell, as `!ent tp` (its stored parts keep "
-         "their offsets; no tile or zone hooks)."),
+         "their offsets; no tile or zone hooks). Riders sitting on a wreck "
+         "go along (mount_on_wreck)."),
         ("var_move", "!corpse var_move <id> <path> <dest_id> [<dest_path>]",
          "Move a var or a subtree off a corpse onto a unit or another "
          "corpse, as `!ent var_move`; without a destination path it lands "
@@ -24492,6 +25707,8 @@ def _parse_find_predicate(token: str) -> Tuple[str, str, Optional[str]]:
         # candidate; checked here so a bad one is refused before anything
         # is read.
         src = token[len("where:"):]
+        start, end = formula_code_range(src)    # written as `code`
+        src = src[start:end]
         if not src.strip():
             raise VTTError("`where:` needs a formula: "
                            "`where:\"entity[self].hp < entity[self].max_hp\"`.")
@@ -25150,6 +26367,16 @@ def _bind_find_refs(ctx: ReplyContext, m: Match, selectors) -> list:
                         if pov is not None else "."))
             return (frozenset(m.entities_in_zone(key, mp)), mp.name,
                     frozenset(tuple(c) for c in mp.zones[key]["cells"]))
+        if kind == "riding" and m.find_corpse(key) is not None:
+            # The riders sitting on a wreck.
+            wx, wy, wreck, wmp = m.find_corpse(key)
+            if m.corpse_visible_to(key, wreck, wx, wy, pov, wmp):
+                if val is not None and m.wreck_seat(wreck, val) is None:
+                    raise VTTError(f"`riding:` the wreck of `{key}` has no "
+                                   f"seat `{val}`.")
+                return frozenset(r.id for r in m.vehicle_riders(key)
+                                 if r.is_aboard
+                                 and val in (None, r.mount_slot))
         ref = _ref_unit(m, kind, key, pov)
         if kind == "part_of":
             return frozenset(p.id for p in m.entity_part_subtree(ref.id))
@@ -25216,6 +26443,10 @@ def _selector_notes(m: Match, selectors, pov: Optional[str] = None
     notes: List[str] = []
     for _neg, alts in selectors:
         for kind, key, val in alts:
+            if kind == "named" and isinstance(val, _NamedSet):
+                notes.extend(n.replace("⚠️ ", f"⚠️ `@{key}`: ", 1)
+                             for n in _selector_notes(m, val.preds, pov))
+                continue
             if kind == "where" and isinstance(val, _WhereState) \
                     and val.errors:
                 notes.append(
@@ -25253,7 +26484,13 @@ def selector_words(m: Match, name: str) -> List[str]:
         hint = (" Did you mean " + ", ".join(f"`@{c}`" for c in close)
                 + "?") if close else " `!selector list` names them."
         raise VTTError(f"No selector `@{name}`.{hint}")
-    return split_command_line(entry_body(entry))
+    return selector_split(entry_body(entry))
+
+
+def selector_split(text: str) -> List[str]:
+    """A named selector's stored text back into its words, split as
+    `!find`'s arguments are (a quoted first word stays one word)."""
+    return split_command_args("find", text)
 
 
 class _NamedSet:
@@ -25261,10 +26498,14 @@ class _NamedSet:
     on first need (a query over the living never reads them, so a word
     that refuses corpses, `action:`, refuses only `!find dead @x`)."""
 
-    def __init__(self, units: "frozenset[str]", corpse_fn: Callable[[], Any]):
+    def __init__(self, units: "frozenset[str]", corpse_fn: Callable[[], Any],
+                 preds: Any = None):
         self.units = units
         self._corpse_fn = corpse_fn
         self._corpses: Optional["frozenset[str]"] = None
+        # The selector's own words as bound, so the query's notes name a
+        # `where:` that failed inside it (_selector_notes).
+        self.preds = preds or []
 
     def corpses(self) -> "frozenset[str]":
         if self._corpses is None:
@@ -25315,7 +26556,7 @@ def _bind_find_named(ctx: ReplyContext, m: Match, selectors) -> list:
                                                   preds, pov)]
             finally:
                 _NAMED_SELECTORS.reset(tok2)
-        return _NamedSet(units, corpses)
+        return _NamedSet(units, corpses, preds)
 
     out = []
     for neg, alts in selectors:
@@ -26422,8 +27663,9 @@ async def dist_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     "reveal_fog",
     usage=("!reveal_fog <team> <all | at <x> <y> <r> | rect <x1> <y1> <x2> <y2> "
            "| around <eid> <r> | cone <x> <y> <dir> <length> [half_angle] "
-           "[end=<round|flat>] [origin=<cell|edge>] [metric=<m>] [from=<eid>] "
-           "| line <x1> <y1> <x2> <y2> | <shape ...> | clear> [turns=N] "
+           "[los] [end=<round|flat>] [origin=<cell|edge>] [metric=<m>] "
+           "[from=<eid>] | line <x1> <y1> <x2> <y2> [los] [width=<n>] "
+           "| <shape ...> | clear> [turns=N] "
            "[map=<map>] | !reveal_fog list"),
     desc=(
         "Reveal fogged cells to a TEAM independent of unit vision (a scout "
@@ -26899,9 +28141,7 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
     new_match = Match.from_dict(snapshot.state)
     # A link to a match deleted since stays gone (deleting a match drops
     # it from every match's links).
-    new_match.links = [i for i in new_match.links if i in mgr.matches]
-    new_match.link_stamps = {i: s for i, s in new_match.link_stamps.items()
-                             if i in new_match.links}
+    _drop_dead_links(mgr, new_match)
     # Transfer history pointer first so the truncate below targets the
     # same object we just attached to the new match.
     new_match.history = old.history
@@ -27399,7 +28639,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 more = await _offer_further(
                     ctx, m, "turn", n,
                     f"Nothing has changed since "
-                    f"{_snap_turn_name(snap)}'s turn began "
+                    f"{_snap_turn_name(snap, ctx, m)}'s turn began "
                     f"(round {snap.round_at_snapshot}): `!undo turn {n}` "
                     f"lands where the board is now.")
                 if more is None:
@@ -27419,7 +28659,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     else f"round {snap.round_at_snapshot}")
             return await ctx.send(
                 f"Undid {n} turn(s). Now at start of "
-                f"{_snap_turn_name(snap)}'s turn ({when})."
+                f"{_snap_turn_name(snap, ctx, rm or m)}'s turn ({when})."
                 + _bindings_suffix(notes)
             )
 
@@ -27686,7 +28926,7 @@ async def _offer_further(ctx, m: Match, kind: str, n: int,
     except (VTTError, IndexError, KeyError):
         await ctx.send(nothing + " There is no earlier one to go back to.")
         return None
-    where = (f"{_snap_turn_name(snap)}'s turn (round "
+    where = (f"{_snap_turn_name(snap, ctx, m)}'s turn (round "
              f"{snap.round_at_snapshot})" if kind == "turn"
              else f"round {snap.round_at_snapshot}")
     question = f"{nothing} Undo to the start of {where} instead?"
@@ -27699,6 +28939,9 @@ async def _offer_further(ctx, m: Match, kind: str, n: int,
     if prompt is not None:
         ans = await prompt(question, ["yes", "no"], None, None)
         if str(ans or "").strip().lower() in ("yes", "y"):
+            ws = CURRENT_WORKSPACE.get()
+            if ws is not None:
+                ws._journal_cmd_as = ["undo"] + args
             return n + 1
         await ctx.send("Left as it is.")
         return None
@@ -27918,12 +29161,20 @@ _DIFF_SKIP_KEYS = frozenset({
 })
 
 
-def _snap_turn_name(snap: Snapshot) -> str:
+def _snap_turn_name(snap: Snapshot, ctx: ReplyContext, m: Match) -> str:
     """Whose turn a snapshot was taken in, for undo replies: the acting
     unit, else under team turns the side (its state's side_key), else
-    `no-active`."""
+    `no-active`. A unit the channel's view can't see reads as the
+    say_hidden_unit_name text."""
+    pov = _query_pov(ctx, m)
+    unseen = str(m.rules.get("say_hidden_unit_name", "someone"))
+
+    def shown(uid: str) -> bool:
+        return pov is None or _dice_roll_shown(m, pov, m.id, uid)
+
     if snap.active_entity_id:
-        return str(snap.active_entity_id)
+        uid = str(snap.active_entity_id)
+        return uid if shown(uid) else unseen
     try:
         st = snap.state or {}
         key = str(st.get("side_key") or "")
@@ -27933,8 +29184,11 @@ def _snap_turn_name(snap: Snapshot) -> str:
         key, group, units = "", False, []
     if group:
         # A group extra turn (#653) names its units, in unit mode too.
-        return "the group of " + ", ".join(f"`{u}`" for u in units)
+        return "the group of " + ", ".join(
+            f"`{u}`" if shown(u) else unseen for u in units)
     if key:
+        if units and not any(shown(u) for u in units):
+            return f"a side of {unseen}"
         return f"side {key[2:]}"
     return "no-active"
 
@@ -27963,8 +29217,7 @@ def _diff_rule_text(ctx: ReplyContext, m: Match) -> Callable[[str, Any], str]:
             return "(hidden)"
         if hide_formulas and k in FORMULA_RULES and v not in (None, ""):
             return HIDDEN_FORMULA_TEXT
-        v = _hide_formula_fields(v)
-        return repr(v)
+        return repr(_hide_rule_fields(k, v))
     return text
 
 
@@ -28203,9 +29456,11 @@ registry.annotate_sub(
 registry.annotate_sub(
     "history", "undo",
     usage=(
-        "!history undo turn [N] [confirm|preview] | !history undo round [N] "
-        "[confirm|preview] | !history undo command [N] [confirm|preview] | "
-        "!history undo to round <X> [confirm|preview]"
+        "!history undo turn [N] [confirm|preview] [bindings=<keep|revert>] | "
+        "!history undo round [N] [confirm|preview] [bindings=<keep|revert>] "
+        "| !history undo command [N] [confirm|preview] "
+        "[bindings=<keep|revert>] | !history undo to round <X> "
+        "[confirm|preview] [bindings=<keep|revert>]"
     ),
     desc=(
         "Roll the match back to an earlier autosave. Add `preview` to see "
@@ -28273,10 +29528,10 @@ def undo_offer_stale(m: Optional["Match"], stamp: Any) -> Optional[str]:
 @registry.command(
     "undo",
     usage=(
-        "!undo turn [N] [confirm|preview] | "
-        "!undo round [N] [confirm|preview] | "
-        "!undo command [N] [confirm|preview] | "
-        "!undo to round <X> [confirm|preview]"
+        "!undo turn [N] [confirm|preview] [bindings=<keep|revert>] | "
+        "!undo round [N] [confirm|preview] [bindings=<keep|revert>] | "
+        "!undo command [N] [confirm|preview] [bindings=<keep|revert>] | "
+        "!undo to round <X> [confirm|preview] [bindings=<keep|revert>]"
     ),
     desc=(
         "Shortcut for `!history undo ...`. Forwards every arg to the "
@@ -28316,6 +29571,7 @@ async def undo_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if prompt is not None:
             ans = await prompt(question, ["yes", "no"], None, None)
             if str(ans or "").strip().lower() in ("yes", "y"):
+                mgr._journal_cmd_as = ["undo", "command", "1", "confirm"]
                 return await history_cmd(
                     ctx, ["undo", "command", "1", "confirm"], mgr)
             return await ctx.send("Left as it is.")
@@ -29255,7 +30511,7 @@ async def clamp_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         note = (f"\n⚠️ `{eid}` has no var {', '.join(f'`{b}`' for b in missing)}"
                 f": that bound applies once it exists." if missing else "")
         return await ctx.send(
-            f"Added clamp on `{eid}.{path}` ({_format_clamp_line(path, spec)})"
+            f"Added clamp on `{eid}.{path}` ({_clamp_text(spec)})"
             + note)
 
     if sub in ("remove", "del", "rm"):
@@ -29400,7 +30656,7 @@ async def _clamp_store(ctx: ReplyContext, m: "Match", sub: str,
                 f"{', '.join(f'`{b}`' for b in missing)}: that bound applies "
                 f"once it exists." if missing else "")
         return await ctx.send(f"Added clamp on {label} `{path}` "
-                              f"({_format_clamp_line(path, spec)})" + note)
+                              f"({_clamp_text(spec)})" + note)
     if await return_help_if_not_enough_args(ctx, args, 3, "clamp", "remove"):
         return
     _check_tail(args, 3, (), "!clamp remove <eid|store> <path>")
@@ -29539,7 +30795,7 @@ async def _gclamp_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
         refreshed = _write_clamps(existing)
         return await ctx.send(
             f"Added default clamp on `{path}` to system `{sys_name}` "
-            f"({_format_clamp_line(path, spec)}) "
+            f"({_clamp_text(spec)}) "
             f"[refreshed {refreshed} live match{'es' if refreshed != 1 else ''}]"
         )
 
@@ -30071,7 +31327,7 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
         path = args[1]
         check_store_path(path, "var path")
         if kind in ("map", "match"):
-            value = _parse_scalar(args[2])
+            value = _parse_scalar(args[2], path)
             _check_tail(args, 3, (), f"!defvar {kind} add <path> <value>")
             existing = _read_vars()
             existing[path] = value
@@ -30086,7 +31342,7 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
             return await refuse(ctx,
                 f"❌ `{path.split('.', 1)[0]}` is a reserved var path (read from "
                 f"the entity itself: x / y / name); it can't have a default.")
-        value = _parse_scalar(args[2])  # same coercion as !ent set_var
+        value = _parse_scalar(args[2], path)  # same coercion as !ent set_var
         vitals = {str(mgr.system_value(sysobj, k))
                   for k in ("hp_var", "max_hp_var", "turnorder_var")}
         seg0 = path.split(".", 1)[0]
@@ -30135,8 +31391,9 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
                 f"System `{sys_name}` has no default {kind} vars."
             )
         lines = [f"**System `{sys_name}` default {kind} vars:**"]
-        for k in sorted(existing.keys()):
-            lines.append(f"- `{k}` = {_hide_formula_at(k, existing[k])!r}")
+        shown = _hide_default_vars(existing)
+        for k in sorted(shown):
+            lines.append(f"- `{k}` = {shown[k]!r}")
         return await ctx.send("\n".join(lines))
 
     raise VTTError(f"Unknown !defvar subcommand: {sub}")
@@ -30806,7 +32063,7 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return
         x, y = _parse_xy(args)
         path = args[3]
-        value = _parse_scalar(args[4])
+        value = _parse_scalar(args[4], path)
         if path == "color" and isinstance(value, str):
             value = _colour_word(value)     # an [r, g, b] list (W27)
         value = m.tile_data_value(path, value)
@@ -30991,7 +32248,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if hsub not in ("add", "del", "list", "remove", "rm", "delete",
                         "drop") and re.fullmatch(r"-?\d+", hsub):
             # #598: the cell first, as the other tile edits take it.
-            if len(args) >= 5 and args[3] in TILE_HOOK_NAMES:
+            if len(args) >= 5 and (args[3] in TILE_HOOK_NAMES
+                                   or args[3].startswith("on_")):
                 args = ["hook", "add"] + list(args[1:])
                 hsub = "add"
             elif len(args) == 3:
@@ -31030,12 +32288,11 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 return await refuse(ctx,
                     f"❌ Unknown tile hook '{when}'. Allowed: {allowed}."
                 )
-            try:
-                mp.tile_del_path(x, y, f"hooks.{when}")
-            except NotFound:
-                return await ctx.send(
-                    f"tile ({x},{y}) has no `{when}` hook."
-                )
+            own = (mp.tiles.get((x, y)) or {}).get("hooks")
+            if not isinstance(own, dict) or when not in own:
+                return await refuse(
+                    ctx, f"❌ tile ({x},{y}) has no `{when}` hook.")
+            mp.tile_del_path(x, y, f"hooks.{when}")
             return await ctx.send(f"Removed tile ({x},{y}) `{when}` hook.")
 
         if hsub == "list":
@@ -31122,7 +32379,7 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             path = args[3]
             if name not in m.tile_templates:
                 return await refuse(ctx, f"❌ template `{name}` not found.")
-            value = _parse_scalar(args[4])
+            value = _parse_scalar(args[4], path)
             _template_data_set(name, m.tile_templates[name].data, path, value)
             return await ctx.send(f"template `{name}`.{path} = {value!r}"
                                   + _cell_formula_warning(m, path, value))
@@ -31232,9 +32489,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if name not in m.tile_templates:
                 return await refuse(ctx, f"❌ template `{name}` not found.")
             if when not in m.tile_templates[name].hooks:
-                return await ctx.send(
-                    f"template `{name}` has no `{when}` hook."
-                )
+                return await refuse(
+                    ctx, f"❌ template `{name}` has no `{when}` hook.")
             del m.tile_templates[name].hooks[when]
             return await ctx.send(f"Removed template `{name}` `{when}` hook.")
 
@@ -31400,7 +32656,7 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     f"❌ override `{tok}` must be `key=value`."
                 )
             k, v = tok.split("=", 1)
-            overrides[k] = _parse_scalar(v)
+            overrides[k] = _parse_scalar(v, k)
         try:
             m.place_tile_template(name, x, y, overrides=overrides or None, mp=mp)
         except (NotFound, OutOfBounds, VTTError) as ex:
@@ -31428,7 +32684,7 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         overrides: Dict[str, Any] = {}
         for tok in other:
             k, v = tok.split("=", 1)
-            overrides[k] = _parse_scalar(v)
+            overrides[k] = _parse_scalar(v, k)
         if name not in m.tile_templates:
             return await refuse(ctx, f"❌ template `{name}` not found.")
         bare = bool(toks) and _is_number_word(toks[0])
@@ -31527,7 +32783,7 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if "=" not in tok:
                 return await refuse(ctx, f"❌ override `{tok}` must be `key=value`.")
             k, v = tok.split("=", 1)
-            overrides[k] = _parse_scalar(v)
+            overrides[k] = _parse_scalar(v, k)
         if name not in m.tile_templates:
             return await refuse(ctx, f"❌ template `{name}` not found.")
         # Empty = in-bounds cell with no tile data. With several maps
@@ -31688,7 +32944,7 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             len(args) == 7 and all(_is_number_word(a) for a in args[1:5])):
         # #594: `!tile fill <shape ...> <path> <value>`
         path = args[-2]
-        value = m.tile_data_value(path, _parse_scalar(args[-1]))
+        value = m.tile_data_value(path, _parse_scalar(args[-1], path))
         toks, skv, other = _shape_split(args[1:-2])
         if other:
             raise VTTError(f"Unexpected `{other[0]}` — usage: `!tile fill "
@@ -31712,7 +32968,7 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         except ValueError:
             return await refuse(ctx, "❌ coordinates must be integers.")
         path = args[5]
-        value = m.tile_data_value(path, _parse_scalar(args[6]))
+        value = m.tile_data_value(path, _parse_scalar(args[6], path))
         if sub == "line":
             m._check_line_budget(x1, y1, x2, y2, "line")
             cells = m._line_cells(x1, y1, x2, y2, clip=False)
@@ -31886,10 +33142,10 @@ registry.annotate_sub(
 registry.annotate_sub(
     "tile", "hook",
     usage=(
-        "!tile hook add <x> <y> <when> <formula> | "
-        "!tile hook remove <x> <y> <when> | "
-        "!tile hook list <x> <y> | "
-        "!tile hook <x> <y> [<when> <formula>]"
+        "!tile hook add <x> <y> <when> <formula> [map=<map>] | "
+        "!tile hook remove <x> <y> <when> [map=<map>] | "
+        "!tile hook list <x> <y> [map=<map>] | "
+        "!tile hook <x> <y> [<when> <formula>] [map=<map>]"
     ),
     desc=(
         "Per-tile ad-hoc hook formulas (#598: `!tile hook <x> <y> <when> "
@@ -31917,7 +33173,7 @@ registry.annotate_sub(
         "!tile def list | "
         "!tile def info <name> | "
         "!tile def copy <name> <new_name> | "
-        "!tile def rename <name> <new_name> | "
+        "!tile def rename <name> <new_name> [templates=yes] | "
         "!tile def tags <name> <tag ...> | "
         "!tile def looks <name> [<json> | -] | "
         "!tile def variants <name> [<sprite ...> | -] | "
@@ -31989,7 +33245,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "tile", "place_area",
-    usage="!tile place_area <template> <x1> <y1> <x2> <y2> [key=value ...] | <template> <shape ...> [key=value ...] [map=<map>]",
+    usage="!tile place_area <template> <<x1> <y1> <x2> <y2> | <shape ...>> [key=value ...] [map=<map>]",
     desc=(
         "Bulk-fill the inclusive rectangle between (x1,y1) and (x2,y2) "
         "with placements of <template>, or a shape's cells (#594; `!help "
@@ -32106,11 +33362,11 @@ async def zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 
 async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    m = active_match(mgr, ctx) if args else None
+    args, mapspec = _pop_map_opt(args)
     if not args:
         title, body = registry.help_for(["zone"])
         return await ctx.send(f"**{title}**\n{body}")
-    m = active_match(mgr, ctx)
-    args, mapspec = _pop_map_opt(args)
     sub = args[0].lower()
 
     def _new_zone_map(name: str) -> Optional["Map"]:
@@ -32505,13 +33761,17 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return
         name = args[1]
         path = args[2]
-        value = _parse_scalar(args[3])
+        value = _parse_scalar(args[3], path)
+        made = m.zone_map(name) is None
         try:
             m.zone_set_path(name, path, value, mp=_new_zone_map(name))
         except VTTError as ex:
             return await refuse(ctx, f"❌ {ex}")
         value = m.zone_get_path(name, path)
         return await ctx.send(f"zone `{name}`.{path} = {value!r}"
+                              + (f"\nℹ️ There was no zone `{name}`: made it, "
+                                 f"with no cells yet (`!zone add`, `!zone "
+                                 f"fill`)." if made else "")
                               + _cell_formula_warning(m, path, value))
 
     # ---- unset <name> <path> ----  (data delete, dotted path; #561)
@@ -32574,6 +33834,8 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         zname = opts.get("name")
         owner = _resolve_eid(m, opts["owner"]) if opts.get("owner") \
             else None
+        if owner is not None and owner not in m.entities:
+            raise NotFound(f"Entity '{owner}' not found.")
         x, y = _parse_xy(args, 2)
         zmp = _one_map(ctx, m, mapspec, strict=True)
         if not zmp.in_bounds(x, y):
@@ -32841,8 +34103,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if val in ("-", "none", "clear"):
             z.pop("color", None)
             z.pop("ascii_color", None)
-            m.maps[m.zone_map(name)].zone_changed(name) \
-                if m.zone_map(name) in m.maps else None
+            m.zone_map(name).zone_changed(name)
             return await ctx.send(f"Cleared color for zone `{name}`.")
         from logic import color_ok as _cok
         # A colour (W27: a palette or CSS name, hex, [r, g, b]) is a
@@ -32910,9 +34171,13 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         for key in ZONE_LOOK_FIELDS:
             if key in z:
                 view[key] = z[key]
+        view.update(zone_draw_fields(z))
         if z.get("tags"):
             view["tags"] = list(z["tags"])
         view.update(_grant_view(z))
+        view.update(zone_action_fields(z))
+        if z.get("clamps"):
+            view["clamps"] = z["clamps"]
         # What the zone reads from its definition (live): the hooks, look
         # fields, tags and grants it doesn't set itself.
         dname = z.get("def")
@@ -32928,6 +34193,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 for key in ZONE_LOOK_FIELDS:
                     if key in d and key not in view and key != FACING_FIELD:
                         inh[key] = d[key]
+                inh.update(zone_draw_fields(d))
                 if d.get("tags"):
                     inh["tags"] = list(d["tags"])
                 dg = {k: v for k, v in (d.get("grants") or {}).items()
@@ -33018,7 +34284,7 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                        f"{z.get('anchor_toward')}"
                        if z.get("anchor_shape") == "cone" else "")
                     + (" los" if z.get("anchor_los") is True else
-                       f" los={z['anchor_los']}"
+                       f" los={_hide_formula_at('los', z['anchor_los'])}"
                        if z.get("anchor_los") not in (None, False, "")
                        else ""))
             tail = (" — " + "; ".join(extras)) if extras else ""
@@ -33043,7 +34309,8 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             # #598: the zone first, as every other zone edit takes it:
             # `!zone hook lava on_enter "..."` sets, `!zone hook lava`
             # lists.
-            if len(args) >= 4 and is_zone_hook(args[2]):
+            if len(args) >= 4 and (is_zone_hook(args[2])
+                                   or args[2].startswith("on_")):
                 args = ["hook", "add"] + list(args[1:])
                 hsub = "add"
             elif len(args) == 2:
@@ -33178,7 +34445,7 @@ def _grant_edit(target: Dict[str, Any], args: List[str], label: str,
                     f"`{tok}` — usage: `{usage.format(sub='grant')} " + name_word + " "
                     f"<status> [level=<n>] [linger=<n>] [<key>=<value> "
                     f"...]`.")
-            val = _parse_scalar(v)
+            val = _parse_scalar(v, k)
             if k in ("level", "linger"):
                 entry[k] = val
             else:
@@ -33231,8 +34498,10 @@ def _grant_edit(target: Dict[str, Any], args: List[str], label: str,
         v = args[2].lower()
         if v in ("-", "default", "clear"):
             target.pop("grant_bodies", None)
-            return (f"{label} grants per its definition or the "
-                    f"zone_status_grant_bodies rule again.")
+            its = "" if "definition" in label or "template" in label \
+                else "its definition or "
+            return (f"{label} grants per {its}the zone_status_grant_bodies "
+                    f"rule again.")
         if v not in ZONE_GRANT_BODIES:
             raise VTTError("grant_bodies is `root` (a body's root unit, "
                            f"once), `all` (every unit with a cell {inside}) or "
@@ -33350,7 +34619,7 @@ def _look_field_edit(holder: Dict[str, Any], sub: str, words: List[str],
     if len(words) == 1 and words[0].lower() in _LOOK_CLEAR:
         if key in holder:
             (deleter or (lambda k: holder.pop(k, None)))(key)
-        return f"Cleared {what}'s {sub}."
+        return f"Cleared {what[:1].lower()}{what[1:]}'s {sub}."
     if sub == "looks":
         value: Any = _looks_arg(m, words)
     elif sub == "variants":
@@ -33414,9 +34683,13 @@ def _zone_def_dict_view(d: Dict[str, Any],
     for key in ZONE_LOOK_FIELDS:
         if key in d:
             view[key] = d[key]
+    view.update(zone_draw_fields(d))
     view.update(_grant_view(d))
+    view.update(zone_action_fields(d))
     if d.get("clamps"):
         view["clamps"] = d["clamps"]
+    if d.get(ZONE_SHAPE_KEY):
+        view[ZONE_SHAPE_KEY] = d[ZONE_SHAPE_KEY]
     return _hide_formula_fields(view)
 
 
@@ -33532,7 +34805,8 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
             try:
                 value = json.loads(raw)
             except ValueError as ex:
-                raise VTTError(f"The shape isn't valid JSON: {ex}")
+                raise VTTError(f"The shape isn't valid JSON: {ex}."
+                               + _json_quotes_hint(raw))
         d[ZONE_SHAPE_KEY] = checked_zone_shape(value)
         return (f"zone definition `{name}` places "
                 f"{len(d[ZONE_SHAPE_KEY])} cell(s) from the placed cell, "
@@ -33586,7 +34860,7 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
                          min=parsed.get("min"),
                          mode=parsed.get("mode", "soft"))
         d["clamps"] = dict(clamps, **{path: spec.to_dict()})
-        return (f"{what} clamps `{path}` ({_format_clamp_line(path, spec)}); "
+        return (f"{what} clamps `{path}` ({_clamp_text(spec)}); "
                 f"its zones read it live, a zone's own clamp on the path "
                 f"winning (`!clamp add zone:<name> ...`).")
     if sub == "layer":
@@ -33621,7 +34895,7 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
         return (f"zone definition `{name}`: {what} (zones of it without "
                 f"their own show it).")
     if sub == "data":
-        path, value = args[2], _parse_scalar(args[3])
+        path, value = args[2], _parse_scalar(args[3], args[2])
         _check_tail(args, 4, (), prefix.format(sub="data")
                     + " <name> <path> <value>")
         _template_data_set(name, d.setdefault("data", {}), path,
@@ -33800,11 +35074,11 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
 for _sub, _usage in (
         ("def", "!status def <name>"),
         ("remove", "!status remove <name> [confirm]"),
-        ("tick", "!status tick <name> <formula ...>"),
-        ("hook", "!status hook <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...>]"),
+        ("tick", "!status tick <name> <<formula ...> | ->"),
+        ("hook", "!status hook <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...> | -]"),
         ("display", "!status display <name> [<format ...>]"),
         ("message", "!status message <name> <gained|lost|changed|blocked|suppressed|resumed> [<format ...>|none|-]"),
-        ("visibility", "!status visibility <name> [<formula ...>]"),
+        ("visibility", "!status visibility <name> [<formula ...> | -]"),
         ("suspended_while", "!status suspended_while <name> [<formula ...>|-]"),
         ("suspended_by", "!status suspended_by <name> [<tokens ...>|-]"),
         ("suppressed_countdown", "!status suppressed_countdown <name> <counts|pauses|->"),
@@ -33818,13 +35092,13 @@ for _sub, _usage in (
         ("blockedby", "!status blockedby <name> <tokens ...>"),
         ("resist", "!status resist <eid> <name> [level] [duration=<n>] [rounding=<floor|ceil|round>]"),
         ("counter", "!status counter <eid> <name> <add|set> <value> [field]"),
-        ("dispel", "!status dispel <eid> <token> [max]"),
+        ("dispel", "!status dispel <eid> <token> [count]"),
         ("transfer", "!status transfer <from> <to> <name>"),
         ("sprite", "!status sprite <name> <key|clear> [opacity=<n>] [tint=<color>] [layer=<n>]"),
         ("list", "!status list"),
         ("info", "!status info <name>"),
-        ("apply", "!status apply <eid> <name> [level] [duration] [rounding=<floor|ceil|round>] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]"),
-        ("force", "!status force <eid> <name> [level] [duration] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]")):
+        ("apply", "!status apply <eid> <name> [level] [duration] [level=<n>] [duration=<n>] [rounding=<floor|ceil|round>] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]"),
+        ("force", "!status force <eid> <name> [level] [duration] [level=<n>] [duration=<n>] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]")):
     registry.annotate_sub("status", _sub, usage=_usage)
 registry.annotate_sub(
     "status", "layers",
@@ -33945,7 +35219,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "status", "team_label",
-    usage="!status team_label <name> <text ...|->",
+    usage="!status team_label <name> <<text ...> | ->",
     desc=("#344: what the team line calls the effect while the status "
           "decides the unit's team: charmed, mind-controlled, possessed, "
           "bribed (default: the status's name). The line is the "
@@ -34011,7 +35285,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "status", "action",
-    usage="!status action <name> " + STATUS_ACTION_USAGE,
+    usage=f"!status action <name> <{STATUS_ACTION_USAGE}>",
     desc=("#412: actions the status grants. While a unit holds it they are "
           "the unit's actions (`!action ogre frenzy`), listed at "
           "`status:<name>.actions.<action>`, with `source` = the status "
@@ -34033,7 +35307,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "status", "passive",
-    usage="!status passive <name> " + HELD_PASSIVE_USAGE,
+    usage=f"!status passive <name> <{HELD_PASSIVE_USAGE}>",
     desc=("#411: passives the status holds. While a unit holds the status "
           "they fire as the unit's own (self = the bearer, globals / team / "
           "own / held by priority), with `passive_source` = "
@@ -34327,6 +35601,21 @@ async def _status_level_sub(ctx: ReplyContext, args: List[str], m: Any,
                 f"exact level, each over the last; an instance's own key "
                 f"wins)\n```json\n{_status_levels_view(sdef)}\n```")
     spec = check_level_spec(args[2])
+    held = sdef.get(STATUS_LEVELS_FIELD)
+    try:
+        return await _status_level_edit(ctx, args, m, prefix, check, name,
+                                        sdef, spec, usage)
+    finally:
+        # A refused edit leaves no empty `levels` behind.
+        if held is None and not sdef.get(STATUS_LEVELS_FIELD):
+            sdef.pop(STATUS_LEVELS_FIELD, None)
+
+
+async def _status_level_edit(ctx: ReplyContext, args: List[str], m: Any,
+                             prefix: str, check, name: str,
+                             sdef: Dict[str, Any], spec: str,
+                             usage: str) -> str:
+    """`!status level <name> <level> ...`: one entry's edit."""
     levels = sdef.setdefault(STATUS_LEVELS_FIELD, {})
     if len(args) < 4:
         raise VTTError(f"Usage: `{_STATUS_LEVEL_USAGE}`.")
@@ -34412,7 +35701,7 @@ async def _status_level_sub(ctx: ReplyContext, args: List[str], m: Any,
         return f"At level `{spec}`: {reply}"
     _check_tail(args, 5, (), f"{usage} <name> <level> <field> <value>")
     check_store_path(field, "level entry field")
-    value = checked_status_value(field, _parse_scalar(args[4]),
+    value = checked_status_value(field, _parse_scalar(args[4], field),
                                  f"`{name}` at `{spec}`")
     check_status_self_grant(name, field, value)
     try:
@@ -34527,9 +35816,10 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         bits = [f"{v} {k}" for k, v in (
             ("live instance(s)", n["instances"]),
             ("corpse(s)", n["corpses"]),
-            ("other definition(s)' removes / blocked_by", n["definitions"]),
-            ("immunity / resistance var(s)", n["vars"]),
-            ("zone grant(s)", n.get("zone grants", 0))) if v]
+            ("other definition(s) naming it", n["definitions"]),
+            ("unit var(s) naming it", n["vars"]),
+            ("zone grant(s)", n.get("zone grants", 0)),
+            ("tile grant(s)", n.get("tile grants", 0))) if v]
         note = _rename_rewrite(ctx, m, "status", args[1], args[2], args)
         return (
             f"Renamed status `{args[1]}` to `{args[2]}`"
@@ -34575,9 +35865,11 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`. Use `{prefix.format(sub='def')} {name}` first.")
-        body = normalize_body_source(" ".join(args[2:]).strip())
+        body = _clearable_body(args[2:])
         warn = check(body, "tick") if body else None
         m.status_definitions[name]["tick"] = body
+        if not body:
+            return f"Cleared `{name}` tick formula."
         return f"Set `{name}` tick formula." + (f"\n{warn}" if warn else "")
 
     if sub == "hook":
@@ -34590,7 +35882,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         if hook not in names:
             return Refusal(f"❌ hook must be one of: "
                                   f"{', '.join(names)}.")
-        body = normalize_body_source(" ".join(args[3:]).strip())
+        body = _clearable_body(args[3:])
         sdef = m.status_definitions[name]
         hooks = sdef.get("hooks") if isinstance(sdef.get("hooks"), dict) else {}
         if not body:
@@ -34717,6 +36009,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
     if sub in ("effect", "overlay_effect"):
         # #624: the sprite effects a status draws on its bearer (effect)
         # or on its overlay sprite (overlay_effect).
+        if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
+            return ""
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
@@ -34736,6 +36030,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
 
     if sub == "action":
         # #412: actions the status grants its bearer while held.
+        if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
+            return ""
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
@@ -34779,7 +36075,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
             try:
                 value = json.loads(raw)
             except ValueError as ex:
-                raise VTTError(f"`{field}`: not valid JSON ({ex}).")
+                raise VTTError(f"`{field}`: not valid JSON ({ex})."
+                               + _json_quotes_hint(raw))
         else:
             value = _parse_scalar(raw) if len(words) == 3 else raw
         rec = dict(acts.get(aname) or {}) \
@@ -34796,6 +36093,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
     if sub == "action_tags":
         # #412: tags reaching every action the status grants (its
         # `action_tags`, as a container's).
+        if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
+            return ""
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
@@ -34813,6 +36112,8 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
 
     if sub == "passive":
         # #411: passives the status holds, firing as its bearer's own.
+        if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
+            return ""
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
@@ -35193,7 +36494,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
         path = args[2]
-        value = _parse_scalar(args[3])
+        value = _parse_scalar(args[3], path)
         check_store_path(path, "status data path")
         value = checked_status_value(path, value, f"status def `{name}` data")
         check_status_self_grant(name, path, value)
@@ -35304,7 +36605,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
-        body = normalize_body_source(" ".join(args[2:]).strip())
+        body = _clearable_body(args[2:])
         if not body:
             if m.status_definitions[name].pop(sub, None) is None:
                 return Refusal(f"❌ `{name}` has no {sub} formula.")
@@ -35356,7 +36657,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
         name = args[1]
         if name not in m.status_definitions:
             return Refusal(f"❌ No status definition `{name}`.")
-        body = normalize_body_source(" ".join(args[2:]).strip())
+        body = _clearable_body(args[2:])
         if not body:
             if m.status_definitions[name].pop(STATUS_VISIBILITY_FIELD,
                                               None) is None:
@@ -35451,7 +36752,7 @@ def _status_view_text(m: Match, e: Entity, sname: str) -> str:
         "rule) AND the target's resistance/immunity. `force` is the same but "
         "IGNORES resistance/immunity (the level/increment lands regardless; "
         "cross-status blocks still apply). Raw per-entity instance editing "
-        "stays on `!ent status`. `dispel <eid> <token> [max]` removes statuses "
+        "stays on `!ent status`. `dispel <eid> <token> [count]` removes statuses "
         "matching a name / `tag:<x>` / CSV (no undispellable guard); "
         "`transfer <from> <to> <name>` moves a status to another entity, "
         "re-applying through the destination's resistance/stacking (a "
@@ -35734,7 +37035,7 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"`{eid}.{sname}.{field}` = {new}{tail}")
 
     if sub == "dispel":
-        # !status dispel <eid> <token> [max]  — remove statuses matching a
+        # !status dispel <eid> <token> [count]  — remove statuses matching a
         # name / tag:<x> / CSV token (no undispellable guard).
         if await return_help_if_not_enough_args(ctx, args, 3, "status", "dispel"):
             return
@@ -35812,7 +37113,7 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         name = args[1]
         d = m.status_definitions.get(name)
         if d is None:
-            return await ctx.send(f"No status definition `{name}`.")
+            return await refuse(ctx, f"❌ No status definition `{name}`.")
         return await ctx.send(
             f"**status def `{name}`**\n```json\n{json.dumps(_hide_formula_fields(d), indent=2, sort_keys=True)}\n```"
         )
@@ -35828,8 +37129,17 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         source = None
         stack = None
         rest_args = []
+        # `duration=4` without a level is an application at the default
+        # one, so both keys are read here and not moved into the words.
+        named: Dict[str, str] = {}
         for a in args:
             k, eq, v = a.partition("=")
+            if eq and k.lower() in ("level", "duration"):
+                if k.lower() in named:
+                    return await refuse(ctx,
+                                        f"❌ `{k.lower()}=` is given twice.")
+                named[k.lower()] = v
+                continue
             if eq and k.lower() == "rounding":
                 if v not in RESIST_ROUNDINGS:
                     return await refuse(ctx,
@@ -35857,27 +37167,34 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         eid = _resolve_eid(m, args[1])
         name = args[2]
         level = duration = None
-        if len(args) >= 4:
+        for i, key in ((3, "level"), (4, "duration")):
+            word = args[i] if len(args) > i else None
+            if word is not None and key in named:
+                return await refuse(
+                    ctx, f"❌ `{key}` is given twice: as `{key}=` and as the "
+                         f"word `{word}`.")
+            word = named.get(key, word)
+            if word is None:
+                continue
             try:
-                level = int(args[3])
+                number = int(word)
             except ValueError:
-                return await refuse(ctx, "❌ level must be an integer.")
-        if len(args) >= 5:
-            try:
-                duration = int(args[4])
-            except ValueError:
-                return await refuse(ctx, "❌ duration must be an integer.")
+                return await refuse(ctx, f"❌ {key} must be an integer.")
+            if key == "level":
+                level = number
+            else:
+                duration = number
         # A negative level or duration used to be applied as given.
         for label, v in (("level", level), ("duration", duration)):
             if v is not None and v < 0:
                 return await refuse(ctx, f"❌ {label} can't be negative, got {v}.")
         # Why an application to a unit already holding the status changes
         # nothing (fully resisted; #232), judged before it runs.
-        pre_reason = None
-        if not force and eid in m.entities and name in m.entities[eid].status:
-            pre_reason = m.status_apply_block_reason(eid, name, level,
-                                                     duration, rounding,
-                                                     stack=stack)
+        pre_reason = pre_inst = None
+        if eid in m.entities and name in m.entities[eid].status:
+            if not force:
+                pre_reason = m.status_apply_block_reason(
+                    eid, name, level, duration, rounding, stack=stack)
             pre_inst = copy.deepcopy(m.entities[eid].status[name])
         ae = m.entities.get(eid)
         try:
@@ -35934,13 +37251,16 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # The duration as the status reads it, level entries included (S14).
         dur = m.status_field(inst, name, "duration")
         kind, layers = stored_status_layers(inst)
-        return await ctx.send(
-            f"{verb} `{name}` to `{eid}` "
-            f"(level={inst.get('level', '?')}, "
-            f"duration={'∞' if dur is None else dur}"
-            + (f": {status_layers_text(layers, kind)}" if layers else "")
-            + f").{tail}"
-        )
+        now = (f"(level={inst.get('level', '?')}, "
+               f"duration={'∞' if dur is None else dur}"
+               + (f": {status_layers_text(layers, kind)}" if layers else "")
+               + ")")
+        if pre_inst is not None and same_value(inst, pre_inst):
+            mode = stack or m.status_stack_mode(name)
+            return await ctx.send(
+                f"`{eid}` keeps `{name}` as it was {now}: under its stack "
+                f"mode `{mode}` this application adds nothing.{tail}")
+        return await ctx.send(f"{verb} `{name}` to `{eid}` {now}.{tail}")
 
     return await _help_fallback(ctx, ["status"], args[0] if args else None)
 
@@ -35967,17 +37287,22 @@ for _subs, _usage in (
         "to a parent (it gets hp/vars/statuses/passives/death for free) and "
         "by default rides on the parent's cell, hidden from the map roster. "
         "Damage routes via the damage_part formula primitive (HD2 'damage to "
-        "main' model — see the part_to_main_* rules + per-part to_main_percent "
-        "/ to_main_cap / vital vars); WHERE a hit lands via hit_location. "
+        "main' model — see the part_damage_to_main_percent_default and "
+        "part_to_main_cap_default rules + per-part damage_to_main_percent / "
+        "to_main_cap / vital vars); WHERE a hit lands via hit_location. "
         "Config lives in the part's vars (set with `!ent set_var <part> ...`); "
-        "destroy effects are passives on the part (`!ent passive add <part> "
+        "destroy effects are passives on the part (`!passive add <part> <pid> "
         "on_death ...`). A 0/0 part is an indestructible passthrough zone "
         "(head/chest). `locate` gives a part its OWN cell (a turret you can "
         "flank separately) — it then renders/occupies/is-targetable; `glue` "
         "snaps it back to the parent. `segment` appends a SNAKE body segment "
         "that follows the head along the chain (see the segment_* rules: "
         "follow mode, self-collision, and the death/sever mode — solid / "
-        "cascade / split). Subcommands: add <parent> <part_id> "
+        "cascade / split). A glued or region part faces the way its body does "
+        "when it is added and turns with it by the same amount "
+        "(parts_turn_with_body; a part's `__turns_with_body` var overrides "
+        "it); `!ent face <part>` aims it by itself. "
+        "Subcommands: add <parent> <part_id> "
         "<name> <hp> <maxhp> [k=v ...]; segment <head> <seg_id> <name> <hp> "
         "<maxhp> [k=v ...]; attach <parent> <part_id>; detach "
         "<part_id>; locate <part_id> <x> <y>; glue <part_id>; remove "
@@ -36017,7 +37342,7 @@ async def part_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             k, _, v = tok.partition("=")
             if not k:
                 return await refuse(ctx, f"❌ extra var `{tok}` has an empty key.")
-            log = list(log or []) + (e.write_var(k, _parse_scalar(v)) or [])
+            log = list(log or []) + (e.write_var(k, _parse_scalar(v, k)) or [])
             applied.append(k)
         extra = f" Set: {', '.join(applied)}." if applied else ""
         tail = ("\n" + "\n".join(log)) if log else ""
@@ -36052,7 +37377,7 @@ async def part_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             k, _, v = tok.partition("=")
             if not k:
                 return await refuse(ctx, f"❌ extra var `{tok}` has an empty key.")
-            log = list(log or []) + (e.write_var(k, _parse_scalar(v)) or [])
+            log = list(log or []) + (e.write_var(k, _parse_scalar(v, k)) or [])
             applied.append(k)
         extra = f" Set: {', '.join(applied)}." if applied else ""
         n = len(m.snake_segments(head))
@@ -36445,6 +37770,7 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         m.define_formula_function(new, list(fn.params), fn.body,
                                   overwrite=False,
                                   defaults=dict(fn.defaults or {}))
+        m.formula_functions[new].description = fn.description
         del m.formula_functions[old]
         if old in m.func_authors:
             m.func_authors[new] = m.func_authors.pop(old)
@@ -36569,7 +37895,10 @@ registry.annotate_sub(
         "duration of n, counted down by the status's own tick like any "
         "duration, and a zone takes it back if the unit returns first. A "
         "status the unit got some other way is never taken over or "
-        "removed. Who receives it: `!zone grant_bodies` and the "
+        "removed, and what is applied on top of a granted one (a burn 3 "
+        "for 4 turns on the lava's burn 1) is the unit's own: it counts "
+        "down beside the grant and stays when the zone lets go (`!status "
+        "why` shows both). Who receives it: `!zone grant_bodies` and the "
         "zone_status_grant_bodies rule (a body's root once, or every unit "
         "with a cell inside), `!zone grant_condition` (an expression with "
         "self = the unit). USE A GRANT for a state that holds while a unit "
@@ -36596,7 +37925,7 @@ registry.annotate_sub(
     desc=(
         "Grant only to units for which this expression holds (self = the "
         "unit; zone_name bound, so zone_anchor_of(zone_name) names an aura's "
-        "anchor: `is_ally(self, zone_anchor_of(zone_name))`). Checked at "
+        "anchor: `not is_hostile(self, zone_anchor_of(zone_name))`). Checked at "
         "every sync, so a unit that stops meeting it loses the grant. A "
         "condition that fails reads as not met, with one ⚠️. `-` clears it; "
         "no formula shows it."),
@@ -36634,13 +37963,14 @@ _ZONE_DEF_USAGE = (
     "!zone def action <name> list | "
     "!zone def action <name> remove <action> | "
     "!zone def action <name> reach <n|-> | "
-    "!zone def action <name> tags <tag ...|-> | "
+    "!zone def action <name> tags <<tag ...> | -> | "
     "!zone def action <name> <action> <field> <value ...> | "
     "!zone def grant <name> <status> [level=<n>] [linger=<n>] "
     "[<key>=<value> ...] | !zone def ungrant <name> <status> | "
     "!zone def grant_condition <name> [<formula ...>] | "
     "!zone def grant_bodies <name> <root|all|-> | "
-    "!zone def rename <name> <new_name> | !zone def copy <name> <new_name> | "
+    "!zone def rename <name> <new_name> [templates=yes] | "
+    "!zone def copy <name> <new_name> | "
     "!zone def remove <name> [confirm] | !zone def remove <name> [confirm] | "
     "!zone def delete <name> [confirm] | !zone def remove <name> [confirm] | "
     "!zone def rm <name> [confirm] | !zone def list | !zone def info <name>"
@@ -36696,7 +38026,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "add",
-    usage="!zone add <name> <x> <y> | <name> <shape ...> [map=<map>]",
+    usage="!zone add <name> <<x> <y> | <shape ...>> [map=<map>]",
     desc=(
         "Add a single cell to a zone, creating the zone if it doesn't "
         "exist yet. Off-grid coordinates are rejected. No-op (reported) "
@@ -36718,7 +38048,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "fill",
-    usage="!zone fill <name> <x1> <y1> <x2> <y2> | <name> <shape ...> [map=<map>]",
+    usage="!zone fill <name> <<x1> <y1> <x2> <y2> | <shape ...>> [map=<map>]",
     desc=(
         "Add every in-bounds cell of the rectangle spanned by the two "
         "corners (in any order) to a zone, creating it if needed, or a "
@@ -36775,7 +38105,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "move",
-    usage="!zone move <name> <dx_or_dir> [dy_or_n] [face]",
+    usage="!zone move <name> <<dx> <dy> | <dir> [n]> [face]",
     desc=(
         "Move a zone as one piece (docs/terrain_design.md §4): `<dx> <dy>` "
         "jumps, `<dir> [n]` walks n cells (default 1) a cell at a time and "
@@ -36812,7 +38142,7 @@ registry.annotate_sub(
     "zone", "action",
     usage=("!zone action <name> list | !zone action <name> remove <action> "
            "| !zone action <name> reach <n|-> | !zone action <name> tags "
-           "<tag ...|-> | !zone action <name> <action> <field> "
+           "<<tag ...> | -> | !zone action <name> <action> <field> "
            "<value ...>"),
     desc=(
         "#338: actions a zone grants the units in reach, as a seat grants "
@@ -36978,7 +38308,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "list",
-    usage="!zone list [tag=<tag>] [def=<definition>]",
+    usage="!zone list [tag=<tag>] [def=<definition>] [map=<map>]",
     desc=(
         "List every zone on the active match with cell counts and a "
         "summary of its definition, tags, data keys, hooks (its own and its "
@@ -37016,30 +38346,37 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
-    "zone", "rename", usage="!zone rename <name> <new_name>",
+    "zone", "rename", usage="!zone rename <name> <new_name> [templates=yes]",
     desc=("Rename a zone (cells, data, hooks and anchor go with it). Formulas "
-          "and macros naming the old name as text are listed with a ⚠️ and "
-          "left as written."))
+          "and macros naming it are rewritten; what could only be guessed is "
+          "listed and left. `templates=yes` rewrites the server's templates "
+          "and prefabs too."))
 registry.annotate_sub(
-    "table", "rename", usage="!table rename <name> <new_name>",
-    desc=("Rename a named table. Formulas (`table_roll('old')`) and macros "
-          "still naming the old one are listed with a ⚠️."))
+    "table", "rename", usage="!table rename <name> <new_name> [templates=yes]",
+    desc=("Rename a named table. Formulas (`table_roll('old')`), macros and "
+          "other tables naming it are rewritten; what could only be guessed "
+          "is listed and left. `templates=yes` rewrites the server's "
+          "templates and prefabs too."))
 registry.annotate_sub(
-    "macro", "rename", usage="!macro rename <name> <new_name>",
-    desc=("Rename a macro. Other macros naming it (`macro run old`) and "
-          "formulas quoting it are listed with a ⚠️."))
+    "macro", "rename", usage="!macro rename <name> <new_name> [templates=yes]",
+    desc=("Rename a macro. Other macros and aliases running it (`macro run "
+          "old`) are rewritten; what could only be guessed is listed and "
+          "left. `templates=yes` rewrites the server's templates and prefabs "
+          "too."))
 registry.annotate_sub(
     "macro", "copy", usage="!macro copy <name> <new_name>",
     desc="Copy a macro under a new name, to make a variant.")
 registry.annotate_sub(
-    "status", "rename", usage="!status rename <name> <new_name>",
+    "status", "rename",
+    usage="!status rename <name> <new_name> [templates=yes]",
     desc=("Rename a status definition with its live instances (units, body "
           "parts, corpses) and the references naming it: other definitions' "
           "removes / blocked_by and status_immune / status_resist / "
           "__status_immune / __status_redirect anywhere in units' vars "
-          "(equipped items too). No status hooks fire. Formulas naming it as "
-          "text are listed with a ⚠️ and left as written; server templates "
-          "keep the old name."))
+          "(equipped items too). No status hooks fire. Formulas and macros "
+          "naming it are rewritten; what could only be guessed is listed and "
+          "left. Server templates and prefabs keep the old name (listed) "
+          "unless `templates=yes` rewrites them too."))
 registry.annotate_sub(
     "status", "level", usage=_STATUS_LEVEL_USAGE,
     desc=(
@@ -37430,6 +38767,18 @@ def _snapshot_all_matches(mgr: MatchManager) -> Dict[str, Any]:
         "objs": dict(mgr.matches),
         "hist": {mid: m.history.mark() for mid, m in mgr.matches.items()},
         "active": dict(mgr.active_by_channel),
+        # What was already said once: a warning the undone work printed (or
+        # a simulated run swallowed) is due again when it happens for real.
+        "said": {mid: (copy.deepcopy(getattr(m, "_size_unsized_warned",
+                                             None) or {}),
+                       m._atb_round_warned)
+                 for mid, m in mgr.matches.items()},
+        "kw_said": set(getattr(mgr, "_kw_warned", None) or ()),
+        "audit": len(_AUDIT_NOTES.get() or ()),
+        # The approval queue is runtime data an action's rollback leaves
+        # alone; here a request an undone line approved or denied waits on.
+        "asked": {mid: dict(m.pending_requests)
+                  for mid, m in mgr.matches.items()},
     }
 
 
@@ -37444,6 +38793,13 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
     # A reaction window the undone lines opened isn't posted (R5).
     if getattr(mgr, "_window_posts", None):
         mgr._window_posts = []
+    # A match deleted, restored or rerun by them is as it was: no news for
+    # `!server audit`.
+    audit = _AUDIT_NOTES.get()
+    if audit is not None:
+        noted = snap.get("audit", len(audit))
+        audit[noted:] = [t for t in audit[noted:]
+                         if not t.startswith(_MATCH_NOTES)]
     from action import _rollback_match
     pre = snap["matches"]
     for mid in [mid for mid in mgr.matches if mid not in pre]:
@@ -37474,6 +38830,18 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
             mgr.apply_system_rules(m)
     mgr.active_by_channel.clear()
     mgr.active_by_channel.update(snap["active"])
+    for mid, (unsized, atb) in snap.get("said", {}).items():
+        m = mgr.matches.get(mid)
+        if m is not None:
+            m._size_unsized_warned = copy.deepcopy(unsized)
+            m._atb_round_warned = atb
+    for mid, asked in snap.get("asked", {}).items():
+        m = mgr.matches.get(mid)
+        if m is not None:
+            m.pending_requests.clear()
+            m.pending_requests.update(asked)
+    if "kw_said" in snap:
+        mgr._kw_warned = set(snap["kw_said"])
 
 
 # What `!dry` can't run (nor can a batch / macro / foreach inside it): its
@@ -37484,8 +38852,35 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
 _DRY_REFUSED_ROOTS = frozenset({
     "undo", "history", "store", "run", "dry", "again", "server", "owner",
     "as", "approve", "deny", "cancel"})
-_DRY_TEMPLATE_READS = frozenset({"spawn", "list", "show", "diff", "refs",
-                                 "trash", "usedby"})
+# The `!template` forms that change only the match, and its reads.
+_DRY_TEMPLATE_OK = frozenset({"spawn", "give", "resync", "detach", "list",
+                              "show", "diff", "refs", "trash", "usedby",
+                              "folders"})
+
+
+def _dry_reaches_out(name: str, args: List[str]) -> Optional[str]:
+    """Why an otherwise match-bound command would change something a
+    rollback can't undo: a rename or a replace told to rewrite the game
+    system or the server's libraries too, a board. Previews are fine."""
+    low = [str(a).lower() for a in args]
+    if name == "search":
+        reach = [w for w in low[1:] if w in _SEARCH_SCOPE_WORDS]
+        if reach and "confirm" in low[1:] \
+                and any(w.startswith("replace=") for w in low[1:]):
+            return (f"`{reach[0]}` rewrites formulas outside the match, "
+                    f"which a rollback can't undo (without `confirm` it "
+                    f"only shows the changes)")
+        return None
+    if name in ("map", "list", "state") and "autoupdate" in low[:1]:
+        return "the board it posts or takes down would stay so"
+    if "rename" in low[:2]:
+        if name == "var" and "system" in low[3:]:
+            return ("`system` changes the game system, which a rollback "
+                    "can't undo (leave it out to try the match's part)")
+        if _fi_templates_opt(low):
+            return ("`templates=yes` writes the server's libraries straight "
+                    "to disk (leave it out to try the match's part)")
+    return None
 
 
 def _dry_refusal(name: str, args: List[str],
@@ -37504,12 +38899,15 @@ def _dry_refusal(name: str, args: List[str],
     if name in _DRY_REFUSED_ROOTS or _admin_required(name, args):
         why = ("its effect lives outside the match, which a rollback "
                "can't undo")
-    elif name == "template" and sub not in _DRY_TEMPLATE_READS:
+    elif name == "template" and sub not in _DRY_TEMPLATE_OK:
         why = "the template library is written straight to disk"
-    elif name == "prefab" and sub not in ("stamp", "list", "show", "trash"):
+    elif name == "prefab" and sub not in ("stamp", "list", "show", "trash",
+                                          "folders"):
         why = "the prefab library is written straight to disk"
     elif name == "match" and sub in ("remove", "pause", "resume", "rng"):
         why = "a rollback can't put that back as it was"
+    else:
+        why = _dry_reaches_out(name, args)
     if why is None:
         return None
     return Refusal(f"❌ `!{root}` can't run `!{name}{' ' + sub if sub else ''}`: "
@@ -37526,8 +38924,8 @@ def _dry_refusal(name: str, args: List[str],
         "position too, so a seeded match rolls the same afterwards). Works "
         "with any match command, `!action`, `!macro run`, `!batch` and "
         "`!foreach` included. Refused, also inside a batch or macro it runs: "
-        "server-wide edits, files, the template library (spawn and reads "
-        "are fine), undo / history, approvals, `!match remove/pause/resume`. "
+        "server-wide edits, files, the template library (spawn, give, "
+        "resync, detach and reads are fine), undo / history, approvals, `!match remove/pause/resume`. "
         "Hosts only."),
 )
 async def dry_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
@@ -37674,6 +39072,7 @@ class _SimCtx:
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "replies", [])
         for k in ("prompt_choice", "offer_resume", "offer_confirm",
+                  "offer_choice", "offer_actions", "offer_suggestions",
                   "post_scene_image",
                   "show_scene_view", "set_autoupdate", "set_roster_autoupdate",
                   "retire_server_boards", "post_to_channel"):
@@ -38292,8 +39691,12 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     ctx, "batch", sum(1 for p in parts[i + 1:] if p))
         return
     snap = _snapshot_all_matches(mgr)
+    server_before = mgr.server_state_text()
+    audit = _AUDIT_NOTES.get()
+    noted = len(audit or ())
     watch = _ErrorWatchCtx(ctx)
     for i, sub in enumerate(parts):
+        token = _STRICT_BATCH.set(True)
         try:
             result = await registry.dispatch_no_snapshot(
                 sub[0], sub[1:], _pos_ctx(watch, f"line {i + 1}", sub, many),
@@ -38305,6 +39708,8 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if sink is not None:
                 sink.clear()
             raise
+        finally:
+            _STRICT_BATCH.reset(token)
         if watch.error_seen or result == ASSERT_STOP:
             _restore_all_matches(mgr, snap)
             # The output a rolled-back line queued for the end of the
@@ -38313,11 +39718,19 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if sink is not None:
                 sink.clear()
             skipped = len(parts) - i - 1
+            stay = []
+            if mgr.server_state_text() != server_before:
+                stay.append("changes to the systems (`!system undo` takes "
+                            "them back)")
+            if len(audit or ()) > noted:
+                stay.append(", ".join(audit[noted:][:5]))
             await ctx.send(
                 f"⏹ strict batch stopped at line {i + 1} (`{sub[0]}`): it "
                 f"failed, so the {i} line(s) before it were undone"
                 + (f" and {skipped} line(s) were not run." if skipped
-                   else "."))
+                   else ".")
+                + (f"\n⚠️ Server-wide changes stay: {'; '.join(stay)}."
+                   if stay else ""))
             return ASSERT_STOP if result == ASSERT_STOP else None
 
 
@@ -38358,8 +39771,13 @@ async def run_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # script files; a line that is a directive (`if`, `let`, `repeat`,
     # `stop`, ...) has none (#589: the macro language).
     lines: List[Tuple[int, str]] = []
-    for num, ln in enumerate(raw.splitlines(), 1):
+    file_lines = raw.splitlines()
+    for num, ln in enumerate(file_lines, 1):
         stripped = ln.strip()
+        if lines and in_fence(lines[-1][1], file_lines[num - 1:]):
+            # A ``` block's text, as typed.
+            lines[-1] = (lines[-1][0], lines[-1][1] + "\n" + ln.rstrip())
+            continue
         if lines and import_unfinished(lines[-1][1]):
             # A `template import`'s JSON spans lines until it closes.
             if stripped:
@@ -38438,7 +39856,7 @@ async def run_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     mgr._macro_depth = depth + 1
     mgr._macro_budget = budget
     try:
-        if await _run_script(ctx, mgr, nodes, sc, depth) == ASSERT_STOP:
+        if await _run_script(ctx, mgr, nodes, sc) == ASSERT_STOP:
             return await _stop_after_assert(ctx, f"`{path}`", 0)
     finally:
         mgr._macro_budget = outer_budget if depth > 0 else None
@@ -38759,17 +40177,78 @@ def _macro_active_match(ctx, mgr):
 
 
 def _strip_dollar(expr: str) -> str:
-    """`$( ... )` around a whole `let` expression is accepted (#355)."""
+    """A control-flow formula (`let`, `if` / `elif`, `repeat`) is a formula
+    already, so a `$( ... )` written around it or around pieces of it, as
+    on a command line, is read as plain parentheses (#355; pass 57: `if
+    $(entity[hero].hp) < 18` was refused as a bad `$()` argument). Only a
+    `$(` outside string literals counts, and `$(` is never formula syntax,
+    so nothing else changes; an unclosed one is left for the formula's
+    own syntax error."""
     e = expr.strip()
-    if e.startswith("$(") and e.endswith(")"):
-        inner, depth = e[2:-1], 0
-        for ch in inner:
-            depth += {"(": 1, ")": -1}.get(ch, 0)
-            if depth < 0:
+    if "$(" not in e:
+        return e
+    drop: List[int] = []            # the `$` of each piece outside quotes
+    i, quote = 0, ""
+    while i < len(e):
+        c = e[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "$" and e.startswith("$(", i):
+            depth, j, q = 0, i + 1, ""
+            while j < len(e):
+                d = e[j]
+                if q:
+                    if d == "\\":
+                        j += 2
+                        continue
+                    if d == q:
+                        q = ""
+                elif d in "'\"":
+                    q = d
+                elif d == "(":
+                    depth += 1
+                elif d == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if j >= len(e):
                 return e
-        if depth == 0:
-            return inner.strip()
-    return e
+            drop.append(i)
+        i += 1
+    if len(drop) == 1 and drop[0] == 0 and _paren_end(e, 1) == len(e) - 1:
+        return e[2:-1].strip()
+    gone = set(drop)
+    return "".join(ch for k, ch in enumerate(e) if k not in gone)
+
+
+def _paren_end(e: str, start: int) -> int:
+    """The index of the `)` closing the `(` at `start`, quotes ignored."""
+    depth, j, q = 0, start, ""
+    while j < len(e):
+        d = e[j]
+        if q:
+            if d == "\\":
+                j += 2
+                continue
+            if d == q:
+                q = ""
+        elif d in "'\"":
+            q = d
+        elif d == "(":
+            depth += 1
+        elif d == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return -1
 
 
 async def _exec_macro(nodes, ctx, mgr, sc: "_Script",
@@ -38806,7 +40285,8 @@ async def _exec_macro(nodes, ctx, mgr, sc: "_Script",
             m = _macro_active_match(ctx, mgr)
             ran = False
             for cond, block, num in branches:
-                csrc = _macro_subst(cond, sc.mac_args, loop_idx, sc.lets)
+                csrc = _strip_dollar(_macro_subst(cond, sc.mac_args,
+                                                  loop_idx, sc.lets))
                 # A condition that can't be read stops the macro: running
                 # the other branch instead turned a typo into a game effect
                 # (a heal macro's `if true` killed the unit).
@@ -38832,22 +40312,24 @@ async def _exec_macro(nodes, ctx, mgr, sc: "_Script",
                     return ASSERT_STOP
         elif kind == "repeat":
             m = _macro_active_match(ctx, mgr)
-            csrc = _macro_subst(node[1], sc.mac_args, loop_idx, sc.lets)
+            csrc = _strip_dollar(_macro_subst(node[1], sc.mac_args,
+                                              loop_idx, sc.lets))
+            # A count that can't be read stops the macro, as an `if`
+            # condition or a `let` does (pass 57: it skipped the block and
+            # ran the lines after it, which counted on the loop).
             if m is None:
-                continue
+                raise _MacroError(f"no active match to read the `repeat` "
+                                  f"count `{csrc[:50]}`", sc.where(node[3]))
             try:
                 count = int(_macro_eval_readonly(csrc, m, sc.label))
             except (FormulaError, ValueError, TypeError) as ex:
-                await refuse(ctx, Refusal(f"bad `repeat` count "
-                                          f"`{csrc[:50]}`: {ex}",
-                                          (sc.where(node[3]),)))
-                continue
+                raise _MacroError(f"bad `repeat` count `{csrc[:50]}`: {ex} "
+                                  f"(the macro stops here)", sc.where(node[3]))
             if count < 0:
                 # A negative count used to run the block zero times silently.
-                await refuse(ctx, Refusal(f"`repeat` count `{csrc[:50]}` "
-                                          f"is {count}; it can't be "
-                                          f"negative.", (sc.where(node[3]),)))
-                continue
+                raise _MacroError(f"`repeat` count `{csrc[:50]}` is {count}; "
+                                  f"it can't be negative (the macro stops "
+                                  f"here)", sc.where(node[3]))
             cap = int(m.rules.get("macro_repeat_limit", 1000))
             if count > cap:
                 await ctx.send(f"⚠️ {sc.where(node[3])}: repeat {count} "
@@ -39026,7 +40508,7 @@ async def _macro_step(ctx: ReplyContext, args: List[str], mgr: MatchManager,
     sc = _Script(f"macro `{name}`", mac_args, budget, _count_cmds(nodes) > 1,
                  st.get("lets"))
     try:
-        result = await _run_script(ctx, mgr, step_nodes, sc, depth)
+        result = await _run_script(ctx, mgr, step_nodes, sc)
     finally:
         _GATE_LINES.reset(gate_token)
         mgr._macro_depth = depth
@@ -39047,13 +40529,23 @@ async def _macro_step(ctx: ReplyContext, args: List[str], mgr: MatchManager,
     return None
 
 
+# Set while a macro or a `!run` file executes (_run_script).
+_IN_SCRIPT: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_in_script", default=False)
+
+
 async def _run_script(ctx: ReplyContext, mgr: MatchManager, nodes: List[Any],
-                      sc: "_Script", depth: int) -> Any:
+                      sc: "_Script") -> Any:
     """Run a script's nodes (a macro run or step, a `!run` file) and report
     how it ended: `stop [text]` prints its text, `fail [text]` refuses
     naming its line (#355), a structural error refuses once from the
-    outermost run (the inner ones re-raise). Returns ASSERT_STOP when a
+    outermost script (the inner ones re-raise). Returns ASSERT_STOP when a
     failed `!assert` stopped it, "stop" / "fail" for those directives."""
+    # Whether another script runs this one: a `!batch` or `!foreach` line
+    # is no script, and reading the nesting depth as one let the error out
+    # of the batch as a crash.
+    inner = _IN_SCRIPT.get()
+    token = _IN_SCRIPT.set(True)
     try:
         return await _exec_macro(nodes, ctx, mgr, sc)
     except _MacroStop as st:
@@ -39065,11 +40557,13 @@ async def _run_script(ctx: ReplyContext, mgr: MatchManager, nodes: List[Any],
                                   (sc.where(fl.line),)))
         return "fail"
     except _MacroError as ex:
-        if depth > 0:
-            raise   # the outermost run reports it, once, and stops
+        if inner:
+            raise   # the outermost script reports it, once, and stops
         where = ex.line if isinstance(ex.line, str) else sc.label
         await refuse(ctx, Refusal(str(ex), (where,)))
         return "fail"
+    finally:
+        _IN_SCRIPT.reset(token)
 
 
 for _subs, _usage in (
@@ -39273,7 +40767,7 @@ async def macro_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         sc = _Script(f"macro `{name}`", mac_args, budget,
                      _count_cmds(nodes) > 1)
         try:
-            if await _run_script(ctx, mgr, nodes, sc, depth) == ASSERT_STOP:
+            if await _run_script(ctx, mgr, nodes, sc) == ASSERT_STOP:
                 return await _stop_after_assert(ctx, f"macro `{name}`", 0)
         finally:
             _GATE_LINES.reset(gate_token)
@@ -39456,7 +40950,7 @@ def shape_cells_text(m: Match, text: str, mp: "Map") -> List[Tuple[int, int]]:
                        f"{', '.join(SHAPE_OPTIONS)}).")
     _desc, cells = _shape_cells(_FormulaQueryCtx(), m, toks, skv, mp,
                                 shorthand=("cell", "rect"))
-    return cells
+    return sorted(cells, key=lambda c: (c[1], c[0]))
 
 
 def select_ids(m: Match, name: str, dead: bool = False) -> List[str]:
@@ -39479,10 +40973,18 @@ _SELECTOR_LISTING_WORDS = ("show:", "sort:", "sum:", "avg:", "min:", "max:")
 
 def selector_text(words: List[str]) -> str:
     """Selector words as stored: a word holding spaces quoted, so the
-    stored text splits back into the same words."""
-    return " ".join(shlex.quote(w) if (not w or any(c.isspace() for c in w)
-                                       or any(c in w for c in "\"'"))
-                    else w for w in words)
+    stored text splits back into the same words (selector_split). A
+    `where:` word keeps its formula in double quotes, as it is typed
+    (`where:"entity[self].hp > 1"`), where the formula holds none."""
+    def one(w: str) -> str:
+        if w and not any(c.isspace() for c in w) \
+                and not any(c in w for c in "\"'"):
+            return w
+        mo = re.match(r"(!?where:)(.*)$", w, re.DOTALL)
+        if mo and '"' not in mo.group(2) and "\\" not in mo.group(2):
+            return mo.group(1) + '"' + mo.group(2) + '"'
+        return shlex.quote(w)
+    return " ".join(one(w) for w in words)
 
 
 def check_selector_text(name: str, words: List[str],
@@ -40104,7 +41606,7 @@ async def watch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         "target) — a directed event. Any other `key=value` pairs form the "
         "event PAYLOAD, readable inside a handler with event_get(key[, "
         "default]) / event_has(key); the handler also sees `event_name`. "
-        "Subscribe a handler with `!ent passive add <eid> event:<name> "
+        "Subscribe a handler with `!passive add <eid> <pid> event:<name> "
         "\"<formula>\"` (or !gpassive / !team passive). The same event fires "
         "from formulas via emit(name, payload, target). Decouples cause from "
         "effect — the GM's extensible hook surface. Zones answer events too "
@@ -40144,9 +41646,9 @@ async def emit_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                     pov is not None and not m.zone_visible_to(v, pov)):
                 return await refuse(ctx, f"❌ zone `{v}`: not found.")
         else:
-            payload[k] = _parse_scalar(v)
+            payload[k] = _parse_scalar(v, k)
     log = m.emit_event(name, payload or None, target, zone=zone)
-    fired = len([x for x in log if x])
+    fired = m.event_handlers_run
     at = f" at `{target}`" if target else ""
     tail = ("\n" + "\n".join(x for x in log if x)) if any(log) else ""
     return await ctx.send(
@@ -40188,7 +41690,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "set":
         if await return_help_if_not_enough_args(ctx, args, 4, "team", "set"):
             return
-        team, path, value = args[1], args[2], _parse_scalar(args[3])
+        team, path, value = args[1], args[2], _parse_scalar(args[3], args[2])
         m.team_set(team, path, value)
         value = m.team_get(team, path, value)
         return await ctx.send(f"team `{team}`.{path} = {value!r}")
@@ -40232,7 +41734,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if not d:
                 return await ctx.send(f"team `{args[1]}` has no data.")
             return await ctx.send(
-                f"**team `{args[1]}`**\n```"
+                f"**team `{args[1]}`**\n```json\n"
                 f"{json.dumps(_hide_formula_fields(d), indent=2, sort_keys=True)}\n```")
         teams = [t for t in sorted(m.team_data)
                  if _team_data_readable(ctx, m, t)]
@@ -40633,6 +42135,14 @@ async def assert_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             raise NotFound(f"Entity '{self_id}' not found.")
         args = args[2:]
     src = normalize_body_source(args[0])
+    if len(args) > 1 and " " not in src and (
+            args[1] in _FORMULA_GLUE or args[0] in ("not", "-")
+            or args[1][:1] in ("+", "*", "/", "%", "=")):
+        # Only the first word would be checked, the rest read as the
+        # message: `!assert entity[a].hp == 7` passed at any hp above 0.
+        return await refuse(ctx,
+            f"❌ A formula with spaces goes in quotes: `!assert \"<formula>\" "
+            f"[message]`. Here only `{args[0]}` would be checked.")
     note = " ".join(args[1:])
     suffix = f" — {note}" if note else ""
     from formula import validate_arg_safe
@@ -40651,6 +42161,11 @@ async def assert_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         raise AssertionStop(
             f"Assertion failed: `{src}` is {val!r}{detail}{suffix}")
     return await ctx.send(f"✅ Assertion passed: `{src}`{suffix}")
+
+
+# Words that go on with a formula left unquoted.
+_FORMULA_GLUE = frozenset({"==", "!=", "<", "<=", ">", ">=", "and", "or",
+                           "not", "in", "if", "else", "-", "//"})
 
 
 def _assert_detail(m: Match, src: str, self_id: Optional[str]) -> str:
@@ -40716,6 +42231,17 @@ def _assert_detail(m: Match, src: str, self_id: Optional[str]) -> str:
 # and rolls back on failure.
 
 
+def _seat_not_kept(m: Match, rid: str, did: str) -> str:
+    """The reply's first line when a mount / switch ended with the rider out
+    of the seat it asked for: its mount hooks killed, moved or reseated it."""
+    e = m.entities.get(rid)
+    if e is None:
+        return f"`{rid}` {did}, and was then removed by a triggered effect."
+    where = (f"it rides `{e.mounted_on}` in slot `{e.mount_slot}`"
+             if e.is_mounted else f"it stands at ({e.x},{e.y})")
+    return f"`{rid}` {did}; after the triggered effects {where}."
+
+
 @registry.command(
     "mount",
     usage=(
@@ -40734,13 +42260,16 @@ def _assert_detail(m: Match, src: str, self_id: Optional[str]) -> str:
         "absent = hidden inside), `controls_movement` (true = an occupant "
         "drives the whole rig), `actions` (a slot-scoped action bundle), "
         "and for the vehicle's death `death_effect` (a program run on the "
-        "slot's riders, see mount_death_effect_var) and `on_vehicle_death` "
-        "(eject / kill / keep, see mount_on_vehicle_death). "
+        "slot's riders, see mount_death_effect_var), `on_vehicle_death` "
+        "(eject / kill / keep, see mount_on_vehicle_death) and `on_wreck` "
+        "(seated / free: how a kept rider sits on the wreck, see "
+        "mount_on_wreck). "
         "Define slots with `!ent set_var <vehicle> slots.<name>.<field> "
         "<value>`. `<rider> <vehicle> <slot>` boards (validated: capacity + "
         "condition + no cycle). A driver's own move steers the vehicle; a "
         "plain passenger can't self-move (it's carried — dismount first). "
-        "`dismount <rider> [x y]` disembarks; `switch <rider> <slot>` changes "
+        "`dismount <rider> [x y]` disembarks (off a wreck too); `switch "
+        "<rider> <slot>` changes "
         "slot. `list`/`info` inspect (player-available). Riders are carried "
         "on every vehicle move and don't block the ground."
     ),
@@ -40768,6 +42297,17 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 parts.append(f"{name}: {', '.join(occ) or '(empty)'}")
             lines.append(f"- `{v.id}`{_on_map(m, m.map_of(v))}: "
                          + "; ".join(parts))
+        # The wrecks riders still sit on (mount_on_wreck seated).
+        for mp, cx, cy, cid, corpse in m.every_corpse():
+            seated: Dict[str, List[str]] = {}
+            for r in m.vehicle_riders(cid):
+                if r.is_aboard and not _pov_hides(m, pov, r.id):
+                    seated.setdefault(str(r.mount_slot), []).append(
+                        f"`{r.id}`")
+            if seated and m.corpse_visible_to(cid, corpse, cx, cy, pov, mp):
+                lines.append(f"- `{cid}` (a wreck){_on_map(m, mp)}: "
+                             + "; ".join(f"{n}: {', '.join(ids)}"
+                                         for n, ids in seated.items()))
         if not lines:
             return await ctx.send("No vehicles in this match.")
         return await ctx.send("**Vehicles:**\n" + "\n".join(lines))
@@ -40808,8 +42348,8 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             name = args[2]
             sd = m.slot_def(vid, name)
             if sd is None:
-                return await ctx.send(
-                    f"`{vid}` has no slot `{name}`. Slots: "
+                return await refuse(
+                    ctx, f"❌ `{vid}` has no slot `{name}`. Slots: "
                     + (", ".join(f"`{s}`" for s in slots) or "(none)"))
             occ = m.slot_occupants(vid, name)
             return await ctx.send(
@@ -40825,9 +42365,18 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # with no slots and no riders, as if unmounted).
         unit = m.entities[vid]
         rides = ""
-        if unit.mounted_on:
-            on = ("an unseen unit" if _pov_hides(m, pov, unit.mounted_on)
-                  else f"`{unit.mounted_on}`")
+        wreck = m.wreck_of(unit)
+        if unit.is_aboard:
+            if wreck is not None:
+                hid = not m.corpse_visible_to(
+                    unit.mounted_on, wreck[2], wreck[0], wreck[1], pov,
+                    wreck[3])
+                on = ("an unseen wreck" if hid
+                      else f"the wreck of `{unit.mounted_on}`")
+            else:
+                on = ("an unseen unit"
+                      if _pov_hides(m, pov, unit.mounted_on)
+                      else f"`{unit.mounted_on}`")
             rides = f"; rides {on} in slot `{unit.mount_slot}`"
         return await ctx.send(
             f"`{vid}` slots: " + (", ".join(f"`{s}`" for s in slots) or "(none)")
@@ -40851,8 +42400,14 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         except (VTTError, NotFound) as ex:
             return await refuse(ctx, f"❌ {ex}")
         r_e = m.entities.get(rid)
-        msg = (f"`{rid}` dismounted to ({r_e.x},{r_e.y})." if r_e is not None
-               else f"`{rid}` dismounted, and was then removed by a triggered effect.")
+        if r_e is None:
+            msg = (f"`{rid}` dismounted, and was then removed by a triggered "
+                   f"effect.")
+        elif r_e.is_mounted:
+            msg = (f"`{rid}` dismounted; a triggered effect seated it on "
+                   f"`{r_e.mounted_on}` in slot `{r_e.mount_slot}`.")
+        else:
+            msg = f"`{rid}` dismounted to ({r_e.x},{r_e.y})."
         if log:
             msg += "\n" + "\n".join(l for l in log if l)
         return await ctx.send(msg)
@@ -40861,11 +42416,14 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 3, "mount", "switch"):
             return
         rid = _resolve_eid(m, args[1])
+        vid = m.entities[rid].mounted_on if rid in m.entities else None
         try:
             log = m.switch_slot(rid, args[2])
         except (VTTError, NotFound) as ex:
             return await refuse(ctx, f"❌ {ex}")
-        msg = f"`{rid}` switched to slot `{args[2]}`."
+        msg = (f"`{rid}` switched to slot `{args[2]}`."
+               if m.sits_in(rid, vid, args[2])
+               else _seat_not_kept(m, rid, "left its slot"))
         if log:
             msg += "\n" + "\n".join(l for l in log if l)
         return await ctx.send(msg)
@@ -40894,7 +42452,9 @@ async def mount_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         log = m.mount_entity(rid, vid, slot)
     except (VTTError, NotFound) as ex:
         return await refuse(ctx, f"❌ {ex}")
-    msg = f"`{rid}` mounted `{vid}` in slot `{slot}`."
+    msg = (f"`{rid}` mounted `{vid}` in slot `{slot}`."
+           if m.sits_in(rid, vid, slot)
+           else _seat_not_kept(m, rid, "started to mount"))
     if log:
         msg += "\n" + "\n".join(l for l in log if l)
     return await ctx.send(msg)
@@ -41158,6 +42718,11 @@ def _packet_kwargs(ctx: ReplyContext, m: Match, tail: List[str],
             opts["message"] = val
             continue
         key = key.lower()
+        if key in ("fragments", "origin", "radius") and eq \
+                and "quiet" in allowed:
+            raise VTTError(f"`{key}=` goes with `spread` (the amount divided "
+                           f"over the body's parts): `!ent damage <id> "
+                           f"<amount> spread {t}`.")
         if not eq or key not in allowed:
             raise VTTError(f"Unexpected `{t}`: options are "
                            + ", ".join(f"`{k}=`" if k != "quiet" else
@@ -41285,7 +42850,8 @@ async def _ent_spread(ctx: ReplyContext, m: Match, mgr: Any, eid: str,
         raise VTTError("`origin=<x>,<y>` and `radius=<r>` go together: "
                        "only parts within the radius of the point share it.")
     if "origin" in extra:
-        xy = extra["origin"].split(",")
+        xy = list(cell_of_word(extra["origin"])
+                  or extra["origin"].split(","))
         if len(xy) != 2:
             raise VTTError("`origin=` is a cell: `origin=<x>,<y>`.")
         kw["origin_x"] = int(_amount_arg(xy[0], "origin x"))
@@ -41632,7 +43198,7 @@ async def _packet_root(ctx: ReplyContext, args: List[str],
 
 @registry.command(
     "damage",
-    usage="!damage [step ... | explain ... | last ...]",
+    usage="!damage <step|explain|last> ...",
     desc=(
         "The damage pipeline (#25): a packet of components {amount, pool, "
         "tags} runs through the match's ordered damage steps, every "
@@ -41648,7 +43214,7 @@ async def damage_cmd(ctx: ReplyContext, args: List[str],
 
 @registry.command(
     "healing",
-    usage="!healing [step ... | explain ... | last ...]",
+    usage="!healing <step|explain|last> ...",
     desc=(
         "The healing pipeline (#25), the damage pipeline's twin: giver "
         "steps, then receiver steps, then each pool raised once (`heal`, "
@@ -41908,7 +43474,7 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
                 )
     await ctx.send("\n".join(lines + hidden_rows + notes))
     offer = getattr(ctx, "offer_actions", None)
-    if callable(offer) and not disguised:
+    if callable(offer) and not disguised and _may_offer():
         # #633: a button per usable action that takes no target.
         from action import usable_actions
         usable = set(usable_actions(m, actor_id))
@@ -41994,8 +43560,12 @@ def _action_forbid_note(m: Match, actor_id: str, act: Any,
     # The actor tag filters (#356) and own-turn actions (#308), judged on
     # the unit `!action` runs a seat action as (L75: mount_action_actor
     # `vehicle` read the vehicle's tags there and the rider's here).
-    from action import actor_tag_lines, own_turn_refusal
+    from action import actor_tag_lines, destroyed_actor, own_turn_refusal
     eff = _action_eval_actor(m, actor_id, act, vehicle)[0]
+    dead = destroyed_actor(m, act, eff)
+    if dead is not None:
+        out.append("destroyed" if dead == actor_id
+                   else f"`{dead}` is destroyed")
     if actor_tag_lines(act, eff, m):
         out.append(f"`{eff}`'s tags don't fit")
     if own_turn_refusal(m, act, eff) is not None:
@@ -42298,7 +43868,7 @@ def _check_imported_libraries(sname: str, d: Dict[str, Any]) -> None:
     allow it). Raises VTTError naming the entry; changes nothing."""
     import damage as _damage
     from prefab import (_check_tile_template, _check_formula_function,
-                        _check_status_definition, _check_grant_condition)
+                        _check_status_definition, _check_zone_definition)
     own = f"System `{sname}`"
 
     def lib(kind: str) -> Dict[str, Any]:
@@ -42324,9 +43894,8 @@ def _check_imported_libraries(sname: str, d: Dict[str, Any]) -> None:
         if not isinstance(entry, dict):
             raise VTTError(f"{own}: zone definition `{zname}` isn't an "
                            f"object.")
-        check_zone_def_name(zname)
-        _check_grant_condition(entry, f"{own}: zone definition `{zname}`")
-        lib("zone_definitions")[zname] = normalize_zone_def(entry)
+        lib("zone_definitions")[zname] = _check_zone_definition(
+            entry, zname, own)
     # A macro, alias or table is its text, or a {body, description}
     # record (#273).
     def entry_text(kind: str, what: str, name: str, v: Any) -> str:
@@ -42368,8 +43937,8 @@ def _check_imported_libraries(sname: str, d: Dict[str, Any]) -> None:
     sels = lib("selectors")
     for sname, body in sels.items():
         try:
-            words = split_command_line(entry_text("selectors", "selector",
-                                                  sname, body))
+            words = selector_split(entry_text("selectors", "selector",
+                                              sname, body))
             check_selector_text(sname, words, sels)
         except (VTTError, ValueError) as ex:
             raise VTTError(f"{own}: selector `{sname}`: {ex}")
@@ -42780,7 +44349,7 @@ async def _action_info(
         ]
         for i, act in enumerate(matches, start=1):
             lines.append(f"  {i}. `{act.full_path}`")
-        return await ctx.send("\n".join(lines))
+        return await refuse(ctx, "❌ " + "\n".join(lines))
     act = matches[0]
     container = act.container_path or "(entity root)"
     desc = act.description or "(no description)"
@@ -43055,7 +44624,7 @@ async def _run_action_dispatch_impl(
                 f"Re-issue as: "
                 f"`!action {actor_id} <full_path>`"
             )
-            return await ctx.send("\n".join(lines))
+            return await refuse(ctx, "❌ " + "\n".join(lines))
         action = matches[0]
     # Pull out any pre-supplied mid-body choice answers FIRST. `answer=`
     # tokens feed choose()/choose_number() in order (a repeatable token,
@@ -43210,7 +44779,8 @@ async def _run_action_dispatch_impl(
         areq = APPROVED_REQUEST.get()
         approved = areq is not None and _RUN_DEPTH.get() == areq["depth"]
         if reason == "needs_choice" and nc is not None \
-                and callable(offer) and (_RUN_DEPTH.get() <= 1 or approved):
+                and callable(offer) and _may_offer() \
+                and (_RUN_DEPTH.get() <= 1 or approved):
             # #633: a menu of the options; a pick runs the command again
             # with the answer added, as a typed command. The menu comes
             # alone (L146: a ❌ refusal above every menu told the user to
@@ -43253,6 +44823,30 @@ def _clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[:n - 1].rstrip() + "…"
 
 
+def _hide_rule_fields(name: str, value: Any) -> Any:
+    """Gamerule `name`'s value with the formulas inside it hidden as
+    `_hide_formula_fields` hides a stored dict's: read under the rule's
+    name (line_kinds' `when:` entries), a stack group's `pick` expression,
+    and the look rules, which hold JSON text."""
+    if not FORMULA_TEXT_HIDDEN.get():
+        return value
+    if name in DEFAULT_VAR_RULES and isinstance(value, dict):
+        return _hide_default_vars(value)
+    if name == "modifier_stack_groups" and isinstance(value, dict):
+        return {k: ({**g, "pick": formula_text(g["pick"])}
+                    if isinstance(g, dict) and isinstance(g.get("pick"), str)
+                    and g["pick"] not in ("highest", "lowest") else g)
+                for k, g in value.items()}
+    if name.endswith("_sprite_effects") and isinstance(value, str):
+        try:
+            raw = json.loads(value)
+        except ValueError:
+            return value
+        shown = _hide_formula_fields(raw)
+        return value if shown == raw else json.dumps(shown)
+    return _hide_formula_fields({name: value})[name]
+
+
 def _rule_value_text(ctx: ReplyContext, mgr: MatchManager, name: str,
                      value: Any, width: int = 80) -> str:
     """A rule's value as replies print it: `(hidden)` for a secret rule
@@ -43268,7 +44862,7 @@ def _rule_value_text(ctx: ReplyContext, mgr: MatchManager, name: str,
         m = mgr.matches.get(mid) if mid is not None else None
         if m is None or not _acts_as_host(ctx, m):
             return "(hidden)"
-    return _clip(repr(_hide_formula_fields(value)), width)
+    return _clip(repr(_hide_rule_fields(name, value)), width)
 
 
 def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str) -> str:
@@ -43626,14 +45220,25 @@ def _fi_rewrite_library(ctx: ReplyContext, mgr: MatchManager, kind: str,
                         plan_fn: Any = None,
                         libs: Tuple[str, ...] = ("templates", "prefabs"),
                         rows: Optional[List[str]] = None,
-                        left: Optional[List[Any]] = None
+                        left: Optional[List[Any]] = None,
+                        data: Any = None
                         ) -> Tuple[List[str], List[str]]:
     """The server templates and prefabs naming `kind` `old`: rewritten
     (with `write`, those the caller may edit; the old version goes to the
     trash) or listed. Returns (rewritten lines, listed lines); `rows`
-    collects each changed line, before and after (a replace's preview)."""
+    collects each changed line, before and after (a replace's preview).
+    `data` (with `write`): the entries' saved data follows too. Its
+    `prepare(works)` sees every entry's working copy, formulas rewritten,
+    before one is stored, and gives the order to store them in;
+    `move(lib, name, work)` moves one entry's data and returns how many
+    places it changed."""
     done: List[str] = []
     listed: List[str] = []
+    if write and getattr(ctx, "is_replay", False):
+        # A journal's entries put the templates in the state each command
+        # met; the libraries of the server replaying it stay as they are.
+        return done, listed
+    todo: List[Tuple[str, str, Any, Any, int]] = []
     plan_fn = plan_fn or (lambda slots: formula_index.plan_rename(
         slots, kind, old, new))
     for lib, store in (("templates", mgr.templates), ("prefabs",
@@ -43652,6 +45257,9 @@ def _fi_rewrite_library(ctx: ReplyContext, mgr: MatchManager, kind: str,
             if left is not None:
                 left += plan.left
             if not plan.rewrites:
+                if data is not None and write \
+                        and _template_saver_ok(ctx, entry, lib):
+                    todo.append((lib, name, entry, work, 0))
                 continue
             noun = "template" if lib == "templates" else "prefab"
             may = _template_saver_ok(ctx, entry, lib)
@@ -43663,17 +45271,30 @@ def _fi_rewrite_library(ctx: ReplyContext, mgr: MatchManager, kind: str,
                               f"{len(plan.rewrites)} formula(s){why}")
                 continue
             formula_index.apply_plan(plan)
+            todo.append((lib, name, entry, work, len(plan.rewrites)))
+    if data is not None and todo:
+        todo = data.prepare(todo)
+    for lib, name, entry, work, n in todo:
+        noun = "template" if lib == "templates" else "prefab"
+        try:
+            k = data.move(lib, name, work) if data is not None else 0
+            if not n and not k:
+                continue
             saver = (entry.get("saved_by"), entry.get("saved_by_name"))
             if lib == "templates":
                 _store_template(ctx, mgr, name, work, saver=saver,
                                 check_saver=False)
-                _template_changed(mgr, name, "edited")
             else:
                 _store_prefab(ctx, mgr, name, work, saver=saver,
                               check_saver=False)
-                _prefab_changed(mgr, name, "edited")
-            done.append(f"- {noun} `{name}`: {len(plan.rewrites)} "
-                        f"formula(s)")
+        except VTTError as ex:
+            # The match's own rename is done: one entry that can't be
+            # stored is named, and the others go on.
+            listed.append(f"- {noun} `{name}`: left as it was ({ex})")
+            continue
+        bits = ([f"{n} formula(s)"] if n else []) + (
+            [f"{k} {data.word}"] if k else [])
+        done.append(f"- {noun} `{name}`: " + ", ".join(bits))
     return done, listed
 
 
@@ -43870,24 +45491,69 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
     # (#151): a bare word of that spelling may be a unit or anything.
     plan = formula_index.plan_rename(slots, kind, old, new, funcs,
                                      whole_word=kind != "selector")
-    log = formula_index.apply_plan(plan)
-    if system is not None and any(
-            rw.slot.where.startswith(("rule `", "default passive `"))
-            for rw in plan.rewrites):
-        mgr.refresh_match_rules(system.name)
-    if rename_defaults and plan.defaults:
-        for fname, p in plan.defaults:
-            if system is not None:
-                lib = mgr.system_library(system, "formula_functions")
-                if isinstance(lib.get(fname), dict):
-                    lib[fname].setdefault("defaults", {})[p] = new
-                    mgr.system_library_write(system, "formula_functions",
-                                             lib)
-            elif fname in m.formula_functions:
-                m.formula_functions[fname].defaults[p] = new
+    # The server templates first: a unit's copy of a partial rewritten
+    # after it reads as back to the norm (the journal replays the
+    # templates' entries before the command, so a replay agrees).
     tpl_left: List[Any] = []
+    with_library = _fi_templates_opt(args)
     tpl_done, tpl_listed = _fi_rewrite_library(
-        ctx, mgr, kind, old, new, _fi_templates_opt(args), left=tpl_left)
+        ctx, mgr, kind, old, new, with_library, left=tpl_left,
+        data=_SavedNamesMove(kind, old, new))
+    if with_library and kind == "status" and m is not None \
+            and system is None:
+        # A unit's copy of a partial whose data moved with it is back to
+        # the norm (the unit was renamed before the partial).
+        for e in m.entities.values():
+            for path in Match._rename_status_refs(jcopy(e.vars), new,
+                                                  "\0", ""):
+                m.track_template_change(e, path, deleted=False)
+    log = formula_index.apply_plan(plan)
+    if system is not None and plan.rewrites:
+        # A rule rewritten (a formula rule, a default passive or var, a
+        # line kind) reaches the live matches.
+        mgr.refresh_match_rules(system.name)
+
+    def func_default(sy: Any, fname: str, p: str) -> None:
+        lib = mgr.system_library(sy, "formula_functions")
+        if isinstance(lib.get(fname), dict):
+            lib[fname].setdefault("defaults", {})[p] = new
+            mgr.system_library_write(sy, "formula_functions", lib)
+    heirs: List[Any] = []
+    if system is not None and kind in _FI_LIBRARIES:
+        # The systems inheriting the entry: what they add names it too
+        # (what they inherit is rewritten above). One still holding an
+        # entry `old` of its own keeps its formulas (follow_library_rename).
+        for sn in mgr.system_descendants(system.name):
+            x = mgr.systems.get(sn)
+            if x is None or old in mgr.system_library(
+                    x, _FI_LIBRARIES[kind]):
+                continue
+            heirs.append(x)
+    if system is not None and rename_defaults:
+        for fname, p in plan.defaults:
+            func_default(system, fname, p)
+    for x in heirs:
+        sub = formula_index.plan_rename(
+            _fi_prefixed(f"system `{x.name}` ",
+                         formula_index.system_slots(mgr, x)),
+            kind, old, new, _fi_funcs(None, mgr.system_library(
+                x, "formula_functions")), whole_word=kind != "selector")
+        log += formula_index.apply_plan(sub)
+        if sub.rewrites:
+            mgr.refresh_match_rules(x.name)
+        if rename_defaults:
+            for fname, p in sub.defaults:
+                func_default(x, fname, p)
+        told = {(h.where, h.line) for h in plan.left}
+        plan.rewrites.extend(sub.rewrites)
+        plan.left.extend(h for h in sub.left if (re.sub(
+            r"^system `[^`]*` ", "", h.where), h.line) not in told)
+        plan.defaults.extend(d for d in sub.defaults
+                             if d not in plan.defaults)
+    if system is None and rename_defaults and plan.defaults:
+        for fname, p in plan.defaults:
+            if fname in m.formula_functions:
+                m.formula_functions[fname].defaults[p] = new
     plan.left.extend(h for h in tpl_left if h.certain)
     data: List[str] = []
     if m is not None and system is None and kind not in ("function",):
@@ -43896,8 +45562,9 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
     tail = ""
     if system is not None:
         users = []
+        on = {system.name} | {x.name for x in heirs}
         for mid, mm in sorted(mgr.matches.items()):
-            if mm.system_name != system.name:
+            if mm.system_name not in on:
                 continue
             hits, _u = _fi_uses(ctx, mgr, mm, kind, old)
             if any(h.certain for h in hits):
@@ -43909,9 +45576,266 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
         if limit_m is not None else 50
     text = _fi_rename_report(what, old, new, plan, limit, tpl_done,
                              tpl_listed, data, tail)
+    held = _library_data_naming(ctx, mgr, kind, old)
+    if held:
+        log.append(f"⚠️ Server templates / prefabs whose saved data names "
+                   f"`{old}`, left as saved (what they make brings the old "
+                   f"name; "
+                   + ("saved by someone else, or already holding the new "
+                      "name beside it" if with_library else
+                      "`templates=yes` moves it in those you may edit")
+                   + "):")
+        log += _fi_capped([f"- {h}" for h in held], limit)
     if log:
         text = "\n".join([text] + log) if text else "\n".join(log)
     return text
+
+
+# What a saved template's or prefab's data names a thing with, per kind of
+# rename: (keys whose dict is keyed by the name, keys holding comma lists
+# of names, keys holding the name itself, the prefab library that would
+# carry its own definition of it).
+_DATA_NAME_KEYS = {
+    "status": (("status", "status_resist", "grants"),
+               ("status_immune", "__status_immune", "__status_redirect",
+                "removes", "blocked_by", "suspended_by"), (),
+               "status_definitions"),
+    "zone_def": ((), (), ("def", "definition", "expires_into"),
+                 "zone_definitions"),
+    "tile_template": ((), (), ("_template", "expires_into"),
+                      "tile_templates"),
+}
+
+
+def _saved_areas(entry: Any) -> Iterator[Dict[str, Any]]:
+    """A prefab, or an entity template, and every carried map's record
+    inside it (#509), nested ones included."""
+    if not isinstance(entry, dict):
+        return
+    yield entry
+    for rec in entry.get("maps") or []:
+        yield from _saved_areas(rec)
+
+
+def _saved_bodies(entry: Any) -> Iterator[Dict[str, Any]]:
+    """Every unit dict an entity template or a prefab holds: the unit and
+    its parts, a prefab's units and corpses (their parts too), and those
+    on the maps its units carry."""
+    for area in _saved_areas(entry):
+        tops = [u for u in area.get("units") or [] if isinstance(u, dict)]
+        if area is entry and "vars" in entry and entry.get("kind") not in (
+                "partial", "prefab"):
+            tops.append(entry)
+        for c in area.get("corpses") or []:
+            rec = c[3] if isinstance(c, list) and len(c) > 3 else None
+            if isinstance(rec, dict):
+                tops += [b for b in [rec.get("entity")]
+                         + list(rec.get("parts") or [])
+                         if isinstance(b, dict)]
+        for top in tops:
+            yield top
+            parts = top.get("parts")
+            for p in (parts.values() if isinstance(parts, dict)
+                      else parts if isinstance(parts, list) else []):
+                if isinstance(p, dict):
+                    yield p
+
+
+class _SavedNamesMove:
+    """`templates=yes` on a rename of a status, zone definition or tile
+    template: what a saved template's or prefab's data names it with
+    follows (user call), as in the match (Match.rename_status,
+    rename_zone_def, rename_tile_template), a definition the prefab
+    carries under the name included."""
+
+    word = "name(s) in the saved data"
+
+    def __init__(self, kind: str, old: str, new: str) -> None:
+        self.kind, self.old, self.new = kind, old, new
+
+    def prepare(self, todo: List[Any]) -> List[Any]:
+        return todo
+
+    def _keyed(self, d: Any) -> bool:
+        """The key `old` of dict `d` renamed in place (its order kept)."""
+        if not isinstance(d, dict) or self.old not in d or self.new in d:
+            return False
+        items = [(self.new if k == self.old else k, v) for k, v in d.items()]
+        d.clear()
+        d.update(items)
+        return True
+
+    def _removed(self, node: Any) -> int:
+        """A partial reference's `__removed` paths naming the status under
+        `grants` / `status_resist`."""
+        n = 0
+        if not isinstance(node, dict):
+            return n
+        gone = node.get(TEMPLATE_REMOVED)
+        if isinstance(gone, list):
+            out = []
+            for p in gone:
+                segs = str(p).split(".")
+                for i in range(1, len(segs)):
+                    if segs[i] == self.old and segs[i - 1] in (
+                            "grants",) + Match._STATUS_KEYED_VARS:
+                        segs[i] = self.new
+                out.append(".".join(segs))
+            if out != gone:
+                node[TEMPLATE_REMOVED] = out
+                n += 1
+        return n + sum(self._removed(v) for v in node.values())
+
+    def move(self, lib: str, name: str, work: Dict[str, Any]) -> int:
+        old, new, kind = self.old, self.new, self.kind
+        if kind not in _DATA_NAME_KEYS:
+            return 0
+        n = 0
+        if kind == "status" and work.get("kind") == "partial":
+            n += len(Match._rename_status_refs(work.get("data"), old, new,
+                                               ""))
+            n += self._removed(work.get("data"))
+        for body in _saved_bodies(work):
+            st = body.get("status")
+            insts = [i for i in st.values() if isinstance(i, dict)] \
+                if isinstance(st, dict) else []
+            if kind == "status":
+                n += self._keyed(st)
+                n += sum(Match._rename_status_fields(i, old, new)
+                         for i in insts)
+                n += len(Match._rename_status_refs(body.get("vars"), old,
+                                                   new, ""))
+                n += self._removed(body.get("vars"))
+            elif kind == "zone_def":
+                n += sum(Match._rename_aura_def(i, old, new) for i in insts)
+        for area in _saved_areas(work):
+            zones = area.get("zones")
+            for z in zones.values() if isinstance(zones, dict) else []:
+                if not isinstance(z, dict):
+                    continue
+                if kind == "status":
+                    n += Match._rename_grant(z, old, new)
+                elif kind == "zone_def":
+                    if z.get("def") == old:
+                        z["def"] = new
+                        n += 1
+                    n += Match._rename_expires_into(z.get("data"), old, new)
+            for t in area.get("tiles") or []:
+                d = t[2] if isinstance(t, list) and len(t) > 2 else None
+                if not isinstance(d, dict):
+                    continue
+                if kind == "status":
+                    n += Match._rename_grant(d, old, new)
+                elif kind == "tile_template":
+                    if d.get("_template") == old:
+                        d["_template"] = new
+                        n += 1
+                    n += Match._rename_expires_into(d, old, new)
+            if kind == "tile_template" and "role" in area \
+                    and isinstance(area.get("vars"), dict):
+                gvar = str((area.get("map_var_names") or {}).get(
+                    "map_ground_var")
+                    or RULES_REGISTRY["map_ground_var"]["default"])
+                if area["vars"].get(gvar) == old:
+                    area["vars"][gvar] = new
+                    n += 1
+        defs = work.get("definitions")
+        if not isinstance(defs, dict):
+            return n
+        n += self._keyed(defs.get(_DATA_NAME_KEYS[kind][3]))
+
+        def entries(library: str) -> List[Dict[str, Any]]:
+            d = defs.get(library)
+            return [x for x in d.values() if isinstance(x, dict)] \
+                if isinstance(d, dict) else []
+        if kind == "tile_template":
+            for name_, d in (defs.get("tile_templates") or {}).items():
+                if name_ == new and isinstance(d, dict) \
+                        and d.get("name") == old:
+                    d["name"] = new
+        for d in entries("status_definitions"):
+            if kind == "status":
+                n += Match._rename_status_def(d, old, new)
+            elif kind == "zone_def":
+                levels = d.get("levels")
+                n += sum(Match._rename_aura_def(r, old, new) for r in [d] + (
+                    list(levels.values()) if isinstance(levels, dict)
+                    else []))
+        for d in entries("zone_definitions"):
+            if kind == "status":
+                n += Match._rename_grant(d, old, new)
+            elif kind == "zone_def":
+                n += Match._rename_expires_into(d.get("data"), old, new)
+        for d in entries("tile_templates"):
+            if kind == "status":
+                n += Match._rename_grant(d, old, new)
+            elif kind == "tile_template":
+                n += Match._rename_expires_into(d.get("data"), old, new)
+        return n
+
+
+def _library_data_naming(ctx: ReplyContext, mgr: MatchManager, kind: str,
+                         name: str) -> List[str]:
+    """The templates and prefabs whose saved data (statuses, grants,
+    immunities, zones, tiles) names `name`, which a rename of it leaves
+    as saved. A prefab carrying its own definition of it is complete and
+    isn't listed."""
+    spec = _DATA_NAME_KEYS.get(kind)
+    if spec is None:
+        return []
+    keyed, listed, single, lib = spec
+
+    def names(node: Any) -> bool:
+        if isinstance(node, list):
+            return any(names(x) for x in node)
+        if not isinstance(node, dict):
+            return False
+        for k, v in node.items():
+            if k in keyed and isinstance(v, dict) and name in v:
+                return True
+            if k in listed and isinstance(v, (str, list)) and name in [
+                    str(t).strip()
+                    for t in (v if isinstance(v, list) else v.split(","))]:
+                return True
+            if k in single and v == name:
+                return True
+            if isinstance(v, (dict, list)) and names(v):
+                return True
+        return False
+    out = [f"template `{n}`" for n, tpl in sorted(mgr.templates.items())
+           if isinstance(tpl, dict) and not _template_hidden(ctx, mgr, tpl)
+           and names(tpl)]
+    out += [f"prefab `{n}`" for n, pf in sorted(mgr.prefabs.items())
+            if isinstance(pf, dict)
+            and name not in ((pf.get("definitions") or {}).get(lib) or {})
+            and names(pf)]
+    return out
+
+
+# The system library holding the entries of an index kind.
+_FI_LIBRARIES = {"function": "formula_functions",
+                 "status": "status_definitions",
+                 "zone_def": "zone_definitions",
+                 "tile_template": "tile_templates", "macro": "macros",
+                 "table": "tables", "selector": "selectors"}
+
+
+def _fi_heirs(mgr: MatchManager, s: Any, kind: str, name: str) -> List[Any]:
+    """The systems inheriting entry `name` of `s`'s library for `kind`,
+    nearest first: those between which and `s` nobody holds an entry of
+    that name of its own, or hides it."""
+    lib = _FI_LIBRARIES.get(kind)
+    out = []
+    for sn in mgr.system_descendants(s.name) if lib else ():
+        x = mgr.systems.get(sn)
+        if x is None:
+            continue
+        chain = mgr.system_chain(x)
+        below = chain[chain.index(s) + 1:] if s in chain else [x]
+        if not any(name in (getattr(y, lib, None) or {})
+                   or name in (y.removed.get(lib) or ()) for y in below):
+            out.append(x)
+    return out
 
 
 def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
@@ -43920,8 +45844,9 @@ def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
              system_matches: bool = True):
     """(hits, unfollowed) of stored formulas naming `name` as a `kind`
     (§7 of the formula index design): in match `m` (and its copies of
-    the libraries); with `system`, in that system's rules and libraries
-    and in every match on it; with `server_wide`, everywhere on the
+    the libraries); with `system`, in that system's rules and libraries,
+    in what the systems inheriting the entry add to them, and in every
+    match on any of these; with `server_wide`, everywhere on the
     server (every match, system, template and prefab). Hits inside the
     thing's own definition (labels, past a `match` / `system` prefix,
     starting with `own`) are left out: they go with it."""
@@ -43929,6 +45854,7 @@ def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
     funcs: Dict[str, Tuple[Tuple[str, ...], Dict[str, Any]]] = {}
     matches: List[Match] = []
     systems: List[Any] = []
+    heirs: List[Any] = []
     if server_wide:
         matches = [mm for _mid, mm in sorted(mgr.matches.items())]
         systems = [sy for _sn, sy in sorted(mgr.systems.items())]
@@ -43937,10 +45863,11 @@ def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
             matches.append(m)
         if system is not None:
             systems.append(system)
+            heirs = _fi_heirs(mgr, system, kind, name)
             if system_matches:
+                on = {system.name} | {x.name for x in heirs}
                 matches += [mm for _mid, mm in sorted(mgr.matches.items())
-                            if mm.system_name == system.name
-                            and mm is not m]
+                            if mm.system_name in on and mm is not m]
     many = len(matches) + len(systems) > 1
     for mm in matches:
         prefix = f"match `{mm.id}` " if many else ""
@@ -43952,6 +45879,17 @@ def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
         slots += _fi_prefixed(prefix, formula_index.system_slots(mgr, sy))
         for fname, (ps, dv) in _fi_funcs(None, mgr.system_library(
                 sy, "formula_functions")).items():
+            funcs.setdefault(fname, (ps, dv))
+    told = {(sl.where, str(sl.text)) for sl in slots} if heirs else set()
+    for x in heirs:
+        # What a child adds to its parent's formulas (it reads the
+        # parent's own through the chain).
+        mine_ = [sl for sl in formula_index.system_slots(mgr, x)
+                 if (sl.where, str(sl.text)) not in told]
+        told |= {(sl.where, str(sl.text)) for sl in mine_}
+        slots += _fi_prefixed(f"system `{x.name}` ", mine_)
+        for fname, (ps, dv) in _fi_funcs(None, mgr.system_library(
+                x, "formula_functions")).items():
             funcs.setdefault(fname, (ps, dv))
     if server_wide:
         for tname, tpl in sorted(mgr.templates.items()):
@@ -43985,8 +45923,9 @@ def _fi_system_delete(ctx: ReplyContext, mgr: MatchManager, s: Any,
     if _confirm_word(args, 4, usage):
         return None
     users = []
+    on = {s.name} | {x.name for x in _fi_heirs(mgr, s, kind, name)}
     for mid, mm in sorted(mgr.matches.items()):
-        if mm.system_name != s.name:
+        if mm.system_name not in on:
             continue
         hits, _unf = _fi_uses(ctx, mgr, mm, kind, name, own)
         if any(h.certain for h in hits):
@@ -44093,23 +46032,274 @@ def _clamp_dict_moved(cd: Dict[str, Any], old: str,
 
 _VAR_LIST_RULES = ("private_vars", "team_private_vars",
                    "entity_description_shown_vars",
-                   "entity_description_hidden_vars")
+                   "entity_description_hidden_vars", "transform_keep_vars",
+                   "action_container_paths", "turnorder_tiebreak_var") + tuple(
+    r for r, spec in RULES_REGISTRY.items()
+    if (spec.get("schema") or {}).get("var_roots"))
+# A unit's own lists of var paths (its private marks, its source roots,
+# the vars a transform keeps): `!var rename` moves their entries with the
+# var on that unit (pass 57: a renamed var left `__private_vars` naming the
+# old path, so it read as public).
+_UNIT_PATH_LISTS = ("__private_vars", "__team_private_vars",
+                    "__transform_keep_vars") + tuple(
+    f"__{r}{tail}" for r, spec in RULES_REGISTRY.items()
+    if (spec.get("schema") or {}).get("var_roots") for tail in ("", "_add"))
 
 
-def _var_rename_units(m: Match, old: str, new: str
+def _path_list_moved(value: Any, old: str, new: str) -> Any:
+    """A list of var paths (a list, or comma text) with `old` renamed;
+    the value itself when nothing in it names `old`."""
+    if isinstance(value, list):
+        moved = [_path_moved(w, old, new) for w in value]
+        return moved if moved != value else value
+    if isinstance(value, str):
+        words = [w.strip() for w in value.split(",")]
+        moved = [_path_moved(w, old, new) for w in words]
+        return ", ".join(w for w in moved if w) if moved != words else value
+    return value
+
+
+def _unit_path_lists_moved(vars_: Dict[str, Any], old: str,
+                           new: str) -> List[str]:
+    """Rename `old` in a unit's own path lists (_UNIT_PATH_LISTS) in
+    place; the keys changed."""
+    out = []
+    for key in _UNIT_PATH_LISTS:
+        if key in vars_:
+            moved = _path_list_moved(vars_[key], old, new)
+            if moved is not vars_[key]:
+                vars_[key] = moved
+                out.append(key)
+    return out
+
+
+def _first_missing(vars_: Any, path: str) -> str:
+    """The shortest part of `path` the vars lack (`a` for `a.z` without an
+    `a`)."""
+    segs = path.split(".")
+    for i in range(1, len(segs)):
+        if not _path_in(vars_, ".".join(segs[:i])):
+            return ".".join(segs[:i])
+    return path
+
+
+def _removal_moved(m: Match, e: Entity, old: str, new: str) -> None:
+    """`e` lacks the var `old` a partial template gave it, and the partial
+    holds it as `new` now: the marker records `new` as removed, and drops
+    a removal of `old` the partial has nothing at any more."""
+    m.track_template_change(e, _first_missing(e.vars, new), deleted=True)
+    segs = old.split(".")
+    node: Any = e.vars
+    for i in range(len(segs)):
+        mk = node.get(TEMPLATE_MARKER) if isinstance(node, dict) else None
+        rel = ".".join(segs[i:])
+        if isinstance(mk, dict) and rel in (mk.get("removed") or []):
+            try:
+                base = m._container_base(e.vars, ".".join(segs[:i]),
+                                         m.unit_names_for(e.var_names))
+            except VTTError:
+                return
+            if not _rel_get(base, rel)[0]:
+                mk["removed"] = [p for p in mk["removed"] if p != rel]
+                e.mark_changed()
+        node = node.get(segs[i]) if isinstance(node, dict) else None
+
+
+def _marked_above(vars_: Any, path: str) -> bool:
+    """Whether a container above `path` in live vars is built from a
+    partial template."""
+    node = vars_
+    for seg in path.split("."):
+        if not isinstance(node, dict):
+            return False
+        if isinstance(node.get(TEMPLATE_MARKER), dict):
+            return True
+        node = node.get(seg)
+    return False
+
+
+class _SavedVarsMove:
+    """`templates=yes` on `!var rename`: the var moves in the saved units of
+    the templates and prefabs too (user call), as on a unit in play: a
+    template built on a partial is read whole, moved, and saved again as
+    what differs from its partials. A partial's data follows where its
+    place is known: a partial a saved or living unit holds as its whole
+    vars, and one whose `path` (`!template path`) holds the var."""
+
+    word = "saved unit(s)"
+
+    def __init__(self, mgr: MatchManager, m: Match, old: str,
+                 new: str) -> None:
+        self.mgr, self.old, self.new = mgr, old, new
+        self.mode = str(m.rules.get("var_name_collision", "tracked"))
+        self.scratch = Match(
+            id="_library", name="", maps=default_maps(1, 1),
+            system_name=m.system_name,
+            rules=dict(m.rules, template_pinning=False))
+        self.homes = _partial_var_homes(mgr, m, old, new)
+        self.bodies: Dict[Tuple[str, str], Any] = {}
+
+    def prepare(self, todo: List[Any]) -> List[Any]:
+        """Read every entry whole against the library as it is, before a
+        partial changes; the partials are stored first, inner ones before
+        those built on them."""
+        for lib, name, _entry, work, _n in todo:
+            try:
+                self.bodies[(lib, name)] = self._read(name, work)
+            except VTTError as ex:
+                self.bodies[(lib, name)] = ex
+
+        def depth(name: str, seen: Tuple[str, ...] = ()) -> int:
+            tpl = self.mgr.templates.get(name)
+            if name in seen or not isinstance(tpl, dict):
+                return 0
+            return 1 + max([depth(r, seen + (name,))
+                            for r in template_refs_of(tpl)] or [0])
+        return sorted(todo, key=lambda t: (
+            (0, depth(t[1])) if t[0] == "templates" and _is_partial(t[3])
+            else (1, 0)))
+
+    def _read(self, name: str, work: Dict[str, Any]) -> List[Any]:
+        """(holder, its key, old path, new path, live vars, var names) of
+        each saved vars dict that holds the var, or that a partial it is
+        built on may bring it (one the unit removed must stay removed
+        under its new name)."""
+        sc, out = self.scratch, []
+        if _is_partial(work):
+            places = [(work, "data", o, n) for o, n in
+                      self.homes.get(name, ())]
+        else:
+            places = [(b, "vars", self.old, self.new)
+                      for b in _saved_bodies(work)]
+        top = work.get("var_names")
+        for holder, key, old, new in places:
+            data = holder.get(key)
+            if not isinstance(data, dict):
+                continue
+            own = holder.get("var_names") or top
+            names = sc.unit_names_for(own) if own or key == "vars" else None
+            live = sc.template_materialize(data, names=names)
+            if _rel_get(live, old)[0] or _marked_above(live, new):
+                out.append((holder, key, old, new, live, own or {}))
+        return out
+
+    def move(self, lib: str, name: str, work: Dict[str, Any]) -> int:
+        found = self.bodies.get((lib, name))
+        if isinstance(found, VTTError):
+            raise found
+        n = 0
+        for holder, key, old, new, live, own in found or ():
+            e = Entity(name="saved", x=1, y=1, id="saved_unit")
+            e.vars, e.var_names = live, own
+            holds, value = _rel_get(live, old)
+            clash = _rel_get(live, new)[0]
+            if not holds:
+                if not clash:
+                    _removal_moved(self.scratch, e, old, new)
+            else:
+                if clash and self.mode == "existing":
+                    continue
+                if clash and self.mode == "refuse":
+                    raise VTTError(f"it already has a var `{new}` "
+                                   f"(var_name_collision is refuse)")
+                check_no_value_ancestor(live, new, "its")
+                _rel_del(live, old)
+                _rel_set(live, new, value)
+                lists = _unit_path_lists_moved(live, old, new)
+                self.scratch.track_template_change(e, old, deleted=True)
+                for p in [new] + lists:
+                    self.scratch.track_template_change(e, p, deleted=False)
+            tok = _SAVING_TO_LIBRARY.set(True)
+            try:
+                saved = self.scratch.template_file_form(
+                    live, unit_vars=key == "vars")
+            finally:
+                _SAVING_TO_LIBRARY.reset(tok)
+            changed = not same_value(saved, holder[key])
+            holder[key] = saved
+            cl = holder.get("clamps")
+            if holds and key == "vars" and isinstance(cl, dict):
+                moved = {_path_moved(p, old, new):
+                         _clamp_dict_moved(c, old, new)
+                         if isinstance(c, dict) else c for p, c in cl.items()}
+                changed = changed or moved != cl
+                holder["clamps"] = moved
+            n += changed
+        return n
+
+
+def _partial_var_homes(mgr: MatchManager, m: Match, old: str, new: str
+                       ) -> Dict[str, List[Tuple[str, str]]]:
+    """Which partials hold the var path `old` at a place that is known, and
+    under which path of their own data: partial -> [(old, new)]. A partial
+    that is a unit's whole vars (of a saved unit, of a unit in match `m`,
+    or one built on such a partial, or under it) holds it as it is written;
+    one
+    with a `path` (where `!template give` puts it) holds what lies under
+    that path."""
+    roots: Set[str] = set()
+    for store in (mgr.templates, mgr.prefabs):
+        for entry in store.values():
+            for body in _saved_bodies(entry):
+                ref = (body.get("vars") or {}).get(TEMPLATE_MARKER) \
+                    if isinstance(body.get("vars"), dict) else None
+                if isinstance(ref, str):
+                    roots.add(ref)
+    for e in m.entities.values():
+        mk = e.vars.get(TEMPLATE_MARKER)
+        if isinstance(mk, dict) and isinstance(mk.get("name"), str):
+            roots.add(mk["name"])
+    # The partial such a one is built on, and those built on it.
+    built_on: Dict[str, str] = {}
+    for name, tpl in mgr.templates.items():
+        data = tpl.get("data") if isinstance(tpl, dict) else None
+        ref = data.get(TEMPLATE_MARKER) if isinstance(data, dict) else None
+        if isinstance(ref, str):
+            built_on[name] = ref
+    more = True
+    while more:
+        more = False
+        for name, ref in built_on.items():
+            if (name in roots) != (ref in roots):
+                roots |= {name, ref}
+                more = True
+    out: Dict[str, List[Tuple[str, str]]] = {}
+    for name, tpl in mgr.templates.items():
+        if not isinstance(tpl, dict) or not _is_partial(tpl):
+            continue
+        at = tpl.get("path")
+        if name in roots:
+            out[name] = [(old, new)]
+        elif isinstance(at, str) and old.startswith(at + ".") \
+                and new.startswith(at + "."):
+            out[name] = [(old[len(at) + 1:], new[len(at) + 1:])]
+    return out
+
+
+def _var_rename_units(m: Match, old: str, new: str,
+                      before: Any = None
                       ) -> Tuple[List[str], List[str], List[str]]:
     """Move var `old` to `new` on every unit, part and corpse of `m`
     holding it, silently (no var hooks), with their clamps; a partial
     template's marker records the move (as sync_var_names does). Returns
     (units moved, corpses moved, notes). var_name_collision decides a
-    unit already holding `new` (refuse raises before anything moves)."""
-    from logic import _rel_get, _rel_set, _rel_del
+    unit already holding `new` (refuse raises before anything moves).
+    `before` runs once every check has passed, before the first unit
+    moves (the server templates, `templates=yes`: a unit's copy of a
+    partial that moved with it is then back to the norm, as a journal
+    replay, which meets the templates first, has it)."""
     mode = str(m.rules.get("var_name_collision", "tracked"))
     plan: List[Any] = []
     notes: List[str] = []
+    # Units that removed the var a partial gave them: it stays removed
+    # under its new name once the partial has moved.
+    without: List[Any] = []
     for eid, e in sorted(m.entities.items()):
         found, value = _rel_get(e.vars, old)
         if not found:
+            if before is not None and _marked_above(e.vars, new) \
+                    and not _rel_get(e.vars, new)[0]:
+                without.append(e)
             continue
         clash, _v = _rel_get(e.vars, new)
         if clash and mode == "refuse":
@@ -44117,20 +46307,57 @@ def _var_rename_units(m: Match, old: str, new: str
                            f"`{old}` there would overwrite it "
                            f"(var_name_collision is refuse). Nothing was "
                            f"renamed.")
+        try:
+            check_no_value_ancestor(e.vars, new, f"`{eid}`:")
+        except VTTError as ex:
+            raise VTTError(f"{ex} Nothing was renamed.")
         if clash and mode == "existing":
             notes.append(f"`{eid}`: kept its existing `{new}`; `{old}` "
                          f"stays.")
             continue
         if clash:
             notes.append(f"`{eid}`: `{old}` replaced the `{new}` it had.")
-        plan.append((e, jcopy(value)))
+        # The var schemas (#192) hold the moved value at its new path, as
+        # any write (pass 57: a rename stored 99 under `max=10`).
+        try:
+            value = m.schema_checked(f"`{eid}`", e.vars, new, jcopy(value),
+                                     about=eid)
+        except VTTError as ex:
+            raise VTTError(f"{ex} Nothing was renamed.")
+        plan.append((e, value))
     corpses: List[Any] = []
+
+    def bodies_of(rec: Any) -> List[Dict[str, Any]]:
+        """A corpse record's bodies: the unit and the parts it holds."""
+        if not isinstance(rec, dict):
+            return []
+        return [b for b in [rec.get("entity")] + list(rec.get("parts") or [])
+                if isinstance(b, dict) and isinstance(b.get("vars"), dict)]
     for mp in m.maps.values():
         for cid, rec in sorted(mp.corpses.items()):
-            ent = rec.get("entity") if isinstance(rec, dict) else None
-            vars_ = ent.get("vars") if isinstance(ent, dict) else None
-            if isinstance(vars_, dict) and _rel_get(vars_, old)[0]:
-                corpses.append((mp, cid))
+            holding = [b for b in bodies_of(rec) if _rel_get(b["vars"], old)[0]]
+            if not holding:
+                continue
+            if mode == "refuse" and any(_rel_get(b["vars"], new)[0]
+                                        for b in holding):
+                raise VTTError(
+                    f"The corpse `{cid}` already has a var `{new}`: moving "
+                    f"its `{old}` there would overwrite it "
+                    f"(var_name_collision is refuse). Nothing was renamed.")
+            for b in holding:
+                try:
+                    check_no_value_ancestor(
+                        b["vars"], new, f"`{b.get('id', cid)}` (a corpse):")
+                    m.schema_checked(f"`{b.get('id', cid)}` (a corpse)",
+                                     b["vars"], new,
+                                     jcopy(_rel_get(b["vars"], old)[1]))
+                except VTTError as ex:
+                    raise VTTError(f"{ex} Nothing was renamed.")
+            corpses.append((mp, cid))
+    if before is not None:
+        before()
+    for e in without:
+        _removal_moved(m, e, old, new)
     moved: List[str] = []
     for e, value in plan:
         _rel_del(e.vars, old)
@@ -44139,26 +46366,38 @@ def _var_rename_units(m: Match, old: str, new: str
             e.clamps = {_path_moved(p, old, new): ClampSpec.from_dict(
                 _clamp_dict_moved(c.to_dict(), old, new))
                 for p, c in e.clamps.items()}
+        lists = _unit_path_lists_moved(e.vars, old, new)
         e.mark_changed()
+        # The unit flags (held grants, watchers, passives, reactions) read
+        # the roots by name: what the var holds counts under its new one.
+        m._spatial.notify(e.id)
         m.track_template_change(e, old, deleted=True)
         m.track_template_change(e, new, deleted=False)
+        for key in lists:
+            m.track_template_change(e, key, deleted=False)
         moved.append(f"`{e.id}`")
     done_c: List[str] = []
     for mp, cid in corpses:
         rec = jcopy(mp.corpses[cid])
-        vars_ = rec["entity"]["vars"]
-        found, value = _rel_get(vars_, old)
-        if _rel_get(vars_, new)[0] and mode == "existing":
-            continue
-        _rel_del(vars_, old)
-        _rel_set(vars_, new, value)
-        cl = rec["entity"].get("clamps")
-        if isinstance(cl, dict):
-            rec["entity"]["clamps"] = {
-                _path_moved(p, old, new): _clamp_dict_moved(c, old, new)
-                if isinstance(c, dict) else c for p, c in cl.items()}
-        mp.corpses[cid] = rec
-        done_c.append(f"`{cid}`")
+        changed = False
+        for body in bodies_of(rec):
+            vars_ = body["vars"]
+            found, value = _rel_get(vars_, old)
+            if not found or (_rel_get(vars_, new)[0]
+                             and mode == "existing"):
+                continue
+            _rel_del(vars_, old)
+            _rel_set(vars_, new, value)
+            _unit_path_lists_moved(vars_, old, new)
+            cl = body.get("clamps")
+            if isinstance(cl, dict):
+                body["clamps"] = {
+                    _path_moved(p, old, new): _clamp_dict_moved(c, old, new)
+                    if isinstance(c, dict) else c for p, c in cl.items()}
+            changed = True
+        if changed:
+            mp.corpses[cid] = rec
+            done_c.append(f"`{cid}`")
     return moved, done_c, notes
 
 
@@ -44186,13 +46425,26 @@ def _var_rename_system(mgr: MatchManager, s: Any, old: str, new: str,
         out.append("default_clamps")
     for rule in _VAR_LIST_RULES:
         raw = str(mgr.system_value(s, rule) or "")
-        words = [w.strip() for w in raw.split(",")]
-        moved = [_path_moved(w, old, new) for w in words]
-        if moved != words:
+        moved = _path_list_moved(raw, old, new)
+        if moved is not raw:
             if write:
-                mgr.system_rule_write(s, rule, ", ".join(
-                    w for w in moved if w))
+                mgr.system_rule_write(s, rule, moved)
             out.append(rule)
+    # The var schemas (#192) and labels name paths too (a schema's bounds
+    # may be var paths): left behind, the renamed var lost its schema.
+    for kind in ("var_schemas", "var_labels"):
+        lib = mgr.system_library(s, kind) or {}
+        moved_lib: Dict[str, Any] = {}
+        for k, v in lib.items():
+            if kind == "var_schemas" and isinstance(v, dict):
+                v2 = {f: (_path_moved(b, old, new) if f in ("min", "max")
+                          else b) for f, b in v.items()}
+                v = v2 if v2 != v else v
+            moved_lib[_path_moved(k, old, new)] = v
+        if moved_lib != lib:
+            if write:
+                mgr.system_library_write(s, kind, moved_lib)
+            out.append(f"{kind} library")
     return out
 
 
@@ -44212,9 +46464,11 @@ def _var_rename_system(mgr: MatchManager, s: Any, old: str, new: str,
         "`system` (an administrator) also renames it in the channel "
         "system's default vars, default clamps and the private / "
         "description var lists; without it those are named. "
-        "`templates=yes` rewrites the formulas of the server templates "
-        "and prefabs you may edit (their saved vars are named, not "
-        "moved). An engine var (hp, team, ... the var-name rules) is "
+        "`templates=yes` also moves it in the server templates and "
+        "prefabs you may edit: their formulas, their saved units' vars "
+        "and clamps, and a partial's data where its place is known (a "
+        "unit's whole vars, or its `path`, `!template path`); without it "
+        "those are named. An engine var (hp, team, ... the var-name rules) is "
         "renamed with its rule."
     ),
 )
@@ -44259,7 +46513,18 @@ async def var_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         raise VTTError("`system` needs a server administrator (or the "
                        "`systems` capability).")
     s = mgr.systems.get(m.system_name)
-    moved, corpses, notes = _var_rename_units(m, old, new)
+    tpl_done: List[str] = []
+    tpl_listed: List[str] = []
+    with_library = _fi_templates_opt(args)
+
+    def library() -> None:
+        done, listed = _fi_rewrite_library(
+            ctx, mgr, "var_path", old, new, with_library,
+            plan_fn=lambda sl: formula_index.plan_var_rename(sl, old, new),
+            data=_SavedVarsMove(mgr, m, old, new) if with_library else None)
+        tpl_done.extend(done)
+        tpl_listed.extend(listed)
+    moved, corpses, notes = _var_rename_units(m, old, new, before=library)
     slots = list(formula_index.match_slots(m))
     plan = formula_index.plan_var_rename(slots, old, new)
     log = formula_index.apply_plan(plan)
@@ -44267,9 +46532,6 @@ async def var_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                  if s is not None else [])
     if sys_lines and use_system:
         mgr.refresh_match_rules(s.name)
-    tpl_done, tpl_listed = _fi_rewrite_library(
-        ctx, mgr, "var_path", old, new, _fi_templates_opt(args),
-        plan_fn=lambda sl: formula_index.plan_var_rename(sl, old, new))
     limit = int(m.rules.get("search_result_limit", 50))
     out = [f"Renamed var `{old}` to `{new}` on {len(moved)} unit(s)"
            + (f" and {len(corpses)} corpse(s)" if corpses else "") + "."]
@@ -44288,11 +46550,14 @@ async def var_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                             tpl_listed, [])
     if rep:
         out.append(rep.replace("naming var", "naming var path"))
-    held = _library_vars_holding(ctx, mgr, old)
+    held = _library_vars_holding(ctx, mgr, m, old, new)
     if held:
         out.append(f"⚠️ Server templates / prefabs whose saved units hold "
                    f"`{old}`, left as saved (a spawn brings the old name; "
-                   f"re-save them from a renamed unit):")
+                   + ("saved by someone else, or already holding the new "
+                      "one" if with_library else
+                      "`templates=yes` moves it in those you may edit")
+                   + "):")
         out += _fi_capped([f"- {h}" for h in held], limit)
     await ctx.send("\n".join(out + log))
 
@@ -44305,28 +46570,32 @@ def _path_in(node: Any, path: str) -> bool:
     return True
 
 
-def _library_vars_holding(ctx: ReplyContext, mgr: MatchManager,
-                          path: str) -> List[str]:
-    """The entity templates (their units and parts) and prefabs (their
-    units and corpses) whose saved vars hold `path` (`!var rename`
-    names them; a partial's data is given at a path of the GM's
-    choosing, so it isn't judged)."""
+def _library_vars_holding(ctx: ReplyContext, mgr: MatchManager, m: Match,
+                          path: str, new: str) -> List[str]:
+    """The entity templates (their units and parts), partials (where the
+    place of their data is known, _partial_var_homes) and prefabs (their
+    units and corpses) whose saved vars hold `path`; `!var rename` names
+    those it leaves."""
     out: List[str] = []
+    homes = _partial_var_homes(mgr, m, path, new)
     for name, tpl in sorted(mgr.templates.items()):
-        if not isinstance(tpl, dict) or tpl.get("kind") == "partial" \
-                or _template_hidden(ctx, mgr, tpl):
+        if not isinstance(tpl, dict) or _template_hidden(ctx, mgr, tpl):
             continue
-        bodies = [tpl] + [p for p in (tpl.get("parts") or [])
-                          if isinstance(p, dict)]
-        if any(_path_in(b.get("vars"), path) for b in bodies):
+        if _is_partial(tpl):
+            hit = any(_path_in(tpl.get("data"), o)
+                      for o, _n in homes.get(name, ()))
+            if not hit and name not in homes \
+                    and _path_in(tpl.get("data"), path):
+                out.append(f"template `{name}` (a partial no unit is built "
+                           f"from, and without a `path`: where its data "
+                           f"goes isn't known)")
+        else:
+            hit = any(_path_in(b.get("vars"), path)
+                      for b in _saved_bodies(tpl))
+        if hit:
             out.append(f"template `{name}`")
     for name, pf in sorted(mgr.prefabs.items()):
-        units = [u for u in (pf.get("units") or []) if isinstance(u, dict)]
-        for c in pf.get("corpses") or []:
-            rec = c[3] if isinstance(c, list) and len(c) > 3 else None
-            if isinstance(rec, dict) and isinstance(rec.get("entity"), dict):
-                units.append(rec["entity"])
-        if any(_path_in(u.get("vars"), path) for u in units):
+        if any(_path_in(u.get("vars"), path) for u in _saved_bodies(pf)):
             out.append(f"prefab `{name}`")
     return out
 
@@ -44449,7 +46718,10 @@ async def help_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _check_tail(args, 2, (), "!help functions [reads|changes|pure|loopable]")
         return await ctx.send(_help_functions(
             args[1].lower() if len(args) > 1 else None))
-    if len(args) >= 2 and args[0].lower() == "rule":
+    if args and args[0].lower() == "rule":
+        if len(args) < 2:
+            return await refuse(ctx, "❌ Usage: `!help rule <rule>` (`!help "
+                                     "find <words>` searches them).")
         _check_tail(args, 2, (), "!help rule <rule>")
         return await ctx.send(_help_rule(ctx, mgr, args[1]))
     if args and args[0].lower() == "size":
@@ -44740,7 +47012,7 @@ for _root, _sub, _usage in (
         ("match", "win", "!match win <clear | <winner> [reason ...]>"),
         ("match", "outcome", "!match outcome"),
         ("tile", "line", "!tile line <x1> <y1> <x2> <y2> <path> <value> [map=<map>]"),
-        ("tile", "fill", "!tile fill <x1> <y1> <x2> <y2> <path> <value> | <shape ...> <path> <value> [map=<map>]"),
+        ("tile", "fill", "!tile fill <<x1> <y1> <x2> <y2> | <shape ...>> <path> <value> [map=<map>]"),
         ("zone", "anchor", "!zone anchor <name> <eid> [radius] [metric] "
          + _AURA_OPTIONS_USAGE),
         ("zone", "unanchor", "!zone unanchor <name>"),

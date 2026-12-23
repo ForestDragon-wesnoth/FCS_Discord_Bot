@@ -40,10 +40,10 @@ import dataclasses
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from logic import (refuse, Refusal, Lines, COMMAND_USER, APPROVED_BY, VTTError, UnitFlags, jcopy, _own_value,
+from logic import (refuse, Refusal, Lines, soft_breaks, COMMAND_USER, APPROVED_BY, VTTError, UnitFlags, jcopy, _own_value,
                    tag_filter_matches, ACTION_IMMUNE_FIELDS,
                    ACTION_FORBID_FIELDS, FORMULA_TEXT_HIDDEN,
-                   JOURNAL_AS_STATE)
+                   JOURNAL_AS_STATE, same_value)
 
 # The control keys of an `incoming` copy (design §4): written by reactions,
 # never locals of `prepare` / `body`.
@@ -746,6 +746,9 @@ def _auto_picks(m: Any, ex: Dict[str, Any], uid: str, phase: str,
             continue
         if source_refusal(m, uid, act, via, own_target):
             continue
+        if names and not _reaction_open(m, ex, uid, act, phase, notes, via):
+            # Its condition counts the picks made (reactions_picked).
+            continue
         _pick(m, ex, uid, act, via, phase, target=own_target, auto=True)
         names.append(act.name)
     return names
@@ -885,7 +888,7 @@ def _incoming_lines(m: Any, ex: Dict[str, Any]) -> List[str]:
                 "incoming": " and ".join(
                     bits[k] for k in ("damage", "healing") if k in bits)})
         if line.strip():
-            out.append(m.unit_tag(uid) + line)
+            out.append(m.unit_tag(uid) + soft_breaks(line))
     return out
 
 
@@ -963,6 +966,22 @@ def _bindings(m: Any, seq: int, writable: bool,
     return {"incoming_of": incoming_of, "redirect": redirect}
 
 
+def _merged_copy(taken: Dict[str, Any], own: Optional[Dict[str, Any]],
+                 base: Dict[str, Any]) -> Dict[str, Any]:
+    """The copy a redirect gives its new target: the old target's, plus
+    what reactions had changed in the new one's own copy (a unit in the
+    area that blocked its share, then steps in front) where the old
+    target's copy still reads as the action's."""
+    if not own:
+        return taken
+    miss = object()
+    for k, v in own.items():
+        if k not in CONTROL_KEYS and not same_value(v, base.get(k, miss)) \
+                and same_value(taken.get(k, miss), base.get(k, miss)):
+            taken[k] = v
+    return taken
+
+
 def _redirect(m: Any, seq: int, old: Any, new: Any) -> bool:
     from action import ActionFail
     ex = _ex(m, seq)
@@ -985,12 +1004,21 @@ def _redirect(m: Any, seq: int, old: Any, new: Any) -> bool:
         ex["target"] = new
     else:
         ex["target"] = [new if t == old else t for t in ex["target"]]
-    aff = ex.get("affected") or []
-    ex["affected"] = [new if a == old else a for a in aff]
+    aff: List[str] = []
+    for a in ex.get("affected") or []:
+        a = new if a == old else a
+        if a not in aff:        # `new` may stand in the area already
+            aff.append(a)
+    ex["affected"] = aff
     copies = ex.setdefault("incoming", {})
+    dropped = ex.setdefault("dropped", [])
+    if new in dropped and not (copies.get(new) or {}).get("avoid"):
+        # Redirected away before, and back onto it now: a target again.
+        dropped.remove(new)
     if old in copies:
-        copies[new] = copies.pop(old)
-    ex.setdefault("dropped", []).append(old)
+        copies[new] = _merged_copy(copies.pop(old), copies.get(new),
+                                   copies.get("") or {})
+    dropped.append(old)
     ex.setdefault("redirects", []).append([old, new])
     return True
 
@@ -1580,6 +1608,15 @@ async def _body_phase(env: _Env, seq: int) -> str:
     origin = (int(ex.get("depth", 0)), True)
     if ex.get("cancelled"):
         return await _cancelled(env, seq, act, origin)
+    # A body part destroyed since it began the action doesn't finish it
+    # (destroyed_parts_act).
+    from action import destroyed_actor
+    dead = (None if ex.get("part_down")
+            else destroyed_actor(m, act, ex["eff_actor"]))
+    if dead is not None:
+        ex["cancelled"] = True
+        ex["cancel_reason"] = f"`{dead}` was destroyed"
+        return await _cancelled(env, seq, act, origin)
     if not ex.get("reread"):
         had = unit_targets(ex["target_type"], ex.get("target"))
         _reread(m, ex, act, ex.get("mount") or None, env.out)
@@ -1684,11 +1721,16 @@ async def _body_phase(env: _Env, seq: int) -> str:
         return "ok"
     ex["outcome"] = ex["ended"] = "resolved"
     body_vals, _dropped = _storable_locals(bout)
+    # A local the body never touched still holds what it was given: the
+    # units' copies keep theirs, or a unit's after half read the full power
+    # where its before half had set 3. The action's own copy takes them all.
+    body_vals = {n: v for n, v in body_vals.items() if n not in CONTROL_KEYS}
+    touched = {n: v for n, v in body_vals.items()
+               if not (n in preset and same_value(v, preset[n]))}
     for k in list(ex.get("incoming") or {}):
         c = ex["incoming"][k]
-        for name, v in body_vals.items():
-            if name not in CONTROL_KEYS:
-                c[name] = jcopy(v)
+        for name, v in (touched if k else body_vals).items():
+            c[name] = jcopy(v)
     # The exchange keeps a cell as [x, y, map, named]: the line reads the
     # target as the action did (a Coord), or it would list those four.
     from action import zone_targets
@@ -1766,12 +1808,14 @@ async def _cancelled(env: _Env, seq: int, act: Any,
         if pay == "pay":
             env.out.extend(start_cooldown(m, act, ex["eff_actor"],
                                           ex.get("mount") or None))
-    m.fire_action_failed(
+    from action import fire_action_hook
+    env.out.extend(fire_action_hook(
+        m.fire_action_failed,
         action_tags=act.tags, actor_id=ex["eff_actor"],
         action_name=act.name, action_path=act.full_path,
         target=target_from_json(ex["target_type"], jcopy(ex.get("target"))),
         args=dict(ex.get("args") or {}), fail_reason="cancelled",
-        fail_message=why)
+        fail_message=why))
     m.log_event("action_failed", actor=ex["eff_actor"],
                 actor_name=m._entity_name(ex["eff_actor"]),
                 action=act.name, action_path=act.full_path,
@@ -1850,6 +1894,29 @@ def _record_child(m: Any, child: Dict[str, Any]) -> None:
                                 "after_done")} for p in picks]
 
 
+def _overtaken(env: _Env, m: Any, ex: Dict[str, Any]) -> bool:
+    """Whether a queued action whose turn has come can't resolve any more:
+    its unit or the action is gone, or every target it names is. Nobody is
+    asked to react to it; the drive goes on to its end (`before_run`)."""
+    act = _incoming_action(m, ex)
+    if act is None or ex["eff_actor"] not in m.entities \
+            or ex.get("actor_gone"):
+        ex["phase"] = "before_run"
+        return True
+    had = unit_targets(ex["target_type"], ex.get("target"))
+    if not had:
+        return False
+    if any(m.entities.get(t) is not None and m.entities[t].is_alive
+           for t in had):
+        return False
+    _reread(m, ex, act, ex.get("mount") or None, env.out)
+    ex["reread"] = ex["cancelled"] = True
+    ex["cancel_reason"] = ("its target dropped out" if len(had) == 1
+                           else "every target dropped out")
+    ex["phase"] = "before_run"
+    return True
+
+
 async def _drive(env: _Env) -> None:
     """Run the stack (and then the queue) until a window is open or nothing
     is left; each window that opens is announced."""
@@ -1861,6 +1928,8 @@ async def _drive(env: _Env) -> None:
                 return
             ex = m.reaction_queue.pop(0)
             m.reaction_stack.append(ex)
+            if _overtaken(env, m, ex):
+                continue
             if _open(env, ex["seq"], "before"):
                 await env.flush()
                 await _announce(env)
@@ -2006,6 +2075,11 @@ def _new_exchange(m: Any, action: Any, *, actor_id: str, eff: str,
         "picks": [], "pick_seq": 0, "channel": channel,
         "by": COMMAND_USER.get() or "",
     }
+    if any(u is not None and u.vars.get("__part_destroyed")
+           for u in (m.entities.get(eff), m.entities.get(action.holder or ""))):
+        # Destroyed already and let act (its own on_death's action, or
+        # destroyed_parts_act): that isn't judged again at the body.
+        ex["part_down"] = True
     if APPROVED_BY.get():
         ex["approved_by"] = APPROVED_BY.get()
     if count_use is not None:

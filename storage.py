@@ -54,6 +54,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import shutil
 import time
 import uuid
@@ -65,7 +66,7 @@ from logic import (GameSystem, is_file_id, Match, MatchManager,
                    LEGACY_IDS_OK, owner_limit, unreachable_id,
                    check_role_perms, state_text, LOCAL_WORKSPACE,
                    check_library_folder, folder_ancestors,
-                   LIBRARY_FOLDER_DEPTH, write_text_file)
+                   LIBRARY_FOLDER_DEPTH, STRAY_TEMP_FILES)
 from match_history import MatchHistory, HistoryError, _now_iso
 from journal import start_header
 
@@ -153,6 +154,10 @@ def _disk_state(d: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in d.items() if k != "rules"}
 
 
+# The temp file an all-or-nothing write goes through.
+_TEMP_FILE_RE = re.compile(r"\..+\.[0-9a-f]{32}\.tmp")
+
+
 def _write_text(path: str, text: str) -> None:
     """Write `text` to `path` all-or-nothing (temp file + rename)."""
     folder = os.path.dirname(path)
@@ -165,8 +170,10 @@ def _write_text(path: str, text: str) -> None:
     except OSError:
         try:
             os.remove(tmp)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError:
+            STRAY_TEMP_FILES.add(tmp)
         raise
 
 
@@ -192,14 +199,46 @@ def _dir_size(path: str) -> int:
     return total
 
 
-def _remove_path(path: str) -> None:
+def _temp_files(folder: str) -> List[str]:
+    """The half-written files (_write_text, logic.write_text_file) anywhere
+    in `folder`."""
+    return [os.path.join(base, f) for base, _dirs, files in os.walk(folder)
+            for f in files if _TEMP_FILE_RE.fullmatch(f)]
+
+
+def kept_copy_name(rec: Dict[str, Any], mid: str) -> str:
+    """The file name of a kept match copy: its time stamp and the match."""
+    return f"{rec['at']:.3f}-{mid}.json"
+
+
+def _remove_path(path: str) -> bool:
+    """Delete a file or folder; False when the disk refused."""
     try:
         if os.path.isdir(path):
             shutil.rmtree(path)
         elif os.path.exists(path):
             os.remove(path)
     except OSError:
-        pass
+        return False
+    return True
+
+
+def _move_if_there(src: str, dest: str, moved: List[Tuple[str, str]]) -> None:
+    """Move a file or folder that exists, noting it in `moved`."""
+    if os.path.exists(src):
+        shutil.move(src, dest)
+        moved.append((src, dest))
+
+
+def _move_back(moved: List[Tuple[str, str]]) -> bool:
+    """Put back what _move_if_there moved; False when the disk refused one."""
+    ok = True
+    for src, dest in reversed(moved):
+        try:
+            shutil.move(dest, src)
+        except OSError:
+            ok = False
+    return ok
 
 
 def fmt_bytes(n: float) -> str:
@@ -238,7 +277,19 @@ class Storage:
         self._trim_before: Dict[str, Dict[str, bool]] = {}
         # Command journals on disk, per server: {match id: {segment number:
         # entries written}} (see write_journals).
-        self._jwritten: Dict[str, Dict[str, Dict[int, int]]] = {}
+        self._jwritten: Dict[str, Dict[str, Dict[int, float]]] = {}
+        # Whose files a match's journal folder holds: the Journal object. A
+        # rerun, its undo or a match made again under the id brings another
+        # one, and then every file there is stale.
+        self._jfiles: Dict[str, Dict[str, Any]] = {}
+        # Files a commit that failed may have written: what they hold isn't
+        # what `_written` says, so the next commit puts each down again.
+        self._unsure: Dict[str, Set[str]] = {}
+        # Files a commit couldn't delete, per server (_retry_removals).
+        self._undeleted: Dict[str, Set[str]] = {}
+        # Kept match copies a running command restored a match from: they go
+        # once that match is saved, and count for nothing until then.
+        self.restoring: Set[str] = set()
         # The matches whose files the last commit of each server rewrote:
         # a journaled match changed from outside its channel shows up here.
         self.last_changed: Dict[str, set] = {}
@@ -342,25 +393,32 @@ class Storage:
         kept = keep_old and os.path.isfile(old_path)
         # A kept old version still counts, so the whole new file is growth.
         notes = self._room_for_template(key, size if kept else size - old)
-        if kept:
-            self.trash_template(mgr, name, lib)
-            old = 0
-        elif old_path != path and os.path.isfile(old_path):
-            os.remove(old_path)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        _write_text(path, text)
-        self.note_written(key, path, old)
+        # The trash gets a COPY and the new file goes over the old one, so a
+        # full disk or a stop in between never leaves the library without
+        # the template.
+        trashed = (self.trash_template(mgr, name, lib, copy_only=True)
+                   if kept else None)
+        try:
+            _write_text(path, text)
+        except OSError:
+            self._drop_copy(key, trashed)
+            raise
+        if old_path != path and not _remove_path(old_path):
+            self._undeleted.setdefault(key, set()).add(old_path)
+        self.note_written(key, path, 0 if kept else old)
         return notes, kept
 
     def trash_template(self, mgr: MatchManager, name: str,
-                       lib: str = "templates") -> bool:
+                       lib: str = "templates",
+                       copy_only: bool = False) -> Optional[str]:
         """Move template `name`'s file into the library's trash (no change
-        in size), under the folder it was in. False when there is no
+        in size), under the folder it was in; `copy_only` leaves the file
+        where it is. Returns the trashed file's path, None when there is no
         file."""
         key = mgr.guild_key
         path = self.template_file(mgr, name, lib)
         if not os.path.isfile(path):
-            return False
+            return None
         folder = mgr.lib_folder(lib, name)
         tdir = self.template_trash_dir(key, lib)
         if folder:
@@ -371,8 +429,18 @@ class Storage:
         while os.path.exists(dest):
             stamp += 0.000001
             dest = os.path.join(tdir, f"{stamp:.6f}-{name}.json")
-        os.replace(path, dest)
-        return True
+        if copy_only:
+            with open(path, encoding="utf-8") as f:
+                _write_text(dest, f.read())
+        else:
+            os.replace(path, dest)
+        return dest
+
+    def _drop_copy(self, key: str, trashed: Optional[str]) -> None:
+        """The write a trash copy was made for failed: the copy goes, now or
+        with a later commit."""
+        if trashed and not _remove_path(trashed):
+            self._undeleted.setdefault(key, set()).add(trashed)
 
     def delete_template(self, mgr: MatchManager, name: str,
                         lib: str = "templates") -> None:
@@ -380,14 +448,25 @@ class Storage:
         self.trash_template(mgr, name, lib)
 
     def rename_template_file(self, mgr: MatchManager, old: str,
-                             new: str, lib: str = "templates") -> None:
+                             new: str, lib: str = "templates") -> bool:
         """Rename an entry's file in its folder (the new name takes the
-        old one's folder)."""
+        old one's folder), replacing an entry already named `new`, which
+        the trash gets a copy of first; returns whether there was one."""
         folder = mgr.lib_folder(lib, old)
         src = self.template_file(mgr, old, lib, folder)
         dest = self.template_file(mgr, new, lib, folder)
-        if os.path.isfile(src):
+        there = self.template_file(mgr, new, lib)
+        if not os.path.isfile(src):
+            return False
+        trashed = self.trash_template(mgr, new, lib, copy_only=True)
+        try:
             os.replace(src, dest)
+        except OSError:
+            self._drop_copy(mgr.guild_key, trashed)
+            raise
+        if trashed and there != dest and not _remove_path(there):
+            self._undeleted.setdefault(mgr.guild_key, set()).add(there)
+        return trashed is not None
 
     def move_template_file(self, mgr: MatchManager, name: str, folder: str,
                            lib: str = "templates") -> None:
@@ -462,9 +541,7 @@ class Storage:
                     continue
                 path = os.path.join(base, fname)
                 if now - stamp > TRASH_SECONDS:
-                    size = _file_size(path)
-                    _remove_path(path)
-                    self._add_usage(key, -size)
+                    self._drop_file(key, path)
                     continue
                 tname = rest[:-5]
                 if name is None or tname == name:
@@ -473,9 +550,16 @@ class Storage:
         return out
 
     def drop_trashed_template(self, key: str, path: str) -> None:
+        self._drop_file(key, path)
+
+    def _drop_file(self, key: str, path: str) -> int:
+        """Delete a file of server `key` and count it off its usage; the
+        bytes freed (at least 1), 0 when the disk refused."""
         size = _file_size(path)
-        _remove_path(path)
+        if not _remove_path(path):
+            return 0
         self._add_usage(key, -size)
+        return max(1, size)
 
     def _cut_template_trash(self, key: str, need: int) -> Tuple[int, int]:
         """Delete server `key`'s oldest old template versions until `need`
@@ -486,11 +570,9 @@ class Storage:
         for _stamp, _name, path in olds:
             if freed >= need:
                 break
-            size = _file_size(path)
-            _remove_path(path)
-            self._add_usage(key, -size)
-            n += 1
-            freed += size
+            got = self._drop_file(key, path)
+            n += 1 if got else 0
+            freed += got
         return n, freed
 
     def _room_for_template(self, key: str, delta: int) -> List[str]:
@@ -743,9 +825,13 @@ class Storage:
 
     def server_usage(self, key: str) -> int:
         if key not in self._usage:
-            path = os.path.join(self.root, key)
-            self._usage[key] = _dir_size(path) if os.path.isdir(path) else 0
+            self._measure(key)
         return self._usage[key]
+
+    def _measure(self, key: str) -> None:
+        """Set the server's usage from its folder on disk."""
+        path = os.path.join(self.root, key)
+        self._usage[key] = _dir_size(path) if os.path.isdir(path) else 0
 
     # ---- server label file ---------------------------------------------
     def label_server(self, key: str, name: str, force: bool = False) -> bool:
@@ -922,8 +1008,19 @@ class Storage:
         each loads on first use (load_on_demand, from Workspaces.load)."""
         self.attach_crash_log(workspaces)
         if self.persist:
+            self._sweep_root()
             self.purge_trash()
         self.rescan()
+
+    def _sweep_root(self) -> None:
+        """Delete the half-written files an earlier run left beside the
+        servers' folders (errors.json, bot_settings.json) and in the trash;
+        a server's own are swept when it loads."""
+        beside = [os.path.join(self.root, f) for f in os.listdir(self.root)
+                  if _TEMP_FILE_RE.fullmatch(f)] \
+            if os.path.isdir(self.root) else []
+        for path in beside + _temp_files(self._trash_root()):
+            _remove_path(path)
 
     def has_server(self, key: str) -> bool:
         """Whether server `key` has a folder to load."""
@@ -957,6 +1054,8 @@ class Storage:
         written files (the next load reads them again)."""
         self._written.pop(key, None)
         self._jwritten.pop(key, None)
+        self._jfiles.pop(key, None)
+        self._unsure.pop(key, None)
         self.last_changed.pop(key, None)
 
     def _quarantine(self, key: str, path: str, why: str) -> str:
@@ -997,6 +1096,8 @@ class Storage:
         notes: List[str] = []
         sdir = self.server_dir(key)
         w = self._written.setdefault(key, self._blank_written())
+        self._retry_removals(key)
+        self._sweep_temp(key)
         # Systems.
         systems = {"default": GameSystem("default", settings={})}
         sys_path = os.path.join(sdir, "systems.json")
@@ -1115,14 +1216,23 @@ class Storage:
         """A match the load changed (data an older build wrote, brought up
         to date; a file edited by hand) no longer has the state its journal
         last recorded: a `state` entry records the loaded one, so a replay
-        goes on from what the server holds."""
-        from journal import effective_seed, state_hash
+        goes on from what the server holds. So does a match whose systems
+        are others than its journal's (a wipe undone after its system was
+        edited, a systems.json put back by hand): a `systems` entry."""
+        from journal import (chain_systems, effective_seed, known_systems,
+                             state_hash)
         for m in mgr.matches.values():
             if m.journal is None or not m.journal.segments:
                 continue
             post = m.to_dict(include_history=False)
             h = state_hash(post, m)
-            if h == m.journal.last_state_hash():
+            now = chain_systems(mgr, m)
+            moved = bool(now) and now != known_systems(m.journal)
+            if moved:
+                m.journal.add({"kind": "systems", "at": _now_iso(),
+                               "by": "", "cmd": ["(loaded from disk)"],
+                               "system_name": m.system_name, "systems": now})
+            if h == m.journal.last_state_hash() and not moved:
                 continue
             m.journal.add_state({"kind": "state", "at": _now_iso(),
                                  "by": "", "cmd": ["(loaded from disk)"],
@@ -1251,6 +1361,8 @@ class Storage:
             raw = self._read_json(ipath)
             m.history = MatchHistory.from_index(
                 raw, lambda seq, k=key, mid=m.id: self._snap_file(k, mid, seq))
+            if m.history.index_stale:
+                self._unsure.setdefault(key, set()).add(ipath)
             gone = [s.sequence for s in m.history.all_snapshots()
                     if not os.path.exists(s.path)]
             if gone:
@@ -1295,11 +1407,18 @@ class Storage:
         return bool(m.rules.get("persist_undo_history", True))
 
     def _remember(self, mgr: MatchManager, w: Dict[str, Any]) -> None:
-        """Record the in-memory state as what's on disk (after a load)."""
-        w["workspace"] = _dump(self._workspace_dict(mgr))
-        w["systems"] = _dump(self._systems_dict(mgr))
-        for k, (_f, attr) in SERVER_LOGS.items():
-            w[k] = _dump(getattr(mgr, attr))
+        """Record the in-memory state as what's on disk (after a load). A
+        file that isn't there (a stop before the first save was through)
+        is recorded as unwritten, so the next commit writes it."""
+        sdir = self.server_dir(mgr.guild_key)
+
+        def there(fname: str, value: Any) -> Optional[str]:
+            return _dump(value) if os.path.exists(
+                os.path.join(sdir, fname)) else None
+        w["workspace"] = there("workspace.json", self._workspace_dict(mgr))
+        w["systems"] = there("systems.json", self._systems_dict(mgr))
+        for k, (fname, attr) in SERVER_LOGS.items():
+            w[k] = there(fname, getattr(mgr, attr))
         w["matches"] = {mid: self._match_text(mgr, m)
                         for mid, m in mgr.matches.items()}
         w["index"] = {}
@@ -1311,6 +1430,9 @@ class Storage:
         self._jwritten[mgr.guild_key] = {
             mid: {seg["no"]: len(seg["entries"]) for seg in m.journal.segments}
             for mid, m in mgr.matches.items() if m.journal is not None}
+        self._jfiles[mgr.guild_key] = {
+            mid: m.journal for mid, m in mgr.matches.items()
+            if m.journal is not None}
         for mid, m in mgr.matches.items():
             h = m.history
             w["hist"][mid] = (h._seq, h._turn_index)
@@ -1332,20 +1454,21 @@ class Storage:
                  "matches": dict(w["matches"]), "index": dict(w["index"]),
                  "seqs": {k: dict(v) for k, v in w["seqs"].items()},
                  "hist": dict(w["hist"])}
+        unsure = self._unsure.get(key) or set()
         for k, (fname, attr) in SERVER_LOGS.items():
             after[k] = w.get(k)
             text = _dump(getattr(mgr, attr))
-            if text != w.get(k):
-                plan[os.path.join(sdir, fname)] = text
+            path = os.path.join(sdir, fname)
+            if text != w.get(k) or path in unsure:
+                plan[path] = text
                 after[k] = text
-        text = _dump(self._workspace_dict(mgr))
-        if text != w["workspace"]:
-            plan[os.path.join(sdir, "workspace.json")] = text
-            after["workspace"] = text
-        text = _dump(self._systems_dict(mgr))
-        if text != w["systems"]:
-            plan[os.path.join(sdir, "systems.json")] = text
-            after["systems"] = text
+        for k, d in (("workspace", self._workspace_dict(mgr)),
+                     ("systems", self._systems_dict(mgr))):
+            text = _dump(d)
+            path = os.path.join(sdir, f"{k}.json")
+            if text != w[k] or path in unsure:
+                plan[path] = text
+                after[k] = text
         # A dated copy of each critical file the commit changes.
         if owner_limit("server_backup_days") > 0:
             for fname in BACKED_UP_FILES:
@@ -1354,8 +1477,9 @@ class Storage:
                     plan[self._new_backup_path(key, fname)] = text
         for mid, m in mgr.matches.items():
             text = self._match_text(mgr, m)
-            if text != w["matches"].get(mid):
-                plan[self._match_file(key, mid)] = text
+            path = self._match_file(key, mid)
+            if text != w["matches"].get(mid) or path in unsure:
+                plan[path] = text
                 after["matches"][mid] = text
             h = m.history
             after["hist"][mid] = (h._seq, h._turn_index)
@@ -1367,7 +1491,9 @@ class Storage:
                 # (a merge on prune, match_history._relink) is written anew.
                 lost = []
                 for s in h.all_snapshots():
-                    if s.sequence not in old_seqs \
+                    # One without a path was never written: a match made
+                    # again under the id counts its snapshots from 1 too.
+                    if s.sequence not in old_seqs or s.path is None \
                             or old_seqs[s.sequence] != s.base:
                         try:
                             plan[self._snap_file(key, mid, s.sequence)] = \
@@ -1387,9 +1513,10 @@ class Storage:
                 for seq in set(old_seqs) - set(seqs):
                     plan[self._snap_file(key, mid, seq)] = None
                 itext = _dump(h.index())
-                if itext != w["index"].get(mid):
-                    plan[os.path.join(self._history_dir(key, mid),
-                                      "index.json")] = itext
+                path = os.path.join(self._history_dir(key, mid),
+                                    "index.json")
+                if itext != w["index"].get(mid) or path in unsure:
+                    plan[path] = itext
                     after["index"][mid] = itext
                 after["seqs"][mid] = seqs
             elif mid in w["index"]:
@@ -1416,6 +1543,12 @@ class Storage:
                 plan[os.path.join(sdir, "matches", mid)] = None
                 for d in ("matches", "index", "seqs", "hist"):
                     after[d].pop(mid, None)
+        # A match only a failed commit wrote, gone since (rolled back).
+        for path in unsure:
+            mid = os.path.basename(path)[:-5]
+            if path == self._match_file(key, mid) and mid not in mgr.matches:
+                plan[path] = None
+                plan[os.path.join(sdir, "matches", mid)] = None
         return plan, after
 
     # ---- critical-file copies (backups/) ----------------------------------
@@ -1465,9 +1598,7 @@ class Storage:
             kept[name] = kept.get(name, 0) + 1
             cap = min(count, log_count) if name in BACKED_UP_LOGS else count
             if kept[name] > cap or now - stamp > days * 86400:
-                size = _file_size(path)
-                _remove_path(path)
-                self._add_usage(key, -size)
+                self._drop_file(key, path)
 
     def _cut_backups(self, key: str, keep: Set[str]) -> int:
         """Delete server `key`'s oldest copy (one), keeping the newest of
@@ -1480,10 +1611,9 @@ class Storage:
         for _stamp, name, path in reversed(allb):
             if name in keep and newest.get(name) == path:
                 continue
-            size = _file_size(path)
-            _remove_path(path)
-            self._add_usage(key, -size)
-            return size or 1
+            freed = self._drop_file(key, path)
+            if freed:
+                return freed
         return 0
 
     @staticmethod
@@ -1568,6 +1698,8 @@ class Storage:
             return []
         key = mgr.guild_key
         w = self._written.setdefault(key, self._blank_written())
+        self.last_changed[key] = set()
+        self._retry_removals(key)
         msgs: List[str] = []
         plan, after = self._plan(mgr, w)
         self.last_changed[key] = {
@@ -1685,11 +1817,29 @@ class Storage:
                     if mid in mgr.matches and mgr.matches[mid].journal:
                         mgr.matches[mid].journal.segments = segs
                 self.rollback(mgr)
+                if self._unsure.get(key):
+                    # A save that failed before this one wrote part of what
+                    # the rollback took back.
+                    plan, after = self._plan(mgr, w)
+                    self._apply_plan(key, plan)
+                    self._written[key] = after
+                    self._measure(key)
                 self.last_changed[key] = set()
                 return [refusal + " The command was undone."]
-        self._apply_plan(plan)
+        try:
+            self._apply_plan(key, plan)
+        except OSError:
+            # Some files may be written: measure the folder anew.
+            self._measure(key)
+            raise
         self._written[key] = after
-        self._add_usage(key, fdelta)
+        if self._undeleted.get(key):
+            # A path written now is wanted, whatever was there before.
+            self._undeleted[key] -= {p for p, t in plan.items()
+                                     if t is not None}
+            self._measure(key)
+        else:
+            self._add_usage(key, fdelta)
         if any(os.path.dirname(p) == self.backup_dir(key) for p in plan):
             self.prune_backups(key)
         self._trim_before[key] = {
@@ -1704,18 +1854,77 @@ class Storage:
         self._maybe_purge_trash()
         return msgs
 
-    @staticmethod
-    def _apply_plan(plan: Dict[str, Optional[str]]) -> None:
-        """Write the new files (history index last), then delete the old:
-        a stop in between leaves extra files, never an index naming
-        snapshot files that are gone."""
+    def _apply_plan(self, key: str, plan: Dict[str, Optional[str]]) -> None:
+        """Write the new files (systems.json first, holding the systems that
+        leave until the matches are written; after the matches
+        workspace.json, then the history indexes), then delete the old: a
+        stop in between leaves extra files, never a match whose system isn't
+        there yet (which would lock the server), a channel showing a match
+        that isn't, or an index naming snapshot files that are gone. A file
+        the disk won't delete now is kept for the next commit to try again
+        (_retry_removals): a removed match's file left behind would bring
+        the match back at the next start."""
         writes = [(p, t) for p, t in plan.items() if t is not None]
-        writes.sort(key=lambda pt: os.path.basename(pt[0]) == "index.json")
+        sdir = self.server_dir(key)
+        rank = {os.path.join(sdir, "systems.json"): 0,
+                os.path.join(sdir, "workspace.json"): 2}
+        writes.sort(key=lambda pt: (
+            3 if os.path.basename(pt[0]) == "index.json"
+            else rank.get(pt[0], 1)))
+        self._unsure.setdefault(key, set()).update(p for p, _t in writes)
+        # A system that goes (renamed, or an undone rename) stays in the file
+        # until the matches that named it on disk are written: a stop in
+        # between left a match naming a system that isn't there.
+        syspath = os.path.join(sdir, "systems.json")
+        both = self._with_leaving_systems(key, plan.get(syspath))
+        if both is not None:
+            _write_text(syspath, both)
+            i = next((i for i, (p, _t) in enumerate(writes)
+                      if rank.get(p, 1) > 1
+                      or os.path.basename(p) == "index.json"), len(writes))
+            writes = writes[1:i] + writes[:1] + writes[i:]
         for path, text in writes:
             _write_text(path, text)
-        for path, text in plan.items():
-            if text is None:
-                _remove_path(path)
+        self._unsure.pop(key, None)
+        left = {path for path, text in plan.items()
+                if text is None and not _remove_path(path)}
+        if left:
+            print(f"⚠️ [{key}] the disk refused to delete {len(left)} old "
+                  f"file(s); trying again with the next save.")
+            self._undeleted.setdefault(key, set()).update(left)
+
+    def _with_leaving_systems(self, key: str,
+                              text: Optional[str]) -> Optional[str]:
+        """`text`, the systems.json about to be written, with the systems it
+        drops from the file on disk; None when it drops none."""
+        old = (self._written.get(key) or {}).get("systems")
+        if text is None or old is None:
+            return None
+        new, was = json.loads(text), json.loads(old)
+        leaving = {n: d for n, d in was.items() if n not in new}
+        return json.dumps({**new, **leaving}) if leaving else None
+
+    def _sweep_temp(self, key: str) -> None:
+        """Delete the temp files a stop in the middle of a write left in
+        server `key`'s folder (_write_text, logic.write_text_file)."""
+        n = sum(bool(self._drop_file(key, path))
+                for path in _temp_files(self.server_dir(key)))
+        if n:
+            print(f"🧹 [{key}] deleted {n} half-written file(s) from an "
+                  f"interrupted save.")
+
+    def _retry_removals(self, key: str) -> None:
+        """Delete what an earlier commit couldn't. It runs before the
+        commit writes, so a match made again under the id keeps its new
+        files."""
+        stray = {t for t in STRAY_TEMP_FILES
+                 if t.startswith(self.server_dir(key) + os.sep)}
+        STRAY_TEMP_FILES.difference_update(stray)
+        left = self._undeleted.get(key, set()) | stray
+        if left:
+            left = {path for path in left if not _remove_path(path)}
+            self._undeleted[key] = left
+            self._measure(key)
 
     def rollback(self, mgr: MatchManager) -> None:
         """Put server `mgr` back to what is on disk (the state after the last
@@ -1749,7 +1958,7 @@ class Storage:
                 _rollback_match(m, mgr, state)
             if m.system_name in mgr.systems:
                 mgr.apply_system_rules(m)
-            self._truncate_journal(key, m)
+            self._truncate_journal(mgr, m)
             itext = w["index"].get(mid)
             if itext is not None:
                 m.history = MatchHistory.from_index(
@@ -1766,12 +1975,21 @@ class Storage:
                 h._seq, h._turn_index = seq, turn
 
     # ---- command journals (journal.py) -----------------------------------
-    def _truncate_journal(self, key: str, m: Match) -> None:
+    def _truncate_journal(self, mgr: MatchManager, m: Match) -> None:
         """After a rollback: the match's journal as it is on disk (entries a
         refused command added go)."""
+        key = mgr.guild_key
         j = m.journal
         done = self._jwritten.get(key, {}).get(m.id)
-        if j is None or done is None:
+        if done is None:
+            return
+        if self._jfiles.get(key, {}).get(m.id) is not j:
+            # The refused command removed or replaced the match (a rerun):
+            # the journal of the one that is back is the one on disk.
+            self._load_journal(mgr, m)
+            self._jfiles.setdefault(key, {})[m.id] = m.journal
+            return
+        if j is None:
             return
         j.segments = [seg for seg in j.segments if seg["no"] in done]
         for seg in j.segments:
@@ -1787,6 +2005,9 @@ class Storage:
         """Bytes write_journals would add for journal segment `seg` of match
         `mid` (its header and entries not yet on disk)."""
         done = self._jwritten.get(key, {}).get(mid, {})
+        if all(seg is not x for x in getattr(
+                self._jfiles.get(key, {}).get(mid), "segments", ())):
+            done = {}
         n = len(seg["entries"])
         no = seg["no"]
         if no not in done or n < done[no]:
@@ -1812,40 +2033,78 @@ class Storage:
             return
         key = mgr.guild_key
         jw = self._jwritten.setdefault(key, {})
+        jf = self._jfiles.setdefault(key, {})
         for mid in [mid for mid in jw if mid not in mgr.matches]:
             del jw[mid]
+            jf.pop(mid, None)
+        try:
+            grown = self._write_journal_files(mgr, jw)
+        except OSError:
+            self._measure(key)
+            raise
+        self._add_usage(key, grown)
+
+    def _write_journal_files(self, mgr: MatchManager,
+                             jw: Dict[str, Dict[int, int]]) -> int:
+        """write_journals' files; returns the bytes the folder grew by."""
+        key = mgr.guild_key
         grown = 0
         for mid, m in mgr.matches.items():
             j = m.journal
             done = jw.setdefault(mid, {})
             jdir = self._journal_dir(key, mid)
             live = {seg["no"]: seg for seg in j.segments} if j else {}
+            jf = self._jfiles.setdefault(key, {})
+            if jf.get(mid) is not j:
+                # Another journal's files: each goes, or is written anew
+                # (a count no segment reaches).
+                for f in (os.listdir(jdir) if os.path.isdir(jdir) else ()):
+                    if f.split(".")[0].isdigit():
+                        done[int(f.split(".")[0])] = float("inf")
+                for no in done:
+                    done[no] = float("inf")
+                jf[mid] = j
             for no in [no for no in done if no not in live]:
+                gone = True
                 for ext in ("json", "jsonl"):
                     path = os.path.join(jdir, f"{no}.{ext}")
-                    grown -= _file_size(path)
-                    _remove_path(path)
-                del done[no]
+                    size = _file_size(path)
+                    if _remove_path(path):
+                        grown -= size
+                    else:
+                        gone = False    # tried again with the next save
+                if gone:
+                    del done[no]
             for no, seg in live.items():
                 n = len(seg["entries"])
                 head = os.path.join(jdir, f"{no}.json")
                 body = os.path.join(jdir, f"{no}.jsonl")
-                if no not in done or n < done[no]:
+                # Torn until its files are whole: an append the disk cut
+                # short would swallow the entries after it, so the next
+                # write puts the segment down anew.
+                torn = no in j.torn
+                if no in done and n == done[no] and not torn:
+                    continue
+                j.torn.add(no)
+                if no not in done or n < done[no] or torn:
                     grown -= _file_size(head) + _file_size(body)
                     _write_text(head, _dump(seg["start"]))
                     _write_text(body, "".join(_dump(e) + "\n"
                                               for e in seg["entries"]))
                     grown += _file_size(head) + _file_size(body)
-                elif n > done[no]:
+                else:
                     text = "".join(_dump(e) + "\n"
                                    for e in seg["entries"][done[no]:])
                     with open(body, "a", encoding="utf-8") as f:
                         f.write(text)
                     grown += len(text.encode("utf-8"))
                 done[no] = n
+                j.torn.discard(no)
             if not live and os.path.isdir(jdir):
-                _remove_path(jdir)
-        self._add_usage(key, grown)
+                size = _dir_size(jdir)
+                if _remove_path(jdir):
+                    grown -= size
+        return grown
 
     def _load_journal(self, mgr: MatchManager, m: Match) -> Optional[str]:
         from journal import Journal
@@ -1858,6 +2117,7 @@ class Storage:
             nos = sorted(int(f[:-5]) for f in os.listdir(jdir)
                          if f.endswith(".json") and f[:-5].isdigit())
             j = Journal()
+            torn: Set[int] = set()
             for no in nos:
                 start = self._read_json(os.path.join(jdir, f"{no}.json"))
                 entries = []
@@ -1870,13 +2130,20 @@ class Storage:
                             try:
                                 entries.append(json.loads(line))
                             except ValueError:
-                                break       # a write cut short: stop there
+                                entries.append(None)
+                            if entries[-1] is None or line[-1:] != "\n":
+                                # A write cut short: stop there, and write
+                                # the file anew before anything is appended.
+                                torn.add(no)
+                                break
                 j.segments.append({"no": no, "start": start,
-                                   "entries": entries})
+                                   "entries": [e for e in entries
+                                               if e is not None]})
             if j.segments:
                 last = [e.get("n", 0) for e in j.entries()]
                 j.next_n = (max(last) + 1 if last else
                             j.segments[-1]["start"].get("first_n", 1))
+                j.torn = torn
                 m.journal = j
         except Exception as ex:  # noqa: BLE001
             m.journal = None
@@ -1906,8 +2173,9 @@ class Storage:
             try:
                 w = self._written.setdefault(mgr.guild_key,
                                              self._blank_written())
+                self._retry_removals(mgr.guild_key)
                 plan, after = self._plan(mgr, w)
-                self._apply_plan(plan)
+                self._apply_plan(mgr.guild_key, plan)
                 self._written[mgr.guild_key] = after
                 self.write_journals(mgr)
             except Exception as ex:  # noqa: BLE001
@@ -1919,6 +2187,9 @@ class Storage:
         moved away), so the next commit writes everything fresh."""
         self._written[key] = self._blank_written()
         self._jwritten[key] = {}
+        self._jfiles.pop(key, None)
+        self._undeleted.pop(key, None)
+        self._unsure.pop(key, None)
 
     # ---- trash (`!server wipe`) ------------------------------------------
     def _maybe_purge_trash(self) -> None:
@@ -1981,9 +2252,11 @@ class Storage:
             if not os.path.isdir(d):
                 continue
             for f in os.listdir(d):
+                path = os.path.join(d, f)
+                if path in self.restoring:
+                    continue
                 try:
-                    out.append((float(f.partition("-")[0]),
-                                os.path.join(d, f)))
+                    out.append((float(f.partition("-")[0]), path))
                 except ValueError:
                     continue
         out.sort()
@@ -2002,13 +2275,20 @@ class Storage:
             if freed >= need:
                 break
             size = _file_size(path)
-            _remove_path(path)
+            if not _remove_path(path):
+                continue
             if TRASH_DIR in self._usage:
                 self._usage[TRASH_DIR] = max(
                     0, self._usage[TRASH_DIR] - size)
             n += 1
             freed += size
         return n, freed
+
+    def drop_kept_copy(self, path: str) -> None:
+        """Delete one kept match copy and take it off the trash's usage."""
+        size = _file_size(path)
+        if _remove_path(path) and TRASH_DIR in self._usage:
+            self._usage[TRASH_DIR] = max(0, self._usage[TRASH_DIR] - size)
 
     def _room_by_kept(self, key: str, need: Any) -> int:
         """Cut kept copies, oldest first, while growing server `key` by
@@ -2028,9 +2308,13 @@ class Storage:
         copies past 24 hours, and count it in the trash's usage at once
         (X30: indented copies 7x a match file, counted only after the next
         purge, which skipped these folders). Returns a note instead of
-        writing when the copy would pass the bot's total limit."""
+        writing when the copy would pass the bot's total limit; a disk that
+        refuses the copy is a VTTError, and the caller changes nothing."""
         d = os.path.join(self._trash_root(), key, kind)
-        os.makedirs(d, exist_ok=True)
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError as ex:
+            raise self._no_copy(mid, ex)
         before = _dir_size(d)
         now = time.time()
         for f in os.listdir(d):
@@ -2055,9 +2339,18 @@ class Storage:
                     + f" storage limit"
                     + (f" (the {cut} older kept match copies were cut)"
                        if cut else "") + ".")
-        write_text_file(os.path.join(d, f"{rec['at']:.3f}-{mid}.json"), text)
+        try:
+            _write_text(os.path.join(d, kept_copy_name(rec, mid)), text)
+        except OSError as ex:
+            raise self._no_copy(mid, ex)
         self._usage[TRASH_DIR] = self._usage.get(TRASH_DIR, 0) + size
         return None
+
+    @staticmethod
+    def _no_copy(mid: str, ex: OSError) -> VTTError:
+        return VTTError(f"The disk refused to keep a copy of `{mid}` in the "
+                        f"trash ({ex.strerror or type(ex).__name__}), so it "
+                        f"stays as it was.")
 
     def trash_entries(self, key: str) -> List[Tuple[float, str, str]]:
         """(time, scope, path) of server `key`'s trash entries, newest first."""
@@ -2095,18 +2388,26 @@ class Storage:
         if name:
             self._write_label(os.path.join(self._trash_root(), key), key,
                               str(name), TRASH_DIR)
-        moved = ["matches"] + (["systems.json", "saves", "templates",
+        ws = os.path.join(sdir, "workspace.json")
+        names = ["matches"] + (["systems.json", "saves", "templates",
                                 "prefabs"]
                                if scope == "all" else [])
-        for name in moved:
-            src = os.path.join(sdir, name)
-            if os.path.exists(src):
-                shutil.move(src, os.path.join(entry, name))
-        ws = os.path.join(sdir, "workspace.json")
-        if os.path.exists(ws):
-            shutil.copy2(ws, os.path.join(entry, "workspace.json"))
-            if scope == "all":
+        moved: List[Tuple[str, str]] = []
+        try:
+            if os.path.exists(ws):
+                shutil.copy2(ws, os.path.join(entry, "workspace.json"))
+            for name in names:
+                _move_if_there(os.path.join(sdir, name),
+                               os.path.join(entry, name), moved)
+            if scope == "all" and os.path.exists(ws):
                 os.remove(ws)
+        except OSError as e:
+            if not _move_back(moved):
+                self.forget(key)        # written anew by the next save
+            else:
+                _remove_path(entry)
+            raise VTTError(f"The disk refused ({e.strerror or e}): nothing "
+                           f"was wiped.")
         self._usage[key] = _dir_size(sdir) if os.path.isdir(sdir) else 0
         self._usage[TRASH_DIR] = _dir_size(self._trash_root())
         self.forget(key)
@@ -2116,12 +2417,9 @@ class Storage:
         if not self.persist:
             return
         w = self._written.setdefault(mgr.guild_key, self._blank_written())
+        self._retry_removals(mgr.guild_key)
         plan, after = self._plan(mgr, w)
-        for path, text in plan.items():
-            if text is None:
-                _remove_path(path)
-            else:
-                _write_text(path, text)
+        self._apply_plan(mgr.guild_key, plan)
         self._written[mgr.guild_key] = after
         self.write_journals(mgr)
 
@@ -2133,14 +2431,32 @@ class Storage:
         key = mgr.guild_key
         sdir = self.server_dir(key)
         os.makedirs(sdir, exist_ok=True)
-        for name in ("matches", "systems.json", "saves", "templates",
-                     "prefabs"):
-            src = os.path.join(entry, name)
-            if not os.path.exists(src):
-                continue
-            dest = os.path.join(sdir, name)
-            _remove_path(dest)
-            shutil.move(src, dest)
+        # The systems come first: a stop between would leave matches without
+        # theirs, which locks the server.
+        moved: List[Tuple[str, str]] = []
+        try:
+            for name in ("systems.json", "matches", "saves", "templates",
+                         "prefabs"):
+                src, dest = os.path.join(entry, name), os.path.join(sdir, name)
+                if os.path.exists(src) and not _remove_path(dest):
+                    raise OSError(f"{name} is in the way")
+                _move_if_there(src, dest, moved)
+            self._restore_workspace_file(mgr, entry, scope)
+        except OSError as e:
+            _move_back(moved)
+            self.forget(key)            # written anew by the next save
+            raise VTTError(f"The disk refused ({e.strerror or e}): the wipe "
+                           f"wasn't undone. Its data is still in the trash.")
+        _remove_path(entry)
+        self.forget(key)
+        self.load_server(mgr)
+        self._usage[key] = _dir_size(sdir)
+        self._usage[TRASH_DIR] = _dir_size(self._trash_root())
+
+    def _restore_workspace_file(self, mgr: MatchManager, entry: str,
+                                scope: str) -> None:
+        """The workspace.json part of restore_from_trash."""
+        sdir = self.server_dir(mgr.guild_key)
         ws_src = os.path.join(entry, "workspace.json")
         ws_dest = os.path.join(sdir, "workspace.json")
         if os.path.exists(ws_src):
@@ -2152,7 +2468,7 @@ class Storage:
                     old["role_perms"] = {c: list(ids) for c, ids in
                                          sorted(mgr.role_perms.items())}
                     _write_text(ws_dest, json.dumps(old, sort_keys=True))
-                except (OSError, ValueError, AttributeError):
+                except (ValueError, AttributeError):
                     shutil.copy2(ws_src, ws_dest)
             else:
                 # A matches-only wipe kept the defaults; restore the channel
@@ -2162,13 +2478,8 @@ class Storage:
                     cur = self._read_json(ws_dest)
                     cur["active_by_channel"] = old.get("active_by_channel") or {}
                     _write_text(ws_dest, json.dumps(cur, sort_keys=True))
-                except (OSError, ValueError):
+                except ValueError:
                     pass
-        _remove_path(entry)
-        self.forget(key)
-        self.load_server(mgr)
-        self._usage[key] = _dir_size(sdir)
-        self._usage[TRASH_DIR] = _dir_size(self._trash_root())
 
 
 DATA_DIR_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")

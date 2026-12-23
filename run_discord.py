@@ -1,0 +1,857 @@
+"""run_discord.py — play test_sequences.txt through the Discord adapter.
+
+run_scenarios.py runs the scenarios against the command layer, so nothing in
+discord_commands.py (posts, boards, buttons, menus) runs there. This script
+types the same commands into a fake Discord server: the real discord.py views
+and the real adapter, over fake channels, messages and clicks that hold
+Discord's limits. It connects to nothing and needs no token.
+
+What it adds to each scenario:
+  - a map board and a roster board on every match, each in a channel of its
+    own;
+  - clicks on the buttons and menus the bot posts, by the host or whoever is
+    typing, some of them reaching the bot too late for Discord to take an
+    answer, some pressed twice at once; buttons that run out of time;
+  - in half the scenarios, a channel that sometimes refuses the bot's posts
+    (Missing Permissions);
+  - in half the scenarios, commands from two channels at the same moment.
+
+What it reports:
+  - an exception out of the adapter, a "💥 Unexpected error" reply, an entry
+    in the bot's error log;
+  - a post, a menu or a form Discord would refuse (too long, too many
+    options, an empty label, ...);
+  - a click the bot never answered; a click that came too late and changed
+    a match, or closed its menu, anyway; a question answered twice by a
+    double click;
+  - a board that shows something else than a board drawn now, and a board
+    left up for a match that is gone.
+It checks no reply wording: the `??` lines belong to run_scenarios.py, and
+the clicks here change what later commands find.
+
+Usage:
+    python run_discord.py                # every scenario, about a minute
+    python run_discord.py 1470 1482      # only these
+    python run_discord.py --seed 7       # other clicks, other refused posts
+    python run_discord.py --every 10     # each tenth scenario
+    python run_discord.py --images       # image boards (Pillow; slow)
+    python run_discord.py -j 2           # worker processes
+
+What happens in a scenario follows from the seed and its number, so a
+finding comes back with `python run_discord.py <number> --seed <seed>`.
+
+Needs discord.py (`pip install discord.py`). Exit code: 0 clean, 1 with
+findings, 2 when discord.py is missing.
+"""
+from __future__ import annotations
+import argparse
+import asyncio
+import concurrent.futures
+import contextlib
+import io
+import os
+import random
+import re
+import shutil
+import sys
+import tempfile
+import time
+import traceback
+import types
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import discord
+    from discord.ext import commands
+except ImportError as _ex:
+    print(f"run_discord.py needs discord.py: pip install discord.py ({_ex})")
+    sys.exit(2)
+
+import discord_commands as adapter
+import run_scenarios
+import vtt_commands
+from logic import LOCAL_WORKSPACE, state_text
+from storage import open_workspaces, reload_workspaces
+
+HOST_ID = 100                 # the server's administrator and bot owner
+REFUSED_POSTS = 0.15          # of the commands in a refusing scenario
+OVERLAPS = 0.3                # of the commands in an overlapping scenario
+CLICKS = 0.95                 # of the commands with something to click
+LATE_CLICKS = 0.05            # of the clicks
+DOUBLE_CLICKS = 0.1           # of the clicks
+MORE_BOARDS = 0.05            # of the commands: a board where they are typed
+TIMEOUTS = 0.02               # of the commands: some buttons run out
+CHUNK = 12                    # scenarios handed to a worker at a time
+
+Finding = Tuple[int, str, str]
+
+# The buttons that take one answer (a pan arrow or an action's button may be
+# pressed again).
+ONE_ANSWER = (adapter._ApprovalView, adapter._ResumeView,
+              adapter._SuggestView, adapter._ChoiceView, adapter._ConfirmView)
+
+_commands_run = 0
+_registry_run = vtt_commands.registry.run
+
+
+async def _counted_run(*args, **kw):
+    """registry.run, counting the commands the adapter starts."""
+    global _commands_run
+    _commands_run += 1
+    return await _registry_run(*args, **kw)
+
+vtt_commands.registry.run = _counted_run
+
+
+# --- Discord, as far as the adapter sees it --------------------------------
+
+class _Http:
+    """The response object a discord.py exception carries."""
+
+    def __init__(self, status: int, reason: str) -> None:
+        self.status, self.reason = status, reason
+
+
+def _forbidden() -> discord.Forbidden:
+    return discord.Forbidden(_Http(403, "Forbidden"), "Missing Permissions")
+
+
+def _too_late() -> discord.NotFound:
+    return discord.NotFound(_Http(404, "Not Found"), "Unknown interaction")
+
+
+def _view_problem(view) -> Optional[str]:
+    """Why Discord would refuse a message's buttons and menus, or None."""
+    view.to_components()
+    items = view.children
+    if len(items) > 25:
+        return f"{len(items)} components (25 at most)"
+    for item in items:
+        if isinstance(item, discord.ui.Button):
+            label = item.label or ""
+            if not label.strip():
+                return "a button without a label"
+            if len(label) > 80:
+                return f"a button label of {len(label)} characters"
+        elif isinstance(item, discord.ui.Select):
+            if not 1 <= len(item.options) <= 25:
+                return f"a menu of {len(item.options)} options"
+            if len(item.placeholder or "") > 150:
+                return "a menu placeholder over 150 characters"
+            values = [o.value for o in item.options]
+            if len(set(values)) != len(values):
+                return "a menu with two options of one value"
+            for o in item.options:
+                if not o.label.strip() or len(o.label) > 100:
+                    return f"a menu option labelled {o.label[:40]!r}"
+    return None
+
+
+def _form_problem(form) -> Optional[str]:
+    if not 1 <= len(form.title) <= 45:
+        return f"a form title of {len(form.title)} characters"
+    for item in form.children:
+        label = item.to_component_dict().get("label") or ""
+        if not 1 <= len(label) <= 45:
+            return f"a form field label of {len(label)} characters"
+    return None
+
+
+def _picture(file) -> Optional[bytes]:
+    if file is None:
+        return None
+    file.fp.seek(0)
+    return file.fp.read()
+
+
+class FakeMessage:
+    """A posted message: its text, attachment and buttons."""
+    count = 0
+
+    def __init__(self, channel, content=None, view=None, file=None) -> None:
+        FakeMessage.count += 1
+        self.id = FakeMessage.count
+        self.channel = channel
+        self.content, self.view, self.picture = None, None, None
+        self._show(content, view, _picture(file))
+
+    def _show(self, content, view, picture) -> None:
+        if len(content or "") > 2000:
+            raise discord.HTTPException(
+                _Http(400, "Bad Request"), f"{len(content)} characters")
+        if not (content or "").strip() and picture is None:
+            raise discord.HTTPException(
+                _Http(400, "Bad Request"), "an empty message")
+        if view is not None:
+            problem = _view_problem(view)
+            if problem:
+                raise discord.HTTPException(_Http(400, "Bad Request"), problem)
+        self.content, self.view, self.picture = content, view, picture
+
+    async def edit(self, **change) -> None:
+        await asyncio.sleep(0)
+        if self.channel is not None and self.channel.refuses:
+            raise _forbidden()
+        picture = self.picture
+        if "attachments" in change:
+            files = change["attachments"] or [None]
+            picture = _picture(files[0])
+        try:
+            self._show(change.get("content", self.content),
+                       change.get("view", self.view), picture)
+        except discord.HTTPException as ex:
+            if self.channel is not None:
+                self.channel.guild.report(f"an edit Discord refuses: {ex.text}")
+            raise
+
+    async def delete(self) -> None:
+        if self.channel.refuses:
+            raise _forbidden()
+        self.channel.messages.remove(self)
+
+    def shows(self) -> tuple:
+        return self.content, self.picture
+
+
+class _Sketch(FakeMessage):
+    """A message nobody sees: a board is drawn on it to compare."""
+
+    def __init__(self) -> None:
+        self.channel = None
+        self.content, self.view, self.picture = None, None, None
+
+
+class FakeChannel:
+    def __init__(self, guild: "FakeGuild", cid: int) -> None:
+        self.guild, self.id = guild, cid
+        self.messages: List[FakeMessage] = []
+        self.refuses = False      # the bot may not post here just now
+
+    @property
+    def key(self) -> str:
+        return f"{self.guild.id}:{self.id}"
+
+    async def send(self, content=None, *, view=None, file=None,
+                   **_kw) -> FakeMessage:
+        await asyncio.sleep(0)
+        if self.refuses:
+            raise _forbidden()
+        try:
+            msg = FakeMessage(self, content, view, file)
+        except discord.HTTPException as ex:
+            self.guild.report(f"a post Discord refuses: {ex.text}")
+            raise
+        self.messages.append(msg)
+        if "💥 Unexpected" in (content or ""):
+            self.guild.report(f"crash: {content[:200]}")
+        return msg
+
+
+class FakeGuild:
+    """A server: its channels, members and roles."""
+    filesize_limit = 10 << 20
+
+    def __init__(self, gid: int, name: str, report, roles=()) -> None:
+        self.id, self.name, self.report = gid, name, report
+        self.roles = [types.SimpleNamespace(id=gid, name="@everyone")]
+        self.roles += [types.SimpleNamespace(id=9000 + i, name=r)
+                       for i, r in enumerate(roles)]
+        self.channels: Dict[int, FakeChannel] = {}
+        self.members: Dict[int, Any] = {}
+
+    def channel(self, cid: int) -> FakeChannel:
+        if cid not in self.channels:
+            self.channels[cid] = FakeChannel(self, cid)
+        return self.channels[cid]
+
+    def member(self, uid: int, name: str, admin: bool = False):
+        if uid not in self.members:
+            self.members[uid] = types.SimpleNamespace(
+                id=uid, name=name, display_name=name, bot=False,
+                roles=[self.roles[0]],
+                guild_permissions=types.SimpleNamespace(administrator=admin))
+        return self.members[uid]
+
+    def get_channel(self, cid: int):
+        return self.channels.get(cid)
+
+    def get_member(self, uid: int):
+        return self.members.get(uid)
+
+    async def fetch_member(self, uid: int):
+        raise _too_late()
+
+
+class FakeBot:
+    """What wire_commands asks of a discord.py Bot."""
+
+    def __init__(self, guilds: List[FakeGuild]) -> None:
+        self.guilds = guilds
+        self.typed: Dict[str, Any] = {}
+        self.ready: List[Any] = []
+        self.on_error = None
+
+    async def application_info(self):
+        return types.SimpleNamespace(
+            team=None, owner=types.SimpleNamespace(id=HOST_ID))
+
+    def get_command(self, name: str):
+        return self.typed.get(name)
+
+    def remove_command(self, name: str) -> None:
+        self.typed.pop(name, None)
+
+    def add_listener(self, func, name: str) -> None:
+        if name == "on_ready":
+            self.ready.append(func)
+
+    def command(self, name: str, **_kw):
+        def register(func):
+            self.typed[name] = func
+            return func
+        return register
+
+    def event(self, func):
+        if func.__name__ == "on_command_error":
+            self.on_error = func
+        return func
+
+
+class FakeContext:
+    """The context discord.py hands a command for one typed message."""
+
+    def __init__(self, channel: FakeChannel, user, content: str) -> None:
+        self.channel, self.guild, self.author = channel, channel.guild, user
+        self.prefix, self.command = "!", None
+        self.message = types.SimpleNamespace(content=content)
+        self.invoked_with = (content.lstrip("! ").split() or [""])[0]
+
+    async def send(self, content=None, **kw) -> FakeMessage:
+        return await self.channel.send(content, **kw)
+
+
+class FakeResponse:
+    """A click's one answer (Discord takes a second as an error)."""
+
+    def __init__(self, click: "FakeClick") -> None:
+        self._click, self._done = click, False
+
+    def is_done(self) -> bool:
+        return self._done
+
+    async def _answer(self) -> None:
+        await asyncio.sleep(0)
+        if self._click.late:
+            raise _too_late()
+        if self._done:
+            raise discord.InteractionResponded(self._click)
+        self._done = True
+
+    async def defer(self, **_kw) -> None:
+        await self._answer()
+
+    async def send_message(self, content=None, *, view=None, **_kw) -> None:
+        await self._answer()
+        self._click.replies.append(
+            FakeMessage(self._click.channel, content, view))
+
+    async def edit_message(self, **change) -> None:
+        await self._answer()
+        await self._click.message.edit(**change)
+
+    async def send_modal(self, form) -> None:
+        await self._answer()
+        self._click.form = form
+
+
+class FakeClick:
+    """One press of a button, pick from a menu or form sent."""
+
+    def __init__(self, user, message: FakeMessage, values=(),
+                 late: bool = False) -> None:
+        self.user, self.message, self.late = user, message, late
+        self.channel, self.guild = message.channel, message.channel.guild
+        self.channel_id = self.channel.id
+        self.data = {"values": list(values)}
+        self.response = FakeResponse(self)
+        self.followup = types.SimpleNamespace(send=self._follow_up)
+        self.replies: List[FakeMessage] = []
+        self.form = None
+
+    async def _follow_up(self, content=None, *, view=None, file=None,
+                         **_kw) -> FakeMessage:
+        msg = FakeMessage(self.channel, content, view, file)
+        self.replies.append(msg)
+        return msg
+
+
+# --- A scenario played on it -----------------------------------------------
+
+def _short(line: str) -> str:
+    line = line.replace("\n", "\\n")
+    return line if len(line) <= 160 else line[:159] + "…"
+
+
+class Table:
+    """One scenario on its own fake Discord and temp data folder."""
+
+    def __init__(self, num: int, cmds: List[str], seed: int,
+                 images: bool) -> None:
+        self.num, self.cmds, self.images = num, cmds, images
+        self.rnd = random.Random(f"{seed}/{num}")
+        self.refusing = self.rnd.random() < 0.5
+        self.overlapping = self.rnd.random() < 0.5
+        self.at = ""                      # what is being played, for reports
+        self.found: List[Finding] = []
+        self.stats = {"commands": 0, "clicks": 0, "boards": 0}
+        self.root = tempfile.mkdtemp(prefix="fcs_discord_")
+        # The roles the scenario's players hold, on every server.
+        self.roles = sorted({r for ln in cmds
+                             for m in re.findall(r"\broles=(\S+)", ln)
+                             for r in m.split(",") if r})
+        self.guilds: Dict[str, FakeGuild] = {}
+        self.guild = self._guild(LOCAL_WORKSPACE)
+        self.channel_name = "CLI"
+        # A name `!as player` uses reads as a mention of that member in the
+        # words that name a user.
+        self.player_ids: Dict[str, int] = {"cli": HOST_ID}
+        for ln in cmds:
+            m = re.match(r"!as\s+player\s+(\w+)", ln)
+            if m and "=" not in m.group(0):
+                self.player_ids.setdefault(m.group(1),
+                                           200 + len(self.player_ids))
+        self.user_name: Optional[str] = None        # None = the host
+        self.boarded: set = set()                   # (server, match)
+        for registry in (adapter._boards, adapter._roster_boards,
+                         adapter._UNPOSTABLE_NOTED):
+            registry.clear()
+        self.workspaces = open_workspaces(self.root)
+        self.bot = FakeBot(list(self.guilds.values()))
+        adapter.wire_commands(self.bot, self.workspaces)
+
+    def report(self, what: str) -> None:
+        self.found.append((self.num, _short(self.at), what))
+
+    # Who types, and where.
+    def _guild(self, key: str) -> FakeGuild:
+        if key not in self.guilds:
+            self.guilds[key] = FakeGuild(
+                len(self.guilds) + 1, f"Server {key}", self.report, self.roles)
+        return self.guilds[key]
+
+    @property
+    def channel(self) -> FakeChannel:
+        cid = 10 if self.channel_name == "CLI" else \
+            20 + sum(map(ord, self.channel_name))
+        return self.guild.channel(cid)
+
+    @property
+    def host(self):
+        return self.guild.member(HOST_ID, "Host", admin=True)
+
+    @property
+    def user(self):
+        if self.user_name is None:
+            return self.host
+        return self.guild.member(
+            self.player_ids.setdefault(self.user_name,
+                                       200 + len(self.player_ids)),
+            self.user_name)
+
+    @property
+    def mgr(self):
+        return self.workspaces.get(self.guild.id)
+
+    async def say(self, channel: FakeChannel, user, text: str) -> None:
+        """A message typed in a channel, routed as discord.py routes it."""
+        ctx = FakeContext(channel, user, text)
+        func = self.bot.typed.get(ctx.invoked_with.lower())
+        if func is not None:
+            await func(ctx)
+        else:
+            await self.bot.on_error(ctx, commands.CommandNotFound())
+
+    @contextlib.contextmanager
+    def reported(self, what: str):
+        """An exception out of the adapter is a finding; play goes on."""
+        try:
+            yield
+        except Exception as ex:  # noqa: BLE001 - every one is a finding
+            frames = traceback.extract_tb(ex.__traceback__)
+            # The bot's own line, not the fake's that refused.
+            frame = next((f for f in reversed(frames) if os.path.basename(
+                f.filename) != os.path.basename(__file__)), frames[-1])
+            self.report(f"{what} raised {type(ex).__name__}: {str(ex)[:200]} "
+                        f"({os.path.basename(frame.filename)}:{frame.lineno})")
+
+    # The scenario's lines.
+    async def play(self) -> None:
+        try:
+            await self._ready()
+            for line in self.cmds:
+                self.at = line
+                if line.startswith("?file "):
+                    run_scenarios._file_action(
+                        line, self.workspaces, types.SimpleNamespace(
+                            guild_key=str(self.guild.id)))
+                elif line.startswith(("?pick ", "?choose ")):
+                    await self._answer(line.split(" ", 1)[1].strip())
+                elif re.match(r"!as\b", line):
+                    await self._play_as(line.split()[1:])
+                elif line.startswith("!"):
+                    await self._type(line)
+                    await self._maybe_click()
+                    if self.rnd.random() < MORE_BOARDS:
+                        await self._post_board_here()
+                    if self.rnd.random() < TIMEOUTS:
+                        await self._run_out()
+            self.at = "(end)"
+            await self._run_out()
+            # A scenario that damages files (`?file`) fills the log itself.
+            log = [] if any(c.startswith("?file ") for c in self.cmds) \
+                else self.workspaces.crashes.entries
+            for entry in log:
+                self.at = str(entry.get("command") or "")
+                self.report(f"error log: {str(entry.get('error'))[:200]}")
+        finally:
+            shutil.rmtree(self.root, ignore_errors=True)
+
+    async def _ready(self) -> None:
+        self.at = "(startup)"
+        for func in self.bot.ready:
+            with self.reported("on_ready"):
+                await func()
+        if self.images:
+            await self.say(self.channel, self.host,
+                           "!system set default map_render_mode image")
+
+    async def _type(self, line: str) -> None:
+        text = run_scenarios.chat_text(line)
+        names = "|".join(map(re.escape, self.player_ids))
+        text = re.sub(rf"(\buser=|^!host \w+ )({names})\b",
+                      lambda m: f"{m.group(1)}<@{self.player_ids[m.group(2)]}>",
+                      text)
+        self.stats["commands"] += 1
+        channel = self.channel
+        channel.refuses = self.refusing and self.rnd.random() < REFUSED_POSTS
+        typed = [self.say(channel, self.user, text)]
+        if self.overlapping and self.rnd.random() < OVERLAPS:
+            typed.append(self.say(
+                self.guild.channel(11), self.host, self.rnd.choice(
+                    ["!list", "!map", "!state", "!turn", "!turn next",
+                     "!undo command 1", "!map autoupdate on", "!match list",
+                     "!whoami"])))
+        try:
+            for result in await asyncio.gather(*typed, return_exceptions=True):
+                if isinstance(result, Exception):
+                    with self.reported("the command"):
+                        raise result
+        finally:
+            channel.refuses = False
+        await self._check_boards()
+        await self._post_boards()
+
+    async def _post_boards(self) -> None:
+        """A channel with boards for each match that has none yet."""
+        for mid in list(self.mgr.matches):
+            if (self.guild.id, mid) in self.boarded:
+                continue
+            self.boarded.add((self.guild.id, mid))
+            channel = self.guild.channel(500 + len(self.boarded))
+            roster = self.rnd.choice(["!list autoupdate on",
+                                      "!state autoupdate on reserve=3"])
+            for text in (f"!match use {mid}", roster, "!map autoupdate on"):
+                with self.reported(text):
+                    await self.say(channel, self.host, text)
+
+    async def _post_board_here(self) -> None:
+        text = self.rnd.choice(["!map autoupdate on", "!list autoupdate on",
+                                "!state autoupdate on reserve=3"])
+        with self.reported(text):
+            await self.say(self.channel, self.host, text)
+
+    async def _play_as(self, words: List[str]) -> None:
+        """A `!as` line: who types and where, and the test hooks (a restart,
+        idle hours, waiting). On Discord a view is the channel's binding."""
+        what, rest = (words[0].lower() if words else ""), words[1:]
+        if what in ("host", "owner"):
+            self.user_name = None
+        elif what == "player":
+            self.user_name = next((w for w in rest if "=" not in w), "player")
+            held = [r for w in rest if w.startswith("roles=")
+                    for r in w[len("roles="):].split(",")]
+            self.user.roles = [r for r in self.guild.roles
+                               if r.name == "@everyone" or r.name in held]
+        elif what == "channel" and rest:
+            self.channel_name = rest[0]
+        elif what == "server":
+            self.guild = self._guild(rest[0] if rest else LOCAL_WORKSPACE)
+        elif what == "servername" and rest:
+            self.guild.name = " ".join(rest)
+        elif what == "view":
+            team = rest[0] if rest else "omniscient"
+            if team.lower() in ("clear", "all", "full"):
+                team = "omniscient"
+            with self.reported("binding the view"):
+                await self.say(self.channel, self.host,
+                               f"!match bind pov={team}")
+        elif what == "restart":
+            reload_workspaces(self.workspaces)
+            # The boards and buttons of the last run are dead messages.
+            adapter._boards.clear()
+            adapter._roster_boards.clear()
+            for guild in self.guilds.values():
+                for channel in guild.channels.values():
+                    for msg in channel.messages:
+                        msg.view = None
+            self.boarded.clear()
+            await self._ready()
+        elif what in ("idle", "wait"):
+            ctx = run_scenarios._Ctx()
+            ctx.guild_key = str(self.guild.id)
+            await vtt_commands.registry.run("as", words, ctx, self.mgr)
+
+    # Buttons and menus.
+    @staticmethod
+    def _clickable(channel: FakeChannel) -> List[FakeMessage]:
+        return [m for m in channel.messages
+                if m.view is not None and not m.view.is_finished()
+                and any(not i.disabled for i in m.view.children)]
+
+    async def _maybe_click(self) -> None:
+        """Press something: mostly what is newest where the commands are
+        typed, else in any channel (the boards)."""
+        messages = self._clickable(self.channel)[-3:]
+        if not messages or self.rnd.random() < 0.2:
+            messages = [m for c in self.guild.channels.values()
+                        for m in self._clickable(c)]
+        if not messages or self.rnd.random() >= CLICKS:
+            return
+        message = self.rnd.choice(messages)
+        item = self.rnd.choice([i for i in message.view.children
+                                if not i.disabled])
+        user = self.rnd.choice([self.host, self.user])
+        fault = self.rnd.random()
+        await self._click(user, message, item, late=fault < LATE_CLICKS,
+                          twice=fault > 1 - DOUBLE_CLICKS)
+
+    async def _answer(self, pick: str) -> None:
+        """A `?pick` / `?choose` line: press what it names on the newest
+        message holding it."""
+        wanted = {pick, "No" if pick == "no" else
+                  "Cancel" if pick.lower() == "cancel" else pick}
+        for message in reversed(self._clickable(self.channel)):
+            for item in message.view.children:
+                if isinstance(item, discord.ui.Select):
+                    value = next((o.value for o in item.options
+                                  if o.label == pick), None)
+                    if value is not None:
+                        return await self._click(self.user, message, item,
+                                                 value=value)
+                elif item.label in wanted or item.label == "Choose" \
+                        or item.label.startswith("Enter a number"):
+                    return await self._click(self.user, message, item,
+                                             value=pick)
+
+    async def _click(self, user, message: FakeMessage, item,
+                     value: Optional[str] = None, late: bool = False,
+                     twice: bool = False) -> None:
+        name = getattr(item, "label", None) or "menu"
+        typed, self.at = self.at, f"{_short(self.at)} > click [{name}]" \
+            + (" too late" if late else " twice" if twice else "")
+        self.stats["clicks"] += 1
+        values = []
+        if isinstance(item, discord.ui.Select):
+            known = [o.value for o in item.options]
+            values = [value if value in known else self.rnd.choice(known)]
+            item._values = values
+        click = FakeClick(user, message, values, late)
+        before = self._matches_now() if late else None
+        ran = _commands_run
+        view = message.view
+        with self.reported("the click"):
+            presses = [item.callback(click)]
+            if twice:
+                presses.append(item.callback(FakeClick(user, message, values)))
+            for result in await asyncio.gather(*presses,
+                                               return_exceptions=True):
+                if isinstance(result, Exception):
+                    raise result
+            if twice and isinstance(view, ONE_ANSWER) \
+                    and _commands_run > ran + 1:
+                self.report(f"a double click ran {_commands_run - ran} "
+                            f"commands")
+            if late:
+                if self._matches_now() != before:
+                    self.report("a click Discord no longer took an answer "
+                                "for changed a match")
+                if view.is_finished() or getattr(view, "_answered", False):
+                    self.report("a click Discord no longer took an answer "
+                                "for used the buttons up")
+            elif not click.response.is_done():
+                self.report("the click was never answered")
+            if click.form is not None:
+                await self._fill(user, message, click.form, value)
+            for reply in click.replies:
+                # A private menu: only the clicker sees it, and uses it.
+                if reply.view is not None and reply.view.children:
+                    await self._click(user, reply, reply.view.children[0],
+                                      value)
+        await self._check_boards()
+        self.at = typed
+
+    async def _fill(self, user, message: FakeMessage, form,
+                    value: Optional[str]) -> None:
+        problem = _form_problem(form)
+        if problem:
+            self.report(f"a form Discord refuses: {problem}")
+        for field in form.children:
+            field._value = value or self.rnd.choice(["1", "x", "3", "99999"])
+        sent = FakeClick(user, message)
+        await form.on_submit(sent)
+        if not sent.response.is_done():
+            self.report("the form was never answered")
+
+    async def _run_out(self) -> None:
+        """Half the buttons with a time limit reach it."""
+        for guild in self.guilds.values():
+            for channel in guild.channels.values():
+                for message in list(channel.messages):
+                    view = message.view
+                    if view is None or view.timeout is None \
+                            or view.is_finished() or self.rnd.random() < 0.5:
+                        continue
+                    with self.reported(f"{type(view).__name__}.on_timeout"):
+                        await view.on_timeout()
+                    view.stop()
+
+    def _matches_now(self) -> Dict[str, str]:
+        """Every match of the server as text, its cameras left out."""
+        out = {}
+        for mid, m in self.mgr.matches.items():
+            state = dict(m.to_dict(include_history=False))
+            state.pop("channel_views", None)
+            out[mid] = state_text(state)
+        return out
+
+    # The boards.
+    async def _check_boards(self) -> None:
+        """Every board on screen against one drawn now."""
+        for guild in self.guilds.values():
+            mgr = self.workspaces.peek(str(guild.id))
+            if mgr is None:
+                continue
+            for key, entry in list(adapter._boards.items()):
+                if entry["workspace"] == mgr.guild_key:
+                    await self._check_board(
+                        mgr, key, "map", entry["match_id"],
+                        [entry["message"]], lambda m, n: [None])
+            for (key, kind), entry in list(adapter._roster_boards.items()):
+                if entry["workspace"] == mgr.guild_key:
+                    await self._check_board(
+                        mgr, key, kind, entry["match_id"], entry["messages"],
+                        lambda m, n: adapter._roster_contents(
+                            mgr, m, key, kind, n))
+
+    async def _check_board(self, mgr, key: str, kind: str, mid: str,
+                           messages: List[FakeMessage], contents) -> None:
+        """One board: `contents` gives the text each message should show,
+        None where the map is drawn."""
+        self.stats["boards"] += 1
+        m = mgr.matches.get(mid)
+        if m is None:
+            return self.report(f"the {kind} board of `{mid}` stays up, and "
+                               f"the match is gone")
+        for i, (message, text) in enumerate(
+                zip(messages, contents(m, len(messages)))):
+            now = _Sketch()
+            if text is None:
+                await adapter._apply_board(now, m, key, mgr, kind)
+            else:
+                now.content = text
+            if now.shows() != message.shows():
+                self.report(f"the {kind} board of `{mid}` is out of date "
+                            f"(message {i + 1})")
+
+
+# --- The run ----------------------------------------------------------------
+
+def _play_chunk(chunk: List[Tuple[int, List[str]]], seed: int,
+                images: bool) -> Tuple[List[Finding], Dict[str, int]]:
+    """A worker's share: each scenario on a table of its own."""
+    async def play() -> Tuple[List[Finding], Dict[str, int]]:
+        found: List[Finding] = []
+        stats: Dict[str, int] = {}
+        for num, cmds in chunk:
+            # The bot's console lines are no part of the check.
+            with contextlib.redirect_stdout(io.StringIO()):
+                table = Table(num, cmds, seed, images)
+                await table.play()
+            found += table.found
+            for k, n in table.stats.items():
+                stats[k] = stats.get(k, 0) + n
+        return found, stats
+    return asyncio.run(play())
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Play test_sequences.txt through the Discord adapter on "
+                    "a fake Discord server.")
+    ap.add_argument("numbers", nargs="*", type=int,
+                    help="scenario numbers (default: all)")
+    ap.add_argument("--seed", type=int, default=1,
+                    help="picks the clicks, refused posts and overlaps")
+    ap.add_argument("--every", type=int, default=1, metavar="N",
+                    help="only each Nth scenario")
+    ap.add_argument("--images", action="store_true",
+                    help="maps as images (needs Pillow; slow)")
+    ap.add_argument("-j", "--jobs", type=int,
+                    default=min(8, os.cpu_count() or 1),
+                    help="worker processes")
+    args = ap.parse_args()
+    if args.images:
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            print("--images needs Pillow: pip install Pillow")
+            return 2
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "test_sequences.txt")
+    scenarios = [(num, cmds) for num, _title, cmds, _allows
+                 in run_scenarios.parse_scenarios(path)]
+    if args.numbers:
+        missing = set(args.numbers) - {num for num, _c in scenarios}
+        if missing:
+            print("No scenario " + ", ".join(map(str, sorted(missing))))
+            return 1
+        scenarios = [s for s in scenarios if s[0] in set(args.numbers)]
+    scenarios = scenarios[::max(1, args.every)]
+    chunks = [scenarios[i:i + CHUNK] for i in range(0, len(scenarios), CHUNK)]
+
+    start = time.time()
+    found: List[Finding] = []
+    stats: Dict[str, int] = {}
+    if args.jobs <= 1 or len(chunks) <= 1:
+        results = [_play_chunk(c, args.seed, args.images) for c in chunks]
+    else:
+        with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
+            results = list(pool.map(
+                _play_chunk, chunks, [args.seed] * len(chunks),
+                [args.images] * len(chunks)))
+    for part, counts in results:
+        found += part
+        for k, n in counts.items():
+            stats[k] = stats.get(k, 0) + n
+    for num, at, what in found:
+        print(f"[{num}] {at}\n      {what}")
+    print(f"{len(scenarios)} scenario(s) on Discord, seed {args.seed}: "
+          f"{stats.get('commands', 0)} commands, {stats.get('clicks', 0)} "
+          f"clicks, {stats.get('boards', 0)} boards compared, "
+          f"{time.time() - start:.0f} s; {len(found)} finding(s).")
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

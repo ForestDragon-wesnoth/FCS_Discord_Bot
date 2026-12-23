@@ -384,6 +384,8 @@ passives still fire.)
 """
 from __future__ import annotations
 import ast
+import gc
+import functools
 import inspect
 import keyword as _pykeyword
 import copy
@@ -391,16 +393,36 @@ import math
 import itertools
 import json
 import re
+import sys
 import contextvars
 import contextlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import random
 
-from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
+from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_HOLDING_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
 from logic import segment_pieces as _segment_pieces
 from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
+from logic import near_whole, whole_number
+from logic import HOOK_SPENT, run_in_hook_chain
+
+# Every evaluation builds a namespace of closures that refer to each other,
+# so only the garbage collector frees it. At Python's default (a collection
+# every 700 new objects) one evaluation set off several, each rescanning the
+# namespaces of the formulas it is nested in: a chain of nested hooks spent
+# two thirds of its time there. One evaluation leaves a few thousand objects,
+# so 10,000 collects every few evaluations.
+if 0 < gc.get_threshold()[0] < 10000:
+    gc.set_threshold(10000, *gc.get_threshold()[1:])
+
+# One nested hook takes 11 to 17 Python frames (the write, the passive, its
+# formula, a `!func` it calls). At Python's default of 1000 a chain ended
+# after some 58 hooks, short of the recursion rules' own defaults (64), and
+# sooner inside a replay or a batch. 3000 leaves the rules in charge; a 1 MB
+# C stack holds several times that.
+if sys.getrecursionlimit() < 3000:
+    sys.setrecursionlimit(3000)
 
 
 class FormulaError(VTTError):
@@ -519,18 +541,71 @@ def _code_only(src: str) -> str:
 
 def _known_unit(name: str, match: Any = None) -> bool:
     """`name` is the id of a unit (or a corpse) of `match`, else of any
-    match of the command's server."""
+    match of the command's server. One the running command's view can't
+    see isn't one (the hint would confirm it is there)."""
     matches = [match] if match is not None else []
     if not matches:
         mgr = CURRENT_WORKSPACE.get()
         matches = list(getattr(mgr, "matches", {}).values()) if mgr else []
     for m in matches:
         try:
-            if name in m.entities or m.find_corpse(name) is not None:
+            pov = m.command_pov()
+            e = m.entities.get(name)
+            if e is not None and (pov is None or m.own_team_unit(e, pov)
+                                  or m.entity_visible_to(name, pov)):
+                return True
+            c = m.find_corpse(name) if e is None else None
+            if c is not None and (pov is None or m.corpse_visible_to(
+                    name, c[2], c[0], c[1], pov, c[3])):
                 return True
         except Exception:
             continue
     return False
+
+
+# What to write in the place of Python that formulas don't have, by the
+# node a "Disallowed syntax" refusal names.
+_DISALLOWED_RE = re.compile(r"Disallowed syntax: (\w+)")
+_LIST_BUILD_HINT = ("Build it with `map_with(items, lambda x: ...)`, "
+                    "`filter_with(items, lambda x: ...)` or a `for` loop.")
+_DISALLOWED_HINTS = {
+    "Is": "Compare with `==`: `x == None`.",
+    "IsNot": "Compare with `!=`: `x != None`.",
+    "While": "Loop with `for i in range(n):`; `break` ends it.",
+    "ListComp": _LIST_BUILD_HINT, "SetComp": _LIST_BUILD_HINT,
+    "DictComp": _LIST_BUILD_HINT, "GeneratorExp": _LIST_BUILD_HINT,
+    "Set": "Write a list: `[1, 2]`.",
+    "FunctionDef": "A function is defined with `!func def`.",
+    "Import": "`!help functions` lists what a formula can call.",
+    "ImportFrom": "`!help functions` lists what a formula can call.",
+    "Delete": "A var goes with `var_del(eid, 'path')`, a list's item with "
+              "`remove_at(items, i)`.",
+    "BitAnd": "Write `and` for `&`.", "BitOr": "Write `or` for `|`.",
+    "BitXor": "A power is `x ** 2`.", "Invert": "Write `not x` for `~x`.",
+    "AnnAssign": "Write `x = 3`, without the type.",
+    "Raise": "An action stops with `fail('why')`.",
+    "Try": "Test first (`exists(eid)`, `var_has(eid, 'path')`), or read "
+           "with a default (`get(d, 'key', 0)`).",
+    "Starred": "Pass the list itself.",
+}
+# Signs a phone or a paste brings, and what formulas write.
+_TYPED_SIGNS = {"\u2265": ">=", "\u2264": "<=", "\u2260": "!=",
+                "\u00d7": "*", "\u00f7": "/", "\u2212": "-",
+                "\u2013": "-", "\u2014": "-", "\u00b2": "** 2",
+                "\u201c": "'", "\u201d": "'", "\u2018": "'",
+                "\u2019": "'"}
+_METHOD_HINTS = {
+    "append": "A list grows with `xs = xs + [x]`.",
+    "extend": "A list grows with `xs = xs + ys`.",
+    "insert": "Write `insert_at(xs, i, x)` for `xs.insert(i, x)`.",
+    "pop": "Write `remove_at(xs, i)`, which gives the shorter list.",
+    "remove": "Write `remove_at(xs, index_of(xs, x))`, which gives the "
+              "shorter list.",
+    "index": "Write `index_of(xs, x)` for `xs.index(x)`.",
+    "sort": "Write `sorted(xs)`, which gives the sorted list.",
+    "update": "Write `merge(a, b)`, which gives the merged dict.",
+    "format": "Write `fmt(text, ...)` or an f'...' text.",
+}
 
 
 def mistake_hints(src: str, msg: str, mode: str = "exec",
@@ -549,16 +624,36 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
             pairs.append("`not x` for `!x`")
         if pairs:
             out.append("Write " + ", ".join(pairs) + ".")
-        inc = re.search(r"([\w\]\.]+)\s*(\+\+|--)\s*(?:$|[\n;)])", code,
+        inc = re.search(r"([\w\[\]\.]+)\s*(\+\+|--)\s*(?:$|[\n;)])", code,
                         re.M)
         if inc:
             v, op = inc.group(1), inc.group(2)
             out.append(f"Write `{v} {op[0]}= 1` for `{v}{op}`.")
         if "?" in code and ":" in code:
             out.append("Write `b if a else c` for `a ? b : c`.")
+        die = re.search(r"(?<!\w)\d*d\d+(?!\w)", code)
+        if die and "decimal literal" in msg:
+            out.append(f"Dice are text: `roll('{die.group(0)}')`.")
+        if re.search(r"\bthen\b", code) or re.search(
+                r"^\s*if\b[^\n]*:[^\n]*\S[^\n]*\b(?:else|elif)\b", code, re.M):
+            out.append("`else` starts a line of its own (`if a:\\n    "
+                       "...\\nelse:\\n    ...`), or write `b if a else c`.")
+        signs = [(c, w) for c, w in _TYPED_SIGNS.items() if c in code]
+        if signs and "invalid character" in msg:
+            out.append("Write " + ", ".join(
+                f"`{w}` for `{c}`" for c, w in signs) + ".")
+        if "line continuation character" in msg and "\\" in code:
+            out.append("Drop the `\\`: no character of a formula needs one "
+                       "in front.")
+        if "f-string" in msg:
+            out.append("Inside the `{...}` of an f'...' text, quotes must "
+                       "be the other kind: `f'{get(d, \"hp\")}'`.")
         if mode == "eval" and re.search(r"(?<![=!<>:+\-*/%])=(?!=)", code):
             out.append("A condition compares with `==`; `=` stores a "
                        "value.")
+    dis = _DISALLOWED_RE.match(msg)
+    if dis and dis.group(1) in _DISALLOWED_HINTS:
+        out.append(_DISALLOWED_HINTS[dis.group(1)])
     m_ = _UNKNOWN_ID_RE.search(msg)
     if m_:
         word = m_.group(1)
@@ -571,12 +666,37 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
             out.append(f"`{word}` is a unit: write it in quotes "
                        f"(`'{word}'`) where a function takes a unit, or "
                        f"`entity[{word}].<var>` for its vars.")
+    call = re.search(r"([\w\])\"'])\.([a-z]\w*)\(", code)
+    if call and msg.startswith(("Attribute access is only allowed",
+                                "Only direct function calls")):
+        meth = call.group(2)
+        if meth in _METHOD_HINTS:
+            out.append(_METHOD_HINTS[meth])
+            return out
+        if meth in _ALLOWED_FUNCS or meth in _MATCH_FUNC_NAMES:
+            out.append(f"`{meth}` is a function: `{meth}(x, ...)` for "
+                       f"`x.{meth}(...)`.")
+            return out
     if msg.startswith("Attribute access is only allowed"):
         if re.search(r"\.length\b", code):
             out.append("Write `len(x)` for `x.length`.")
+        dot = re.search(r"(?<![\w.])entity\.(\w+)\.(\w+)", code)
+        if dot:
+            out.append(f"`entity.{dot.group(1)}.{dot.group(2)}` is written "
+                       f"`entity[{dot.group(1)}].{dot.group(2)}`.")
+            return out
         for w in dict.fromkeys(re.findall(r"(?<![\w.\]])(\w+)\.\w", code)):
             if _known_unit(w, match):
                 out.append(f"`{w}.<var>` is written `entity[{w}].<var>`.")
+                break
+            if w in _ACTION_BINDING_NAMES:
+                out.append(f"`{w}` is known in an action's own programs "
+                           f"only: hand what it holds over as an argument.")
+                break
+            if not w[0].isdigit() and w not in ("entity", "match"):
+                out.append(f"A dict in `{w}` is read `{w}['<key>']` (or "
+                           f"`get({w}, '<key>')`); a unit's var, "
+                           f"`entity[{w}].<var>`.")
                 break
     return out
 
@@ -1262,7 +1382,7 @@ def _roll_odds(spec: Any, op: Any, n: Any, percent: Any = False) -> float:
     code as `!roll odds`), drawing nothing from the RNG; exploding dice give
     a near-exact figure. `chance(100 * roll_odds('2d6', '>=', 8))` rolls
     with those odds."""
-    if op not in _ODDS_TESTS:
+    if not isinstance(op, str) or op not in _ODDS_TESTS:
         raise FormulaError(
             f"roll_odds(spec, op, n): op is one of >= <= > < = == !=, got "
             f"{_echo(op)!r}.")
@@ -1975,13 +2095,19 @@ def _sqrt(v: Any) -> float:
 def _floor(v: Any) -> int:
     """floor(value): the largest whole number not above `value`."""
     _num_arg(v, "floor", "value")
-    return math.floor(v)
+    return math.floor(near_whole(v))
 
 
 def _ceil(v: Any) -> int:
     """ceil(value): the smallest whole number not below `value`."""
     _num_arg(v, "ceil", "value")
-    return math.ceil(v)
+    return math.ceil(near_whole(v))
+
+
+def _int(x: Any = 0, base: Any = None) -> int:
+    if base is not None:
+        return int(x, base)
+    return int(near_whole(x))
 
 
 # ---- resource bounds ---------------------------------------------------
@@ -2526,6 +2652,10 @@ _IMPL_NAME_RE = re.compile(
     r"(?:FormulaEngine\._namespace\.<locals>\.)?(?<![A-Za-z0-9_])"
     r"_([a-z][a-z0-9_]*)\(\)")
 
+# A wrapper without a name of its own.
+_IMPL_LAMBDA_RE = re.compile(
+    r"FormulaEngine\._namespace(?:\.<locals>\.[\w<>]+)+\(\)")
+
 
 def _runtime_msg(e: BaseException) -> str:
     """A Python exception's message as a formula author should read it: a
@@ -2533,6 +2663,7 @@ def _runtime_msg(e: BaseException) -> str:
     arguments`, not the private `FormulaEngine._namespace.<locals>.
     _slot_capacity()` it is implemented as."""
     msg = _IMPL_NAME_RE.sub(r"\1()", str(e))
+    msg = _IMPL_LAMBDA_RE.sub("the function", msg)
     if re.search(r"cannot convert float (infinity|NaN) to integer", msg):
         # 1e309 or float('nan') where a cell, a radius or a count goes.
         return ("a number is infinite or NaN where a whole number goes "
@@ -2563,7 +2694,33 @@ def _runtime_msg(e: BaseException) -> str:
             return f"{mt.group(1)} takes no map=."
         return (f"{mt.group(1)} takes no map= (it works on one map: its "
                 f"unit's, its zone's or the formula's).")
+    ma = _ARITY_RE.match(msg)
+    if ma is not None:
+        # A call that doesn't fit: Python's own words name the code's
+        # parameters (`eid_t`); the call form says how it is written.
+        form = _call_form(ma.group(1))
+        if form:
+            return f"{ma.group(1)}() {ma.group(2)}; it is called `{form}`."
     return msg
+
+
+_ARITY_RE = re.compile(
+    r"(\w+)\(\) (missing \d+ required (?:positional |keyword-only )?"
+    r"arguments?|takes (?:from |at most |at least |exactly )?\d+(?: to \d+)? "
+    r"(?:positional )?arguments? but \d+ (?:was|were) given|"
+    r"got an unexpected keyword argument '\w+'|"
+    r"got multiple values for argument '\w+')")
+
+
+def _call_form(name: str) -> str:
+    """A built-in function's call form as `!help function` shows it, "" for
+    a name that isn't one."""
+    if name not in _MATCH_FUNC_NAMES and name not in _ALLOWED_FUNCS:
+        return ""
+    try:
+        return str(function_reference().get(name, {}).get("signature") or "")
+    except Exception:
+        return ""
 
 
 _MAP_KW_RE = re.compile(r"(\w+)\(\) got an unexpected keyword argument 'map'")
@@ -2941,12 +3098,29 @@ def _strip_cells(ax: int, ay: int, bx: int, by: int, width: float,
     span = int(math.ceil(ln + 0.5 + hw)) + 1
     xs, ys = _clip_range(min(ax, bx) - span, max(ax, bx) + span,
                          min(ay, by) - span, max(ay, by) + span, bounds)
-    _cell_budget(len(xs) * len(ys), "cells_in_line", limit)
+    # Each column's rows the strip can touch (a cell's half diagonal past
+    # its edges): a long thin diagonal costs its cells, never its box.
+    cols: List[Tuple[int, int, int]] = []
+    for cx in xs:
+        lo_y, hi_y = float(ys.start), float(ys.stop - 1)
+        for c0, cy_, lo_v, hi_v in (
+                ((cx - ax) * ux, uy, lo_t - 1.0, hi_t + 1.0),
+                ((cx - ax) * nx, ny, -hw - 1.0, hw + 1.0)):
+            if abs(cy_) < 1e-12:
+                if not lo_v <= c0 <= hi_v:
+                    lo_y, hi_y = 1.0, 0.0
+                continue
+            v1, v2 = (lo_v - c0) / cy_ + ay, (hi_v - c0) / cy_ + ay
+            lo_y, hi_y = max(lo_y, min(v1, v2)), min(hi_y, max(v1, v2))
+        if lo_y <= hi_y:
+            cols.append((cx, math.ceil(lo_y), math.floor(hi_y)))
+    _cell_budget(sum(y1 - y0 + 1 for _c, y0, y1 in cols), "cells_in_line",
+                 limit)
     keyed = []
     shares: Dict[Tuple[int, int], float] = {}
     covering = unit is not None or thr is not None
-    for cx in xs:
-        for cy in ys:
+    for cx, y0, y1 in cols:
+        for cy in range(y0, y1 + 1):
             px, py = cx - ax, cy - ay
             t = px * ux + py * uy
             off = px * nx + py * ny
@@ -4251,7 +4425,7 @@ def _tags_match(tags: Any, filt: Any) -> bool:
 _ALLOWED_FUNCS: Dict[str, Any] = {
     "min": _min, "max": _max, "abs": abs, "round": _round,
     "tags_match": _tags_match,
-    "int": int, "float": float, "str": lambda *a: _text_of(a[0]) if len(a) == 1 else str(*a),
+    "int": _int, "float": float, "str": lambda *a: _text_of(a[0]) if len(a) == 1 else str(*a),
     "len": _len,
     "random_int": _random_int,
     "random_string": _random_string,
@@ -6317,22 +6491,6 @@ class _EntityAccessTransformer(ast.NodeTransformer):
             return ".".join(parts)
         return None
 
-    @staticmethod
-    def _dunder(name: str) -> bool:
-        return _is_python_dunder(name)
-
-    def _action_binding_root(self, node: ast.AST) -> Optional[str]:
-        """If `node` is an Attribute chain whose root is a Name in
-        _ACTION_BINDING_NAMES (source/args/target), return that root
-        name. Else None. Used to recognize source.<path> patterns we
-        leave un-rewritten in action_mode."""
-        cur = node
-        while isinstance(cur, ast.Attribute):
-            cur = cur.value
-        if isinstance(cur, ast.Name) and cur.id in _ACTION_BINDING_NAMES:
-            return cur.id
-        return None
-
     def _is_action_attr_passthrough(self, node: ast.AST) -> bool:
         """In action mode, ANY Attribute chain whose root is a bare
         Name is left un-rewritten so Python's runtime attribute
@@ -7029,9 +7187,9 @@ class FormulaEngine:
                 )
 
         def _loop_charge(n: int, what: str) -> None:
-            """Charge `n` steps of a built-in's own loop to
-            formula_loop_limit (X26: chain_targets scanned every unit per
-            link, uncharged)."""
+            """Charge `n` steps of a built-in's own loop, or a `!func`
+            call, to formula_loop_limit (X26: chain_targets scanned every
+            unit per link, uncharged)."""
             self._loop_iters += n
             if self._loop_iters > loop_limit:
                 raise FormulaError(
@@ -7311,7 +7469,10 @@ class FormulaEngine:
                 return _los_apply(res, (sx, sy), setup, "cells_in_line")
             blocks, lmp, _body = setup
             return [tuple(c) for c in self._match.los_line_prefix(
-                [tuple(c) for c in res], blocks, lmp)]
+                [tuple(c) for c in res], (sx, sy),
+                (_coord_int(kw.get("x2"), "cells_in_line", "x2"),
+                 _coord_int(kw.get("y2"), "cells_in_line", "y2")),
+                blocks, lmp)]
 
         def _cone_call(fn: Any, fname: str, a: tuple, k: dict) -> Any:
             """cells_in_cone / entities_in_cone with the source body
@@ -7444,19 +7605,21 @@ class FormulaEngine:
             "cells_in_line": _wrapping(_cells_in_line, lambda *a, **k: _line_call(a, k)),
             "cells_in_cone": _declared(_wrapping(_cells_in_cone, lambda *a, **k: _cone_call(lambda **k2: _cells_in_cone(limit=cell_limit, bounds=_grid(), **k2), "cells_in_cone", a, k)), _CONE_ARGS, ("caster", "los")),
             "cells_in_rect": _wrapping(_cells_in_rect, lambda *a, **k: _cells_in_rect(*a, limit=cell_limit, bounds=_grid(), cover_default=_cover_unit(), **k)),
-            "range": lambda *a: _charge(_range(*a, limit=size_limit),
-                                        "range"),
-            "each": lambda v: _charge(_each(v, limit=size_limit), "each"),
-            "parse_moves": lambda v: _charge(
-                _parse_moves(v, limit=size_limit), "parse_moves"),
+            "range": lambda *a, **k: _charge(_range(*a, limit=size_limit, **k),
+                                             "range"),
+            "each": lambda *a, **k: _charge(_each(*a, limit=size_limit, **k),
+                                            "each"),
+            "parse_moves": lambda *a, **k: _charge(
+                _parse_moves(*a, limit=size_limit, **k), "parse_moves"),
             # The list helpers build lists too (#205).
-            **{n: (lambda f, n: lambda *a: _charge(f(*a), n))(_ALLOWED_FUNCS[n], n)
+            **{n: (lambda f, n: lambda *a, **k: _charge(f(*a, **k), n))(
+                _ALLOWED_FUNCS[n], n)
                for n in ("take", "drop", "slice", "remove_at", "insert_at",
                          "reverse", "flatten", "zip", "cells_union",
                          "cells_minus", "cells_intersect", "items",
                          "roll_dice")},
-            "replace": lambda *a: _replace(*a, limit=size_limit),
-            "join": lambda *a: _join(*a, limit=size_limit),
+            "replace": lambda *a, **k: _replace(*a, limit=size_limit, **k),
+            "join": lambda *a, **k: _join(*a, limit=size_limit, **k),
             "str": lambda *a: (_text_of(a[0], size_limit) if len(a) == 1
                                else str(*a)),
             "fmt": lambda *a, **k: _fmt(*a, _limit=size_limit, **k),
@@ -7497,6 +7660,12 @@ class FormulaEngine:
         ns["self"]    = ctx.target
         ns["this"]    = ctx.this
         ns["current"] = ctx.this
+        # The body `self` is a part of (None when it is no part): a bare
+        # `parent` named nothing, though entity[parent] read it.
+        holder = (self._match.entities.get(ctx.target)
+                  if self._match is not None and ctx.target else None)
+        ns["parent"] = (holder.part_of or None) if holder is not None \
+            else None
         if ctx.this is None and _team_side_acts(self._match):
             # L104: under team turns a bare `this` / `current` refuses as
             # `entity[this]` does (it read None, a silent fallback).
@@ -7976,8 +8145,10 @@ class FormulaEngine:
             occupancy validated, tile hooks + on_entity_moved fire). A map
             (map=, or a coordinate's third element) other than the unit's
             moves its whole body there (parts, riders, segments, auras;
-            on_entity_changed_map fires too). Returns the cell, [x, y, map]
-            after a change of maps; raises FormulaError on validation
+            on_entity_changed_map fires too). Returns the cell it stands on
+            once the hooks ran (the cell asked for unless one of them moved
+            it; also for a unit they removed), [x, y, map] after a change of
+            maps; raises FormulaError on validation
             failure, so check first: in_bounds(x, y), cell_entity(x, y) ==
             '', cell_blocked(eid, x, y, 'tp') — or ask free_cell_near for a
             cell that fits."""
@@ -8006,18 +8177,24 @@ class FormulaEngine:
                 try:
                     # As `!ent tp` does: a passenger is refused and a
                     # driver moves its vehicle (the rig, riders and all).
-                    e = e._mount_move_redirect() if e.is_mounted else e
+                    e = e._mount_move_redirect() if e.is_aboard else e
                     match.surface_log(match.move_to_map(e, x, y, dest.name))
                 except VTTError as ex:
                     raise FormulaError(f"move_entity: {ex}")
                 self._note_affected(eid)
-                return [x, y, dest.name]
+                return ([e.x, e.y, e.map] if match.entities.get(e.id) is e
+                        else [x, y, dest.name])
+            was_on = e.map
             try:
+                mover = e._mount_move_redirect()
                 match.surface_log(e.tp(x, y))
             except (_OutOfBounds, _Occupied) as ex:
                 raise FormulaError(str(ex))
             self._note_affected(eid)
-            return (x, y)
+            if match.entities.get(mover.id) is not mover:
+                return (x, y)
+            return ((mover.x, mover.y) if mover.map == was_on
+                    else [mover.x, mover.y, mover.map])
 
         def _group_tp(group: Any, x: Any, y: Any = None, map: Any = None,
                       near: Any = None) -> list:
@@ -8175,10 +8352,11 @@ class FormulaEngine:
         def _pull_entity(eid_t: Any, x: Any, y: Any, n: Any = 1) -> int:
             """pull_entity(eid, x, y, n=1): drag `eid` up to `n` cells
             TOWARD the point (x, y), stopping at the first blocked cell
-            (off-grid or occupied) or once it reaches the target cell.
+            (off-grid or occupied) or once its body covers the cell.
             Returns the NUMBER of cells actually moved (0..n). The point-
             directed twin of push_entity — the heading recomputes each
-            step so the path curves toward (x, y); honors
+            step, from the side of the body nearest the point, so the path
+            curves toward (x, y); honors
             allow_diagonal_movement the same way. Per-step tile hooks and
             the final on_stop / on_entity_moved fire as for a stepwise
             move. Raises FormulaError on a non-int coord/n or unknown
@@ -8586,13 +8764,15 @@ class FormulaEngine:
 
         def _footprint_width(eid_t: Any) -> int:
             """footprint_width(eid): the unit's body width in cells (1 for a
-            one-cell unit)."""
-            return match.entity_footprint(_require_e(eid_t, "footprint_width"))[0]
+            one-cell unit; a glued part's is the body's it sits on)."""
+            return match.entity_footprint(match.unglued_body(
+                _require_e(eid_t, "footprint_width")))[0]
 
         def _footprint_height(eid_t: Any) -> int:
             """footprint_height(eid): the unit's body height in cells (1 for a
-            one-cell unit)."""
-            return match.entity_footprint(_require_e(eid_t, "footprint_height"))[1]
+            one-cell unit; a glued part's is the body's it sits on)."""
+            return match.entity_footprint(match.unglued_body(
+                _require_e(eid_t, "footprint_height")))[1]
 
         def _unit_cells(e: Any, cells: Any) -> Any:
             """A unit's cell(s), [x, y, map] when the unit is on a map
@@ -8603,15 +8783,17 @@ class FormulaEngine:
 
         def _footprint_cells(eid_t: Any) -> list:
             """footprint_cells(eid): every cell the unit's body covers, anchor
-            first (loopable; [x, y, map] cells for a unit on another map)."""
+            first (loopable; [x, y, map] cells for a unit on another map).
+            A glued part's are those of the body it sits on."""
             # List of (x,y) the entity covers; loopable + coord-readable.
             e = _require_e(eid_t, "footprint_cells")
             return _unit_cells(e, [(cx, cy) for cx, cy in
-                                   match.entity_cells(e)])
+                                   match.body_cells(e)])
 
         def _occupies(eid_t: Any, x: Any, y: Any) -> bool:
-            """occupies(eid, x, y): whether the unit's body covers the cell."""
-            e = _require_e(eid_t, "occupies")
+            """occupies(eid, x, y): whether the unit's body covers the cell
+            (a glued part's is the body it sits on)."""
+            e = match.unglued_body(_require_e(eid_t, "occupies"))
             return match.entity_occupies(
                 e, _coord_int(x, "occupies", "x"), _coord_int(y, "occupies", "y"))
 
@@ -8641,7 +8823,7 @@ class FormulaEngine:
             # center cell or its anchor, per the aoe_origin_mode rule.
             e = _require_e(eid_t, "aoe_origin")
             if str(match.rules.get("aoe_origin_mode", "center")) == "anchor":
-                return _unit_cells(e, match.entity_cells(e)[0])
+                return _unit_cells(e, match.body_cells(e)[0])
             return _unit_cells(e, match.body_center(e))
 
         ns["footprint_width"] = _footprint_width
@@ -8680,7 +8862,7 @@ class FormulaEngine:
             cell past the opposite corner. None when it is off the map or a
             void, when `origin` is on another map, or when `origin` is inside
             the body."""
-            e = _require_e(target_t, "cell_behind")
+            e = match.unglued_body(_require_e(target_t, "cell_behind"))
             mp = match.map_of(e)
             if isinstance(origin, (list, tuple)):
                 if len(origin) not in (2, 3) or not all(
@@ -8691,11 +8873,15 @@ class FormulaEngine:
                     return None
                 ox, oy = float(origin[0]), float(origin[1])
             else:
-                o = _require_e(origin, "cell_behind")
+                o = match.unglued_body(_require_e(origin, "cell_behind"))
                 if o.map != e.map:
                     return None
-                ocx, ocy = match.body_center(o)
-                ox, oy = float(ocx), float(ocy)
+                if o.is_region_part:
+                    ocx, ocy = match.body_center(o)
+                    ox, oy = float(ocx), float(ocy)
+                else:   # exact: an even body's middle lies on a grid line
+                    w, h = match.entity_footprint(o)
+                    ox, oy = o.x + (w - 1) / 2, o.y + (h - 1) / 2
             cells = match.entity_cells(e)
             xs = [c[0] for c in cells]
             ys = [c[1] for c in cells]
@@ -8712,7 +8898,7 @@ class FormulaEngine:
                     return hi + 1
                 if d < 0:
                     return lo - 1
-                return int(min(max(round(o), lo), hi))
+                return int(min(max(math.floor(o), lo), hi))
             bx, by = along(dx, ox, x0, x1), along(dy, oy, y0, y1)
             if not mp.in_bounds(bx, by):
                 return None
@@ -8929,8 +9115,9 @@ class FormulaEngine:
                 cur = cur[k]
             cur[keys[-1]] = owned
             after = copy.deepcopy(e.status[name])
-            match.surface_log(match._emit_status_diff(eid, name, before,
-                                                      after))
+            match.surface_log(match._emit_status_diff(
+                eid, name, before, after,
+                written=keys[0] in ("level", "duration")))
             self._note_affected(eid)
             # What is stored (a level is held to the definition's max_level).
             inst = e.status.get(name) if eid in match.entities else None
@@ -9053,16 +9240,18 @@ class FormulaEngine:
             if rounding is not None and rounding not in RESIST_ROUNDINGS:
                 raise FormulaError(f"{fname}(...): rounding= takes "
                                    f"{', '.join(RESIST_ROUNDINGS)}.")
+            refused: List[str] = []
             try:
                 match.surface_log(match.apply_status(eid, name, lv, du,
                                                      force=force,
                                                      rounding=rounding,
                                                      source=src,
-                                                     stack=stack))
+                                                     stack=stack,
+                                                     refused=refused))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
             self._note_affected(eid)
-            return True
+            return not refused
 
         def _status_apply(eid_t: Any, name: Any,
                           level: Any = None, duration: Any = None,
@@ -9085,7 +9274,9 @@ class FormulaEngine:
             status holding layers extend lengthens every layer, add_level
             raises the top / newest one, refresh and replace act on the
             layer at the applied level: `stack='extend'` adds turns to
-            every layer of a buff). Returns True."""
+            every layer of a buff). Returns whether it landed: False when
+            it was refused (immune, resisted, blocked by another status or
+            by a tag), as status_apply_block_reason explains."""
             return _do_status_apply("status_apply", eid_t, name, level,
                                     duration, False, rounding, source, stack)
 
@@ -9186,7 +9377,7 @@ class FormulaEngine:
             level/increment lands at full strength regardless (cross-status
             blocked_by and the part immune/redirect rules are still honored).
             The 'forced affliction' counterpart to status_apply; `source` as
-            there, `stack` as status_apply's. Returns True."""
+            there, `stack` and the result as status_apply's."""
             return _do_status_apply("status_force", eid_t, name, level,
                                     duration, True, None, source, stack)
 
@@ -9531,6 +9722,9 @@ class FormulaEngine:
                 match.surface_log(log)
                 self._note_affected(eid)
                 return left
+            if field == "duration" and not absolute:
+                # What the unit holds beside a grant counts down too.
+                match.tick_own_part(eid, name, amount)
             # The current value reads through the level entries (user call,
             # S14): a level entry's `duration: 5` or `charges: 3` counts down
             # from 5 / 3, and the result is the instance's own key from then
@@ -10376,8 +10570,9 @@ class FormulaEngine:
                 raise FormulaError(f"emit(...): no zone `{zone}`.")
             tid = None if target is None else _eid(target)
             lines = match.emit_event(name, payload, tid, zone=zone)
+            ran = match.event_handlers_run
             match.surface_log(lines)
-            return len(lines)
+            return ran
 
         def _event_get(key: Any, default: Any = None) -> Any:
             """event_get(key, default=None): a value from the payload of the
@@ -10558,9 +10753,10 @@ class FormulaEngine:
             no-op (return 0). Empty path = clear ALL top-level vars,
             which the engine refuses on vital paths (initiative /
             team_var / hp_var) at the remove_var layer; those will
-            simply be skipped and not counted as removed. `eid` may be a
-            corpse or a store (#436, as var_move); a team's or map's
-            clamps stay."""
+            simply be skipped and not counted as removed, as are the vars
+            that hold a body together (a part's place, a snake's links).
+            `eid` may be a corpse or a store (#436, as var_move); a team's
+            or map's clamps stay."""
             if not isinstance(path, str):
                 raise FormulaError("var_clear(eid, path): path must be a string.")
             eid, e = _var_end(eid_t, "var_clear")
@@ -10583,7 +10779,9 @@ class FormulaEngine:
             # "you lost item X" event pattern). Iterate a snapshot of
             # keys so a passive that mutates vars during fire doesn't
             # invalidate the iterator.
-            children = list(cur.keys())
+            from logic import _ENGINE_STATE_VARS
+            children = [k for k in cur if path or _is_store(e)
+                        or k not in _ENGINE_STATE_VARS]
             removed = 0
             for k in children:
                 child_path = f"{path}.{k}" if path else k
@@ -11423,7 +11621,7 @@ class FormulaEngine:
             set=None): spawn the server's saved template `name` (`!template
             save`) at exactly (x, y), with its body parts.
             Its id is the template name (`guardsman`, then `guardsman2`,
-            ...), or `id` (refused when taken). `args` is a dict of the
+            ...; `mk2`, then `mk2_2`), or `id` (refused when taken). `args` is a dict of the
             spawn args the template declares (`!template arg`); a template
             with on_spawn code runs it on the new unit, and a fail() there
             takes the spawn back. `set` overrides the template's values for
@@ -11715,7 +11913,11 @@ class FormulaEngine:
             False if there was no such entity to begin with."""
             # Effects-formula run + unconditional death pipeline live in
             # Match.kill_entity (shared with the !ent kill command).
-            killed, _log = match.kill_entity(_eid(eid_t))
+            eid = _eid(eid_t)
+            got = run_in_hook_chain(match, lambda: match.kill_entity(eid))
+            if got is HOOK_SPENT:
+                return False
+            killed, _log = got
             match.surface_log(_log)
             return killed
 
@@ -11933,7 +12135,8 @@ class FormulaEngine:
             drag the corpse of `eid` so its body's top-left cell is (x, y)
             (#329), on map= (or a coordinate's map) else the map it lies on.
             The whole body must be on the map and off void cells; units and
-            other corpses don't stop it, and no tile or zone hook fires.
+            other corpses don't stop it, and no tile or zone hook fires for
+            it. Riders sitting on a wreck go along (mount_on_wreck).
             Returns the cell ([x, y, map] on a map other than the
             formula's)."""
             eid = str(_eid(eid_t))
@@ -12142,6 +12345,12 @@ class FormulaEngine:
 
         def _say_text(fname: str, text: Any, args: Tuple[Any, ...],
                       kwargs: Dict[str, Any]) -> str:
+            if not isinstance(text, str) or text in match.entities \
+                    or match.find_corpse(text) is not None:
+                # Something other than a text (say(entity[self].hp)) or a
+                # unit (say(self, 'hits', target)) is a value like the ones
+                # after it.
+                text, args = "", (text,) + tuple(args)
             t = _text_arg(text, fname, "text")
             kw = {k: _say_value(v) for k, v in kwargs.items()}
             if "self" not in kw and ctx.target:
@@ -12149,6 +12358,18 @@ class FormulaEngine:
             pos = tuple(_say_value(a) for a in args)
             try:
                 out = _fmt(t, *pos, _limit=size_limit, **kw)
+                if pos and not any((m.group(1) or "")[:1].isdigit()
+                                   for m in _FMT_FIELD.finditer(t)):
+                    # No {0}-style field asks for them, so the values
+                    # follow the text as print's do (user call: they were
+                    # dropped without a word).
+                    out = " ".join(
+                        [out] * bool(out) + [_text_of(v, size_limit, "fmt")
+                                             for v in pos])
+                    if len(out) > size_limit:
+                        raise FormulaError(
+                            f"fmt(...): the text is longer than "
+                            f"formula_size_limit ({size_limit}).")
             except FormulaError as ex:
                 raise FormulaError(str(ex).replace("fmt(...)", f"{fname}(...)"))
             return out
@@ -12158,8 +12379,11 @@ class FormulaEngine:
             """say(text, ..., about=<unit>, private=False, name=value, ...):
             add a line to the reply of the command that set the formula off
             (actions, passives, ticks, tile and zone hooks, watchers,
-            schedules). {name} / {0} fields are filled as fmt() fills them; a
-            value that is a unit's id prints its name as each channel's view
+            schedules). {name} / {0} fields are filled as fmt() fills them;
+            in a text without a {0}-style field the values after it follow
+            it, spaces between (say('hp is', entity[self].hp)), and a value
+            may stand in the text's place (say(self, 'hits', target)); a value
+            that is a unit's id prints its name as each channel's view
             sees it (a disguise's name to a view it fools), a list of ids
             each name. {self} is the formula's unit. The line is about
             `self` (a channel whose view can't see that unit drops it, as it
@@ -12285,8 +12509,8 @@ class FormulaEngine:
                 match.cell_in_zone(xi, yi, zn)
 
         def _in_zone(eid_t: Any, name: Any) -> bool:
-            """in_zone(eid, name): True iff the entity's current cell is
-            in the zone."""
+            """in_zone(eid, name): True iff any cell of the unit's body is
+            in the zone (a glued part's body is the one it sits on)."""
             eid = _eid(eid_t)
             zn = _zone_name(name, "in_zone")
             return _known_zone(zn, "in_zone") and \
@@ -12590,6 +12814,14 @@ class FormulaEngine:
                 raise FormulaError(why)
             return zn
 
+        def _plain_zone(zn: str) -> str:
+            """A zone whose cells may be edited: an aura's follow its
+            anchor, so the commands' twins refuse it as they do."""
+            why = match.aura_cells_refusal(zn)
+            if why:
+                raise FormulaError(why)
+            return zn
+
         def _delete_zone(name: Any) -> bool:
             """delete_zone(name): remove a zone entirely. Returns True iff
             it existed."""
@@ -12607,7 +12839,7 @@ class FormulaEngine:
             needed). Returns True iff newly added. Off-grid raises."""
             xi, yi = _zone_xy(x, y, "zone_add_cell")
             try:
-                return match.zone_add_cell(_aura_zone(_zone_name(name, "zone_add_cell"), "reshaped"), xi, yi)
+                return match.zone_add_cell(_plain_zone(_zone_name(name, "zone_add_cell")), xi, yi)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -12616,7 +12848,7 @@ class FormulaEngine:
             it was present."""
             xi, yi = _zone_xy(x, y, "zone_remove_cell")
             try:
-                return match.zone_remove_cell(_aura_zone(_zone_name(name, "zone_remove_cell"), "reshaped"), xi, yi)
+                return match.zone_remove_cell(_plain_zone(_zone_name(name, "zone_remove_cell")), xi, yi)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -12627,7 +12859,7 @@ class FormulaEngine:
             ax, ay = _zone_xy(x1, y1, "zone_fill")
             bx, by = _zone_xy(x2, y2, "zone_fill")
             try:
-                return match.zone_fill_rect(_aura_zone(_zone_name(name, "zone_fill"), "reshaped"), ax, ay, bx, by)
+                return match.zone_fill_rect(_plain_zone(_zone_name(name, "zone_fill")), ax, ay, bx, by)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -12637,7 +12869,7 @@ class FormulaEngine:
             count retained. The 'gas cloud drifts' primitive."""
             ddx, ddy = _zone_xy(dx, dy, "zone_shift")
             try:
-                return match.zone_shift(_aura_zone(_zone_name(name, "zone_shift"), "reshaped"), ddx, ddy)
+                return match.zone_shift(_plain_zone(_zone_name(name, "zone_shift")), ddx, ddy)
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -12826,16 +13058,19 @@ class FormulaEngine:
         def _mount(rider: Any, vehicle: Any, slot: Any) -> bool:
             """mount(rider, vehicle, slot): board `rider` into the vehicle's
             slot (validated — capacity, condition, no cycle). Raises on
-            failure. Returns True."""
+            failure. Returns whether it sits there afterwards: True, unless
+            a mount hook unseated it, moved it or killed it."""
+            rid, vid = _eid(rider), _eid(vehicle)
             try:
-                match.surface_log(match.mount_entity(_eid(rider), _eid(vehicle), str(slot)))
+                match.surface_log(match.mount_entity(rid, vid, str(slot)))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
-            return True
+            return match.sits_in(rid, vid, str(slot))
 
         def _dismount(rider: Any, x: Any = None, y: Any = None) -> bool:
             """dismount(rider [,x,y]): disembark a rider to (x,y) or the
-            nearest free cell. Raises if not mounted / no room. True."""
+            nearest free cell, off its vehicle or off the wreck it was kept
+            on (mount_on_wreck). Raises if not mounted / no room. True."""
             try:
                 xi = _cell_arg(x, "dismount", "x") if x is not None else None
                 yi = _cell_arg(y, "dismount", "y") if y is not None else None
@@ -12846,27 +13081,34 @@ class FormulaEngine:
 
         def _switch_slot(rider: Any, slot: Any) -> bool:
             """switch_slot(rider, slot): move a mounted rider to another slot
-            of the same vehicle (validated). Raises on failure. True."""
+            of the same vehicle (validated). Raises on failure. Returns
+            whether it sits there afterwards, as mount() does."""
+            rid = _eid(rider)
+            e = match.entities.get(rid)
+            vid = e.mounted_on if e is not None else None
             try:
-                match.surface_log(match.switch_slot(_eid(rider), str(slot)))
+                match.surface_log(match.switch_slot(rid, str(slot)))
             except (VTTError, NotFound) as ex:
                 raise FormulaError(str(ex))
-            return True
+            return match.sits_in(rid, str(vid), str(slot))
 
         def _is_mounted(eid: Any) -> bool:
-            """is_mounted(eid): True iff the entity is riding a vehicle."""
+            """is_mounted(eid): True iff the entity is riding a vehicle, or
+            sits on the wreck of one (mount_on_wreck seated)."""
             e = match.entities.get(_eid(eid))
-            return bool(e is not None and e.is_mounted)
+            return bool(e is not None and e.is_aboard)
 
         def _mount_of(eid: Any) -> str:
-            """mount_of(eid): the vehicle id the entity is riding, or ''."""
+            """mount_of(eid): the vehicle id the entity is riding, or ''. For
+            one sitting on a wreck, the id of the dead vehicle (a corpse:
+            has_corpse() tells)."""
             e = match.entities.get(_eid(eid))
-            return e.mounted_on if (e is not None and e.is_mounted) else ""
+            return e.mounted_on if (e is not None and e.is_aboard) else ""
 
         def _slot_of(eid: Any) -> str:
             """slot_of(eid): the slot name the entity occupies, or ''."""
             e = match.entities.get(_eid(eid))
-            return (e.mount_slot or "") if (e is not None and e.is_mounted) else ""
+            return (e.mount_slot or "") if (e is not None and e.is_aboard) else ""
 
         def _is_vehicle(eid: Any) -> bool:
             """is_vehicle(eid): True iff the entity defines any slots."""
@@ -12874,7 +13116,8 @@ class FormulaEngine:
 
         def _riders(vehicle: Any) -> list:
             """riders(vehicle): ids of every entity riding the vehicle
-            (any slot), in entity order. Loopable."""
+            (any slot), in entity order; for a dead vehicle's id, those kept
+            on its wreck. Loopable."""
             return [e.id for e in match.vehicle_riders(_eid(vehicle))]
 
         def _slot_riders(vehicle: Any, slot: Any) -> list:
@@ -12882,15 +13125,32 @@ class FormulaEngine:
             Loopable."""
             return [e.id for e in match.slot_occupants(_eid(vehicle), str(slot))]
 
+        def _known_vehicle(vehicle: Any, slot: Any, fn: str) -> str:
+            """The vehicle's id; a missing unit or a slot it doesn't have is
+            refused (a mistyped slot read as a free seat of capacity 1)."""
+            vid = _eid(vehicle)
+            if vid not in match.entities:
+                raise FormulaError(f"{fn}: no entity `{vid}`.")
+            slots = match.vehicle_slots(vid)
+            if str(slot) not in slots:
+                raise FormulaError(
+                    f"{fn}: `{vid}` has no slot `{slot}` (slots: "
+                    + (", ".join(f"`{n}`" for n in slots) or "none") + ").")
+            return vid
+
         def _slot_capacity(vehicle: Any, slot: Any) -> float:
-            """slot_capacity(vehicle, slot): the slot's numeric budget."""
-            return match.slot_capacity(_eid(vehicle), str(slot))
+            """slot_capacity(vehicle, slot): the slot's numeric budget. A
+            slot the vehicle doesn't have is refused."""
+            return whole_number(match.slot_capacity(
+                _known_vehicle(vehicle, slot, "slot_capacity"), str(slot)))
 
         def _slot_free(vehicle: Any, slot: Any) -> float:
             """slot_free(vehicle, slot): remaining budget (capacity minus
-            what current occupants consume)."""
-            vid, s = _eid(vehicle), str(slot)
-            return match.slot_capacity(vid, s) - match.slot_used_capacity(vid, s)
+            what current occupants consume). A slot the vehicle doesn't
+            have is refused."""
+            vid, s = _known_vehicle(vehicle, slot, "slot_free"), str(slot)
+            return whole_number(match.slot_capacity(vid, s)
+                                - match.slot_used_capacity(vid, s))
 
         def _can_mount(rider: Any, vehicle: Any, slot: Any) -> bool:
             """can_mount(rider, vehicle, slot): whether the mount would
@@ -13333,7 +13593,8 @@ class FormulaEngine:
             if not isinstance(name, str):
                 raise FormulaError("rule_get(name): name must be a string.")
             if _IN_ARG_TOKEN.get() and (name in SECRET_RULES or (
-                    name in FORMULA_RULES and FORMULA_TEXT_HIDDEN.get())):
+                    name in FORMULA_RULES | FORMULA_HOLDING_RULES
+                    and FORMULA_TEXT_HIDDEN.get())):
                 raise FormulaError(
                     f"rule_get('{name}') can't be read in a `$()` argument "
                     f"(its value is for hosts: `!help rule {name}`).")
@@ -14120,7 +14381,9 @@ class FormulaEngine:
         ns["last_damage"] = _last_damage
         ns["last_healing"] = _last_healing
 
-        def _step_fn(name: str, doc: str):
+        def _step_fn(name: str):
+            """The step helper of damage.py under its formula name; its
+            docstring there is its `!help function` entry."""
             import damage as _damage
             impl = getattr(_damage, name)
 
@@ -14129,30 +14392,12 @@ class FormulaEngine:
                     return impl(*a, **k)
                 except VTTError as ex:
                     raise FormulaError(f"{name}: {ex}")
-            call.__doc__ = doc
+            call.__doc__ = impl.__doc__
             call.__wrapped__ = impl
             return call
-        for _sn, _sd in (
-                ("step_scale", "step_scale(factor): multiply the amount of "
-                 "each component the damage / healing step matched."),
-                ("step_add", "step_add(n): add n to each matched "
-                 "component's amount (a negative n takes it off each)."),
-                ("step_reduce", "step_reduce(n): take n off the matched "
-                 "components as a whole, in order, until n is used up "
-                 "(armor once per hit); returns what it took."),
-                ("step_mods", "step_mods(stat): fold each matched component "
-                 "through the step's unit's modifiers for `stat` "
-                 "(apply_mods), with the component's tags, the packet's "
-                 "and its pool:<var> tag."),
-                ("step_move", "step_move(pool): move the matched components "
-                 "to another pool (a var path or @hp)."),
-                ("step_new", "step_new(amount, pool=None, tags=None): add a "
-                 "component to the packet (the step's matched ones too)."),
-                ("step_drop", "step_drop(): remove the matched components "
-                 "from the packet."),
-                ("step_total", "step_total(): the matched components' "
-                 "amounts summed.")):
-            ns[_sn] = _step_fn(_sn, _sd)
+        for _sn in ("step_scale", "step_add", "step_reduce", "step_mods",
+                    "step_move", "step_new", "step_drop", "step_total"):
+            ns[_sn] = _step_fn(_sn)
 
         def _turn_index() -> int:
             """turn_index(): the 0-based position of the acting entity
@@ -14287,8 +14532,10 @@ class FormulaEngine:
             main_only — see the aoe_* rules and per-part aoe_weight var. With
             origin_x/origin_y + radius, only parts with a cell within radius
             (Chebyshev) of the origin are hit — a blast that doesn't reach the
-            whole body (located + footprint-region parts). No (eligible) parts
-            -> full total to main. Loop entities_in_area(...) per entity.
+            whole body (located + footprint-region parts; a glued part is as
+            near as its body). No (eligible) parts -> full total to main; a
+            blast that reaches nothing of the unit deals 0. Loop
+            entities_in_area(...) per entity.
             `quiet` / `message` as deal_damage, for each part's packet."""
             tid, _te = _resolve_entity(target_token, "damage_spread")
             if isinstance(total, bool) or not isinstance(total, (int, float)):
@@ -14527,7 +14774,8 @@ class FormulaEngine:
                 raise FormulaError("list_mods(...): stat must be a non-empty string.")
             # Every field the record holds, the known ones resolved, plus
             # its `key` (#640); the engine's own working keys stay out.
-            return [{k: v for k, v in r.items() if not k.startswith("_")}
+            return [{k: whole_number(v) if k in ("value", "priority") else v
+                     for k, v in r.items() if not k.startswith("_")}
                     for r in match.gather_modifiers(
                         eid, stat, _norm_mod_tags(tags, "list_mods"),
                         _mod_context(target, attacker, defender, other))]
@@ -14844,6 +15092,20 @@ class FormulaEngine:
                 cx1, cy1, cx2, cy2, width, limit=cell_limit,
                 bounds=(lmp.grid_width, lmp.grid_height, lmp.voids))]
 
+        def _strip_lines(fname: str, x: int, y: int) -> Any:
+            """Counts the lines a strip search walks from (x, y), one per
+            cell holding a unit, against sight_check_limit."""
+            most = int(match.rules.get("sight_check_limit", 1000000))
+            walked = [0]
+
+            def charge(cell: Any) -> None:
+                walked[0] += max(abs(cell[0] - x), abs(cell[1] - y)) + 1
+                if walked[0] > most:
+                    raise FormulaError(
+                        f"{fname}(...): the lines of this strip walk more "
+                        f"than the sight_check_limit of {most} cells.")
+            return charge
+
         def _entities_in_line_ignorelos(x1: Any, y1: Any,
                                         x2: Any, y2: Any,
                                         width: Any = None) -> list:
@@ -14902,13 +15164,16 @@ class FormulaEngine:
             out: list = []
             seen: set = set(endpoint_ids)
             ends = ((cx1, cy1), (cx2, cy2))
+            charge = _strip_lines("entities_on_los", cx1, cy1)
             for cell in [c for c in _search_cells(
                              "entities_on_los", cx1, cy1, cx2, cy2, width,
                              lmp)
                          if c not in ends]:
                 ids = here.get(cell)
-                if not ids:
+                if not ids or seen.issuperset(ids):
                     continue
+                if width is not None:
+                    charge(cell)
                 if not match.has_los(vid, cx1, cy1, cell[0], cell[1], lmp,
                                      test):
                     continue
@@ -15075,8 +15340,15 @@ class FormulaEngine:
             here = _occupants(lmp)
             out: list = []
             seen: set = set()
+            charge = _strip_lines("entities_in_line_until", cx1, cy1)
             for cell in _search_cells("entities_in_line_until", cx1, cy1,
                                       cx2, cy2, width, lmp):
+                if width is not None:
+                    # Only a cell holding a unit not listed yet needs a line.
+                    ids = here.get(cell)
+                    if not ids or seen.issuperset(ids):
+                        continue
+                    charge(cell)
                 # With a viewer (or los=), stop the line at the first cell
                 # that blocks it (a wall halts the shot); the start cell
                 # never blocks. A strip judges each cell on its own line.
@@ -15246,7 +15518,8 @@ class FormulaEngine:
         def _set_facing(eid_t: Any, direction: Any) -> str:
             """set_facing(eid, dir): turn a unit to `dir` (any direction
             alias, or cw/ccw to rotate one step) — same rules as `!ent face`
-            (diagonals need allow_diagonal_facing). Returns the new facing."""
+            (diagonals need allow_diagonal_facing); its glued and region parts
+            turn with it (parts_turn_with_body). Returns the new facing."""
             eid, e = _resolve_entity(eid_t, "set_facing")
             if not isinstance(direction, str):
                 raise FormulaError("set_facing(eid, dir): dir must be a string.")
@@ -15461,9 +15734,10 @@ class FormulaEngine:
             """fits_at(eid, x, y, mode='tp'): whether the whole unit could
             stand with its top-left cell at (x, y) (of map=, else its own
             map): every cell of its body on the map and free of other units
-            (its own body, segments and riders don't count; on another map
-            its located parts at their offsets too, as a cross-map move
-            carries them), and no cell blocking a move of
+            (its segments and riders don't count; a located part does, it
+            stays where it stands; on another map its located parts at
+            their offsets too, as a cross-map move carries them), and no
+            cell blocking a move of
             `mode` (tp / walk / push / swap: the block_<mode> rule and the
             block conditions; none = occupancy only). For a location
             target's target_condition ("a cell where I fit"), so a
@@ -15591,7 +15865,7 @@ class FormulaEngine:
         def _entities_at(x: Any, y: Any) -> list:
             """entities_at(x, y): ids of every alive unit whose body covers
             the cell — stackable ones too (cell_entity returns only the one
-            that blocks it) — in turn order, then in the order added. Attached body
+            that blocks it) — in turn order, then in the order added. Glued body
             parts and riders hidden inside a vehicle are left out, as in the
             other spatial queries. Loopable."""
             cx = _cell_arg(x, "entities_at", "x")
@@ -15715,13 +15989,14 @@ class FormulaEngine:
             point, or nearest any cell of the other unit's body, as [x, y] —
             where a big body's breath, shot or reach starts from. Nearest is
             the straight-line distance; a tie goes to the first cell
-            row by row from the top-left."""
+            row by row from the top-left. A glued part has the cells of the
+            body it sits on."""
             _, e = _resolve_entity(eid_t, "nearest_cell")
             if b is None and isinstance(a, str):
                 _, o = _resolve_entity(a, "nearest_cell")
                 if o.map != e.map:
                     return None                # no nearest cell across maps
-                targets = match.entity_cells(o)
+                targets = match.body_cells(o)
             elif b is None:
                 cm = _coord_map(a)
                 if cm is not None and cm != e.map:
@@ -15732,7 +16007,7 @@ class FormulaEngine:
                 targets = [(_cell_arg(a, "nearest_cell", "x"),
                             _cell_arg(b, "nearest_cell", "y"))]
             best, best_d = None, None
-            for cx, cy in match.entity_cells(e):
+            for cx, cy in match.body_cells(e):
                 d = min((cx - tx) ** 2 + (cy - ty) ** 2 for tx, ty in targets)
                 if best_d is None or d < best_d:
                     best, best_d = [cx, cy], d
@@ -15813,18 +16088,36 @@ class FormulaEngine:
                              for c in cells]
             return list(_active_rng().choice(pool)) if pool else None
 
-        def _random_cell(*args: Any, map: Any = None) -> Any:
+        def _area_words(args: tuple, zone: Any, corners: tuple) -> tuple:
+            """The area of random_cell / random_free_cell given by name
+            (zone=, x1=, y1=, x2=, y2=) as the positional words."""
+            if zone is not None:
+                return (zone,) + args
+            if any(c is not None for c in corners):
+                given = list(args)
+                return tuple(c if c is not None else
+                             (given.pop(0) if given else None)
+                             for c in corners) + tuple(given)
+            return args
+
+        def _random_cell(*args: Any, map: Any = None, zone: Any = None,
+                         x1: Any = None, y1: Any = None, x2: Any = None,
+                         y2: Any = None) -> Any:
             """random_cell(zone) / random_cell(x1, y1, x2, y2): a random cell
             of the zone or rectangle (clipped to the map) as [x, y], or None
             when it has no cell on the map. `map=` a map name, a list of
             them or 'all' picks across those maps (each eligible cell
             equally likely), as [x, y, map]. Uses the match RNG
             (random_seed, choose() replay)."""
+            args = _area_words(args, zone, (x1, y1, x2, y2))
             return _scatter("random_cell", args, map, lambda: sorted(
                 _area_cells("random_cell", args), key=lambda c: (c[1], c[0])))
 
         def _random_free_cell(*args: Any, fit: Any = "body",
-                              map: Any = None) -> Any:
+                              map: Any = None, eid: Any = None,
+                              zone: Any = None, x1: Any = None,
+                              y1: Any = None, x2: Any = None,
+                              y2: Any = None) -> Any:
             """random_free_cell(zone[, eid], fit='body') /
             random_free_cell(x1, y1, x2, y2[, eid], fit='body'): a random spot
             in the area where the unit could stand (its whole body on the map,
@@ -15837,8 +16130,11 @@ class FormulaEngine:
             them or 'all' picks across those maps (each spot equally
             likely), as [x, y, map]. Uses the match RNG."""
             e = None
+            args = _area_words(args, zone, (x1, y1, x2, y2))
             area_args = args
-            if len(args) in (2, 5):
+            if eid is not None:
+                _, e = _resolve_entity(eid, "random_free_cell")
+            elif len(args) in (2, 5):
                 area_args = args[:-1]
                 _, e = _resolve_entity(args[-1], "random_free_cell")
             if not isinstance(fit, str):
@@ -16077,7 +16373,7 @@ class FormulaEngine:
             e = match.entities.get(eid)
             if e is None:
                 raise FormulaError(f"{fname}(...): no unit `{eid}`.")
-            return list(match.entity_cells(e)), eid, match.map_of(e)
+            return list(match.body_cells(e)), eid, match.map_of(e)
 
         def _body_corners(eid_t: Any) -> List[Any]:
             """body_corners(eid): every grid corner of the unit's body
@@ -16323,6 +16619,9 @@ class FormulaEngine:
                             f"'{fdef.name}' — likely an unbounded "
                             f"recursive function."
                         )
+                    # A call is a step of the loop limit: a function that
+                    # calls itself twice doubles at every level.
+                    _loop_charge(1, f"calls of `{fdef.name}`")
                     body_code, expr_code = self._compile_function_body(fdef)
                     # Fresh per-call namespace so parameter bindings from
                     # one call don't leak into siblings. Inherits all the
@@ -16601,7 +16900,7 @@ class FormulaEngine:
         known_funcs = self._known_funcs()
         known_params = frozenset(fdef.params)
         try:
-            full = ast.parse(fdef.body, mode="exec")
+            full = ast.parse(normalize_body_source(fdef.body), mode="exec")
         except SyntaxError as e:
             raise FormulaError(
                 f"function '{fdef.name}' body syntax error: {e.msg}"
@@ -16676,6 +16975,9 @@ class FormulaEngine:
     def _prepare_impl(src: str, mode: str, known_funcs: "frozenset[str]",
                       known_params: "frozenset[str]", action_mode: bool,
                       attr_roots: "frozenset[str]") -> ast.AST:
+        # A formula read out of a unit's or a definition's data holds the
+        # line breaks as they were typed in chat (two characters).
+        src = normalize_body_source(src)
         try:
             tree = ast.parse(src, mode=mode)
         except SyntaxError as e:
@@ -16784,10 +17086,18 @@ class FormulaEngine:
         is an action's (a body, a half, a damage step): a use_action it
         makes is judged as the action's (#308), one from a passive or a
         hook the action set off as theirs."""
+        from action import ActionEngineFault
         token = ACTION_PROGRAM.set(action_mode)
         try:
             return self._eval_program_impl(src, ctx, action_mode=action_mode,
                                            **kw)
+        except ActionEngineFault as ef:
+            # action_recursion_limit: up to the action whose program this
+            # is; a passive, hook or `!eval` that asked for one action too
+            # many fails as a formula does.
+            if action_mode:
+                raise
+            raise FormulaError(ef.message)
         finally:
             ACTION_PROGRAM.reset(token)
 
@@ -16816,39 +17126,40 @@ class FormulaEngine:
         if ctx.match is None:
             ctx.match = self._match  # enable `parent`-token resolution
         self._reset_affected()
+        src = normalize_body_source(src)
         try:
             full = ast.parse(src, mode="exec")
         except SyntaxError as e:
             raise _hinted(FormulaError(_syntax_error_text(e, src)), src,
                           "exec", self._match)
-        _refuse_engine_names(full)
-
-        known = self._known_funcs()
-        trailing_expr = None
-        if full.body and isinstance(full.body[-1], ast.Expr):
-            trailing_expr = full.body.pop().value
-
-        # Every program binds bare-name locals (actions always did). The
-        # trailing-expr branch parses the trailing piece separately below;
-        # collect locals from THAT too so a body whose trailing expr
-        # references an earlier-assigned local validates.
-        full_locals = _collect_program_locals(full, known, action_mode)
-        if trailing_expr is not None:
-            full_locals = full_locals | _collect_program_locals(
-                ast.Expression(body=trailing_expr), known, action_mode)
-        # Locals given before the program runs (an action's body starts
-        # with its `prepare`'s locals, #36): readable from the first line.
-        preset = {k: v for k, v in (locals_in or {}).items()
-                  if isinstance(k, str) and k.isidentifier()
-                  and not k.startswith("__")}
-        full_locals = full_locals | frozenset(preset)
-
-        full = _EntityAccessTransformer(
-            full_locals | attr_roots, action_mode=action_mode,
-            locals_ok=True, attr_roots=attr_roots,
-        ).visit(full)
-        ast.fix_missing_locations(full)
         try:
+            _refuse_engine_names(full)
+
+            known = self._known_funcs()
+            trailing_expr = None
+            if full.body and isinstance(full.body[-1], ast.Expr):
+                trailing_expr = full.body.pop().value
+
+            # Every program binds bare-name locals (actions always did). The
+            # trailing-expr branch parses the trailing piece separately below;
+            # collect locals from THAT too so a body whose trailing expr
+            # references an earlier-assigned local validates.
+            full_locals = _collect_program_locals(full, known, action_mode)
+            if trailing_expr is not None:
+                full_locals = full_locals | _collect_program_locals(
+                    ast.Expression(body=trailing_expr), known, action_mode)
+            # Locals given before the program runs (an action's body starts
+            # with its `prepare`'s locals, #36): readable from the first line.
+            preset = {k: v for k, v in (locals_in or {}).items()
+                      if isinstance(k, str) and k.isidentifier()
+                      and not k.startswith("__")}
+            full_locals = full_locals | frozenset(preset)
+
+            full = _EntityAccessTransformer(
+                full_locals | attr_roots, action_mode=action_mode,
+                locals_ok=True, attr_roots=attr_roots,
+            ).visit(full)
+            ast.fix_missing_locations(full)
             _validate_tree(
                 full, known_funcs=known,
                 known_params=full_locals | attr_roots,
@@ -16979,7 +17290,7 @@ def resolve_arg_token(token: str, match, self_id: Optional[str] = None) -> str:
     text in its place (#651); a piece giving text with spaces there is
     refused, naming the word. An argument holding whitespace (a quoted
     body, a sentence) is evaluated only when it is one `$()` whole, so a
-    stored formula or text keeps its `$()` as typed (L129). `\$(` is an
+    stored formula or text keeps its `$()` as typed (L129). `\\$(` is an
     escaped `$(`: kept, without the backslash. Otherwise return `token`
     unchanged.
     """
@@ -17073,7 +17384,7 @@ def _stringify(v: Any, limit: int = _DEFAULT_SIZE_LIMIT) -> str:
 
 # --- public validation helper -----------------------------------------------
 
-def normalize_body_source(src: str) -> str:
+def normalize_body_source(src: str, code: bool = True) -> str:
     """Translate the two-character documentation escapes `\\n` and
     `\\t` (literal backslash + n / backslash + t) into the real
     characters Python's parser expects.
@@ -17093,13 +17404,100 @@ def normalize_body_source(src: str) -> str:
     real newlines pass through unchanged because they don't contain
     the two-character `\\n` sequence.
 
-    Trade-off: a formula whose source literally contains `"a\\nb"`
-    (a string literal with an embedded backslash-n that the GM wants
-    to KEEP as two characters) can't be expressed this way — that
-    matches the harness's behavior and is an accepted limitation."""
+    A line break inside a string literal (`say('a\\nb')`, a body handed
+    to schedule() as text) stays an escape there: the plain translation
+    is taken when it parses, else the one that leaves string literals
+    alone when THAT parses (body_text_map).
+
+    A formula written as code, all of it inside `...` or a ``` block, is the
+    text inside (`code` False for a text that is no formula)."""
     if not isinstance(src, str):
         return src
-    return src.replace("\\n", "\n").replace("\\t", "\t")
+    if code and "`" in src:
+        a, b = code_range(src)
+        src = src[a:b]
+    return _normalized(src)
+
+
+_CODE_MARKS = re.compile(
+    r"\s*(?:```(?:[\w+#-]*(?:\n|\\n))?(.*)```|``([^`]+)``|`([^`]+)`)\s*\Z",
+    re.DOTALL)
+
+
+def code_range(src: str) -> Tuple[int, int]:
+    """Where the formula of `src` stands: inside the backticks that wrap
+    all of it (`...`, ``...``, or a ``` block with its language word),
+    else the whole text. No formula starts with a backtick."""
+    mo = _CODE_MARKS.match(src)
+    if mo is None or "```" in (mo.group(1) or ""):
+        return 0, len(src)
+    return mo.span(mo.lastindex)
+
+
+@functools.lru_cache(maxsize=4096)
+def _normalized(src: str) -> str:
+    plain = src.replace("\\n", "\n").replace("\\t", "\t")
+    if "\n" not in plain or not ("'" in plain or '"' in plain):
+        return plain
+    if _parses(plain):
+        return plain
+    aware = body_text_map(src, True)[0]
+    return aware if aware != plain and _parses(aware) else plain
+
+
+def _parses(src: str) -> bool:
+    try:
+        ast.parse(src.strip())
+        return True
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+
+
+def body_text_map(src: str, in_strings: bool) -> Tuple[str, List[int]]:
+    """`src` with the two-character `\\n` / `\\t` read as a line break and
+    a tab, and each result character's offset in `src`. With `in_strings`
+    a string literal keeps its escapes, and a real line break inside a
+    one-line literal becomes one. Backticks around all of it are left out
+    (code_range)."""
+    out: List[str] = []
+    back: List[int] = []
+    quote, comment = "", False
+    i, n = code_range(src)
+
+    def put(text: str, at: int) -> None:
+        out.append(text)
+        back.extend([at] * len(text))
+    while i < n:
+        c, two = src[i], src[i:i + 2]
+        if quote and c == "\\":
+            put(two, i)
+            i += 2
+        elif quote:
+            if src.startswith(quote, i):
+                put(quote, i)
+                i += len(quote)
+                quote = ""
+                continue
+            put("\\n" if c == "\n" and len(quote) == 1 else c, i)
+            i += 1
+        elif two in ("\\n", "\\t"):
+            put("\n" if two == "\\n" else "\t", i)
+            comment = comment and two != "\\n"
+            i += 2
+        else:
+            if c == "\n":
+                comment = False
+            elif c == "#":
+                comment = True
+            elif in_strings and c in "'\"" and not comment:
+                quote = c * 3 if src.startswith(c * 3, i) else c
+                put(quote, i)
+                i += len(quote)
+                continue
+            put(c, i)
+            i += 1
+    back.append(n)
+    return "".join(out), back
 
 
 def validate_program(

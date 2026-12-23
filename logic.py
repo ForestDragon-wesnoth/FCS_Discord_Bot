@@ -270,6 +270,16 @@ TEAM_LABEL_MAX = 60
 TEAM_WRITE_FIELD = "on_team_write"
 TEAM_WRITE_MODES = ("keep", "remove")
 HOME_TEAM_KEY = "__home_team"
+
+
+def home_team_write_error(uid: Optional[str], team_var: str) -> str:
+    """The refusal of a write or delete of HOME_TEAM_KEY: the engine keeps
+    it, from the team var (#344)."""
+    on = f" (on `{uid}`)" if uid else ""
+    return (f"`{HOME_TEAM_KEY}` is the team a unit returns to when its "
+            f"team statuses end, and the engine keeps it{on}. Write the "
+            f"team var `{team_var}`: while a team status decides the team, "
+            f"that sets the home team.")
 STATUS_TEAM_STAMP_KEY = "__team_at"
 STATUS_SOURCE_TEAM_KEY = "__source_team"
 # A status that ends at its bearer's death: a status field, else the
@@ -1166,6 +1176,52 @@ def _move_hook_warning(log: List[str], match_id: str, kind: str,
     print(f"⚠️ [{where or '?'}] {text}")
 
 
+# The chain of hook formulas under way: {"n": runs set off by the first,
+# "warned": whether its ⚠️ was printed}; None outside any hook.
+HOOK_CHAIN: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = \
+    contextvars.ContextVar("vtt_hook_chain", default=None)
+HOOK_SPENT = object()
+
+
+# The exits under way: (match id, unit id, ("tile", map, x, y) or ("zone",
+# map, name)). A unit leaves a cell or a zone once: an exit hook that moves
+# it doesn't set itself off again.
+EXITS_UNDER_WAY: "contextvars.ContextVar[frozenset]" = \
+    contextvars.ContextVar("vtt_exits_under_way", default=frozenset())
+
+
+def run_in_hook_chain(m: Optional["Match"], run: Callable[[], Any]) -> Any:
+    """Run one hook's formula, `run()`. The first of a chain runs as it is;
+    one set off while it runs counts against hook_chain_limit, and past it
+    returns HOOK_SPENT without running (one ⚠️ per chain)."""
+    chain = HOOK_CHAIN.get()
+    if chain is None:
+        token = HOOK_CHAIN.set({"n": 0, "warned": False})
+        try:
+            return run()
+        finally:
+            HOOK_CHAIN.reset(token)
+    try:
+        limit = int(m.rules.get("hook_chain_limit", 1000)) if m else 1000
+    except (TypeError, ValueError):
+        limit = 1000
+    if chain["n"] >= limit:
+        if not chain["warned"] and m is not None:
+            chain["warned"] = True
+            text = (f"Hooks set off {chain['n']} more in one chain "
+                    f"(hook_chain_limit): the later ones of the chain didn't "
+                    f"run. A hook that sets itself off more than once "
+                    f"multiplies at every level.")
+            m.surface_log([f"⚠️ {text}"])
+            ws = CURRENT_WORKSPACE.get()
+            where = "/".join(str(x) for x in (
+                getattr(ws, "guild_key", None), m.id) if x)
+            print(f"⚠️ [{where or '?'}] {text}")
+        return HOOK_SPENT
+    chain["n"] += 1
+    return run()
+
+
 @contextlib.contextmanager
 def move_hook_level(rules: Dict[str, Any], log: List[str],
                     match_id: str = "", move: bool = False):
@@ -1221,7 +1277,7 @@ UNIT_ZONE_HOOKS = {"on_enter": "on_zone_entered", "on_exit": "on_zone_exited",
 UNIT_TILE_HOOKS = {"on_enter": "on_tile_entered", "on_exit": "on_tile_exited",
                    "on_stop": "on_tile_stopped"}
 # How the unit whose movement hooks fire now got there (#390): walk, tp,
-# push, pull, swap, carried, zone or map, bound as `move_kind` in
+# push, pull, swap, mount, dismount, carried, zone or map, bound as `move_kind` in
 # on_entity_moved, on_entity_step, the tile and zone enter / exit / stop
 # hooks and the unit-side on_zone_* / on_tile_* hooks (#386). Set by each
 # moving verb for its own extent, so a push set off by a walk's hook
@@ -1345,7 +1401,26 @@ UNIT_LINE_TAG = "\u2063"
 # The characters the reply markers are built from (UNIT_LINE_TAG and the
 # unit-choice / group marks), taken out of GM-written formats.
 _MARKER_CHARS = {0x2063: None, 0x2064: None, 0x2065: None, 0x2066: None,
-                 0x2067: None}
+                 0x2067: None, 0x2068: None}
+# A line break inside one marked line. The reply filter reads a reply line by
+# line, so a message format of two lines showed its second one, which carried
+# no tag, to every view, and a marker across the break showed its own text.
+# A marked line's breaks travel as this character (soft_breaks); the filter
+# puts them back once it has judged the whole line.
+SOFT_BREAK = "\u2068"
+
+
+def soft_breaks(text: str) -> str:
+    """`text` as one marked line (SOFT_BREAK)."""
+    return str(text).replace("\r\n", "\n").replace("\n", SOFT_BREAK)
+
+
+def display_name_text(name: Any) -> Any:
+    """A unit's display name as it is stored: without the reply markers'
+    characters (a break stays: a name sprite draws its lines)."""
+    return name.translate(_MARKER_CHARS) if isinstance(name, str) else name
+
+
 UNIT_LINE_RE = re.compile("\u2063([^|\u2063]*)\\|([^|\u2063]*)\\|(-?\\d+)\\|(-?\\d+)\\|([^|\u2063]*)\u2063")
 
 # say() lines (#215) carry more markers, each read and stripped by the same
@@ -1500,7 +1575,7 @@ def say_plain_text(text: str) -> str:
     text = VIEW_PIECE_RE.sub("", text)
     text = resolve_unit_choice(text, lambda _m, _u: True)
     text = join_group_pieces(text, lambda _m, _u: True) or ""
-    return UNIT_LINE_RE.sub("", text)
+    return UNIT_LINE_RE.sub("", text).replace(SOFT_BREAK, "\n")
 
 
 def join_dice_rolls(line: str, shown: Any) -> Optional[str]:
@@ -2796,6 +2871,12 @@ VAR_READER: "contextvars.ContextVar[Optional[VarReader]]" = (
 # `death_cause` and the death line names them (#515).
 PACKET_WRITE: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = (
     contextvars.ContextVar("vtt_packet_write", default=None))
+# The units whose default_kill_function_effects formula is running (match
+# id, unit id, id() of the Entity): a kill() of one of them from there does
+# nothing more. A unit revived meanwhile is another Entity, killed anew.
+KILL_EFFECTS_OF: "contextvars.ContextVar[frozenset]" = \
+    contextvars.ContextVar("kill_effects_of", default=frozenset())
+
 PACKET_KILLER: "contextvars.ContextVar[Optional[Tuple[Any, ...]]]" = (
     contextvars.ContextVar("vtt_packet_killer", default=None))
 # (match id, killer id) while a death's pipeline runs (its on_death and
@@ -3558,11 +3639,12 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "segment_split_head_template": {
         "default": {},
-        "schema": {"type": "dict"},
+        "schema": {"type": "dict", "vars": True},
         "desc": (
             "Vars merged onto a segment when it is PROMOTED to a head by a "
             "`split` sever (dotted paths -> values, like default_entity_vars; "
-            "applied only to keys missing on the promoted segment). The home "
+            "applied only to keys missing on the promoted segment), typed as "
+            "a JSON object: '{\"color\": \"red\", \"speed\": 4}'. The home "
             "for the head's actions / passives / AI vars so each severed worm "
             "comes up fully functional. Per-snake override: the original "
             "head's `__segment_split_head_template` var (an inline dict)."
@@ -4583,6 +4665,26 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "they fall back to 'up' at spawn time."
         ),
     },
+    "parts_turn_with_body": {
+        "default": True,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Whether a glued or region body part turns when its body does "
+            "(!ent face, a walk, a formula, an action facing its target): on "
+            "(default), it turns by the same amount, so a dragon's "
+            "head looks where the dragon looks and a turret aimed to the "
+            "left of its tank still points left of it after the tank turns. "
+            "Such a part also starts out facing the way its body faces, when "
+            "it is made, attached, or glued back from a cell of its own; "
+            "turn it by itself with `!ent face <part>`. Off, parts keep the "
+            "facing they have and start with the one any new unit gets. A "
+            "part's `__turns_with_body` var (true / false) overrides the "
+            "rule for that part: false for a turret that holds its aim while "
+            "the tank turns (its own actions then turn it alone, "
+            "action_faces_target), true for a part on its own cell, which "
+            "otherwise keeps its own facing."
+        ),
+    },
     # Diagonal direction support
     "allow_diagonal_movement": {
         "default": False,
@@ -4775,7 +4877,29 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "`__mount_on_vehicle_death` var, this rule. Before the fates, "
             "each rider's death effect runs (mount_death_effect) and "
             "on_mount_vehicle_death fires. A vehicle removed without dying "
-            "(a despawn, a transfer) ejects its riders with no effects."
+            "(a despawn, a transfer) ejects its riders with no effects. "
+            "What a kept rider may do on the wreck: mount_on_wreck."
+        ),
+    },
+    # A rider kept on its dead vehicle (mount_on_vehicle_death keep): still
+    # aboard the wreck, or standing where its seat was.
+    "mount_on_wreck": {
+        "default": "seated",
+        "schema": {"type": "enum", "choices": ["seated", "free"]},
+        "desc": (
+            "How a rider kept on a wreck (mount_on_vehicle_death keep) sits "
+            "there: 'seated' (default: still aboard. It can't move until it "
+            "dismounts, a seat without a `region` keeps it hidden inside, "
+            "it doesn't block the ground, and dragging the wreck takes it "
+            "along) or 'free' (it stands on the ground where its seat was "
+            "and may walk off; its first move, or the wreck dragged from "
+            "under it, ends the link). Until the link ends, a revive of the "
+            "vehicle has the rider aboard again. The seat's actions and "
+            "steering need a living vehicle either way. Per rider the first "
+            "of these applies: the rider's `__mount_on_wreck` var, its "
+            "slot's `on_wreck` key, the vehicle's `__mount_on_wreck` var, "
+            "this rule. A body part destroyed as a limb stays on its body, "
+            "so its riders ride on as before."
         ),
     },
     "mount_death_effect_var": {
@@ -5098,6 +5222,25 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "moves fire no hooks, with one warning in the reply and on the "
             "bot's console. A chain of single moves (a conveyor line, a "
             "knockback pushing the next unit) makes one move per hop."
+        ),
+    },
+    "hook_chain_limit": {
+        "default": 1000,
+        "schema": {"type": "int", "min": 1, "max": 1000000, "ceiling": True},
+        "desc": (
+            "Max hook formulas in one chain: a passive, a tile / zone hook, "
+            "a status hook, an event handler, a damage step, a vehicle's "
+            "death effect or a kill() in a formula, and every one "
+            "of them it sets off in turn. The recursion limits "
+            "(var_hook_recursion_limit, status_hook_recursion_limit, "
+            "event_recursion_limit, ...) bound how deep a chain nests, but a "
+            "hook that sets itself off twice doubles the work at every level "
+            "(an on_var_changed passive writing two vars never ended, with "
+            "the bot frozen for every server). Past this count the chain's "
+            "later hooks don't run (what set them off still applies), with "
+            "one warning in the reply and on the bot's console. Hooks one "
+            "after another (a round's hooks on 500 units) are chains of "
+            "their own."
         ),
     },
     "death_chain_limit": {
@@ -5832,7 +5975,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "warning is logged and further hooks in the chain don't fire — the "
             "underlying writes still happen, only event-firing is suppressed. "
             "Default 64 is plenty for legitimate cascades; if you hit it, "
-            "you almost certainly have an infinite loop. Past about 90 "
+            "you almost certainly have an infinite loop. Past about 170 "
             "levels Python's own stack runs out first: the chain then stops "
             "with a warning on the passive that went too deep."
         ),
@@ -5938,7 +6081,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "loop-within-a-loop can't hang the bot. Default 10000 is "
             "ample for any realistic spell area; hitting it likely means "
             "an O(n²) pattern on a large board. Each iteration of any "
-            "for-loop counts toward the total."
+            "for-loop counts toward the total, and so does each call of a "
+            "`!func` (one that calls itself twice doubles at every level)."
         ),
     },
     "formula_cell_limit": {
@@ -7560,7 +7704,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     # Auto-legend: a glyph->meaning key appended under the map. Seeds a new
     # match's per-match toggle (flip live with `!map legend on|off`); a
-    # one-off `!map legend` / `!map nolegend` arg overrides per render.
+    # one-off `!map legend=on` / `legend=off` overrides it per render.
     "map_legend_by_default": {
         "default": False,
         "schema": {"type": "bool"},
@@ -7569,7 +7713,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "glyph->meaning key under the map covering the entities / tiles "
             "/ zones / fog actually visible in the current view). Toggle "
             "live with `!map legend on|off`; force per render with the "
-            "`!map legend` / `!map nolegend` argument."
+            "`!map legend=on` / `legend=off` option."
         ),
     },
     # Fog MEMORY (explored terrain). When on, cells a team has ever seen
@@ -7685,12 +7829,28 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     # are all surfaced as available actions on the entity. The four
     # rules below shape that discovery and the body's command-dispatch
     # surface; see also Match.discover_actions and the !action command.
+    "action_chain_limit": {
+        "default": 500,
+        "schema": {"type": "int", "min": 1, "max": 100000, "ceiling": True},
+        "desc": (
+            "Max actions one top-level action may start in all: the "
+            "use_action() calls of its programs, those of the actions they "
+            "start, and the actions its hooks start meanwhile. "
+            "action_recursion_limit bounds how deep they nest, but an action "
+            "that starts itself three times ran 3280 actions within a depth "
+            "of 8, with the bot frozen for every server. Past this count the "
+            "whole action is refused and rolled back."
+        ),
+    },
     "action_recursion_limit": {
         "default": 8,
         "schema": {"type": "int", "min": 1, "max": 64, "ceiling": True},
         "desc": (
             "Maximum action call depth — an action body that calls "
-            "use_action() into another action counts as a nested call. "
+            "use_action() into another action counts as a nested call, and "
+            "so does an action an on_action_used / on_action_used_on_target "
+            "/ on_action_failed passive starts in answer to one (two units "
+            "countering each other's counters stop here). "
             "Default 8 is enough for legitimate composition (an attack "
             "calling a damage_calculation action calling a crit_check "
             "action ...); hitting it almost always means a cyclic "
@@ -7786,6 +7946,33 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Placeholders: {target}, {actor}, {action}, {field}, {filter}, "
             "{target_tags}, {fails} (`don't match `animal`` / `match "
             "`undead``). Empty = the default text."
+        ),
+    },
+    "destroyed_parts_act": {
+        "default": False,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Whether a destroyed body part can still use actions. Off (the "
+            "default): an action of a part that lies destroyed is refused, "
+            "typed or started with use_action, worded by "
+            "action_destroyed_part_message_format; so is a rider's action "
+            "from a seat on a destroyed part, and an action whose part a "
+            "reaction destroyed before it resolved is cancelled. What the "
+            "part's destruction itself sets off (its on_death passives, "
+            "on_part_destroyed on its body) may still start its actions, "
+            "so an ammo rack can cook off. A part's "
+            "`__acts_when_destroyed` var (true / false) overrides the rule "
+            "for it. Reactions always need a living unit."
+        ),
+    },
+    "action_destroyed_part_message_format": {
+        "default": "`{part}` is destroyed and can't use `{action}`.",
+        "schema": {"type": "str"},
+        "desc": (
+            "The refusal of an action of a destroyed body part "
+            "(destroyed_parts_act). Placeholders: {actor}, {part} (the "
+            "destroyed part: the actor, or the part holding the seat's "
+            "action), {action}. Empty = the default text."
         ),
     },
     "actions_need_own_turn": {
@@ -7892,7 +8079,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "reaction window sees the new facing): toward each target in "
             "turn for a list target, so it ends facing the last; a "
             "location or corpse target faces its cell. A glued body part "
-            "turns its body root. A target on another map or the actor's "
+            "turns the body it sits on; one that keeps its own facing "
+            "(parts_turn_with_body) turns alone, and so does a region part "
+            "or a part on its own cell. A target on another map or the actor's "
             "own body is skipped. A failed action takes the turn back, a "
             "cancelled one keeps it. An action's `faces_target` (true / "
             "false) wins over this rule; reactions' halves never turn."
@@ -8355,7 +8544,10 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "hits back): past it, packets still apply but fire no "
             "on_damage_* / on_healing_* hooks, with one warning. Tag the "
             "returned damage (`thorns`) and skip packets carrying it to "
-            "stop a loop at once."
+            "stop a loop at once. A damage step that deals damage itself "
+            "nests the same way: past the limit the packet's steps are "
+            "passed over (give the step a filter its own packet doesn't "
+            "match)."
         ),
     },
     "reaction_window_expiry_seconds": {
@@ -9369,6 +9561,18 @@ class Rule:
 
 
 #functions to use alongside RULE_SCHEMA
+def near_whole(v: Any) -> Any:
+    """A float a computation left a hair off a whole number as that number:
+    100 * 0.57 is 56.99999999999999 in binary fractions, and rounding that
+    down lost a point the numbers on the table don't lose. Everything the
+    engine rounds passes through here first."""
+    if isinstance(v, float) and v - v == 0:      # finite
+        r = round(v)
+        if v != r and abs(v - r) <= max(1e-9, abs(v) * 1e-13):
+            return float(r)
+    return v
+
+
 def _coerce_vital_value(v: Any) -> Optional[int]:
     """Coerce a value destined for a vital var (hp/max_hp/initiative) to an
     int, or None if it isn't a valid number. bool is rejected (a True flag is
@@ -9380,12 +9584,48 @@ def _coerce_vital_value(v: Any) -> Optional[int]:
         return v
     try:
         if isinstance(v, float):
-            return int(v)
+            return int(near_whole(v))
         if isinstance(v, str):
-            return int(float(v.strip()))
+            return int(near_whole(float(v.strip())))
     except (ValueError, OverflowError):   # "abc", NaN, infinity
         return None
     return None
+
+
+def brief_value(v: Any, limit: int = 80) -> str:
+    """A value as a refusal quotes it: its repr, cut (a unit snapshot or an
+    item written over a vital filled the reply with its whole dict)."""
+    t = repr(v)
+    return t if len(t) <= limit else t[:limit].rstrip() + " ..."
+
+
+# A cell as the bot prints it: `(3,4)`, `3,4`, `[3, 4]`.
+_CELL_WORD = re.compile(
+    r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)|\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]"
+    r"|(-?\d+),(-?\d+)")
+_CELL_HEAD = re.compile(r"\(-?\d+,")
+_CELL_TAIL = re.compile(r"-?\d+\)")
+
+
+def cell_of_word(word: str) -> Optional[Tuple[str, str]]:
+    """The x and y (as typed) of a word that is a cell, or None."""
+    mo = _CELL_WORD.fullmatch(word)
+    if mo is None:
+        return None
+    x, y = (g for g in mo.groups() if g is not None)
+    return x, y
+
+
+def join_cell_words(words: List[str]) -> List[str]:
+    """`words` with a cell typed with a space in it (`(3, 4)`, two words)
+    as one."""
+    out: List[str] = []
+    for w in words:
+        if out and _CELL_TAIL.fullmatch(w) and _CELL_HEAD.fullmatch(out[-1]):
+            out[-1] += w
+        else:
+            out.append(w)
+    return out
 
 
 def team_text(v: Any) -> Any:
@@ -9924,6 +10164,44 @@ _FORMAT_RULE_CHECKS = {
 }
 
 
+# The commands that edit each structured (dict / list) rule.
+STRUCTURED_RULE_COMMANDS: Dict[str, str] = {
+    "default_entity_vars": "`!defvar <add|remove|list>`",
+    "default_match_vars": "`!defvar match <add|remove|list>`",
+    "default_map_vars": "`!defvar map <add|remove|list>`",
+    "default_clamps": "`!gclamp <add|remove|list>`",
+    "default_entity_passives": "`!defpassive <add|remove|list>`",
+    "event_log_format": "`!log format <type> <template>`",
+    "command_access": "`!system access <system> ...`",
+    "line_kinds": "`!system linekind <list|set|remove> <system>`",
+    "modifier_stack_groups": "`!system modgroup <list|set|remove> <system>`",
+}
+
+
+def _structured_rule_command(key: str) -> str:
+    return STRUCTURED_RULE_COMMANDS.get(key, "`!system import`")
+
+
+def _coerce_vars_rule(key: str, raw_value: str) -> Dict[str, Any]:
+    """A rule holding vars to fill in (dotted paths -> values), typed as a
+    JSON object; `{}` empties it."""
+    try:
+        raw = json.loads(raw_value)
+    except ValueError:
+        raw = None
+    if not isinstance(raw, dict):
+        raise VTTError(
+            f"Setting '{key}' takes a JSON object of var paths and values, "
+            f"e.g. '{{\"color\": \"red\", \"ai.mood\": 2}}' ('{{}}' "
+            f"empties it).")
+    for path in raw:
+        check_store_path(path, "var path")
+        if path.split(".", 1)[0] in RESERVED_VAR_PATHS:
+            raise VTTError(f"`{path.split('.', 1)[0]}` is a reserved var path "
+                           f"(read from the entity itself).")
+    return _own_value(raw)
+
+
 def _coerce_rule_value(key: str, raw_value: str):
     # Unknown key? block (prevents typos or unimplemented settings).
     # When the rule schema gets large the bare "Allowed: ..." dump is
@@ -10039,23 +10317,17 @@ def _coerce_rule_value(key: str, raw_value: str):
         return raw_value
 
     if t == "list":
-        # Structured list-valued rules (currently: default_clamps) aren't
-        # editable via the flat key=value !system set command. Route the GM
-        # to the dedicated commands instead.
+        # Structured rules have commands of their own.
         raise VTTError(
-            f"Setting '{key}' is a structured list and can't be edited via "
-            f"!system set. Use the dedicated commands for this rule "
-            f"(e.g. !gclamp add/remove/list for default_clamps)."
-        )
+            f"Setting '{key}' is a list with commands of its own: "
+            f"{_structured_rule_command(key)}.")
 
     if t == "dict":
-        # Structured dict-valued rules (currently: event_log_format) aren't
-        # editable via the flat key=value !system set command either.
+        if spec.get("vars"):
+            return _coerce_vars_rule(key, raw_value)
         raise VTTError(
-            f"Setting '{key}' is a structured dict and can't be edited via "
-            f"!system set. Use the dedicated command for this rule "
-            f"(e.g. !log format <type> <template> for event_log_format)."
-        )
+            f"Setting '{key}' holds named entries with commands of its own: "
+            f"{_structured_rule_command(key)}.")
 
     raise VTTError(f"Invalid schema for setting '{key}'.")
 
@@ -10262,7 +10534,11 @@ def check_zone_name(name: Any) -> None:
 
 def check_grid_dimensions(width: Any, height: Any, rules: Dict[str, Any],
                           where: str) -> None:
-    """Refuse a grid side over the max_grid_dimension rule (-1 = no cap)."""
+    """Refuse a grid side below 1 or over the max_grid_dimension rule (-1 =
+    no cap)."""
+    if width < 1 or height < 1:
+        raise VTTError(f"{where}: width and height must be at least 1, not "
+                       f"{width}x{height}.")
     try:
         cap = int(rules.get("max_grid_dimension", 500))
     except (TypeError, ValueError):
@@ -10609,6 +10885,12 @@ def write_json_file(path: str, data: Any) -> None:
     write_text_file(path, json_text(data))
 
 
+# Temp files of all-or-nothing writes that failed and that the disk wouldn't
+# delete either: the next save of their server tries again
+# (storage._retry_removals). A start sweeps those of an earlier run.
+STRAY_TEMP_FILES: Set[str] = set()
+
+
 def write_text_file(path: str, text: str) -> None:
     """Write `text` to `path` all-or-nothing: it goes to a temp file beside
     the target, then is moved over it. json.dump straight into the target
@@ -10624,8 +10906,10 @@ def write_text_file(path: str, text: str) -> None:
     except OSError as e:
         try:
             os.remove(tmp)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError:
+            STRAY_TEMP_FILES.add(tmp)
         raise VTTError(f"the file couldn't be written ({e.strerror or e}).")
 
 
@@ -10677,13 +10961,13 @@ def checked_unit_vars(vars_: Any, vitals: Iterable[str], where: str,
         coerced = _coerce_vital_value(out[k])
         if coerced is None:
             raise VTTError(f"{where}: vital var '{k}' must be a finite "
-                           f"whole number, got {out[k]!r}.")
+                           f"whole number, got {brief_value(out[k])}.")
         out[k] = coerced
     if team_var and team_var in out:
         t = team_text(out[team_var])
         if t is None:
             raise VTTError(f"{where}: team var '{team_var}' must be text or "
-                           f"a number, got {out[team_var]!r}.")
+                           f"a number, got {brief_value(out[team_var])}.")
         out[team_var] = t
     if tags_var:
         out = checked_tag_vars("", out, tags_var, where)
@@ -12188,6 +12472,7 @@ def _run_passive_safely(engine, p: "Passive", ctx, *, target_id: str,
     mark = m._surface_mark() if m is not None else None
     kind, line = _run_passive_line(engine, p, ctx, target_id=target_id,
                                    is_global=is_global, label=label)
+    engine.last_passive_kind = kind
     lines = Match.tag_lines(tag or _hook_line_tag(m, target_id),
                             hook_output(m, kind, line))
     if kind == "error" and m is not None:
@@ -12362,8 +12647,11 @@ def _run_passive_body(engine, p: "Passive", ctx, m: Optional["Match"],
                                                    attr_bindings=binds))
             if not fast:
                 return "skip", ""
-        result = engine.eval_program(p.formula, ctx, action_bindings=binds,
-                                     attr_roots=PASSIVE_DATA_ROOTS)
+        result = run_in_hook_chain(m, lambda: engine.eval_program(
+            p.formula, ctx, action_bindings=binds,
+            attr_roots=PASSIVE_DATA_ROOTS))
+        if result is HOOK_SPENT:
+            return "skip", ""
         if result is None:
             return "fired", f"⚙️ {label} fired{on} ({when})"
         return ("result",
@@ -12372,7 +12660,7 @@ def _run_passive_body(engine, p: "Passive", ctx, m: Optional["Match"],
         return "error", f"⚠️ {label}{on} ({when}) FAILED: {ex}"
     except RecursionError:
         # Hooks that keep setting each other off past what Python's stack
-        # holds (a var_hook_recursion_limit raised past ~90 levels): the
+        # holds (a var_hook_recursion_limit raised past ~170 levels): the
         # chain stops here, as at the limit; no crash entry, nothing broke.
         return "error", (
             f"⚠️ {label}{on} ({when}) stopped: hooks set "
@@ -12774,6 +13062,7 @@ ENGINE_UNIT_VAR_KEYS: "frozenset[str]" = frozenset("__" + k for k in (
     "death_mode",
     "death_result", "reactions_while_hidden", "reaction_mode",
     "reactions_per_window", "mount_on_vehicle_death", "mount_death_effect",
+    "mount_on_wreck",
     "map_vehicle_death_map", "map_vehicle_death_effect",
     "map_vehicle_corpses", "map_vehicle_existing_corpses",
     "cell_stackable", "watcher_sources", "watcher_sources_add",
@@ -12786,7 +13075,19 @@ ENGINE_UNIT_VAR_KEYS: "frozenset[str]" = frozenset("__" + k for k in (
     "passive_sources", "passive_sources_add", "modifier_sources",
     "modifier_sources_add", "roster_show", "source", "layers",
     "zone_grant", "zone_linger", "zone_lingering", "zone_spec",
-    "delete_when_empty", "home_team"))
+    "delete_when_empty", "home_team", "turns_with_body",
+    "acts_when_destroyed"))
+
+# The body parts whose destruction is running its hooks: what those hooks
+# start may still use the part's actions (destroyed_parts_act).
+PARTS_DYING: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar(
+    "vtt_parts_dying", default=frozenset())
+
+# The riders of a vehicle that just died whose fate isn't settled yet, as
+# (match id, unit id), while their death effects and on_mount_vehicle_death
+# run: nothing keeps them aboard the wreck, so a hook may throw them off it.
+FATES_PENDING: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar(
+    "vtt_fates_pending", default=frozenset())
 
 # The fields of an action record that hold formulas (#371 reads them).
 ACTION_FORMULA_KEYS: "frozenset[str]" = frozenset({
@@ -12797,6 +13098,15 @@ ACTION_FORMULA_KEYS: "frozenset[str]" = frozenset({
 # once per command however often its cause repeats); None outside one.
 WARNED_ONCE: "contextvars.ContextVar[Optional[Set[Any]]]" = (
     contextvars.ContextVar("vtt_warned_once", default=None))
+
+
+def whole_number(v: Any) -> Any:
+    """A computed float as a formula should get it: a whole value as a
+    whole number (`2`, usable in a dice text and a line, for `2.0`)."""
+    v = near_whole(v)
+    if isinstance(v, float) and abs(v) < 1e15 and v == int(v):
+        return int(v)
+    return v
 
 
 def keyword_var_paths(path: str, value: Any = None,
@@ -12837,6 +13147,22 @@ def warn_once(key: Any) -> bool:
     return True
 
 
+def numbered_id(base: str, n: int) -> str:
+    """`base` with the counter `n`, as every minted id is numbered: `orc2`,
+    and `herot2_2` for a base that ends in a digit (`herot22` read as a
+    copy of `herot`; user call). A base of digits alone keeps the plain
+    counter: a formula reads `entity[2_2]` as the number 22."""
+    if base[-1:].isdigit() and not base.replace("_", "").isdigit():
+        return f"{base}_{n}"
+    return f"{base}{n}"
+
+
+def _digitless(name: str) -> str:
+    """`name` without its digits, a minted id's counter (`_2` of
+    `herot2_2`, numbered_id) going with them."""
+    return re.sub(r"\d", "", re.sub(r"(?<=\d)_\d+$", "", name))
+
+
 def near_names(token: str, pool: Any, threshold: int,
                most: int = 3) -> List[str]:
     """The names of `pool` at least `threshold`% similar to `token`
@@ -12847,11 +13173,11 @@ def near_names(token: str, pool: Any, threshold: int,
     if threshold <= 0:
         return []
     low = str(token).lower()
-    bare = re.sub(r"\d", "", low)
+    bare = _digitless(low)
     scored = []
     for name in dict.fromkeys(str(p) for p in pool):
         nl = name.lower()
-        if nl == low or re.sub(r"\d", "", nl) == bare:
+        if nl == low or _digitless(nl) == bare:
             continue
         r = _dl.SequenceMatcher(None, low, nl).ratio() * 100
         if r >= threshold:
@@ -13538,6 +13864,23 @@ def turn_zone_shape(shape: List[List[int]],
     return out
 
 
+def zone_draw_fields(z: Any) -> Dict[str, Any]:
+    """The `looks` (#264) and `sprite_effects` (#624) a zone or zone
+    definition holds, copied: its look by state and its effects in images.
+    Every stored form of a zone goes through it (a save, an undo step, a
+    definition, a prefab); a malformed value is left out."""
+    out: Dict[str, Any] = {}
+    if not isinstance(z, dict):
+        return out
+    looks = z.get(LOOKS_KEY)
+    if looks and check_looks(looks) is None:
+        out[LOOKS_KEY] = jcopy(looks)
+    fx = z.get(SPRITE_EFFECTS_KEY)
+    if fx and isinstance(fx, (list, dict)):
+        out[SPRITE_EFFECTS_KEY] = jcopy(fx)
+    return out
+
+
 def normalize_zone_def(raw: Any) -> Dict[str, Any]:
     """A zone definition in its stored shape: `data` (a dict), `hooks` (zone
     hook name -> formula text), `tags` (a list) and the look fields that are
@@ -13555,8 +13898,7 @@ def normalize_zone_def(raw: Any) -> Dict[str, Any]:
     for key in ZONE_LOOK_FIELDS:
         if zone_look_value(key, raw.get(key)):
             out[key] = copy.deepcopy(raw[key])
-    if isinstance(raw.get(SPRITE_EFFECTS_KEY), (list, dict)):
-        out[SPRITE_EFFECTS_KEY] = copy.deepcopy(raw[SPRITE_EFFECTS_KEY])
+    out.update(zone_draw_fields(raw))
     out.update(zone_grant_fields(raw))
     out.update(zone_action_fields(raw))
     clamps = _store_clamps_from(raw.get("clamps"))
@@ -13592,9 +13934,29 @@ ZONE_LINGERING_KEY = "__zone_lingering"
 # the instance when it changes (L40: a unit walking from a level-1 zone into
 # a level-3 one, or a grant edit, reaches the units already inside).
 ZONE_SPEC_KEY = "__zone_spec"
+# The level the grant itself brought (after resistance), and beside it what
+# the unit would hold without the grant (user call): every application that
+# lands while a zone, tile or item holds the status, or while its linger
+# runs, is stacked onto that part too (its level, duration, layers and the
+# data it came with), a countdown runs on both, and it is what stays when
+# the grant lets go.
+ZONE_LEVEL_KEY = "__zone_level"
+ZONE_OWN_KEY = "__zone_own"
+ZONE_HELD_KEYS = (ZONE_GRANT_KEY, ZONE_LINGER_KEY, ZONE_LINGERING_KEY,
+                  ZONE_SPEC_KEY, ZONE_LEVEL_KEY, ZONE_OWN_KEY)
 # Passes one sync makes at most when the status hooks it fires move units
 # (each move asks for another pass).
 ZONE_GRANT_PASSES = 8
+
+
+def _grant_shaped(status: str, entry: Any) -> bool:
+    """Whether `entry` reads as a grant of `status` (check_zone_grant): a
+    GM's own dict under a key `grants` isn't one."""
+    try:
+        check_zone_grant(status, entry)
+    except VTTError:
+        return False
+    return True
 
 
 def check_zone_grant(status: Any, entry: Any) -> Dict[str, Any]:
@@ -13626,8 +13988,7 @@ def check_zone_grant(status: Any, entry: Any) -> Dict[str, Any]:
         if not isinstance(data, dict):
             raise VTTError(f"grant `{status}`: data must be a dict.")
         bad = sorted(k for k in data if str(k) in (
-            "level", ZONE_GRANT_KEY, ZONE_LINGER_KEY, ZONE_LINGERING_KEY,
-            ZONE_SPEC_KEY))
+            "level",) + ZONE_HELD_KEYS)
         if bad:
             raise VTTError(f"grant `{status}`: data can't set "
                            f"{', '.join(bad)} (`level` is its own field).")
@@ -13638,18 +13999,62 @@ def check_zone_grant(status: Any, entry: Any) -> Dict[str, Any]:
     return out
 
 
+def status_without_grant(inst: Any) -> Optional[Dict[str, Any]]:
+    """What stays of a grant-held status instance once the grant lets go:
+    the unit's own part (ZONE_OWN_KEY: its level, duration and layers)
+    with the instance's other data, the grant's data out; None when the
+    status is the grant's alone. A lingering one is its own already: only
+    the markers go."""
+    if not isinstance(inst, dict):
+        return inst
+    own = inst.get(ZONE_OWN_KEY)
+    if ZONE_GRANT_KEY not in inst:
+        return {k: v for k, v in inst.items()
+                if k not in (ZONE_OWN_KEY, ZONE_LEVEL_KEY)}
+    if not isinstance(own, dict):
+        return None
+    spec = inst.get(ZONE_SPEC_KEY)
+    granted = spec.get("data") if isinstance(spec, dict) else None
+    granted = granted if isinstance(granted, dict) else {}
+    extent = ("level", "duration", STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY)
+    out = {k: v for k, v in inst.items()
+           if k not in ZONE_HELD_KEYS and k not in extent
+           and k not in granted}
+    for k, v in own.items():
+        # Data written since stays; the grant's keys go back to its own.
+        if k in extent or k not in out:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def drop_zone_held(status: Any) -> Any:
+    """A unit dict's `status` without what a zone, tile or item holds: a
+    clone gets its own where it stands and for what it carries. The unit's
+    own part of such a status stays."""
+    if not isinstance(status, dict):
+        return status
+    out = {}
+    for k, v in status.items():
+        left = status_without_grant(v)
+        if left is not None or v is None:
+            out[k] = left
+    return out
+
+
 def without_zone_grants(status: Any) -> Any:
     """A unit dict's `status` without the statuses a zone holds (a lingering
-    one stays: it is the unit's own now). Library saves and snapshots leave
-    them out: the zone holds them, and it gives them back where it covers
-    the unit. The rest lose who applied them (STATUS_SOURCE_KEY, #227): a
-    unit id that means nothing to the unit made from the dict."""
+    one stays: it is the unit's own now, as does the unit's own part of a
+    held one). Library saves and snapshots leave them out: the zone holds
+    them, and it gives them back where it covers the unit. The rest lose
+    who applied them (STATUS_SOURCE_KEY, #227): a unit id that means
+    nothing to the unit made from the dict."""
     if not isinstance(status, dict):
         return status
     out = {}
     for k, v in status.items():
         if isinstance(v, dict):
-            if ZONE_GRANT_KEY in v:
+            v = status_without_grant(v)
+            if v is None:
                 continue
             # Who applied it, and the aura zone a status made (#439): a
             # unit made from the dict makes its own.
@@ -14789,6 +15194,8 @@ class Entity:
                 # #446: the cone auras pointing from it turn with it.
                 m._unit_turned(d["id"])
             return
+        if name == "name":
+            value = display_name_text(value)
         object.__setattr__(self, name, value)
         if name == "status":
             m = self.__dict__.get("_match")
@@ -14931,7 +15338,13 @@ class Entity:
         if set_spawn_facing and mp is not None and mp.in_bounds(self.x, self.y):
             try:
                 # Initial facing according to system (only when spawning, not loading)
-                self.facing = match._spawn_facing(self.x, self.y, mp)
+                # A part that turns with its body starts out facing its way.
+                body = (match.entities.get(self.part_of)
+                        if self.part_of else None)
+                self.facing = (
+                    body.facing
+                    if body is not None and match.part_turns_with_body(self)
+                    else match._spawn_facing(self.x, self.y, mp))
             except Exception:
                 pass
 
@@ -15032,27 +15445,54 @@ class Entity:
         return bool(mo) and self._match is not None and mo in self._match.entities
 
     @property
+    def is_aboard(self) -> bool:
+        """is_mounted, or seated on the wreck of its vehicle (kept there by
+        mount_on_vehicle_death, mount_on_wreck seated): off the ground, moved
+        by what it sits on, able to move itself once it dismounts."""
+        mo, m = self.mounted_on, self._match
+        if not mo or m is None:
+            return False
+        return mo in m.entities or m.sits_on_wreck(self)
+
+    @property
     def is_hidden_rider(self) -> bool:
         """A rider in a slot with NO `region` — tucked inside the vehicle:
         hidden from the map, off the ground (no occupancy), and excluded
         from spatial targeting (the part-glued skip surface). A rider in a
         slot WITH a region (is_visible_rider) renders/targets at that
-        footprint cell instead."""
-        if not self.is_mounted:
-            return False
-        sd = self._match.slot_def(self.mounted_on, self.mount_slot)
-        return not (isinstance(sd, dict) and str(sd.get("region", "")).strip())
+        footprint cell instead. Whatever such a rider carries is inside
+        with it: its glued and region parts, and a unit seated on it,
+        however its seat reads (a passenger's arm and the imp on their
+        shoulder were drawn on the van and targeted). A located part keeps
+        its own cell outside."""
+        e: Optional["Entity"] = self
+        seen: Set[str] = set()
+        while e is not None and e.id not in seen:
+            seen.add(e.id)
+            if e.is_mounted:
+                sd = e._match.slot_def(e.mounted_on, e.mount_slot)
+                if not (isinstance(sd, dict)
+                        and str(sd.get("region", "")).strip()):
+                    return True
+                e = e._match.entities.get(e.mounted_on)
+            elif e.mounted_on and e.is_aboard:
+                # On a wreck: its seat reads as it did on the vehicle.
+                return not e._match.wreck_seat_shown(e)
+            elif e.part_of and e._match is not None \
+                    and not e.is_located_part:
+                e = e._match.entities.get(e.part_of)
+            else:
+                return False
+        return False
 
     @property
     def is_visible_rider(self) -> bool:
         """A rider whose slot declares a `region` — shown and targetable at
         that facing-relative footprint cell of the vehicle (a gunner on top,
         a rider in the saddle), but still carried by the vehicle and not
-        blocking the ground."""
-        if not self.is_mounted:
-            return False
-        sd = self._match.slot_def(self.mounted_on, self.mount_slot)
-        return bool(isinstance(sd, dict) and str(sd.get("region", "")).strip())
+        blocking the ground. Not when what it rides is itself hidden
+        inside something."""
+        return self.is_aboard and not self.is_hidden_rider
 
     @property
     def is_cell_stackable(self) -> bool:
@@ -15083,9 +15523,14 @@ class Entity:
             raise VTTError(
                 f"`{self.id}` is a body part sitting on `{root.id}`'s body: "
                 f"move `{root.id}` (or `!part locate` the part first).")
-        if not self.is_mounted:
+        if not self.is_aboard:
             return self
         m = self._match
+        if not self.is_mounted:
+            raise VTTError(
+                f"'{self.id}' sits on the wreck of '{self.mounted_on}' in "
+                f"slot '{self.mount_slot}' and can't move on its own — "
+                f"dismount first.")
         sd = m.slot_def(self.mounted_on, self.mount_slot) or {}
         if sd.get("controls_movement"):
             return m.entities[self.mounted_on]
@@ -15094,21 +15539,6 @@ class Entity:
             f"'{self.mount_slot}' and can't move on its own — dismount "
             f"first, or ride a slot that controls movement."
         )
-
-    def take_damage(self, amount: int):
-        # Pass the raw post-damage intent through the chokepoint. If a min
-        # clamp on hp is configured, it'll engage; otherwise hp can go
-        # negative (which is meaningful — negative hp distinguishes
-        # "downed but revivable" from larger numbers indicating overkill).
-        self.hp = self.hp - max(0, amount)
-
-    def heal(self, amount: int):
-        # Pass the raw post-heal intent through the chokepoint. The default
-        # system ships with a soft clamp on hp ≤ max_hp, so normal heals
-        # clamp to max_hp. To allow overheal, callers should write to hp
-        # directly with bypass_clamp=True (only available at the command
-        # layer / direct write_var call — not from formulas).
-        self.hp = self.hp + max(0, amount)
 
     # ---------- high-level actions (Entity-owned) ----------
     @_holds_arrivals
@@ -15137,16 +15567,6 @@ class Entity:
                 f"Entity id '{self.id}' already exists in this match "
                 f"(as a living unit or a corpse)."
             )
-        # A new unit under an id counts its own turns from 0 (#539).
-        if not REVIVING.get():
-            match.own_turn_counts.pop(self.id, None)
-            # Zones still naming the id's earlier holder as owner forget it
-            # (#358): no unit or corpse holds the id, so the link is stale.
-            match._forget_stale_owner(self.id)
-            # ... and has used nothing yet (L66: the action and reaction
-            # logs are keyed by id), and isn't anyone's `me` (L72).
-            match.forget_unit_history(self.id)
-
         # Fill missing vars from the system's default_entity_vars BEFORE
         # validating placement and vital vars — a default may legitimately
         # supply the required hp var OR the footprint size, so the
@@ -15259,6 +15679,16 @@ class Entity:
         if initiative is not None:
             self.initiative = initiative
 
+        # A new unit under an id counts its own turns from 0 (#539).
+        # (Here, past every check: a spawn refused above changes nothing.)
+        if not REVIVING.get():
+            match.own_turn_counts.pop(self.id, None)
+            # Zones still naming the id's earlier holder as owner forget it
+            # (#358): no unit or corpse holds the id, so the link is stale.
+            match._forget_stale_owner(self.id)
+            # ... and has used nothing yet (L66: the action and reaction
+            # logs are keyed by id), and isn't anyone's `me` (L72).
+            match.forget_unit_history(self.id)
         match.entities[self.id] = self
         # Its arrival hooks (#557) wait for the end of the spawn (this
         # method holds them) or of the body being built; a zone appearing
@@ -15270,8 +15700,9 @@ class Entity:
         # Now that the entity is registered, apply any deferred max_hp
         # default via write_var so any passives watching max_hp see the
         # initial creation event.
+        vital_log: List[str] = []
         if needs_max_hp_default:
-            self.write_var(max_hp_var, default_max_hp_value)
+            vital_log = self.write_var(max_hp_var, default_max_hp_value)
         # Inject the system's default passives BEFORE on_entity_spawned
         # fires, so a default passive can itself react to the spawn. Skip
         # any whose id the entity already carries — keeps revive (which
@@ -15298,7 +15729,7 @@ class Entity:
         with _outside_derivation():
             spawn_log = match.fire_hook("on_entity_spawned",
                                         target_ids=[self.id])
-        log = rename_notes + size_log + grant_log + spawn_log
+        log = rename_notes + vital_log + size_log + grant_log + spawn_log
         # Template hooks (W22): the partials it arrives holding (a revive
         # and a transfer bring nothing new: the unit already had them).
         route = TEMPLATE_ROUTE.get()
@@ -15375,6 +15806,9 @@ class Entity:
         # A removed snake segment closes the chain behind it, or the next
         # segment would keep following an id that no longer exists.
         m._splice_out_segment(self)
+        # The riders sharing its seat (a mounted unit leaving).
+        seat = self.mounted_on
+        seat_mates = m.carried_rider_cells(seat) if seat else []
         if self.id in m.entities:
             del m.entities[self.id]
         # Its damage records go with it (a later unit under the id starts
@@ -15438,6 +15872,17 @@ class Entity:
                 log.extend(part.remove(despawn=despawn,
                                        defer_riders=defer_riders))
         self._match = None
+        # A hook of the removal seated someone on it again: no vehicle holds
+        # them now (a link to the gone id would latch onto a later unit).
+        if not defer_riders:
+            for rider in m.vehicle_riders(self.id):
+                mp_r = m.maps.get(rider.map)
+                if mp_r is not None:
+                    log.extend(m._eject_rider(
+                        rider, mp_r,
+                        (self.x, self.y) + m.entity_footprint(self)))
+        if seat:
+            log.extend(m._reseat_others(seat, seat_mates, self.id))
         m._rebuild_turn_order()
         # Its status auras (#439) go with it, whatever the anchor-loss rule
         # keeps of an ordinary aura; a revive makes them again.
@@ -15489,38 +15934,40 @@ class Entity:
         # change during a tp, so new_cells is just old_cells shifted).
         old_cells = m.entity_cells(self, old_x, old_y)
         new_cells = m.entity_cells(self, x, y)
+        riders = m.carried_rider_cells(self.id) if fire_hooks else []
         if fire_hooks and (old_x, old_y) != (x, y):
             # Skip on_exit when teleporting to the current footprint (no
             # actual move). Matches the intuition that "tp to where I
             # am" is a no-op rather than a fire-and-reverse cycle.
-            log.extend(m.fire_footprint_tile_exit(self.id, old_cells, new_cells))
-            log.extend(m.fire_footprint_zone_exit(self.id, old_cells, new_cells))
+            mark = m.move_mark(self)
+            log.extend(m._leaving_hooks(self, old_cells, new_cells, mark))
+            if m.move_settled(self, mark):
+                return log       # a hook decided where it is
+            try:
+                # The hooks may have put a unit there, or resized the body.
+                m._validate_placement(self, x, y, None)
+            except VTTError as ex:
+                log.append(m.move_stays_line(self, ex))
+                return log
+            new_cells = m.entity_cells(self, x, y)
+        # A tp is a single, final step; zone enter + stop fire here. (For a
+        # same-cell tp, fire_footprint_zone_enter still fires on_stop /
+        # on_cell_stop for the standing-on zones: a tp that "lands"
+        # re-affirms its stop, as on_stop's tile semantics do.) The
+        # entity-side on_entity_moved comes last, once per call, skipped when
+        # the position didn't change.
         self.move_to(x, y)
         if fire_hooks:
-            log.extend(m.fire_footprint_tile_enter(self.id, old_cells, new_cells))
-            log.extend(m.fire_footprint_tile_stop(self.id, new_cells))
-            # A tp is a single, final step; zone enter + stop fire here.
-            # (For a same-cell tp, fire_footprint_zone_enter still fires
-            # on_stop/on_cell_stop for the standing-on zones — a tp that
-            # "lands" re-affirms its stop, matching on_stop's tile
-            # semantics which fire even on a same-cell tp.)
-            log.extend(m.fire_footprint_zone_enter(self.id, old_cells, new_cells, True))
-            # Entity-side movement event. Fires once per tp call (not
-            # per step), AFTER the tile hooks so a passive observing
-            # the move sees the final (x, y) and any side-effects the
-            # tile hooks already applied. Skip when the position
-            # didn't actually change.
-            if (old_x, old_y) != (x, y):
-                log.extend(m.fire_entity_moved(
-                    self.id, old_x, old_y, x, y,
-                ))
+            log.extend(m._landing_hooks(self, old_x, old_y, old_cells,
+                                        new_cells, riders))
         return log
 
     # Stepwise move (final cell must be free; rotate per step)
     @_move_kind("walk")
     def move_dirs(self, moves: list[tuple[str, int]], *,
                   fire_hooks: bool = True,
-                  block_mode: Optional[str] = "walk") -> List[str]:
+                  block_mode: Optional[str] = "walk",
+                  taken: Optional[List[int]] = None) -> List[str]:
         """Walk through `moves` step by step.
 
         Tile hooks fire per intermediate cell — on_exit at the cell
@@ -15546,7 +15993,7 @@ class Entity:
         if mover is not self:
             return mover.move_dirs(moves, fire_hooks=fire_hooks,
                                    block_mode=block_mode,
-                                   move_kind=MOVE_KIND.get())
+                                   move_kind=MOVE_KIND.get(), taken=taken)
         allow_diag_move = bool(m.rules.get("allow_diagonal_movement", False))
         allow_diag_face = bool(m.rules.get("allow_diagonal_facing", False))
         mp = m.map_of(self)
@@ -15614,63 +16061,35 @@ class Entity:
         # phase 1 already proved the whole path is legal.
         log: List[str] = []
         origin_x, origin_y = self.x, self.y
-        placed = (self.map, self.x, self.y)
+        placed = m.move_mark(self)
         # A forced move (a push or a pull) keeps the unit's facing: only a
         # unit moving itself turns with its steps (user call, L115). A
         # formula that wants the pushed unit turned calls set_facing.
         turns = MOVE_KIND.get() not in FORCED_MOVE_KINDS
-        for nx, ny, step_facing in step_path:
-            # A hook on an earlier step (a lethal tile/zone, a passive) may
-            # have removed the mover: stop. Walking on would move a detached
-            # unit and fire the remaining cells' hooks for it — a corpse
-            # tripping traps down the rest of the path.
-            if self._match is not m or self.id not in m.entities:
-                return log
-            # A hook moved it (a teleporter, a hatch onto another map): the
-            # walk ends where the hook put it, and that move fired its own
-            # stop and moved hooks. Walking on used to drag it back onto
-            # the path, or onto the same coordinates of the new map.
-            if (self.map, self.x, self.y) != placed:
-                return log
-            step_from_x, step_from_y = self.x, self.y
-            old_cells = m.entity_cells(self, step_from_x, step_from_y)
-            new_cells = m.entity_cells(self, nx, ny)
-            if fire_hooks:
-                # Per-step, fire on_exit/on_cell_exit for the cells the
-                # footprint vacates this step and the boundary on_exit for
-                # zones it fully leaves.
-                log.extend(m.fire_footprint_tile_exit(self.id, old_cells, new_cells))
-                log.extend(m.fire_footprint_zone_exit(self.id, old_cells, new_cells))
-            if turns:
-                self.facing = step_facing
-            self.move_to(nx, ny)
-            placed = (self.map, nx, ny)
-            if fire_hooks:
-                # on_enter/on_cell_enter for the newly-covered cells; the
-                # stop hooks fire once after the loop at the final cells.
-                log.extend(m.fire_footprint_tile_enter(self.id, old_cells, new_cells))
-                log.extend(m.fire_footprint_zone_enter(
-                    self.id, old_cells, new_cells, False))
-                # Per-step entity hook: fires AFTER on_enter so
-                # passives see whatever the just-entered tile already
-                # applied (e.g. a damage tile's hp delta) on top of
-                # the position change. Same binding shape as
-                # on_entity_moved (from_x/from_y/to_x/to_y) so a
-                # passive body can swap hooks without rewriting refs.
-                log.extend(m.fire_entity_step(
-                    self.id, step_from_x, step_from_y, nx, ny,
-                ))
+        # Hooks may drop a unit on the walk's end (pass 56): watched, and
+        # the walk stops short of it (Match.walk_stop_short).
+        watch = m.walk_watch(self) if fire_hooks and step_path else None
+        try:
+            log.extend(self._walk_steps(m, step_path, placed, turns,
+                                        fire_hooks, watch,
+                                        block_mode=block_mode))
+        finally:
+            if watch is not None:
+                m.walk_watch_end(watch)
+        if taken is not None:
+            taken.append(len(step_path))  # the steps a stop short left
         if self._match is not m or self.id not in m.entities:
             return log  # removed by the last step's hooks — no stop/moved hooks
-        if step_path and (self.map, self.x, self.y) != placed:
-            return log  # the last step's hooks moved it (their own hooks fired)
+        if watch is not None and watch.get("left"):
+            return log  # a hook moved it off the path (its own hooks fired)
         if fire_hooks and step_path:
             # on_stop fires once per final footprint cell, even if no actual
             # movement happened (zero-step move_dirs) — empty step_path
             # means no transit and therefore no stop.
-            final_cells = m.entity_cells(self, self.x, self.y)
-            log.extend(m.fire_footprint_tile_stop(self.id, final_cells))
-            log.extend(m.fire_footprint_zone_stop(self.id, final_cells))
+            mark = m.move_mark(self)
+            log.extend(m._stopping_hooks(self))
+            if m.move_settled(self, mark):
+                return log
             # on_entity_moved fires ONCE for the whole stepwise move,
             # with from = origin and to = final position. Step-level
             # observation is via tile on_enter/on_exit; on_entity_moved
@@ -15680,26 +16099,119 @@ class Entity:
             ))
         return log
 
-    # Stats/initiative (entity-owned)
-    def damage_entity(self, amount: int):
-        was_alive = self.is_alive
-        self.take_damage(amount)
-        # The death-chokepoint inside write_var (which take_damage
-        # routed through) may have already triggered death — which
-        # detaches the entity from the match and rebuilds turn order.
-        # In that case we have nothing more to do; calling
-        # _require_match() here would raise. Otherwise, preserve the
-        # legacy "hp went to 0 without the death pipeline firing"
-        # rebuild, which can still happen when the GM has set
-        # death_condition to something that doesn't gate on hp.
-        if was_alive and not self.is_alive and self._match is not None:
-            self._match._rebuild_turn_order()
+    def _walk_steps(self, m: "Match", step_path: List[Tuple[int, int, str]],
+                    placed: Tuple[Any, ...], turns: bool,
+                    fire_hooks: bool, watch: Optional[Dict[str, Any]],
+                    extra: Tuple[str, ...] = (),
+                    block_mode: Optional[str] = "walk") -> List[str]:
+        """The committing phase of a walk (move_dirs, each member of a
+        group walk): each step of `step_path` (cut short in place when the
+        walk stops short), firing the step hooks. Marks `watch["left"]`
+        when a hook moved the walker off its path. `extra`: units the end
+        check passes over (group members still to walk)."""
+        log: List[str] = []
+        fp = m.entity_footprint(self)
+        if watch is not None:
+            watch["cells"] = m.walk_end_cells(self, step_path, not turns)
+            watch["all"] = True
 
-    def heal_entity(self, amount: int):
-        was_alive = self.is_alive
-        self.heal(amount)
-        if (not was_alive) and self.is_alive:
-            self._require_match()._rebuild_turn_order()
+        def stopped_short(i: int) -> bool:
+            """Something moved onto the walk's end, or the body's size
+            changed, since the last look: cut the steps from `i` on to those
+            the body still fits; True when none is left. (A resized body has
+            every step ahead judged again (the edge, blocking), as phase 1
+            judged it.)"""
+            nonlocal fp
+            if watch is None:
+                return False
+            reshaped = m.entity_footprint(self) != fp
+            if not (m.walk_watch_moved(watch) or reshaped):
+                return False
+            mode = block_mode or ("push" if not turns else "")
+            stop = m.walk_stop_short(self, step_path[i:], extra,
+                                     forced=not turns,
+                                     rejudge=mode if reshaped else None)
+            if reshaped:
+                fp = m.entity_footprint(self)
+            if stop is not None:
+                log.append(m.walk_stop_line(self, stop, step_path[i:]))
+                del step_path[i + stop[0]:]
+                if stop[0] == 0:
+                    return True
+            if reshaped or stop is not None:
+                watch["cells"] = m.walk_end_cells(self, step_path[i:],
+                                                  not turns)
+                watch["all"] = True
+            return False
+
+        i = 0
+        while i < len(step_path):
+            nx, ny, step_facing = step_path[i]
+            # A hook on an earlier step may have removed the mover (a lethal
+            # tile / zone, a passive), moved it (a teleporter, a hatch onto
+            # another map), seated it on a vehicle or made it part of a body:
+            # the walk ends where the hook left it (that move fired its own
+            # stop and moved hooks). Walking on used to drag it back onto the
+            # path, or fire the rest of the path's hooks for a corpse.
+            if m.move_settled(self, placed):
+                if watch is not None:
+                    watch["left"] = True
+                del step_path[i:]       # the steps it didn't take
+                return log
+            # Something else moved since the last step: is the end still
+            # free? Else walk on only as far as the body fits.
+            if stopped_short(i):
+                return log
+            step_from_x, step_from_y = self.x, self.y
+            old_cells = m.entity_cells(self, step_from_x, step_from_y)
+            new_cells = m.entity_cells(self, nx, ny)
+            riders = m.carried_rider_cells(self.id) if fire_hooks else []
+            if fire_hooks:
+                # Per-step, fire on_exit/on_cell_exit for the cells the
+                # footprint vacates this step and the boundary on_exit for
+                # zones it fully leaves.
+                log.extend(m._leaving_hooks(self, old_cells, new_cells,
+                                            placed))
+                # Those hooks decide as an arrival's do (they used to be
+                # overruled by the step: a unit an exit hook seated walked
+                # off its seat).
+                if m.move_settled(self, placed):
+                    if watch is not None:
+                        watch["left"] = True
+                    del step_path[i:]
+                    return log
+                if stopped_short(i):
+                    return log
+                new_cells = m.entity_cells(self, nx, ny)
+            if turns:
+                m.turn_unit(self, step_facing)
+            self.move_to(nx, ny)
+            placed = m.move_mark(self)
+            if fire_hooks:
+                # on_enter/on_cell_enter for the newly-covered cells; the
+                # stop hooks fire once after the loop at the final cells.
+                log.extend(m.fire_footprint_tile_enter(self.id, old_cells, new_cells))
+                if not m.move_settled(self, placed):
+                    log.extend(m.fire_footprint_zone_enter(
+                        self.id, old_cells, new_cells, False))
+                # Its riders come along this step (they waited at the start
+                # cell until the walk ended) with their zone hooks.
+                if riders and not m.move_settled(self, placed):
+                    log.extend(m.carry_riders(self.id, riders, False))
+                # Per-step entity hook: fires AFTER on_enter so
+                # passives see whatever the just-entered tile already
+                # applied (e.g. a damage tile's hp delta) on top of
+                # the position change. Same binding shape as
+                # on_entity_moved (from_x/from_y/to_x/to_y) so a
+                # passive body can swap hooks without rewriting refs.
+                if not m.move_settled(self, placed):
+                    log.extend(m.fire_entity_step(
+                        self.id, step_from_x, step_from_y, nx, ny,
+                    ))
+            i += 1
+        if step_path and m.move_settled(self, placed) and watch is not None:
+            watch["left"] = True  # the last step's hooks moved it
+        return log
 
     def set_initiative_entity(self, value: int) -> List[str]:
         # Route through write_var directly (rather than the property
@@ -15806,8 +16318,8 @@ class Entity:
                 coerced = _coerce_vital_value(value)
                 if coerced is None:
                     raise VTTError(
-                        f"Vital var '{seg0}' must be a finite number, got {value!r} "
-                        f"on `{self.id}`.")
+                        f"Vital var '{seg0}' must be a finite number, got "
+                        f"{brief_value(value)} on `{self.id}`.")
                 value = coerced
             elif seg0 == self._team_var_name():
                 if "." in path:
@@ -15818,7 +16330,7 @@ class Entity:
                 if t is None:
                     raise VTTError(
                         f"Team var '{seg0}' must be text or a number, got "
-                        f"{value!r} on `{self.id}`.")
+                        f"{brief_value(value)} on `{self.id}`.")
                 value = t
         size_named = None
         if self._match is not None:
@@ -15828,6 +16340,9 @@ class Entity:
                 raise VTTError(
                     f"`{seg0}` is derived from `{num_v}`: "
                     f"write the size number there (on `{self.id}`).")
+            if seg0 == HOME_TEAM_KEY:
+                raise VTTError(home_team_write_error(self.id,
+                                                     self._team_var_name()))
             if path == "__size_total_mode" and value not in (
                     "body", "sum", "max"):
                 raise VTTError(
@@ -15880,11 +16395,10 @@ class Entity:
             bad = held_passive_write_problem(
                 path, value, self._match._effective_passive_sources(self),
                 self._match.formula_functions.keys())
+            if bad is None and path in PART_MODE_VARS and self.is_part:
+                bad = self._match.part_mode_problem(self, path, value)
             if bad:
                 raise VTTError(f"Writing '{path}' on `{self.id}`: {bad}")
-            # #192: the system's var schemas.
-            value = self._match.schema_checked(
-                f"`{self.id}`", self.vars, path, value, about=self.id)
             # #483 / #484: engine-shaped data the engine can't use.
             if self._match.rules.get("data_warnings", True):
                 self._match.surface_log(
@@ -15934,6 +16448,11 @@ class Entity:
                 value, was_clamped = _apply_clamp(
                     spec, old, value, self.vars
                 )
+        if self._match is not None:
+            # #192: the system's var schemas judge what will be stored: a
+            # clamp holding mana at 0 answers a `min=0` schema first.
+            value = self._match.schema_checked(
+                f"`{self.id}`", self.vars, path, value, about=self.id)
 
         # Fire on_var_write_attempt BEFORE mutation. This fires for every
         # write call regardless of whether the resulting diff produces
@@ -16031,6 +16550,9 @@ class Entity:
         # caller sees everything in chronological order.
         with _outside_derivation():
             event_log = self._fire_var_events(ancestor_events + leaf_events)
+            if self._match is not None and path.split(".", 1)[0] == "slots":
+                event_log += self._match._seats_gone(self, path,
+                                                     old_post_attempt)
         combined = attempt_log + event_log
         if self._match is not None and self.id in self._match.entities \
                 and _size_trigger(self._match, path, self):
@@ -16063,12 +16585,13 @@ class Entity:
             # What the hooks surface reads after the grant's lines, which
             # the caller passes on (L59: a give inside a spawn hook printed
             # the hooks' lines before "gains").
-            mark = self._match._surface_mark() if grant_lines else None
-            hook_log = self._match.template_change(
+            m = self._match       # a hook may take the unit out of it
+            mark = m._surface_mark() if grant_lines else None
+            hook_log = m.template_change(
                 self, template_marker_list(old_post_attempt, path),
                 template_marker_list(stored, path), route or "write",
                 "replace")
-            combined += self._match._take_surfaced(mark) + hook_log
+            combined += m._take_surfaced(mark) + hook_log
         # verbosity 'detailed': annotate a DESTRUCTIVE write — one that
         # replaced an existing subtree, so `inventory = 5` over a populated
         # dict silently drops its keys. NOTE _diff_subtree collapses a
@@ -16110,22 +16633,19 @@ class Entity:
                 if ev.key == init_var:
                     self._match._mark_turn_order_dirty(
                         f"`{self.id}`.{init_var}: "
-                        f"{ev.old_value!r} → {ev.new_value!r}"
-                    )
+                        f"{ev.old_value!r} → {ev.new_value!r}", self.id)
                     break
                 if ev.key == team_var:
                     self._match._mark_turn_order_dirty(
                         f"`{self.id}`.{team_var}: "
-                        f"{ev.old_value!r} → {ev.new_value!r}"
-                    )
+                        f"{ev.old_value!r} → {ev.new_value!r}", self.id)
                     break
                 tb = str(self._match.rules.get("turnorder_tiebreak_var", "")
                          or "")
                 if tb and (ev.key == tb or tb.startswith(ev.key + ".")):
                     self._match._mark_turn_order_dirty(
                         f"`{self.id}`.{ev.key}: "
-                        f"{ev.old_value!r} → {ev.new_value!r}"
-                    )
+                        f"{ev.old_value!r} → {ev.new_value!r}", self.id)
                     break
         # Drain accumulated warnings ONLY at top-level. Nested writes
         # (from passive formulas) accumulate warnings on the match but
@@ -16183,12 +16703,13 @@ class Entity:
             combined.extend(self._match.check_death(self.id))
         return combined
 
-    def remove_var(self, path: str, *, allow_protected: bool = False) -> List[str]:
+    def remove_var(self, path: str, *, allow_protected: bool = False,
+                   quiet: bool = False) -> List[str]:
         """Remove the var at `path`, firing on_var_removed (plus on_var_written).
 
         Returns log lines from any passives that fired. Raises NotFound if
-        the path doesn't exist. For removal that bypasses events entirely,
-        use remove_var_silent.
+        the path doesn't exist. `quiet` (remove_var_silent) fires no hooks
+        for the removed value.
 
         VITAL vars (the hp / max_hp / initiative var names) are PROTECTED here:
         removing one raises VTTError, since the engine assumes they always
@@ -16228,6 +16749,10 @@ class Entity:
             handled = self._match.direct_team_write(self, None)
             if handled is not None:
                 return handled
+        if self._match is not None and \
+                path.split(".", 1)[0] == HOME_TEAM_KEY:
+            raise VTTError(home_team_write_error(self.id,
+                                                 self._team_var_name()))
         if self._match is not None and not SIZE_DERIVING.get():
             num_v, text_v, total_v = self._match.size_names()
             if path.split(".", 1)[0] in (text_v, total_v) \
@@ -16243,9 +16768,11 @@ class Entity:
         if self._match is not None:
             self._match.track_template_change(self, path, deleted=True)
             self._match._body_reshaped(self, path)
-        events = _diff_subtree(path, old, _MISSING)
+        events = [] if quiet else _diff_subtree(path, old, _MISSING)
         with _outside_derivation():
             log = self._fire_var_events(events)
+            if self._match is not None and path.split(".", 1)[0] == "slots":
+                log += self._match._seats_gone(self, path, old)
         if self._match is not None and self.id in self._match.entities \
                 and _size_trigger(self._match, path, self):
             log += self._match.sync_body_size(self)
@@ -16257,14 +16784,15 @@ class Entity:
             grant_lines = []
         # Template hooks (W22): the partials' markers the deleted value held.
         route = TEMPLATE_ROUTE.get()
-        if (self._match is not None and route != TEMPLATE_QUIET
+        if (self._match is not None and route != TEMPLATE_QUIET and not quiet
                 and isinstance(old, dict) and self.id in self._match.entities):
             # The hooks' surfaced lines read after the grant's (L59).
-            mark = self._match._surface_mark() if grant_lines else None
-            hook_log = self._match.template_change(
+            m = self._match       # a hook may take the unit out of it
+            mark = m._surface_mark() if grant_lines else None
+            hook_log = m.template_change(
                 self, template_marker_list(old, path), [],
                 route or "delete", "move" if route == "move" else "delete")
-            log += self._match._take_surfaced(mark) + hook_log
+            log += m._take_surfaced(mark) + hook_log
         # Removing the init or team var also dirties turn order — same
         # policy gate as write_var above. Initiative being removed means
         # the entity drops out of turn_order entirely (since
@@ -16275,18 +16803,16 @@ class Entity:
             team_var = self._match.rules.get("team_var", "team")
             if path == init_var:
                 self._match._mark_turn_order_dirty(
-                    f"`{self.id}`.{init_var} removed (was {old!r})"
-                )
+                    f"`{self.id}`.{init_var} removed (was {old!r})", self.id)
             elif path == team_var:
                 self._match._mark_turn_order_dirty(
-                    f"`{self.id}`.{team_var} removed (was {old!r})"
-                )
+                    f"`{self.id}`.{team_var} removed (was {old!r})", self.id)
             else:
                 tb = str(self._match.rules.get("turnorder_tiebreak_var", "")
                          or "")
                 if tb and (path == tb or tb.startswith(path + ".")):
                     self._match._mark_turn_order_dirty(
-                        f"`{self.id}`.{path} removed (was {old!r})")
+                        f"`{self.id}`.{path} removed (was {old!r})", self.id)
         if is_top_level_write and self._match is not None and self._match._var_event_warnings:
             log.extend(self._match._var_event_warnings)
             self._match._var_event_warnings = []
@@ -16302,18 +16828,14 @@ class Entity:
             log.extend(self._match.check_death(self.id))
         return log
 
-    def remove_var_silent(self, path: str) -> None:
-        """Remove the var at `path` without firing any hooks. The escape
-        hatch for cleanup operations where cascading effects would be
-        unwanted. No log lines returned (none generated)."""
-        if self._match is not None:
-            private_scan_forget(self._match, self.id)
-            self._match._spatial.touch(self.id)
-        if not path:
-            raise VTTError("Variable path cannot be empty.")
-        if _path_resolve(self.vars, path) is _MISSING:
-            raise NotFound(f"Variable '{path}' not found on entity '{self.id}'.")
-        self._del_path(path)
+    def remove_var_silent(self, path: str) -> List[str]:
+        """Remove the var at `path` firing no var or template hook for it,
+        for cleanups whose cascading effects would be unwanted. Everything
+        else a removal does happens (remove_var): its refusals (vitals,
+        derived sizes, template markers, the home team), the record a
+        partial template keeps, auras and parts laid out again, sizes, held
+        grants, the turn order, the death check. Returns their lines."""
+        return self.remove_var(path, quiet=True)
 
     # ---- internal: raw path-walk helpers (no event firing) ----
     # These are called by write_var/remove_var AFTER the diff is computed.
@@ -16397,12 +16919,6 @@ class Entity:
                              known_funcs=known_funcs,
                              attr_roots=PASSIVE_DATA_ROOTS)
         self.passives[p.id] = p
-        self.mark_changed()
-
-    def remove_passive(self, pid: str) -> None:
-        if pid not in self.passives:
-            raise NotFound(f"Passive '{pid}' not found on entity '{self.id}'.")
-        del self.passives[pid]
         self.mark_changed()
 
     # ---------- serialization ----------
@@ -16519,6 +17035,10 @@ _SEGMENT_LINK_VARS = ("__segment", "__follows", "__seg_path", "__seg_last")
 # unit's whole vars keeps them.
 _ENGINE_STATE_VARS = _SEGMENT_LINK_VARS + ("__part_located", "__part_region",
                                            "__part_destroyed", "__home_team")
+
+# The two of them that say how a body part sits on its body.
+PART_MODE_VARS = ("__part_located", "__part_region")
+
 
 def glyph_of(v: Any) -> Any:
     """A stored glyph as text: a digit 0-9 that `!ent set_var` / `!tile set`
@@ -17297,15 +17817,17 @@ class Map:
         return out
 
     def ser_zones(self) -> Dict[str, Any]:
-        """The `zones` of to_dict (name -> zone, sorted by name), cached:
-        only the zones marked since the last call are serialized again."""
+        """The `zones` of to_dict (name -> zone, in the order they were
+        made: of two zones on one draw layer the later one draws on top),
+        cached: only the zones marked since the last call are serialized
+        again."""
         zones = self.zones
         out = self._zser_out
         ch = zones.changed
         if out is None or ch is None:
             cache = {n: self._zone_to_dict(z) for n, z in zones.items()}
             object.__setattr__(self, "_zser", cache)
-            out = {n: cache[n] for n in sorted(cache)}
+            out = dict(cache)
         elif ch:
             cache = self._zser
             for n in ch:
@@ -17314,12 +17836,12 @@ class Map:
                     cache.pop(n, None)
                 else:
                     cache[n] = self._zone_to_dict(z)
-            out = {n: cache[n] for n in sorted(cache)}
+            out = {n: cache[n] for n in zones}
         zones.changed = set()
         object.__setattr__(self, "_zser_out", out)
         if SPATIAL_CHECK:
             self._check_cached("zones", out, {
-                n: self._zone_to_dict(z) for n, z in sorted(zones.items())})
+                n: self._zone_to_dict(z) for n, z in zones.items()})
         return out
 
     def _runs_ser(self, kind: str) -> Any:
@@ -17449,12 +17971,6 @@ class Map:
         """The ids of the corpses whose anchor lies on (x, y), sorted."""
         held = self._corpse_index().cells.get((x, y))
         return sorted(held) if held else []
-
-    def corpse_cells_of(self, cid: str) -> List[Tuple[int, int]]:
-        """[the anchor cell of the corpse of `cid`], [] when none lies
-        here."""
-        corpse = self.corpses.get(cid)
-        return [_corpse_cell(corpse)] if corpse is not None else []
 
     def corpse_holds_part(self, pid: str) -> bool:
         """Whether a corpse on this map holds a body part with id `pid`
@@ -17681,6 +18197,7 @@ class Map:
         for key in ZONE_LOOK_FIELDS:
             if zone_look_value(key, z.get(key)):
                 out[key] = copy.deepcopy(z[key])
+        out.update(zone_draw_fields(z))
         if isinstance(z.get("def"), str) and z["def"]:
             out["def"] = z["def"]
         if z.get("tags"):
@@ -17734,6 +18251,7 @@ class Map:
         for key in ZONE_LOOK_FIELDS:
             if zone_look_value(key, zdef.get(key)):
                 z[key] = copy.deepcopy(zdef[key])
+        z.update(zone_draw_fields(zdef))
         # The zone definition it names (Match.zone_definitions; a name
         # without a definition is an orphan, as a tile's `_template`) and
         # its own tags.
@@ -18518,7 +19036,11 @@ class UnitIndex:
                 if e._match is not match or e.map != mname \
                         or not isinstance(e.x, int) or not isinstance(e.y, int):
                     continue
-                for bx, by, bw, bh in match.body_rects(e):
+                # The index files a glued part on its own cell (its body's
+                # anchor), where distances measure its body.
+                for bx, by, bw, bh in (
+                        [(e.x, e.y) + match.entity_footprint(e)]
+                        if e.is_glued_part else match.body_rects(e)):
                     if bx <= x2 and x1 <= bx + bw - 1 and by <= y2 \
                             and y1 <= by + bh - 1 and eid not in have:
                         raise SpatialCheckError(
@@ -18553,6 +19075,8 @@ class UnitFlags:
     # A container under the unit's passive_sources roots holds `passives`
     # (#208; a status's are read through its few statuses, #411).
     HELD_PASSIVES = 32
+    # A status instance of the unit holds an `aura` of its own (#439).
+    STATUS_AURAS = 64
 
     def __init__(self) -> None:
         self.flags: Dict[str, int] = {}
@@ -18561,7 +19085,8 @@ class UnitFlags:
                                              self.REACTIONS: set(),
                                              self.HELD_GRANTS: set(),
                                              self.TEAM_RECORDS: set(),
-                                             self.HELD_PASSIVES: set()}
+                                             self.HELD_PASSIVES: set(),
+                                             self.STATUS_AURAS: set()}
         self.changed: Set[str] = set()
         self.ctx: Any = None
 
@@ -18583,6 +19108,8 @@ class UnitFlags:
                     f |= self.WATCHERS
                 if ZONE_GRANT_KEY in inst:
                     f |= self.ZONE_GRANT
+                if STATUS_AURA_FIELD in inst:
+                    f |= self.STATUS_AURAS
         if _holds_reaction(e.vars):
             f |= self.REACTIONS
         if match._holds_held_grants(e):
@@ -18611,7 +19138,8 @@ class UnitFlags:
             self.flags[eid] = f
 
     def ensure(self, match: "Match") -> None:
-        if match._spatial.listeners.count(self.changed) == 0:
+        # By identity: another listener's empty set equals this one.
+        if not any(s is self.changed for s in match._spatial.listeners):
             match._spatial.listeners.append(self.changed)
             self.ctx = None
         ctx = (id(match.entities), match.rules.get("watcher_sources"),
@@ -19336,6 +19864,8 @@ class Match:
     _event_warned: bool = field(default=False, repr=False, compare=False)
     _event_warnings: List[str] = field(
         default_factory=list, repr=False, compare=False)
+    # How many handlers the last emit_event ran (read by its caller).
+    event_handlers_run: int = field(default=0, repr=False, compare=False)
     # Per-entity death-check suppression. Holds the ids whose automatic
     # death-condition re-check is currently deferred — used by
     # revive_corpse to shield ONLY the entity being respawned from its
@@ -19477,9 +20007,9 @@ class Match:
             self.rekey_hook_unit_data(lambda k: None if k == key else k)
 
     def status_auras_possible(self) -> bool:
-        """Whether any status definition (or level entry) holds an aura
-        field, or any zone is a status's aura: else sync_status_auras has
-        nothing to do."""
+        """Whether any status definition (or level entry) or status
+        instance holds an aura field, or any zone is a status's aura: else
+        sync_status_auras has nothing to do."""
         for d in self.status_definitions.values():
             if not isinstance(d, dict):
                 continue
@@ -19490,6 +20020,8 @@ class Match:
                     isinstance(v, dict) and STATUS_AURA_FIELD in v
                     for v in levels.values()):
                 return True
+        if self._uflags.holders_of(self, UnitFlags.STATUS_AURAS):
+            return True
         return any(isinstance(z.get(ZONE_STATUS_AURA_KEY), dict)
                    for mp in self.maps.values() for z in mp.zones.values())
 
@@ -19507,6 +20039,21 @@ class Match:
         return (f"Zone `{name}` is the aura of `{unit}`'s status `{status}`: "
                 f"it can't be {verb}; it follows the status (change the "
                 f"status's `aura`, or remove the status from `{unit}`).")
+
+    def aura_cells_refusal(self, name: str) -> Optional[str]:
+        """L90: an anchored zone (an aura) takes its cells from its anchor,
+        so a shift, a fill or a single cell added or removed would be
+        undone at the next stamp. Why it is refused (the commands and
+        their formula twins), None for any other zone."""
+        why = self.status_aura_refusal(name, "reshaped")
+        if why:
+            return why
+        z = self.find_zone(name)
+        if isinstance(z, dict) and z.get("anchor"):
+            return (f"Zone `{name}` is an aura of `{z['anchor']}`: its "
+                    f"cells follow its anchor (`!zone unanchor {name}` "
+                    f"first).")
+        return None
 
     def sync_status_auras(self, warn: bool = True) -> List[str]:
         """#439: every living unit holding a status whose aura field
@@ -20133,6 +20680,11 @@ class Match:
 
     def zone_set_path(self, name: str, path: str, value: Any, *,
                       create: bool = True, mp: Optional["Map"] = None) -> None:
+        # Checked before a missing zone is made: a refused write left an empty
+        # one behind.
+        check_store_path(path, "zone path")
+        checked_lifetime_when(path, value, zone=True)
+        _own_value(value)
         owner = self._zone_for_write(name, create, mp)
         value = self._store_clamped("zone", name, path, value)
         owner.zone_set_path(name, path, value, create=False)
@@ -20228,14 +20780,14 @@ class Match:
 
     def mint_zone_name(self, base: str) -> str:
         """A zone name no map uses, minted like unit ids: `base`, `base2`,
-        `base3`, ..."""
+        `base3`, ... (`fire2`, `fire2_2`, ...: numbered_id)."""
         taken = set(self.zone_names())
         if base not in taken:
             return base
         i = 2
-        while f"{base}{i}" in taken:
+        while numbered_id(base, i) in taken:
             i += 1
-        return f"{base}{i}"
+        return numbered_id(base, i)
 
     def create_zone_from_def(self, name: Optional[str], definition: str,
                              mp: Optional["Map"] = None) -> str:
@@ -20391,12 +20943,7 @@ class Match:
         # L89: a status aura naming the definition follows it (its zone
         # was made anew under no definition before: every holder lost it).
         def fix(holder: Any) -> bool:
-            a = holder.get(STATUS_AURA_FIELD) if isinstance(holder, dict) \
-                else None
-            if isinstance(a, dict) and a.get("definition") == old:
-                holder[STATUS_AURA_FIELD] = dict(a, definition=new)
-                return True
-            return False
+            return self._rename_aura_def(holder, old, new)
         for d in self.status_definitions.values():
             if not isinstance(d, dict):
                 continue
@@ -20406,7 +20953,25 @@ class Match:
         for e in self.entities.values():
             if any([fix(inst) for inst in e.status.values()]):
                 e.mark_changed()
+        # The zones and definitions that turn into it when they expire.
+        for d in self.zone_definitions.values():
+            self._rename_expires_into(d.get("data") if isinstance(d, dict)
+                                      else None, old, new)
+        for mp in self.maps.values():
+            for zname, z in mp.zones.items():
+                if isinstance(z, dict) and self._rename_expires_into(
+                        z.get("data"), old, new):
+                    mp.zone_changed(zname)
         return n
+
+    @staticmethod
+    def _rename_expires_into(data: Any, old: str, new: str) -> bool:
+        """`expires_into` naming `old` in a zone's or tile's data renamed;
+        whether it did."""
+        if isinstance(data, dict) and data.get(LIFETIME_INTO_KEY) == old:
+            data[LIFETIME_INTO_KEY] = new
+            return True
+        return False
 
     def statuses_with_aura_def(self, name: str) -> List[str]:
         """The status definitions (or their level entries) whose aura is
@@ -20757,6 +21322,15 @@ class Match:
             elif isinstance(held, list) and held:
                 out.append(f"`{eid}` holds `{sname}` from grants: "
                            + ", ".join(f"`{h}`" for h in held) + ".")
+                own = inst.get(ZONE_OWN_KEY)
+                if isinstance(own, dict):
+                    lays = self._own_layers(own)
+                    out.append(
+                        "Applied beside them, and kept when they let go: "
+                        + ", ".join(f"level {lv} " + (
+                            "(permanent)" if du is None else
+                            f"for {du} turn{'' if du == 1 else 's'}")
+                            for lv, du in lays) + ".")
             else:
                 out.append(f"`{eid}` holds `{sname}` as its own status "
                            f"(applied, not granted): grants never take it "
@@ -21092,16 +21666,34 @@ class Match:
             before = copy.deepcopy(inst)
             self._grant_changes += 1
             linger = inst.get(ZONE_LINGER_KEY)
+            left = status_without_grant(inst)
             if isinstance(linger, int) and not isinstance(linger, bool) \
                     and linger > 0:
-                after = {k: v for k, v in inst.items()
-                         if k not in (ZONE_GRANT_KEY, ZONE_LINGER_KEY,
-                                      ZONE_SPEC_KEY)}
-                after["duration"] = linger
+                if left is not None:
+                    # The unit's own part goes on, and the grant's level
+                    # lasts `linger` turns beside it.
+                    after = self._stack_application(
+                        sname, copy.deepcopy(left),
+                        inst.get(ZONE_LEVEL_KEY), linger)
+                    after[ZONE_OWN_KEY] = copy.deepcopy(inst[ZONE_OWN_KEY])
+                    if ZONE_LEVEL_KEY in inst:
+                        after[ZONE_LEVEL_KEY] = inst[ZONE_LEVEL_KEY]
+                else:
+                    after = {k: v for k, v in inst.items()
+                             if k not in (ZONE_GRANT_KEY, ZONE_LINGER_KEY,
+                                          ZONE_SPEC_KEY)}
+                    after["duration"] = linger
                 after[ZONE_LINGERING_KEY] = True
                 e.status[sname] = after
                 log += self._emit_status_diff(eid, sname, before,
                                               copy.deepcopy(after))
+            elif left is not None:
+                # Only the grant's own part goes (user call): what was
+                # applied on top of it stays, as it would have landed
+                # without the zone.
+                e.status[sname] = left
+                log += self._emit_status_diff(eid, sname, before,
+                                              copy.deepcopy(left))
             else:
                 del e.status[sname]
                 srcs = [str(z) for z in (before.get(ZONE_GRANT_KEY) or ())]
@@ -21129,6 +21721,9 @@ class Match:
                 self._grant_changes += 1
                 inst.pop(ZONE_LINGERING_KEY, None)
                 inst.pop("duration", None)
+                if isinstance(inst.get(ZONE_OWN_KEY), dict):
+                    self._compose_grant(sname, inst,
+                                        inst.get(ZONE_LEVEL_KEY, 1))
                 inst[ZONE_GRANT_KEY] = list(zones)
                 if linger:
                     inst[ZONE_LINGER_KEY] = linger
@@ -21211,14 +21806,18 @@ class Match:
             if self.resist_affects(sname, new_lv) in ("level", "both"):
                 fold = self.resist_fold(e.id, sname, new_lv, level=new_lv)
                 new_lv = fold["value"] if fold["applies"] else \
-                    self.status_level(inst)
-            if not self._grant_layer_level(inst, sname, sdef, old, new_lv):
+                    inst.get(ZONE_LEVEL_KEY, self.status_level(inst))
+            if isinstance(inst.get(ZONE_OWN_KEY), dict):
+                self._compose_grant(sname, inst, new_lv)
+            elif not self._grant_layer_level(inst, sname, sdef, old, new_lv):
                 inst["level"] = self._cap_status_level(sdef, new_lv)
+            inst[ZONE_LEVEL_KEY] = new_lv
         inst[ZONE_SPEC_KEY] = copy.deepcopy(spec)
         self._grant_changes += 1
         after = copy.deepcopy(inst)
         strip = lambda d: {k: v for k, v in d.items() if k != ZONE_SPEC_KEY}
         if same_value(strip(before), strip(after)):
+            e.mark_changed()        # no status change, but the record moved
             return []
         return self._emit_status_diff(e.id, sname, before, after)
 
@@ -21233,7 +21832,8 @@ class Match:
         if kind is None or not isinstance(old, dict) \
                 or old.get("level") is None:
             return False
-        at = [i for i, x in enumerate(layers) if x[0] == old.get("level")]
+        gave = inst.get(ZONE_LEVEL_KEY, old.get("level"))
+        at = [i for i, x in enumerate(layers) if x[0] == gave]
         if not at:
             return False
         perm = [i for i in at if layers[i][1] is None]
@@ -21247,6 +21847,109 @@ class Match:
             write_status_layers(
                 inst, status_layer_front([[cap(a), b] for a, b in layers]))
         return True
+
+    def _compose_grant(self, name: str, inst: Dict[str, Any],
+                       level: Any) -> None:
+        """Rebuild grant-held `inst`'s level, duration and layers: the
+        grant's part, permanent at `level`, with the unit's own part
+        (ZONE_OWN_KEY) applied onto it layer by layer."""
+        own = inst.get(ZONE_OWN_KEY)
+        for k in ("duration", STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY):
+            inst.pop(k, None)
+        sdef = self.status_definitions.get(name) or {}
+        inst["level"] = self._cap_status_level(sdef, level)
+        spec = inst.get(ZONE_SPEC_KEY)
+        given = spec.get("data") if isinstance(spec, dict) else None
+        if isinstance(given, dict) and "duration" in given:
+            inst["duration"] = given["duration"]    # the grant's own data
+        if inst["level"] != level and \
+                self.status_stack_mode(name) == "layered_sum":
+            write_sum_layers(inst, [[level, inst.get("duration")]],
+                             lambda v: self._cap_status_level(sdef, v))
+        if isinstance(own, dict):
+            for lv, du in self._own_layers(own):
+                self._stack_application(name, inst, lv, du)
+
+    def drop_own_part(self, eid: str, name: str) -> List[str]:
+        """Take the unit's own part out of a grant-held status: what the
+        grant gives stays. Returns the hook log."""
+        e = self.entities[eid]
+        inst = e.status[name]
+        before = copy.deepcopy(inst)
+        for k in (ZONE_OWN_KEY, STATUS_SOURCE_KEY, STATUS_TEAM_STAMP_KEY,
+                  STATUS_SOURCE_TEAM_KEY):
+            inst.pop(k, None)
+        self._compose_grant(name, inst, inst.get(ZONE_LEVEL_KEY, 1))
+        return self._emit_status_diff(eid, name, before, copy.deepcopy(inst))
+
+    @staticmethod
+    def _own_layers(own: Dict[str, Any]) -> List[List[Any]]:
+        """The [level, duration] layers of a held status's own part (one
+        when it stores none)."""
+        _kind, layers = stored_status_layers(own)
+        if layers is not None:
+            return [list(x) for x in layers]
+        return [[_coerce_number(own.get("level", 1)) or 1,
+                 _coerce_number(own.get("duration"))]]
+
+    def _write_own_layers(self, name: str, inst: Dict[str, Any],
+                          layers: List[List[Any]]) -> None:
+        """Store `layers` as held `inst`'s own part (none left: it goes)."""
+        own = inst.get(ZONE_OWN_KEY)
+        if not layers or not isinstance(own, dict):
+            inst.pop(ZONE_OWN_KEY, None)
+            return
+        sdef = self.status_definitions.get(name) or {}
+        if stored_status_layers(own)[0] == "layered_sum" or \
+                self.status_stack_mode(name) == "layered_sum":
+            write_sum_layers(own, layers,
+                             lambda v: self._cap_status_level(sdef, v))
+        else:
+            write_status_layers(own, status_layer_front(layers))
+
+    def tick_own_part(self, eid: str, name: str, delta: Any) -> None:
+        """A duration countdown of a held (or lingering) status runs on
+        the unit's own part beside the grant too: it may be hidden under
+        the grant's level, or the status permanent while the grant holds
+        it. No status event of its own."""
+        e = self.entities.get(eid)
+        inst = e.status.get(name) if e is not None else None
+        own = inst.get(ZONE_OWN_KEY) if isinstance(inst, dict) else None
+        if not isinstance(own, dict):
+            return
+        left = []
+        for lv, du in self._own_layers(own):
+            if du is not None:
+                du = du + delta
+                if du == int(du):
+                    du = int(du)
+                if du <= 0:
+                    continue
+            left.append([lv, du])
+        self._write_own_layers(name, inst, left)
+        e.mark_changed()
+
+    def _own_follows_write(self, name: str, before: Any,
+                           inst: Dict[str, Any]) -> None:
+        """A direct write of a held status's level or duration (status_set,
+        `!ent status set`, a counter) acts on the unit's own part too: its
+        level moves by the difference, its duration is trimmed to one
+        written shorter."""
+        own = inst.get(ZONE_OWN_KEY)
+        if not isinstance(own, dict) or not isinstance(before, dict):
+            return
+        a, b = (_coerce_number(before.get("level", 1)),
+                _coerce_number(inst.get("level", 1)))
+        layers = self._own_layers(own)
+        if a is not None and b is not None and a != b:
+            top = 0 if stored_status_layers(own)[0] != "layered_sum" else -1
+            layers = _shift_layer_level(layers, top, b - a)
+        du = _coerce_number(inst.get("duration"))
+        if du is not None and not same_value(before.get("duration"),
+                                             inst.get("duration")):
+            layers = [[lv, du if d is None or d > du else d]
+                      for lv, d in layers]
+        self._write_own_layers(name, inst, layers)
 
     # ---- suppressed statuses (#340) ----------------------------------
     def suppress_trigger_names(self) -> Set[str]:
@@ -21434,7 +22137,8 @@ class Match:
         for u in units:
             for sname in list(u.status):
                 inst = u.status.get(sname)
-                if not isinstance(inst, dict) or ZONE_GRANT_KEY in inst:
+                if not isinstance(inst, dict) or (
+                        ZONE_GRANT_KEY in inst and ZONE_OWN_KEY not in inst):
                     continue
                 mode = self.status_field(inst, sname, STATUS_DEATH_FIELD)
                 if mode not in STATUS_DEATH_MODES:
@@ -21458,7 +22162,11 @@ class Match:
         unit: its corpse doesn't keep them)."""
         for sname in [n for n, i in e.status.items()
                       if isinstance(i, dict) and ZONE_GRANT_KEY in i]:
-            del e.status[sname]
+            left = status_without_grant(e.status[sname])
+            if left is None:
+                del e.status[sname]
+            else:
+                e.status[sname] = left      # the unit's own part
             e.mark_changed()
 
     def rekey_hook_unit_data(self, fn: Callable[[str], Optional[str]]
@@ -21515,6 +22223,8 @@ class Match:
         tpl.name = new
         self.tile_templates = {(new if k == old else k): v
                                for k, v in self.tile_templates.items()}
+        for t in self.tile_templates.values():
+            self._rename_expires_into(t.data, old, new)
         n = 0
         gvar = self.map_var_name("ground")
         for mp in self.maps.values():
@@ -21523,6 +22233,8 @@ class Match:
                     cell["_template"] = new
                     mp.tile_touch(*c)
                     n += 1
+                if self._rename_expires_into(cell, old, new):
+                    mp.tile_touch(*c)
             if mp.vars.get(gvar) == old:
                 # A map's ground (#472) follows the template too.
                 mp.vars[gvar] = new
@@ -21646,13 +22358,39 @@ class Match:
         """`a`, `b` for a refusal listing units, naming only those the
         running command's view sees and counting the rest (L140: a map
         edit opened to players named the hidden units in its way)."""
+        return self.view_names_text(ids, self.unseen_names(units=ids))
+
+    def unseen_names(self, units: Iterable[str] = (),
+                     corpses: Iterable[str] = (),
+                     zones: Iterable[str] = ()) -> Set[str]:
+        """The names among these the running command's view can't see. Taken
+        before an edit that removes them, since nothing tells afterwards."""
         pov = self.command_pov()
-        seen = [i for i in ids if pov is None or i not in self.entities
-                or self.entity_visible_to(i, pov)]
-        bits = [f"`{i}`" for i in seen]
-        hidden = len(ids) - len(seen)
+        if pov is None:
+            return set()
+        out = {i for i in units if i in self.entities
+               and not self.entity_visible_to(i, pov)}
+        for cid in corpses:
+            loc = self.find_corpse(cid)
+            if loc is not None and not self.corpse_visible_to(
+                    cid, loc[2], loc[0], loc[1], pov, loc[3]):
+                out.add(cid)
+        for name in zones:
+            mp = self.zone_map(name)
+            if mp is not None and not self.zone_visible_to(name, pov, mp):
+                out.add(name)
+        return out
+
+    @staticmethod
+    def view_names_text(names: Iterable[str], unseen: Set[str],
+                        noun: str = "unit") -> str:
+        """`a`, `b` naming what isn't in `unseen` (unseen_names) and counting
+        the rest."""
+        names = list(names)
+        bits = [f"`{n}`" for n in names if n not in unseen]
+        hidden = len(names) - len(bits)
         if hidden:
-            bits.append(f"{hidden} unit{'' if hidden == 1 else 's'} this "
+            bits.append(f"{hidden} {noun}{'' if hidden == 1 else 's'} this "
                         f"channel's view can't see")
         return ", ".join(bits)
 
@@ -21889,7 +22627,7 @@ class Match:
             log.append(f"⚠️ Map `{name}` was kept: the deaths on it took "
                        f"every other map, and a match needs one.")
             return log
-        gone_corpses = list(mp.corpses)
+        gone_corpses = dict(mp.corpses)
         gone_zones = {f"zone:{z}" for z in mp.zones}
         del self.maps[mp.name]
         self._forget_map(mp.name)
@@ -22133,7 +22871,7 @@ class Match:
             return None
         if self.rules.get("size_decimals", False):
             return int(v) if float(v).is_integer() else float(v)
-        return int(math.floor(v))
+        return int(math.floor(near_whole(v)))
 
     def size_value_for_name(self, cat: str) -> Any:
         """What writing category `cat` into size_num_var stores, per
@@ -22716,9 +23454,15 @@ class Match:
         for mp in maps:
             for u in self._turn_sorted(
                     [u for u in self.units_on_map(mp.name)
-                     if not u.part_of and not u.mounted_on]):
+                     if not u.part_of and not u.is_mounted]):
                 if u.id not in self.entities or u.map != mp.name:
                     continue
+                if u.mounted_on:
+                    # Kept on a wreck lying there: it leaves without it.
+                    ox, oy = u.x, u.y
+                    log.extend(self._detach_rider(u))
+                    if u.map != mp.name or self._left_its_seat(u, ox, oy):
+                        continue
                 spot = self._eject_spot(u, outer, box)
                 try:
                     if spot is None:
@@ -22751,8 +23495,9 @@ class Match:
     def _run_map_vehicle_program(self, src: str, target: Optional[str],
                                  extras: Dict[str, Any], what: str
                                  ) -> List[str]:
-        """Run a nested-map program (a death effect, a wreck formula);
-        an error becomes a ⚠️ line."""
+        """Run a nested-map program (a death effect, a wreck formula) as
+        one of the hooks of its chain (hook_chain_limit); an error becomes
+        a ⚠️ line."""
         if not src.strip():
             return []
         from formula import FormulaEngine, EvalCtx, FormulaError
@@ -22760,7 +23505,7 @@ class Match:
         ctx = EvalCtx(this=self.current_entity_id(), target=target,
                       extras=extras)
         try:
-            engine.eval_program(src, ctx)
+            run_in_hook_chain(self, lambda: engine.eval_program(src, ctx))
         except FormulaError as ex:
             return [f"⚠️ {what} failed: {ex}"]
         return []
@@ -23017,9 +23762,12 @@ class Match:
         cut = sorted(e.id for e in self.entities.values()
                      if e.map == mp.name
                      and not all(in_new(cx + ox, cy + oy)
-                                 for cx, cy in self.entity_cells(e)))
+                                 for cx, cy in self.standing_cells(e)))
         log: List[str] = []
         killed: List[str] = []
+        unseen = self.unseen_names(cut, [
+            str(cid) for cid, c in mp.corpses.items()
+            if not in_new(_corpse_cell(c)[0] + ox, _corpse_cell(c)[1] + oy)])
         if cut:
             mode = str(self.rules.get("map_resize_shrink_mode", "block"))
             if mode != "kill":
@@ -23057,7 +23805,7 @@ class Match:
                 cut = sorted(e.id for e in self.entities.values()
                              if e.map == mp.name
                              and not all(in_new(cx + ox, cy + oy)
-                                         for cx, cy in self.entity_cells(e)))
+                                         for cx, cy in self.standing_cells(e)))
 
         # Shift survivors — each is in-bounds by construction (the off-grid
         # ones were just killed or we'd have raised).
@@ -23089,6 +23837,7 @@ class Match:
         self.rekey_hook_unit_data(_tile_key)
         dropped_tiles = old_tiles - len(mp.tiles)
         dropped_corpses: List[str] = []
+        gone_corpses: Dict[str, Dict[str, Any]] = {}
         kept_corpses: Dict[str, Dict[str, Any]] = {}
         for cid, corpse in mp.corpses.items():
             x, y = _corpse_cell(corpse)
@@ -23104,9 +23853,10 @@ class Match:
                 kept_corpses[cid] = corpse
             else:
                 dropped_corpses.append(str(cid))
+                gone_corpses[str(cid)] = corpse
         dropped_corpses.sort()
         mp.corpses = kept_corpses
-        self.corpses_gone(dropped_corpses)
+        self.corpses_gone(gone_corpses)
 
         # Shift + clip zone cells.
         clipped_cells = 0
@@ -23156,7 +23906,7 @@ class Match:
         self.restamp_all_anchors(mp)
         return ({"offset": (ox, oy), "anchor": key, "killed": killed,
                  "dropped_tiles": dropped_tiles,
-                 "dropped_corpses": dropped_corpses,
+                 "dropped_corpses": dropped_corpses, "unseen": unseen,
                  "clipped_zone_cells": clipped_cells}, log)
 
 
@@ -23187,7 +23937,7 @@ class Match:
         def cut_ids() -> List[str]:
             return sorted(e.id for e in self.entities.values()
                           if e.map == mp.name
-                          and any(c in added for c in self.entity_cells(e)))
+                          and any(c in added for c in self.standing_cells(e)))
 
         cut = cut_ids()
         mode = str(self.rules.get("map_void_occupied_mode", "refuse"))
@@ -23204,21 +23954,22 @@ class Match:
         lost_zones = sorted(name for name, z in mp.zones.items()
                             if not z.get("anchor")
                             and any(c in added for c in z.get("cells", ())))
+        unseen = self.unseen_names(roots + cut, lost_corpses, lost_zones)
         if (roots or lost_tiles or lost_corpses or lost_zones) \
                 and not confirm:
             bits = []
             if roots:
-                bits.append("kills " + ", ".join(f"`{i}`" for i in roots)
+                bits.append("kills " + self.view_names_text(roots, unseen)
                             + " (map_void_occupied_mode kill)")
             if lost_tiles:
                 bits.append(f"drops the tile data of {len(lost_tiles)} "
                             f"cell(s)")
             if lost_corpses:
-                bits.append("drops the corpses of "
-                            + ", ".join(f"`{c}`" for c in lost_corpses))
+                bits.append("drops the corpses of " + self.view_names_text(
+                    lost_corpses, unseen))
             if lost_zones:
-                bits.append("cuts cells from zones "
-                            + ", ".join(f"`{z}`" for z in lost_zones))
+                bits.append("cuts cells from zones " + self.view_names_text(
+                    lost_zones, unseen, "zone"))
             raise NeedsConfirm(
                 f"Voiding {len(added)} cell(s) of map `{mp.name}` "
                 + ", ".join(bits)
@@ -23244,9 +23995,7 @@ class Match:
             cut = cut_ids()
         dropped_corpses = sorted(str(cid) for c in added
                                  for cid in mp.corpse_ids_at(*c))
-        for cid in dropped_corpses:
-            mp.take_corpse(cid)
-        self.corpses_gone(dropped_corpses)
+        gone_corpses = {cid: mp.take_corpse(cid) for cid in dropped_corpses}
         dropped_tiles = 0
         for c in added:
             cell = mp.tiles.pop(c, None)
@@ -23274,9 +24023,15 @@ class Match:
         mp.runs_changed("explored")
         mp.runs_changed("fog_reveals")
         mp.voids = set(target)
+        # Once the map has its new shape: a rider kept on a wreck that went
+        # looks for a cell here.
+        self.corpses_gone(gone_corpses)
+        if removed:
+            # A ring a void cut gets its cells back (as after a resize).
+            self.restamp_all_anchors(mp)
         return ({"added": len(added), "removed": len(removed),
                  "killed": killed, "dropped_tiles": dropped_tiles,
-                 "dropped_corpses": dropped_corpses,
+                 "dropped_corpses": dropped_corpses, "unseen": unseen,
                  "clipped_zone_cells": clipped}, log)
 
     def void_blocks_sight(self, mp: "Map") -> bool:
@@ -23332,14 +24087,10 @@ class Match:
         # A glued part has no cell of its own (it mirrors its parent's
         # anchor): its aura rings the body it sits on, the nearest
         # ancestor that isn't glued (user call).
-        body, seen = e, {e.id}
-        while body.is_glued_part and body.part_of in self.entities \
-                and body.part_of not in seen:
-            body = self.entities[body.part_of]
-            seen.add(body.id)
+        body = self.unglued_body(e)
         body_cells = [(int(c[0]), int(c[1])) for c in self.entity_cells(body)]
         if z.get("anchor_shape") == "cone":
-            new = self._aura_cone_cells(body, body_cells, r, metric,
+            new = self._aura_cone_cells(e.facing, body_cells, r, metric,
                                         z.get("anchor_arc"),
                                         z.get("anchor_toward"), mp)
         else:
@@ -23361,28 +24112,23 @@ class Match:
         mp.zone_touch(name)
         return True
 
-    def _aura_cone_cells(self, body: "Entity",
+    def _aura_cone_cells(self, facing: str,
                          body_cells: List[Tuple[int, int]], r: int,
                          metric: str, arc: Any, toward: Any, mp: "Map"
                          ) -> Set[Tuple[int, int]]:
         """#446: a cone aura's cells: from where the centreline leaves the
-        body's box (cone_edge_origin), toward `toward` of the facing of the
-        unit the body turns with (a region part's body), `arc` degrees wide
-        with a round end `r` away by `metric`. The body itself is left
-        out."""
+        body's box (cone_edge_origin), toward `toward` of `facing` (the
+        anchor's own: a turret's cone points where the turret does), `arc`
+        degrees wide with a round end `r` away by `metric`. The body itself
+        is left out."""
         from formula import _cells_in_cone, _DIRECTION_ANGLES
         if not body_cells:
             return set()
-        face, seen = body, {body.id}
-        while face.is_region_part and face.part_of in self.entities \
-                and face.part_of not in seen:
-            face = self.entities[face.part_of]
-            seen.add(face.id)
         try:
             _s, arc, toward = checked_aura_shape("cone", arc, toward)
         except VTTError:
             arc, toward = AURA_ARC_DEFAULT, "front"
-        center = (_DIRECTION_ANGLES.get(face.facing, 0.0)
+        center = (_DIRECTION_ANGLES.get(facing, 0.0)
                   + AURA_TOWARD[toward]) % 360.0
         xs = [c[0] for c in body_cells]
         ys = [c[1] for c in body_cells]
@@ -23474,7 +24220,8 @@ class Match:
         to the owner limit aura_line_checks lines walked; the rest keep
         their cells this time with a warning, and the next pass starts
         with them (`aura_cursor`). Quiet: no enter / exit hooks. Returns
-        (warning lines, whether any aura's cells changed)."""
+        (warning lines, whether the match changed: an aura's cells or the
+        cursor)."""
         auras = self.los_auras()
         limit = owner_limit("aura_line_checks")
         if not auras or limit <= 0:
@@ -23491,7 +24238,10 @@ class Match:
             if name in mp.zones and self._stamp_anchored_zone(name, mp,
                                                               lines):
                 changed = True
-        self.aura_cursor = (k + done) % len(auras)
+        cursor = (k + done) % len(auras)
+        if cursor != self.aura_cursor:
+            self.aura_cursor = cursor
+            changed = True
         if done < len(auras):
             left = len(auras) - done
             return ([f"⚠️ {left} aura{'s' if left != 1 else ''} that stop "
@@ -23504,7 +24254,21 @@ class Match:
     def _body_reshaped(self, e: "Entity", path: str) -> None:
         """After a write or delete of `e`'s footprint var: re-stamp the
         auras anchored to it and re-seat its riders, which follow the
-        body's cells (a move does the same through fire_entity_moved)."""
+        body's cells (a move does the same through fire_entity_moved). A
+        write to its `slots` re-seats its riders too (a seat's region)."""
+        if path.split(".", 1)[0] == "slots" and e.id in self.entities:
+            self._restamp_riders_for(e.id)
+            return
+        if path in PART_MODE_VARS and e.is_part and e.id in self.entities:
+            # A part that lost its own cell goes back onto its body.
+            body = self.entities.get(e.part_of)
+            if body is not None and not e.is_located_part \
+                    and (e.x, e.y, e.map) != (body.x, body.y, body.map):
+                self._face_like_body(e)
+                self._restamp_parts_for(e.part_of)
+            self._restamp_anchors_for(e.id)
+            self._restamp_riders_for(e.id)
+            return
         if "." in path or path not in (
                 self.rules.get("footprint_width_var", "footprint_w"),
                 self.rules.get("footprint_height_var", "footprint_h")):
@@ -23619,6 +24383,18 @@ class Match:
                 self._restamp_riders_for(e.id)
 
     # ---------- snake / segmented bodies ----------
+    def live_follow(self, fol: Optional[str],
+                    follows: Dict[str, Any]) -> Optional[str]:
+        """The unit a copied segment follows: `fol`, or where a spawn hook
+        already removed that one, the nearest one ahead still here
+        (`follows`: new id -> the new id it follows)."""
+        seen: Set[Any] = set()
+        while fol is not None and fol not in self.entities \
+                and fol not in seen:
+            seen.add(fol)
+            fol = follows.get(fol)
+        return fol
+
     def _splice_out_segment(self, seg: "Entity") -> None:
         """Close a snake's chain around `seg` (being removed or detached):
         whatever followed it now follows what it followed, so the body stays
@@ -23720,6 +24496,23 @@ class Match:
         chain = self.snake_segments(head.id)
         if not chain or not steps:
             return
+        final = self._snake_trail_positions(head, chain, steps)[-1]
+        occ = self._snake_trail_blocker(head, final, extra)
+        if occ is not None:
+            sg, cx, cy, who = occ
+            raise Occupied(
+                f"Segment `{sg.id}` of `{head.id}` would end on "
+                f"({cx},{cy}), {self.occupied_text(who)}.")
+
+    def _snake_trail_positions(self, head: "Entity", chain: List["Entity"],
+                               steps: List[Tuple[int, int, str]]
+                               ) -> List[List[Tuple["Entity", int, int]]]:
+        """Where `head`'s segments would stand after each step of `steps`
+        (index 0: where they stand now), simulated on the live units and
+        put back."""
+        out = [[(sg, sg.x, sg.y) for sg in chain]]
+        if not steps:
+            return out
         saved = [(u, u.x, u.y) for u in [head] + chain]
         kept = {k: copy.deepcopy(head.vars[k])
                 for k in ("__seg_last", "__seg_path") if k in head.vars}
@@ -23729,7 +24522,7 @@ class Match:
                 px, py = head.x, head.y
                 head.x, head.y = nx, ny
                 self._advance_snake(head.id, px, py)
-            final = [(sg, sg.x, sg.y) for sg in chain]
+                out.append([(sg, sg.x, sg.y) for sg in chain])
         finally:
             del self.surface_log
             for u, ux, uy in saved:
@@ -23739,18 +24532,208 @@ class Match:
                 head.mark_changed()
             head.vars.update(kept)
             head.mark_changed()
+        return out
+
+    def _snake_trail_blocker(self, head: "Entity",
+                             spots: List[Tuple["Entity", int, int]],
+                             extra: Tuple[str, ...] = ()
+                             ) -> Optional[Tuple["Entity", int, int, str]]:
+        """The first (segment, x, y, occupant) where a segment standing at
+        `spots` would cover another unit's cell, None when all are free."""
         ig = (self._occupancy_ignore(head, extra)
               + tuple(p.id for p in self.entity_part_subtree(head.id)))
         mp = self.map_of(head)
-        for sg, sx, sy in final:
+        for sg, sx, sy in spots:
             if sg.is_cell_stackable:
                 continue
             for cx, cy in self.entity_cells(sg, sx, sy):
                 occ = self.cell_occupant(cx, cy, ig, mp)
                 if occ is not None:
-                    raise Occupied(
-                        f"Segment `{sg.id}` of `{head.id}` would end on "
-                        f"({cx},{cy}), {self.occupied_text(occ)}.")
+                    return sg, cx, cy, occ
+        return None
+
+    # ---- a walk that stops short (pass 56, user call) -------------------
+    # A walk checks the cells it ends on before its first step; its hooks
+    # may then drop a unit there (a rider dismounted, a summon, a push).
+    # The walk watches the unit index while it goes: when a unit outside
+    # its moving body changed, the next step checks the end again, and a
+    # taken end makes the walk stop at the furthest cell short of it where
+    # the body fits, as a push halts in front of a wall.
+
+    def walk_watch(self, e: "Entity") -> Dict[str, Any]:
+        """Start watching the board for `e`'s walk: a listener on the unit
+        index (walk_watch_moved reads it)."""
+        seen: Set[str] = set()
+        self._spatial.listeners.append(seen)
+        return {"eid": e.id, "seen": seen, "sp": self._spatial,
+                "ents": self.entities, "force": False}
+
+    def walk_watch_end(self, w: Dict[str, Any]) -> None:
+        # By identity: list.remove compares by ==, and every empty set is
+        # equal (it took the size sweep's or UnitFlags' listener).
+        sp, seen = w["sp"], w["seen"]
+        sp.listeners = [l for l in sp.listeners if l is not seen]
+
+    def _carried_by(self, uid: str, eid: str) -> bool:
+        """Whether unit `uid` moves with `eid`'s body: `eid` itself, or a
+        rider or body part of it at any depth."""
+        seen: Set[str] = set()
+        cur = self.entities.get(uid)
+        while cur is not None and cur.id not in seen:
+            if cur.id == eid:
+                return True
+            seen.add(cur.id)
+            nxt = cur.mounted_on or cur.part_of
+            cur = self.entities.get(nxt) if nxt else None
+        return False
+
+    def walk_end_cells(self, e: "Entity", ahead: List[Tuple[int, int, str]],
+                       forced: bool) -> Set[Tuple[Any, int, int]]:
+        """The (map, x, y) cells a unit standing on would stop `e`'s walk
+        along `ahead`: its footprint at the end and a snake's segments
+        where they would end; a push or a pull (`forced`) every position
+        ahead too."""
+        mp = e.map
+        out: Set[Tuple[Any, int, int]] = set()
+        spots = ahead if forced else ahead[-1:]
+        for x, y, _f in spots:
+            out.update((mp, cx, cy) for cx, cy in self.entity_cells(e, x, y))
+        chain = self.snake_segments(e.id)
+        if chain and ahead:
+            for sg, sx, sy in self._snake_trail_positions(e, chain,
+                                                          ahead)[-1]:
+                out.update((mp, cx, cy)
+                           for cx, cy in self.entity_cells(sg, sx, sy))
+        return out
+
+    def walk_watch_moved(self, w: Dict[str, Any]) -> bool:
+        """True when a unit outside the walker's moving body (one a hook
+        placed, moved, spawned or took off the walker) stands on one of
+        the cells `w["cells"]` (walk_end_cells) since the last call, or
+        the board was rebuilt."""
+        hit = w["force"]
+        w["force"] = False
+        if w["sp"] is not self._spatial or w["ents"] is not self.entities:
+            self.walk_watch_end(w)
+            w["seen"] = set()
+            w["sp"], w["ents"] = self._spatial, self.entities
+            self._spatial.listeners.append(w["seen"])
+            return True
+        seen, cells = w["seen"], w.get("cells")
+        moved = w.setdefault("moved", set())
+        # New end cells (a new member of a group walk, a walk cut short)
+        # are tested against every unit touched since the watch began.
+        test = (moved | seen) if w.pop("all", False) else set(seen)
+        moved |= seen
+        seen.clear()
+        if not hit:
+            for uid in test:
+                u = self.entities.get(uid)
+                if u is None or self._carried_by(uid, w["eid"]):
+                    continue
+                if cells is None or any(
+                        (u.map, cx, cy) in cells
+                        for cx, cy in self.entity_cells(u)):
+                    hit = True
+                    break
+        return hit
+
+    def walk_stop_short(self, e: "Entity",
+                        ahead: List[Tuple[int, int, str]],
+                        extra: Tuple[str, ...] = (), forced: bool = False,
+                        rejudge: Optional[str] = None
+                        ) -> Optional[Tuple[int, str, bool]]:
+        """None while the end of `e`'s walk (the steps `ahead`) is free:
+        its footprint, and a snake's segments as they would trail. Else
+        (steps to take, why, fits): the furthest position short of the end
+        where the body fits (0 = where it stands), fits False when none
+        does and the walk stops where it stands all the same; `why` names
+        the cell and what holds it. `forced` (a push, a pull): every
+        position ahead must be free, as the push checked when it began,
+        and the move stops in front of the first that isn't. `rejudge`
+        (the body changed size since the walk was checked): every step
+        ahead is judged again for the map's edge and, unless it is "",
+        for blocking in that mode, and the walk stops before the first
+        that fails, as a push halts at a wall."""
+        if not ahead:
+            return None
+        mp = self.map_of(e)
+        ig = self._occupancy_ignore(e, extra)
+        chain = self.snake_segments(e.id)
+        trail = (self._snake_trail_positions(e, chain, ahead)
+                 if chain else None)
+
+        def at(j: int) -> Tuple[int, int]:
+            return (e.x, e.y) if j == 0 else ahead[j - 1][:2]
+
+        def blocker(j: int) -> Optional[str]:
+            x, y = at(j)
+            if not e.is_cell_stackable:
+                for cx, cy in self.entity_cells(e, x, y):
+                    occ = self.cell_occupant(cx, cy, ig, mp)
+                    if occ is not None:
+                        return f"({cx},{cy}) is {self.occupied_text(occ)} now"
+            if trail is not None:
+                hit = self._snake_trail_blocker(e, trail[j], extra)
+                if hit is not None:
+                    return (f"({hit[1]},{hit[2]}) is "
+                            f"{self.occupied_text(hit[3])} now")
+            return None
+
+        def path_stop(j: int) -> Optional[str]:
+            """Why step j (1-based) can't be taken by the body as it is."""
+            (px, py), (x, y) = at(j - 1), at(j)
+            dx, dy = x - px, y - py
+            canon = _VECTOR_TO_DIRECTION.get((dx, dy))
+            for cx, cy in self.entity_cells(e, x, y):
+                if not mp.in_bounds(cx, cy):
+                    return f"({cx},{cy}) {mp.off_text(cx, cy)}"
+                if rejudge and canon and self._check_block(
+                        e.id, cx, cy, rejudge, step=(canon, dx, dy)):
+                    return f"({cx},{cy}) blocks `{e.id}`"
+            return None
+
+        reach, why = len(ahead), None
+        if rejudge is not None:
+            for j in range(1, len(ahead) + 1):
+                why = path_stop(j)
+                if why is not None:
+                    reach = j - 1
+                    break
+        if forced:
+            for j in range(1, reach + 1):
+                hit = blocker(j)
+                if hit is not None:
+                    return j - 1, hit, blocker(j - 1) is None
+            if reach == len(ahead):
+                return None
+            return reach, why, blocker(reach) is None
+        if reach == len(ahead):
+            end = blocker(reach)
+            if end is None:
+                return None
+            why, top = end, reach - 1
+        else:
+            top = reach
+        for j in range(top, -1, -1):
+            if blocker(j) is None:
+                return j, why, True
+        return 0, why, False
+
+    def walk_stop_line(self, e: "Entity", stop: Tuple[int, str, bool],
+                       ahead: List[Tuple[int, int, str]]) -> str:
+        """The reply line of a walk stopping short, tagged as a line about
+        the walker."""
+        keep, why, fits = stop
+        x, y = (e.x, e.y) if keep == 0 else ahead[keep - 1][:2]
+        ex, ey = ahead[-1][:2]
+        if fits:
+            text = (f"🛑 `{e.id}` stops at ({x},{y}), short of ({ex},{ey}): "
+                    f"{why}.")
+        else:
+            text = (f"⚠️ `{e.id}` stops at ({x},{y}), short of ({ex},{ey}): "
+                    f"{why}, and no cell between had room for it.")
+        return self.unit_tag(e.id) + text
 
     def _advance_snake_path(self, head: "Entity", chain: List["Entity"],
                             prev_x: int, prev_y: int) -> None:
@@ -24038,6 +25021,7 @@ class Match:
         p.part_of = parent_id
         p.x, p.y = parent.x, parent.y
         self._spatial.touch(p.id)       # its kind of part changed
+        self._face_like_body(p)
         # What it carries comes along: its auras, riders and glued parts.
         self._restamp_anchors_for(part_id)
         self._restamp_parts_for(part_id)
@@ -24048,6 +25032,15 @@ class Match:
         # It and its own parts take the body's team (#344).
         self.surface_log(self.sync_part_team(p) + self.sync_part_teams(p))
         return p
+
+    def _face_like_body(self, p: "Entity") -> None:
+        """A part starting to sit on its body faces the way the body does,
+        when it turns with it (parts_turn_with_body)."""
+        body = self.entities.get(p.part_of) if p.part_of else None
+        if body is not None and self.part_turns_with_body(p):
+            for uid in [p.id] + self.turn_unit(p, body.facing):
+                self._restamp_riders_for(uid)
+                self._restamp_region_parts(uid)
 
     def detach_part(self, part_id: str) -> "Entity":
         """Unlink a body part — it becomes an ordinary free entity at its
@@ -24127,7 +25120,8 @@ class Match:
 
     def glue_part(self, part_id: str) -> "Entity":
         """Re-glue a part to its parent's anchor cell — clears both the
-        located and region modes; it resumes being hidden/mirrored. Raises
+        located and region modes; it resumes being hidden/mirrored (and,
+        back from a cell of its own, faces the way the body does). Raises
         NotFound / VTTError (not a part)."""
         p = self.entities.get(part_id)
         if p is None:
@@ -24135,11 +25129,14 @@ class Match:
         if not p.part_of:
             raise VTTError(f"`{part_id}` is not a body part.")
         self._refuse_segment_mode(p, "glued")
+        apart = p.is_located_part
         p.vars.pop("__part_located", None)
         p.mark_changed()
         p.vars.pop("__part_region", None)
         p.mark_changed()
         self._spatial.touch(p.id)       # its kind of part changed
+        if apart:
+            self._face_like_body(p)
         self._restamp_parts_for(p.part_of)
         return p
 
@@ -24171,14 +25168,34 @@ class Match:
             raise VTTError(
                 f"unknown region '{region}'. Use one of: "
                 f"{', '.join(sorted(self._PART_REGIONS))}.")
+        apart = p.is_located_part
         p.vars.pop("__part_located", None)        # region and locate are exclusive
         p.mark_changed()
         p.vars["__part_region"] = region
         p.mark_changed()
         self._spatial.touch(p.id)       # its kind of part changed
+        if apart:
+            self._face_like_body(p)
         self._restamp_parts_for(p.part_of)        # snap anchor to the parent
         self._restamp_anchors_for(p.id)           # L88: its ring follows
         return p
+
+    def part_mode_problem(self, p: "Entity", path: str,
+                          value: Any) -> Optional[str]:
+        """Why body part `p`'s PART_MODE_VARS var can't be written to `value`
+        directly: a cell of its own takes a free one (`!part locate`), a
+        region is one of _PART_REGIONS."""
+        if path == "__part_located":
+            if value and not p.is_located_part:
+                return (f"`!part locate {p.id} <x> <y>` gives a part a cell "
+                        f"of its own.")
+            return None
+        if value in (None, "", False):
+            return None
+        if str(value).strip().lower() not in self._PART_REGIONS:
+            return (f"unknown region {brief_value(value)}. Use one of: "
+                    f"{', '.join(sorted(self._PART_REGIONS))}.")
+        return None
 
     @staticmethod
     def _region_match(region: str, fwd: float, rgt: float, eps: float) -> bool:
@@ -24201,8 +25218,9 @@ class Match:
         cell is projected onto the owner's forward / right axes from the
         footprint center; the region selects by sign (full 8-way). `all` /
         empty = every cell; `center` = the center cell(s), falling back to ALL
-        on an even (no-true-center) footprint. Always returns at least the
-        owner's anchor. Shared by region body parts and vehicle slots."""
+        on an even (no-true-center) footprint; a side no cell lies on, the
+        cells reaching furthest toward it. Never empty. Shared by region body
+        parts and vehicle slots."""
         region = str(region or "").strip().lower()
         cells = self.entity_cells(owner)
         if not region or region == "all":
@@ -24224,7 +25242,19 @@ class Match:
             rgt = dx * (-fdy) + dy * fdx
             if self._region_match(region, fwd, rgt, eps):
                 sel.append((gx, gy))
-        return sel if sel else [(owner.x, owner.y)]
+        if sel:
+            return sel
+        # No cell lies on that side (the front of a body one cell deep): the
+        # cells reaching furthest toward it, all of them on a tie. The anchor
+        # stood in before, which is another end of the body at each facing.
+        toward_fwd = ("front" in region) - ("back" in region)
+        toward_rgt = ("right" in region) - ("left" in region)
+        reach = [(toward_fwd * ((gx - ccx) * fdx + (gy - ccy) * fdy)
+                  + toward_rgt * ((gx - ccx) * (-fdy) + (gy - ccy) * fdx))
+                 for gx, gy in cells]
+        far = max(reach, default=0) - eps
+        return [c for c, r in zip(cells, reach) if r >= far] \
+            or [(owner.x, owner.y)]
 
     def part_region_cells(self, p: "Entity") -> List[Tuple[int, int]]:
         """The parent-footprint cells a region part occupies, facing-aware
@@ -24264,6 +25294,68 @@ class Match:
             return None
         sd = self.vehicle_slots(vid).get(slot)
         return sd if isinstance(sd, dict) else None
+
+    # ---- riders on a wreck (mount_on_wreck) ---------------------------------
+    _WRECK_MODES = ("seated", "free")
+
+    def wreck_of(self, e: "Entity"
+                 ) -> Optional[Tuple[int, int, Dict[str, Any], "Map"]]:
+        """The corpse of the vehicle `e` was kept on (find_corpse's shape);
+        None when it rides a living vehicle or nothing."""
+        vid = e.mounted_on
+        if not vid or vid in self.entities:
+            return None
+        return self.find_corpse(vid)
+
+    @staticmethod
+    def wreck_seat(corpse: Dict[str, Any], slot: Optional[str]
+                   ) -> Optional[Dict[str, Any]]:
+        """The definition of seat `slot` a wreck's data holds, or None."""
+        ent = corpse.get("entity") if isinstance(corpse, dict) else None
+        cv = ent.get("vars") if isinstance(ent, dict) else None
+        slots = cv.get("slots") if isinstance(cv, dict) else None
+        sd = slots.get(slot) if isinstance(slots, dict) and slot else None
+        return sd if isinstance(sd, dict) else None
+
+    def wreck_mode(self, e: "Entity", corpse: Dict[str, Any],
+                   notes: Optional[List[str]] = None) -> str:
+        """How `e`, kept on the wreck `corpse`, sits there: `seated` or
+        `free` (rider var > slot key > vehicle var > mount_on_wreck). A value
+        that is neither is skipped, named in `notes`."""
+        vid, slot = e.mounted_on, e.mount_slot
+        ent = corpse.get("entity") if isinstance(corpse, dict) else None
+        cv = ent.get("vars") if isinstance(ent, dict) else None
+        for where, val in (
+                (f"`{e.id}`'s __mount_on_wreck",
+                 e.vars.get("__mount_on_wreck")),
+                (f"slot `{slot}`'s on_wreck",
+                 (self.wreck_seat(corpse, slot) or {}).get("on_wreck")),
+                (f"`{vid}`'s __mount_on_wreck",
+                 cv.get("__mount_on_wreck") if isinstance(cv, dict)
+                 else None)):
+            if val is None:
+                continue
+            if val in self._WRECK_MODES:
+                return val
+            if notes is not None:
+                notes.append(f"⚠️ {where} is {val!r}; it takes seated / "
+                             f"free, so it was skipped.")
+        v = str(self.rules.get("mount_on_wreck", "seated"))
+        return v if v in self._WRECK_MODES else "seated"
+
+    def sits_on_wreck(self, e: "Entity") -> bool:
+        """Whether `e` is still aboard its dead vehicle (mount_on_wreck
+        seated). Not while its fate is being settled."""
+        if (self.id, e.id) in FATES_PENDING.get():
+            return False
+        loc = self.wreck_of(e)
+        return loc is not None and self.wreck_mode(e, loc[2]) == "seated"
+
+    def wreck_seat_shown(self, e: "Entity") -> bool:
+        """Whether the seat `e` has on a wreck is an open one (a `region`)."""
+        loc = self.wreck_of(e)
+        sd = self.wreck_seat(loc[2], e.mount_slot) if loc else None
+        return bool(sd and str(sd.get("region") or "").strip())
 
     def is_vehicle(self, vid: str) -> bool:
         """True iff `vid` defines at least one slot."""
@@ -24344,6 +25436,8 @@ class Match:
         if rider is None:
             return False, f"no entity '{rider_id}'."
         if veh is None:
+            if self.find_corpse(vid) is not None:
+                return False, f"'{vid}' is a wreck; nobody can board it."
             return False, f"no vehicle '{vid}'."
         if rider_id == vid:
             return False, "an entity can't mount itself."
@@ -24378,20 +25472,30 @@ class Match:
     def rider_cell(self, vid: str, rider: "Entity") -> Tuple[int, int]:
         """Where a rider sits: a representative cell of its slot's region (for
         a visible slot — multiple visible occupants spread across the region's
-        cells by index), else the vehicle's anchor (hidden inside)."""
+        cells by index), else the vehicle's anchor (hidden inside). The seats
+        run front to back, each row from the vehicle's left, so its riders
+        keep their places when it turns (in map order, two riders on a
+        wagon's front swapped sides when it turned round)."""
         veh = self.entities.get(vid)
         if veh is None:
             return (rider.x, rider.y)
         sd = self.slot_def(vid, rider.mount_slot) or {}
         region = str(sd.get("region", "")).strip()
         if region:
-            cells = self.region_cells_of(veh, region)
+            # A vehicle inside another can be larger than the room it has at
+            # the map's edge: only its cells on the map seat anyone.
+            mp = self.map_of(veh)
+            cells = [c for c in self.region_cells_of(veh, region)
+                     if mp.in_bounds(*c)]
             if cells:
                 occ = self.slot_occupants(vid, rider.mount_slot)
                 try:
                     idx = [e.id for e in occ].index(rider.id)
                 except ValueError:
                     idx = 0
+                fdx, fdy = FACING_VECTORS.get(veh.facing, (0, -1))
+                cells = sorted(cells, key=lambda c: (
+                    -(c[0] * fdx + c[1] * fdy), c[1] * fdx - c[0] * fdy))
                 return cells[idx % len(cells)]
         return (veh.x, veh.y)
 
@@ -24412,6 +25516,164 @@ class Match:
                 self._restamp_parts_for(rider.id)
                 self._restamp_riders_for(rider.id)
 
+    def carried_rider_cells(self, vid: str
+                            ) -> List[Tuple[str, str, List[Tuple[int, int]]]]:
+        """The riders vehicle `vid` carries that stand on its cells (a seat
+        with a region, alive; riders of riders too), each with its map and
+        cells, taken before the vehicle moves, for carry_riders."""
+        out: List[Tuple[str, str, List[Tuple[int, int]]]] = []
+        todo, seen = [vid], set()
+        while todo:
+            v = todo.pop(0)
+            if v in seen:
+                continue
+            seen.add(v)
+            for r in self.vehicle_riders(v):
+                todo.append(r.id)
+                if r.is_alive and not r.is_hidden_rider:
+                    out.append((r.id, r.map, list(self.entity_cells(r))))
+        return out
+
+    # ---- hooks that decide a move under way --------------------------------
+    def move_mark(self, e: "Entity") -> Tuple[Any, ...]:
+        """Where `e` is and whether it sits on something (a seat, a body it
+        is glued to or a region of), for move_settled."""
+        return (e.map, e.x, e.y, e.is_aboard,
+                e.is_glued_part or e.is_region_part)
+
+    def move_settled(self, e: "Entity", mark: Tuple[Any, ...]) -> bool:
+        """Whether hooks decided where `e` is since `mark` (move_mark): it
+        died or left the match, was moved, was seated on a vehicle or taken
+        off one, or became part of a body. The move under way ends there: a
+        move ends where a hook put the mover."""
+        return (self.entities.get(e.id) is not e
+                or self.move_mark(e) != mark)
+
+    def move_stays_line(self, e: "Entity", why: Any) -> str:
+        """The reply line of a move its own exit hooks made impossible."""
+        return self.unit_line(
+            e.id, f"🛑 `{e.id}` stays at ({e.x},{e.y}): its move can't go on "
+                  f"after its exit hooks ({str(why).rstrip('.')}).")
+
+    def _leaving_hooks(self, e: "Entity", old_cells: List[Tuple[int, int]],
+                       new_cells: List[Tuple[int, int]],
+                       mark: Tuple[Any, ...]) -> List[str]:
+        """The exit hooks of `e` about to go from `old_cells` to `new_cells`
+        (tiles, then zones); the zones' only while the tiles' left the unit
+        where it stood (`mark`, move_mark)."""
+        mp = self.map_of(e)
+        log = self.fire_footprint_tile_exit(e.id, old_cells, new_cells, mp)
+        if not self.move_settled(e, mark):
+            log = log + self.fire_footprint_zone_exit(e.id, old_cells,
+                                                      new_cells, mp)
+        return log
+
+    def _stopping_hooks(self, e: "Entity") -> List[str]:
+        """The stop hooks of `e` where its walk ended: tiles, zones, its
+        riders' zones; each only while those before left it there."""
+        mark = self.move_mark(e)
+        cells = self.entity_cells(e)
+        log = self.fire_footprint_tile_stop(e.id, cells, self.map_of(e))
+        if not self.move_settled(e, mark):
+            log = log + self.fire_footprint_zone_stop(e.id, cells,
+                                                      self.map_of(e))
+        if not self.move_settled(e, mark):
+            riders = self.carried_rider_cells(e.id)
+            if riders:
+                log = log + self.carry_riders(e.id, riders, True)
+        return log
+
+    def _landing_hooks(self, e: "Entity", old_x: int, old_y: int,
+                       old_cells: List[Tuple[int, int]],
+                       new_cells: List[Tuple[int, int]],
+                       riders: List[Any]) -> List[str]:
+        """The hooks of `e` landing from (old_x, old_y) where it stands now
+        in one move (a teleport, a swap): tile enter / stop, zone enter /
+        stop, its riders' zone hooks, on_entity_moved. Each only while the
+        hooks before it left the unit there."""
+        log: List[str] = []
+        mark = self.move_mark(e)
+        for fire in (
+                lambda: self.fire_footprint_tile_enter(e.id, old_cells,
+                                                       new_cells),
+                lambda: self.fire_footprint_tile_stop(e.id, new_cells),
+                lambda: self.fire_footprint_zone_enter(e.id, old_cells,
+                                                       new_cells, True),
+                lambda: (self.carry_riders(e.id, riders, True)
+                         if riders else [])):
+            log.extend(fire())
+            if self.move_settled(e, mark):
+                return log
+        if (old_x, old_y) != (e.x, e.y):
+            log.extend(self.fire_entity_moved(e.id, old_x, old_y, e.x, e.y))
+        return log
+
+    def carry_riders(self, vid: str,
+                     before: List[Tuple[str, str, List[Tuple[int, int]]]],
+                     final: bool) -> List[str]:
+        """After vehicle `vid` moved (a step of a walk, a teleport, a swap, a
+        move to another map): its riders go to their seats' new cells, and
+        each rider standing on its cells (`before`, from carried_rider_cells)
+        gets the zone hooks a unit moving from its old cells to its new ones
+        gets, with move_kind `carried`: on_cell_exit / on_exit, on_enter /
+        on_cell_enter, and with `final` on_stop / on_cell_stop (a zone moving
+        or growing over a rider already fired them; pass 56, user call).
+        Tiles are the ground the vehicle stands on: their hooks stay the
+        vehicle's."""
+        if vid in self.entities:
+            self._restamp_riders_for(vid)
+        log: List[str] = []
+        tok = MOVE_KIND.set("carried")
+        try:
+            for rid, mname, old in before:
+                r = self.entities.get(rid)
+                if (r is None or not r.is_alive or not r.is_aboard
+                        or r.is_hidden_rider):
+                    continue
+                omp, nmp = self.maps.get(mname), self.map_of(r)
+                new = list(self.entity_cells(r))
+                same = omp is nmp
+                if same and set(old) == set(new):
+                    if final:
+                        log.extend(self.fire_footprint_zone_stop(
+                            rid, new, nmp))
+                    continue
+                if omp is not None:
+                    log.extend(self.fire_footprint_zone_exit(
+                        rid, old, new if same else [], omp))
+                r = self.entities.get(rid)
+                if r is None or not r.is_alive or not r.is_aboard:
+                    continue
+                nmp = self.map_of(r)
+                if (omp is nmp) != same:
+                    continue        # a hook moved it to another map
+                new = list(self.entity_cells(r))
+                log.extend(self.fire_footprint_zone_enter(
+                    rid, old if same else [], new, final, nmp))
+        finally:
+            MOVE_KIND.reset(tok)
+        return log
+
+    def _reseat_others(self, vid: Optional[str],
+                       before: List[Tuple[str, str, List[Tuple[int, int]]]],
+                       skip: str) -> List[str]:
+        """Rider `skip` took or left a seat of `vid`: riders sharing a seat
+        spread over its cells, so the others may change places. Each goes to
+        its cell; one standing on the vehicle that changed cells (`before`,
+        from carried_rider_cells) gets the zone hooks of it, as when the
+        vehicle carries it."""
+        if vid is None or vid not in self.entities:
+            return []
+        self._restamp_riders_for(vid)
+        moved = []
+        for rid, mname, old in before:
+            r = self.entities.get(rid)
+            if r is not None and rid != skip and r.is_mounted \
+                    and not r.is_hidden_rider \
+                    and set(self.entity_cells(r)) != set(old):
+                moved.append((rid, mname, old))
+        return self.carry_riders(vid, moved, True) if moved else []
+
     def _detach_rider(self, rider: "Entity") -> List[str]:
         """Clear a rider's mount link and fire on_dismounted. Does NOT move
         the rider (callers place it). Returns hook log."""
@@ -24422,18 +25684,224 @@ class Match:
                              extras={"vehicle": vid, "slot": slot})
         return log
 
+    def _left_its_seat(self, rider: "Entity", ox: int, oy: int,
+                       veh: Optional["Entity"] = None) -> bool:
+        """Whether the hooks of a dismount (`rider` stood at (ox, oy) before
+        them) already settled where `rider` is: it died or left, they seated
+        it again, or they moved it. The dismount then ends there."""
+        return (self.entities.get(rider.id) is not rider
+                or bool(rider.mounted_on)
+                or (rider.x, rider.y) != (ox, oy)
+                or (veh is not None and veh._match is self
+                    and rider.map != veh.map))
+
+    def sits_in(self, rider_id: str, vid: str, slot: str) -> bool:
+        """Whether `rider_id` rides `vid` in `slot` now (hooks can unseat a
+        rider the moment it boards)."""
+        e = self.entities.get(rider_id)
+        return (e is not None and e.is_mounted and e.mounted_on == vid
+                and e.mount_slot == slot)
+
+    # Getting on and off (user call): a unit boarding from the ground leaves
+    # its cells as a mover does (the tiles' on_exit, the zones it won't stand
+    # in on its seat), and one getting off lands as a teleport does (tiles'
+    # and zones' enter and stop). Between seats, and for the riders it
+    # carries, only the zones' hooks: a seat isn't the ground. move_kind is
+    # `mount` / `dismount` (`carried` when its vehicle's fate put it down).
+    def _rider_ground(self, e: "Entity") -> List[Tuple[int, int]]:
+        """The cells unit `e` is on for the zones: its body's, none inside
+        a vehicle."""
+        return [] if e.is_hidden_rider else list(self.entity_cells(e))
+
+    def _nested_riders(self, e: "Entity"
+                       ) -> List[Tuple[str, str, List[Tuple[int, int]]]]:
+        """The units riding `e`, theirs too, each with its map and cells
+        (none for one hidden inside), before `e` takes or leaves a seat."""
+        out, todo, seen = [], [e.id], {e.id}
+        while todo:
+            for r in self.vehicle_riders(todo.pop(0)):
+                if r.id not in seen:
+                    seen.add(r.id)
+                    todo.append(r.id)
+                    out.append((r.id, r.map, self._rider_ground(r)))
+        return out
+
+    def _seat_cells(self, rider: "Entity", vid: str, slot: str
+                    ) -> List[Tuple[int, int]]:
+        """The cells `rider` would cover in `slot` of `vid`."""
+        was = (rider.mounted_on, rider.mount_slot)
+        rider.mounted_on, rider.mount_slot = vid, slot
+        try:
+            if rider.is_hidden_rider:
+                return []
+            return list(self.entity_cells(rider,
+                                          *self.rider_cell(vid, rider)))
+        finally:
+            rider.mounted_on, rider.mount_slot = was
+
+    def _reseat_zone_hooks(self, eid: str, old: List[Tuple[int, int]],
+                           omp: Optional["Map"], left: bool = False
+                           ) -> List[str]:
+        """The zone hooks of a unit that went from cells `old` of map `omp`
+        to where it is now: exits (`left`: they fired already), enters and
+        stops."""
+        e = self.entities.get(eid)
+        if e is None or not e.is_alive:
+            return []
+        mp, new = self.map_of(e), self._rider_ground(e)
+        same = omp is mp
+        if same and set(old) == set(new):
+            return []
+        mark = self.move_mark(e)
+        log: List[str] = []
+        if old and omp is not None and not left:
+            log = self.fire_footprint_zone_exit(eid, old,
+                                                new if same else [], omp)
+        if new and not self.move_settled(e, mark):
+            log = log + self.fire_footprint_zone_enter(
+                eid, old if same else [], new, True, mp)
+        return log
+
+    def _carried_along(self, nested: List[Tuple[str, str,
+                                                List[Tuple[int, int]]]]
+                       ) -> List[str]:
+        """The zone hooks of the units (`nested`, _nested_riders) a unit took
+        along onto or off a seat."""
+        log: List[str] = []
+        tok = MOVE_KIND.set("carried")
+        try:
+            for rid, mname, old in nested:
+                log.extend(self._reseat_zone_hooks(rid, old,
+                                                   self.maps.get(mname)))
+        finally:
+            MOVE_KIND.reset(tok)
+        return log
+
+    def _leave_the_ground(self, rider: "Entity", vid: str, slot: str
+                          ) -> Tuple[List[str], bool]:
+        """The exit hooks of `rider` about to board from where it stands, and
+        whether the boarding goes on: a hook that moved, seated or removed
+        it, or changed what the seat takes, ends it there."""
+        mp, old = self.map_of(rider), list(self.entity_cells(rider))
+        seat = self._seat_cells(rider, vid, slot)
+        mark = self.move_mark(rider)
+        tok = MOVE_KIND.set("mount")
+        try:
+            log = self.fire_footprint_tile_exit(rider.id, old, [], mp)
+            if not self.move_settled(rider, mark):
+                log = log + self.fire_footprint_zone_exit(rider.id, old,
+                                                          seat, mp)
+        finally:
+            MOVE_KIND.reset(tok)
+        if self.move_settled(rider, mark):
+            return log, False
+        ok, reason = self.can_mount(rider.id, vid, slot)
+        if not ok:
+            log = log + [self.unit_line(
+                rider.id, f"🛑 `{rider.id}` doesn't board `{vid}` after its "
+                          f"exit hooks: {reason}")]
+        return log, ok
+
+    def _land_from_seat(self, rider: "Entity", seat: List[Tuple[int, int]],
+                        omp: Optional["Map"], ox: int, oy: int,
+                        nested: List[Any], kind: str) -> List[str]:
+        """The hooks of `rider`, off its seat (cells `seat` of map `omp`,
+        its anchor (ox, oy)) and standing where it landed: zones left, tile
+        enter / stop, zone enter / stop, its own riders' zones,
+        on_entity_moved. Each only while those before left it there."""
+        rid = rider.id
+        for restamp in (self._restamp_anchors_for, self._restamp_parts_for,
+                        self._restamp_riders_for):
+            restamp(rid)
+        mp, new = self.map_of(rider), list(self.entity_cells(rider))
+        same = omp is mp
+        mark = self.move_mark(rider)
+        log: List[str] = []
+        tok = MOVE_KIND.set(kind)
+        try:
+            for fire in (
+                    lambda: (self.fire_footprint_zone_exit(
+                        rid, seat, new if same else [], omp)
+                        if seat and omp is not None else []),
+                    lambda: self.fire_footprint_tile_enter(rid, [], new, mp),
+                    lambda: self.fire_footprint_tile_stop(rid, new, mp),
+                    lambda: self.fire_footprint_zone_enter(
+                        rid, seat if same else [], new, True, mp),
+                    lambda: self._carried_along(nested)):
+                log.extend(fire())
+                if self.move_settled(rider, mark):
+                    return log
+            log.extend(self.fire_entity_moved(rid, ox, oy, rider.x, rider.y))
+        finally:
+            MOVE_KIND.reset(tok)
+        return log
+
+    def _reseat(self, rider: "Entity", vid: str, slot: str) -> List[str]:
+        """Leave the seat `rider` has (on_dismounted) before taking `slot` of
+        `vid`. The hooks can undo the ground the boarding stood on: a rider
+        that died or left, or that they seated elsewhere, stays as they left
+        it; one the slot no longer takes (its vehicle is gone, the seat is
+        taken) stands on the free cell nearest the vehicle it left. Returns
+        the log; the rider is ready to be seated when its `mounted_on` is
+        None and `can_mount` holds, which the ⚠️ line says otherwise."""
+        old, wreck = rider.mounted_on, self.wreck_of(rider)
+        ox, oy = rider.x, rider.y
+        seat, omp = self._rider_ground(rider), self.map_of(rider)
+        nested = self._nested_riders(rider)
+        log = self._detach_rider(rider)
+        if self.entities.get(rider.id) is not rider or rider.mounted_on:
+            return log
+        ok, reason = self.can_mount(rider.id, vid, slot)
+        if ok:
+            return log
+        log.append(self.unit_line(
+            rider.id, f"⚠️ `{rider.id}` doesn't take slot `{slot}` of `{vid}` "
+                      f"after its on_dismounted hooks: {reason}"))
+        veh = self.entities.get(old) if old else None
+        if (veh is not None or wreck is not None) \
+                and (rider.x, rider.y) == (ox, oy) \
+                and rider.map == (veh.map if veh is not None else omp.name):
+            spot = self._drop_cell(rider, veh, wreck)
+            if spot is not None:
+                rider.move_to(*spot)
+                log.extend(self._land_from_seat(rider, seat, omp, ox, oy,
+                                                nested, "dismount"))
+        self._rebuild_turn_order()
+        return log
+
     def mount_entity(self, rider_id: str, vid: str, slot: str) -> List[str]:
         """Board `rider_id` into `vid`'s `slot`. Validates via can_mount
         (raises VTTError on failure). If the rider was already mounted
-        elsewhere it dismounts first. Fires on_mounted. Returns hook log."""
+        elsewhere it dismounts first. One on the ground fires the exit hooks
+        of its cells before it boards (_leave_the_ground). Fires on_mounted.
+        Returns hook log."""
         ok, reason = self.can_mount(rider_id, vid, slot)
         if not ok:
             raise VTTError(reason)
         rider = self.entities[rider_id]
         log: List[str] = []
+        if rider.mounted_on and not rider.is_aboard:
+            # It stands on a wreck it may leave (mount_on_wreck free).
+            log = self._detach_rider(rider)
+            if self.entities.get(rider_id) is not rider or rider.mounted_on:
+                return log
+        left = rider.mounted_on
+        stood, omp = self._rider_ground(rider), self.map_of(rider)
+        nested = self._nested_riders(rider)
+        if not left:
+            lines, goes_on = self._leave_the_ground(rider, vid, slot)
+            log = log + lines
+            if not goes_on:
+                return log
+        was = {v: self.carried_rider_cells(v) for v in (left, vid)
+               if v and v in self.entities}
         if rider.mounted_on and not (rider.mounted_on == vid
                                      and rider.mount_slot == slot):
-            log.extend(self._detach_rider(rider))
+            log.extend(self._reseat(rider, vid, slot))
+            if self.entities.get(rider_id) is not rider or rider.mounted_on \
+                    or not self.can_mount(rider_id, vid, slot)[0]:
+                return log + self._reseat_others(left, was.get(left) or [],
+                                                 rider_id)
         rider.mounted_on = vid
         rider.mount_slot = slot
         cx, cy = self.rider_cell(vid, rider)
@@ -24446,8 +25914,30 @@ class Match:
         # Occupancy changed (rider left the ground); rebuild turn order so a
         # large rider no longer blocks, etc. (the rider keeps its initiative).
         self._rebuild_turn_order()
-        log.extend(self.fire_hook("on_mounted", target_ids=[rider_id],
-                                  extras={"vehicle": vid, "slot": slot}))
+        for v, before in was.items():
+            log.extend(self._reseat_others(v, before, rider_id))
+        return log + self._took_seat(rider, vid, slot, stood, omp, nested,
+                                     left=not left)
+
+    def _took_seat(self, rider: "Entity", vid: str, slot: str,
+                   stood: List[Tuple[int, int]], omp: Optional["Map"],
+                   nested: List[Any], left: bool = False) -> List[str]:
+        """`rider` sits in `slot` of `vid`: the zones of its seat's cells
+        (and of the riders it took along), then on_mounted, while it still
+        sits there."""
+        log: List[str] = []
+        tok = MOVE_KIND.set("mount")
+        try:
+            if self.sits_in(rider.id, vid, slot):
+                log = self._reseat_zone_hooks(rider.id, stood, omp, left)
+            if self.sits_in(rider.id, vid, slot):
+                log = log + self._carried_along(nested)
+        finally:
+            MOVE_KIND.reset(tok)
+        if self.sits_in(rider.id, vid, slot):
+            log = log + self.fire_hook(
+                "on_mounted", target_ids=[rider.id],
+                extras={"vehicle": vid, "slot": slot})
         return log
 
     def switch_slot(self, rider_id: str, new_slot: str) -> List[str]:
@@ -24455,7 +25945,7 @@ class Match:
         vehicle (passenger -> gunner, etc.). Validated like a fresh mount.
         Fires on_dismounted (old slot) then on_mounted (new)."""
         rider = self.entities.get(rider_id)
-        if rider is None or not rider.is_mounted:
+        if rider is None or not rider.is_aboard:
             raise VTTError(f"'{rider_id}' isn't riding anything.")
         vid = rider.mounted_on
         if new_slot == rider.mount_slot:
@@ -24463,7 +25953,13 @@ class Match:
         ok, reason = self.can_mount(rider_id, vid, new_slot)
         if not ok:
             raise VTTError(reason)
-        log = self._detach_rider(rider)   # fires on_dismounted (old slot)
+        was = self.carried_rider_cells(vid)
+        stood, omp = self._rider_ground(rider), self.map_of(rider)
+        nested = self._nested_riders(rider)
+        log = self._reseat(rider, vid, new_slot)  # on_dismounted (old slot)
+        if self.entities.get(rider_id) is not rider or rider.mounted_on \
+                or not self.can_mount(rider_id, vid, new_slot)[0]:
+            return log + self._reseat_others(vid, was, rider_id)
         rider.mounted_on = vid
         rider.mount_slot = new_slot
         cx, cy = self.rider_cell(vid, rider)
@@ -24471,36 +25967,84 @@ class Match:
         self._restamp_anchors_for(rider_id)
         self._restamp_parts_for(rider_id)
         self._restamp_riders_for(rider_id)
-        log.extend(self.fire_hook("on_mounted", target_ids=[rider_id],
-                                  extras={"vehicle": vid, "slot": new_slot}))
-        return log
+        log.extend(self._reseat_others(vid, was, rider_id))
+        return log + self._took_seat(rider, vid, new_slot, stood, omp, nested)
 
     def dismount_entity(self, rider_id: str,
                         x: Optional[int] = None,
                         y: Optional[int] = None) -> List[str]:
         """Disembark a rider to a free cell. Uses (x, y) if given (must be a
         valid placement); otherwise searches outward from the vehicle for the
-        nearest cell that fits the rider's footprint. Fires on_dismounted."""
+        nearest cell that fits the rider's footprint. Fires on_dismounted,
+        then the hooks of landing there (_land_from_seat). A rider sitting
+        on a wreck gets off it the same way; one standing on it
+        (mount_on_wreck free) teleports to (x, y), or only ends the link."""
         rider = self.entities.get(rider_id)
-        if rider is None or not rider.is_mounted:
+        if rider is None or not (rider.is_aboard
+                                 or self.wreck_of(rider) is not None):
             raise VTTError(f"'{rider_id}' isn't riding anything.")
+        if not rider.is_aboard:
+            if x is not None and y is not None \
+                    and (int(x), int(y)) != (rider.x, rider.y):
+                return rider.tp(int(x), int(y))
+            return self._off_the_wreck(rider)
+        vid = rider.mounted_on
+        was = self.carried_rider_cells(vid)
+        log = self._dismount(rider, x, y)
+        return log + self._reseat_others(vid, was, rider_id)
+
+    def _dismount(self, rider: "Entity", x: Optional[int],
+                  y: Optional[int]) -> List[str]:
+        """dismount_entity's own work: the drop cell, the hooks, the move."""
+        rider_id = rider.id
         veh = self.entities.get(rider.mounted_on)
+        wreck = self.wreck_of(rider)
         # Resolve the drop cell FIRST (rider still mounted, so it's excluded
         # from occupancy and can't block itself) — only commit if it fits.
         if x is not None and y is not None:
-            self._validate_placement(rider, int(x), int(y), None)
+            self._validate_placement(rider, int(x), int(y), None,
+                                     standing=True)
             dest = (int(x), int(y))
         else:
-            dest = self._find_dismount_cell(rider, veh)
+            dest = self._drop_cell(rider, veh, wreck)
             if dest is None:
                 raise VTTError(
                     f"no free cell to dismount '{rider_id}' near the vehicle.")
         ox, oy = rider.x, rider.y
+        seat, omp = self._rider_ground(rider), self.map_of(rider)
+        nested = self._nested_riders(rider)
         log = self._detach_rider(rider)
+        if self._left_its_seat(rider, ox, oy, veh):
+            self._rebuild_turn_order()
+            return log
+        try:
+            # A hook may have put a unit there meanwhile.
+            self._validate_placement(rider, *dest, None)
+        except VTTError:
+            dest = self._drop_cell(
+                rider, veh if veh is not None and veh.id in self.entities
+                else None, wreck)
+            if dest is None:
+                log.append(self.unit_line(
+                    rider.id, f"⚠️ No free cell fits `{rider.id}` near its "
+                              f"vehicle; it stays at ({ox},{oy})."))
+                self._rebuild_turn_order()
+                return log
         rider.move_to(*dest)
         self._rebuild_turn_order()
-        log.extend(self.fire_entity_moved(rider_id, ox, oy, dest[0], dest[1]))
-        return log
+        return log + self._land_from_seat(rider, seat, omp, ox, oy, nested,
+                                          "dismount")
+
+    def _drop_cell(self, rider: "Entity", veh: Optional["Entity"],
+                   wreck: Optional[Tuple[int, int, Dict[str, Any], "Map"]]
+                   ) -> Optional[Tuple[int, int]]:
+        """Where `rider` gets off vehicle `veh` or a `wreck` (wreck_of): off a
+        wreck around its body, whose cells a revive needs."""
+        if veh is None and wreck is not None:
+            x, y, corpse, mp = wreck
+            return self._eject_spot(
+                rider, mp, (x, y) + tuple(self._corpse_footprint(corpse, mp)))
+        return self._find_dismount_cell(rider, veh)
 
     def _find_dismount_cell(self, rider: "Entity",
                             veh: Optional["Entity"]) -> Optional[Tuple[int, int]]:
@@ -24561,16 +26105,6 @@ class Match:
                     e.id, cx, cy, "tp", mp):
                 return (cx, cy)
         return None
-
-    def spawn_cell_blocks(self, e: "Entity", ax: int, ay: int,
-                          mp: "Map") -> bool:
-        """For the searching spawns (summon_near, count=, a clone without
-        coordinates): whether spawn_block_mode passes over the anchor
-        (ax, ay) because a cell of `e`'s body blocks it."""
-        if self.spawn_block_mode() == "ignore":
-            return False
-        with self.arriving(e):
-            return self.arrival_blocked_cell(e, ax, ay, mp) is not None
 
     # ---- arrival hooks (#557) ------------------------------------------
     # Under arrival_fires_enter_hooks a unit landing on the map fires the
@@ -24831,14 +26365,62 @@ class Match:
         self._rebuild_turn_order()
         return log
 
+    def _seats_gone(self, veh: "Entity", path: str, old: Any) -> List[str]:
+        """After a write or delete of `path` (it held `old`) under `veh`'s
+        `slots`: a rider whose seat isn't there any more is put down beside
+        the vehicle (user call), as when a transform loses the seat. Returns
+        log."""
+        log: List[str] = []
+        if veh.id not in self.entities:
+            return log
+        was_slots = (old if path == "slots" else
+                     {path.split(".", 1)[1]: old})
+        lost = [r for r in self._turn_sorted(self.vehicle_riders(veh.id))
+                if self.slot_def(veh.id, r.mount_slot) is None]
+        for rider in lost:
+            if self.entities.get(veh.id) is not veh:
+                break
+            if self.entities.get(rider.id) is not rider \
+                    or rider.mounted_on != veh.id \
+                    or self.slot_def(veh.id, rider.mount_slot) is not None:
+                continue
+            slot = rider.mount_slot
+            sd = was_slots.get(slot) if isinstance(was_slots, dict) else None
+            got = self._eject_rider(
+                rider, self.map_of(veh),
+                (veh.x, veh.y) + self.entity_footprint(veh),
+                sd if isinstance(sd, dict) else {})
+            if self.entities.get(rider.id) is rider \
+                    and not rider.is_mounted:
+                got.insert(0, self.unit_line(
+                    rider.id, f"⤵️ `{rider.id}`'s seat `{slot}` on "
+                              f"`{veh.id}` is gone: it stands at "
+                              f"({rider.x},{rider.y})."))
+            log += got
+        return log
+
     def _eject_rider(self, rider: "Entity", mp: "Map",
-                     box: Tuple[int, int, int, int]) -> List[str]:
+                     box: Tuple[int, int, int, int],
+                     sat_in: Optional[Dict[str, Any]] = None) -> List[str]:
         """Dismount `rider` (on_dismounted) and put it on the free cell of
         map `mp` nearest the vehicle body `box` (x, y, w, h), its own riders
-        carried; with no room it stays where it is, with a ⚠️."""
+        carried, with the hooks of landing there; with no room it stays
+        where it is, with a ⚠️. `sat_in`: the definition of the seat it had,
+        when the vehicle doesn't hold it any more (it died, the seat was
+        deleted)."""
         vid = rider.mounted_on
+        ox, oy, was_on = rider.x, rider.y, rider.map
+        omp = self.map_of(rider)
+        if sat_in is None:
+            seat = self._rider_ground(rider)
+        else:
+            seat = (list(self.entity_cells(rider))
+                    if str(sat_in.get("region") or "").strip() else [])
+        nested = self._nested_riders(rider)
+        if sat_in is not None and not seat:
+            nested = [(r, mname, []) for r, mname, _cells in nested]
         log = self._detach_rider(rider)
-        if rider.id not in self.entities:
+        if rider.map != was_on or self._left_its_seat(rider, ox, oy):
             return log
         spot = self._eject_spot(rider, mp, box)
         if spot is None:
@@ -24848,25 +26430,24 @@ class Match:
             return log
         ox, oy = rider.x, rider.y
         rider.move_to(*spot)
-        tok = MOVE_KIND.set("carried")
-        try:
-            log.extend(self.fire_entity_moved(rider.id, ox, oy, spot[0],
-                                              spot[1]))
-        finally:
-            MOVE_KIND.reset(tok)
-        return log
+        return log + self._land_from_seat(rider, seat, omp, ox, oy, nested,
+                                          "carried")
 
     _MOUNT_FATES = ("eject", "kill", "keep")
 
     def _mount_vehicle_died(self, vid: str, vars_: Dict[str, Any],
                             box: Tuple[int, int, int, int], map_name: str,
-                            remains: bool = False) -> List[str]:
+                            remains: bool = False,
+                            seats: Optional[Dict[str, Tuple[int, int]]] = None
+                            ) -> List[str]:
         """The riders of vehicle `vid`, which just died (its corpse, if any,
         is stored and the unit removed): each rider's death effect and
         on_mount_vehicle_death in turn order, then its fate (eject / kill /
         keep: rider var > slot key > vehicle var > mount_on_vehicle_death;
         keep without a corpse ejects). `remains`: the vehicle stays in the
-        match (a body part destroyed as a dead limb), so keep holds."""
+        match (a body part destroyed as a dead limb), so keep holds. `seats`:
+        each rider's cell on the vehicle where it died (one that died in the
+        middle of a move hadn't carried them there yet)."""
         riders = self._turn_sorted(self.vehicle_riders(vid))
         if not riders:
             return []
@@ -24877,7 +26458,24 @@ class Match:
         if not isinstance(veh_effect, str):
             veh_effect = str(self.rules.get("mount_death_effect", "") or "")
         plan = [(r.id, r.mount_slot) for r in riders]
+        # Until its fate is settled nothing keeps a rider aboard.
+        tok = FATES_PENDING.set(FATES_PENDING.get()
+                                | {(self.id, r.id) for r in riders})
+        try:
+            self._settle_fates(vid, vars_, slots, plan, veh_effect, box,
+                               map_name, remains, log, seats or {})
+        finally:
+            FATES_PENDING.reset(tok)
+        self._rebuild_turn_order()
+        return log
 
+    def _settle_fates(self, vid: str, vars_: Dict[str, Any],
+                      slots: Dict[str, Any],
+                      plan: List[Tuple[str, Optional[str]]], veh_effect: str,
+                      box: Tuple[int, int, int, int], map_name: str,
+                      remains: bool, log: List[str],
+                      seats: Dict[str, Tuple[int, int]]) -> None:
+        """_mount_vehicle_died's own work, its lines added to `log`."""
         def slot_of(slot: Optional[str]) -> Dict[str, Any]:
             sd = slots.get(slot) if slot else None
             return sd if isinstance(sd, dict) else {}
@@ -24929,6 +26527,17 @@ class Match:
             if fate is None:
                 fate = str(self.rules.get("mount_on_vehicle_death", "eject"))
             if fate == "keep" and corpse_kept:
+                FATES_PENDING.set(FATES_PENDING.get() - {(self.id, rid)})
+                loc = self.wreck_of(u)
+                if loc is not None:
+                    self.wreck_mode(u, loc[2], log)
+                    spot = seats.get(rid)
+                    if spot is not None and spot != (u.x, u.y):
+                        went = ([(rid, u.map, self._rider_ground(u))]
+                                + self._nested_riders(u))
+                        u.move_to(*spot)
+                        self._restamp_carried(rid)
+                        log.extend(self._carried_along(went))
                 continue
             if fate == "kill":
                 log.extend(self._detach_rider(u))
@@ -24939,11 +26548,9 @@ class Match:
                         pass
                 continue
             if mp is not None:
-                log.extend(self._eject_rider(u, mp, box))
+                log.extend(self._eject_rider(u, mp, box, slot_of(slot)))
             else:
                 log.extend(self._detach_rider(u))
-        self._rebuild_turn_order()
-        return log
 
     # ---------- stat modifiers (derived / effective stats) ----------
     # Base stats stay plain vars (never mutated); a modifier is a data
@@ -25478,7 +27085,9 @@ class Match:
         """Effective value of `base` after `eid`'s modifiers for `stat` +
         `tags`. Folds in effective-priority tiers (priority + the per-op
         offset rule); within a tier same-op records combine, and different
-        ops apply in the modifier_op_order tiebreak order."""
+        ops apply in the modifier_op_order tiebreak order. A whole result
+        comes back as a whole number (`13`, usable in a dice text and a
+        line; it read `13.0`)."""
         try:
             running = float(base)
         except (TypeError, ValueError):
@@ -25488,7 +27097,7 @@ class Match:
                            f"finite number, got {running}.")
         mods = self.gather_modifiers(eid, stat, tags, context)
         if not mods:
-            return self._apply_stat_cap(stat, running)
+            return whole_number(self._apply_stat_cap(stat, running))
         # Typed stacking (#640): each group keeps one of its records.
         mods, _left = self.stack_group_picks(eid, stat, running, mods,
                                              context)
@@ -25504,7 +27113,7 @@ class Match:
                 f"{base} folds to {result} (" + ", ".join(
                     f"{m['op']} {m['value']:g} [{m['source']}]"
                     for m in mods) + ").")
-        return result
+        return whole_number(result)
 
     def _apply_stat_cap(self, stat: str, value: float) -> float:
         """Clamp the folded value to the per-stat [lo, hi] from the
@@ -26550,7 +28159,8 @@ class Match:
                     # part heal).
                     z["cells"] = set()
                 else:
-                    del mp.zones[name]
+                    self.delete_zone(name)
+                    continue
                 mp.zone_touch(name)
 
     # ---- zone owners (#358) ------------------------------------------------
@@ -26605,11 +28215,73 @@ class Match:
     def corpses_gone(self, cids: Any) -> None:
         """L91: corpses left the match (removed, a map deleted or cut, a
         stamp's replace): the zones their units owned no longer name an
-        id nobody holds."""
-        for cid in cids:
+        id nobody holds, and the riders kept on a wreck
+        (mount_on_vehicle_death keep) are off it. `cids` maps each id to the
+        record taken (how its riders sat reads from it)."""
+        recs = cids if isinstance(cids, dict) else {}
+        for cid in list(cids):
             cid = str(cid)
             if cid not in self.entities and self.find_corpse(cid) is None:
                 self._release_owned_zones(cid, corpse_kept=False)
+        for r in [e for e in self.entities.values() if e.mounted_on]:
+            if self.entities.get(r.id) is r and r.mounted_on \
+                    and not self.id_taken(r.mounted_on):
+                self.surface_log(self._off_the_wreck(
+                    r, recs.get(r.mounted_on)))
+
+    def _off_the_wreck(self, r: "Entity",
+                       corpse: Optional[Dict[str, Any]] = None) -> List[str]:
+        """A rider kept on a wreck leaves it where it is (the wreck, its
+        record `corpse`, is gone): its link goes (on_dismounted), and where
+        riders shared a cell it takes the free cell nearest its own. One that
+        sat there (mount_on_wreck seated) lands on the ground, with the hooks
+        of a rider its vehicle puts down."""
+        seated = corpse is not None and self.wreck_mode(r, corpse) == "seated"
+        shown = not seated or bool(str((self.wreck_seat(
+            corpse, r.mount_slot) or {}).get("region") or "").strip())
+        seat = list(self.entity_cells(r)) if shown else []
+        nested = [(i, mname, cells if shown else [])
+                  for i, mname, cells in self._nested_riders(r)]
+        ox, oy, omp = r.x, r.y, self.map_of(r)
+        log = self._detach_rider(r)
+        if r.map != omp.name or self._left_its_seat(r, ox, oy):
+            return log
+        mp = self.map_of(r)
+        ig = self._occupancy_ignore(r)
+        if not all(mp.in_bounds(cx, cy) and (
+                r.is_cell_stackable
+                or self.cell_occupant(cx, cy, ig, mp) is None)
+               for cx, cy in self.entity_cells(r)):
+            spot = self._nearest_fit_cell(r, r.x, r.y, mp)
+            if spot is None:
+                return log
+            r.move_to(*spot)
+        if seated:
+            return log + self._land_from_seat(r, seat, omp, ox, oy, nested,
+                                              "carried")
+        if (r.x, r.y) != (ox, oy):
+            log = log + self.fire_entity_moved(r.id, ox, oy, r.x, r.y)
+        return log
+
+    def _wreck_seats_gone(self, cid: str, was: Any) -> List[str]:
+        """After a write to the `slots` of the corpse of `cid` (they were
+        `was`): a rider kept in a seat the wreck lost is put down beside it,
+        as on a living vehicle (_seats_gone)."""
+        log: List[str] = []
+        for r in self._turn_sorted(self.vehicle_riders(cid)):
+            loc = self.wreck_of(r)
+            if loc is None or self.entities.get(r.id) is not r \
+                    or self.wreck_seat(loc[2], r.mount_slot) is not None:
+                continue
+            if not r.is_aboard:
+                log.extend(self._off_the_wreck(r))
+                continue
+            sd = was.get(r.mount_slot) if isinstance(was, dict) else None
+            x, y, corpse, mp = loc
+            log.extend(self._eject_rider(
+                r, mp, (x, y) + tuple(self._corpse_footprint(corpse, mp)),
+                sd if isinstance(sd, dict) else {}))
+        return log
 
     def forget_unit_focus(self, eid: str) -> None:
         """Drop every user's `!ent focus` naming unit `eid` (L72)."""
@@ -26626,6 +28298,7 @@ class Match:
         if any(r.get("unit") == eid for r in self.reaction_log):
             self.reaction_log = [r for r in self.reaction_log
                                  if r.get("unit") != eid]
+        self.own_turn_at.pop(eid, None)
         self.forget_unit_focus(eid)
 
     def _forget_stale_owner(self, eid: str) -> None:
@@ -26732,7 +28405,7 @@ class Match:
         e = self.entities.get(eid)
         if e is None:
             return set()
-        return self._zones_over(self.entity_cells(e), self.map_of(e))
+        return self._zones_over(self.body_cells(e), self.map_of(e))
 
     def entities_in_zone(self, name: str,
                          mp: Optional["Map"] = None) -> List[str]:
@@ -26764,15 +28437,6 @@ class Match:
         if user is None:
             return False
         return user == self.owner or user in self.cohosts
-
-    def host_ids(self) -> List[str]:
-        """Owner first, then co-hosts in appointment order. Empty if no
-        owner is set."""
-        out: List[str] = []
-        if self.owner is not None:
-            out.append(self.owner)
-        out.extend(c for c in self.cohosts if c != self.owner)
-        return out
 
     def add_cohost(self, user: str) -> bool:
         """Appoint a co-host. No-op (returns False) if they're already the
@@ -26875,7 +28539,7 @@ class Match:
             return False
         mp = self.map_of(e)
         return any(self._team_sees(pov_team, cx, cy, mp, los=los)
-                   for cx, cy in self.entity_cells(e))
+                   for cx, cy in self.body_cells(e))
 
     def _team_has_los_entity(self, pov_team: Optional[str], eid: str) -> bool:
         """Any alive member of `pov_team` has a clear line to ANY of
@@ -26885,7 +28549,7 @@ class Match:
             return False
         mp = self.map_of(e)
         return any(self._team_has_los(pov_team, cx, cy, mp)
-                   for cx, cy in self.entity_cells(e))
+                   for cx, cy in self.body_cells(e))
 
     def team_sees_entity(self, pov_team: Optional[str], eid: str) -> bool:
         """RANGE team vision of entity `eid` (any footprint cell). False
@@ -27375,26 +29039,25 @@ class Match:
         return out
 
     def los_line_prefix(self, cells: List[Tuple[int, int]],
+                        start: Tuple[int, int], end: Tuple[int, int],
                         blocks: Callable[[int, int], bool], mp: "Map"
                         ) -> List[Tuple[int, int]]:
-        """#107: a thin line's cells (from its start, line_cells order) up
-        to and including the first that stops it: a cell `blocks` says
-        stops it, or the cell before a corner its two flanking cells close
-        (los_corner_mode), as raycast stops a beam."""
-        if len(cells) < 2:
-            return list(cells)
-        (x1, y1), (x2, y2) = cells[0], cells[-1]
-        last, blocked, blocker = self._los_stop(None, x1, y1, x2, y2, mp,
-                                                blocks)
+        """#107: the on-map cells of the thin line from `start` to `end`
+        (from its start, line_cells order) up to and including the first
+        that stops it: a cell `blocks` says stops it, or the cell before a
+        corner its two flanking cells close (los_corner_mode), as raycast
+        stops a beam. The ends are given apart: `cells` leaves out one that
+        is a void or off the map, and the line between the cells left is
+        another line. So may the cell that stops it be."""
+        x1, y1 = start
+        last, blocked, blocker = self._los_stop(None, x1, y1, end[0], end[1],
+                                                mp, blocks)
         if not blocked:
             return list(cells)
-        stop = blocker if blocker is not None else last
-        out = []
-        for c in cells:
-            out.append(c)
-            if tuple(c) == tuple(stop):
-                break
-        return out
+        sx, sy = blocker if blocker is not None else last
+        # Each step takes the walk further from its start on both axes.
+        far = abs(sx - x1) + abs(sy - y1)
+        return [c for c in cells if abs(c[0] - x1) + abs(c[1] - y1) <= far]
 
     # ---- combined vision (range and/or LOS) -------------------------
     def _member_sees(self, e: "Entity", x: int, y: int, mp: "Map", *,
@@ -27407,7 +29070,7 @@ class Match:
         if e.map != mp.name:
             return False
         r = self._vision_radius_of(e)
-        for (ex, ey) in self.entity_cells(e):
+        for (ex, ey) in self.body_cells(e):
             if self._within_vision(ex, ey, x, y, r) and (
                     (not los) or self.has_los(e.id, ex, ey, x, y, mp)):
                 return True
@@ -27468,7 +29131,7 @@ class Match:
         if e.map != mp.name:
             return False
         return any(self.has_los(eid, ex, ey, x, y, mp)
-                   for (ex, ey) in self.entity_cells(e))
+                   for (ex, ey) in self.body_cells(e))
 
     def _fog_team_sees(self, pov_team: Optional[str], x: int, y: int,
                        mp: "Map") -> bool:
@@ -27816,9 +29479,9 @@ class Match:
             return False
         mp = self.map_of(viewer)
         r = self._vision_radius_of(viewer)
-        vcells = self.entity_cells(viewer)
+        vcells = self.body_cells(viewer)
         seen = False
-        for tx, ty in self.entity_cells(other):
+        for tx, ty in self.body_cells(other):
             for vx, vy in vcells:
                 if not self._within_vision(vx, vy, tx, ty, r):
                     continue
@@ -27860,7 +29523,7 @@ class Match:
         left = budget
         mp = self.map_of(viewer)
         r = self._vision_radius_of(viewer)
-        body = self.entity_cells(viewer)
+        body = self.body_cells(viewer)
         xs = [c[0] for c in body]
         ys = [c[1] for c in body]
         x0, x1 = max(1, min(xs) - r), min(mp.grid_width, max(xs) + r)
@@ -27911,7 +29574,7 @@ class Match:
         # in fog.
         mp = self.map_of(e)
         if not any(self._fog_entity_visible(pov_team, cx, cy, mp)
-                   for cx, cy in self.entity_cells(e)):
+                   for cx, cy in self.body_cells(e)):
             return False
         return self._visibility_visible(
             "entity_visibility_condition", pov_team, target=eid)
@@ -28659,6 +30322,23 @@ class Match:
         w, h = self.entity_footprint(e)
         return [(ax + dx, ay + dy) for dy in range(h) for dx in range(w)]
 
+    def body_cells(self, e: "Entity") -> List[Tuple[int, int]]:
+        """The cells `e` is on for a question asked about it by id (its
+        zones, what it sees and who sees it, footprint_cells): its body's,
+        and for a glued part, which has no cell of its own, those of the
+        body it sits on (user call)."""
+        return self.entity_cells(self.unglued_body(e))
+
+    def standing_cells(self, e: "Entity") -> List[Tuple[int, int]]:
+        """The cells `e` needs to exist (a resize, a void edit): its body's,
+        none for a rider hidden inside its vehicle, which is off the ground
+        and goes where the vehicle goes (L152's rule: at its own size it
+        reached past the map from a vehicle at the edge). One hidden in a
+        wreck needs the cell it sits on."""
+        if not e.is_hidden_rider:
+            return self.entity_cells(e)
+        return [(e.x, e.y)] if e.is_aboard and not e.is_mounted else []
+
     def entity_occupies(self, e: "Entity", x: int, y: int) -> bool:
         """True iff (x, y) lies within `e`'s footprint at its current
         anchor — the membership test behind cell_occupant. A region part
@@ -28668,11 +30348,23 @@ class Match:
         w, h = self.entity_footprint(e)
         return e.x <= x < e.x + w and e.y <= y < e.y + h
 
+    def unglued_body(self, e: "Entity") -> "Entity":
+        """`e`, or for a glued part (it mirrors its parent's anchor and has
+        no cell of its own) the nearest ancestor that isn't glued."""
+        seen = {e.id}
+        while e.is_glued_part and e.part_of in self.entities \
+                and e.part_of not in seen:
+            e = self.entities[e.part_of]
+            seen.add(e.id)
+        return e
+
     def body_rects(self, e: "Entity") -> List[Tuple[int, int, int, int]]:
         """`e`'s body as (x, y, w, h) rectangles: its footprint, or for a
         region part one rectangle per horizontal run of its region's cells
         (at most one per row), so distances measure a region by its own
-        cells, `corners` included."""
+        cells, `corners` included; for a glued part (no cell of its own)
+        the body it sits on (user call)."""
+        e = self.unglued_body(e)
         if not e.is_region_part:
             w, h = self.entity_footprint(e)
             return [(e.x, e.y, w, h)]
@@ -28689,9 +30381,11 @@ class Match:
 
     def body_box(self, e: "Entity") -> Tuple[int, int, int, int]:
         """`e`'s body as one bounding rectangle (x, y, w, h): its footprint,
-        or for a region part the box around its region's cells. What a
+        for a region part the box around its region's cells, for a glued
+        part (which has no cell of its own) the body it sits on. What a
         shape-corrected bearing (side_hit, flanking) and a facing toward
         the body measure, so a tail is judged where it lies (K8+)."""
+        e = self.unglued_body(e)
         if not e.is_region_part:
             w, h = self.entity_footprint(e)
             return (e.x, e.y, w, h)
@@ -28704,7 +30398,9 @@ class Match:
     def body_center(self, e: "Entity") -> Tuple[int, int]:
         """The centre cell of `e`'s body, rounded down for an even size; for
         a region part the region cell nearest its bounding box's centre
-        (ties in row order), so the result is always a covered cell."""
+        (ties in row order), so the result is always a covered cell; for a
+        glued part, of the body it sits on."""
+        e = self.unglued_body(e)
         if not e.is_region_part:
             w, h = self.entity_footprint(e)
             return (e.x + (w - 1) // 2, e.y + (h - 1) // 2)
@@ -28770,7 +30466,7 @@ class Match:
             # ground — they never block (the vehicle's own footprint is the
             # occupant), visible riders too (a gunner shares the tank's
             # cell).
-            if e.is_glued_part or e.is_region_part or e.is_mounted:
+            if e.is_glued_part or e.is_region_part or e.is_aboard:
                 continue
             if e.is_alive and not e.is_cell_stackable:
                 return eid
@@ -28783,8 +30479,8 @@ class Match:
         OFF (the Destroyer passes through its own body; a classic-Snake head
         is blocked by it). Other movers see segments as occupying normally.
         Its own riders are ignored too: a vehicle revived from its corpse
-        under mount_on_vehicle_death=keep finds them standing on that cell
-        (they read as ordinary units while it is dead)."""
+        under mount_on_vehicle_death=keep finds them there (standing on the
+        ground, under mount_on_wreck free)."""
         ids: Tuple[str, ...] = (e.id,) + tuple(extra)
         ids += tuple(r.id for r in self.entities.values()
                      if r.mounted_on == e.id and r.id != e.id)
@@ -28832,7 +30528,7 @@ class Match:
         ground themselves (glued / region parts, mounted riders) and units
         not yet placed are skipped."""
         if (e._match is not self or e.id not in self.entities
-                or e.is_glued_part or e.is_region_part or e.mounted_on):
+                or e.is_glued_part or e.is_region_part or e.is_aboard):
             return
         old_cells = set(self.entity_cells(e))
         saved = e.vars
@@ -28876,7 +30572,8 @@ class Match:
 
     def _validate_placement(self, e: "Entity", ax: int, ay: int,
                             mode: Optional[str],
-                            mp: Optional["Map"] = None) -> None:
+                            mp: Optional["Map"] = None,
+                            standing: bool = False) -> None:
         """Validate that `e` can occupy the footprint anchored at
         (ax, ay): every cell in bounds, none occupied by another entity
         (skipped when `e` is stackable), and — when `mode` is not None —
@@ -28885,9 +30582,12 @@ class Match:
         cell. `e`'s own footprint is always ignored for occupancy, so a
         large entity stepping forward doesn't collide with the cells it
         is vacating. Shared by tp / move_dirs / spawn / summon. `mp` is the
-        map the footprint lands on (None = the unit's own)."""
+        map the footprint lands on (None = the unit's own). `standing`: `e`
+        is about to stand on the ground there (a dismount), so a rider
+        hidden in its vehicle is checked like any unit."""
         mp = mp or self.map_of(e)
-        if e.mounted_on and e.mounted_on in self.entities:
+        if not standing and e.mounted_on and (
+                e.mounted_on in self.entities or self.sits_on_wreck(e)):
             sd = self.slot_def(e.mounted_on, e.mount_slot)
             if not (isinstance(sd, dict)
                     and str(sd.get("region", "")).strip()):
@@ -29108,17 +30808,23 @@ class Match:
         # Delegate the actual commit to move_dirs (we've already proven
         # the path legal) so we inherit per-step hook firing for free.
         # block_mode=None: we already applied the push-mode block check.
+        taken: List[int] = []
         log = e.move_dirs([(canon, steps)], block_mode=None,
-                          move_kind=MOVE_KIND.get())
-        return steps, log
+                          move_kind=MOVE_KIND.get(), taken=taken)
+        return (taken[0] if taken else steps), log
 
     @_move_kind("pull")
     def pull_entity(self, eid: str, tx: int, ty: int, n: int = 1) -> Tuple[int, List[str]]:
         """Forced movement TOWARD a point: step `eid` up to `n` cells
         toward (tx, ty), stopping at the first blocked cell (off-grid,
         or — for a non-stackable mover — an occupied cell) or once the
-        entity reaches the target cell. Returns (cells_actually_moved,
+        body covers the target cell. Returns (cells_actually_moved,
         hook_log).
+
+        The heading is measured from the BODY, as every distance is: an
+        axis the body already spans the point on needs no step (measured
+        from the anchor, a 3x3 ogre hooked from straight ahead of its
+        middle row drifted sideways while it came).
 
         The point-directed twin of push_entity: where push walks a FIXED
         direction away, pull recomputes a heading toward the target each
@@ -29158,16 +30864,20 @@ class Match:
         # stops the drag (you can't be pulled THROUGH a body), mirroring
         # push_entity's "stops at the first blocker" rule.
         x, y = e.x, e.y
+        w, h = self.entity_footprint(e)
         moves: List[Tuple[str, int]] = []
         for _ in range(n):
-            if (x, y) == (tx, ty):
+            # What is left on each axis from the body's near side.
+            gx = min(tx - x, 0) or max(tx - (x + w - 1), 0)
+            gy = min(ty - y, 0) or max(ty - (y + h - 1), 0)
+            if not gx and not gy:
                 break
-            sx = (tx > x) - (tx < x)   # sign of remaining x delta
-            sy = (ty > y) - (ty < y)
+            sx = (gx > 0) - (gx < 0)
+            sy = (gy > 0) - (gy < 0)
             if sx != 0 and sy != 0 and not allow_diag:
                 # Collapse the diagonal to the dominant axis; ties favor
                 # horizontal so the behavior is deterministic.
-                if abs(tx - x) >= abs(ty - y):
+                if abs(gx) >= abs(gy):
                     sy = 0
                 else:
                     sx = 0
@@ -29193,9 +30903,10 @@ class Match:
         if not moves:
             return 0, []
         # block_mode=None — push-mode block already applied per step above.
+        taken: List[int] = []
         log = e.move_dirs(moves, block_mode=None,
-                          move_kind=MOVE_KIND.get())
-        return len(moves), log
+                          move_kind=MOVE_KIND.get(), taken=taken)
+        return (taken[0] if taken else len(moves)), log
 
     @_move_kind("swap")
     def swap_entities(self, a: str, b: str) -> Tuple[bool, List[str]]:
@@ -29238,63 +30949,94 @@ class Match:
         # except the two being swapped (they vacate each other). Checked
         # before any hook fires — all-or-nothing. Block (swap mode) is
         # checked per covered cell.
-        pair = (a, b)
         if ea.map != eb.map:
             raise VTTError(
                 f"swap: `{a}` and `{b}` are on different maps.")
-        mp = self.map_of(ea)
-        for mover, mx, my in ((ea, bx, by), (eb, ax, ay)):
-            for cx, cy in self.entity_cells(mover, mx, my):
-                if not mp.in_bounds(cx, cy):
-                    raise OutOfBounds(
-                        f"swap: ({cx},{cy}) outside "
-                        f"{mp.size_text()} for `{mover.id}`")
-            if not mover.is_cell_stackable:
-                ig = self._occupancy_ignore(mover, extra=pair)
-                for cx, cy in self.entity_cells(mover, mx, my):
-                    if self.cell_occupant(cx, cy, ig, mp) is not None:
-                        raise Occupied(
-                            f"swap: cell ({cx},{cy}) occupied — `{mover.id}` "
-                            f"doesn't fit at the swap target")
-            for cx, cy in self.entity_cells(mover, mx, my):
-                if self._check_block(mover.id, cx, cy, "swap"):
-                    raise Blocked(f"Cell ({cx},{cy}) blocks `{mover.id}`")
-        # The two new footprints must not overlap either: with unequal sizes
-        # a partner's new anchor can fall inside the other's new body.
-        if not (ea.is_cell_stackable or eb.is_cell_stackable):
-            both = set(self.entity_cells(ea, bx, by)) & set(
-                self.entity_cells(eb, ax, ay))
-            if both:
-                cx, cy = min(both, key=lambda c: (c[1], c[0]))
-                raise Occupied(
-                    f"swap: `{a}` and `{b}` would both cover ({cx},{cy}) — "
-                    f"they don't fit at each other's places")
+        self._check_swap_fits(ea, eb, True)
         log: List[str] = []
         # Footprint cell sets for each partner at its old and new anchor.
         a_old = self.entity_cells(ea, ax, ay)
         a_new = self.entity_cells(ea, bx, by)
         b_old = self.entity_cells(eb, bx, by)
         b_new = self.entity_cells(eb, ax, ay)
+        a_riders = self.carried_rider_cells(a)
+        b_riders = self.carried_rider_cells(b)
         # Fire exit-side hooks at CURRENT positions before any state change,
         # so passives observe each entity still standing on its old cells.
-        log += self.fire_footprint_tile_exit(a, a_old, a_new)
-        log += self.fire_footprint_zone_exit(a, a_old, a_new)
-        log += self.fire_footprint_tile_exit(b, b_old, b_new)
-        log += self.fire_footprint_zone_exit(b, b_old, b_new)
+        marks = {e.id: self.move_mark(e) for e in (ea, eb)}
+        for e, old, new in ((ea, a_old, a_new), (eb, b_old, b_new)):
+            if not self.move_settled(e, marks[e.id]):
+                log += self._leaving_hooks(e, old, new, marks[e.id])
+        # The hooks may have removed a partner, moved it, resized it or put a
+        # unit in the way: then nobody swaps.
+        out = [e.id for e in (ea, eb) if self.move_settled(e, marks[e.id])]
+        why = (f"`{out[0]}` {'left the match' if out[0] not in self.entities else 'was moved'}"
+               if out else "")
+        if not out:
+            try:
+                self._check_swap_fits(ea, eb, False)
+            except VTTError as ex:
+                why = str(ex).rstrip(".")
+        if why:
+            log.append(f"🛑 `{a}` and `{b}` don't swap: {why} after the exit "
+                       f"hooks.")
+            return False, log
+        a_new = self.entity_cells(ea, bx, by)
+        b_new = self.entity_cells(eb, ax, ay)
         # Atomic swap via direct move_to (bypasses is_occupied — required,
         # since A and B occupy each other's target cells until done).
         ea.move_to(bx, by)
         eb.move_to(ax, ay)
-        # Each swap partner's move is a single, final step — enter + stop.
-        log += self.fire_footprint_tile_enter(a, a_old, a_new)
-        log += self.fire_footprint_tile_stop(a, a_new)
-        log += self.fire_footprint_zone_enter(a, a_old, a_new, True)
-        log += self.fire_footprint_tile_enter(b, b_old, b_new)
-        log += self.fire_footprint_tile_stop(b, b_new)
-        log += self.fire_footprint_zone_enter(b, b_old, b_new, True)
-        log += self.fire_entity_moved(a, ax, ay, bx, by)
-        log += self.fire_entity_moved(b, bx, by, ax, ay)
+        # Each partner carries its body along at once (parts, riders, auras),
+        # so a hook of the first reads the second whole where it stands.
+        marks = {e.id: self.move_mark(e) for e in (ea, eb)}
+        for e in (ea, eb):
+            self._restamp_carried(e.id)
+        # Each swap partner's move is a single, final step: enter + stop, its
+        # riders' zone hooks, on_entity_moved; none once a hook (its own or
+        # the other's) removed it or moved it on.
+        for e, old, new, riders, ox, oy in (
+                (ea, a_old, a_new, a_riders, ax, ay),
+                (eb, b_old, b_new, b_riders, bx, by)):
+            if not self.move_settled(e, marks[e.id]):
+                log += self._landing_hooks(e, ox, oy, old, new, riders)
         return True, log
+
+    def _check_swap_fits(self, ea: "Entity", eb: "Entity",
+                         blocks: bool) -> None:
+        """Whether `ea` and `eb` fit at each other's anchors: in bounds,
+        clear of every unit but the two (they vacate each other) and of each
+        other's new body, and with `blocks` no cell blocking a swap. Raises
+        naming the cell."""
+        a, b = ea.id, eb.id
+        mp = self.map_of(ea)
+        for mover, mx, my in ((ea, eb.x, eb.y), (eb, ea.x, ea.y)):
+            for cx, cy in self.entity_cells(mover, mx, my):
+                if not mp.in_bounds(cx, cy):
+                    raise OutOfBounds(
+                        f"swap: ({cx},{cy}) outside "
+                        f"{mp.size_text()} for `{mover.id}`")
+            if not mover.is_cell_stackable:
+                ig = self._occupancy_ignore(mover, extra=(a, b))
+                for cx, cy in self.entity_cells(mover, mx, my):
+                    if self.cell_occupant(cx, cy, ig, mp) is not None:
+                        raise Occupied(
+                            f"swap: cell ({cx},{cy}) occupied — `{mover.id}` "
+                            f"doesn't fit at the swap target")
+            if blocks:
+                for cx, cy in self.entity_cells(mover, mx, my):
+                    if self._check_block(mover.id, cx, cy, "swap"):
+                        raise Blocked(f"Cell ({cx},{cy}) blocks `{mover.id}`")
+        # The two new footprints must not overlap either: with unequal sizes
+        # a partner's new anchor can fall inside the other's new body.
+        if not (ea.is_cell_stackable or eb.is_cell_stackable):
+            both = set(self.entity_cells(ea, eb.x, eb.y)) & set(
+                self.entity_cells(eb, ea.x, ea.y))
+            if both:
+                cx, cy = min(both, key=lambda c: (c[1], c[0]))
+                raise Occupied(
+                    f"swap: `{a}` and `{b}` would both cover ({cx},{cy}) — "
+                    f"they don't fit at each other's places")
 
     # ------------- turns -------------
 
@@ -29538,6 +31280,15 @@ class Match:
         pointer kept on the right unit; `turn_vacated` when it held the
         turn), its queued extra turns dropped and an extra turn under way
         ended. A removal and a destroyed body part (T10) call it."""
+        # A unit added later under the id starts neither done nor skipped
+        # (L153), whatever kind of turn the mark was made in.
+        if eid in self.side_done:
+            self.side_done = [u for u in self.side_done if u != eid]
+        if self.suspended_side:
+            for k in ("done", "skipped"):
+                if eid in (self.suspended_side.get(k) or []):
+                    self.suspended_side[k] = [
+                        u for u in self.suspended_side[k] if u != eid]
         if eid in self.turn_order and self._team_turns():
             # Team turns: the side's turn goes on without the unit; a side
             # left with nobody ends its turn by itself (end_turn()).
@@ -29553,8 +31304,6 @@ class Match:
             if eid in self.side_units:
                 self.side_units = [u for u in self.side_units if u != eid]
                 self.side_skipped = [u for u in self.side_skipped if u != eid]
-                # L153: a unit added later under the id starts not done.
-                self.side_done = [u for u in self.side_done if u != eid]
                 if not self.side_units and self.side_key \
                         and self.extra_turn is None:
                     self.end_turn_pending = True
@@ -29587,7 +31336,6 @@ class Match:
             # by itself once nobody of it is left.
             self.side_units = [u for u in self.side_units if u != eid]
             self.side_skipped = [u for u in self.side_skipped if u != eid]
-            self.side_done = [u for u in self.side_done if u != eid]
             if not self.side_units:
                 self.end_turn_pending = True
         # Extra turns (#224): a gone unit's queued extra turns go with it,
@@ -29835,7 +31583,7 @@ class Match:
                 if e is None or not self._skipping_statuses(e):
                     at = i + 1
                     break
-        upcoming[at:at] = [(-1, eid) for eid in self.extra_turns]
+        upcoming[at:at] = [(-1, eid) for eid in self._forecast_queue()]
         want = n
         if want is None:
             # To the end of the next round (round 1 before the first turn).
@@ -29865,20 +31613,58 @@ class Match:
         self._mark_forecast_skips(out)
         return out, notes
 
+    def _forecast_queue(self) -> List[str]:
+        """The queued extra turns as they would start now
+        (_start_extra_turn): a group's living units split by team, a unit
+        or side with nobody left to take the turn left out."""
+        out: List[str] = []
+        for x in self.extra_turns:
+            if x.startswith("team:"):
+                if self._team_turns() and self.side_members("t:" + x[5:]):
+                    out.append(x)
+                continue
+            if not x.startswith((GROUP_TURN_PREFIX, GROUP_NAME_PREFIX)):
+                e = self.entities.get(x)
+                if e is not None and e.is_alive:
+                    out.append(x)
+                continue
+            units = [u for u in self.extra_turn_units(x)
+                     if u in self.entities and self.entities[u].is_alive]
+            if x.startswith(GROUP_NAME_PREFIX):
+                units = [u for u in units if not self.extra_turn_problem(u)]
+            out.extend(self._group_pieces(units, single_plain=False))
+        return out
+
     def _mark_forecast_skips(self, out: List[Dict[str, Any]]) -> None:
+        """Mark the forecast turns skips_turn statuses take
+        (turn_forecast_skips): a unit's, or a side's or group's when they
+        hold every unit that would take it."""
         mode = self.rules.get("turn_forecast_skips", "next")
         if mode == "none":
             return
         seen: set = set()
         extra_skips = bool(self.rules.get("extra_turn_skippable", True))
         for ent in out:
-            if ent["now"] or (ent.get("extra") and not extra_skips):
+            if ent["now"] or ent.get("resume") \
+                    or (ent.get("extra") and not extra_skips):
                 continue
-            e = self.entities.get(ent["eid"])
-            if e is None or (mode == "next" and ent["eid"] in seen):
+            eid = str(ent["eid"])
+            if ent.get("side_turn"):
+                units = self.side_members(ent["side"])
+                if ent["round"] == self.round_number and not ent.get("extra"):
+                    units = self._side_units_for(ent["side"])
+                who = "side:" + str(ent["side"])
+            else:
+                units = self.extra_turn_units(eid)
+                who = eid
+            if mode == "next" and who in seen:
                 continue
-            seen.add(ent["eid"])
-            ent["skip"] = sorted(self._skipping_statuses(e))
+            seen.add(who)
+            held = [self._skipping_statuses(self.entities[u]) for u in units
+                    if u in self.entities]
+            if held and all(held):
+                ent["skip"] = sorted({n for names in held for n in names})
+                ent["skip_units"] = [u for u in units if u in self.entities]
 
     def _atb_forecast(self, n: int, notes: List[str]
                       ) -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -29934,7 +31720,7 @@ class Match:
         at = 0 if self.round_started else min(1, len(picks))
         picks[at:at] = [{"eid": eid, "round": None, "now": False,
                          "skip": [], "extra": True}
-                        for eid in self.extra_turns]
+                        for eid in self._forecast_queue()]
         out.extend(picks[:n])
         self._mark_forecast_skips(out)
         return out, notes
@@ -29981,12 +31767,14 @@ class Match:
                 return j
         return None
 
-    def _mark_turn_order_dirty(self, reason: str) -> None:
+    def _mark_turn_order_dirty(self, reason: str,
+                               eid: Optional[str] = None) -> None:
         """Called when a value change (turnorder_var, team_var, the
         tiebreak var, a turnorder_* rule) wants a re-sort. Under 'live'
         this re-sorts inline. Under 'deferred' mid-round it sets the dirty
         flag and queues a warning on _var_event_warnings so the GM sees
-        WHICH change is being held until round end.
+        WHICH change is being held until round end, tagged as a line about
+        unit `eid` (a view that can't see the unit drops it).
 
         Membership changes (spawn / remove / death / revive) call
         _rebuild_turn_order directly; under 'deferred' that places only
@@ -30007,8 +31795,9 @@ class Match:
             # mid-round may already have marked the order for the round
             # end, so "first change this round" can't pick the wording.
             self._var_event_warnings.append(
-                f"⏳ turn order change deferred ({reason}). "
-                f"New order takes effect at round end.")
+                (self.unit_tag(eid) if eid else "")
+                + f"⏳ turn order change deferred ({reason}). "
+                  f"New order takes effect at round end.")
             self._turn_order_dirty = True
             return
         # 'live': re-sort now (the turn advance passes over units that
@@ -30122,12 +31911,13 @@ class Match:
             return self.side_key[2:]
         return None
 
-    def _side_order(self) -> List[str]:
+    def _side_order(self, ids: Optional[List[str]] = None) -> List[str]:
         """The sides in the order of the turn order (sorted per the
-        turnorder_* rules and team_turn_order), each once."""
+        turnorder_* rules and team_turn_order), each once; `ids` reads
+        them off another order (a later round's, for the forecast)."""
         out: List[str] = []
         seen: Set[str] = set()
-        for u in self.turn_order:
+        for u in self.turn_order if ids is None else ids:
             k = self.side_of(u)
             if k is not None and k not in seen:
                 seen.add(k)
@@ -30164,18 +31954,30 @@ class Match:
             return []
         return [self.turn_order[self.active_index]]
 
-    def _next_side_key(self) -> Optional[str]:
-        """The next side to take its turn this round: the first side of the
-        order (under 'deferred' the order frozen at the round's start, then
-        sides new since) that hasn't had its turn and has a unit to take
-        it; None when every side has."""
+    def _round_sides_ahead(self) -> List[str]:
+        """The sides in the order this round goes on in: the side order;
+        under 'deferred' the one frozen at the round's start, then sides
+        new since, read from after the side that had its turn last, so a
+        side `!turn set` jumped over acts after the sides ahead, as a unit
+        does in unit mode."""
         order = self._side_order()
-        if self._turn_policy() == "deferred" and self.round_side_order:
-            now = set(order)
-            order = ([k for k in self.round_side_order if k in now]
-                     + [k for k in order if k not in self.round_side_order])
+        if self._turn_policy() != "deferred" or not self.round_side_order:
+            return order
+        now = set(order)
+        order = ([k for k in self.round_side_order if k in now]
+                 + [k for k in order if k not in self.round_side_order])
+        last = self.round_sides[-1] if self.round_sides else None
+        if last in order:
+            at = order.index(last) + 1
+            order = order[at:] + order[:at]
+        return order
+
+    def _next_side_key(self) -> Optional[str]:
+        """The next side to take its turn this round: the first side of
+        _round_sides_ahead that hasn't had its turn and has a unit to take
+        it; None when every side has."""
         done = set(self.round_sides)
-        for k in order:
+        for k in self._round_sides_ahead():
             if k not in done and self._side_units_for(k):
                 return k
         return None
@@ -30233,8 +32035,10 @@ class Match:
             # An extra side turn (#224 for sides): not the side's turn of
             # the round, and the extra-turn rules decide what fires.
             self.extra_side = key
-        elif key not in self.round_sides:
-            self.round_sides.append(key)
+        else:
+            # In the order they took their turns (_round_sides_ahead).
+            self.round_sides = [k for k in self.round_sides
+                                if k != key] + [key]
         self.side_units = list(units)
         self.side_done = []
         self.side_skipped = [
@@ -30257,7 +32061,8 @@ class Match:
             if e is None:
                 continue
             matched = ", ".join(sorted(self._skipping_statuses(e)))
-            log.append(self.unit_line(u, f"⏭️ `{u}`'s turn skipped ({matched})."))
+            note = self.skip_note(u)
+            log.append(self.unit_line(u, f"⏭️ `{u}`'s turn skipped{note}."))
             log.extend(self.fire_hook("on_turn_skipped", target_ids=[u],
                                       extras={"skip_status": matched}))
         acting = [u for u in acting if u in self.entities]
@@ -30464,8 +32269,11 @@ class Match:
         passed = 0
         # X38: as unit mode does, a whole round of sides passing with no
         # status changing ends the walk (a permanent stun would only
-        # repeat it skip_all_round_limit times).
-        sides = len(self._side_order()) or 1
+        # repeat it skip_all_round_limit times). Every side has to have
+        # passed: one met twice, at a round's end and the next one's start,
+        # says nothing of the others.
+        met: Set[str] = set()
+        waited = False
         before = json_text({k: e.status for k, e in self.entities.items()})
         if self.round_closing:
             # L122: the extra turns granted at the round's end have run.
@@ -30490,6 +32298,7 @@ class Match:
             if self._start_side(key, log):
                 return
             passed += 1
+            met.add(key)
             bound = (len(self._side_order()) or 1) * (skip_limit + 1)
             if passed >= bound:
                 self._pull_surfaced(log)
@@ -30497,10 +32306,18 @@ class Match:
                            "with this side without anyone acting "
                            f"(skip_all_round_limit is {skip_limit}).")
                 return
-            if passed % sides == 0:
+            if met.issuperset(self._side_order()):
+                met.clear()
                 now = json_text({k: e.status
                                  for k, e in self.entities.items()})
-                if now == before:
+                # This side's turn_end ticks haven't run yet: a stun they
+                # count down gives the sides one more round to show it.
+                ticks = not waited and any(
+                    self._has_turn_tick(self.entities[u], n)
+                    for u in self.side_units if u in self.entities
+                    for n in self.entities[u].status)
+                waited = now == before
+                if now == before and not ticks:
                     self._pull_surfaced(log)
                     log.append("⏭️ every side is skippable; the turn stays "
                                "with this side without anyone acting (no "
@@ -30510,6 +32327,12 @@ class Match:
             self._pull_surfaced(log)
             log.append(f"⏭️ `{self.side_label(key)}`'s turn passes: none "
                        f"of its units can act.")
+            for u in self.side_skipped:
+                # A turn a skips_turn status passed over counts as begun, as
+                # in unit mode (a side that keeps the turn is counted by
+                # _note_actor).
+                if u in self.entities:
+                    self._count_own_turn(u, False)
             self._end_side(log)
 
     def _open_first_side_round(self, log: List[str]) -> None:
@@ -30594,7 +32417,7 @@ class Match:
                         "eid": self.side_label(self.side_key), "round": rnd,
                         "now": True, "skip": [], "side_turn": True,
                         "extra": bool(self.extra_side)})
-        for x in self.extra_turns:
+        for x in self._forecast_queue():
             if str(x).startswith("team:"):
                 # L102: a queued team grant is a side's extra turn.
                 key = "t:" + str(x)[5:]
@@ -30607,19 +32430,14 @@ class Match:
                         "eid": x, "round": rnd,
                         "now": False, "skip": [], "extra": True})
         waiting = str((self.suspended_side or {}).get("key") or "")
-        if waiting and self.round_started:
-            # L102: the side the extra turns interrupted resumes after them.
+        if waiting and self.round_started and self.side_members(waiting):
+            # L102: the side the extra turns interrupted resumes after them
+            # (one its units all left since ends as it resumes).
             out.append({"side": waiting, "eid": self.side_label(waiting),
                         "round": rnd, "now": False, "skip": [],
                         "side_turn": True, "resume": True})
         order = self._side_order()
-        if self._turn_policy() == "deferred" and self.round_side_order \
-                and self.round_started:
-            now = set(order)
-            first = ([k for k in self.round_side_order if k in now]
-                     + [k for k in order if k not in self.round_side_order])
-        else:
-            first = order
+        first = self._round_sides_ahead() if self.round_started else order
         done = set(self.round_sides) if self.round_started else set()
         # The side under way is still to act this round during its extra
         # side turn (L102), unless it had its regular turn already.
@@ -30642,11 +32460,13 @@ class Match:
                     keep.append(ent)
                     if not ent["now"]:
                         want -= 1
+            self._mark_forecast_skips(keep)
             return keep, notes
         while True:
             for rr, keys in rounds:
                 for k in keys:
                     if count >= want:
+                        self._mark_forecast_skips(out)
                         return out, notes
                     out.append({"side": k, "eid": self.side_label(k),
                                 "round": rr, "now": False, "skip": [],
@@ -30654,7 +32474,11 @@ class Match:
                     count += 1
             r += 1
             if (n is None and r > end_round) or not order:
+                self._mark_forecast_skips(out)
                 return out, notes
+            if self._turn_order_dirty and r == rnd + 1 \
+                    or self._reshuffles_each_round():
+                order = self._side_order(self._sorted_turn_ids(r))
             rounds = [(r, list(order))]
 
     def side_why(self, eid: str, shows: Any = None) -> List[str]:
@@ -30873,8 +32697,9 @@ class Match:
             if u not in self.side_skipped:
                 self.side_skipped.append(u)
             matched = ", ".join(sorted(self._skipping_statuses(e)))
+            note = self.skip_note(u)
             self.surface_log([self.unit_line(
-                u, f"⏭️ `{u}`'s turn skipped ({matched}).")])
+                u, f"⏭️ `{u}`'s turn skipped{note}.")])
             self.surface_log(self.fire_hook(
                 "on_turn_skipped", target_ids=[u],
                 extras={"skip_status": matched}))
@@ -30956,7 +32781,8 @@ class Match:
                 frontier.extend(c.id for c in self.entity_parts(pid))
         return extra
 
-    def next_turn(self) -> Tuple[Optional[str], List[str]]:
+    def next_turn(self, first: Optional[str] = None
+                  ) -> Tuple[Optional[str], List[str]]:
         """
         Advance the turn. Returns (new_active_entity_id, log_lines) where
         log_lines contains human-readable messages for any passives that
@@ -30966,6 +32792,8 @@ class Match:
         advance, but instead fires `on_round_start` then `on_turn_start` for
         the entity already at active_index, marking the match as started.
         Subsequent calls run the normal end → advance → start cycle.
+        `first` (`!turn set` before the first turn) names the unit that
+        first turn is for, whatever the round's start re-sorted.
         """
         if not self.turn_order and self.extra_turn is None \
                 and not (self.extra_turns and self.round_started):
@@ -31014,7 +32842,12 @@ class Match:
             if not self.turn_order:
                 self._begin_turn()
                 return (None, log)
-            cur = self._start_current_turn(log)
+            if first in self.turn_order and first in self.entities:
+                self.active_index = self.turn_order.index(first)
+                self.turn_vacated = None
+            else:
+                first = None
+            cur = self._start_current_turn(log, given=first)
             self._begin_turn()
             return (cur, log)
 
@@ -31365,8 +33198,9 @@ class Match:
                         else [])
             if skipping:
                 matched = ", ".join(sorted(skipping))
+                note = self.skip_note(eid)
                 log.append(self.unit_line(
-                    eid, f"⏭️ `{eid}`'s extra turn skipped ({matched})."))
+                    eid, f"⏭️ `{eid}`'s extra turn skipped{note}."))
                 self._count_own_turn(eid, False)
                 stale = [n for n in sorted(skipping)
                          if self._has_turn_tick(e, n)
@@ -31413,7 +33247,7 @@ class Match:
         if not atb and not self.round_started:
             self.active_index = self.turn_order.index(eid)
             self.turn_vacated = None
-            return self.next_turn()[1]
+            return self.next_turn(first=eid)[1]
         log: List[str] = []
         vacated, self.turn_vacated = self.turn_vacated, None
         if self.extra_turn is not None:
@@ -31530,9 +33364,11 @@ class Match:
                 log.extend(e.write_var(var, type(val)()))
         return log
 
-    def _start_current_turn(self, log: List[str]) -> Optional[str]:
+    def _start_current_turn(self, log: List[str],
+                            given: Optional[str] = None) -> Optional[str]:
         """Start the turn of the unit at active_index: skip past skippable
-        units, then fire the turn-start surface (on_turn_start passives,
+        units (`given`: that unit, which the GM gave the turn, isn't
+        skipped), then fire the turn-start surface (on_turn_start passives,
         turn_start status ticks, tile/zone time-hooks, turn schedules).
 
         A unit that DIES to its own turn-start effects (a lethal DoT tick, an
@@ -31570,7 +33406,8 @@ class Match:
             # Skip over any entity carrying a skip-status flag. Its internal
             # round-wrap hooks can empty the order; re-check before indexing.
             before = json_text({k: e.status for k, e in self.entities.items()})
-            eligible = self._skip_to_eligible(log)
+            eligible = given is not None or self._skip_to_eligible(log)
+            given = None
             if not self.turn_order:
                 return None
             cur = self.turn_order[self.active_index]
@@ -31857,21 +33694,21 @@ class Match:
         thr = self._atb_threshold_value()
         src = str(self.rules.get("atb_reset_formula", "")).strip()
 
-        def _builtin():
+        def _builtin() -> List[str]:
             cur = self._atb_charge(e)
-            e.write_var(cvar, self._atb_clean_num(cur - thr))
+            return e.write_var(cvar, self._atb_clean_num(cur - thr))
 
         if not src:
-            _builtin()
-            return []
+            return _builtin()
         from formula import FormulaEngine, EvalCtx, FormulaError
         try:
             FormulaEngine(self).eval_program(
                 src, EvalCtx(this=e.id, target=e.id))
         except FormulaError as ex:
-            _builtin()
+            if self.entities.get(e.id) is not e:
+                return []        # what it wrote removed the unit
             return [f"⚠️ atb_reset_formula failed for `{e.id}` ({ex}); "
-                    f"subtracted threshold instead."]
+                    f"subtracted threshold instead."] + _builtin()
         return []
 
     def _atb_select(self, log: List[str]) -> Optional[str]:
@@ -31884,51 +33721,71 @@ class Match:
         ATB); skip handling lives in _atb_next_turn."""
         cvar = str(self.rules.get("atb_charge_var", "atb_charge"))
         thr = self._atb_threshold_value()
-        entries = []  # (time_to_fill, eid, rate)
-        for eid in list(self.turn_order):
-            e = self.entities.get(eid)
-            if e is None or not e.is_alive:
-                continue
-            rate = self._atb_charge_rate(e)
-            if rate <= 0:
-                continue
-            cur = self._atb_charge(e, log)
-            entries.append((max(0.0, (thr - cur) / rate), eid, rate))
-        if not entries:
-            log.append("⚠️ ATB: no entity has a positive charge rate — "
-                       "no one can act.")
-            return None
-        # Soonest fills; ties broken by higher rate, then id (stable).
-        entries.sort(key=lambda t: (t[0], -t[2], t[1]))
-        min_time = entries[0][0]
-        if min_time > 0:
-            for (_t, eid, rate) in entries:
-                e = self.entities[eid]
-                e.write_var(cvar, self._atb_clean_num(
-                    self._atb_charge(e) + rate * min_time))
-        actor = entries[0][1]
-        try:
-            self.active_index = self.turn_order.index(actor)
-        except ValueError:
-            self.active_index = 0
-        # Taking (or skipping) a turn spends the bar.
-        log.extend(self._atb_reset_actor(self.entities[actor]))
-        return actor
+        while True:
+            entries = []  # (time_to_fill, eid, rate)
+            for eid in list(self.turn_order):
+                e = self.entities.get(eid)
+                if e is None or not e.is_alive:
+                    continue
+                rate = self._atb_charge_rate(e)
+                if rate <= 0:
+                    continue
+                cur = self._atb_charge(e, log)
+                entries.append((max(0.0, (thr - cur) / rate), eid, rate))
+            if not entries:
+                log.append("⚠️ ATB: no entity has a positive charge rate — "
+                           "no one can act.")
+                return None
+            # Soonest fills; ties broken by higher rate, then id (stable).
+            entries.sort(key=lambda t: (t[0], -t[2], t[1]))
+            min_time = entries[0][0]
+            if min_time > 0:
+                for (_t, eid, rate) in entries:
+                    # A var hook on an earlier bar may have removed this one.
+                    e = self.entities.get(eid)
+                    if e is not None:
+                        log.extend(e.write_var(cvar, self._atb_clean_num(
+                            self._atb_charge(e) + rate * min_time)))
+            actor = entries[0][1]
+            if not self._can_act_now(actor):
+                continue        # the next unit, from the bars as they stand
+            try:
+                self.active_index = self.turn_order.index(actor)
+            except ValueError:
+                self.active_index = 0
+            # Taking (or skipping) a turn spends the bar.
+            log.extend(self._atb_reset_actor(self.entities[actor]))
+            if self._can_act_now(actor):
+                return actor
+
+    def _can_act_now(self, eid: str) -> bool:
+        """Whether the unit just picked to act is still in the match, alive
+        (a hook on its charge bar may have ended it)."""
+        e = self.entities.get(eid)
+        return e is not None and e.is_alive
 
     def _atb_turn_phase(self, eid: str, when: str, act: bool) -> List[str]:
         """Fire one turn-phase surface for the ATB actor (active_index must
         already point at it). Status ticks fire ALWAYS — even on a skipped
         turn — so DoTs/stuns can decay (there are no round ticks under ATB).
         The action surface (tile/zone time-hooks, on_turn_* passives,
-        schedule_on) fires only when `act` (the entity isn't skipped)."""
-        log = list(self.fire_status_tick(when))
+        schedule_on) fires only when `act` (the entity isn't skipped). The
+        steps run in the order `!turn next` runs them: at a turn's start
+        the passives come first, at its end last."""
+        hook = "on_" + when
+        log: List[str] = []
+        parts = self._attached_tick_parts([eid])
+        if act and when == "turn_start":
+            log.extend(self.fire_hook(hook, target_ids=[eid],
+                                      own_only_targets=parts))
+        log.extend(self.fire_status_tick(when))
         if act:
-            hook = "on_" + when
             log.extend(self.fire_tile_time_hooks(hook))
             log.extend(self.fire_zone_time_hooks(hook))
-            log.extend(self.fire_hook(
-                hook, target_ids=[eid],
-                own_only_targets=self._attached_tick_parts([eid])))
+            if when == "turn_end":
+                log.extend(self.fire_hook(
+                    hook, target_ids=[eid],
+                    own_only_targets=self._attached_tick_parts([eid])))
             if when == "turn_start":
                 log.extend(self.fire_scheduled_turn(eid))
                 for pid in self._attached_tick_parts([eid]):
@@ -32057,8 +33914,9 @@ class Match:
             self._atb_last_skipped = bool(skipping)
             if skipping:
                 matched = ", ".join(sorted(skipping))
+                note = self.skip_note(new_cur)
                 log.append(self.unit_line(
-                    new_cur, f"⏭️ `{new_cur}`'s turn skipped ({matched})."))
+                    new_cur, f"⏭️ `{new_cur}`'s turn skipped{note}."))
                 log.extend(self.fire_hook(
                     "on_turn_skipped", target_ids=[new_cur],
                     extras={"skip_status": matched}))
@@ -32280,7 +34138,8 @@ class Match:
         return self._ROUND_FMT_RE.sub(sub, fmt)
 
     def turn_why(self, eid: str, shows: Any = None,
-                 read: Any = None) -> List[str]:
+                 read: Any = None,
+                 pov: Optional[str] = None) -> List[str]:
         """#367: why `eid` sits where it does in the turn order, as lines:
         out of the order (and why), its slot, whether it acted this round,
         the initiative and the rules that sort it (direction, team grouping
@@ -32289,7 +34148,8 @@ class Match:
         extra turns and the statuses that skip its turns; under ATB its bar,
         rate and threshold. `shows(unit_id)` says whether the reader may see
         a unit (tied units it can't see are left out); `read(unit, path)`
-        gives a var's value as the reader may read it (privacy)."""
+        gives a var's value as the reader may read it (privacy); `pov` is
+        the reader's team view (the statuses it sees)."""
         e = self.entities.get(eid)
         if e is None:
             raise NotFound(f"Entity '{eid}' not found.")
@@ -32392,12 +34252,39 @@ class Match:
         if queued:
             out.append(f"{queued} extra turn(s) queued for it (they run "
                        f"after the turn under way ends).")
-        skips = self._skipping_statuses(e)
+        skips = self.skips_seen(e, pov)
         if skips:
             out.append("Its turns are skipped while it holds: "
                        + ", ".join(f"`{n}`" for n in skips)
                        + " (skips_turn).")
         return out
+
+    def skips_seen(self, e: "Entity", pov: Optional[str]) -> List[str]:
+        """The statuses skipping `e`'s turns that the view of team `pov`
+        sees (None = all of them)."""
+        return sorted(n for n in self._skipping_statuses(e)
+                      if self.status_visible_to(n, e.status.get(n), pov,
+                                                eid=e.id))
+
+    def skip_note(self, eid: str) -> str:
+        """` (stun)` for the line saying a unit's turn was skipped: each
+        view reads the statuses it can see, none = no note."""
+        e = self.entities.get(eid)
+        if e is None:
+            return ""
+
+        def text(names: List[str]) -> str:
+            return f" ({', '.join(names)})" if names else ""
+        full = sorted(self._skipping_statuses(e))
+        by: Dict[Tuple[str, ...], List[str]] = {}
+        for t in self._line_teams():
+            by.setdefault(tuple(self.skips_seen(e, t)), []).append(t)
+        if all(list(k) == full for k in by):
+            return text(full)
+        return (view_piece(self.id, by.pop(tuple(full), []), text(full))
+                + "".join(view_piece(self.id, teams, text(list(names)),
+                                     only=True)
+                          for names, teams in sorted(by.items()) if names))
 
     def _skipping_statuses(self, e: "Entity") -> List[str]:
         """Names of `e`'s statuses whose data dict carries
@@ -32459,12 +34346,13 @@ class Match:
             # were skippable, and the round rested on the stunned unit).
             seen.add(cur)
             matched = ", ".join(sorted(skipping))
+            note = self.skip_note(cur)
             # A skipped turn is this round's turn.
             self._mark_acted(cur)
             self._count_own_turn(cur, False)
             log.extend(self._reset_turn_scratch(cur))
             log.append(self.unit_line(
-                cur, f"⏭️ `{cur}`'s turn skipped ({matched})."))
+                cur, f"⏭️ `{cur}`'s turn skipped{note}."))
             log.extend(self.fire_hook(
                 "on_turn_skipped", target_ids=[cur],
                 extras={"skip_status": matched}))
@@ -32591,6 +34479,22 @@ class Match:
         """_fire_tile_hook, then for a movement hook the unit's own
         on_tile_entered / on_tile_exited / on_tile_stopped passives (#386),
         per cell, whether or not the tile holds a hook."""
+        if when == "on_exit" and entity_id:
+            mp = self._map_for(mp, self.entities.get(entity_id))
+            key = (self.id, entity_id, ("tile", mp.name, x, y))
+            if key in EXITS_UNDER_WAY.get():
+                return []
+            tok = EXITS_UNDER_WAY.set(EXITS_UNDER_WAY.get() | {key})
+            try:
+                return self._tile_hook_and_side(when, entity_id, x, y, mp,
+                                                extra)
+            finally:
+                EXITS_UNDER_WAY.reset(tok)
+        return self._tile_hook_and_side(when, entity_id, x, y, mp, extra)
+
+    def _tile_hook_and_side(self, when: str, entity_id: Optional[str],
+                            x: int, y: int, mp: Optional["Map"],
+                            extra: Optional[Dict[str, Any]]) -> List[str]:
         log = self._fire_tile_hook(when, entity_id, x, y, mp, extra)
         side = UNIT_TILE_HOOKS.get(when)
         if side and entity_id:
@@ -32722,7 +34626,10 @@ class Match:
         _seen = lambda t: self.tile_visible_to(x, y, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
-            result = engine.eval_program(formula_src, ctx)
+            result = run_in_hook_chain(
+                self, lambda: engine.eval_program(formula_src, ctx))
+            if result is HOOK_SPENT:
+                return []
         except FormulaError as ex:
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
@@ -32777,10 +34684,10 @@ class Match:
     # ---- zone hooks --------------------------------------------------
     # Zones carry two movement-hook families plus the time hooks (see
     # ZONE_HOOK_NAMES). fire_zone_hook fires ONE named zone's hook of a
-    # given `when`; fire_zone_exit_hooks / fire_zone_enter_hooks do the
-    # boundary-vs-per-cell dispatch around a single step (called pre- and
-    # post-move respectively at every movement site, paralleling the tile
-    # on_exit / on_enter+on_stop calls); fire_zone_time_hooks fires the
+    # given `when`; fire_footprint_zone_exit / _enter / _stop do the
+    # boundary-vs-per-cell dispatch around a move (called pre- and
+    # post-move at every movement site, paralleling the tile on_exit /
+    # on_enter + on_stop calls); fire_zone_time_hooks fires the
     # round/turn hooks across all zones.
     def fire_zone_hook(self, when: str, name: str,
                        entity_id: Optional[str], x: int, y: int,
@@ -32790,6 +34697,26 @@ class Match:
         crossing) the unit's own on_zone_entered / on_zone_exited /
         on_zone_stopped passives (#386), whether or not the zone holds a
         hook."""
+        if when in ("on_exit", "on_cell_exit") and entity_id:
+            mp = self._map_for(mp, self.entities.get(entity_id))
+            key = (self.id, entity_id,
+                   ("zone", mp.name, name) if when == "on_exit"
+                   else ("zone", mp.name, name, x, y))
+            if key in EXITS_UNDER_WAY.get():
+                return []
+            tok = EXITS_UNDER_WAY.set(EXITS_UNDER_WAY.get() | {key})
+            try:
+                return self._zone_hook_and_side(when, name, entity_id, x, y,
+                                                mp, extra)
+            finally:
+                EXITS_UNDER_WAY.reset(tok)
+        return self._zone_hook_and_side(when, name, entity_id, x, y, mp,
+                                        extra)
+
+    def _zone_hook_and_side(self, when: str, name: str,
+                            entity_id: Optional[str], x: int, y: int,
+                            mp: Optional["Map"],
+                            extra: Optional[Dict[str, Any]]) -> List[str]:
         log = self._fire_zone_hook(when, name, entity_id, x, y, mp, extra)
         side = UNIT_ZONE_HOOKS.get(when)
         if side and entity_id:
@@ -32848,7 +34775,10 @@ class Match:
         _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
-            result = engine.eval_program(formula_src, ctx)
+            result = run_in_hook_chain(
+                self, lambda: engine.eval_program(formula_src, ctx))
+            if result is HOOK_SPENT:
+                return []
         except FormulaError as ex:
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
@@ -32861,67 +34791,6 @@ class Match:
                 f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
         return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
             f"⚙️ zone `{name}` hook `{when}` fired{tag}", result))
-
-    def fire_zone_exit_hooks(self, entity_id: Optional[str],
-                             fx: int, fy: int, tx: int, ty: int,
-                             mp: Optional["Map"] = None) -> List[str]:
-        """PRE-move zone firing for a step (fx,fy) -> (tx,ty). Fires the
-        per-cell on_cell_exit for every zone containing the FROM cell, and
-        the boundary on_exit for every zone the entity is LEAVING (FROM
-        cell in the zone, TO cell not). Moving within a zone fires only
-        on_cell_exit, not on_exit. Zone-name sets are snapshotted before
-        firing so a hook that reshapes zones can't disturb the iteration."""
-        mp = self._map_for(mp, self.entities.get(entity_id) if entity_id else None)
-        from_zones = mp.zones_at(fx, fy)
-        if not from_zones:
-            return []
-        to_zones = mp.zones_at(tx, ty)
-        log: List[str] = []
-        for name in sorted(from_zones):
-            # Boundary exit first (you cross the edge), then per-cell.
-            if name not in to_zones:
-                log.extend(self.fire_zone_hook("on_exit", name, entity_id, fx, fy, mp))
-            log.extend(self.fire_zone_hook("on_cell_exit", name, entity_id, fx, fy, mp))
-        return log
-
-    def fire_zone_enter_hooks(self, entity_id: Optional[str],
-                              fx: int, fy: int, tx: int, ty: int,
-                              is_final: bool,
-                              mp: Optional["Map"] = None) -> List[str]:
-        """POST-move zone firing for a step (fx,fy) -> (tx,ty). Fires the
-        boundary on_enter for every zone the entity is ENTERING (TO cell
-        in the zone, FROM cell not) and the per-cell on_cell_enter for
-        every zone containing the TO cell. When is_final (the step that
-        ends the whole move), also fires the boundary on_stop and per-cell
-        on_cell_stop for every zone containing the final cell."""
-        mp = self._map_for(mp, self.entities.get(entity_id) if entity_id else None)
-        to_zones = mp.zones_at(tx, ty)
-        if not to_zones:
-            return []
-        from_zones = mp.zones_at(fx, fy)
-        log: List[str] = []
-        for name in sorted(to_zones):
-            if name not in from_zones:
-                log.extend(self.fire_zone_hook("on_enter", name, entity_id, tx, ty, mp))
-            log.extend(self.fire_zone_hook("on_cell_enter", name, entity_id, tx, ty, mp))
-        if is_final:
-            log.extend(self.fire_zone_stop_hooks(entity_id, tx, ty, mp))
-        return log
-
-    def fire_zone_stop_hooks(self, entity_id: Optional[str],
-                             x: int, y: int,
-                             mp: Optional["Map"] = None) -> List[str]:
-        """Fire boundary on_stop + per-cell on_cell_stop for every zone
-        containing (x,y). Split out from fire_zone_enter_hooks so a
-        stepwise mover can fire the stop ONCE at its final cell (after the
-        per-step enter loop), mirroring how tile on_stop fires once after
-        the move_dirs loop."""
-        mp = self._map_for(mp, self.entities.get(entity_id) if entity_id else None)
-        log: List[str] = []
-        for name in sorted(mp.zones_at(x, y)):
-            log.extend(self.fire_zone_hook("on_stop", name, entity_id, x, y, mp))
-            log.extend(self.fire_zone_hook("on_cell_stop", name, entity_id, x, y, mp))
-        return log
 
     # ---- footprint-aware movement hook firing ------------------------
     # A large entity fires tile/zone movement hooks per CELL it covers:
@@ -32945,15 +34814,31 @@ class Match:
     def _hook_map(self, mp: Optional["Map"], eid: Optional[str]) -> "Map":
         return self._map_for(mp, self.entities.get(eid) if eid else None)
 
+    def _mover_stays(self, eid: Optional[str]) -> Callable[[], bool]:
+        """A test for a footprint's hooks: True while unit `eid` is where it
+        was when they began. Once a cell's hook removed it, moved it or
+        seated it, the cells left fire nothing for it (a body entering two
+        portal cells went through both). Always True without a unit."""
+        if not eid:
+            return lambda: True
+        e = self.entities.get(eid)
+        if e is None:
+            return lambda: False
+        mark = self.move_mark(e)
+        return lambda: not self.move_settled(e, mark)
+
     @_bounded_move_hooks
     def fire_footprint_tile_exit(self, eid: Optional[str],
                                  old_cells, new_cells,
                                  mp: Optional["Map"] = None) -> List[str]:
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         nc = set(new_cells)
         log: List[str] = []
         for (cx, cy) in old_cells:
-            if (cx, cy) not in nc:
+            if (cx, cy) not in nc and stays():
                 log.extend(self.fire_tile_hook("on_exit", eid, cx, cy, mp))
         return log
 
@@ -32961,21 +34846,28 @@ class Match:
     def fire_footprint_tile_enter(self, eid: Optional[str],
                                   old_cells, new_cells,
                                   mp: Optional["Map"] = None) -> List[str]:
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         oc = set(old_cells)
         log: List[str] = []
         for (cx, cy) in new_cells:
-            if (cx, cy) not in oc:
+            if (cx, cy) not in oc and stays():
                 log.extend(self.fire_tile_hook("on_enter", eid, cx, cy, mp))
         return log
 
     @_bounded_move_hooks
     def fire_footprint_tile_stop(self, eid: Optional[str], cells,
                                  mp: Optional["Map"] = None) -> List[str]:
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         log: List[str] = []
         for (cx, cy) in cells:
-            log.extend(self.fire_tile_hook("on_stop", eid, cx, cy, mp))
+            if stays():
+                log.extend(self.fire_tile_hook("on_stop", eid, cx, cy, mp))
         return log
 
     @_bounded_move_hooks
@@ -32985,6 +34877,9 @@ class Match:
         """PRE-move: per-cell on_cell_exit for every vacated cell in a
         zone, plus boundary on_exit ONCE for each zone the whole footprint
         is leaving (was overlapped, now disjoint)."""
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         nc = set(new_cells)
         leaving = self._zones_over(old_cells, mp) - self._zones_over(new_cells, mp)
@@ -32993,10 +34888,11 @@ class Match:
             if (cx, cy) in nc:
                 continue
             for name in sorted(set(mp.zones_at(cx, cy))):
-                if name in leaving:
+                if name in leaving and stays():
                     log.extend(self.fire_zone_hook("on_exit", name, eid, cx, cy, mp))
                     leaving.discard(name)
-                log.extend(self.fire_zone_hook("on_cell_exit", name, eid, cx, cy, mp))
+                if stays():
+                    log.extend(self.fire_zone_hook("on_cell_exit", name, eid, cx, cy, mp))
         return log
 
     @_bounded_move_hooks
@@ -33007,6 +34903,9 @@ class Match:
         """POST-move: boundary on_enter ONCE for each newly-overlapped
         zone + per-cell on_cell_enter for every newly-covered cell in a
         zone. When is_final, also fire the footprint stop hooks."""
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         oc = set(old_cells)
         entering = self._zones_over(new_cells, mp) - self._zones_over(old_cells, mp)
@@ -33015,11 +34914,12 @@ class Match:
             if (cx, cy) in oc:
                 continue
             for name in sorted(set(mp.zones_at(cx, cy))):
-                if name in entering:
+                if name in entering and stays():
                     log.extend(self.fire_zone_hook("on_enter", name, eid, cx, cy, mp))
                     entering.discard(name)
-                log.extend(self.fire_zone_hook("on_cell_enter", name, eid, cx, cy, mp))
-        if is_final:
+                if stays():
+                    log.extend(self.fire_zone_hook("on_cell_enter", name, eid, cx, cy, mp))
+        if is_final and stays():
             log.extend(self.fire_footprint_zone_stop(eid, new_cells, mp))
         return log
 
@@ -33028,15 +34928,19 @@ class Match:
                                  mp: Optional["Map"] = None) -> List[str]:
         """Boundary on_stop ONCE per zone the footprint ends in, plus
         per-cell on_cell_stop for every final cell in a zone."""
+        stays = self._mover_stays(eid)
+        if not stays():
+            return []
         mp = self._hook_map(mp, eid)
         log: List[str] = []
         stopped: set = set()
         for (cx, cy) in cells:
             for name in sorted(set(mp.zones_at(cx, cy))):
-                if name not in stopped:
+                if name not in stopped and stays():
                     log.extend(self.fire_zone_hook("on_stop", name, eid, cx, cy, mp))
                     stopped.add(name)
-                log.extend(self.fire_zone_hook("on_cell_stop", name, eid, cx, cy, mp))
+                if stays():
+                    log.extend(self.fire_zone_hook("on_cell_stop", name, eid, cx, cy, mp))
         return log
 
     def fire_zone_time_hooks(self, when: str) -> List[str]:
@@ -33347,7 +35251,10 @@ class Match:
         _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
         try:
-            result = engine.eval_program(formula_src, ctx)
+            result = run_in_hook_chain(
+                self, lambda: engine.eval_program(formula_src, ctx))
+            if result is HOOK_SPENT:
+                return []
         except FormulaError as ex:
             return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
                 self, "error",
@@ -33397,6 +35304,61 @@ class Match:
     _STATUS_TOKEN_VARS = ("status_immune", "__status_immune",
                           "__status_redirect")
     _STATUS_KEYED_VARS = ("status_resist",)
+    # Fields of a status (its definition, `data`, a level entry, an
+    # instance) that hold status tokens; status_resist is keyed by them.
+    _STATUS_TOKEN_FIELDS = ("removes", "blocked_by", "suspended_by",
+                            "status_immune")
+
+    @classmethod
+    def _rename_status_def(cls, sdef: Any, old: str, new: str) -> bool:
+        """Rename status `old` in every token field of a status definition:
+        its own, its data's and its level entries'."""
+        if not isinstance(sdef, dict):
+            return False
+        levels = sdef.get("levels")
+        recs = [sdef, sdef.get("data")] + (
+            list(levels.values()) if isinstance(levels, dict) else [])
+        return any([cls._rename_status_fields(r, old, new) for r in recs])
+
+    @staticmethod
+    def _rename_grant(holder: Any, old: str, new: str) -> bool:
+        """Rename status `old` in a zone's or tile's `grants` dict (of a
+        definition, a template or the thing itself)."""
+        g = holder.get(HELD_GRANTS_KEY) if isinstance(holder, dict) else None
+        if not isinstance(g, dict) or old not in g or new in g:
+            return False
+        holder[HELD_GRANTS_KEY] = {(new if k == old else k): v
+                                   for k, v in g.items()}
+        return True
+
+    @staticmethod
+    def _rename_aura_def(rec: Any, old: str, new: str) -> bool:
+        """Rename zone definition `old` in a status record's `aura`."""
+        a = rec.get(STATUS_AURA_FIELD) if isinstance(rec, dict) else None
+        if isinstance(a, dict) and a.get("definition") == old:
+            rec[STATUS_AURA_FIELD] = dict(a, definition=new)
+            return True
+        return False
+
+    @classmethod
+    def _rename_status_fields(cls, rec: Any, old: str, new: str) -> bool:
+        """Rename status `old` in the token fields of one status record,
+        in place; whether anything changed."""
+        if not isinstance(rec, dict):
+            return False
+        hit = False
+        for fld in cls._STATUS_TOKEN_FIELDS:
+            renamed = cls._rename_token(rec.get(fld), old, new)
+            if renamed != rec.get(fld):
+                rec[fld] = renamed
+                hit = True
+        for fld in cls._STATUS_KEYED_VARS:
+            d = rec.get(fld)
+            if isinstance(d, dict) and old in d and new not in d:
+                rec[fld] = {(new if k == old else k): v
+                            for k, v in d.items()}
+                hit = True
+        return hit
 
     @staticmethod
     def _rename_token(raw: Any, old: str, new: str) -> Any:
@@ -33414,9 +35376,12 @@ class Match:
     def rename_status(self, old: str, new: str) -> Dict[str, int]:
         """Rename status definition `old` to `new`, with its live instances
         (units, parts, corpses) and the references that name it: other
-        definitions' removes / blocked_by, and status_immune /
-        status_resist / __status_immune / __status_redirect anywhere in a
-        unit's vars. Formulas naming it as text are left as written (the
+        statuses' removes / blocked_by / suspended_by / status_immune /
+        status_resist (definitions, their data and level entries, live
+        instances), status_immune / status_resist / __status_immune /
+        __status_redirect and item grants anywhere in a unit's vars, zone
+        and tile grants, its aura zones, and the data its passives and
+        watchers keep. Formulas naming it as text are left as written (the
         caller lists them). No status hooks fire: nothing was gained or
         lost. Returns counts by kind."""
         if old not in self.status_definitions:
@@ -33435,19 +35400,30 @@ class Match:
             (new if k == old else k): v
             for k, v in self.status_definitions.items()}
         for sdef in self.status_definitions.values():
-            for fld in ("removes", "blocked_by"):
-                renamed = self._rename_token(sdef.get(fld), old, new)
-                if renamed != sdef.get(fld):
-                    sdef[fld] = renamed
-                    counts["definitions"] += 1
+            counts["definitions"] += self._rename_status_def(sdef, old, new)
 
         def rename_key(d: Dict[str, Any]) -> Dict[str, Any]:
             return {(new if k == old else k): v for k, v in d.items()}
+
+        # The data its passives keep per unit (`status:<name>:<id>`).
+        was, now = f"status:{old}:", f"status:{new}:"
+
+        def rename_passive_data(box: Any) -> bool:
+            keys = ([k for k in box if k.startswith(was)]
+                    if isinstance(box, dict) else [])
+            for k in keys:
+                box[now + k[len(was):]] = box.pop(k)
+            return bool(keys)
 
         for e in self.entities.values():
             if old in e.status:
                 e.status = rename_key(e.status)
                 counts["instances"] += 1
+            if any([self._rename_status_fields(inst, old, new)
+                    for inst in e.status.values()]
+                   + [rename_passive_data(e.passive_data)]):
+                e.mark_changed()
+            self._spatial.notify(e.id)
             for path in self._rename_status_refs(e.vars, old, new, ""):
                 counts["vars"] += 1
                 self.track_template_change(e, path, deleted=False)
@@ -33459,7 +35435,12 @@ class Match:
                     continue
                 st = body.get("status")
                 if isinstance(st, dict) and old in st and new not in st:
-                    body["status"] = rename_key(st)
+                    st = body["status"] = rename_key(st)
+                    hit = True
+                for inst in (st.values() if isinstance(st, dict) else ()):
+                    if self._rename_status_fields(inst, old, new):
+                        hit = True
+                if rename_passive_data(body.get("passive_data")):
                     hit = True
                 if self._rename_status_refs(body.get("vars"), old, new, ""):
                     hit = True
@@ -33470,10 +35451,7 @@ class Match:
         counts["zone grants"] = 0
         for z in ([z for mp in self.maps.values() for z in mp.zones.values()]
                   + list(self.zone_definitions.values())):
-            g = z.get("grants") if isinstance(z, dict) else None
-            if isinstance(g, dict) and old in g and new not in g:
-                z["grants"] = rename_key(g)
-                counts["zone grants"] += 1
+            counts["zone grants"] += self._rename_grant(z, old, new)
         # The tile templates and tiles granting it (#290).
         counts["tile grants"] = 0
         for tpl in self.tile_templates.values():
@@ -33488,11 +35466,39 @@ class Match:
                 if isinstance(g, dict) and old in g and new not in g:
                     mp.tile_set_path(x, y, HELD_GRANTS_KEY, rename_key(g))
                     counts["tile grants"] += 1
+        # Its aura zones (#439) stay its own: under the old name the next
+        # sync deleted each one and made it anew, losing its data and
+        # firing enter hooks.
         for mp in self.maps.values():
+            for z in mp.zones.values():
+                a = z.get(ZONE_STATUS_AURA_KEY) if isinstance(z, dict) \
+                    else None
+                if isinstance(a, dict) and a.get("status") == old:
+                    z[ZONE_STATUS_AURA_KEY] = dict(a, status=new)
             mp.zones.changed = None
+        # Its held watchers' edges ([holder, "status:<name>", watcher]).
+        src, dst = f"status:{old}", f"status:{new}"
+        state: Dict[str, Dict[str, Any]] = {}
+        for key, val in self.watcher_state.items():
+            try:
+                parts = json.loads(key)
+            except ValueError:
+                parts = None
+            if isinstance(parts, list) and len(parts) > 1 \
+                    and parts[1] == src:
+                parts[1] = dst
+                key = json.dumps(parts)
+            state[key] = val
+        self.watcher_state = state
+        # Its actions' entries in the use log (`status:<name>.actions.x`).
+        self.action_log = [
+            (dict(r, path=dst + r["path"][len(src):])
+             if str(r.get("path", "")).startswith(src + ".") else r)
+            for r in self.action_log]
         return counts
 
-    def _rename_status_refs(self, node: Any, old: str, new: str,
+    @classmethod
+    def _rename_status_refs(cls, node: Any, old: str, new: str,
                             prefix: str) -> List[str]:
         """Rename status `old` in the status-naming vars under `node` (in
         place); returns the dotted paths changed."""
@@ -33502,19 +35508,53 @@ class Match:
         for key in list(node):
             val = node[key]
             path = f"{prefix}{key}"
-            if key in self._STATUS_TOKEN_VARS:
-                renamed = self._rename_token(val, old, new)
+            if key in cls._STATUS_TOKEN_VARS:
+                renamed = cls._rename_token(val, old, new)
                 if renamed != val:
                     node[key] = renamed
                     changed.append(path)
-            elif key in self._STATUS_KEYED_VARS and isinstance(val, dict):
+            elif key in cls._STATUS_KEYED_VARS and isinstance(val, dict):
                 if old in val and new not in val:
                     node[key] = {(new if k == old else k): v
                                  for k, v in val.items()}
                     changed.append(path)
+            elif key == HELD_GRANTS_KEY and isinstance(val, dict) \
+                    and old in val and new not in val \
+                    and _grant_shaped(new, val[old]):
+                # An item's grants (W21): the holder loses nothing.
+                node[key] = {(new if k == old else k): v
+                             for k, v in val.items()}
+                changed.append(path)
             elif isinstance(val, dict) and key != TEMPLATE_MARKER:
-                changed += self._rename_status_refs(val, old, new, path + ".")
+                changed += cls._rename_status_refs(val, old, new, path + ".")
         return changed
+
+    @classmethod
+    def _rename_status_default_vars(cls, vals: Dict[str, Any], old: str,
+                                    new: str, moved: Dict[str, str]
+                                    ) -> Optional[Dict[str, Any]]:
+        """A default vars rule ({dotted path -> value}) with status `old`
+        renamed as `_rename_status_refs` renames it in a unit's vars, the
+        name read in the paths too (`gear.ring.grants.burn.level`; `moved`
+        gets each path that changed); None when nothing names it."""
+        out: Dict[str, Any] = {}
+        hit = False
+        for path, val in vals.items():
+            parts = str(path).split(".")
+            node: Any = copy.deepcopy(val)
+            for seg in reversed(parts):
+                node = {seg: node}
+            if cls._rename_status_refs(node, old, new, ""):
+                hit = True
+                keys = []
+                for _ in parts:
+                    (k, node), = node.items()
+                    keys.append(k)
+                if ".".join(keys) != path:
+                    moved[path] = ".".join(keys)
+                path, val = ".".join(keys), node
+            out[path] = val
+        return out if hit else None
 
     def remove_status_def(self, name: str) -> None:
         """Delete a status definition. Existing instances of that name on
@@ -34425,6 +36465,7 @@ class Match:
         e = self.entities[eid]
         inst = e.status[name]
         before = copy.deepcopy(inst)
+        self.tick_own_part(eid, name, delta)
         kind, layers = stored_status_layers(inst)
         left = []
         for lv, du in layers or []:
@@ -34493,15 +36534,25 @@ class Match:
                 raise VTTError(f"a layer's {label} is a whole number from "
                                f"1, not `{v}`.")
         before = copy.deepcopy(inst)
-        if remove:
-            del layers[index]
-        else:
+
+        def edit(lays: List[List[Any]], i: int) -> None:
+            if remove:
+                del lays[i]
+                return
             if level is not None:
-                layers[index][0] = int(level)
+                lays[i][0] = int(level)
             if permanent:
-                layers[index][1] = None
+                lays[i][1] = None
             elif duration is not None:
-                layers[index][1] = int(duration)
+                lays[i][1] = int(duration)
+        # The same layer of the unit's own part beside a grant.
+        own = inst.get(ZONE_OWN_KEY)
+        if isinstance(own, dict):
+            mine = self._own_layers(own)
+            if layers[index] in mine:
+                edit(mine, mine.index(layers[index]))
+                self._write_own_layers(name, inst, mine)
+        edit(layers, index)
         if not layers:
             del e.status[name]
             return self._emit_status_diff(eid, name, before, None,
@@ -34603,6 +36654,7 @@ class Match:
         line about `e`. A missing field is never named (records are built
         a field at a time)."""
         from action import ALLOWED_TARGET_TYPES, REACTS_ON
+        from formula_index import ACTION_FIELD_MODES, stored_problem
         leaves: List[Tuple[List[str], Any]] = []
         keys: List[str] = [k for k in path.split(".") if k.startswith("__")]
         budget = [2000]
@@ -34651,6 +36703,10 @@ class Match:
                     elif field == "reacts_on" and v not in REACTS_ON:
                         prob = (f"reacts_on is {' / '.join(REACTS_ON)}, "
                                 f"not `{v}`")
+                    elif isinstance(v, str) and field in ACTION_FIELD_MODES:
+                        prob = stored_problem(v, *ACTION_FIELD_MODES[field])
+                    elif field == "body" and not isinstance(v, str):
+                        prob = "an action's body is a formula text"
             if prob is None and "modifiers" in segs and field == "op" \
                     and v not in MODIFIER_OPS:
                 prob = (f"`{v}` isn't a modifier op "
@@ -34703,20 +36759,35 @@ class Match:
 
     def arrival_notes(self, e: "Entity") -> List[str]:
         """#371: a ⚠️ naming the `!func`s unit `e`'s formulas call that this
-        match lacks (data_warnings), tagged as a line about it."""
+        match lacks, and one naming its action formulas that can't run
+        (data_warnings), tagged as lines about it."""
         if not self.rules.get("data_warnings", True) or e.id not in \
                 self.entities:
             return []
         from formula import unknown_calls
+        from formula_index import ACTION_FIELD_MODES, stored_problem
         known = frozenset(self.formula_functions)
         missing: Dict[str, str] = {}
+        broken: List[str] = []
         for where, src in self.unit_formula_texts(e):
             for fn in unknown_calls(src, known):
                 missing.setdefault(fn, where)
+            if ".actions." in f".{where}":
+                why = stored_problem(src, *ACTION_FIELD_MODES.get(
+                    where.rsplit(".", 1)[-1], ("exec", True)))
+                if why is not None:
+                    broken.append(f"`{where}`: {why}")
+        out: List[str] = []
+        if broken and warn_once(("broken", self.id, e.id, tuple(broken))):
+            more = len(broken) - 3
+            out.append(self.unit_tag(e.id) + f"⚠️ `{e.id}` holds formulas "
+                       f"that can't run: " + "; ".join(broken[:3])
+                       + (f"; and {more} more" if more > 0 else "")
+                       + " (data_warnings).")
         if not missing or not warn_once(("arrival", self.id, e.id,
                                          tuple(sorted(missing)))):
-            return []
-        return [self.unit_tag(e.id)
+            return out
+        return out + [self.unit_tag(e.id)
                 + f"⚠️ `{e.id}` calls function(s) this match has no `!func` "
                   f"for: " + ", ".join(f"`{fn}` ({w})"
                                        for fn, w in missing.items())
@@ -34814,7 +36885,8 @@ class Match:
                      rounding: Optional[str] = None,
                      source: Optional[str] = None,
                      report_block: bool = True,
-                     stack: Optional[str] = None) -> List[str]:
+                     stack: Optional[str] = None,
+                     refused: Optional[List[str]] = None) -> List[str]:
         """Apply status `name` to entity `eid`, honoring the definition's
         `stack` mode (else the status_default_stack rule) when the status
         is already present. A FIRST application seeds the definition's
@@ -34840,7 +36912,8 @@ class Match:
         An application that doesn't land (immunity, full resistance,
         blocked_by, a tag block, a part's immunity) prints the blocked line
         and fires on_status_blocked (#389) unless `report_block` is False
-        (a zone's grant, tried again at every settle).
+        (a zone's grant, tried again at every settle). `refused` (a list)
+        gets the reason, so a caller can tell it from one that landed.
 
         `stack` (#625) names this application's own stack mode (one of
         STACK_OVERRIDE_MODES) in place of the definition's; on a status
@@ -34850,6 +36923,8 @@ class Match:
 
         def blocked(reason: str, extra: Optional[List[str]] = None
                     ) -> List[str]:
+            if refused is not None:
+                refused.append(reason)
             return (extra or []) + self.status_blocked(
                 eid, name, reason, level, duration, source, report_block)
         e = self.entities.get(eid)
@@ -34868,6 +36943,8 @@ class Match:
         # grant: report_block False).
         if name not in self.status_definitions and self.undefined_status(
                 name, eid, grant=not report_block):
+            if refused is not None:
+                refused.append("undefined")
             return []
         # Body-part status rules: a part can be immune to some statuses
         # (no-op) or redirect them to its parent (per-entity DoT). Raw
@@ -34883,7 +36960,7 @@ class Match:
                                              force=force, seed_data=seed_data,
                                              source=source,
                                              report_block=report_block,
-                                             stack=stack)
+                                             stack=stack, refused=refused)
                 return []
         sdef = self.status_definitions.get(name) or {}
         new_level = None if level is None else int(level)
@@ -34905,6 +36982,8 @@ class Match:
         # duration, per the definition's resist_affects; a result below 1
         # doesn't apply. A forced application skips all of it.
         warns: List[str] = []
+        given_level = new_level
+        lv_folded = False
         if not force:
             if self.status_tag_block(e, name, new_level):
                 return blocked("tag")
@@ -34934,12 +37013,96 @@ class Match:
                 if not fold["applies"]:
                     return blocked("immune" if fold.get("immune")
                                    else "resisted", warns)
+            lv_folded = lv_fold is not None
             if lv_fold is not None and lv_fold["steps"]:
                 new_level = lv_fold["value"]
             if du_fold is not None and du_fold["steps"]:
                 new_duration = du_fold["value"]
         before = copy.deepcopy(e.status.get(name))
-        if name not in e.status:
+        cur = e.status.get(name)
+        # Held by a grant (or lingering after one): the application also
+        # lands on the unit's own part, which stays when the grant goes.
+        beside = (isinstance(cur, dict) and (
+            ZONE_GRANT_KEY in cur or ZONE_LINGERING_KEY in cur)
+            and (stack or self.status_stack_mode(name)) != "none")
+        own = None
+        if beside:
+            own = copy.deepcopy(cur.get(ZONE_OWN_KEY))
+            own_lv = self._own_part_level(
+                e, name, own, new_level, given_level, force, rounding,
+                stack, lv_folded)
+            if own_lv is not False:
+                own_seed = ({k: v for k, v in seed_data.items()
+                             if k not in ZONE_HELD_KEYS}
+                            if isinstance(seed_data, dict) else None)
+                own = self._stack_application(
+                    name, own if isinstance(own, dict) else None, own_lv,
+                    new_duration, own_seed, stack)
+                self._cap_status_dict(name, own)
+        e.status[name] = self._stack_application(
+            name, cur, new_level, new_duration, seed_data, stack)
+        if isinstance(own, dict):
+            e.status[name][ZONE_OWN_KEY] = own
+            e.mark_changed()
+        if source is not None and name in e.status and not (
+                before is not None
+                and (stack or self.status_stack_mode(name)) == "none"):
+            e.status[name][STATUS_SOURCE_KEY] = source
+        # #344: a team status that landed is the newest; `@source` takes
+        # its source's team now.
+        if name in e.status and not (
+                before is not None
+                and (stack or self.status_stack_mode(name)) == "none"):
+            warns = warns + self._stamp_team_status(e, name, source)
+            warns = warns + self._source_rule_note(e, name)
+        if name in e.status:
+            # max_level / max_duration (#116) before the comparison, so a
+            # capped application that changes nothing fires nothing.
+            self._cap_live_status(eid, name, None)
+        after = copy.deepcopy(e.status.get(name))
+        # (What only the unit's own part beside a grant holds is no change
+        # of the status it shows.)
+        shown = lambda d: ({k: v for k, v in d.items() if k != ZONE_OWN_KEY}
+                           if isinstance(d, dict) else d)
+        log = ([] if shown(before) == shown(after)
+               else self._emit_status_diff(eid, name, before, after))
+        # removes: an accepted application clears the statuses this one
+        # cancels (burn removes freeze). Fires even on a no-change refresh
+        # so re-applying still purges the opposite. Tokens are names or
+        # `tag:<x>`; the status itself is never self-removed.
+        # L97 (user call): a status that arrives suppressed (judged at the
+        # end of its status change above) gives nothing, its `removes`
+        # included; a later resume doesn't run it either.
+        arrived_off = name in e.status and status_suppressed(e.status[name])
+        for other in ([] if arrived_off else self._statuses_matching_tokens(
+                e, self._token_list(sdef.get("removes")))):
+            if other == name or other not in e.status:
+                continue
+            ob = copy.deepcopy(e.status[other])
+            del e.status[other]
+            log = log + self._emit_status_diff(eid, other, ob, None,
+                                               removed_by="removes")
+        # A source already lost (a destroyed body part named as source=)
+        # can't be lost again later: a status that ends with its source
+        # ends now (removed_by `source`).
+        if eid in self.entities and name in e.status and \
+                source is not None and self.status_source_lost(
+                    e.status[name]):
+            log = log + self.end_sourced_statuses([(eid, name)])
+        return warns + log
+
+    def _stack_application(self, name: str, inst: Optional[Dict[str, Any]],
+                           new_level: Optional[int],
+                           new_duration: Optional[int],
+                           seed_data: Optional[Dict[str, Any]] = None,
+                           stack: Optional[str] = None) -> Dict[str, Any]:
+        """One application of status `name` (its level and duration after
+        resistance) onto instance `inst` in place, by its stack mode (or
+        this application's own `stack`); None = the first application,
+        which makes the instance from `seed_data`, else the definition's
+        data. Returns the instance. No events."""
+        sdef = self.status_definitions.get(name) or {}
+        if inst is None:
             if isinstance(seed_data, dict):
                 inst = copy.deepcopy(seed_data)
             else:
@@ -34952,15 +37115,15 @@ class Match:
                 inst["duration"] = new_duration
             inst.pop(STATUS_LAYERS_KEY, None)
             inst.pop(STATUS_SUM_LAYERS_KEY, None)
+            if ZONE_GRANT_KEY in inst:
+                inst[ZONE_LEVEL_KEY] = seed_lv      # what the grant brought
             if inst["level"] != seed_lv and \
                     self.status_stack_mode(name) == "layered_sum":
                 # A layer max_level caps stays whole (#625).
                 write_sum_layers(
                     inst, [[seed_lv, inst.get("duration")]],
                     lambda v: self._cap_status_level(sdef, v))
-            e.status[name] = inst
         else:
-            inst = e.status[name]
             # Stored layers follow the definition's mode first (a mode
             # changed since they were written, #625).
             self._cap_status_dict(name, inst)
@@ -35056,48 +37219,26 @@ class Match:
                     front = status_layer_front(layers + [[lv, du]])
                     if front != layers:
                         write_status_layers(inst, front)
-        if source is not None and name in e.status and not (
-                before is not None
-                and (stack or self.status_stack_mode(name)) == "none"):
-            e.status[name][STATUS_SOURCE_KEY] = source
-        # #344: a team status that landed is the newest; `@source` takes
-        # its source's team now.
-        if name in e.status and not (
-                before is not None
-                and (stack or self.status_stack_mode(name)) == "none"):
-            warns = warns + self._stamp_team_status(e, name, source)
-            warns = warns + self._source_rule_note(e, name)
-        if name in e.status:
-            # max_level / max_duration (#116) before the comparison, so a
-            # capped application that changes nothing fires nothing.
-            self._cap_live_status(eid, name, None)
-        after = copy.deepcopy(e.status.get(name))
-        log = ([] if before == after
-               else self._emit_status_diff(eid, name, before, after))
-        # removes: an accepted application clears the statuses this one
-        # cancels (burn removes freeze). Fires even on a no-change refresh
-        # so re-applying still purges the opposite. Tokens are names or
-        # `tag:<x>`; the status itself is never self-removed.
-        # L97 (user call): a status that arrives suppressed (judged at the
-        # end of its status change above) gives nothing, its `removes`
-        # included; a later resume doesn't run it either.
-        arrived_off = name in e.status and status_suppressed(e.status[name])
-        for other in ([] if arrived_off else self._statuses_matching_tokens(
-                e, self._token_list(sdef.get("removes")))):
-            if other == name or other not in e.status:
-                continue
-            ob = copy.deepcopy(e.status[other])
-            del e.status[other]
-            log = log + self._emit_status_diff(eid, other, ob, None,
-                                               removed_by="removes")
-        # A source already lost (a destroyed body part named as source=)
-        # can't be lost again later: a status that ends with its source
-        # ends now (removed_by `source`).
-        if eid in self.entities and name in e.status and \
-                source is not None and self.status_source_lost(
-                    e.status[name]):
-            log = log + self.end_sourced_statuses([(eid, name)])
-        return warns + log
+        return inst
+
+    def _own_part_level(self, e: "Entity", name: str, own: Any,
+                        folded: Optional[int], given: Optional[int],
+                        force: bool, rounding: Optional[str],
+                        stack: Optional[str], was_folded: bool) -> Any:
+        """The level an application brings to a held status's own part:
+        `folded` (after resistance) where the held one was resisted too;
+        else, when the own part starts with it, `given` resisted now (a
+        `refresh` onto the grant sets no level, so nothing was folded).
+        False when it is resisted whole."""
+        if force or was_folded or isinstance(own, dict):
+            return folded
+        if self.resist_affects(name, given or 1) not in ("level", "both"):
+            return folded
+        fold = self.resist_fold(e.id, name, given if given is not None else 1,
+                                rounding=rounding, level=given or 1)
+        if not fold["applies"]:
+            return False
+        return fold["value"] if fold["steps"] else folded
 
     @staticmethod
     def _layer_default_level(sdef: Dict[str, Any]) -> Any:
@@ -35209,6 +37350,11 @@ class Match:
         if from_eid == to_eid or name not in src.status:
             return False, []
         inst = copy.deepcopy(src.status[name])
+        gone = inst
+        # Of a status a zone, tile or item holds, the unit's own part moves
+        # (the grant gives its part again).
+        if ZONE_OWN_KEY in inst:
+            inst = status_without_grant(inst)
         _kind, stored = stored_status_layers(inst)
         if stored is not None:
             # Each layer moves as its own application (#625), oldest first
@@ -35225,7 +37371,7 @@ class Match:
         moves = [[whole(a), whole(b)] for a, b in moves]
         # Leave the source first (it's moving regardless of whether it sticks).
         del src.status[name]
-        log = self._emit_status_diff(from_eid, name, inst, None,
+        log = self._emit_status_diff(from_eid, name, gone, None,
                                      removed_by="transfer")
         # The source's on_status_removed hook could have removed the dest.
         if to_eid not in self.entities:
@@ -35534,6 +37680,7 @@ class Match:
             return []
         if stored_status_layers(inst)[0] is not None:
             return self.tick_status_layers(eid, name, delta)[1]
+        self.tick_own_part(eid, name, delta)
         dur = self.status_field(inst, name, "duration")
         if isinstance(dur, bool) or not isinstance(dur, (int, float)):
             return []
@@ -35610,8 +37757,14 @@ class Match:
         """Whether status `sname` on `e` has a duration (instance, then
         definition and level entries): a defined status without a tick of
         its own runs status_tick_formula only then (Y2)."""
-        dur = self.status_field(e.status.get(sname), sname, "duration")
-        return isinstance(dur, (int, float)) and not isinstance(dur, bool)
+        inst = e.status.get(sname)
+        dur = self.status_field(inst, sname, "duration")
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+            return True
+        # Held by a grant: the unit's own part beside it may count down.
+        own = inst.get(ZONE_OWN_KEY) if isinstance(inst, dict) else None
+        return isinstance(own, dict) and any(
+            du is not None for _lv, du in self._own_layers(own))
 
     def _ticks_on_extra_turn(self, inst: Any, sname: str) -> bool:
         """Whether status `sname` ticks during an extra turn: its
@@ -35728,9 +37881,13 @@ class Match:
     def _emit_status_diff(
         self, entity_id: str, status_name: str,
         before: Any, after: Any, removed_by: Optional[str] = None,
+        written: bool = False,
     ) -> List[str]:
         """Compare a status's data before vs after a mutation and fire
         the right lifecycle event (or none if data is unchanged).
+        `written`: the change is a direct write of the instance
+        (status_set, `!ent status set`), which the unit's own part beside
+        a grant follows (_own_follows_write).
 
         before / after are the data dicts at status[name] (None if the
         status wasn't / isn't present). Used by every mutation site
@@ -35752,6 +37909,10 @@ class Match:
         holder = self.entities.get(entity_id)
         if holder is not None:
             holder.mark_changed()
+            live = holder.status.get(status_name) if written else None
+            if isinstance(live, dict) and ZONE_OWN_KEY in live:
+                self._own_follows_write(status_name, before, live)
+                after = copy.deepcopy(live)
         if after is not None:
             after = self._cap_live_status(entity_id, status_name, after)
         if before is None and after is not None:
@@ -35873,7 +38034,7 @@ class Match:
                 hidden.append(t)
         mark = (f"{UNIT_LINE_TAG}${self.id}|{STATUS_HIDE_SEP.join(hidden)}"
                 f"{UNIT_LINE_TAG}" if hidden else "")
-        return [self.unit_tag(eid) + mark + text]
+        return [self.unit_tag(eid) + mark + soft_breaks(text)]
 
     def _line_teams(self) -> List[str]:
         """The team views a line may be read under: every unit's body
@@ -35928,31 +38089,28 @@ class Match:
         return out
 
     @_move_kind("map")
-    def move_to_map(self, e: "Entity", x: int, y: int, map_name: str, *,
-                    fire_hooks: bool = True) -> List[str]:
-        """Move unit `e` to (x, y) of another map, with its whole body:
-        parts (a located part keeps its offset from the anchor; snake
-        segments are laid behind the head), riders and the auras anchored
-        to any of them. All or nothing: the body's footprint and every
-        located part's cell must fit (in bounds, free, not tp-blocked) on
-        the destination. Exit hooks fire on the old map, enter / stop hooks
-        on the new one, then on_entity_moved and on_entity_changed_map
-        (from_map / to_map bound)."""
-        dest = self.get_map(map_name)
-        src = self.map_of(e)
-        if dest is src:
-            return e.tp(x, y, fire_hooks=fire_hooks)
-        if e.part_of:
-            # A part (a located limb, a snake segment) is on its body's
-            # map: the body moves and takes it along.
-            root = self.body_root(e)
-            raise VTTError(
-                f"`{e.id}` is a body part of `{root.id}`: move `{root.id}` "
-                f"to another map to take it along.")
+    def _map_move_plan(self, e: "Entity", x: int, y: int, dest: "Map",
+                       mode: Optional[str]
+                       ) -> Tuple[List["Entity"], List["Entity"],
+                                  Dict[str, Tuple[int, int]]]:
+        """What moving `e` to (x, y) of map `dest` takes along: (its whole
+        carried body, the located parts in it, their landing anchors).
+        Raises when the footprint, a located part or a snake segment has no
+        room there, or (`mode` "tp") a cell blocks a teleport."""
         body = self.carried_body(e)
-        ids = tuple(u.id for u in body)
         self.check_map_nesting(body, dest, f"Moving `{e.id}`")
-        self._validate_placement(e, x, y, "tp", dest)
+        self._validate_placement(e, x, y, mode, dest)
+        located, offsets = self._carried_landing(e, x, y, dest, body)
+        return body, located, offsets
+
+    def _carried_landing(self, e: "Entity", x: int, y: int, dest: "Map",
+                         body: List["Entity"]
+                         ) -> Tuple[List["Entity"],
+                                    Dict[str, Tuple[int, int]]]:
+        """The located parts among `body` (what `e` carries to (x, y) of map
+        `dest`) and their landing anchors. Raises when one, or a snake
+        segment, has no room there."""
+        ids = tuple(u.id for u in body)
         # Every snake segment needs a cell on the destination too (all or
         # nothing, like the located parts below).
         for head in [u for u in body if self.snake_segments(u.id)]:
@@ -35978,20 +38136,20 @@ class Match:
                         cx, cy, ids, dest) is not None:
                     raise Occupied(f"part `{p.id}` would land on ({cx},{cy}) "
                                    f"of map `{dest.name}`, which is taken.")
-        log: List[str] = []
-        old_x, old_y = e.x, e.y
-        old_cells = self.entity_cells(e)
-        if fire_hooks:
-            log.extend(self.fire_footprint_tile_exit(e.id, old_cells, [], src))
-            log.extend(self.fire_footprint_zone_exit(e.id, old_cells, [], src))
-            if e.id not in self.entities:
-                return log
-        # Auras anchored to anything in the body move to the new map (zone
-        # names are unique across the match, so they can't clash).
-        moving = set(ids)
+        return located, offsets
+
+    def _body_to_map(self, body: List["Entity"], src: "Map",
+                     dest: "Map") -> None:
+        """Put every unit of `body` on map `dest`, with the auras anchored to
+        it (zone names are unique across the match, so they can't clash).
+        The callers place it there."""
+        moving = {u.id for u in body}
         for zname in [n for n, z in src.zones.items()
                       if isinstance(z, dict) and z.get("anchor") in moving]:
             dest.zones[zname] = src.zones.pop(zname)
+            # The old map's cells mean nothing here; the aura is stamped anew
+            # by the caller (a unit moved while it dies stamps none).
+            dest.zones[zname]["cells"] = set()
             src.zone_touch(zname)
             dest.zone_touch(zname)
         for u in body:
@@ -36000,24 +38158,101 @@ class Match:
         for rec in self.last_actors.values():
             if rec and rec[0] in moving:
                 rec[1] = dest.name
+
+    def move_to_map(self, e: "Entity", x: int, y: int, map_name: str, *,
+                    fire_hooks: bool = True) -> List[str]:
+        """Move unit `e` to (x, y) of another map, with its whole body:
+        parts (a located part keeps its offset from the anchor; snake
+        segments are laid behind the head), riders and the auras anchored
+        to any of them. All or nothing: the body's footprint and every
+        located part's cell must fit (in bounds, free, not tp-blocked) on
+        the destination. Exit hooks fire on the old map, enter / stop hooks
+        on the new one, then on_entity_moved and on_entity_changed_map
+        (from_map / to_map bound)."""
+        dest = self.get_map(map_name)
+        src = self.map_of(e)
+        if dest is src:
+            return e.tp(x, y, fire_hooks=fire_hooks)
+        if e.part_of:
+            # A part (a located limb, a snake segment) is on its body's
+            # map: the body moves and takes it along.
+            root = self.body_root(e)
+            raise VTTError(
+                f"`{e.id}` is a body part of `{root.id}`: move `{root.id}` "
+                f"to another map to take it along.")
+        body, located, offsets = self._map_move_plan(e, x, y, dest, "tp")
+        log: List[str] = []
+        old_x, old_y = e.x, e.y
+        old_cells = self.entity_cells(e)
+        riders = self.carried_rider_cells(e.id) if fire_hooks else []
+        if fire_hooks:
+            mark = self.move_mark(e)
+            log.extend(self._leaving_hooks(e, old_cells, [], mark))
+            if self.move_settled(e, mark):
+                return log
+            # The hooks may have changed what it carries, filled the landing
+            # or taken the map itself away (its carrier died).
+            try:
+                if self.maps.get(dest.name) is not dest:
+                    raise NotFound(f"map `{dest.name}` is gone")
+                body, located, offsets = self._map_move_plan(e, x, y, dest,
+                                                             None)
+            except VTTError as ex:
+                log.append(self.move_stays_line(e, ex))
+                return log
+        self._body_to_map(body, src, dest)
         for p in located:
             p.move_to(*offsets[p.id])
         e.move_to(x, y)
         new_cells = self.entity_cells(e)
+        # The whole body stands on the new map before any hook there reads
+        # or stops it.
+        self._restamp_carried(e.id)
+        mark = self.move_mark(e)
         if fire_hooks:
-            log.extend(self.fire_footprint_tile_enter(e.id, [], new_cells, dest))
-            log.extend(self.fire_footprint_tile_stop(e.id, new_cells, dest))
-            log.extend(self.fire_footprint_zone_enter(e.id, [], new_cells,
-                                                      True, dest))
-        if e.id not in self.entities:
-            return log
+            for fire in (
+                    lambda: self.fire_footprint_tile_enter(e.id, [],
+                                                           new_cells, dest),
+                    lambda: self.fire_footprint_tile_stop(e.id, new_cells,
+                                                          dest),
+                    lambda: self.fire_footprint_zone_enter(
+                        e.id, [], new_cells, True, dest),
+                    lambda: (self.carry_riders(e.id, riders, True)
+                             if riders else [])):
+                log.extend(fire())
+                if self.move_settled(e, mark):
+                    return log
         log.extend(self.fire_entity_moved(e.id, old_x, old_y, x, y,
                                           from_map=src.name))
-        if fire_hooks and e.id in self.entities:
+        if fire_hooks and self.entities.get(e.id) is e \
+                and e.map == dest.name:
             log.extend(self.fire_hook(
                 "on_entity_changed_map", target_ids=[e.id],
                 extras={"from_map": src.name, "to_map": dest.name}))
         return log
+
+    def _restamp_carried(self, entity_id: str) -> None:
+        """Everything a unit that just moved carries goes where it belongs:
+        a snake's body, its auras, glued and region parts, riders, and what
+        those carry. No hooks."""
+        e = self.entities[entity_id]
+        snake = self.is_snake_head(entity_id)
+        if snake:
+            last = e.vars.get("__seg_last")
+            if not (isinstance(last, list) and len(last) == 2
+                    and last[0] == e.x and last[1] == e.y):
+                self._resettle_snake(entity_id)
+        self._restamp_anchors_for(entity_id)
+        # Glue attached body parts to the parent's new cell (before
+        # on_entity_moved passives fire, so they observe the moved parts).
+        self._restamp_parts_for(entity_id)
+        # Carry mounted riders along with the vehicle (each to its slot's
+        # cell — region cell for a visible slot, the anchor otherwise). Like
+        # the part/anchor restamp, this just moves cells; it does NOT fire
+        # the riders' own movement hooks (they're carried, not walking).
+        self._restamp_riders_for(entity_id)
+        if snake:
+            self._restamp_segments(entity_id)
 
     def fire_entity_moved(
         self, entity_id: str,
@@ -36046,26 +38281,17 @@ class Match:
         # leaves __seg_last stale, so re-lay the body straight behind the
         # head. First, so the parts glued to a segment, its riders and its
         # auras follow the segment's new cell below.
-        snake = self.is_snake_head(entity_id)
-        if snake:
-            last = e.vars.get("__seg_last")
-            if not (isinstance(last, list) and len(last) == 2
-                    and last[0] == e.x and last[1] == e.y):
-                self._resettle_snake(entity_id)
-        self._restamp_anchors_for(entity_id)
-        # Glue attached body parts to the parent's new cell (before
-        # on_entity_moved passives fire, so they observe the moved parts).
-        self._restamp_parts_for(entity_id)
-        # Carry mounted riders along with the vehicle (each to its slot's
-        # cell — region cell for a visible slot, the anchor otherwise). Like
-        # the part/anchor restamp, this just moves cells; it does NOT fire
-        # the riders' own movement hooks (they're carried, not walking).
-        self._restamp_riders_for(entity_id)
-        if snake:
-            self._restamp_segments(entity_id)
+        self._restamp_carried(entity_id)
+        log: List[str] = []
+        if e.mounted_on and e.mounted_on not in self.entities:
+            # It left the wreck it was kept on (mount_on_wreck free).
+            mx, my, mm = e.x, e.y, e.map
+            log = self._detach_rider(e)
+            if e.map != mm or self._left_its_seat(e, mx, my):
+                return log
         # Status-granting zones (#136) follow the move and the auras it
         # carried, before the passives observe it.
-        log: List[str] = self.sync_zone_grants(self.grant_scope(entity_id))
+        log = log + self.sync_zone_grants(self.grant_scope(entity_id))
         if entity_id not in self.entities:
             return log
         from formula import FormulaEngine, EvalCtx
@@ -36480,7 +38706,8 @@ class Match:
                 Match._shift_snake_path_vars(e.vars, e.x, e.y)
                 parts = copy.deepcopy(template.get("parts"))
                 if parts:
-                    log += self._apply_statblock_parts(e, parts)
+                    log += self._apply_statblock_parts(
+                        e, parts, template.get("facing"))
                     if new_id in self.entities:
                         self._restamp_parts_for(new_id)
             if plan and new_id in self.entities:
@@ -36571,6 +38798,9 @@ class Match:
             if segs[0] in (text_v, total_v):
                 raise VTTError(f"{who}: `{segs[0]}` is derived from "
                                f"`{num_v}`; set the size number there.")
+            if segs[0] == HOME_TEAM_KEY:
+                raise VTTError(f"{who}: " + home_team_write_error(
+                    None, team_v))
             value = _own_value(value)
             check_live_markers(value, who)
             check_no_value_ancestor(e.vars, path, who)
@@ -37410,9 +39640,10 @@ class Match:
     def mint_entity_id(self, prefix: str,
                        also: Optional[Set[str]] = None) -> str:
         """Return an id not currently in use, derived from `prefix`.
-        `prefix` itself if free, else prefix2, prefix3, ... A corpse's id
-        is taken, so a summoned skeleton becomes `skeleton2` while a
-        `skeleton` corpse lies around.
+        `prefix` itself if free, else prefix2, prefix3, ... (`herot2`,
+        `herot2_2`, ... for a prefix ending in a digit: numbered_id). A
+        corpse's id is taken, so a summoned skeleton becomes `skeleton2`
+        while a `skeleton` corpse lies around.
         Prefix is sanitized to a reasonable id token (whitespace/dots
         stripped) and lower-cased; falls back to 'summon' if empty.
         `also`: ids to treat as taken too (minted for units not spawned
@@ -37429,9 +39660,9 @@ class Match:
                 and not unreachable_id(base)):
             return base
         n = 2
-        while taken(f"{base}{n}"):
+        while taken(numbered_id(base, n)):
             n += 1
-        return f"{base}{n}"
+        return numbered_id(base, n)
 
     @template_routed("summon")
     @_holds_arrivals
@@ -37597,7 +39828,8 @@ class Match:
                 isinstance(pt, dict) and "part_of" in pt for pt in parts_spec):
             # A captured body (entity_snapshot, a stored form): the whole
             # part subtree, segments included, at its offsets.
-            log += self._apply_statblock_parts(e, parts_spec)
+            log += self._apply_statblock_parts(e, parts_spec,
+                                               template.get("facing"))
             if new_id in self.entities:
                 self._restamp_parts_for(new_id)
             part_items = []
@@ -37620,15 +39852,25 @@ class Match:
             pprefix = (ptc.get("id") or pvars.get(name_var)
                        or ptc.get("name") or f"{new_id}_part")
             pid = self.mint_entity_id(str(pprefix))
+            if self.entities.get(new_id) is not e:
+                break       # its spawn hooks removed the unit: no parts
             ptc["id"] = pid
-            ptc["x"] = place_x
-            ptc["y"] = place_y
+            ptc["x"] = e.x
+            ptc["y"] = e.y
             ptc["part_of"] = new_id
             if "name" not in ptc:
                 ptc["name"] = str(pvars.get(name_var, pid))
             try:
                 pe = Entity.from_dict(ptc)
-                _, plog = pe.spawn(self, place_x, place_y, map_name=mp.name)
+                _, plog = pe.spawn(self, e.x, e.y, map_name=e.map)
+                if ptc.get("facing") in FACING_VECTORS \
+                        and pe.id in self.entities \
+                        and self.part_turns_with_body(pe):
+                    # Its stored facing, relative to the template's.
+                    pe.facing = self._turned_along(
+                        ptc["facing"],
+                        template.get("facing") if template.get("facing")
+                        in FACING_VECTORS else "up", e.facing)
                 log += plog
             except VTTError as ex:
                 # A malformed part entry (missing hp var, id clash) is
@@ -37648,6 +39890,8 @@ class Match:
         for role, st in seg_items:
             if not isinstance(st, dict):
                 continue
+            if self.entities.get(new_id) is not e:
+                break
             svars = copy.deepcopy(st.get("vars", {}) or {})
             if role is not None and name_var not in svars:
                 svars[name_var] = role
@@ -37755,16 +39999,18 @@ class Match:
                      mode: Optional[str], mp: Optional["Map"] = None) -> bool:
         """Whether `e`'s whole body could stand with its anchor at (x, y)
         of map `mp` (None: its own; #540, fits_at): every footprint cell on
-        the map, free of other units (its own body, segments and riders
-        don't count; a stackable unit skips occupancy) and, with `mode`
+        the map, free of other units (its segments and riders don't count,
+        a located part that stays standing does, as for `!ent tp`; a
+        stackable unit skips occupancy) and, with `mode`
         (tp / walk / push / swap), not blocking that kind of move. On
         another map its located parts too, at their offsets from the
         anchor, as a cross-map move carries them (Match.move_to_map); a
         move on its own map leaves them standing. Reads only."""
         mp = self._map_for(mp, e)
         subtree = self.entity_part_subtree(e.id)
-        # Its own parts never count against it.
-        ignore = self._stand_ignore(e) + tuple(p.id for p in subtree)
+        ignore = self._stand_ignore(e)
+        if mp.name != e.map:
+            ignore += tuple(p.id for p in subtree)      # they come along
         body = [e] + ([p for p in subtree
                        if p.vars.get("__part_located")
                        and not p.vars.get("__segment") and not p.is_mounted]
@@ -38041,6 +40287,10 @@ class Match:
                     not self.removes_with_source(inst, sname):
                 continue
             before = copy.deepcopy(inst)
+            if ZONE_GRANT_KEY in inst and ZONE_OWN_KEY in inst:
+                # The grant holding it goes on without what was applied.
+                log.extend(self.drop_own_part(oid, sname))
+                continue
             del o.status[sname]
             log.extend(self._emit_status_diff(oid, sname, before, None,
                                               removed_by="source"))
@@ -38104,10 +40354,6 @@ class Match:
         if chain is not None and chain[0] == self.id and chain[1] != eid:
             return chain[1], None
         return None, None
-
-    def packet_killer(self, eid: str) -> Optional[str]:
-        """on_death's `killer`: kill_credit's unit."""
-        return self.kill_credit(eid)[0]
 
     def cause_label(self, source: Optional[str]) -> str:
         """A packet source as a death line names it (#515): a status's or
@@ -38363,6 +40609,8 @@ class Match:
             lost_pairs = self.statuses_sourced_by(entity_id)
             for part in self.entity_part_subtree(entity_id):
                 lost_pairs += self.statuses_sourced_by(part.id)
+            seats = {r.id: self.rider_cell(entity_id, r)
+                     for r in self.vehicle_riders(entity_id)}
             e.remove(despawn=False, corpse_kept=(result == "corpse"),
                      defer_riders=True)
             # Cascade: the creature is gone, so its body parts go with it
@@ -38394,7 +40642,8 @@ class Match:
             # or an occupant (or a unit near it) runs that death, credited
             # to this death's killer (L71).
             log.extend(self._mount_vehicle_died(entity_id, dead_vars,
-                                                dead_box, dead_map))
+                                                dead_box, dead_map,
+                                                seats=seats))
             for pid, pvars, pbox, pmap in dead_vehicles:
                 log.extend(self._mount_vehicle_died(pid, pvars, pbox, pmap))
             log.extend(self._map_vehicle_died(entity_id, dead_vars,
@@ -38450,7 +40699,8 @@ class Match:
         text = self.render_unit_message(fmt, eid, name, x, y, unit_vars,
                                         part_of=part_of, extra=extra)
         self.surface_log([f"{UNIT_LINE_TAG}{self.id}|{eid}|{x}|{y}|"
-                          f"{map_name or ''}{UNIT_LINE_TAG}{text}"])
+                          f"{map_name or ''}{UNIT_LINE_TAG}"
+                          f"{soft_breaks(text)}"])
 
     def render_unit_message(self, fmt: str, eid: str, name: str, x: Any,
                             y: Any, unit_vars: Dict[str, Any],
@@ -38555,7 +40805,8 @@ class Match:
         return compiled
 
     def _schema_unit_known(self, v: str) -> bool:
-        return v in self.entities or self.find_corpse(v) is not None
+        return v in self.entities or self.find_corpse(v) is not None \
+            or v in self._planned_ids
 
     def schema_checked(self, owner: str, unit_vars: Any, path: str,
                        value: Any, about: Optional[str] = None) -> Any:
@@ -38582,6 +40833,19 @@ class Match:
             tag = self.unit_tag(about) if about else ""
             self.surface_log([tag + ln for ln in lines])
         return value
+
+    def check_pool_write(self, e: "Entity", path: str, value: Any) -> None:
+        """VTTError when a var schema (var_schema_mode refuse) would refuse
+        writing the number `value` at `path` of unit `e` after its clamps: a
+        packet asks for every pool before it writes the first one."""
+        if self.var_schema_set() is None or \
+                str(self.rules.get("var_schema_mode", "refuse")) != "refuse":
+            return
+        spec = self._effective_clamp(e, path)
+        if spec is not None:
+            value, _c = _apply_clamp(spec, _path_resolve(e.vars, path),
+                                     value, e.vars)
+        self.schema_checked(f"`{e.id}`", e.vars, path, value, about=e.id)
 
     def schema_violations(self) -> List[str]:
         """#192: every unit's, part's and corpse's var that breaks a var
@@ -38647,7 +40911,7 @@ class Match:
         if e is None:
             return text
         return (f"{UNIT_LINE_TAG}{self.id}|{eid}|{e.x}|{e.y}|{e.map or ''}"
-                f"{UNIT_LINE_TAG}{text}")
+                f"{UNIT_LINE_TAG}{soft_breaks(text)}")
 
     def kill_entity(self, eid: str) -> Tuple[bool, List[str]]:
         """Unconditionally kill `eid`, bypassing the death CONDITION so
@@ -38665,9 +40929,12 @@ class Match:
         the `!ent kill` command."""
         if eid not in self.entities:
             return False, []
-        if eid in self._dying_ids:
-            # Its death is under way (a kill from its own on_death, or
-            # from the on_death of a unit it killed): it dies once.
+        if eid in self._dying_ids \
+                or (self.id, eid, id(self.entities[eid])) \
+                in KILL_EFFECTS_OF.get():
+            # Its death is under way (a kill from its own on_death, from the
+            # on_death of a unit it killed or from its own kill effects,
+            # which used to call themselves to Python's limit): it dies once.
             return True, []
         # The unit as it stands: a death the effects trip (and a revive a
         # vehicle-death effect or hook runs after it) leaves another object
@@ -38698,6 +40965,8 @@ class Match:
             from formula import FormulaEngine, EvalCtx, FormulaError
             engine = FormulaEngine(self)
             k_ctx = EvalCtx(this=self.current_entity_id(), target=eid)
+            tok = KILL_EFFECTS_OF.set(KILL_EFFECTS_OF.get()
+                                      | {(self.id, eid, id(before))})
             try:
                 engine.eval_program(effects, k_ctx)
             except FormulaError as ex:
@@ -38708,6 +40977,8 @@ class Match:
                 self.surface_log([self.unit_tag(eid)
                                   + f"⚠️ default_kill_function_effects for "
                                     f"`{eid}` failed: {ex}"])
+            finally:
+                KILL_EFFECTS_OF.reset(tok)
         # The effects formula (or a side-effect passive) may have already
         # tripped natural death and removed the entity; only run the
         # pipeline if it's still present.
@@ -38796,12 +41067,13 @@ class Match:
 
     def is_indestructible(self, e: "Entity") -> bool:
         """True when `e` cannot die on its own: its `indestructible` var
-        (default from part_indestructible_default), OR it's a body part
+        (a body part's default from part_indestructible_default; a whole
+        unit has none, or the rule made everyone immortal), OR it's a part
         with max_hp <= 0 (a 0/0 passthrough zone — always indestructible).
         Such entities are skipped by the automatic death check; only
         damage_part / kill_entity / the parent-death cascade end them."""
-        if bool(e.vars.get("indestructible",
-                           self.rules.get("part_indestructible_default", False))):
+        if bool(e.vars.get("indestructible", e.is_part and self.rules.get(
+                "part_indestructible_default", False))):
             return True
         if e.is_part:
             _, mhp_var, _ = e._vital_var_names()
@@ -38909,6 +41181,35 @@ class Match:
                        p.vars, part_of=p.part_of or "", map_name=p.map,
                        extra=self.death_line_extra(p.id))
         killer, cause_src = self.kill_credit(p.id)
+        dying = PARTS_DYING.set(PARTS_DYING.get() | {p.id})
+        try:
+            log = self._part_death_hooks(p, killer, cause_src, cascade)
+        finally:
+            PARTS_DYING.reset(dying)
+        # A destroyed limb LINGERS attached (it doesn't route through
+        # Entity.remove), so resolve its anchored auras here too — same
+        # delete/freeze/suspend rule as any anchor loss. Idempotent if a
+        # later cascade removes the part.
+        self._release_anchored_zones(p.id)
+        if not cascade:
+            vital = bool(p.vars.get("vital",
+                                    self.rules.get("part_vital_default", False)))
+            if vital and p.part_of in self.entities:
+                _, klog = self.kill_entity(p.part_of)
+                log += klog
+            # Snake segment: apply the sever behavior (cascade / split). Done
+            # after the vital check — if `vital` already killed the head, the
+            # whole-creature death cascade removed the parts and is_segment is
+            # now false, so this is a no-op.
+            if p.is_segment:
+                log += self._sever_segment(p, died=True)
+        return log
+
+    def _part_death_hooks(self, p: "Entity", killer: Any, cause_src: str,
+                          cascade: bool) -> List[str]:
+        """What a part's destruction sets off: its on_death, its riders'
+        fate, the statuses that end with it, and on_part_destroyed on its
+        body."""
         log = self.fire_hook("on_death", target_ids=[p.id],
                              extras={"killer": killer,
                                      "death_cause": cause_src})
@@ -38935,23 +41236,6 @@ class Match:
                             "part_parent": p.part_of,
                             "killer": killer,
                             "death_cause": cause_src}))
-        # A destroyed limb LINGERS attached (it doesn't route through
-        # Entity.remove), so resolve its anchored auras here too — same
-        # delete/freeze/suspend rule as any anchor loss. Idempotent if a
-        # later cascade removes the part.
-        self._release_anchored_zones(p.id)
-        if not cascade:
-            vital = bool(p.vars.get("vital",
-                                    self.rules.get("part_vital_default", False)))
-            if vital and p.part_of in self.entities:
-                _, klog = self.kill_entity(p.part_of)
-                log += klog
-            # Snake segment: apply the sever behavior (cascade / split). Done
-            # after the vital check — if `vital` already killed the head, the
-            # whole-creature death cascade removed the parts and is_segment is
-            # now false, so this is a no-op.
-            if p.is_segment:
-                log += self._sever_segment(p, died=True)
         return log
 
     def _sever_segment(self, p: "Entity", mode: Optional[str] = None,
@@ -39051,7 +41335,9 @@ class Match:
             tmpl = self.rules.get("segment_split_head_template")
         self._fill_missing_vars(seg, tmpl)
         if seg.initiative is None and old_head.initiative is not None:
-            seg.initiative = old_head.initiative
+            # With its hooks' lines (the property drops them).
+            self.surface_log(seg.write_var(
+                seg._vital_var_names()[2], int(old_head.initiative)))
         seg.vars["__seg_last"] = [seg.x, seg.y]
         seg.mark_changed()
 
@@ -39119,7 +41405,10 @@ class Match:
         Spatial: when `origin` (x, y) + `radius` are given, only parts with a
         cell within `radius` (Chebyshev) of the origin are eligible — a blast
         that doesn't reach the whole body (matters for located + footprint-
-        region parts). If the filter leaves no parts, the total goes to main."""
+        region parts; a glued part is as near as the body it sits on). If
+        the filter leaves no parts, the total goes to main; a blast that
+        reaches no cell of the body or its parts deals nothing (user
+        call)."""
         target = self.entities.get(target_id)
         if target is None:
             raise NotFound(f"Entity '{target_id}' not found.")
@@ -39145,8 +41434,11 @@ class Match:
             ox, oy = int(origin[0]), int(origin[1])
             r = int(radius)
             parts = [p for p in parts
-                     if any(max(abs(cx - ox), abs(cy - oy)) <= r
-                            for (cx, cy) in self.entity_cells(p))]
+                     if self.cell_entity_distance(ox, oy, p) <= r]
+            if not parts and self.cell_entity_distance(ox, oy, target) > r:
+                return 0, [self.unit_line(
+                    target_id, f"The blast at ({ox},{oy}) reaches no part of "
+                               f"`{target_id}`.")]
 
         def _hit_main(amount: int) -> Tuple[int, List[str]]:
             """Fallback: deal `amount` straight to the target as a damage
@@ -39313,8 +41605,7 @@ class Match:
         loc = self.find_corpse(eid)
         if loc is None:
             return False
-        loc[3].take_corpse(eid)
-        self.corpses_gone([eid])
+        self.corpses_gone({str(eid): loc[3].take_corpse(eid)})
         return True
 
     # ---- corpse writes and moves (#268, #329) ---------------------------
@@ -39420,7 +41711,10 @@ class Match:
         node[keys[-1]] = self.schema_checked(
             f"corpse `{cid}`", cur, path, _own_value(value))
         self._track_corpse_write(corpse, cur, path, False)
+        was = (self.corpse_vars_of(cid) or {}).get("slots")
         self._store_corpse_vars(cid, mp, corpse, cur)
+        if keys[0] == "slots":
+            self.surface_log(self._wreck_seats_gone(cid, was))
         return old
 
     def corpse_var_del(self, cid: str, path: str) -> bool:
@@ -39447,7 +41741,10 @@ class Match:
             return False
         del node[keys[-1]]
         self._track_corpse_write(corpse, cur, path, True)
+        was = (self.corpse_vars_of(cid) or {}).get("slots")
         self._store_corpse_vars(cid, mp, corpse, cur)
+        if keys[0] == "slots":
+            self.surface_log(self._wreck_seats_gone(cid, was))
         return True
 
     def corpse_move(self, cid: str, x: int, y: int,
@@ -39455,9 +41752,10 @@ class Match:
         """Move the corpse of `cid` so its body's top-left cell is (x, y) of
         map `map_name` (None: the map it lies on) (#329): the whole body on
         the map and off void cells; units and other corpses don't stop it
-        (a corpse occupies no cell), and no tile or zone hook fires (a known
-        limitation: dragging a body over a trap triggers nothing). Returns
-        the map it lies on now."""
+        (a corpse occupies no cell), and no tile or zone hook fires for it (a
+        known limitation: dragging a body over a trap triggers nothing). The
+        riders sitting on the wreck go along (_wreck_dragged), those free to
+        leave it stay behind. Returns the map it lies on now."""
         ox, oy, corpse, src = self._corpse_rec(cid)
         dest = src if map_name is None else self.get_map(map_name)
         held = corpse.get("maps") if isinstance(corpse, dict) else None
@@ -39469,6 +41767,7 @@ class Match:
                 raise OutOfBounds(
                     f"corpse `{cid}`: ({cx},{cy}) {dest.off_text(cx, cy)} "
                     f"(its body would cover it).")
+        ride = self._wreck_drag_plan(cid, ox, oy, src, int(x), int(y), dest)
         rec = dict(corpse)
         # The body moves whole (R3): its located parts and snake segments
         # keep their offset from the anchor, and a snake's trail moves
@@ -39505,7 +41804,63 @@ class Match:
         else:
             src.take_corpse(cid)
             dest.lay_corpse(cid, rec, int(x), int(y))
+        if dest is not src or dx or dy:
+            self.surface_log(self._wreck_dragged(cid, ride, src, dest))
         return dest
+
+    def _wreck_drag_plan(self, cid: str, ox: int, oy: int, src: "Map",
+                         x: int, y: int, dest: "Map"
+                         ) -> List[Tuple["Entity", Tuple[int, int], Any]]:
+        """The riders sitting on the wreck of `cid` as it is dragged from
+        (ox, oy) of map `src` to (x, y) of `dest`: (rider, its new cell, on
+        another map what it carries there: its body, the located parts in it
+        and their cells). Raises when what a rider carries has no room."""
+        out: List[Tuple["Entity", Tuple[int, int], Any]] = []
+        for r in self._turn_sorted(self.vehicle_riders(cid)):
+            if not r.is_aboard:
+                continue
+            spot = (r.x + x - ox, r.y + y - oy)
+            if not dest.in_bounds(*spot):
+                spot = (x, y)
+            plan = None
+            if dest is not src:
+                body = self.carried_body(r)
+                self.check_map_nesting(
+                    body, dest, f"Dragging the wreck of `{cid}` with "
+                                f"`{r.id}` on it")
+                plan = (body,) + self._carried_landing(r, *spot, dest, body)
+            out.append((r, spot, plan))
+        return out
+
+    def _wreck_dragged(self, cid: str,
+                       ride: List[Tuple["Entity", Tuple[int, int], Any]],
+                       src: "Map", dest: "Map") -> List[str]:
+        """The wreck of `cid` was dragged: the riders sitting on it (`ride`,
+        _wreck_drag_plan) are carried as by a living vehicle, with the zone
+        hooks of a carried rider; one free to leave it (mount_on_wreck free)
+        stays where it stands, off it."""
+        before: List[Tuple[str, str, List[Tuple[int, int]]]] = []
+        for r, _spot, _plan in ride:
+            if not r.is_hidden_rider:
+                before.append((r.id, r.map, list(self.entity_cells(r))))
+            before += self.carried_rider_cells(r.id)
+        for r, spot, plan in ride:
+            if plan is not None:
+                body, located, offsets = plan
+                self._body_to_map(body, src, dest)
+                for p in located:
+                    p.move_to(*offsets[p.id])
+            r.move_to(*spot)
+            self._restamp_carried(r.id)
+        log = self.carry_riders(cid, before, True) if before else []
+        for r, _spot, _plan in ride:
+            if self.entities.get(r.id) is r:
+                self._record_vision(getattr(r, "team", None))
+        for r in self._turn_sorted(self.vehicle_riders(cid)):
+            if self.entities.get(r.id) is r and r.mounted_on == cid \
+                    and not r.is_aboard:
+                log = log + self._detach_rider(r)
+        return log
 
     @_holds_arrivals
     def revive_corpse(self, eid: str) -> Tuple[str, List[str]]:
@@ -39555,6 +41910,7 @@ class Match:
         entity_dict["x"] = x
         entity_dict["y"] = y
         e = Entity.from_dict(entity_dict)
+        aboard = self.carried_rider_cells(eid)
         # Taken FIRST: its id is free for the spawn, which refuses an id a
         # corpse holds.
         cmap.take_corpse(eid)
@@ -39691,7 +42047,7 @@ class Match:
             # state (matching on_death's "see settled state" contract).
             # Skipped silently when the rule is empty.
             effects = str(self.rules.get("default_revive_function_effects", "")).strip()
-            if effects:
+            if effects and self.entities.get(e.id) is e:
                 from formula import FormulaEngine, EvalCtx, FormulaError
                 engine = FormulaEngine(self)
                 r_ctx = EvalCtx(this=self.current_entity_id(), target=e.id)
@@ -39760,6 +42116,20 @@ class Match:
             except VTTError as ex:
                 death_log.append(f"⚠️ `{e.id}` doesn't carry map `{name}` "
                                  f"again: {ex}")
+        # The riders kept on the wreck are aboard again: each on its seat's
+        # cell of where the vehicle stands now (the zones' hooks where that
+        # is another cell), or off it when it left for another map or the
+        # seat is gone.
+        for vid in sorted(i for i in back if i in self.entities):
+            for r in self._turn_sorted(self.vehicle_riders(vid)):
+                if vid not in self.entities:
+                    break
+                if r.mounted_on == vid and (
+                        r.map != self.entities[vid].map
+                        or self.slot_def(vid, r.mount_slot) is None):
+                    death_log += self._off_the_wreck(r, corpse)
+            if vid in self.entities:
+                death_log += self._reseat_others(vid, aboard, "")
         return e.id, spawn_log + revive_log + death_log
 
     # ---------- polymorph / transform (identity-preserving statblock swap) -----
@@ -39929,14 +42299,17 @@ class Match:
                 + f": the match holds {held} of at most {cap} units "
                   f"(max_entities_per_match).")
 
-    def _apply_statblock_parts(self, parent: "Entity",
-                               parts_spec: Any) -> List[str]:
+    def _apply_statblock_parts(self, parent: "Entity", parts_spec: Any,
+                               facing: Any = None) -> List[str]:
         """Spawn `parts_spec` as `parent`'s body parts. Accepts the two shapes
         the rest of the engine uses: a dict {role: part-template} (single level,
         like a summon template) OR a list of full part entity dicts carrying
         `id`/`part_of` (a captured subtree — multi-level, BFS). Ids are
         re-minted to avoid collisions and `part_of` links are remapped so a
-        part-of-a-part re-attaches correctly. Returns spawn log lines."""
+        part-of-a-part re-attaches correctly. `facing` is the way the form's
+        unit faces (up when it names none): a part that turns with its body
+        keeps its stored facing relative to it, whichever way `parent` faces
+        now. Returns spawn log lines."""
         if not parts_spec:
             return []
         name_var = self.part_name_var()
@@ -40002,9 +42375,22 @@ class Match:
             if isinstance(dv, dict) and dv.get("__follows") in idmap:
                 dv["__follows"] = idmap[dv["__follows"]]
         log: List[str] = []
+        by_id = {d["id"]: d for d in part_list if d.get("id")}
+
+        def stored_facing(uid: Any) -> str:
+            """The way unit `uid` of the form faces in it: a part without a
+            facing of its own, its body's."""
+            seen: set = set()
+            while uid in by_id and uid not in seen:
+                seen.add(uid)
+                if by_id[uid].get("facing") in FACING_VECTORS:
+                    return by_id[uid]["facing"]
+                uid = by_id[uid].get("part_of")
+            return facing if facing in FACING_VECTORS else "up"
         # Spawn parents before children: a part whose part_of points at another
         # part in this list waits until that part has spawned.
         pending = list(part_list)
+        base_x, base_y = parent.x, parent.y
 
         def _place(d: Dict[str, Any], relocate: bool) -> bool:
             """Spawn one part. True = done (spawned or dropped); False = a
@@ -40014,8 +42400,16 @@ class Match:
             po = d.get("part_of")
             new_po = idmap[po] if po in own_ids else parent.id
             located = bool((d.get("vars") or {}).get("__part_located"))
-            px = int(d.get("x", parent.x)) if located else parent.x
-            py = int(d.get("y", parent.y)) if located else parent.y
+            # Where its body stands now: a spawn hook may have moved it, or
+            # detached the part this one is glued to. A located part keeps
+            # its offset from the anchor.
+            body = self.entities[new_po]
+            on_map = parent.map if located else body.map
+            if not located:
+                px, py = body.x, body.y
+            else:
+                px = int(d["x"]) + parent.x - base_x
+                py = int(d["y"]) + parent.y - base_y
             spec = {k: v for k, v in d.items() if k not in ("__nid", "parts")}
             spec["id"] = d["__nid"]
             spec["part_of"] = new_po
@@ -40026,7 +42420,7 @@ class Match:
             try:
                 pe = Entity.from_dict(spec)
                 try:
-                    _, slog = pe.spawn(self, px, py, map_name=parent.map)
+                    _, slog = pe.spawn(self, px, py, map_name=on_map)
                 except VTTError as ex:
                     # A located part (a snake segment, a turret on its own
                     # cell) whose stored cell is now taken or off-grid goes
@@ -40052,7 +42446,11 @@ class Match:
                 # stored part keeps the facing it had.
                 if spec.get("facing") in FACING_VECTORS \
                         and pe.id in self.entities:
-                    pe.facing = spec["facing"]
+                    body = self.entities.get(new_po)
+                    pe.facing = self._turned_along(
+                        spec["facing"], stored_facing(po), body.facing) \
+                        if body is not None and self.part_turns_with_body(pe) \
+                        else spec["facing"]
                 log.extend(slog)
             except VTTError as ex:
                 if isinstance(ex, Blocked):
@@ -40073,9 +42471,17 @@ class Match:
         relocate = False
         guard = 0
         while pending and guard <= 2 * len(part_list) + 2:
+            if self.entities.get(parent.id) is not parent:
+                # A hook of the body (its spawn, a part's) removed the unit:
+                # the parts left would hang on an id that is gone.
+                log.append(f"⚠️ {len(pending)} part(s) of `{parent.id}` "
+                           f"weren't made: it left the match meanwhile.")
+                break
             guard += 1
             progressed = False
             for d in list(pending):
+                if self.entities.get(parent.id) is not parent:
+                    break
                 po = d.get("part_of")
                 if po in own_ids and idmap.get(po) not in self.entities:
                     # Its parent part isn't spawned yet. In the last phase a
@@ -40357,6 +42763,14 @@ class Match:
             e.clamps = new_clamps
             # The statuses swap once the new body stands (below).
             e.var_names = new_names
+            # Riders a hook seated since the check, on seats the new form
+            # doesn't have.
+            for rider in self.vehicle_riders(e.id):
+                if self.slot_def(e.id, rider.mount_slot) is None:
+                    log += self._eject_rider(
+                        rider, self.map_of(e),
+                        (e.x, e.y) + self.entity_footprint(e))
+            self._restamp_riders_for(e.id)
             # facing is identity — preserved (not taken from the statblock).
             if eject_to is not None:
                 log.append(eject_note)
@@ -40365,10 +42779,12 @@ class Match:
             self._rebuild_turn_order()
             self._restamp_anchors_for(e.id)
             with template_route(kind):
-                log += self._apply_statblock_parts(e, sb.get("parts"))
+                log += self._apply_statblock_parts(e, sb.get("parts"),
+                                                   sb.get("facing"))
                 seg = sb.get("segments")
                 if seg:
-                    log += self._apply_statblock_parts(e, seg)
+                    log += self._apply_statblock_parts(e, seg,
+                                                       sb.get("facing"))
         finally:
             self._death_check_suppressed_ids.discard(e.id)
         swap = dict(mode=statuses, form_tag=form_tag, revert_tag=revert_tag,
@@ -40500,6 +42916,14 @@ class Match:
                 lost.append(f"{n} ({why})")
                 log += self._emit_status_diff(u.id, n, before, None,
                                               removed_by="transform")
+        if mode == "replace":
+            # A grant's status stays; what was applied beside it goes.
+            for n, inst in old.items():
+                if n not in gone and u.id in self.entities and \
+                        self.status_field(inst, n, "on_transform") != "keep" \
+                        and isinstance(u.status.get(n), dict) and \
+                        ZONE_OWN_KEY in u.status[n]:
+                    log += self.drop_own_part(u.id, n)
         for n, inst in form.items():
             if u.id not in self.entities:
                 break
@@ -40514,16 +42938,23 @@ class Match:
                                               copy.deepcopy(new))
                 continue
             stacked.append(n)
-            lv = inst.get("level")
-            du = inst.get("duration")
+            # Each layer the form's status holds arrives as its own
+            # application, as in a transfer (as one lump, level 3 for 2
+            # turns and level 1 for 5 came as level 3 for 5).
+            _kind, layers = stored_status_layers(inst)
+            apps = layers if layers is not None else [
+                [inst.get("level"), inst.get("duration")]]
             try:
-                log += self.apply_status(
-                    u.id, n,
-                    lv if isinstance(lv, (int, float))
-                    and not isinstance(lv, bool) else None,
-                    du if isinstance(du, (int, float))
-                    and not isinstance(du, bool) else None,
-                    force=True)
+                for lv, du in apps:
+                    if u.id not in self.entities:
+                        break
+                    log += self.apply_status(
+                        u.id, n,
+                        lv if isinstance(lv, (int, float))
+                        and not isinstance(lv, bool) else None,
+                        du if isinstance(du, (int, float))
+                        and not isinstance(du, bool) else None,
+                        force=True)
             except VTTError as ex:
                 log.append(f"⚠️ `{u.id}`'s new form's `{n}` didn't stack: "
                            f"{ex}")
@@ -40564,15 +42995,43 @@ class Match:
         snap = self.capture_statblock(e) if stash_path else None
         if snap is not None:
             snap[TRANSFORM_MODE_KEY] = statuses
-        log = self.apply_statblock(
-            e, template, hp_mode=hp_mode, statuses=statuses,
-            form_tag=str(stash_path) if stash_path else None,
-            kind="transform" if statuses == "merge" else "replace")
-        if stash_path and e.id in self.entities:
-            # The stashed form's partials aren't the unit's (W22).
-            with template_route(TEMPLATE_QUIET):
-                e.write_var(str(stash_path), snap)
-        return log
+
+        def run() -> List[str]:
+            log = self.apply_statblock(
+                e, template, hp_mode=hp_mode, statuses=statuses,
+                form_tag=str(stash_path) if stash_path else None,
+                kind="transform" if statuses == "merge" else "replace")
+            if stash_path and e.id in self.entities:
+                # The stashed form's partials aren't the unit's (W22).
+                with template_route(TEMPLATE_QUIET):
+                    e.write_var(str(stash_path), snap)
+            return log
+        # A stash path that can't hold the old form (a vital, a derived var)
+        # refuses once the new form stands, and the eject mode puts the
+        # riders down before the form is checked: back as it was then.
+        return self._undone_if_refused(
+            run, bool(stash_path) or bool(self.vehicle_riders(eid)))
+
+    def _undone_if_refused(self, run: Callable[[], List[str]],
+                           guard: bool = True) -> List[str]:
+        """`run()`; when it refuses (VTTError), the match is put back as it
+        stood before (state, undo history, the lines it surfaced). `guard`
+        False: just run it (nothing it does can refuse halfway)."""
+        if not guard:
+            return run()
+        from action import _rollback_match
+        pre = self.to_dict(include_history=False)
+        hist = self.history.mark()
+        held = self.hold_mark()
+        mark = self._surface_mark()
+        try:
+            return run()
+        except VTTError:
+            _rollback_match(self, None, pre)
+            self.history.rewind(hist)
+            self.hold_rewind(held)
+            self._take_surfaced(mark)
+            raise
 
     def revert_entity(self, eid: str, stash_path: str,
                       *, hp_mode: Optional[str] = None) -> List[str]:
@@ -40598,14 +43057,14 @@ class Match:
         # Reverting a merge transform takes back the statuses that came
         # with the form and keeps the rest (the stash's aren't re-added);
         # reverting a replace restores the stash's (user call).
-        if snap.get(TRANSFORM_MODE_KEY) == "merge":
-            return self.apply_statblock(
-                e, snap, hp_mode=hp_mode, statuses="merge",
-                revert_tag=str(stash_path), add_form=False, kind="revert",
-                stash_path=str(stash_path))
-        return self.apply_statblock(e, snap, hp_mode=hp_mode,
-                                    statuses="replace", kind="revert",
-                                    stash_path=str(stash_path))
+        merge = snap.get(TRANSFORM_MODE_KEY) == "merge"
+        how = (dict(statuses="merge", revert_tag=str(stash_path),
+                    add_form=False) if merge else dict(statuses="replace"))
+        return self._undone_if_refused(
+            lambda: self.apply_statblock(e, snap, hp_mode=hp_mode,
+                                         kind="revert",
+                                         stash_path=str(stash_path), **how),
+            bool(self.vehicle_riders(eid)))
 
     def fire_tile_time_hooks(self, when: str) -> List[str]:
         """Fire tile time hooks (on_round_start/end, on_turn_start/end)
@@ -40780,7 +43239,10 @@ class Match:
         the global handlers' self, zone_name / zone_map / event_name bound;
         a zone an earlier handler deleted is skipped. `zone` fires that
         zone alone (no passive runs).
-        Returns one log line per fired handler."""
+        Returns the handlers' log lines; `event_handlers_run` holds how many
+        handlers ran (a line hidden by hook_output_lines, or a warning
+        beside one, is no handler)."""
+        self.event_handlers_run = 0
         when = _EVENT_WHEN_PREFIX + str(name)
         limit = int(self.rules.get("event_recursion_limit", 64))
         top = self._event_depth == 0
@@ -40799,6 +43261,7 @@ class Match:
         self._event_depth += 1
         self._event_stack.append(dict(payload or {}))
         log: List[str] = []
+        ran = 0
         try:
             # self is the target or unbound: never the turn unit (the
             # this / self split, docs/team_turns_design.md §6).
@@ -40824,6 +43287,7 @@ class Match:
                     log.extend(_run_passive_safely(
                         engine, p, tctx, target_id=target,
                         is_global=kind == "team"))
+                ran += engine.last_passive_kind != "skip"
             # The zones answering it (#438): levers and doors are objects.
             listeners = [(mp, zn) for mp in list(self.maps.values())
                          for zn in list(mp.zones)
@@ -40836,9 +43300,12 @@ class Match:
                 log.extend(self._fire_zone_hook(
                     when, zn, unit, None, None, mp,
                     extra={"event_name": str(name)}))
+                ran += 1
         finally:
             self._event_stack.pop()
             self._event_depth -= 1
+        # Set last: an emit inside a handler set its own count.
+        self.event_handlers_run = ran
         if top:
             # Back at the outermost emit: surface any buffered recursion
             # warning and reset the latch for the next chain.
@@ -40884,6 +43351,7 @@ class Match:
             if not self._var_event_warned and self.var_warn_verbosity() != "off":
                 self._var_event_warned = True
                 self._var_event_warnings.append(
+                    self.unit_tag(entity_id) +
                     f"⚠️ var-hook recursion limit ({limit}) reached on event "
                     f"`{ev.kind}` for `{entity_id}.{ev.key}`; suppressing "
                     f"further hook firing for this chain. Check for infinite "
@@ -40985,6 +43453,7 @@ class Match:
                     and self.var_warn_verbosity() != "off":
                 self._var_event_warned = True
                 self._var_event_warnings.append(
+                    self.unit_tag(eid) +
                     f"⚠️ var-hook recursion limit ({limit}) reached on "
                     f"`{hook}` for `{eid}.{path or '(root)'}`; suppressing "
                     f"further hook firing for this chain.")
@@ -41059,6 +43528,7 @@ class Match:
             if not self._var_event_warned and self.var_warn_verbosity() != "off":
                 self._var_event_warned = True
                 self._var_event_warnings.append(
+                    self.unit_tag(entity_id) +
                     f"⚠️ var-hook recursion limit ({limit}) reached on "
                     f"on_var_write_attempt for `{entity_id}.{path}`; "
                     f"suppressing further hook firing for this chain."
@@ -41114,29 +43584,6 @@ class Match:
                        and p.matches_event(path)), log)
 
         return log
-
-    # ---- passive management (match-scoped / global) ----
-    def add_global_passive(self, p: "Passive") -> None:
-        """Attach a global Passive to this match. Validates formula parses."""
-        if p.id in self.global_passives:
-            raise DuplicateId(
-                f"Global passive id '{p.id}' already exists in match '{self.id}'."
-            )
-        from formula import validate_formula
-        validate_formula(p.formula, mode="exec",
-                         known_funcs=frozenset(self.formula_functions or ()),
-                         attr_roots=PASSIVE_DATA_ROOTS)
-        if p.condition:
-            validate_formula(p.condition, mode="eval",
-                             known_funcs=frozenset(self.formula_functions
-                                                   or ()),
-                             attr_roots=PASSIVE_DATA_ROOTS)
-        self.global_passives[p.id] = p
-
-    def remove_global_passive(self, pid: str) -> None:
-        if pid not in self.global_passives:
-            raise NotFound(f"Global passive '{pid}' not found in match '{self.id}'.")
-        del self.global_passives[pid]
 
     def _apply_default_vars(self, entity: "Entity") -> None:
         """Fill `entity`'s MISSING vars from the system's
@@ -41608,7 +44055,11 @@ class Match:
             "round": self.round_number,
             "turn": self.active_index,
         }
-        entry.update(fields)
+        # Text made for a reply carries name markers (invisible characters
+        # with the match id): the log keeps the names as they were.
+        entry.update((k, say_plain_text(v) if isinstance(v, str)
+                      and any(ord(ch) in _MARKER_CHARS for ch in v) else v)
+                     for k, v in fields.items())
         by = COMMAND_USER.get()
         if by and "by" not in entry:
             entry["by"] = by
@@ -41770,7 +44221,7 @@ class Match:
             "access_limits": copy.deepcopy(self.access_limits),
             "unit_focus": dict(self.unit_focus),
             "bound_channels": copy.deepcopy(self.bound_channels),
-            "team_colors": dict(self.team_colors),
+            "team_colors": jcopy(self.team_colors),
             "color_enabled": bool(self.color_enabled),
             "channel_views": {
                 ck: {mn: [int(v[0]), int(v[1])] for mn, v in views.items()
@@ -42165,9 +44616,13 @@ class Match:
             for k, v in raw_bound.items() if isinstance(k, str)
         } if isinstance(raw_bound, dict) else {}
         raw_tc = d.get("team_colors", {})
+        # A colour is a name, `#rrggbb`, an [r, g, b] list or {color, ascii}
+        # (W27); keeping only text lost the others on every load, undo and
+        # rollback.
         m.team_colors = {
-            str(k): str(v) for k, v in raw_tc.items()
-            if isinstance(k, str) and isinstance(v, str)
+            str(k): jcopy(v) for k, v in raw_tc.items()
+            if isinstance(k, str) and color_ok(
+                v.get("color") if isinstance(v, dict) else v)
         } if isinstance(raw_tc, dict) else {}
         m.color_enabled = bool(d.get("color_enabled", True))
         raw_views = d.get("channel_views", {})
@@ -43851,12 +46306,6 @@ class Match:
             src, facing or self.tile_facing(x, y, mp), axes,
             cell=(x, y), mp=mp)
 
-    def tile_sprite(self, x: int, y: int, mp: "Map") -> Optional[str]:
-        """The sprite key for the tile at (x, y) of map `mp` (see
-        tile_sprite_info). None when unset."""
-        info = self.tile_sprite_info(x, y, mp)
-        return info[0] if info else None
-
     def zone_sprite_info(self, name: str, mp: "Map",
                          cell: Optional[Tuple[int, int]] = None
                          ) -> Optional[Tuple[str, bool, bool]]:
@@ -43870,11 +46319,6 @@ class Match:
         axes = self._mirror_axes(self.zone_data_spec(z, "sprite_mirror"))
         return self._facing_sprite(src, self.zone_facing(name, mp), axes,
                                    cell=cell, mp=mp)
-
-    def zone_sprite(self, name: str, mp: "Map") -> Optional[str]:
-        """The sprite key for zone `name` of map `mp`, or None."""
-        info = self.zone_sprite_info(name, mp)
-        return info[0] if info else None
 
     def zone_glyph(self, name: str, mp: "Map") -> Optional[str]:
         """The glyph for zone `name` of map `mp`: `glyphs.<facing>` then
@@ -43896,17 +46340,6 @@ class Match:
         return {"sprite": key,
                 "mode": mode if mode in ("stretch", "tile", "center")
                 else "stretch"}
-
-    def tile_glyph(self, x: int, y: int, mp: "Map",
-                   src: Optional[List[Dict[str, Any]]] = None,
-                   facing: Optional[str] = None) -> Optional[str]:
-        """The glyph for the tile at (x, y) of map `mp`: `glyphs.<facing>`
-        then `glyph`, the instance's data before the template's (both
-        renderers read it). None when unset. `src` / `facing`: its look
-        sources and facing when the caller has them."""
-        return self._facing_glyph(
-            self._tile_look_sources(x, y, mp) if src is None else src,
-            facing or self.tile_facing(x, y, mp))
 
     @staticmethod
     def _cell_facing(cell: Any) -> str:
@@ -44357,7 +46790,7 @@ class Match:
             # to a priority pass below. Mounted riders are aboard: hidden
             # ones don't draw (the vehicle does); visible (region-slot) ones
             # draw over the vehicle in the priority pass below.
-            if e.is_glued_part or e.is_region_part or e.is_mounted \
+            if e.is_glued_part or e.is_region_part or e.is_aboard \
                     or e.map != mp.name:
                 continue
             if not self.entity_visible_to(e.id, pov_team):
@@ -44398,6 +46831,7 @@ class Match:
         if bool(self.rules.get("part_custom_glyph_priority", True)) and "entities" not in hidden:
             for e in self.entities.values():
                 if not e.is_region_part or e.map != mp.name \
+                        or e.is_hidden_rider \
                         or not self.entity_has_custom_glyph(e):
                     continue
                 if not self.entity_visible_to(e.id, pov_team):
@@ -44563,7 +46997,7 @@ class Match:
             seen.add(e.id)
             if e.is_mounted and not e.is_visible_rider:
                 nxt = self.entities.get(e.mounted_on or "")
-            elif e.is_glued_part or (
+            elif e.is_glued_part or e.is_hidden_rider or (
                     e.is_region_part and not self.entity_has_custom_glyph(e)):
                 nxt = self.entities.get(e.part_of or "")
             else:
@@ -44964,7 +47398,7 @@ class Match:
             for e in self.entities.values():
                 if not getattr(e, "is_alive", True):
                     continue
-                if e.is_glued_part or e.is_region_part or e.is_mounted \
+                if e.is_glued_part or e.is_region_part or e.is_aboard \
                         or e.map != mp.name:
                     continue
                 if not self.entity_visible_to(e.id, pov_team):
@@ -44983,7 +47417,8 @@ class Match:
             # Region parts with a custom sprite/glyph, over their parent.
             if bool(self.rules.get("part_custom_glyph_priority", True)):
                 for e in self.entities.values():
-                    if not e.is_region_part or e.map != mp.name:
+                    if not e.is_region_part or e.map != mp.name \
+                            or e.is_hidden_rider:
                         continue
                     if not (self.entity_has_custom_sprite(e)
                             or self.entity_has_custom_glyph(e)):
@@ -45071,13 +47506,87 @@ class Match:
         """Turn `e` to the direction `raw` names (any normalize_direction
         alias) or rotate it one step with cw/ccw. Raises VTTError on an
         unknown direction, or a diagonal while allow_diagonal_facing is off.
-        Riders in a facing-relative slot region are re-seated, since the
-        region turns with the vehicle. Returns the new facing."""
+        The parts that turn with it do (turn_unit), and riders in a
+        facing-relative slot region, its own or a turned part's, are
+        re-seated, since the region turns with the vehicle. Returns the new
+        facing."""
         canon = self.checked_facing(raw, e.facing)
-        e.facing = canon
-        self._restamp_riders_for(e.id)
-        self._restamp_region_parts(e.id)
+        for uid in [e.id] + self.turn_unit(e, canon):
+            self._restamp_riders_for(uid)
+            self._restamp_region_parts(uid)
         return canon
+
+    def part_turns_with_body(self, p: "Entity") -> bool:
+        """Whether body part `p` turns when its body does: its
+        `__turns_with_body` var, else a glued or region part follows the
+        parts_turn_with_body rule; a part on its own cell (located, a snake
+        segment) keeps its own facing."""
+        if not p.is_part:
+            return False
+        ov = p.vars.get("__turns_with_body")
+        if isinstance(ov, str):
+            ov = ov.strip().lower() in ("true", "yes", "on", "1")
+        if ov is not None:
+            return bool(ov)
+        if not (p.is_glued_part or p.is_region_part):
+            return False
+        return bool(self.rules.get("parts_turn_with_body", True))
+
+    def facing_order(self, ids: List[str], rotate: bool) -> List[str]:
+        """The members of a group facing command in the order they turn:
+        bodies before their parts, since a body turning later would take a
+        part past the direction it was given. A rotation (cw / ccw) leaves
+        out the parts that turn with another member already."""
+        depth: Dict[str, int] = {}
+        carried: Set[str] = set()
+        for eid in ids:
+            e, seen, along = self.entities.get(eid), {eid}, True
+            while e is not None and e.is_part and e.part_of not in seen:
+                along = along and self.part_turns_with_body(e)
+                seen.add(e.part_of)
+                if along and e.part_of in ids:
+                    carried.add(eid)
+                e = self.entities[e.part_of]
+            depth[eid] = len(seen)
+        return [i for i in sorted(ids, key=lambda i: depth[i])
+                if not (rotate and i in carried)]
+
+    def _turned_along(self, facing: str, was: str, now: str) -> str:
+        """`facing` turned by as much as `was` turned to become `now`. While
+        allow_diagonal_facing is off, a diagonal that comes out (the body had
+        one from before the rule changed) goes on to the cardinal beside it
+        on `now`'s side."""
+        ring = DIRECTION_CW_ORDER_8
+        if not all(d in ring for d in (facing, was, now)):
+            return now if now in ring else facing
+        i = (ring.index(facing) + ring.index(now) - ring.index(was)) % 8
+        if ring[i] in DIAGONAL_DIRECTIONS \
+                and not self.rules.get("allow_diagonal_facing", False):
+            i = (i + (1 if (ring.index(now) - i) % 8 <= 4 else -1)) % 8
+        return ring[i]
+
+    def turn_unit(self, e: "Entity", new: str) -> List[str]:
+        """Set `e`'s facing to `new` and turn the parts that turn with it by
+        the same amount, theirs with them. Returns the ids of the parts
+        turned; the caller re-seats riders and re-stamps region parts when
+        nothing moves the body right after."""
+        was = e.facing
+        e.facing = new
+        turned: List[str] = []
+        if was == new:
+            return turned
+        todo = [(e, was, new)]
+        while todo:
+            body, was, new = todo.pop()
+            for p in self.entity_parts(body.id):
+                if p.id in turned or p.id == e.id \
+                        or not self.part_turns_with_body(p):
+                    continue
+                old = p.facing
+                p.facing = self._turned_along(old, was, new)
+                turned.append(p.id)
+                todo.append((p, old, p.facing))
+        return turned
 
     def checked_facing(self, raw: Any, current: str = "up") -> Direction:
         """The facing `raw` names (any normalize_direction alias), or
@@ -45293,7 +47802,7 @@ class Match:
         carries it), refused when it isn't."""
         # Mounts: a member riding a vehicle has its position controlled by
         # the vehicle, not the group, so it must not be force-moved here.
-        mounted = [eid for eid in members if self.entities[eid].is_mounted]
+        mounted = [eid for eid in members if self.entities[eid].is_aboard]
         if mounted:
             mode = str(self.rules.get("mount_group_move_mode", "skip"))
             if mode == "abort":
@@ -45321,6 +47830,7 @@ class Match:
             members = [eid for eid in members if eid not in roots]
         return members
 
+    @_move_kind("walk")
     def move_group_dirs(
         self, group_name: str, moves: List[Tuple[str, int]],
         *, fire_hooks: bool = True,
@@ -45428,59 +47938,61 @@ class Match:
         # Geometric invariant (same shift vector for all members)
         # guarantees no intra-group collision; we still walk each
         # member's path one cell at a time so on_enter / on_exit fire
-        # per intermediate tile (same as single-entity move_dirs).
+        # per intermediate tile (same as single-entity move_dirs). A hook
+        # dropping a unit on a member's end makes that member stop short
+        # (Entity._walk_steps); the members after it check their ends
+        # before their first step, and pass over only the members still
+        # to walk.
         log: List[str] = []
-        for eid, path in plans.items():
-            # An earlier member's hooks may have removed this one (or it
-            # died on a previous step): skip / stop, like move_dirs.
-            e = self.entities.get(eid)
-            if e is None:
-                continue
-            origin_x, origin_y = e.x, e.y
-            placed = (e.map, e.x, e.y)
-            for nx, ny, facing in path:
-                if eid not in self.entities:
-                    break
-                # A hook moved it (a teleporter, a hatch onto another map):
-                # its walk ends there (see Entity.move_dirs).
-                if (e.map, e.x, e.y) != placed:
-                    break
-                # Footprint-aware per-step hooks (a multi-tile member must
-                # fire tile/zone hooks for EVERY covered cell it vacates /
-                # enters, not just its anchor) — identical to the anchor
-                # form for a 1×1 member, matching Entity.move_dirs.
-                step_from_x, step_from_y = e.x, e.y
-                old_cells = self.entity_cells(e, e.x, e.y)
-                new_cells = self.entity_cells(e, nx, ny)
-                if fire_hooks:
-                    log.extend(self.fire_footprint_tile_exit(eid, old_cells, new_cells))
-                    log.extend(self.fire_footprint_zone_exit(eid, old_cells, new_cells))
-                e.facing = facing
-                e.move_to(nx, ny)
-                placed = (e.map, nx, ny)
-                if fire_hooks:
-                    log.extend(self.fire_footprint_tile_enter(eid, old_cells, new_cells))
-                    log.extend(self.fire_footprint_zone_enter(
-                        eid, old_cells, new_cells, False))
-                    # Per-step entity hook, AFTER on_enter (so a passive sees
-                    # the just-entered tile's effect) — full parity with
-                    # single-entity move_dirs, which group move previously
-                    # lacked. Drives per-cell reactions and snake-trail follow.
-                    log.extend(self.fire_entity_step(
-                        eid, step_from_x, step_from_y, nx, ny,
-                    ))
-            if fire_hooks and path and eid in self.entities \
-                    and (e.map, e.x, e.y) == placed:
-                final_cells = self.entity_cells(e, e.x, e.y)
-                log.extend(self.fire_footprint_tile_stop(eid, final_cells))
-                log.extend(self.fire_footprint_zone_stop(eid, final_cells))
-                # on_entity_moved per group member, once per member
-                # (mirrors single-entity move_dirs semantics).
-                log.extend(self.fire_entity_moved(
-                    eid, origin_x, origin_y, e.x, e.y,
-                ))
+        walked: Set[str] = set()
+        # One watch for the whole group: what an earlier member's hooks
+        # (or its own walk) moved reads as a change at the next member's
+        # first step.
+        watch = (self.walk_watch(self.entities[members[0]])
+                 if fire_hooks else None)
+        try:
+            for eid, path in plans.items():
+                # An earlier member's hooks may have removed this one (or
+                # it died on a previous step): skip / stop, like move_dirs.
+                e = self.entities.get(eid)
+                if e is None:
+                    continue
+                origin_x, origin_y = e.x, e.y
+                if watch is not None:
+                    watch["eid"] = eid
+                    watch["left"] = False
+                extra = tuple(x for x in members
+                              if x not in walked and x != eid)
+                log.extend(e._walk_steps(self, path, self.move_mark(e), True,
+                                         fire_hooks, watch, extra))
+                walked.add(eid)
+                log.extend(self._group_member_stop(
+                    e, path, origin_x, origin_y, fire_hooks,
+                    watch is not None and watch.get("left")))
+        finally:
+            if watch is not None:
+                self.walk_watch_end(watch)
         total_steps = sum(max(1, int(n)) for _, n in moves)
         return len(members), total_steps, log
+
+    def _group_member_stop(self, e: "Entity", path: List[Tuple[int, int, str]],
+                           origin_x: int, origin_y: int, fire_hooks: bool,
+                           left: bool) -> List[str]:
+        """A group walk member's stop and moved hooks once its steps are
+        done (none when a hook removed it or moved it off its path)."""
+        log: List[str] = []
+        eid = e.id
+        if fire_hooks and path and eid in self.entities and not left:
+            mark = self.move_mark(e)
+            log.extend(self._stopping_hooks(e))
+            if self.move_settled(e, mark):
+                return log
+            # on_entity_moved per group member, once per member
+            # (mirrors single-entity move_dirs semantics).
+            log.extend(self.fire_entity_moved(
+                eid, origin_x, origin_y, e.x, e.y,
+            ))
+        return log
 
     # ---- group teleport in formation (#604) -------------------------------
     @_move_kind("tp")
@@ -45670,8 +48182,8 @@ class Match:
                 else:
                     log.extend(self._group_tp_one(e, ax, ay, dest, ignore,
                                                   fire_hooks))
-                if eid in self.entities:
-                    moved.append((eid, ax, ay))
+                if self.entities.get(eid) is e:
+                    moved.append((eid, e.x, e.y))
         except VTTError as ex:
             from action import _rollback_match
             _rollback_match(self, None, pre)
@@ -45689,33 +48201,34 @@ class Match:
         """One member of a group teleport on its own map (Entity.tp's hook
         order), its landing checked again against the units that stay: an
         earlier member's hook may have put one there."""
-        for cx, cy in self.entity_cells(e, x, y):
-            if not mp.in_bounds(cx, cy):
-                raise OutOfBounds(f"({cx},{cy}) {mp.off_text(cx, cy)}")
-            if not e.is_cell_stackable:
-                occ = self.cell_occupant(cx, cy, ignore, mp)
-                if occ is not None:
-                    raise Occupied(f"`{e.id}` would land on ({cx},{cy}), "
-                                   f"{self.occupied_text(occ)}")
+        def lands() -> None:
+            for cx, cy in self.entity_cells(e, x, y):
+                if not mp.in_bounds(cx, cy):
+                    raise OutOfBounds(f"({cx},{cy}) {mp.off_text(cx, cy)}")
+                if not e.is_cell_stackable:
+                    occ = self.cell_occupant(cx, cy, ignore, mp)
+                    if occ is not None:
+                        raise Occupied(f"`{e.id}` would land on ({cx},{cy}), "
+                                       f"{self.occupied_text(occ)}")
+        lands()
         log: List[str] = []
         old_x, old_y = e.x, e.y
         old_cells = self.entity_cells(e, old_x, old_y)
         new_cells = self.entity_cells(e, x, y)
         if (old_x, old_y) == (x, y):
             return log
+        riders = self.carried_rider_cells(e.id) if fire_hooks else []
         if fire_hooks:
-            log.extend(self.fire_footprint_tile_exit(e.id, old_cells, new_cells))
-            log.extend(self.fire_footprint_zone_exit(e.id, old_cells, new_cells))
-            if e.id not in self.entities:
+            mark = self.move_mark(e)
+            log.extend(self._leaving_hooks(e, old_cells, new_cells, mark))
+            if self.move_settled(e, mark):
                 return log
+            lands()              # its own exit hooks may have changed that
+            new_cells = self.entity_cells(e, x, y)
         e.move_to(x, y)
         if fire_hooks:
-            log.extend(self.fire_footprint_tile_enter(e.id, old_cells, new_cells))
-            log.extend(self.fire_footprint_tile_stop(e.id, new_cells))
-            log.extend(self.fire_footprint_zone_enter(e.id, old_cells,
-                                                      new_cells, True))
-            if e.id in self.entities:
-                log.extend(self.fire_entity_moved(e.id, old_x, old_y, x, y))
+            log.extend(self._landing_hooks(e, old_x, old_y, old_cells,
+                                           new_cells, riders))
         return log
 
     def _surface_mark(self) -> Tuple[Optional[List[str]], int]:
@@ -45790,14 +48303,17 @@ class Match:
                 # A unit that left without a corpse: the name it had (V37:
                 # it read as its raw id); the filter judges its last cell.
                 name = gone[0]
-                name = str(name).replace(UNIT_LINE_TAG, "")
-                return f"{UNIT_LINE_TAG}#{self.id}|{eid}|{name}{UNIT_LINE_TAG}"
+                return self._name_marker(eid, name)
             # A corpse record keeps the unit under `entity` (Y9: its
             # top-level `name` doesn't exist, so a dead unit read by id).
             rec = loc[2] if isinstance(loc[2], dict) else {}
             ent = rec.get("entity")
             name = ent.get("name", eid) if isinstance(ent, dict) else eid
-        name = str(name).replace(UNIT_LINE_TAG, "")
+        return self._name_marker(eid, name)
+
+    def _name_marker(self, eid: str, name: Any) -> str:
+        """The SAY_NAME_RE marker of unit `eid`, called `name`."""
+        name = soft_breaks(str(name).translate(_MARKER_CHARS))
         return f"{UNIT_LINE_TAG}#{self.id}|{eid}|{name}{UNIT_LINE_TAG}"
 
     def action_actor_gone_line(self, actor_id: str, action_name: str,
@@ -45911,10 +48427,10 @@ class Match:
                 f"{UNIT_LINE_TAG}" for o, t in shown)
         else:
             rolls_text = DICE_ROLL_SEP.join(t for _o, t in shown)
-        return (fmt.replace("{rolls}", rolls_text)
-                .replace("{actor_name}", self.say_name(actor_id))
-                .replace("{actor}", actor_id)
-                .replace("{action}", action_name))
+        return soft_breaks(fmt.replace("{rolls}", rolls_text)
+                           .replace("{actor_name}", self.say_name(actor_id))
+                           .replace("{actor}", actor_id)
+                           .replace("{action}", action_name))
 
     def say_tag(self, about: Optional[str]) -> str:
         """The tag a say() line about unit or corpse `about` starts with
@@ -45947,9 +48463,11 @@ class Match:
             self.surface_log(self.private_lines([text]))
             return
         if team is not None:
-            line = f"{UNIT_LINE_TAG}@{str(team).replace(UNIT_LINE_TAG, '')}{UNIT_LINE_TAG}{text}"
+            line = (f"{UNIT_LINE_TAG}@{str(team).replace(UNIT_LINE_TAG, '')}"
+                    f"{UNIT_LINE_TAG}{soft_breaks(text)}")
         else:
-            line = (self.say_tag(about) if about != "" else "") + text
+            line = (self.say_tag(about) if about != "" else "") \
+                + soft_breaks(text)
             self.log_event("say", message=say_plain_text(text))
         self.surface_log([line])
 
@@ -47338,6 +49856,14 @@ SECRET_RULES = frozenset(n for n, spec in RULES_REGISTRY.items()
 # GM's formula text does (formula_text_visibility, FORMULA_TEXT_HIDDEN).
 FORMULA_RULES = frozenset(n for n, spec in RULES_REGISTRY.items()
                           if spec["schema"].get("formula"))
+# Rules holding vars to fill in, as {dotted path -> value}.
+DEFAULT_VAR_RULES = ("default_entity_vars", "default_match_vars",
+                     "default_map_vars", "segment_split_head_template")
+# Rules whose value may hold formulas inside it.
+FORMULA_HOLDING_RULES = frozenset(DEFAULT_VAR_RULES) | {
+    "default_entity_passives", "line_kinds", "modifier_stack_groups",
+    "team_sprite_effects", "active_unit_sprite_effects",
+    "corpse_sprite_effects"}
 
 VAR_NAME_RULES = ("hp_var", "max_hp_var", "turnorder_var", "team_var",
                   "part_name_var", "footprint_width_var", "footprint_height_var",
@@ -47943,6 +50469,9 @@ class MatchManager:
                 s.removed[key] = gone
             else:
                 s.removed.pop(key, None)
+        elif key in MERGE_RULES and same_value(
+                new, DEFAULT_SYSTEM_SETTINGS.get(key)):
+            s.settings.pop(key, None)       # nothing of its own left
         else:
             s.set(key, copy.deepcopy(new))
 
@@ -48004,6 +50533,95 @@ class MatchManager:
                 notes.append(f"`{x.name}`'s own `{old}` is its own `{new}` "
                              f"now.")
         return notes
+
+    def system_rename_refs(self, s: "GameSystem", kind: str, old: str,
+                           new: str) -> List[str]:
+        """After `s` renamed entry `old` of library `kind` to `new`: what
+        else names the entry follows, in `s`'s other libraries and in the
+        own entries of every system inheriting from it. A status is named
+        by other statuses (removes, blocked_by, suspended_by, immunities,
+        resistances), zone and tile grants and default unit vars; a zone
+        definition by a status's aura and `expires_into`; a tile template
+        by `expires_into` and a default map's ground. (A match's own
+        rename does the same: Match.rename_status, rename_zone_def,
+        rename_tile_template.) Returns a line per system changed."""
+        def grants_and_auras(lib: str, e: Any) -> bool:
+            if kind == "status_definitions":
+                if lib == "status_definitions":
+                    return Match._rename_status_def(e, old, new)
+                return Match._rename_grant(e, old, new)
+            into = Match._rename_expires_into(e.get("data"), old, new)
+            if kind == "zone_definitions" and lib == "status_definitions":
+                levels = e.get("levels")
+                recs = [e] + (list(levels.values())
+                              if isinstance(levels, dict) else [])
+                return any([Match._rename_aura_def(r, old, new)
+                            for r in recs])
+            return into
+        libs = {"status_definitions": ("status_definitions",
+                                       "zone_definitions", "tile_templates"),
+                "zone_definitions": ("zone_definitions",
+                                     "status_definitions"),
+                "tile_templates": ("tile_templates",)}.get(kind, ())
+        words = {"status_definitions": "status", "zone_definitions":
+                 "zone definition", "tile_templates": "tile template"}
+        def own_rule(x: "GameSystem", rule: str) -> Any:
+            r = x.settings.get(rule)
+            return None if r is None else r.value
+        out: List[str] = []
+        moved: Dict[str, Dict[str, str]] = {}
+        touched: List[str] = []
+        for x in sorted(self.systems.values(), key=lambda g: g.name):
+            if x is not s and s not in self.system_chain(x)[:-1]:
+                continue
+            bits: List[str] = []
+            for lib in libs:
+                entries = (self.system_library(x, lib) if x is s
+                           else copy.deepcopy(getattr(x, lib)))
+                hit = [n for n, e in entries.items() if isinstance(e, dict)
+                       and grants_and_auras(lib, e)]
+                if not hit:
+                    continue
+                if x is s:
+                    self.system_library_write(x, lib, entries)
+                else:
+                    setattr(x, lib, entries)
+                bits.append(f"{words[lib]} "
+                            + ", ".join(f"`{n}`" for n in sorted(hit)))
+            rules = False
+            for rule, noun in ((("default_entity_vars", "default unit vars"),
+                                ("segment_split_head_template",
+                                 "split head vars"))
+                               if kind == "status_definitions" else ()):
+                own = own_rule(x, rule)
+                dv = (Match._rename_status_default_vars(
+                          own, old, new, moved.setdefault(rule, {}))
+                      if isinstance(own, dict) else None)
+                if dv is not None:
+                    x.set(rule, dv)
+                    bits.append(noun)
+                    rules = True
+            gvar = str(self.system_value(x, "map_ground_var"))
+            maps = own_rule(x, "default_map_vars")
+            if kind == "tile_templates" and isinstance(maps, dict) \
+                    and maps.get(gvar) == old:
+                x.set("default_map_vars", dict(maps, **{gvar: new}))
+                bits.append("the default map ground")
+                rules = True
+            touched += [x.name] if rules else []
+            if bits:
+                out.append(f"`{x.name}`: " + "; ".join(bits)
+                           + f" name{'' if len(bits) > 1 else 's'} "
+                             f"`{new}` now.")
+        # A hide of an inherited default var follows its path.
+        for x in self.systems.values():
+            for rule, paths in moved.items():
+                gone = x.removed.get(rule)
+                if paths and gone and s in self.system_chain(x):
+                    x.removed[rule] = [paths.get(p, p) for p in gone]
+        for name in touched:
+            self.refresh_match_rules(name)
+        return out
 
     def system_unset(self, s: "GameSystem", key: str,
                      entry: Optional[str] = None) -> bool:
@@ -48215,14 +50833,6 @@ class MatchManager:
 
     def lib_dirs(self, lib: str) -> Set[str]:
         return self.library_dirs.setdefault(lib, set())
-
-    def lib_in_folder(self, lib: str, folder: str,
-                      deep: bool = True) -> List[str]:
-        """The entries of `folder` (with its subfolders' when deep), by
-        name."""
-        return sorted(n for n in self.lib_entries(lib)
-                      if (folder_within(self.lib_folder(lib, n), folder)
-                          if deep else self.lib_folder(lib, n) == folder))
 
     def lib_reset(self, lib: str) -> None:
         self.library_folders[lib] = {}
@@ -48459,12 +51069,16 @@ class MatchManager:
                       tx: int, ty: int, log: List[str],
                       dmap: str) -> None:
         """copy_entity's spawn pass: each unit of the body (parents first)
-        into `dest`, anchored at (tx, ty) of its map `dmap`."""
-        for oid in order:
-            oe = src.entities[oid]
-            # A unit arriving in another match has used nothing there.
-            ne = Entity.from_dict(dict(oe.to_dict(), id=idmap[oid],
-                                       actions_seen={}))
+        into `dest`, anchored at (tx, ty) of its map `dmap`. A part whose
+        body a spawn hook removed meanwhile isn't made."""
+        follows = {idmap[oid]: idmap.get(src.entities[oid].vars.get(
+            "__follows")) for oid in order}
+        for oid, oe in [(oid, src.entities[oid]) for oid in order]:
+            # A unit arriving in another match has used nothing there, and
+            # its passives and the traps it met keep nothing of it there.
+            ne = Entity.from_dict(dict(
+                {k: v for k, v in oe.to_dict().items()
+                 if k not in UNIT_HISTORY_KEYS}, id=idmap[oid]))
             # Its cooldowns' "used this turn" stamps were the old match's
             # clock (L73).
             strip_cooldown_stamps(ne.vars)
@@ -48486,11 +51100,13 @@ class MatchManager:
             ne.status = without_zone_grants(ne.status)
             if ne.part_of:
                 ne.part_of = idmap.get(ne.part_of, ne.part_of)
+                if ne.part_of not in dest.entities:
+                    continue
             # Segment chains: remap the `__follows` back-pointer (an entity id)
             # like part_of, so a copied/transferred snake keeps its chain.
             fol = ne.vars.get("__follows")
             if fol in idmap:
-                ne.vars["__follows"] = idmap[fol]
+                ne.vars["__follows"] = dest.live_follow(idmap[fol], follows)
                 ne.mark_changed()
             elif fol is not None:
                 # Points outside the copied body: it would dangle in the
@@ -48501,12 +51117,27 @@ class MatchManager:
             # transferred path-mode snake re-lays at its new location, not the
             # source's (same delta the anchor moves by).
             Match._shift_snake_path_vars(ne.vars, tx - e.x, ty - e.y)
-            if oid == e.id or not oe.is_located_part:
+            if oid == e.id:
                 px, py = tx, ty
-            else:  # a located part keeps its offset from the anchor
-                px, py = tx + (oe.x - e.x), ty + (oe.y - e.y)
+            else:
+                # Where its body stands now (a spawn hook may have moved
+                # it); a located part keeps its offset from the anchor.
+                root = dest.entities.get(idmap[e.id])
+                on = root if oe.is_located_part and root is not None \
+                    else dest.entities[ne.part_of]
+                px, py, dmap = on.x, on.y, on.map
+                if oe.is_located_part:
+                    px, py = px + (oe.x - e.x), py + (oe.y - e.y)
             _, slog = ne.spawn(dest, px, py, map_name=dmap)
             log.extend(slog)
+            # It faces as it did (a spawn turns it the
+            # spawn_face_toward_center way), its region parts and seats
+            # with it, as a clone, a revive and a stamp keep theirs.
+            if dest.entities.get(ne.id) is ne and ne.facing != oe.facing:
+                try:
+                    dest.set_entity_facing(ne, oe.facing)
+                except VTTError as ex:
+                    log.append(f"⚠️ `{ne.id}` keeps facing {ne.facing}: {ex}")
             if oid == e.id and (ne.x, ne.y) != (px, py):
                 # spawn_block_mode nearest moved it (#556): its located
                 # parts and trail follow where it landed.
@@ -48816,10 +51447,11 @@ _TRACE_FILE_RE = re.compile(r'File "([^"]+)"')
 # An absolute path in an error message (an OSError names the file it
 # failed on): an admin reading the log mustn't learn the host's folders, so
 # only its last part stays (`…/history`).
-_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)[^\s'\"]*")
+# A slash inside a word is no path ("Input/output error").
+_ABS_PATH_RE = re.compile(r"(?<![\w.…])(?:[A-Za-z]:[\\/]|/)[^\s'\"]*")
 
 
-def _redact_paths(text: str) -> str:
+def redact_paths(text: str) -> str:
     return _ABS_PATH_RE.sub(
         lambda mt: "…/" + os.path.basename(mt.group(0).rstrip("/\\"))
         if len(mt.group(0)) > 1 else mt.group(0), text)
@@ -48888,7 +51520,7 @@ class CrashLog:
             type(exc), exc, exc.__traceback__))
         # File names only: an admin reading the log mustn't learn the
         # host's folders.
-        trace = _redact_paths(_TRACE_FILE_RE.sub(
+        trace = redact_paths(_TRACE_FILE_RE.sub(
             lambda mt: f'File "{os.path.basename(mt.group(1))}"', trace))
         if len(trace) > _CRASH_TRACE_MAX:
             trace = "...\n" + trace[-_CRASH_TRACE_MAX:]
@@ -48902,7 +51534,7 @@ class CrashLog:
             "user_name": c.get("user_name"),
             "command": (c.get("command") or "")[:_CRASH_TEXT_MAX],
             "where": where[:_CRASH_TEXT_MAX],
-            "error": _redact_paths(
+            "error": redact_paths(
                 f"{type(exc).__name__}: {exc}")[:_CRASH_TEXT_MAX],
             "trace": trace,
         })

@@ -2788,3 +2788,629 @@ reproduced on `b2fb4b7` before the fix. Scenarios 1381-1398.
   source ends at once under if_source_lost remove (1401); a host's
   `!foreach` in a team-view channel skips hidden units unless
   pov_host_names_hidden (1402).
+
+## Pass 56 (by hand: team statuses, taunt and fear, line kinds, shapes, auras, spawns, named selectors; the replay differential over the whole suite)
+
+By hand: charm and home teams through template save / spawn, revive,
+transform, replace, revert, status rename and a cleared `team_while`;
+taunt and fear on a 2x2 source with a located tail, list and location
+targets, a source transferred to another match; cone and occluded auras on
+a 2x2 body through turns (diagonals too), undo, transform, a cross-map
+move, prefab stamps, `!map copy` and death; line kinds without a caster,
+with bad filters, `when:` errors, voids and huge sizes; shaped zone
+placement at the map's edge and every facing; grow and shrink with hooks,
+undo and auras; zone spawns with located parts, `fit=anchor`, auras and
+another map; spawn overrides against var schemas; zone listings under fog
+naming a hidden anchor (clean). A command fuzzer over the newest commands
+(16 seeds, ~5,000 commands) found the first bug below. The replay
+differential (every scenario's journals exported and replayed into a fresh
+server under the same id) over all 1545 scenarios found the journal bugs;
+what remains are owner limits changed mid-scenario with `!owner ceiling`
+(1433, 1439, 1545), which the journal doesn't carry, like
+watcher_unit_checks.
+  - **Named selector with a quoted word** (1546): `selector_words` split
+    the stored text as a command line, whose first word is the command
+    root, so `!selector def x where:"..."` then `!find @x` answered
+    "💥 No closing quotation". The text is now stored with each word
+    quoted only where needed (`selector_text`) and read back with
+    `!find`'s splitter (`selector_split`, also in the system import
+    check). A `where:` failing inside a named selector printed no ⚠️;
+    `_selector_notes` now reads the selector's own words
+    (`_NamedSet.preds`). The formula index reads every quoted form of a
+    `where:` word.
+  - **`__home_team` written by hand** (1546): a GM write or delete of the
+    engine's home team was accepted: deleting it mid-charm lost the home
+    team, writing it on a unit with no team status left a stray key that
+    changed the team at the next status change. `write_var`,
+    `remove_var` and spawn overrides refuse it naming the team var.
+  - **A system edit's settling missing from the journal** (1547): `!system`
+    commands are journaled as `systems` entries only, and the hash such an
+    entry takes includes what the command's settling did afterwards
+    (side_auto_end passing a side, an unanswered window closing, the
+    end-of-command settling, the watcher poll). The replay applied the
+    rules alone and stopped matching (1428, 1429). The entry records the
+    command's channel and whether it showed the match (`ch`, `here`); a
+    replay of such an entry runs the same settling in that channel
+    (`_replay_system_settle`), `_settle_after` judged against the state
+    before the edit (a rule alone redraws no occluded aura; running it
+    unconditionally broke 1543's replay).
+  - **A binding's follow lost from the journal** (1547): the move of a
+    binding following its team (#634) ran after the command's journal
+    entry, and the storage commit's outside-state check skipped matches
+    already handled, so the move was never stored and the next entry
+    stopped matching (1469). It now runs after the journal's entries and
+    the server-wide record, and takes the two matches it changes out of
+    the handled set; `_journal_after` still runs if it raises.
+  - **Rename rewrite order** (1547): `!status rename ... templates=yes`
+    rewrote the unit's copy of a partial before the template, so the copy
+    kept an override equal to the new base, and a replay (template entries
+    first) left none (1493). `_rename_rewrite` now rewrites the templates
+    first; the unit's copy reads as back to the norm.
+  - **A body burst given a point** (1546): `burst 5 5 2 from=ogre`
+    answered "Unknown metric `5`"; it is refused naming the form `burst
+    from=ogre 2`.
+- Answered by the user, then built: a rider standing on its vehicle's
+  cells gets the zone hooks of where the vehicle carries it, move_kind
+  `carried` (1548; a zone moving or growing over it already fired them,
+  the vehicle's own walk didn't): `carry_riders` from every moving verb,
+  a walk carrying its riders each step (they waited at the start cell
+  until the walk ended). Tile hooks stay the vehicle's. A group walk
+  bound no move kind; it binds `walk`, as CLAUDE.md said. Owner limits
+  changed mid-game stay out of the journal: a replay can stop matching
+  where one cut the work (documented as a known limitation).
+
+A walk checked the cells it ends on only before its first step, so a
+hook that dropped a unit there mid-walk (a dismounted rider, a summon, a
+move) left the two overlapping: a 3x3 horse's acid zone dismounted its
+2x2 rider beside it, and the horse's last step covered the rider. Fixed
+(user call: stop the walk short). Walks and group walks watch the unit
+index while they go; when a unit outside the walker's moving body
+changed, the next step checks the end again (a snake's segments as they
+would trail too) and stops at the furthest position short of it where
+the body fits, with a `🛑` line and the usual stop hooks there. A push
+or a pull stops in front of a unit that appears in its path, as its own
+check does when it begins. The replies count the steps taken.
+
+## Pass 57 (by hand: the walk stop-short code, the formula index tools, the scripting bundle, var schemas)
+
+By hand: an adversarial read of pass 56's walk watch and carried riders
+(hidden riders, riders of riders, a rider killed or dismounted
+mid-walk, group walks with a member's hook moving another member, a
+snake, the 140-step walk past 2,000 units for cost); `!var rename`
+against private vars, modifier sources, partial-template markers,
+corpses with stored parts, system rules and libraries and var schemas;
+`!search replace=` and the rewriting renames against names a formula
+can't use and macro command text; `!template usedby / refs all /
+resync all` on parts, nested partials and corpses; Tab completion under
+a team view (clean); var schemas through set_vars, corpses, var_copy,
+transforms, templates, clones and the container helpers (clean); macro
+and `!run` control flow (`let`, `repeat`, `if`, `stop`, `fail`, cues,
+stepped macros, positions of refused lines); system library renames
+across a three-level chain with hides and `!system undo` (clean); group
+extra turns and `!turn reset` (clean).
+  - **A body grown mid-walk** (1550): a hook that widened the walker
+    (`footprint_w` from a zone's on_enter) let it end overlapping a unit,
+    past the map's edge or on a blocking tile, since the path had been
+    checked for the old body. The next step after a reshape judges the
+    rest of the path for the new body (`walk_stop_short(rejudge=)`), and
+    the walk or push stops where it fits with its `🛑` line.
+  - **`!var rename` left path lists behind** (1551): a unit's
+    `__private_vars` kept the old name, so a renamed private var showed to
+    players; `__modifier_sources` and the other source overrides kept it,
+    so a renamed container stopped giving its modifiers. The unit lists,
+    the system rules naming var paths (sources, tiebreak, transform keep,
+    action containers), var schemas (bounds too) and var labels follow
+    now (the system's with `system`, named without it).
+  - **`!var rename` skipped corpse parts and var schemas** (1551): a
+    corpse's stored body parts kept the old path (a revived arm had
+    neither), and a rename onto a schema'd path stored a value the schema
+    refuses. Both are covered; the schema refusal refuses the whole
+    rename. `!template usedby` now lists a corpse's stored parts holding
+    the partial.
+  - **`!search replace=` stored formulas that don't compile** (1552): only
+    parsing was checked, so `replace=__read` stored `say(__read(3))` and a
+    macro line `!eval __read(4)`, refused when they run. Each rewrite is
+    compiled as its slot runs it (`compile_problem`), the macro's `$()`
+    pieces and `!eval` bodies too; the rewriting renames use the same
+    check.
+  - **Macro control flow and `$( )`** (1552): `if $(entity[hero].hp) <
+    18` was refused as a bad `$()` argument (only a `let` took a `$( )`
+    around its whole formula). `let`, `if` / `elif` and `repeat` read
+    `$( ... )` pieces as parentheses, a `$(` in a string literal staying
+    text. A `repeat` whose count couldn't be read (or was negative)
+    skipped its block and ran the lines after it; it stops the macro, as
+    a bad `if` or `let` does.
+
+After the pass (user call): an id minted from a name ending in a digit
+takes `_` before its counter (`mk2`, `mk2_2`; it was `mk22`, which read
+as a copy of `mk`), for units, clones, prefab stamps and zones
+(`numbered_id`, 1553). A prefab stamp drops such a counter whole, so a
+saved `orc_1` stamps as `orc` (it stamped as `orc_`).
+
+## Pass 58 (the whole suite through variants, and metamorphic checks at every scenario's end)
+
+The regression says a scenario still does what it did. This pass ran every
+scenario again with its commands changed and compared: each command under
+`!dry` and `!simulate` first (nothing may change), under `!batch strict` and
+inside a nested batch (same reply, same state), with a restart before it,
+and every live object against its reloaded copy. At each scenario's end:
+`!match clone`, system export / import, prefab save + stamp, template save +
+spawn, `!map copy` and a rename there and back, each compared with the
+original. Plus a new formula-text leak probe and a formula fuzzer.
+  - **Looks lost on save** (1554): a zone's `looks` and `sprite_effects`, a
+    zone definition's `looks` and a team colour given as [r,g,b] or with
+    `ascii=` were left out of the saved form, so a restart, an undo, a
+    rollback or a prefab lost them.
+  - **Renames left references behind** (1555): `!status rename` missed
+    item grants, `suspended_by`, immunities and resistances in
+    definitions, level entries and instances, its aura zone (deleted and
+    made anew, with its data lost and enter hooks fired) and the data its
+    passives and watchers keep; zone definition and tile template renames
+    missed `expires_into`; a system's rename reported the references in its
+    other libraries without saving them and left inheriting systems behind;
+    `!func rename` dropped the description. A macro line holding `$(` as
+    text refused every rename after it had half happened.
+  - **Dry runs that weren't** (1556): `!dry` / `!simulate` ran `!var rename
+    ... system`, `templates=yes` renames and a confirmed `!search ...
+    replace=` over the system or the libraries for real. A choice menu
+    posted from a dry run, a simulation or a strict batch acted for real
+    when clicked, and let a strict batch go on. A warning said once stayed
+    spent after the run was put back.
+  - **Macro errors in containers** (1556): one inside `!batch` / `!foreach`
+    escaped as a crash that undid the whole batch. A one-line `!batch`,
+    `!dry` or `!simulate` lost the quotes of a raw JSON argument.
+  - **Prefabs** (1557): a rider of a rider couldn't be stamped or shown, a
+    unit standing on a wreck was left out without a note, `layered_sum`
+    statuses were refused, and a `unit` schema refused a reference to a
+    unit of the same stamp.
+  - **Formula text** (1558): `move_block`, `suspended_while`,
+    `__done_condition`, an action's `cooldown`, `when:` line kinds and
+    stack-group picks were readable under `formula_text_visibility host`.
+Left as they are, by design: approvals, offers and `!again` don't survive a
+restart, and a rerun line rolls new dice.
+
+## Pass 59 (more variants, round trips, leftovers, leak and oracle detectors, a crash fuzzer over argument counts)
+
+Variants: every command undone for real and redone, three runs of the
+suite under 20 random rule values per scenario, every unit made 2x2, every
+command opened and typed by a player. Round trips on every unit of every
+scenario: clone, copy to another match, transform + revert, resize + back;
+and each unit, zone, map or status removed, then the state scanned for its
+name. The POV leak and existence-oracle detectors (rebuilt: 74,529 commands
+with the default access and again with every command opened; what is left
+is `!ent clone` refusing a taken id) and a random
+command fuzzer (56,000 commands on the fixed code, none crashing; it finds
+the crashes below on the code before).
+  - **What a hidden passenger carries was outside** (1560): their region
+    parts and the units riding them were drawn on the vehicle, targeted
+    there, given zone hooks and shown to enemy views. `is_hidden_rider`
+    follows the carrying chain.
+  - **A big hidden passenger blocked map edits** (1561): a resize or a void
+    beside the vehicle was refused for, or killed, a rider whose own body
+    would have reached past it.
+  - **Clones and copies brought history** (1559): the per-unit data of
+    their passives, and a clone the statuses a zone, tile or item held on
+    the source. A copy or transfer turned toward the new map's centre.
+  - **A transform flattened layers** (1562): level 3 for 2 turns and level
+    1 for 5 arrived as level 3 for 5.
+  - **A stamped zone's cooldown never ran down** (1563): it counted on the
+    turns of the saved unit's old id.
+  - **Renames said nothing of saved data** (1564): templates and prefabs
+    holding the old name bring it back; they are listed.
+  - **Imports skipped look checks** (1565): a system file's zone looks,
+    effects and shapes were stored unread.
+  - **Crashes on a missing name** (1566): `!status action | action_tags |
+    passive | effect | overlay_effect` alone and `!zone map=<map>` alone.
+    The old fuzzers always typed something after a subcommand. `!map shape
+    <map>` without a mask took the name's last letter as the mask.
+  - **`!turn roll`** (1567): refused `@name` selectors, dropped the
+    query's warnings and read past a player's view, its count included.
+    The formula hint "`x` is a unit" confirmed a hidden unit's id.
+Not observable but cleaned up: a removed unit's done mark in a side waiting
+behind an extra turn, and its latest own turn.
+
+Built after the pass (user calls on its three questions):
+  - **What is applied beside a grant stays when the grant lets go**
+    (1568-1569): leaving lava took a stronger burn applied on top of it.
+    Checked as a property: 2,800 random sequences of applications,
+    countdowns, zone entries, exits and grant edits in every stack mode,
+    resistances and caps included, each compared with a unit no zone
+    touched.
+  - **`say()` / `print()` append values without a field** (1570).
+  - **`templates=yes` moves saved data** (1571-1572). Property: every
+    template expands to what it expanded to before with the name or path
+    moved (8,207 templates for a status rename, 0 differences; 9,035 for a
+    var rename, 4, each a variant built on a partial with a `path` of its
+    own, which follows its base).
+Found on the way: `!var rename` onto a path under a plain value replaced the
+value with a dict (1572); the formula index never read a carried map's
+formulas, a corpse part's, or a system tile template's grant_condition
+(1573).
+
+## Pass 60 (the Discord adapter under a fake Discord, Tab, twins, chaos)
+
+The first pass to run the Discord adapter as a whole: real discord.py with
+fake channels, messages and interactions holding Discord's own limits, the
+scenario suite typed through it with random clicks, expired buttons, posts
+the channel refuses and overlapping messages, a map and a roster board on
+every match, each board on screen compared with a fresh render after every
+command and click. It is kept as `run_discord.py` (user call): two full runs
+of 32,059 commands, about 2,000 clicks and 80,000 board comparisons each
+give 0 findings; a fifth of the scenarios on the code before the fixes gives
+148 (stale boards, boards of removed matches, crashes).
+
+Fixed (adapter; no scenario can reach it):
+  - **Boards stale after another channel's command:** a transfer into a
+    board's match, or a system edit, redrew only the boards of the match the
+    command ran on. A board of a removed match stayed on screen.
+  - **Two boards, one camera:** a map board and a state board in one channel
+    share it, and panning one left the other behind until the next command.
+  - **A former map board took over:** `!map autoupdate on` a second time left
+    the first board's arrows, and a click on it made the new board stop
+    updating. The new board replaces the old one now, and a click on a board
+    turned off leaves the live one alone.
+  - **Channels the bot can't post in:** `!map autoupdate on`, a player's
+    queued request and the adapter's own notices (a line with an open quote)
+    crashed there. A notice quoting a long pasted line passed 2,000
+    characters and failed too.
+  - **Cancel on a held command** was never saved: after a restart the command
+    was held again.
+  - **A "did you mean" pick** ran on whatever match the channel showed by
+    then.
+    - **An answered private choice** opened a dead menu again.
+  - **Double clicks** on a "did you mean" button or on Yes ran the command
+    twice (an undo went back twice as far); found once the kept script
+    pressed buttons twice.
+  - **A click that came too late** (Discord takes no answer after 3 s) used a
+    choice menu up, though the console says to click again.
+  - **A menu outliving an idle unload** changed a copy of the server that was
+    never saved.
+
+Fixed (engine):
+  - The GUI's canvas read private `legend` labels under `!as view`.
+  - `zone_add_cell`, `zone_remove_cell`, `zone_fill` and `zone_shift` edited
+    an aura until its next move undid it; `!ent var_add` / `clear_var`
+    refused a corpse their functions reach (1574).
+  - `!status apply <unit> <status> duration=4` was refused for want of a
+    level (1374).
+
+Checked clean: 96,000 Tab completions over the suite's own lines (no crash,
+none slow, no name a view hides); the journal replay differential, all but
+the three scenarios that change an owner limit midway; 8,100 command and
+formula pairs on equal boards; 6,600 steps of stateful chaos with 1,125
+exact undos under the spatial check.
+
+## Pass 61 (disk faults, twins, the forecast against real turns, servers interleaved)
+
+New angles: a data folder whose every write, rename and delete can fail or be
+cut short (or the process stops there), then a fresh load compared with
+memory; two ways of writing the same thing played side by side; the turn
+forecast against the turns that follow; servers interleaved in one process;
+scenarios mixed with each other's commands and with mutated numbers.
+
+Fixed (storage; 1575):
+  - **A journal entry cut short** joined the next entry's line, so the next
+    start dropped every entry after it.
+  - **A delete the disk refused** was forgotten: a removed match, or a
+    dropped journal segment, came back at the next start.
+  - **A save that failed halfway** left files the next save took for
+    unchanged, so the disk kept the older text.
+  - **Replacing or renaming a template** moved the old file away before the
+    new one was in place; a stop between lost both names.
+  - **A save refused by the storage limit** that had removed a match dropped
+    that match's journal.
+  - **A match under a used id** (`!match rerun`; removed and made again in
+    one command) kept the old match's journal segments and undo files, and
+    `!undo turn` could restore the deleted match's board.
+  - A crash reply named the host's file path.
+
+Fixed (turns; 1576-1578):
+  - `!turn next` in team mode could rest on a stunned side while another side
+    could act: a side met at a round's end and again at the next one's start
+    counted as every side having passed. A lone stunned side stopped each
+    round where unit mode runs its timer down.
+  - `!turn set <id>` before the first turn gave the turn to another unit when
+    the round's start re-sorted the order or a status held <id>.
+  - `!turn set` and ATB ran turn_start ticks before the on_turn_start
+    passives, the other way round from `!turn next`.
+  - A skipped side's units didn't count the turn as begun (own_turns); under
+    `deferred`, sides `!turn set` jumped over acted before the sides ahead.
+  - The forecast ignored turn_forecast_skips for sides and groups, a group's
+    split by team and a random_stable reshuffle of the side order.
+  - "Turn skipped" lines, the forecast and `!turn why` named a status to a
+    view it is hidden from.
+
+Fixed (other):
+  - `entities_on_los` / `entities_in_line_until` with a huge `width=` judged a
+    sight line per strip cell outside sight_check_limit (2.2 s on 150x150);
+    a strip was charged for its bounding box, so a diagonal one was refused
+    early (1579).
+  - An aura held by a status instance alone was laid only when another
+    status or definition had one (1580).
+  - The unit flags' listener was found by equality, so two empty sets were
+    one.
+  - `!help part` and `!help emit` named commands and a rule that don't exist.
+
+Checked clean: about 380 stops at a random file operation; 6,000 random
+strips against the old cells; every scenario with mutated numbers (no crash,
+no command over a second); 17,000 mixed commands on 730 boards; 1,020
+scenarios played three servers at a time; status fields in a definition, a
+level entry and an instance; zone fields and definition fields; one passive
+in five places; 3,193 commands named in texts; the sandbox around zone
+targets and the engine's proxies. After the fixes a failing disk leaves two
+things: the command that met the fault says so, and a server at its storage
+limit can end a few percent over it after two faults in a row.
+
+The disk harness is kept as `run_disk.py` (user call), rebuilt on the whole
+suite: every scenario's own commands meet the faults, with storage-heavy ones
+mixed in. A full run is about 37,000 commands, 1,100 refusals and 1,300 stops
+in a minute; a fifth of it gives 681 findings on the code before this pass and
+69 on the code before the fixes below. Seeds 4-8 are clean after them.
+
+Fixed while rebuilding it (1581-1582):
+  - **An undo step applied twice:** pruning a step merges its changes into the
+    next one's file, which then builds on an earlier step. A stop before the
+    index followed left the index naming the old base, and an undo restored a
+    board with a change in it twice.
+  - **A new server locked:** its first save wrote the match before
+    systems.json, and a stop between made the next start lock the server. A
+    server that had lost the race once never wrote systems.json again, since
+    a load took every file for written.
+  - **A channel without its match:** workspace.json went out before the match
+    it names.
+  - **`!match rerun` with a trash that refuses** crashed after replacing the
+    match and left the new journal on the old board. It is refused now, as
+    `!match remove` is, and changes nothing.
+  - Half-written files in the trash and beside the server folders stayed for
+    good; those the disk wouldn't delete went uncounted until a restart.
+  - **The journal behind the match:** after a crash in a batch that had
+    approved a request (a replay stopped matching), after `!match restore`,
+    and after a command that moved only the aura redraw's cursor. Found by
+    comparing the two after every command of the suite; no command leaves
+    them apart now.
+
+## Pass 62 (boards turned round, oracles from the docs, odd names, no-op commands between every two)
+
+New angles, each a way to know the right answer without the engine: a board
+and its turned or mirrored twin (about 80,000 spatial questions and 13,000
+moves, body parts, seats, auras, zones and prefab stamps included); modifier
+folds, resistance folds and damage packets written again from the rule texts;
+one shape text through every command that takes shapes; the suite with every
+unit's name made odd, with a second map in each match, on a board with 800
+more units, under two hash seeds, and with a save and load (or a restore, or a
+rename there and back) between every two commands; one match for 6,500
+commands, watching what grows.
+
+Fixed:
+  - **A two-line message leaked to views that can't see its unit** (1585):
+    the reply filter reads line by line and only the first line carried the
+    tag, so the second line of a death, damage or status format, or of
+    say_to(), showed everywhere. A marker with a break inside (a name typed
+    over two lines, a `{breakdown}` section) printed itself, unit id
+    included, or showed what only hosts read.
+  - **Zones came back in name order** (1586) from every saved form: an undo,
+    a formula taken back, a restart, a clone, a prefab. Of two zones on one
+    draw layer the one made later draws on top, so the board changed its
+    look.
+  - **Pulls steered by the anchor** (1583): a 3x3 body pulled from straight
+    ahead of its middle drifted sideways, and went on after its body covered
+    the point. cell_behind rounded an even-sized origin's middle down.
+  - **Regions on thin bodies** (1584): a region no cell lay on fell back to
+    the top-left cell, the bow at one facing and the stern at another. Riders
+    sharing a seat swapped sides when the vehicle turned round.
+  - **Sight checks of a line from a void or off-map cell** (1587) traced the
+    line between the cells left and could pass beside a wall; a void stopping
+    a `los=move` line inside its list stopped nothing. `!reveal_fog` refused
+    `los` after a cone's half angle or a line.
+
+Checked clean: the damage pipeline (3,675 packets), resistance (4,045 folds)
+and modifiers (6,852) against their oracles; the second map (every difference
+a map's name or a formula asking which map); hash seeds; the soak (only the
+journal, the round saves and the board's own things grow, each to its limit);
+the crowded board: what takes over a second there reads a formula per unit or
+per tile (2-3 ms each: visibility conditions, `each` watchers, `where:`),
+the namespace cost already listed under "Large match state"; the journal
+replays (the three known owner-limit cases, and 1575's damaged journal). Not
+restored by a save and load, by design: approval requests, a reaction
+window's age.
+
+Asked, and built as the user chose (1588-1590): parts sitting on a body turn
+with it. A glued or region part kept the facing it had spawned with, so a hit
+from ahead of a dragon was a hit to the back of its head. The rule
+parts_turn_with_body and a part's `__turns_with_body` var decide it; a form's
+parts keep their facing relative to the form's unit on every road a body
+takes. Bearings on a glued part measure the body it sits on (they measured
+its 1x1 mirror on the anchor cell). Checked against a small model of the
+rules: 701 random pairs of bodies with nested parts, about 17,500 turns,
+walks, pushes, group turns, overrides, undos and clones, 0 differences.
+
+## Pass 63 (hooks that interfere, code no scenario runs, commands from the usage grammar)
+
+Three new ways of looking. A rich board where every command that moves, seats,
+copies, kills or reshapes something meets every hook it fires with a body that
+interferes (kill, remove, teleport, mount, attach, transform, transfer, resize,
+delete the map), and the links, seats, cells, auras, turn order, guards and
+saved form are checked after each (about 60,000 cases, a dozen rule sets). The lines
+of code the suite never enters, read and driven with commands. Random commands
+derived from the usage strings, with a refused one required to change nothing
+and an undo required to give back the state before (150,000 commands).
+
+Fixed:
+  - **Moves whose hooks decide them** (1592): a walk, a teleport, a swap, a
+    group move and a move to another map went on after an exit or stop hook had
+    seated, moved, attached or killed the mover (a rider walked off its seat, a
+    2x2 body entering two portal cells jumped twice, two bodies ended on one
+    cell, a corpse's zone exit crashed the move). An exit hook that moved its
+    unit set itself off 16 times.
+  - **Mounts** (1593-1594, 1596): a hidden rider could be put down on a taken
+    cell; seat mates kept their places when one left; a boarding hook that
+    threw the rider off or removed the vehicle left a link, which a later unit
+    under the id took over, as it did the riders kept on a removed wreck.
+  - **Copies** (1595): parts were made for a body its own arrival hook had
+    removed or moved, segments followed an id that never came; replies said
+    "Added" and "Cloned" for units already gone.
+  - **ATB** (1597): a unit its own bar's hook removed crashed `!turn next`.
+  - **Freezes** (1598): a hook setting itself off twice doubled at every
+    nesting level and never ended, for every server: var, status, event,
+    template and damage hooks, damage steps (which had no depth limit) and
+    death effects. The rule hook_chain_limit counts a chain's hooks. Raising
+    the garbage collector's threshold took two thirds off a nested chain.
+    `kill(self)` in the kill effects ran to Python's limit.
+  - **Refusals that had changed something** (1600): a transform with a stash
+    path that can't hold the old form, the riders an eject put down before
+    the form was checked, a rename with a bad `templates=`, a group add with
+    one unknown unit, a level entry, a zone made by a refused write.
+  - **Crashes** (1601): clearing a zone's colour, a tag or schema named twice
+    in a removal, an empty hp amount (`"" in "+-"` is true); a match could be
+    made 0 or -3 cells wide.
+  - A status's record of what its zone grants changed without the unit's saved
+    copy following (1602, found by FCS_SPATIAL_CHECK); a replace stamp cut a
+    hole into auras (1599); Tab never listed saved files; a command in quotes
+    in a batch was "No closing quotation"; the step_ helpers had no help.
+  - Functions nothing called any more are gone.
+
+Checked clean: formulas no scenario had called (25 of them), the disk and
+Discord runs, the journal replays of the new scenarios. Left as known: a
+`!func` or an action calling itself twice (§8 "Per-server CPU work budget").
+
+## Pass 64 (servers, reruns, options nobody checked, forms and rules nobody had used)
+
+A long pass. New ways of looking: two worlds that differ only in what a view
+can't see (every reply must read the same); random play and random server work
+(several matches, systems, libraries, wipes, saves) with the disk, the links
+and a journal replay checked after each; every scenario's match rerun and
+replayed under another id; the GUI driven by random clicks and keys; lists of
+what no scenario had touched (144 of 458 gamerules, 26 of 474 formula
+functions, 246 command forms), each then typed by hand and read; every command
+form once more with an unknown option.
+
+Fixed:
+  - **Options** (1618): ~200 command forms dropped a `key=value` word they
+    don't take (`!tile def new grass glyph=,` made an empty template). The
+    stray-word check refuses it, naming a near one.
+  - **Formulas in default vars** (1620): the formula index, lint, renames and
+    the formula-text hiding didn't read the default vars rules, the look rules
+    or a stack group's pick; a system's status rename compared Rule objects
+    with dicts and never reached its default vars;
+    segment_split_head_template couldn't be set by any command.
+  - **Reruns and replays** (1609-1612, 1617, 1621): a rerun ran whole journaled
+    batches on the live server (a match under the old name deleted, templates
+    overwritten) and lost manual saves, held commands, the pause and the
+    queue; dice drawn by a system edit's settling, a batch switching matches,
+    `as=<id>` and a match brought back under edited systems each left a
+    replay out of step.
+  - **Wipes** (1616): the undo of a matches-only wipe brought back matches
+    without their system, which locked the server at its next start.
+  - **Action hooks** (1613): their lines and errors were dropped, and actions
+    they start didn't count toward action_recursion_limit.
+  - **Silent removal, body vars** (1603, 1606), what a view can't see named in
+    map edit and undo replies (1605), strict batches that stop after a
+    server-wide line (1604), stray words behind an alternation and Tab after a
+    full form (1608), keyword names the help shows (1607), `!dry` of a
+    template give (1615), Python's stack limit ending a hook chain at 58 of 64
+    levels (1614).
+  - part_indestructible_default made whole units immortal; emit() counted
+    lines as handlers (1619). `!status team_label` took one word; `-` was
+    compiled as a formula by some fields it should clear (1622).
+
+Checked clean: 938 systems exported with everything and imported into an empty
+server; 567 server-wide edits undone; the GUI (2,600 events); the CLI on 520
+scenarios' commands. Known replay limits: owner limits changed since the
+recording, a journal damaged on disk.
+
+## Pass 65 (home-made systems played by hand, chat text as typed, what a rollback leaves behind)
+
+An overnight pass. Four small game systems built and played by hand (a D&D-like
+one, an XCOM-like one with team turns, a card game, a zombie horde with
+vehicles); the documented example of every formula function typed and compared
+with its promise (~390 functions); every formula quoted in the docs, the help
+and the rules compiled; the suite on a child system, with chat's two-character
+`\n`, with capitalised subcommands; server work with the clock jumping hours;
+and every scenario command under `!dry` and in a failing strict batch, looking
+at what stays changed outside the match.
+
+Fixed:
+  - **Bodies typed in chat** (1624-1625): the harness turned `\n` into line
+    breaks before the commands saw them. As typed on Discord, a held watcher, a
+    wreck's formula and on_spawn code failed with a syntax error, and a `\n`
+    inside a text (`say('a\nb')`) broke it.
+  - **Formulas that can't run** (1624) are named when stored in an action, saved
+    in a template or arriving with a unit; Python the formulas lack gets a hint
+    naming what to write.
+  - **Child systems** (1625): a parent's library delete didn't count, and a
+    rename didn't rewrite, the formulas the inheriting systems add.
+  - **Lost work** (1627-1628): `!dry` or a failed strict batch around `!match
+    restore` / `!match rerun undo` deleted the only copy; a request approved
+    by an undone line of a strict batch was gone.
+  - **Friction** (1623, 1626): `!turn roll` with an empty order, `13.0` from
+    apply_mods() in a dice text, non-breaking spaces and long dashes from a
+    phone, `!Match New`, wrong-argument errors that didn't show the call form.
+  - **Reactions** (1629, 1631): two redirects that met ended the attack as
+    cancelled; a redirect onto a unit already in the area hit it twice at full
+    strength; an attack queued on a unit dead by its turn opened a window
+    nobody could answer; an after half read the whole attack where its own
+    before half had changed the unit's share.
+  - **Rounding** (1630): `100 * 0.57` took 56 hp.
+  - **Pools a schema refuses** (1630): the hp was written, the second pool
+    refused, and the unit stood at 0 hp. Clamps now run before the schema.
+  - **A stop during a system rename** (run_disk.py 775 --seed 652): or during
+    its undo left a match naming a system the file no longer held, and the
+    server locked at the next start.
+  - **A wipe the disk refuses partway** (run_disk.py, 1616): the matches were
+    in the trash while the bot went on as if they were in place, their undo
+    history unreadable.
+  - **Smaller** (1631): `!assert` without quotes checked only its first word
+    and passed; say_format on a corpse or a cell; actions of a container
+    inside a seat; `fits_at` with the unit's own part on the cell.
+
+Checked clean: run_discord.py on 1,005 scenarios, run_disk.py on 1,417, 172,000
+random commands over several matches, 38,900 with time jumps, 2,200 commands
+under `!dry` and as many in failing strict batches; 43,000 answers of
+predicates against the act itself (one mismatch, `fits_at`); 4,000 positions
+and 230 hp values named in replies against the board; main's 1545 scenarios on
+main's build and this one, state and reply after each command (every
+difference a fix); the data folders main's build saved, loaded and replayed
+here.
+
+## Pass 66 (the answers to thirteen questions, random commands kept in the repo)
+
+The questions passes 63-65 had saved up, answered by the user in one go and
+built: 12 of 13; riders kept on a wreck followed as a gamerule (below).
+
+  - **Glued parts** (1632): every read of where one stands uses its body.
+  - **Boarding and getting off** (1633) fire the ground's hooks, move_kind
+    `mount` / `dismount`.
+  - **A deleted seat** (1634) puts its rider down beside the vehicle.
+  - **`status_apply()`** (1635) returns whether the status landed.
+  - **Limits** (1636): a `!func` call counts toward formula_loop_limit; one
+    action starts at most action_chain_limit others; a blast that reaches no
+    part of its target deals 0.
+  - **Destroyed parts** (1637) don't act (destroyed_parts_act).
+  - **Typing** (1638-1640): JSON values, code blocks and cells as the bot
+    prints them.
+
+The generator of random commands from the usage strings is kept as
+`run_commands.py` (user call). Its first runs found two refusals that had
+changed something (1641): `!zone place ... owner=<nobody>` left the zone
+behind, and a refused spawn had already forgotten the own-turn record, the
+zones and the `me` of the id's earlier holder. Writing the scenarios found a
+bare `parent` in a formula answering "name 'parent' is not defined" (1637).
+
+### Riders kept on a wreck (mount_on_wreck, 1642-1646)
+
+The thirteenth question as a gamerule (user call: seated by default, free as
+the other setting). A kept rider used to be an ordinary unit still linked to
+the corpse: it could walk away and be pulled back by a revive, and a dragged
+wreck left it behind. A fuzzer of riders, vehicles, wrecks and maps (40,000
+commands; after each, every rider on its seat's cell or its wreck's, auras
+fresh, nothing off the map, links alive; it reports a stubbed-out drag at
+once) found, beside the rule:
+  - a vehicle dying in the middle of its move left its kept riders on the
+    cells it came from (1645);
+  - an aura cut by a void cell kept the hole after the void was removed
+    (1646), older than the rule;
+  - a visible seat of a 2x2 vehicle inside a smaller one at the map's edge
+    put its rider off the map (1646), older too.
+A move made by an ejected rider's on_mount_vehicle_death hook was undone by
+the ejection; it now holds (1644). 180 random boards drew the same riders in
+text and images.

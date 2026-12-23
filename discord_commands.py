@@ -7,6 +7,7 @@ from discord.ext import commands
 from logic import MatchManager, Workspaces
 import vtt_commands
 from vtt_commands import registry, run_approved_request
+import json
 import re
 
 #DEBUG_CMDS = True         # console logging
@@ -46,10 +47,15 @@ def _command_lines(content: str, prefix: str) -> List[str]:
     """The commands of a message, one per line (blank and `#` lines
     dropped), except that the lines after a `template import` line that
     don't start with the prefix continue it (its JSON spans lines), and so
-    do those after a line with a quote still open (a multi-line body), as
-    in the GUI."""
+    do those after a line with a quote or a ``` block still open (a
+    multi-line body), as in the GUI."""
     out: List[str] = []
-    for ln in content.splitlines():
+    every = content.splitlines()
+    for at, ln in enumerate(every):
+        if out and vtt_commands.in_fence(_strip_prefix(out[-1], prefix),
+                                         every[at:]):
+            out[-1] += "\n" + ln.rstrip()      # a ``` block, as typed
+            continue
         if (out and vtt_commands.shape_command(
                 _strip_prefix(out[-1].split("\n", 1)[0], prefix))
                 and not (prefix and ln.strip().startswith(prefix))):
@@ -80,6 +86,17 @@ def _strip_prefix(line: str, prefix: str) -> str:
     if prefix and s.startswith(prefix):
         s = s[len(prefix):].lstrip()
     return s
+
+def _cut_line(line: str) -> str:
+    """A pasted line as a notice quotes it, short enough to post."""
+    return line if len(line) <= 300 else line[:299] + "…"
+
+
+async def _notice(ctx, mgr, text: str) -> None:
+    """A reply of the adapter's own (a line that can't be read); one the
+    channel refuses is no error (D11)."""
+    await DiscordCtxWrapper(ctx, mgr)._post(text)
+
 
 async def _parse_and_run_single_line(ctx, line: str, mgr, known_roots) -> bool:
     """
@@ -113,11 +130,13 @@ async def _parse_and_run_single_line(ctx, line: str, mgr, known_roots) -> bool:
         return True
     except ValueError as e:
         _dbg(ctx, batch_parse_error=str(e), line=line)
-        await ctx.send(f"❌ Parse error in line: `{line}`\n→ {e}")
+        await _notice(ctx, mgr, f"❌ Parse error in line: "
+                                f"`{_cut_line(line)}`\n→ {e}")
         return False
     except Exception as e:
         _dbg(ctx, batch_unexpected_error=str(e), line=line)
-        await ctx.send(f"❌ Error executing line: `{line}`\n→ {e}")
+        await _notice(ctx, mgr, f"❌ Error executing line: "
+                                f"`{_cut_line(line)}`\n→ {_cut_line(str(e))}")
         return False
 
 
@@ -438,6 +457,7 @@ class DiscordCtxWrapper:
         import io
         msg = None
         engaged = False
+        kind = "map"
         # Image board when the match's render mode is `image` (and Pillow is
         # available); otherwise the ASCII board. Falls back to text on failure.
         if m.map_render_mode_now() == "image":
@@ -447,6 +467,7 @@ class DiscordCtxWrapper:
                 file = discord.File(io.BytesIO(data), filename=f"{m.id}.png")
                 msg = await self._ctx.send(header or "🗺️", file=file, view=view) \
                     if view else await self._ctx.send(header or "🗺️", file=file)
+                kind = "image"
             except Exception:
                 msg = None
         if msg is None:
@@ -456,12 +477,31 @@ class DiscordCtxWrapper:
                 msg = await self._ctx.send(text, view=view) if view \
                     else await self._ctx.send(text)
             except Exception:
-                msg = await self._ctx.send(text)
+                msg = await self._post(text)
+        if msg is None:
+            return "❌ The map board couldn't be posted here."
+        old = _boards.get(self.channel_key)
+        if old is not None:
+            # A board turned on again replaces the old one, as a roster
+            # board does: its arrows and its picture go.
+            try:
+                await old["message"].edit(
+                    content="🗺️ This map board was replaced by the one below.",
+                    attachments=[], view=None)
+            except Exception:
+                pass
         _boards[self.channel_key] = {"message": msg, "match_id": m.id,
+                                     "rules": _rules_mark(m),
                                      "workspace": getattr(self._mgr, "guild_key", None)}
-        kind = "image" if m.map_render_mode_now() == "image" else "map"
+        self._watch_changes()
         return (f"🗺️ Auto-update {kind} board ON — this message refreshes on "
                 "every change" + (" (use the arrows to pan)." if engaged else "."))
+
+    def _watch_changes(self) -> None:
+        """Keep the matches changed from now on (persist_workspace), for
+        the next board refresh."""
+        if getattr(self._mgr, "matches_to_redraw", None) is None:
+            self._mgr.matches_to_redraw = set()
 
     async def set_roster_autoupdate(self, m, kind: str, on: bool,
                                     slots: int) -> str:
@@ -497,7 +537,9 @@ class DiscordCtxWrapper:
                  "workspace": getattr(self._mgr, "guild_key", None),
                  "shown": [c if c is not None else _MAP_SLOT
                            for c in contents]}
+        entry["rules"] = _rules_mark(m)
         _roster_boards[key] = entry
+        self._watch_changes()
         if kind == "state":
             # The map message: drawn (and given its buttons) as a map board.
             await _apply_roster_board(entry, m, self.channel_key, self._mgr)
@@ -583,7 +625,7 @@ class DiscordCtxWrapper:
             view.message = await self._ctx.send(text, view=view)
         except Exception:
             # No UI support (older discord.py) — text prompt + commands.
-            await self._ctx.send(
+            await self._post(
                 text + f"\nUse `!approve {req['id']}` or `!deny {req['id']}`."
             )
 
@@ -609,7 +651,10 @@ class DiscordCtxWrapper:
         name, then No); a click by the person who typed the command runs
         that command as if typed."""
         try:
-            view = _SuggestView(self.user_id, name, choices, self._mgr)
+            view = _SuggestView(
+                self.user_id, name, choices, self._mgr,
+                mid=self._mgr.get_active_for_channel(self.channel_key)
+                if self._mgr else None)
             view.message = await self._ctx.send(question, view=view)
         except Exception:
             await self._post(question)
@@ -677,7 +722,7 @@ class DiscordCtxWrapper:
             view = _ResumeView(m.id, entry, self._mgr)
             view.message = await self._ctx.send(text, view=view)
         except Exception:
-            await self._ctx.send(
+            await self._post(
                 text + " `!match resume` runs it; `!match resume drop` "
                        "discards held commands.")
 
@@ -688,6 +733,16 @@ def _shown_cmd(name: str, args: list) -> str:
     queued a request whose prompt Discord refused."""
     cmd = "!" + name + (" " + " ".join(args) if args else "")
     return cmd if len(cmd) <= 1500 else cmd[:1499] + "…"
+
+
+def _live_mgr(mgr):
+    """The manager the server runs on now: a menu without a time limit may
+    outlive the one it was posted under (an idle server leaves memory and
+    is read from disk on its next use, #197), and what a click changed on
+    the old one was never saved."""
+    ws = getattr(mgr, "workspaces", None)
+    key = getattr(mgr, "guild_key", None)
+    return ws.get(key) if ws is not None and key is not None else mgr
 
 
 class _InteractionCtx(DiscordCtxWrapper):
@@ -742,6 +797,19 @@ async def _ack_click(interaction, what: str) -> bool:
         print(f"[discord] a `{what}` click couldn't be answered ({ex}); "
               f"nothing was done.")
     return False
+
+
+async def _first_answer(view, interaction) -> bool:
+    """Whether this click is the first to answer a question's buttons. A
+    double click arrives as two clicks, both answered before the buttons
+    are disabled, and each used to run the command (an undo went back
+    twice)."""
+    if getattr(view, "_answered", False):
+        await _click_reply(interaction, "This was already answered.",
+                           ephemeral=True)
+        return False
+    view._answered = True
+    return True
 
 
 async def _click_reply(interaction, text: str, ephemeral: bool = False):
@@ -886,10 +954,9 @@ class _ApprovalView(discord.ui.View):
         finally:
             await ictx.flush_dropped()
         if _boards or _roster_boards:
-            mid = req.get("match_id") or \
-                self._mgr.get_active_for_channel(ictx.channel_key)
-            if mid:
-                await _refresh_boards_for_match(self._mgr, mid)
+            await _refresh_boards(
+                self._mgr, req.get("match_id") or
+                self._mgr.get_active_for_channel(ictx.channel_key))
         await self._disable(interaction)
 
     @discord.ui.button(label="Deny", style=discord.ButtonStyle.danger)
@@ -994,7 +1061,7 @@ class _ResumeView(discord.ui.View):
             vtt_commands._RUN_DEPTH.reset(depth)
             await ictx.flush_dropped()
         if _boards or _roster_boards:
-            await _refresh_boards_for_match(self._mgr, self._mid)
+            await _refresh_boards(self._mgr, self._mid)
         await self._disable(interaction)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
@@ -1003,16 +1070,23 @@ class _ResumeView(discord.ui.View):
             return
         if not await self._require_host(interaction):
             return
-        m = self._match()
-        held = m.held_commands if m is not None else []
-        # By identity: the same text may be held twice.
-        for i, h in enumerate(held):
-            if h is self._entry:
-                del held[i]
-                cmd = _shown_cmd(h["name"], h["args"])
-                await _click_reply(interaction,
-                    f"🚫 Dropped held `{cmd}`; the match stays paused.")
-                return await self._disable(interaction)
+        # By identity: the same text may be held twice. Under the server's
+        # lock and saved after, as a command is: the drop used to be lost
+        # in a restart, and the command came back held.
+        dropped = None
+        async with vtt_commands.holding_click_change(
+                self._mgr, _InteractionCtx(interaction, self._mgr)):
+            m = self._match()
+            held = m.held_commands if m is not None else []
+            for i, h in enumerate(held):
+                if h is self._entry:
+                    dropped = held.pop(i)
+                    break
+        if dropped is not None:
+            cmd = _shown_cmd(dropped["name"], dropped["args"])
+            await _click_reply(interaction,
+                f"🚫 Dropped held `{cmd}`; the match stays paused.")
+            return await self._disable(interaction)
         await _click_reply(interaction,
             "That command isn't held any more.", ephemeral=True)
         await self._disable(interaction)
@@ -1033,11 +1107,14 @@ class _SuggestView(discord.ui.View):
     queue and the journal see it as typed)."""
 
     def __init__(self, asker: str, name: str, choices: list, mgr,
-                 timeout: float = 600.0):
+                 timeout: float = 600.0, mid: Optional[str] = None):
         super().__init__(timeout=timeout)
         self._asker = asker
         self._name = name
         self._mgr = mgr
+        # The match the refused command ran on: a pick acts there, whatever
+        # the channel shows by then.
+        self._mid = mid
         self.message = None
         for label, args in choices:
             btn = discord.ui.Button(label=str(label)[:80],
@@ -1070,26 +1147,19 @@ class _SuggestView(discord.ui.View):
         async def pick(interaction):
             if not await _ack_click(interaction, "suggestion"):
                 return
-            if not await self._mine(interaction):
+            if not await self._mine(interaction) \
+                    or not await _first_answer(self, interaction):
                 return
             await self._disable(interaction)
-            ictx = _InteractionCtx(interaction, self._mgr)
-            depth = vtt_commands._RUN_DEPTH.set(0)
-            try:
-                await registry.run(self._name, args, ictx, self._mgr)
-            finally:
-                vtt_commands._RUN_DEPTH.reset(depth)
-                await ictx.flush_dropped()
-            if _boards or _roster_boards:
-                mid = self._mgr.active_by_channel.get(ictx.channel_key)
-                if mid:
-                    await _refresh_boards_for_match(self._mgr, mid)
+            await _run_as_click(interaction, self._mgr, self._mid,
+                                self._name, args)
         return pick
 
     async def _no(self, interaction):
         if not await _ack_click(interaction, "No"):
             return
-        if not await self._mine(interaction):
+        if not await self._mine(interaction) \
+                or not await _first_answer(self, interaction):
             return
         await _click_reply(interaction, "Left as it is.", ephemeral=True)
         await self._disable(interaction)
@@ -1110,6 +1180,7 @@ async def _run_as_click(interaction, mgr, mid: str, name: str,
     """Run `!<name> <args>` from a click as a typed command by the clicker
     in the interaction's channel (the gate, lock, undo and journal see it
     as typed), then refresh the boards."""
+    mgr = _live_mgr(mgr)
     ictx = _InteractionCtx(interaction, mgr)
     if mid is not None and mid not in mgr.matches:
         # L134: the match it was posted for is gone.
@@ -1139,7 +1210,7 @@ async def _run_as_click(interaction, mgr, mid: str, name: str,
         vtt_commands._RUN_DEPTH.reset(depth)
         await ictx.flush_dropped()
     if _boards or _roster_boards:
-        await _refresh_boards_for_match(mgr, mid)
+        await _refresh_boards(mgr, mid)
 
 
 class _ChoiceView(discord.ui.View):
@@ -1207,6 +1278,7 @@ class _ChoiceView(discord.ui.View):
         or a host of the match."""
         if str(getattr(interaction.user, "id", "")) == self._asker:
             return True
+        self._mgr = _live_mgr(self._mgr)
         m = self._mgr.matches.get(self._mid)
         ictx = _InteractionCtx(interaction, self._mgr)
         return m is not None and bool(vtt_commands.caller_hosts(ictx, m))
@@ -1219,10 +1291,12 @@ class _ChoiceView(discord.ui.View):
                            ephemeral=True)
         return False
 
-    async def _claim(self, interaction) -> bool:
-        """Take the menu's one answer for this click, before any await:
-        False (with a reply only the clicker sees) when it may not answer
-        or the choice was already made."""
+    async def _claim(self, interaction, what: str) -> bool:
+        """Take the menu's one answer for this click, before any await,
+        and answer the click (`_ack_click`): False (with a reply only the
+        clicker sees) when it may not answer or the choice was already
+        made, and when the click came too late, which leaves the menu
+        open (it used to be used up by a click that did nothing)."""
         if not self._may(interaction):
             await _click_reply(interaction, "❌ This choice is for the "
                                "person who used the action (or a host).",
@@ -1233,6 +1307,9 @@ class _ChoiceView(discord.ui.View):
                                ephemeral=True)
             return False
         self._answered = True
+        if not await _ack_click(interaction, what):
+            self._answered = False
+            return False
         return True
 
     async def _page_to(self, interaction, page: int) -> None:
@@ -1252,9 +1329,7 @@ class _ChoiceView(discord.ui.View):
         await self._page_to(interaction, self._page + 1)
 
     async def _picked(self, interaction):
-        if not await self._claim(interaction):
-            return
-        if not await _ack_click(interaction, "choice"):
+        if not await self._claim(interaction, "choice"):
             return
         vals = (interaction.data or {}).get("values") or []
         try:
@@ -1298,9 +1373,7 @@ class _ChoiceView(discord.ui.View):
                                        ephemeral=True)
                     return
                 # A form opened before another answer came in (L147).
-                if not await view._claim(inter):
-                    return
-                if not await _ack_click(inter, "number"):
+                if not await view._claim(inter, "number"):
                     return
                 await view._run(inter, str(n))
 
@@ -1319,9 +1392,7 @@ class _ChoiceView(discord.ui.View):
                             approval=self._approval)
 
     async def _cancel(self, interaction):
-        if not await self._claim(interaction):
-            return
-        if not await _ack_click(interaction, "Cancel"):
+        if not await self._claim(interaction, "Cancel"):
             return
         await _click_reply(interaction, "Choice cancelled.", ephemeral=True)
         await self._disable()
@@ -1354,6 +1425,11 @@ class _PrivateChoiceView(discord.ui.View):
         if str(getattr(interaction.user, "id", "")) != self._asker:
             await _click_reply(interaction, "❌ This choice is for the "
                                "person who used the action.",
+                               ephemeral=True)
+            return
+        if self._inner._answered:
+            # Its menu is over: it opened again with nothing that worked.
+            await _click_reply(interaction, "This choice was already made.",
                                ephemeral=True)
             return
         try:
@@ -1439,7 +1515,8 @@ class _ConfirmView(discord.ui.View):
     async def yes(self, interaction, button):
         if not await _ack_click(interaction, "Yes"):
             return
-        if not await self._mine(interaction):
+        if not await self._mine(interaction) \
+                or not await _first_answer(self, interaction):
             return
         m = self._mgr.matches.get(self._mid)
         stale = (vtt_commands.undo_offer_stale(m, self._stamp)
@@ -1463,13 +1540,14 @@ class _ConfirmView(discord.ui.View):
             vtt_commands._RUN_DEPTH.reset(depth)
             await ictx.flush_dropped()
         if _boards or _roster_boards:
-            await _refresh_boards_for_match(self._mgr, self._mid)
+            await _refresh_boards(self._mgr, self._mid)
 
     @discord.ui.button(label="No", style=discord.ButtonStyle.secondary)
     async def no(self, interaction, button):
         if not await _ack_click(interaction, "No"):
             return
-        if not await self._mine(interaction):
+        if not await self._mine(interaction) \
+                or not await _first_answer(self, interaction):
             return
         await _click_reply(interaction, "Left as it is.", ephemeral=True)
         await self._disable(interaction)
@@ -1806,12 +1884,14 @@ class _BoardView(discord.ui.View):
         """The match the BOARD shows (the channel may have switched its
         active match since); None after retiring a board whose channel was
         unbound."""
+        self._mgr = _live_mgr(self._mgr)
         entry = _board_entry(self.channel_key, self.kind)
         m = self._match()
         if m is not None and self.channel_key not in m.bound_channels:
             await self._ack(interaction)
             if entry is not None and self.kind == "map":
-                entry["message"] = interaction.message
+                if self._is_board(entry, interaction.message):
+                    entry["message"] = interaction.message
                 await _retire_board(self.channel_key, entry, m.id)
             elif entry is not None:
                 await _retire_roster_board((self.channel_key, self.kind),
@@ -1819,9 +1899,18 @@ class _BoardView(discord.ui.View):
             return None
         return m
 
+    @staticmethod
+    def _is_board(entry, message) -> bool:
+        """Whether a clicked message is the channel's board now. A board
+        turned off keeps its arrows, and one click on it used to take the
+        place of the board turned on since."""
+        return getattr(entry.get("message"), "id", None) == \
+            getattr(message, "id", None)
+
     async def _redraw(self, interaction, m) -> None:
         entry = _board_entry(self.channel_key, self.kind)
-        if entry is not None and self.kind == "map":
+        if entry is not None and self.kind == "map" \
+                and self._is_board(entry, interaction.message):
             entry["message"] = interaction.message
         await self._ack(interaction)
         try:
@@ -1829,6 +1918,28 @@ class _BoardView(discord.ui.View):
                                self._mgr, self.kind)
         except Exception:
             pass
+
+    async def _redraw_others(self, interaction, m,
+                             kinds=("map", "state")) -> None:
+        """The channel's other maps after a click: a map board and a state
+        board's map look through the same camera, and a click on a former
+        board browses the one that took its place."""
+        clicked = getattr(interaction.message, "id", None)
+        for kind in kinds:
+            entry = _board_entry(self.channel_key, kind)
+            if entry is None or entry.get("match_id") != m.id:
+                continue
+            msgs = [entry["message"]] if kind == "map" else [
+                msg for msg, c in zip(entry["messages"], entry["shown"])
+                if c is _MAP_SLOT]
+            for msg in msgs:
+                if getattr(msg, "id", None) == clicked:
+                    continue
+                try:
+                    await _apply_board(msg, m, self.channel_key, self._mgr,
+                                       kind)
+                except Exception:
+                    pass
 
     async def _pan(self, interaction, dx: int, dy: int):
         # Acknowledge first: Discord fails a click not answered within 3 s,
@@ -1850,6 +1961,7 @@ class _BoardView(discord.ui.View):
             m.pan_view(self.channel_key,
                        dx * _pan_step(m, vw), dy * _pan_step(m, vh), mp)
         await self._redraw(interaction, m)
+        await self._redraw_others(interaction, m)
 
     async def _browse(self, interaction, step: int = 0,
                       index: Optional[int] = None):
@@ -1872,20 +1984,50 @@ class _BoardView(discord.ui.View):
         entry["browse"] = {"match": m.id, "map": listed[index].name,
                            "turn": m.turns_elapsed}
         await self._redraw(interaction, m)
+        await self._redraw_others(interaction, m, (self.kind,))
 
 
-async def _refresh_boards_for_match(mgr: MatchManager, match_id: str) -> None:
-    """Edit every board bound to `match_id` in place (after a state change).
-    Best-effort: a failed edit (deleted message, perms) drops that board."""
-    for ck, entry in list(_boards.items()):
-        # Match ids are per server: another server's board on a match with
-        # the same id is not this match's board.
-        if (entry.get("match_id") != match_id
-                or entry.get("workspace") != getattr(mgr, "guild_key", None)):
+def _rules_mark(m) -> int:
+    """The rules a match plays by, as one number: a board whose match got
+    new ones (a system edit from any channel) is drawn again."""
+    return hash(json.dumps(m.rules, sort_keys=True, default=str))
+
+
+async def _refresh_boards(mgr: MatchManager, match_id: Optional[str]) -> None:
+    """Edit this server's boards in place after a command or a click that
+    ran on match `match_id`: the boards of that match, of every other match
+    changed since the last refresh (a transfer into one, a command that
+    names one, `mgr.matches_to_redraw`) and of a match whose rules changed.
+    A board whose match is gone says so. Best-effort: a failed edit
+    (deleted message, perms) drops that board."""
+    key = getattr(mgr, "guild_key", None)
+    # Match ids are per server: another server's board on a match with the
+    # same id is not this match's board.
+    boards = [(ck, e) for ck, e in list(_boards.items())
+              if e.get("workspace") == key]
+    rosters = [(rk, e) for rk, e in list(_roster_boards.items())
+               if e.get("workspace") == key]
+    if not boards and not rosters:
+        # Nothing to redraw, and nothing to remember for later.
+        mgr.matches_to_redraw = None
+        return
+    changed = {match_id} | (getattr(mgr, "matches_to_redraw", None) or set())
+    mgr.matches_to_redraw = set()
+
+    def due(entry: Dict[str, Any]) -> bool:
+        m = mgr.matches.get(entry.get("match_id"))
+        if m is None:
+            return True
+        mark = _rules_mark(m)
+        old, entry["rules"] = entry.get("rules"), mark
+        return m.id in changed or (old is not None and old != mark)
+    for ck, entry in boards:
+        if not due(entry):
             continue
+        match_id = entry.get("match_id")
         m = mgr.matches.get(match_id)
         if m is None:
-            _boards.pop(ck, None)
+            await _retire_board(ck, entry, match_id, gone=True)
             continue
         if ck not in m.bound_channels:
             # The channel was unbound (`!match unbind`, or an undo under
@@ -1898,21 +2040,21 @@ async def _refresh_boards_for_match(mgr: MatchManager, match_id: str) -> None:
             await _apply_board(entry["message"], m, ck, mgr)
         except Exception:
             _boards.pop(ck, None)
-    for key, entry in list(_roster_boards.items()):
-        if (entry.get("match_id") != match_id
-                or entry.get("workspace") != getattr(mgr, "guild_key", None)):
+    for rk, entry in rosters:
+        if not due(entry):
             continue
+        match_id = entry.get("match_id")
         m = mgr.matches.get(match_id)
         if m is None:
-            _roster_boards.pop(key, None)
+            await _retire_roster_board(rk, entry, match_id, gone=True)
             continue
-        if key[0] not in m.bound_channels:
-            await _retire_roster_board(key, entry, match_id)
+        if rk[0] not in m.bound_channels:
+            await _retire_roster_board(rk, entry, match_id)
             continue
         try:
-            await _apply_roster_board(entry, m, key[0], mgr)
+            await _apply_roster_board(entry, m, rk[0], mgr)
         except Exception:
-            _roster_boards.pop(key, None)
+            _roster_boards.pop(rk, None)
 
 
 def _roster_contents(mgr: MatchManager, m, channel_key: str, kind: str,
@@ -1945,14 +2087,15 @@ async def _apply_roster_board(entry: Dict[str, Any], m, channel_key: str,
 
 
 async def _retire_roster_board(key: Tuple[str, str], entry: Dict[str, Any],
-                               match_id: str) -> None:
+                               match_id: str, gone: bool = False) -> None:
     """Stop a roster board whose channel no longer belongs to its match: its
     first message says so, the others are deleted (or emptied when Discord
     refuses), so nothing stale or unfiltered stays on screen."""
     _roster_boards.pop(key, None)
     await _clear_roster_messages(
-        entry, f"📋 Auto-update {key[1]} board stopped — this channel is no "
-               f"longer bound to `{match_id}`.")
+        entry, f"📋 Auto-update {key[1]} board stopped — "
+        + (f"match `{match_id}` no longer exists." if gone else
+           f"this channel is no longer bound to `{match_id}`."))
 
 
 async def _clear_roster_messages(entry: Dict[str, Any], note: str) -> None:
@@ -1970,15 +2113,17 @@ async def _clear_roster_messages(entry: Dict[str, Any], note: str) -> None:
 
 
 async def _retire_board(channel_key: str, entry: Dict[str, Any],
-                        match_id: str) -> None:
-    """Stop a board whose channel no longer belongs to its match: drop it
+                        match_id: str, gone: bool = False) -> None:
+    """Stop a board whose channel no longer belongs to its match, or whose
+    match is gone: drop it
     from the registry and replace its content (and pan buttons) with a
     note, so nothing stale or unfiltered stays on screen."""
     _boards.pop(channel_key, None)
     try:
         await entry["message"].edit(
-            content=(f"🗺️ Auto-update board stopped — this channel is no "
-                     f"longer bound to `{match_id}`."),
+            content="🗺️ Auto-update board stopped — "
+            + (f"match `{match_id}` no longer exists." if gone else
+               f"this channel is no longer bound to `{match_id}`."),
             attachments=[], view=None)
     except Exception:
         pass
@@ -2041,7 +2186,7 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
     async def _dispatch(ctx, bound_root: str):
         mgr = _workspace(ctx)
         if mgr is None:
-            return await ctx.send(DM_REFUSAL)
+            return await _notice(ctx, None, DM_REFUSAL)
         content = ctx.message.content or ""
         # --- BATCH MODE: multiple non-empty lines pasted in one message ---
         # (a `!template import`'s JSON lines stay with it: _command_lines)
@@ -2054,7 +2199,7 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
             _dbg(ctx, batch_detected=True, line_count=len(lines))
     
             if len(lines) > BATCH_MAX_LINES:
-                await ctx.send(f"⚠️ Paste has {len(lines)} lines; max allowed is {BATCH_MAX_LINES}. Aborting.")
+                await _notice(ctx, mgr, f"⚠️ Paste has {len(lines)} lines; max allowed is {BATCH_MAX_LINES}. Aborting.")
                 return
     
             executed = 0
@@ -2068,9 +2213,7 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
             if _boards or _roster_boards:
                 gid = getattr(ctx.guild, "id", "DM")
                 ck = f"{gid}:{ctx.channel.id}"
-                mid = mgr.get_active_for_channel(ck)
-                if mid:
-                    await _refresh_boards_for_match(mgr, mid)
+                await _refresh_boards(mgr, mgr.get_active_for_channel(ck))
             return
         # --- END BATCH MODE ---
     
@@ -2102,7 +2245,7 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
         except ValueError as e:
             _dbg(ctx, parse_error=str(e), raw_tail=s)
             await _dbg_chat(ctx, f"parse error: {e}")
-            return await ctx.send(f"❌ Parse error: {e}")
+            return await _notice(ctx, mgr, f"❌ Parse error: {e}")
     
         _dbg(ctx, final_args=args)
         await _dbg_chat(ctx, f"root={bound_root} args={args}")
@@ -2112,12 +2255,10 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
         finally:
             await wrapper.flush_dropped()
         # Auto-update boards (#24): after any command settles, re-render the
-        # boards bound to this channel's active match (so a move/spawn/death
-        # in one channel updates every channel watching the same match).
+        # boards of the matches it changed, whichever channel shows them.
         if _boards or _roster_boards:
-            mid = mgr.get_active_for_channel(wrapper.channel_key)
-            if mid:
-                await _refresh_boards_for_match(mgr, mid)
+            await _refresh_boards(
+                mgr, mgr.get_active_for_channel(wrapper.channel_key))
 
     # Make sure discord.py’s default help is gone (your registry defines its own help)
     if bot.get_command("help"):

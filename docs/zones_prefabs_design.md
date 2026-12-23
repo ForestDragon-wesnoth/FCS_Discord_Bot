@@ -81,8 +81,9 @@ zone's own name.
   definitions.
 - **Minted names:** `zone_spawn(definition, cells, map=None, name=None)`
   (mutating) makes a zone from a definition and returns its name, minted
-  like unit ids (`poison_cloud`, `poison_cloud2`, ...) when no name is
-  given. Prefab stamping uses the same minting.
+  like unit ids (`poison_cloud`, `poison_cloud2`, ...; `fire2`,
+  `fire2_2`, ... for a name ending in a digit) when no name is given.
+  Prefab stamping uses the same minting.
 - **Removing a zone from a formula:** `delete_zone(name)` already does it
   (the discussion assumed a missing `zone_drop`; none was needed).
   Lifetimes stay GM-composed: a definition's time hook counts down a
@@ -166,9 +167,9 @@ offset.
 - **Zone names:** a clash mints a fresh name (§3 minting); the reply names
   each rename.
 - **Ids and links:** a unit keeps its saved id while the match has it
-  free; otherwise one is minted from it (trailing digits dropped: `orc3`
-  stamps as `orc`, `orc2`, ...), and a part named after its root follows
-  the root's new id.
+  free; otherwise one is minted from it (its counter dropped: `orc3`
+  stamps as `orc`, `orc2`, ..., `mk2_3` as `mk2`, `mk2_2`, ...), and a
+  part named after its root follows the root's new id.
   Engine links inside the prefab (parts, mounts, `__follows`, aura
   anchors) are remapped to the new ids. GM vars holding a unit id as text
   stay as written. A group whose members are stamped is recreated, joining

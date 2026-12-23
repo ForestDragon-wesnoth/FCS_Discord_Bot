@@ -50,6 +50,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 import datetime
 import json
+import re
 
 # Import VTTError eagerly so HistoryError can subclass it. This works
 # because logic.py imports us AFTER its exception classes are defined
@@ -71,12 +72,13 @@ def same_value(a: Any, b: Any) -> bool:
 # in each map its fields, tiles by cell, zones by name and corpses by id. Its parts are
 # {"s": {key: new value}, "d": [deleted keys], "c": {key: nested diff},
 # "o": [every key, in order]} ("o" when the keys of an ordered dict were
-# added, removed or moved: units act in creation order). Tiles, zones and
-# corpses are kept sorted, so they carry no order. The event log (append-only, trimmed
+# added, removed or moved: units act in creation order, and the zone made
+# last draws on top). Tiles and corpses are kept sorted, so they carry no
+# order. The event log (append-only, trimmed
 # from the front) is {"n": its length before, "drop": entries trimmed from
 # the front, "add": [entries appended]}.
 _MAP_SPEC: Dict[str, Tuple[str, Any]] = {"tiles": ("tiles", None),
-                                         "zones": ("sorted", None),
+                                         "zones": ("ordered", None),
                                          "corpses": ("sorted", None)}
 _STATE_SPEC: Dict[str, Tuple[str, Any]] = {"entities": ("ordered", None),
                                            "maps": ("ordered", _MAP_SPEC),
@@ -330,6 +332,12 @@ def _now_iso() -> str:
     return datetime.datetime.utcnow().isoformat(timespec="seconds") + "Z"
 
 
+# The beginning of a snapshot's file (storage._snap_text): its base, null for
+# a full state (Snapshot.meta puts it first).
+_FILE_BASE_RE = re.compile(r'\{"base":\s*(?:null|(\d+)),')
+_FILE_HEAD = 40
+
+
 @dataclass
 class Snapshot:
     """An immutable serialized Match state plus enough metadata to
@@ -405,6 +413,27 @@ class Snapshot:
                 f"Snapshot {self.sequence} couldn't be read from disk "
                 f"({type(ex).__name__}).")
 
+    def follow_file(self) -> bool:
+        """Take the base from the snapshot's own file where the index says
+        another: a save cut short after it rewrote the file (a merge on
+        prune, _relink) and before it wrote the index. Whatever base a file
+        names, it gives the same state. Returns whether the base changed;
+        a file that doesn't begin with one (an older build's) changes
+        nothing."""
+        if self.path is None:
+            return False
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                m = _FILE_BASE_RE.match(f.read(_FILE_HEAD))
+        except (OSError, ValueError):
+            return False
+        base = int(m.group(1)) if m and m.group(1) else None
+        if m is None or base == self.base:
+            return False
+        self.base = base
+        self.depth = self.depth if base is not None else 0
+        return True
+
     @property
     def diff(self) -> Dict[str, Any]:
         """A diff snapshot's diff against its base."""
@@ -447,6 +476,7 @@ class Snapshot:
     def meta(self) -> Dict[str, Any]:
         """Everything but the state (the storage index entry)."""
         d = {
+            "base": self.base,          # first: follow_file reads it there
             "kind": self.kind,
             "sequence": self.sequence,
             "turn_index_at_snapshot": self.turn_index_at_snapshot,
@@ -462,7 +492,6 @@ class Snapshot:
         if self.hidden_label:
             d["hidden_label"] = self.hidden_label
         if self.base is not None:
-            d["base"] = self.base
             d["depth"] = self.depth
         return d
 
@@ -595,6 +624,10 @@ class MatchHistory:
     # worth of command snapshots" pruning — a command snapshot is
     # retained iff its turn_index_at_snapshot >= current - retention + 1.
     _turn_index: int = 0
+
+    # Read from files a stop left ahead of the index (Snapshot.follow_file):
+    # storage writes the index anew.
+    index_stale: bool = False
 
     # ---- snapshot creation primitives ----
 
@@ -749,6 +782,12 @@ class MatchHistory:
                         break
                     diffs.append(cur.diff)
                     cur = old.get(cur.base)
+                if cur is not None and want is not None \
+                        and cur.sequence < want:
+                    # It builds on an autosave before the one it now
+                    # follows (Snapshot.follow_file): the diffs between
+                    # say nothing about that one.
+                    keyframe = True
                 if keyframe and want is None and cur is not None \
                         and cur.sequence in old \
                         and cur not in self.hidden_bases:
@@ -1103,6 +1142,7 @@ class MatchHistory:
         h.hidden_bases = [mk(m) for m in d.get("hidden_bases", [])]
         for x in h.all_snapshots():
             h._adopt(x)
+            h.index_stale |= x.follow_file()
         h._seq = int(d.get("_seq", 0))
         h._turn_index = int(d.get("_turn_index", 0))
         return h

@@ -50,9 +50,9 @@ from dataclasses import dataclass, field
 import copy
 import re
 import contextvars
-from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Callable, Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from logic import (Lines, VTTError, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
+from logic import (Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
                    ACTIONS_USED_MAX,
                    check_tag_filter, tag_filter_matches, tag_filter_empty,
                    RULES_REGISTRY)
@@ -218,6 +218,17 @@ REACT_ORIGIN: "contextvars.ContextVar[Optional[Tuple[int, bool]]]" = \
 # reaction's half runs as its own action, so it names the reacting unit.
 ACTION_ORIGIN: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = \
     contextvars.ContextVar("vtt_action_origin", default=None)
+# How many action hooks (on_action_used, on_action_used_on_target,
+# on_action_failed) are running inside one another. An action their passives
+# start counts toward action_recursion_limit like one its body starts: a
+# passive answering its own action went on to Python's stack limit.
+ACTION_HOOK_DEPTH: "contextvars.ContextVar[int]" = \
+    contextvars.ContextVar("vtt_action_hook_depth", default=0)
+# The actions one top-level action has started so far, a one-number list
+# (action_chain_limit): one that starts itself twice doubles at every level,
+# within action_recursion_limit.
+ACTION_RUNS: "contextvars.ContextVar[Optional[List[int]]]" = \
+    contextvars.ContextVar("vtt_action_runs", default=None)
 # Set while a typed `!action` (or `!ent action`) runs (#308): the action
 # and the actions its programs start with use_action are judged by
 # actions_need_own_turn / own_turn; passives, hooks, watchers, `!eval` and
@@ -373,6 +384,17 @@ async def _obtain_answer(ctx: Any, nc: "ChoiceNeeded") -> Any:
             if nc.lo <= n <= nc.hi:
                 return n
         # invalid -> loop and ask again
+
+
+def fire_action_hook(fire: Callable[..., List[str]], **bindings: Any
+                     ) -> List[str]:
+    """Fire one of the action hooks (Match.fire_action_used, ...) and
+    return its passives' lines."""
+    token = ACTION_HOOK_DEPTH.set(ACTION_HOOK_DEPTH.get() + 1)
+    try:
+        return fire(**bindings)
+    finally:
+        ACTION_HOOK_DEPTH.reset(token)
 
 
 class ActionEngineFault(Exception):
@@ -882,7 +904,7 @@ class Action:
             target_refuses_tags=filters.get("target_refuses_tags"),
             actor_requires_tags=filters.get("actor_requires_tags"),
             actor_refuses_tags=filters.get("actor_refuses_tags"),
-            say_format=normalize_body_source(say_format),
+            say_format=normalize_body_source(say_format, code=False),
             prepare=prepare, cost=cost, affects=affects,
             target_condition=target_condition,
             cancelled_action_cost=cancel_cost, reaction=reaction,
@@ -904,13 +926,20 @@ def action_faces(match: "Match", action: "Action") -> bool:
 def face_action_targets(match: "Match", actor_id: str, target: Any) -> None:
     """Turn the acting unit toward its target as the action is used (#516):
     toward each target in turn for a list, so it ends facing the last. A
-    glued part turns its body root. A target on another map, the actor's
-    own body, or a cell at its centre leaves the facing as it is."""
-    e = match.entities.get(actor_id)
+    glued part turns the body it turns with, up to the first part that
+    keeps its own facing (`parts_turn_with_body`), and faces the target
+    itself; one that keeps its own facing turns alone. A target on another
+    map, the actor's own body, or a cell at its centre leaves the facing as
+    it is."""
+    e = actor = match.entities.get(actor_id)
     if e is None:
         return
     if e.is_glued_part:
-        e = match.body_root(e)
+        seen = {e.id}
+        while match.part_turns_with_body(e) and e.part_of not in seen:
+            e = match.entities[e.part_of]
+            seen.add(e.id)
+    root_id = match.body_root(actor).id
     items = target if isinstance(target, list) else [target]
     for t in items:
         point = None
@@ -922,7 +951,7 @@ def face_action_targets(match: "Match", actor_id: str, target: Any) -> None:
             # Toward the zone's cell nearest the actor's body (#311).
             if t.map != e.map:
                 continue
-            body = set(map(tuple, match.entity_cells(e)))
+            body = set(map(tuple, match.body_cells(e)))
             cells = [c for c in t.cells if tuple(c) not in body]
             if not cells:
                 continue
@@ -934,7 +963,7 @@ def face_action_targets(match: "Match", actor_id: str, target: Any) -> None:
         elif isinstance(t, str) and t:
             u = match.entities.get(t)
             if u is not None:
-                if u.map != e.map or match.body_root(u).id == e.id:
+                if u.map != e.map or match.body_root(u).id == root_id:
                     continue
                 bx, by, tw, th = match.body_box(u)
                 point = (bx + (tw - 1) / 2, by + (th - 1) / 2)
@@ -946,8 +975,9 @@ def face_action_targets(match: "Match", actor_id: str, target: Any) -> None:
         if point is None:
             continue
         d = match.facing_toward(e, point[0], point[1])
-        if d is not None and d != e.facing:
-            match.set_entity_facing(e, d)
+        for u in (e, actor):
+            if d is not None and d != u.facing:
+                match.set_entity_facing(u, d)
 
 
 def _cooldown_field(raw: Dict[str, Any], full_path: str,
@@ -1249,7 +1279,7 @@ def zone_reach_distance(match: "Match", e: "Entity", zname: str,
     cells = mp.zones[zname].get("cells") or ()
     if not cells:
         return None
-    body = match.entity_cells(e)
+    body = match.body_cells(e)
     if within is not None and (2 * within + 1) ** 3 * len(body) \
             < len(cells):
         bset = set(body)
@@ -1394,8 +1424,8 @@ def discover_mount_actions(
     """Actions a MOUNTED rider can invoke through its vehicle, same
     `{name: [Action, ...]}` shape as discover_actions. Two sources:
       - SLOT actions: defined at `vehicle.vars.slots.<slot>.actions.<name>`
-        — available only to riders in that slot (container_path ==
-        `slots.<slot>`).
+        — available only to riders in that slot (container_path
+        `slots.<slot>` or below it).
       - VEHICLE actions with `allowed_slots`: any action on the vehicle
         (outside the slots subtree) whose `allowed_slots` list includes the
         rider's slot (or "*" / "all").
@@ -1412,8 +1442,10 @@ def discover_mount_actions(
     for name, acts in discover_actions(veh, rules).items():
         for act in acts:
             cp = act.container_path
-            if cp == slot_container:
-                avail = True                       # this slot's own action
+            if cp == slot_container or cp.startswith(slot_container + "."):
+                # This slot's own action, or one of something the slot
+                # holds (`slots.gunner.turret.actions.fire`).
+                avail = True
             elif cp.startswith("slots."):
                 avail = False                      # another slot's action
             elif act.allowed_slots is not None:
@@ -1424,16 +1456,6 @@ def discover_mount_actions(
             if avail:
                 out.setdefault(name, []).append(act)
     return out
-
-
-def fold_name(name: str, rules: Dict[str, Any]) -> str:
-    """Apply the action_names_case_sensitive rule to a name token. If
-    case-sensitive (default), returned unchanged. If False, lowercased.
-    Used by the !action handler when matching the user's typed name
-    against the discovered name set."""
-    if rules.get("action_names_case_sensitive", True):
-        return name
-    return name.lower()
 
 
 def lookup_action(
@@ -1609,7 +1631,8 @@ class StatusSourceProxy:
         inst[attr] = owned
         if m is not None:
             m.surface_log(m._emit_status_diff(
-                e.id, self._status, before, copy.deepcopy(inst)))
+                e.id, self._status, before, copy.deepcopy(inst),
+                written=attr in ("level", "duration")))
 
 
 class ZoneSourceProxy:
@@ -1972,11 +1995,12 @@ def tick_cooldowns(match: "Match", unit_ids: List[str],
                     if user in holders:
                         act.holder = user
                         zone_acts.append((user, act))
-                    elif user is not None and not (
-                            user in match.entities
-                            and match.entities[user].is_alive):
-                        # L94: its user died or left; the action counts at
-                        # every turn's phase, as an action held by no one.
+                    elif user not in match.entities \
+                            or not match.entities[user].is_alive:
+                        # L94: its user died or left, or none is recorded (a
+                        # stamped zone, a cooldown a formula set); the action
+                        # counts at every turn's phase, as an action held by
+                        # no one.
                         act.holder = None
                         zone_acts.append(("", act))
     if any(u == "" for u, _a in zone_acts):
@@ -2627,6 +2651,26 @@ def parse_args_tokens(tokens: List[str],
 # Target parsing (per declared target_type)
 # ----------------------------------------------------------------------
 
+def _spread_cells(tokens: List[str], limit: Optional[int]) -> List[str]:
+    """The target's words with cells typed as one word (`(3,4)`, `3,4`) as
+    their two numbers: the words a location target starts with, at most
+    `limit` cells of them."""
+    from logic import cell_of_word, join_cell_words
+    if not any("," in t for t in tokens[:2 if limit else None]):
+        return tokens
+    out: List[str] = []
+    joined = join_cell_words(tokens)
+    for i, t in enumerate(joined):
+        cell = cell_of_word(t)
+        if cell is not None and (limit is None or i < limit):
+            out += cell
+        elif cell is None and limit is None and "=" in t:
+            return out + joined[i:]
+        else:
+            out.append(t)
+    return out
+
+
 def parse_target(
     target_type: str, tokens: List[str], match: "Match",
     actor: Optional[str] = None,
@@ -2712,6 +2756,8 @@ def parse_target(
         tokens = rest
         if map_name is not None and map_of is not None:
             map_name = map_of(map_name)
+        tokens = _spread_cells(tokens, 1 if target_type == "location"
+                               else None)
     if target_type == "none":
         return None, list(tokens)
     if target_type == "entity":
@@ -3075,13 +3121,25 @@ async def _run_action_impl(
     # swallow it by ignoring the False return — the exception
     # propagates up the whole chain so EVERY level rolls back.
     limit = int(match.rules.get("action_recursion_limit", 8))
-    if match._action_depth >= limit:
+    depth_now = match._action_depth + ACTION_HOOK_DEPTH.get()
+    if depth_now >= limit:
         raise ActionEngineFault(
             f"action recursion limit reached ({limit}). The action "
-            f"`{action.name}` would be call #{match._action_depth + 1} "
+            f"`{action.name}` would be call #{depth_now + 1} "
             f"in a chain — break the cycle or raise "
             f"`action_recursion_limit`."
         )
+    runs = ACTION_RUNS.get()
+    if depth_now == 0 or runs is None:
+        ACTION_RUNS.set([0])
+    else:
+        runs[0] += 1
+        most = int(match.rules.get("action_chain_limit", 500))
+        if runs[0] > most:
+            raise ActionEngineFault(
+                f"one action started more than {most} others "
+                f"(action_chain_limit): an action that starts itself more "
+                f"than once multiplies at every level.")
 
     actor = match.entities.get(actor_id)
     if actor is None:
@@ -3196,16 +3254,20 @@ async def _run_action_impl(
         # suppressed because match._action_depth > 0 (set below).
         # Use the CURRENT buffer (the replay loop swaps in a fresh one
         # per attempt, so reference it dynamically rather than capturing).
-        from vtt_commands import _GATE_LINES  # noqa: PLC0415
+        from vtt_commands import _GATE_LINES, _IN_SCRIPT  # noqa: PLC0415
         coro = registry.dispatch_no_snapshot(
             tokens[0], tokens[1:], match._runtime_buffer or buffer_ctx, mgr,
         )
         # The body is GM-written: its lines aren't a caller's typed lines,
         # even when the action ran from a batch (_GATE_LINES).
+        # A macro the body runs reports its own error there, also when a
+        # macro's line used the action (_IN_SCRIPT).
         gate_token = _GATE_LINES.set(False)
+        script_token = _IN_SCRIPT.set(False)
         try:
             result = _sync_dispatch_returning(coro)
         finally:
+            _IN_SCRIPT.reset(script_token)
             _GATE_LINES.reset(gate_token)
         # A failed `!assert` line stops the body like fail() does (rolled
         # back); the ❌ Assertion failed line is already in the buffer.
@@ -3361,7 +3423,8 @@ async def _run_action_impl(
             # choice cancelled (`answer=cancel`, a prompt's cancel) ends
             # the same way (user call).
             return False, (af.reason, af.message)
-        match.fire_action_failed(
+        match.surface_log(fire_action_hook(
+            match.fire_action_failed,
             action_tags=action.tags,
             actor_id=actor_id,
             action_name=action.name,
@@ -3369,8 +3432,7 @@ async def _run_action_impl(
             target=target,
             args=dict(args),
             fail_reason=af.reason,
-            fail_message=af.message,
-        )
+            fail_message=af.message))
         match.log_event(
             "action_failed", actor=actor_id,
             actor_name=match._entity_name(actor_id),
@@ -3379,6 +3441,14 @@ async def _run_action_impl(
             reason=af.reason, message=af.message,
         )
         return False, (af.reason, af.message)
+
+    # A destroyed body part doesn't act (destroyed_parts_act); a reaction
+    # needs a living unit already (reactions.available, _half).
+    if not skip_checks and not reaction_half:
+        dp_msg = destroyed_refusal(match, action, actor_id)
+        if dp_msg is not None:
+            return _finish_action_fail(ActionFail(dp_msg,
+                                                  reason="destroyed"))
 
     # The action's precondition (Y4), before its prepare and the status
     # checks.
@@ -3523,6 +3593,7 @@ async def _run_action_impl(
             if is_top_level:
                 match._choice_cursor = 0
                 match._summon_count = summon_at_start
+                ACTION_RUNS.set([0])
                 _restore_rng(match, rng_state)
                 # Each attempt replays from the top: react points count
                 # again from the first use_action (#36).
@@ -3661,9 +3732,9 @@ async def _run_action_impl(
                     # stopped on that. The action ends here as a success:
                     # what it did stays, the lines so far print, and one
                     # line says why it stopped. A fail() still rolls back.
-                    line = match.action_actor_gone_line(
+                    line = soft_breaks(match.action_actor_gone_line(
                         actor_id, action.name, actor_name_at_start,
-                        str(err))
+                        str(err)))
                     if line:
                         match.surface_log(match.tag_lines(
                             actor_tag_at_start, [line]))
@@ -3757,14 +3828,14 @@ async def _run_action_impl(
     if not (actor_gone_stop and actor_id not in match.entities):
         # A unit gone from the match fires no hooks of its own (L61, ghost
         # firing).
-        match.fire_action_used(
+        match.surface_log(fire_action_hook(
+            match.fire_action_used,
             action_tags=action.tags,
             actor_id=actor_id,
             action_name=action.name,
             action_path=action.full_path,
             target=target,
-            args=dict(args),
-        )
+            args=dict(args)))
     match.log_event(
         "action_used", actor=actor_id,
         actor_name=match._entity_name(actor_id),
@@ -3786,14 +3857,14 @@ async def _run_action_impl(
     elif action.target_type == "entity_list" and isinstance(target, list):
         target_eids = [t for t in target if isinstance(t, str) and t in match.entities]
     for tid in target_eids:
-        match.fire_action_used_on_target(
+        match.surface_log(fire_action_hook(
+            match.fire_action_used_on_target,
             action_tags=action.tags,
             target_id=tid,
             actor_id=actor_id,
             action_name=action.name,
             action_path=action.full_path,
-            args=dict(args),
-        )
+            args=dict(args)))
     # Flush buffered command output through the real (awaitable) reply
     # context. Only the TOP-LEVEL action flushes — nested sub-actions
     # accumulated into the same shared buffer. This runs in async land
@@ -3836,13 +3907,15 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
         e = match.entities.get(eid)
         if e is None:
             loc = match.find_corpse(eid)
-            uvars = (loc[2] or {}).get("vars", {}) if loc else {}
-            if path == "x" and loc:
-                return str(loc[0])
-            if path == "y" and loc:
-                return str(loc[1])
+            if loc is None:
+                return ""
+            at = {"x": loc[0], "y": loc[1],
+                  "map": getattr(loc[3], "name", "")}
+            if path in at:
+                return str(at[path])
+            uvars = match.corpse_reader_vars(loc[2])
         else:
-            if path in ("x", "y"):
+            if path in ("x", "y", "map"):
                 return str(getattr(e, path))
             uvars = e.vars
             reader = VAR_READER.get()
@@ -3865,7 +3938,7 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
         if is_unit(v):
             return match.say_name(v)
         if isinstance(v, Coord):
-            return f"({v.x}, {v.y})"
+            return f"({v.x},{v.y})"
         if isinstance(v, (list, tuple)):
             return ", ".join(text_of(x) for x in v)
         if v is None:
@@ -4348,13 +4421,48 @@ def done_refusal(match: "Match", action: Action,
         lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
 
 
+def destroyed_actor(match: "Match", action: Action,
+                    actor_id: str) -> Optional[str]:
+    """The destroyed body part that keeps this action from being used
+    (destroyed_parts_act): the acting unit, or the part holding a seat's
+    action; None when nothing does. A part whose destruction is running its
+    hooks may still act."""
+    from logic import PARTS_DYING
+    for uid in dict.fromkeys((actor_id, action.holder)):
+        e = match.entities.get(uid) if uid else None
+        if e is None or not e.is_part \
+                or not e.vars.get("__part_destroyed") \
+                or uid in PARTS_DYING.get():
+            continue
+        own = e.vars.get("__acts_when_destroyed")
+        if not (own if isinstance(own, bool)
+                else match.rules.get("destroyed_parts_act", False)):
+            return uid
+    return None
+
+
+def destroyed_refusal(match: "Match", action: Action,
+                      actor_id: str) -> Optional[str]:
+    """The refusal of a destroyed body part's action
+    (action_destroyed_part_message_format), or None."""
+    part = destroyed_actor(match, action, actor_id)
+    if part is None:
+        return None
+    fmt = str(match.rules.get("action_destroyed_part_message_format")
+              or "") \
+        or RULES_REGISTRY["action_destroyed_part_message_format"]["default"]
+    fixed = {"actor": actor_id, "part": part, "action": action.name}
+    return match._MSG_FMT_RE.sub(
+        lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+
+
 def usable_actions(match: "Match", eid: str,
                    tag: Any = None) -> List[str]:
     """The names of the actions unit `eid` could start now, judged without
     a target (team turns, docs/team_turns_design.md §3): not a body-less
     reaction, matching `tag` (a tag filter) when given, and passing what a
-    use checks before its target: a done mark, the cooldown, the own-turn
-    check, its condition (no target, no args), the statuses forbidding it
+    use checks before its target: a done mark, a destroyed body part, the
+    cooldown, the own-turn check, its condition (no target, no args), the statuses forbidding it
     and the actor tag filters. A suppressed status's actions aren't
     discovered. Targets and range aren't judged (they live in the GM's
     target_condition)."""
@@ -4369,7 +4477,8 @@ def usable_actions(match: "Match", eid: str,
                 continue
             if tag is not None and not tag_filter_matches(act.tags, tag):
                 continue
-            if cooldown_refusal(match, act, eid) is not None:
+            if cooldown_refusal(match, act, eid) is not None \
+                    or destroyed_actor(match, act, eid) is not None:
                 continue
             if own_turn_refusal(match, act, eid) is not None:
                 continue
@@ -4611,6 +4720,7 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
         # Event bus: the live emit stack/depth + warning latch. Resetting
         # these mid-emit corrupts the outer emit (the verified crash).
         "_event_depth", "_event_stack", "_event_warned", "_event_warnings",
+        "event_handlers_run",
         # ATB latch (the one-time dormant-round warning).
         "_atb_round_warned",
         # The undo history. The pre-state is taken WITHOUT history, so

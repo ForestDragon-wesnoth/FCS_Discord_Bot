@@ -6,7 +6,7 @@ from typing import List
 from logic import LOCAL_WORKSPACE
 from storage import open_workspaces, load_local_settings, local_persistence_note
 from vtt_commands import (registry, split_command_line, import_unfinished,
-                          quote_unclosed)
+                          quote_unclosed, fence_unclosed)
 
 
 def _enable_terminal_color() -> bool:
@@ -169,18 +169,21 @@ def _read_continuation(line: str) -> str:
     """A `!template import` line plus the lines of its pasted JSON (prompt
     `...`), up to where the JSON closes, a blank line or end of input; a
     line leaving a quote open continues the same way until the quote
-    closes (a body typed over lines). The block is one command and one
-    history entry."""
+    closes (a body typed over lines), one with a ``` block open until its
+    closing ``` (blank lines are part of it). The block is one command and
+    one history entry."""
     extra = 0
     while True:
-        body = not import_unfinished(line) and quote_unclosed(line)
-        if not body and not import_unfinished(line):
+        fence = not import_unfinished(line) and fence_unclosed(line)
+        body = not fence and not import_unfinished(line) \
+            and quote_unclosed(line)
+        if not body and not fence and not import_unfinished(line):
             break
         try:
             more = input("... ")
         except (EOFError, KeyboardInterrupt):
             break
-        if not more.strip():
+        if not more.strip() and not fence:
             # A blank line ends it: a stray quote then fails its line.
             break
         extra += 1

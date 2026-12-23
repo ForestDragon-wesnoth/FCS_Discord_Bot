@@ -386,7 +386,10 @@ Listed by default: they are server-wide and may belong to a system whose
 same-named function is another function. `templates=yes` (and
 `prefabs=yes`) rewrite those the caller may edit (saver, capability or
 administrator), each old version kept in the library trash, noted in
-`!server audit`; one the caller can't edit stays listed.
+`!server audit`; one the caller can't edit stays listed. Their saved
+data follows too (user call, after pass 59): the statuses, grants, zones
+and tiles naming a renamed status, zone definition or tile template, and
+the var a `!var rename` moves.
 
 ### 9.5 Renames
 
