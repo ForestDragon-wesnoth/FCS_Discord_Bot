@@ -512,14 +512,21 @@ Each of these was learned from a shipped bug.
 ### Usage strings are authoritative (stray-word check)
 
 The dispatcher refuses positional words past the end of a command's usage
-string (`_stray_words_error`): `!ent remove a b` used to remove only `a`. Usage
+string (`_stray_words_error`): `!ent remove a b` used to remove only `a`. It
+refuses a `key=value` word no fitting form takes too (`_unknown_option`, pass
+64: 200 forms dropped it), so an option a handler reads must stand in its
+usage; a word in a required slot, free text or a formula slot is a value, and
+a form with `key=value` / `<field>=<value>` takes any. Usage
 grammar: `<x>` one word, `[...]` optional, `|` alternatives (an alternative LED
 by a literal word applies only when that word is typed), `...` / `<x ...>` any
 number more, `key=<v>` / `[key=value ...]` options (left to the handler). Inside a
 `<a ... | b ...>` group, an alternative's first word followed by `<...>` is
 its literal action (Tab completion reads `when` in `!system status <... |
 when <system> ...>` as the word, though `when` also names a slot). A
-wrong usage string refuses a valid command; the regression catches most.
+wrong usage string refuses a valid command; the regression catches most. A
+bare `|` stands only between whole `!...` forms: alternatives go inside `<...>`
+or `[...]`, and one of several words is a group of its own (`<<text ...> |
+->`; `<text ...|->` takes one word).
 
 ### Commit messages: dense, factual, no fluff
 
@@ -632,7 +639,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-63 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-64 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -933,8 +940,10 @@ plus `data/bot_settings.json` (owner limits + rule ceilings), `data/errors.json`
   not move old files to `corrupt/` (868). What a load changes reaches the
   command journals: a template it fixed as a `template` entry, a match
   whose loaded state differs from its journal's last hash as a `state`
-  entry (`(loaded from disk)`, `Storage._journal_load_changes`), so a
-  replay goes on from what the server holds.
+  entry (`(loaded from disk)`, `Storage._journal_load_changes`), and one
+  whose systems are others than its journal's last (a wipe undone after
+  its system was edited, 1621) as a `systems` entry, so a replay goes on
+  from what the server holds.
 - **Backups** (`!server backups [file] | restore <n>`, admin): each file's
   copies numbered on their own, newest first; `restore <n>` puts
   systems.json copy n back through `_restore_systems` (refused if a match's
@@ -989,7 +998,9 @@ plus `data/bot_settings.json` (owner limits + rule ceilings), `data/errors.json`
   `Storage.move_to_trash`; channels then point at no match and Discord boards
   are retired (`retire_server_boards`). `!server wipe undo` restores the
   newest trash entry within 24 h, refused while anything made since exists
-  (`_wipe_blockers` lists it). `!server storage` shows use vs limit.
+  (`_wipe_blockers` lists it, prefabs and any change of `default` included)
+  or, for a matches-only wipe, a system its matches need is gone
+  (`_wipe_lost_systems`; 1616). `!server storage` shows use vs limit.
 - **Tests:** the scenario harness gives every scenario its own temp data
   folder, so every command runs through the real commit / rollback; `!as
   restart` (CLI / harness, `storage.reload_workspaces`) reloads everything
@@ -1302,7 +1313,8 @@ Every class below shipped at least once and was fixed in an audit pass
   (schema min / max / choices / formula), and make fail-open conditions
   report their errors where a GM looks (`!map cell ... for=`).
 - **Dropped output.** A Match method returns its hook log and the caller
-  threw it away, so passives fired silently. Formula mutators call
+  threw it away, so passives fired silently (the action hooks did until pass
+  64). Formula mutators call
   `surface_log`; command handlers append the log of every write they make.
 - **Rollback / undo vs runtime state.** `_rollback_match` copies serialized
   state back and preserves an explicit list of runtime fields (event stack,
@@ -1342,6 +1354,10 @@ Every class below shipped at least once and was fixed in an audit pass
 - **Non-string joins.** `", ".join(...)` / an `re.sub` replacement fed a
   number from a var (a numeric team, an int dict key) 💥'd. `str()` values
   from vars before joining.
+- **Rule objects read as values.** `GameSystem.settings` holds `Rule`
+  objects; `isinstance(s.settings.get(k), dict)` is never true, so a rename
+  that followed default vars that way did nothing (pass 64). Read
+  `mgr.system_value`, or `.value` of the system's own rule.
 - **Function-local imports shadow module names.** `from formula import
   FormulaError` deep inside a handler makes `FormulaError` local to the
   WHOLE function, so an earlier `except FormulaError` raised
@@ -1520,6 +1536,20 @@ descriptions (pass numbers point at `docs/audit_history.md`):
 - **Recombination and number mutation** (61): a scenario's board plus
   random commands of other scenarios with their ids swapped; every
   scenario with its numbers replaced by huge, negative or odd ones.
+- **What the suite never touches** (64): the gamerules no scenario sets, the
+  formula functions none calls and the usage forms none types (each listed by
+  a short script over the registry and test_sequences.txt), typed by hand and
+  their replies read. A dozen bugs in 400 commands.
+- **Unknown options** (64): each command form once more with ` zzz=1`, in a
+  fork; a reply that neither refuses nor mentions it is a dropped option.
+- **Two worlds** (64): two boards that differ only in what a view can't see;
+  the same commands from that view must give the same replies.
+- **Server play** (64): random work over several matches, systems, libraries,
+  wipes, saves and restarts, with links, pointers, disk == memory and a journal
+  replay checked; each scenario's match rerun and replayed `as=` another id on
+  the same server, everything else on it unchanged.
+- **System round trips** (64): `!system export ... full` into an empty server,
+  and `!system undo` after random server-wide edits; both compare whole.
 - **Commands named in texts** (61): every `` `!command` `` in the code's
   strings and the docs parsed against the registry's usage strings.
 - **Board symmetry** (62): a random board (walls, blocking tiles, voids,
@@ -2137,7 +2167,9 @@ hardcodes**.
   on_entity_despawned (every non-death removal, fired BEFORE the unit
   leaves; `Entity.remove(despawn=)` returns its log), on_death / on_revive,
   on_entity_moved, on_entity_changed_map, on_map_vehicle_moved / on_map_vehicle_death (§7.8), on_mounted / on_dismounted, on_turn_skipped (`skip_status`), on_kill, on_part_destroyed, on_zone_* / on_tile_* (below), on_status_*,
-  on_action_used / on_action_failed / on_action_used_on_target.
+  on_action_used / on_action_failed / on_action_used_on_target (their lines
+  surface, and an action they start counts toward action_recursion_limit:
+  `action.fire_action_hook`, 1613).
 - **Movement context** (#390, #386, 1266-1267): `logic.MOVE_KIND`,
   set by each moving verb for its own extent (`_move_kind` decorator:
   `Entity.tp` tp, `move_dirs` / `move_group_dirs` walk, `push_entity` /
@@ -2202,7 +2234,8 @@ hardcodes**.
   turn unit, `this` is that unit, 1422); a directed event also
   fires the target's team + own handlers. Zones answer too (#438, 1407):
   a zone's or its definition's `event:<name>` hook (`is_zone_hook`,
-  `!zone hook` / `!zone def hook`) fires once per emit after the
+  `!zone hook` / `!zone def hook`; emit() returns the handlers that ran,
+  `Match.event_handlers_run`, 1619) fires once per emit after the
   passives, maps in order and zones in creation order (a zone deleted
   meanwhile skipped), self = the target else unbound,
   `zone_name` / `event_name` bound (`_fire_zone_hook(extra=)`); `zone=`
@@ -4591,7 +4624,8 @@ hardcodes**.
   on, as the front of a body one cell deep, is the cells reaching furthest
   toward it, `region_cells_of`, 1584; drawn over the parent
   only with a custom glyph, `part_custom_glyph_priority`). 0/0 parts are
-  indestructible pass-throughs (`is_indestructible`).
+  indestructible pass-throughs (`is_indestructible`; the rule
+  part_indestructible_default is about parts alone).
 - **Turning** (user call, 1588-1590): a glued or region part starts out
   facing the way its body does (made, attached, or glued / put on a region
   from a cell of its own: `_face_like_body`, `Entity.bind`) and turns by the
@@ -4647,7 +4681,7 @@ hardcodes**.
   carries its riders and anchored auras (`_restamp_segments`) and the
   parts glued to it follow (879). Segments go on the head only (a segment of a segment would branch).
   `segment_death_mode` (none default / solid / cascade / split, with
-  `segment_split_head_template`) when a segment is destroyed;
+  `segment_split_head_template`, set as a JSON object) when a segment is destroyed;
   `segment_removal_mode` (close default / cascade / split / death) when a GM
   despawns one (`despawn_entity`); internal removals close the chain
   (`_splice_out_segment`). A promoted head never acts by itself (418-422,
@@ -5562,7 +5596,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   show` / `diff`, and the FORMULA_RULES (`!help rule`, `!system info` /
   `diff`, a history diff, `rule_get` in `$()`), the raw reads (`!ent
   dump`, `!find ... show:`, `!team get`, `!defvar list`, `!map cell`,
-  `!mount info`, match / map var lists; `_hide_formula_at` for one value,
+  `!mount info`, match / map var lists, the rules whose value holds formulas
+  (`logic.FORMULA_HOLDING_RULES`, 1620); `_hide_formula_at` for one value,
   a modifier record's `value` included; a path is judged inside its
   parents, so `modifiers.m1.value` and `gear.hooks.on_x` read hidden like
   their parent, V26), `!find` selectors, `sort:` and aggregates (a
@@ -6319,7 +6354,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   947),
   `state` (undo, history restore, `!run`, `!ent transfer`, `!match resume`,
   a command one of whose batch / macro / foreach lines or action `cmd()`
-  lines is one of those (`_JOURNAL_AS_STATE`, set in
+  lines is one of those or a `match use` / `match bind`
+  (`_JOURNAL_STATE_LINES`, 1617; `_JOURNAL_AS_STATE`, set in
   `dispatch_no_snapshot`), a command that read one prefab twice and
   found it changed between, or a change made from a channel showing
   another match, found from the
@@ -6329,9 +6365,13 @@ and carried maps' handling; L71). Message and log conditionals nest
   match; a replay of a `here` entry runs the command's settling after
   the rules, `_replay_system_settle`: an unanswered window, end_turn() /
   side_auto_end, `_settle_after` judged against the state before the
-  edit, the watcher poll, held deaths; pass 56: a side the edit passed
+  edit, the watcher poll, held deaths, with the dice where the entry's
+  `rng` says they stood, 1609; pass 56: a side the edit passed
   was lost), `template`
-  (every library save / rename / delete). A journal starts before a
+  (every library save / rename / delete). `!history save / note / delete /
+  import` are always journaled; a resume's entry holds the commands it ran
+  (`held`), an `!approve ... always` its override (`override`), for a rerun
+  (1611). A journal starts before a
   match's first command (`_journal_before`) or when the match is created;
   a full segment starts the next from the state then and the one before is
   dropped. `!match journal [n]` (host only), `!match journal export
@@ -6342,7 +6382,12 @@ and carried maps' handling; L71). Message and log conditionals nest
   prompts, replies collected, a fresh partial cache per entry) with the
   RNG restored, and reports the first
   entry whose state hash differs; the rebuilt match takes the recording as
-  its journal (`_REPLAYING`) (778-780). Known limitation (user call,
+  its journal (`_REPLAYING`) (778-780), a new uid while the recorded match
+  is on the server too, and no link to a match this server lacks
+  (`_drop_dead_links`, as after an undo or a restore). Under `as=<id>` the
+  recording's own id in its `!match` commands means the new match (1612). A
+  replay and a rerun put every other match and the channel pointers back
+  (`_one_match_only`). Known limitation (user call,
   pass 56): the owner limits (`!owner ceiling`, bot-wide: watcher_unit_checks,
   status_layer_limit, selector_formula_checks, lifetime_formula_checks,
   aura_line_checks, ...) are no part of a journal, so a replay of a match
@@ -6355,9 +6400,12 @@ and carried maps' handling; L71). Message and log conditionals nest
   restored before it (the replay's `_ReplayCtx` and authority rule); a
   `state` entry runs as its command (an undo lands on the rebuilt history);
   systems / template entries skipped; commands naming another match
-  (`_RERUN_OTHER_MATCH`) reported and skipped; the report lists entries
-  that now refuse. Refused when the journal doesn't reach the creation
-  (reason `created`, segment 1) or the match began holding units. The old
+  (`_RERUN_OTHER_MATCH`) and lines that write a library, the systems or a
+  file (`_rerun_refusal`, 1610) reported and skipped; the report lists
+  entries that now refuse. Refused when the journal doesn't reach the
+  creation (reason `created`, segment 1) or the match began holding
+  anything (`_rerun_start_extras`). The pause, queue, bindings, cameras and
+  focuses carry over (`_rerun_live`, 1611). The old
   match is replaced after the run and kept 24 h (`reruns/` in the server
   trash, memory without persistence): `!match rerun undo` restores its
   state and journal. The rerun is no undo step (`_RERUN_FRESH`).
@@ -7567,7 +7615,9 @@ in three PRs: the registry with a writer per slot, the analysis,
 `!search` with `replace=`, delete warnings, rewriting renames, `!func
 rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
 `resync all`, descriptions on GM definitions; 1489-1503).
-- **Slot registry:** `match_slots(m)`, `system_slots(mgr, s)`,
+- **Slot registry:** `match_slots(m)`, `system_slots(mgr, s)` (the default
+  vars rules of `logic.DEFAULT_VAR_RULES` and the look rules' JSON too, pass
+  64),
   `template_slots(name, tpl, setter)`, `prefab_slots(name, pf, setter)`
   yield `Slot`s (where, text, mode eval / exec / command / table /
   selector, params,

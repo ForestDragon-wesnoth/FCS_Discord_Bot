@@ -3272,3 +3272,48 @@ Fixed:
 Checked clean: formulas no scenario had called (25 of them), the disk and
 Discord runs, the journal replays of the new scenarios. Left as known: a
 `!func` or an action calling itself twice (§8 "Per-server CPU work budget").
+
+## Pass 64 (servers, reruns, options nobody checked, forms and rules nobody had used)
+
+A long pass. New ways of looking: two worlds that differ only in what a view
+can't see (every reply must read the same); random play and random server work
+(several matches, systems, libraries, wipes, saves) with the disk, the links
+and a journal replay checked after each; every scenario's match rerun and
+replayed under another id; the GUI driven by random clicks and keys; lists of
+what no scenario had touched (144 of 458 gamerules, 26 of 474 formula
+functions, 246 command forms), each then typed by hand and read; every command
+form once more with an unknown option.
+
+Fixed:
+  - **Options** (1618): ~200 command forms dropped a `key=value` word they
+    don't take (`!tile def new grass glyph=,` made an empty template). The
+    stray-word check refuses it, naming a near one.
+  - **Formulas in default vars** (1620): the formula index, lint, renames and
+    the formula-text hiding didn't read the default vars rules, the look rules
+    or a stack group's pick; a system's status rename compared Rule objects
+    with dicts and never reached its default vars;
+    segment_split_head_template couldn't be set by any command.
+  - **Reruns and replays** (1609-1612, 1617, 1621): a rerun ran whole journaled
+    batches on the live server (a match under the old name deleted, templates
+    overwritten) and lost manual saves, held commands, the pause and the
+    queue; dice drawn by a system edit's settling, a batch switching matches,
+    `as=<id>` and a match brought back under edited systems each left a
+    replay out of step.
+  - **Wipes** (1616): the undo of a matches-only wipe brought back matches
+    without their system, which locked the server at its next start.
+  - **Action hooks** (1613): their lines and errors were dropped, and actions
+    they start didn't count toward action_recursion_limit.
+  - **Silent removal, body vars** (1603, 1606), what a view can't see named in
+    map edit and undo replies (1605), strict batches that stop after a
+    server-wide line (1604), stray words behind an alternation and Tab after a
+    full form (1608), keyword names the help shows (1607), `!dry` of a
+    template give (1615), Python's stack limit ending a hook chain at 58 of 64
+    levels (1614).
+  - part_indestructible_default made whole units immortal; emit() counted
+    lines as handlers (1619). `!status team_label` took one word; `-` was
+    compiled as a formula by some fields it should clear (1622).
+
+Checked clean: 938 systems exported with everything and imported into an empty
+server; 567 server-wide edits undone; the GUI (2,600 events); the CLI on 520
+scenarios' commands. Known replay limits: owner limits changed since the
+recording, a journal damaged on disk.
