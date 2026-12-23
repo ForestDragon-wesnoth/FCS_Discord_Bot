@@ -3976,6 +3976,22 @@ def _names_form(name: str, word: str) -> bool:
                 for t in _usage_tails(meta.get("usage") or "", name))))
 
 
+def _lowered_sub(name: str, args: List[str]) -> List[str]:
+    """`args` with a subcommand typed in capitals (`!Match New`) written as
+    the tables have it, unless a unit or a map of the server is named so
+    (`!action Info strike`, `!map View`)."""
+    word = str(args[0])
+    low = word.lower()
+    if word == low or low not in (
+            (registry._help.get(name) or {}).get("subs") or {}):
+        return args
+    mgr = CURRENT_WORKSPACE.get()
+    if mgr is not None and any(word in m.entities or word in m.maps
+                               for m in mgr.matches.values()):
+        return args
+    return [low] + list(args[1:])
+
+
 def _canonical_sub(name: str, args: List[str]) -> List[str]:
     """`args` with an alias subcommand word replaced by its canonical one
     (_SUB_ALIASES; #561: `!match delete` runs `!match remove`), and the
@@ -3990,6 +4006,7 @@ def _canonical_sub(name: str, args: List[str]) -> List[str]:
                   if not _OPTION_WORD.match(str(a))), None)
         if i is not None and _names_form(name, str(args[i]).lower()):
             args = [args[i]] + list(args[:i]) + list(args[i + 1:])
+    args = _lowered_sub(name, args)
     canon = _SUB_ALIASES.get((name, str(args[0]).lower()))
     if canon is not None:
         args = [canon] + list(args[1:])
@@ -9163,7 +9180,7 @@ _RAW_JSON_TAIL = re.compile(r"^\s*(import)\s+(\S+)\s+(.+?)\s*$",
 # (or a ```json fence around it), then any options after it.
 _RAW_LOOKS_TAIL = re.compile(
     r"^(\s*(?:def\s+|zone\s+)?looks\s[^\[`]*?)((?:```[a-zA-Z]*\s*)?\[.*\]"
-    r"(?:\s*```)?)(\s*['\"]?(?:\s+\S+=\S+)*\s*)$", re.DOTALL)
+    r"(?:\s*```)?)(\s*['\"]?(?:\s+\S+=\S+)*\s*)$", re.IGNORECASE | re.DOTALL)
 _RAW_SHAPE_TAIL = re.compile(
     r"^\s*shape[ \t]+(\S+)(?=\s)[ \t]*(.*?\S.*?)(?:[ \t]+(confirm))?[ \t]*$",
     re.IGNORECASE | re.DOTALL)
@@ -9356,6 +9373,8 @@ def _split_words(text: str) -> List[str]:
                 out.append(f"\x00{len(kept) - 1}\x00")
                 i = end + 1
                 continue
+        if ch in "\u2212\u2013\u2014":
+            ch = _typed_dash(text, i)
         out.append(ch)
         i += 1
     words = shlex.split("".join(out))
@@ -9392,10 +9411,28 @@ def _dollar_end(text: str, i: int) -> Optional[int]:
 def _straight_quotes(text: str) -> str:
     """Phone keyboards type “ ” and ‘ ’ (iOS Smart Punctuation, passed on
     by Discord): read them as the quotes they stand for. A lone ’ is an
-    apostrophe (Bob’s) and stays."""
+    apostrophe (Bob’s) and stays. The spaces a paste brings along (a
+    non-breaking one) are spaces, and characters without a width go."""
+    text = text.translate(_PASTED_SPACES)
     text = text.replace("\u201c", '"').replace("\u201d", '"') \
                .replace("\u201e", '"')
     return re.sub("\u2018([^\u2019]*)\u2019", r"'\1'", text)
+
+
+_PASTED_SPACES = {0xA0: " ", 0x2007: " ", 0x202F: " ", 0x200B: None,
+                  0xFEFF: None, 0x2060: None}
+# A phone writes `--as` as `—as`, and a paste brings `−1` or `–1`.
+_TYPED_FLAG = re.compile(r"[\u2013\u2014](as-passive|as|trace)(?=\s)")
+
+
+def _typed_dash(text: str, i: int) -> str:
+    """What the dash at `text[i]`, outside quotes, stands for: `--` before
+    a flag word, a minus before a digit, else itself."""
+    if (i == 0 or text[i - 1].isspace()) and _TYPED_FLAG.match(text, i):
+        return "--"
+    if text[i] == "\u2212" or text[i + 1:i + 2].isdigit():
+        return "-"
+    return text[i]
 
 
 _IMPORT_HEAD = re.compile(r"!?\s*(?:template|prefab)\s+import\s+\S+\s*(.*)\Z",
@@ -9479,6 +9516,7 @@ def split_command_line(line: str) -> List[str]:
     """[root, args...] of a command line (no leading `!`). A line typed as
     one quoted text (`!batch "ent hp hero 5" ; "turn next"`) is the command
     inside the quotes."""
+    line = line.translate(_PASTED_SPACES)
     parts = _unquoted_line(line).strip().split(None, 1)
     if not parts:
         return []

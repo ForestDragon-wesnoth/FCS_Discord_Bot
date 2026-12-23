@@ -65116,3 +65116,41 @@ word. A child holding an entry of its own under that name (`own`) isn't
 using the parent's, so a delete doesn't name it; a rename takes its override
 along (#555), its formulas with it.
 HARNESS-ALLOWS-ERRORS
+
+
+SCENARIO 1626 — Lines as a phone or a paste types them
+--------------------------------------------------------------------------------
+
+!Match New ph Phone 9 9
+!Match Use ph
+!Ent Add a “Ann Lee” 9 1 1 5
+!ent add b Bob 9 3 3 4
+!ent hp a 4
+?? Set `a` hp to 4
+!ent hp a –1
+?? Damaged `a` by 1
+!Ent Hp a −1
+?? Damaged `a` by 1
+!eval —as a "entity[self].hp"
+?? = `2`
+!assert —as a "entity[self].hp == 2"
+!roll 1d1–1
+?? **0**
+!ent rename b Jean–Luc
+?? Renamed `b` to **Jean–Luc**
+!eval "say('wait — what')"
+?? wait — what
+!eval "entity[a].hp ≥ 2 and 2 × 3 ≠ 5"
+?? 💡 Write `>=` for `≥`, `!=` for `≠`, `*` for `×`.
+!eval "2 \* 3"
+?? 💡 Drop the `\`
+!Ent Looks a [{"glyph": "Q"}]
+?? glyph "Q"
+
+Expected:
+A line copied from a page or typed on a phone brings non-breaking spaces,
+dashes for minus signs and `—as` for `--as`, and a phone starts words with a
+capital: each reads as what it stands for outside quotes, and a formula names
+the sign to write. `!Match New` was refused, since only the command's own word
+took capitals.
+HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS

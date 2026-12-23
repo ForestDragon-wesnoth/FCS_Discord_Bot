@@ -588,6 +588,12 @@ _DISALLOWED_HINTS = {
            "with a default (`get(d, 'key', 0)`).",
     "Starred": "Pass the list itself.",
 }
+# Signs a phone or a paste brings, and what formulas write.
+_TYPED_SIGNS = {"\u2265": ">=", "\u2264": "<=", "\u2260": "!=",
+                "\u00d7": "*", "\u00f7": "/", "\u2212": "-",
+                "\u2013": "-", "\u2014": "-", "\u00b2": "** 2",
+                "\u201c": "'", "\u201d": "'", "\u2018": "'",
+                "\u2019": "'"}
 _METHOD_HINTS = {
     "append": "A list grows with `xs = xs + [x]`.",
     "extend": "A list grows with `xs = xs + ys`.",
@@ -632,6 +638,13 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
                 r"^\s*if\b[^\n]*:[^\n]*\S[^\n]*\b(?:else|elif)\b", code, re.M):
             out.append("`else` starts a line of its own (`if a:\\n    "
                        "...\\nelse:\\n    ...`), or write `b if a else c`.")
+        signs = [(c, w) for c, w in _TYPED_SIGNS.items() if c in code]
+        if signs and "invalid character" in msg:
+            out.append("Write " + ", ".join(
+                f"`{w}` for `{c}`" for c, w in signs) + ".")
+        if "line continuation character" in msg and "\\" in code:
+            out.append("Drop the `\\`: no character of a formula needs one "
+                       "in front.")
         if "f-string" in msg:
             out.append("Inside the `{...}` of an f'...' text, quotes must "
                        "be the other kind: `f'{get(d, \"hp\")}'`.")
