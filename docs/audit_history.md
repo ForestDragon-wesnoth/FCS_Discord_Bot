@@ -3317,3 +3317,35 @@ Checked clean: 938 systems exported with everything and imported into an empty
 server; 567 server-wide edits undone; the GUI (2,600 events); the CLI on 520
 scenarios' commands. Known replay limits: owner limits changed since the
 recording, a journal damaged on disk.
+
+## Pass 65 (home-made systems played by hand, chat text as typed, what a rollback leaves behind)
+
+An overnight pass. Four small game systems built and played by hand (a D&D-like
+one, an XCOM-like one with team turns, a card game, a zombie horde with
+vehicles); the documented example of every formula function typed and compared
+with its promise (~390 functions); every formula quoted in the docs, the help
+and the rules compiled; the suite on a child system, with chat's two-character
+`\n`, with capitalised subcommands; server work with the clock jumping hours;
+and every scenario command under `!dry` and in a failing strict batch, looking
+at what stays changed outside the match.
+
+Fixed:
+  - **Bodies typed in chat** (1624-1625): the harness turned `\n` into line
+    breaks before the commands saw them. As typed on Discord, a held watcher, a
+    wreck's formula and on_spawn code failed with a syntax error, and a `\n`
+    inside a text (`say('a\nb')`) broke it.
+  - **Formulas that can't run** (1624) are named when stored in an action, saved
+    in a template or arriving with a unit; Python the formulas lack gets a hint
+    naming what to write.
+  - **Child systems** (1625): a parent's library delete didn't count, and a
+    rename didn't rewrite, the formulas the inheriting systems add.
+  - **Lost work** (1627-1628): `!dry` or a failed strict batch around `!match
+    restore` / `!match rerun undo` deleted the only copy; a request approved
+    by an undone line of a strict batch was gone.
+  - **Friction** (1623, 1626): `!turn roll` with an empty order, `13.0` from
+    apply_mods() in a dice text, non-breaking spaces and long dashes from a
+    phone, `!Match New`, wrong-argument errors that didn't show the call form.
+
+Checked clean: run_discord.py on 543 scenarios, run_disk.py on 818, 172,000
+random commands over several matches, 38,900 with time jumps, 2,200 commands
+under `!dry` and as many in failing strict batches.

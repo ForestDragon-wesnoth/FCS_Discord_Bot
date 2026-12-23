@@ -38434,6 +38434,10 @@ def _snapshot_all_matches(mgr: MatchManager) -> Dict[str, Any]:
                  for mid, m in mgr.matches.items()},
         "kw_said": set(getattr(mgr, "_kw_warned", None) or ()),
         "audit": len(_AUDIT_NOTES.get() or ()),
+        # The approval queue is runtime data an action's rollback leaves
+        # alone; here a request an undone line approved or denied waits on.
+        "asked": {mid: dict(m.pending_requests)
+                  for mid, m in mgr.matches.items()},
     }
 
 
@@ -38490,6 +38494,11 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
         if m is not None:
             m._size_unsized_warned = copy.deepcopy(unsized)
             m._atb_round_warned = atb
+    for mid, asked in snap.get("asked", {}).items():
+        m = mgr.matches.get(mid)
+        if m is not None:
+            m.pending_requests.clear()
+            m.pending_requests.update(asked)
     if "kw_said" in snap:
         mgr._kw_warned = set(snap["kw_said"])
 

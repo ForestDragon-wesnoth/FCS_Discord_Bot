@@ -65211,3 +65211,27 @@ it brought back is saved; one made by a deletion or a rerun that was put back
 goes too (`!match rerun undo` could bring back an old state for a rerun that
 never happened). The trash's size counter follows both.
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1628 — a strict batch that fails gives back the requests it approved
+------------------------------------------------------------------------------
+!match new r1628 R 6 6
+!match use r1628
+!ent add a A 5 1 1
+!ent add b B 5 1 2
+!as player bob
+!ent hp a 3
+!ent hp b 2
+!as host
+!batch strict approve r1 ; deny r2 no ; ent hp nobody 1
+?? it failed, so the 2 line(s) before it were undone
+!pending
+?? `!ent hp a 3`
+?? `!ent hp b 2`
+!assert entity[a].hp == 5 and entity[b].hp == 5
+!approve all
+!assert entity[a].hp == 3 and entity[b].hp == 2
+
+HARNESS-ALLOWS-ERRORS: the batch's last line names no unit.
+Expected: the batch approves one player's request and denies another, then
+fails and undoes both. The two requests wait in the queue again, and
+approving them runs them.

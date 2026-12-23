@@ -214,7 +214,10 @@ code. How the harness works (`run_scenarios.py`, scenarios in
   cross-checks header lines against what it parsed and refuses to run on a
   mismatch or a duplicate number). Only lines ABOVE a scenario's first
   `Expected:` run: a staged scenario labels intermediate prose `Result:`
-  (see 13, 26). Multi-line bodies use literal `\n` (`_interpret_escapes`).
+  (see 13, 26). A command reaches the command layer AS TYPED in chat: a
+  body's `\n` stays two characters (`run_scenarios.chat_text`);
+  `FCS_REAL_LINES=1` gives real line breaks, as a multi-line message does.
+  Run both after a change to how bodies are read.
 - **What it flags.** A crash line (`💥 Unexpected error`, a hook's `💥 ...
   CRASHED`, the harness's own `💥 Uncaught` / `💥 shlex parse error` /
   `💥 ?file`; game text may hold 💥; the `💥 Unexpected error (ref N)` reply
@@ -639,7 +642,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-64 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-65 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -1104,7 +1107,11 @@ String literals are blanked first (`_code_only`); no hint while formula
 text is hidden from the reader (a hint quotes the formula). A write to
 `.x` / `.y` and a changing function in `$()` name the fix in their own
 message. `!system lint` shows the same hints for stored formulas
-(1513-1514).
+(1513-1514). Refused Python names what to write (`_DISALLOWED_HINTS`,
+`_METHOD_HINTS`: `is None`, comprehensions, `while`, `x.upper()`, `1d6`,
+an inline `else`; `_TYPED_SIGNS`: `≥`, `×`, `−`, `²`), in a program's
+assignments too, and a call with the wrong arguments names its call form
+(`_runtime_msg` / `_call_form`; 1623-1624).
 
 **Garbage.** An evaluation leaves a few thousand objects in cycles;
 formula.py raises Python's collection threshold to 10,000 at import, since
@@ -1229,9 +1236,12 @@ read with `get(x, '_key')`, SourceProxy / StatusSourceProxy take
 `proxy_get`); `for x in target`
 when target is a list; the builtins `cmd`, `fail`, `choose`, `choose_number`.
 
-**Body sources** from chat contain a literal backslash-n: every body-accepting
-command calls `formula.normalize_body_source` (the harness un-escapes earlier,
-so scenarios mask a missing call — test with raw shlex input).
+**Body sources** from chat contain a literal backslash-n.
+`formula.normalize_body_source` turns it into a line break, but not inside a
+string literal (`say('a\nb')`, a program handed to schedule(): the escape
+stays; `body_text_map`). The commands call it, and so does the engine wherever
+a formula compiles, so a body stored in a unit's data without it runs too
+(1624-1625).
 
 **Runtime guards** (all restored in `finally`): `_var_event_depth` (var-hook
 recursion), `_event_depth` / `_event_stack` (the event bus), `_action_depth`
@@ -1372,7 +1382,6 @@ Every class below shipped at least once and was fixed in an audit pass
   Discord `send()` awaits; `_BufferCtx` collects output during the body and
   the top-level `run_action` flushes it afterwards. Don't drive coroutines
   with `.send(None)`.
-- **The harness masks escape handling** (§4 "Body sources").
 - **Harness-author mistakes that looked like engine bugs:** `!ent damage`
   runs a damage packet (steps, lines, hooks) while `!ent hp x -5` is a
   silent write (a bare `!ent hp x 5` SETS 5); `!passive add`
@@ -1575,7 +1584,16 @@ descriptions (pass numbers point at `docs/audit_history.md`):
 - **Soak** (62): one match for thousands of commands, watching what grows.
 - **Usage drift** (doc 2, W3): after every commit + journal write of every
   scenario, the server's usage counter equals its folder's bytes on disk.
-- **Whole-suite variants** (58, 59): every scenario run again with its
+- **A docstring is a claim** (65): each formula function's documented
+  example and wording typed as an expression with the value it promises.
+- **What a rollback leaves behind** (65): each command under `!dry` and in a
+  strict batch that fails, comparing the data folder, the manager's
+  attributes and the matches' runtime fields before and after.
+- **Time jumps** (65): random server work with the clock moved hours on
+  between commands (trash, expiries, idle unloads), the usage counter
+  compared with the folder.
+- **Whole-suite variants** (58, 59, 65: on a child system, with `\n` typed
+  as in chat, with capitalised subcommands): every scenario run again with its
   commands changed, replies compared or crashes looked for: each command
   under `!dry` / `!simulate` (nothing may change), under `!batch strict`
   and in a nested batch (same reply and state), after a restart (same),
@@ -1819,7 +1837,10 @@ hardcodes**.
   stored snapshots skipped). A unit arriving (`Entity.spawn`, a partial
   given) with formulas calling a `!func` the match lacks is named with
   each formula's path (`arrival_notes`, `unit_formula_texts`,
-  `formula.unknown_calls`). Each is tagged as a line about the unit, so a
+  `formula.unknown_calls`). An action formula that can't compile is named
+  when it is written, when a unit arrives with it and when a template holding
+  it is saved (`formula_index.stored_problem` / `broken_slots`,
+  `ACTION_FIELD_MODES`; 1624). Each is tagged as a line about the unit, so a
   team view that can't see it drops it, and said once per command
   (`logic.WARNED_ONCE` / `warn_once(key)`, a set `_run_top` gives each
   outer command).
@@ -2608,7 +2629,8 @@ hardcodes**.
   query's ⚠️ notes, a player's read through the channel's view; default
   the turn order; the count names only units that view shows, 1567; an
   undo step; `!ent add` names `!turn roll <id>` for a unit added without
-  initiative, L117) its numbers through `Match.roll_initiative`: a result that isn't a
+  initiative, L117; with nobody in the order it rolls every living unit,
+  `_outside_turn_order`, 1623) its numbers through `Match.roll_initiative`: a result that isn't a
   whole number keeps the old value with a ⚠️ tagged as about the unit.
   `initiative_reroll_each_round` rolls every unit in the order before
   round 1 and after each wrap, then re-sorts (`_round_initiative_reroll`).
@@ -3306,6 +3328,8 @@ hardcodes**.
   reads them (`Match._stack_tags`: a list, or text split on commas and
   spaces); a record tagged by an expression joins none, and `!mod show`
   says so (L144, user call, 1486).
+- A whole result is a whole number (`logic.whole_number`: `13.0` broke a
+  dice text built from it; 1623).
 - Pure query: the engine never applies modifiers; the GM threads
   `apply_mods(...)` / `list_mods(...)` through their own formulas. `!mod show
   <eid> <stat> [base] [tag ...]` (399-400, 406-408, 480) also lists records
@@ -3686,7 +3710,8 @@ hardcodes**.
   bot-wide settings are not; a line that crashes undoes like a ❌, as does
   an unknown command (`_ErrorWatchCtx`: a typo'd line used to be skipped
   and the lines after it ran), and a
-  deleted match comes back with its history, saves and journal) (692-693,
+  deleted match comes back with its history, saves and journal, and a request
+  an undone line approved or denied waits in the queue again, 1628) (692-693,
   816, 1167). A macro that stops on an error inside a batch or a sweep is
   that line's refusal (`_IN_SCRIPT`), and the next lines run unless the
   batch is strict (1556). A dispatched line may keep its `!` (`dispatch_no_snapshot`
@@ -3995,8 +4020,11 @@ hardcodes**.
   one attack.
 - **Aliases** (`!alias`, per match; system aliases via `!system alias`)
   resolve BEFORE the access gate; an alias can't take a command's name
-  (refused at def / promote, ignored if saved). Command roots and aliases
-  are case-insensitive (`!Ent`, on Discord too). `!func` defines formula functions
+  (refused at def / promote, ignored if saved). Command roots, aliases and
+  subcommands are case-insensitive (`!Ent`, on Discord too; `_lowered_sub`),
+  and a line typed on a phone or pasted reads as meant: non-breaking spaces,
+  `—as` for `--as`, `–1` for `-1` outside quotes (`_PASTED_SPACES`,
+  `_typed_dash`; 1626). `!func` defines formula functions
   (`formula_function_recursion_limit`; the value is the trailing
   expression, and a body ending on an if / elif / else returns the
   trailing value of the branch that ran: `_branch_results` stores it in
@@ -5954,7 +5982,11 @@ and carried maps' handling; L71). Message and log conditionals nest
   is taken or its system is gone. Kept copies (deleted and rerun matches)
   go through `Storage.keep_trash_copy`: compact JSON, counted in the
   trash's usage at once, no copy past the global limit (a note says so),
-  and `purge_trash` walks `deleted_matches/` and `reruns/` (X30).
+  and `purge_trash` walks `deleted_matches/` and `reruns/` (X30). A copy
+  read back (`!match restore`, `!match rerun undo`) goes only once the match
+  it gave is saved, one made by a deletion or rerun that was rolled back goes
+  too (`_kept_copy`, `_settle_kept_copies`, `Storage.drop_kept_copy`): under
+  `!dry` or a failed strict batch the only copy was lost (1627).
 - **Systems and rules:** a `GameSystem` holds rule overrides, tile
   templates, functions, aliases, default vars / passives / clamps. A match
   copies its system's rules into `match.rules` at creation and on every
@@ -7683,7 +7715,9 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   judged server-wide; a system delete judges the system's formulas and
   names its matches whose own copy uses the entry (they keep it until
   `!match sync`). After a delete, uncertain mentions and unfollowed
-  references are counted (`_fi_unfollowed_note`).
+  references are counted (`_fi_unfollowed_note`). A system's delete and
+  rename also read, and a rename rewrites, what the systems inheriting the
+  entry add of their own (`_fi_heirs`, 1625).
 - **Rewriting renames** (design §9; `_rename_rewrite`, every rename
   that had a note: `!status`, `!zone`, `!zone def`, `!tile def`,
   `!table`, `!macro`, `!map` rename and the `!system` forms;
