@@ -404,7 +404,7 @@ from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURR
 from logic import segment_pieces as _segment_pieces
 from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
-from logic import near_whole, whole_number
+from logic import near_whole, whole_number, DataProxy
 from logic import HOOK_SPENT, run_in_hook_chain
 from logic import (FORMULAS_KEY, FormulaFunction, check_formula_args,
                    stored_formula)
@@ -694,6 +694,16 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
             if w in _ACTION_BINDING_NAMES:
                 out.append(f"`{w}` is known in an action's own programs "
                            f"only: hand what it holds over as an argument.")
+                break
+            if w == "data":
+                # `data.open` is how a look or an effect condition reads it.
+                key = re.search(r"(?<![\w.\]])data\.(\w+)", code)
+                k = key.group(1) if key else "<key>"
+                out.append(f"`data` is bound in `looks` and sprite effect "
+                           f"conditions. Elsewhere a zone's data is read "
+                           f"`zone_get(zone_name, '{k}', none)`, a tile's "
+                           f"`tile_get(tile_x, tile_y, '{k}', none)`; a "
+                           f"dict in a local `data`, `data['{k}']`.")
                 break
             if not w[0].isdigit() and w not in ("entity", "match"):
                 out.append(f"A dict in `{w}` is read `{w}['<key>']` (or "
@@ -2480,6 +2490,21 @@ def _wrapping(inner: Callable, outer: Callable) -> Callable:
     return outer
 
 
+def _plain_cells(v: Any) -> Any:
+    """A list holding action cell targets (Coord) with each as a coordinate
+    list; anything else as it is."""
+    if type(v) is list and any(type(c).__name__ == "Coord" for c in v):
+        return [c.store_value() if type(c).__name__ == "Coord" else c
+                for c in v]
+    return v
+
+
+# Print what they are given: a cell target prints as (3,3) there.
+_TEXT_OUT_FUNCS = frozenset({"say", "print", "say_to", "log", "emit",
+                             "map_with", "filter_with", "sort_by",
+                             "eval_at", "use_action"})
+
+
 class _lists_out:
     """A built-in function whose result has its tuples turned into lists.
     A slotted object: a namespace wraps every built-in on each build, and
@@ -2491,6 +2516,12 @@ class _lists_out:
         self.__wrapped__ = fn
 
     def __call__(self, *a: Any, **k: Any) -> Any:
+        for v in a:
+            if isinstance(v, DataProxy):
+                a = tuple(_proxy_dict(x) for x in a)
+                break
+        if k:
+            k = {n: _proxy_dict(x) for n, x in k.items()}
         return _listify(self.__wrapped__(*a, **k))
 
     @property
@@ -2505,6 +2536,44 @@ class _lists_out:
 # Refusals naming a value's type (`got {type(v).__name__}`) read
 # "function" for a built-in used as a value (pass 80: "got _lists_out").
 _lists_out.__name__ = "function"
+
+
+class _cells_in(_lists_out):
+    """The same for a match function, whose lists of cells may hold an
+    action's cell targets (`cells_minus(burst, [target])`,
+    `zone_spawn('fire', target)` with several targets)."""
+    __slots__ = ()
+
+    def __call__(self, *a: Any, **k: Any) -> Any:
+        for v in a:
+            if type(v) is list and v or isinstance(v, DataProxy):
+                a = tuple(_plain_cells(_proxy_dict(x)) for x in a)
+                break
+        if k:
+            k = {n: _plain_cells(_proxy_dict(x)) for n, x in k.items()}
+        return _listify(self.__wrapped__(*a, **k))
+
+
+_cells_in.__name__ = "function"
+
+
+class _proxies_in(_lists_out):
+    """The same for a function that takes `source` or `this_action` itself:
+    it reads or names the live data."""
+    __slots__ = ()
+
+    def __call__(self, *a: Any, **k: Any) -> Any:
+        return _listify(self.__wrapped__(*a, **k))
+
+
+_proxies_in.__name__ = "function"
+_PROXY_ARG_FUNCS = frozenset({"get", "eval_at"})
+
+
+def _proxy_dict(v: Any) -> Any:
+    """A data proxy handed to a function whole, as the dict it stands
+    for; anything else unchanged."""
+    return v.whole() if isinstance(v, DataProxy) else v
 
 
 def _guard_arith(tree: ast.AST) -> ast.AST:
@@ -2633,16 +2702,14 @@ def _sign(v: Any) -> int:
 
 
 def _len(v: Any) -> int:
-    """len(value): number of items in a list (or characters in a string).
-
-    Primarily the companion to the list-returning geometry functions —
-    `len(entities_within(self, 3, "square_radius_distance", "hostile"))`
-    counts nearby enemies for a condition like "if 3+ foes adjacent".
-    Until formula for-loops land, this is the main way to consume the
-    list/coordinate-list return values. Raises FormulaError on a value
-    that has no length (e.g. a number)."""
+    """len(value): how many items a list or a dict holds, or how many
+    characters a text has: `len(entities_within(self, 3,
+    'square_radius_distance', 'hostile'))` counts the enemies near a unit.
+    A value without a length (a number, None) is refused."""
     if isinstance(v, dict):
         return len(_data_items(v))
+    if type(v).__name__ == "Coord":
+        return len(v)
     if isinstance(v, (list, tuple, str)):
         return len(v)
     raise FormulaError(
@@ -2712,7 +2779,10 @@ def _runtime_msg(e: BaseException) -> str:
         # parameters (`eid_t`); the call form says how it is written.
         form = _call_form(ma.group(1))
         if form:
-            return f"{ma.group(1)}() {ma.group(2)}; it is called `{form}`."
+            return (f"{ma.group(1)}() {ma.group(2)}; it is called `{form}`."
+                    + (" It measures two cells; between units (or a unit "
+                       "and a cell) it is `entity_distance(a, b)`."
+                       if ma.group(1) == "distance" else ""))
     return msg
 
 
@@ -3681,6 +3751,8 @@ def _each(v: Any, *, limit: int = _DEFAULT_SIZE_LIMIT) -> list:
 def _list_arg(v: Any, fname: str) -> list:
     if isinstance(v, (list, tuple)):
         return list(v)
+    if type(v).__name__ == "Coord":
+        return v.store_value()          # an action's cell target
     hint = (" (for a dict var's values use var_sum / var_keys)"
             if isinstance(v, dict) else "")
     raise FormulaError(
@@ -3797,6 +3869,8 @@ def _get(container: Any, key: Any, default: Any = _GET_MISSING) -> Any:
         raise FormulaError(
             f"get(container, key): key must be text or a whole number, got "
             f"{'None' if key is None else type(key).__name__}.")
+    if type(container).__name__ == "Coord":
+        container = container.store_value()
     if not isinstance(container, (dict, list, tuple)):
         from action import ArgsProxy      # an action's `args` reads too
         if isinstance(container, ArgsProxy):
@@ -3962,6 +4036,8 @@ def _parse_moves(text: Any, *, limit: int = _DEFAULT_SIZE_LIMIT) -> list:
 
 def _cell_key(c: Any, fname: str) -> tuple:
     """A cell of a cell list as a hashable key: [x, y] or [x, y, map]."""
+    if type(c).__name__ == "Coord":
+        c = c.store_value()             # an action's cell target
     if (isinstance(c, (list, tuple)) and len(c) in (2, 3)
             and all(_is_num(v) and v == int(v) for v in c[:2])
             and (len(c) == 2 or isinstance(c[2], str))):
@@ -4093,12 +4169,13 @@ def _unique(v: Any) -> list:
         raise FormulaError(f"unique(list): the list is too big to compare "
                            f"its items (over {_DEFAULT_SIZE_LIMIT} values).")
     for x in items:
+        same = x.store_value() if type(x).__name__ == "Coord" else x
         try:
-            if x in seen_h:
+            if same in seen_h:
                 continue
-            seen_h.add(x)
+            seen_h.add(same)
         except TypeError:          # a list / dict item: compare by content
-            k = json.dumps(x, sort_keys=True, default=str)
+            k = json.dumps(same, sort_keys=True, default=str)
             if k in seen_u:
                 continue
             seen_u.add(k)
@@ -4177,8 +4254,84 @@ def _index(container: Any, key: Any) -> Any:
                 f"index {key} is past the end of {n} {what}"
                 f"{'' if n == 1 else 's'} (the first is 0, the last -1).")
         return container[key]
+    if isinstance(key, str) and callable(
+            getattr(type(container), "proxy_get", None)):
+        # `source['stats']`, `this_action['cfg']`: as get() reads them.
+        got = container.proxy_get(key, _GET_MISSING)
+        if got is not _GET_MISSING:
+            return got
+        raise FormulaError(f"no key {key!r} there; get(x, key, default) "
+                           f"reads one that may be missing.")
     raise FormulaError(
         f"`x[...]` reads a list, a dict or text, got {_kind_word(container)}.")
+
+
+# Values whose Python attributes are methods, never a game value.
+_PLAIN_VALUES = (str, int, float, bool, list, tuple, dict, type(None))
+
+
+def _attr_miss(v: Any, where: str, name: str, match: Any,
+               write: bool = False) -> AttributeError:
+    """What to say when `<where>.<name>` names nothing on `v`."""
+    full = f"{where}.{name}"
+    if type(v) is dict:
+        return AttributeError(f"`{where}` has no `{name}` "
+                              f"(get({where}, '{name}', default) reads one "
+                              f"that may be missing)."
+                              if not write else
+                              f"`{full}` can't be assigned: `{where}` is a "
+                              f"dict held in a local. A changed copy is "
+                              f"`{where} = with_key({where}, '{name}', "
+                              f"value)`.")
+    if type(v) is str and not FORMULA_TEXT_HIDDEN.get() \
+            and _known_unit(v, match):
+        return AttributeError(f"`{where}` is a unit's id (`{v}`): its var "
+                              f"is written `entity[{where}].{name}`.")
+    if type(v) in (list, tuple) and name in ("length", "size", "count"):
+        return AttributeError(f"`{full}`: a list's length is "
+                              f"`len({where})`.")
+    kind = _kind_word(v)
+    from action import Coord as _Coord
+    if isinstance(v, _Coord):
+        kind = "a cell (it has x, y and map)"
+    return AttributeError(f"`{where}` is {kind}, so it has no `{name}`.")
+
+
+def _attr_read(v: Any, where: str, names: Tuple[str, ...],
+               match: Any) -> Any:
+    """`source.stats.range`, `args.at`, `target.x`: a binding's or a
+    local's value read by attribute. The binding answers for itself
+    (source reads its container live); a dict on the way gives its key."""
+    for name in names:
+        if type(v) is dict:
+            if name not in v:
+                raise _attr_miss(v, where, name, match)
+            v = v[name]
+        elif type(v) in _PLAIN_VALUES:
+            raise _attr_miss(v, where, name, match)
+        else:
+            try:
+                v = getattr(v, name)
+            except AttributeError as ex:
+                if "object has no attribute" in str(ex):
+                    raise _attr_miss(v, where, name, match)
+                raise
+        where = f"{where}.{name}"
+    return v
+
+
+def _attr_write(v: Any, where: str, path: str, value: Any,
+                match: Any) -> None:
+    """`source.stats.range = 3`: a write through the binding the chain
+    starts at, which takes a dotted path."""
+    if type(v) in _PLAIN_VALUES:
+        raise _attr_miss(v, where, path, match, write=True)
+    try:
+        setattr(v, path, value)
+    except AttributeError as ex:
+        if "object has no attribute" in str(ex):
+            raise _attr_miss(v, where, path, match, write=True)
+        raise
 
 
 def _fval(v: Any, spec: str, limit: int) -> str:
@@ -4217,7 +4370,7 @@ def _is_text(v: Any) -> bool:
 def _is_list(v: Any) -> bool:
     """is_list(value): whether the value is a list (a coordinate is
     one)."""
-    return isinstance(v, (list, tuple))
+    return isinstance(v, (list, tuple)) or type(v).__name__ == "Coord"
 
 
 def _is_dict(v: Any) -> bool:
@@ -5242,7 +5395,7 @@ _READ_GUARD_FREE = frozenset({"map_with", "filter_with", "sort_by",
                               "eval_at"})
 
 
-class _ReadOnlyAttrs:
+class _ReadOnlyAttrs(DataProxy):
     """A `source` or another attribute proxy handed to a stored formula
     (#656) that runs inside a read: its values read as they are, and an
     assignment is refused as every other write there."""
@@ -5254,6 +5407,12 @@ class _ReadOnlyAttrs:
 
     def __getattr__(self, attr: str) -> Any:
         return getattr(object.__getattribute__(self, "_inner"), attr)
+
+    def proxy_get(self, key: Any, default: Any = None) -> Any:
+        return object.__getattribute__(self, "_inner").proxy_get(key, default)
+
+    def whole(self) -> Dict[str, Any]:
+        return object.__getattribute__(self, "_inner").whole()
 
     def __setattr__(self, attr: str, value: Any) -> None:
         raise FormulaError(
@@ -5318,6 +5477,7 @@ def _read_only_namespace(ns: Dict[str, Any], why: str) -> None:
 # Built-in functions whose results _namespace passes through _listify (see
 # there): every match function and pure helper.
 _TUPLE_FREE_FUNCS = frozenset(_MATCH_FUNC_NAMES) | frozenset(_ALLOWED_FUNCS)
+_CELL_LIST_FUNCS = frozenset(_MATCH_FUNC_NAMES) - _TEXT_OUT_FUNCS
 
 # The unit-less spatial functions that take `map=` (a map name, 'view' or
 # '@<unit>'; FormulaEngine._namespace wraps them): on a match with several
@@ -6113,7 +6273,7 @@ def _attr_root_name(node: ast.AST) -> Optional[str]:
     return node.id if isinstance(node, ast.Name) else None
 
 
-class _UnboundHookUnit:
+class _UnboundHookUnit(DataProxy):
     """`this_hook_unit` outside a tile or zone hook fired for a unit."""
 
     __slots__ = ()
@@ -6131,8 +6291,13 @@ class _UnboundHookUnit:
     def proxy_get(self, key: str, default: Any = None) -> Any:
         raise FormulaError(self._WHY + ".")
 
+    def whole(self) -> Dict[str, Any]:
+        raise FormulaError(self._WHY + ".")
+
     def __repr__(self) -> str:
         return "None"
+
+    __str__ = __repr__
 
 
 _UNBOUND_HOOK_UNIT = _UnboundHookUnit()
@@ -6266,7 +6431,8 @@ def _refuse_engine_names(tree: ast.AST) -> None:
 _AUG_TMP = "__aug"
 _ENGINE_HELPER_NAMES = frozenset({
     "__read", "__write", "__read_match", "__write_match", "__loop_tick",
-    "__index", "__fstr", "__fval", "__return", _AUG_TMP})
+    "__index", "__fstr", "__fval", "__return", "__attr", "__set_attr",
+    _AUG_TMP})
 
 
 def _simple_who(node: ast.AST) -> bool:
@@ -6600,6 +6766,20 @@ class _EntityAccessTransformer(ast.NodeTransformer):
             and isinstance(cur.func, ast.Name)
             and cur.func.id == "incoming_of")
 
+    def _attr_parts(self, node: ast.AST) -> Tuple[ast.AST, str, List[str]]:
+        """A passthrough chain's root (an `incoming_of(...)` call's
+        arguments transformed), its text and the names after it."""
+        names: List[str] = []
+        cur = node
+        while isinstance(cur, ast.Attribute):
+            names.append(cur.attr)
+            cur = cur.value
+        names.reverse()
+        if isinstance(cur, ast.Call):
+            return self.visit(cur), "incoming_of(...)", names
+        assert isinstance(cur, ast.Name)
+        return ast.Name(id=cur.id, ctx=ast.Load()), cur.id, names
+
     def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
         # match.<path> read — rewrite to __read_match("path"). Checked
         # before entity[...] and the action-mode attribute passthrough so
@@ -6620,9 +6800,16 @@ class _EntityAccessTransformer(ast.NodeTransformer):
             # Name is delegated to Python's runtime attribute resolu-
             # tion: the engine bindings (source/args/target), the
             # for-loop Coord proxies, and any local the GM bound
-            # earlier all surface through this same path.
+            # earlier all surface through this same path. A dict on the
+            # way is read by key (`source.stats.range`), and a miss says
+            # what stood there (_attr_read).
             if self._is_action_attr_passthrough(node):
-                return node
+                root, text, names = self._attr_parts(node)
+                return ast.copy_location(ast.Call(
+                    func=ast.Name(id="__attr", ctx=ast.Load()),
+                    args=[root, ast.Constant(value=text)]
+                    + [ast.Constant(value=n) for n in names],
+                    keywords=[]), node)
             raise FormulaError("Attribute access is only allowed on entity[X].path.")
         who_arg, parts = flat
         if not parts:
@@ -6677,16 +6864,23 @@ class _EntityAccessTransformer(ast.NodeTransformer):
         if isinstance(target, ast.Name) and (self.action_mode
                                              or self.locals_ok):
             return node
+        def set_attr() -> ast.AST:
+            root, text, names = self._attr_parts(target)
+            return ast.copy_location(ast.Expr(value=ast.Call(
+                func=ast.Name(id="__set_attr", ctx=ast.Load()),
+                args=[node.value, root, ast.Constant(value=text),
+                      ast.Constant(value=".".join(names))],
+                keywords=[])), node)
         if self.action_mode:
             if isinstance(target, ast.Attribute) and self._is_action_attr_passthrough(target):
-                return node
+                return set_attr()
         elif isinstance(target, ast.Attribute) \
                 and (self.attr_roots
                      or _attr_root_name(target) in _ANY_MODE_WRITE_ROOTS) \
                 and self._is_action_attr_passthrough(target):
             # A name bound by attribute outside actions (a passive's
-            # this_passive, #10): Python's setattr on the bound proxy.
-            return node
+            # this_passive, #10): setattr on the bound proxy.
+            return set_attr()
         flat = self._flatten(target)
         if flat is None:
             raise FormulaError("Assignment target must be entity[X].path.")
@@ -7638,6 +7832,10 @@ class FormulaEngine:
             "__write_match": lambda path, value: self._write_match(path, value),
             "__loop_tick": _loop_tick,
             "__index": _index,
+            "__attr": lambda v, where, *names: _attr_read(
+                v, where, names, match),
+            "__set_attr": lambda value, v, where, path: _attr_write(
+                v, where, path, value, match),
             "__return": _raise_return,
             "__fval": lambda v, spec: _fval(v, spec, size_limit),
             "__fstr": lambda *p: _fstr(*p, limit=size_limit),
@@ -8113,9 +8311,7 @@ class FormulaEngine:
                 )
             try:
                 value = match.tile_data_value(path, value)
-                _cur_map().tile_set_path(x, y, path, value)
-                if path == "_template":
-                    match.tile_appeared(_cur_map(), x, y)      # #557
+                match.tile_write(_cur_map(), x, y, path, value)
             except VTTError as ex:
                 raise FormulaError(str(ex))
             return value
@@ -9139,33 +9335,15 @@ class FormulaEngine:
             except VTTError as ex:
                 raise FormulaError(str(ex))
             keys = path.split(".")
-            # The path is checked before anything is made on it: a refused
-            # write left an empty status or `{}` field behind (L35).
-            node0: Any = e.status.get(name, {})
-            for i, k in enumerate(keys[:-1]):
-                node0 = node0.get(k) if isinstance(node0, dict) else None
-                if node0 is not None and not isinstance(node0, dict):
-                    raise FormulaError(
-                        f"status '{eid}.{name}' value at "
-                        f"'{'.'.join(keys[:i + 1])}' is "
-                        f"{type(node0).__name__}, not a dict.")
-                if node0 is None:
-                    break
             before = copy.deepcopy(e.status[name]) if name in e.status else None
-            data = e.status.setdefault(name, {})
-            cur = data
-            for i, k in enumerate(keys[:-1]):
-                existing = cur.get(k)
-                if existing is not None and not isinstance(existing, dict):
-                    where = ".".join(keys[:i + 1])
-                    raise FormulaError(
-                        f"status '{eid}.{name}' value at '{where}' is "
-                        f"{type(existing).__name__}, not a dict."
-                    )
-                if k not in cur:
-                    cur[k] = {}
-                cur = cur[k]
-            cur[keys[-1]] = owned
+            data = e.status.get(name, {})
+            # A refused path leaves no empty status behind (L35).
+            try:
+                match.status_path_write(name, data, path, owned,
+                                        f"status '{eid}.{name}'")
+            except VTTError as ex:
+                raise FormulaError(str(ex))
+            e.status[name] = data
             after = copy.deepcopy(e.status[name])
             match.surface_log(match._emit_status_diff(
                 eid, name, before, after,
@@ -10868,14 +11046,17 @@ class FormulaEngine:
         ns["status_names"] = _status_names
 
         def _tile_keys(x: Any, y: Any) -> list:
-            """tile_keys(x, y): top-level keys in the tile's data dict.
-            Empty list when the tile has no data or is off-grid (no
-            raise — symmetric with tile_has)."""
+            """tile_keys(x, y): the top-level fields of a cell's tile data,
+            those of the map's default ground under it included (what
+            tile_has finds); an empty list for a cell without data or off
+            the map."""
             if isinstance(x, bool) or not isinstance(x, int):
                 raise FormulaError(f"tile_keys(x, y): x must be int, got {type(x).__name__}.")
             if isinstance(y, bool) or not isinstance(y, int):
                 raise FormulaError(f"tile_keys(x, y): y must be int, got {type(y).__name__}.")
-            data = _cur_map().tiles.get((x, y))
+            data = _ground_data(_cur_map(), x, y)
+            if data is None:
+                data = _cur_map().tiles.get((x, y))
             if not isinstance(data, dict):
                 return []
             data = match.reader_data("tile", data, _view_reader())
@@ -15710,13 +15891,32 @@ class FormulaEngine:
             """entity_distance(a, b, mode='square_radius_distance'): the gap
             between two units' bodies — nearest cell to nearest cell, so 0
             for overlapping bodies and 1 for adjacent ones whatever their
-            size. Same measure as entities_within and `!dist`."""
-            _, ea = _resolve_entity(a_t, "entity_distance")
-            _, eb = _resolve_entity(b_t, "entity_distance")
+            size. Same measure as entities_within and `!dist`. Either may be
+            a cell ([x, y], a location target), so one range check serves
+            a unit target and a cell target: entity_distance(self, target)
+            <= source.range."""
+            def end(t: Any) -> Tuple[Any, Any]:
+                """(the unit, None) or (None, the cell)."""
+                if _is_coord_value(t):
+                    return None, t
+                return _resolve_entity(t, "entity_distance")[1], None
+            ea, ca = end(a_t)
+            eb, cb = end(b_t)
             _distance(0, 0, 0, 0, mode)        # validates the metric name
-            if ea.map != eb.map:
+            maps = {n for n in (
+                ea.map if ea is not None else _coord_map(ca),
+                eb.map if eb is not None else _coord_map(cb))
+                if n is not None}
+            if len(maps) > 1:
                 return None                    # no distance across maps
-            return match.entity_gap_distance(ea, eb, mode)
+            if ea is not None and eb is not None:
+                return match.entity_gap_distance(ea, eb, mode)
+            if ea is None and eb is None:
+                return match._rect_gap(_coord_x(ca), _coord_y(ca), 1, 1,
+                                       _coord_x(cb), _coord_y(cb), 1, 1, mode)
+            c = ca if ea is None else cb
+            return match.cell_entity_distance(
+                _coord_x(c), _coord_y(c), eb if ea is None else ea, mode)
 
         def _cell_blocked(eid_t: Any, x: Any, y: Any, mode: Any = None,
                           dir: Any = None) -> bool:
@@ -16831,6 +17031,10 @@ class FormulaEngine:
             segs = path.split(".")
             if len(segs) > 1 and segs[-2] == FORMULAS_KEY:
                 del segs[-2]            # written out in full
+            if type(owner) is _ReadOnlyAttrs:
+                # The `source` of a stored formula that runs inside a read,
+                # handed on to another one.
+                owner = object.__getattribute__(owner, "_inner")
             name, cont = segs[-1], ".".join(segs[:-1])
 
             def under(proxy: Any) -> Any:
@@ -16929,7 +17133,8 @@ class FormulaEngine:
                 # A read changes nothing, `source.x = ...` included.
                 src = _ReadOnlyAttrs(src)
                 bound = {k: (_ReadOnlyAttrs(v)
-                             if hasattr(v, "proxy_get") else v)
+                             if hasattr(v, "proxy_get")
+                             and type(v) is not _ReadOnlyAttrs else v)
                          for k, v in bound.items()}
             bound["source"] = src
             was = ctx.target
@@ -16962,7 +17167,9 @@ class FormulaEngine:
                 continue
             if params is not None:
                 coord_params[fname] = params
-            ns[fname] = _lists_out(fn)
+            ns[fname] = (_proxies_in if fname in _PROXY_ARG_FUNCS
+                         else _cells_in if fname in _CELL_LIST_FUNCS
+                         else _lists_out)(fn)
         # `map=` on the unit-less spatial functions (multi_map_design §3):
         # the call runs on that map, and a cell result names it when it
         # isn't the formula's own map.

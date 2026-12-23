@@ -48,11 +48,13 @@ surface (vtt_commands.py) gains `!action`.
 from __future__ import annotations
 from dataclasses import dataclass, field
 import copy
+import json
+import math
 import re
 import contextvars
 from typing import Callable, Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from logic import (Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
+from logic import (DataProxy, Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
                    ACTIONS_USED_MAX,
                    check_tag_filter, tag_filter_matches, tag_filter_empty,
                    RULES_REGISTRY)
@@ -1484,7 +1486,7 @@ def lookup_action(
 _MISS = object()
 
 
-class SourceProxy:
+class SourceProxy(DataProxy):
     """Body-language binding that mirrors `entity[self]` reads/writes
     but rooted at a fixed sub-path of the entity's vars.
 
@@ -1537,6 +1539,11 @@ class SourceProxy:
             cur = cur[seg]
         return cur
 
+    def whole(self) -> Dict[str, Any]:
+        cur = _dig(self._entity.vars, self._base_path) if self._base_path \
+            else self._entity.vars
+        return copy.deepcopy(cur) if isinstance(cur, dict) else {}
+
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, 'a.b', default): a dotted path under the container,
         any key name (one starting with `_` too, which attribute syntax
@@ -1561,7 +1568,7 @@ class SourceProxy:
             m.surface_log(log)
 
 
-class StatusSourceProxy:
+class StatusSourceProxy(DataProxy):
     """`source` of an action a status grants (#412): its status instance
     on the holder. `source.charges` reads the instance's field, else the
     definition's at its level (as status_get); `source.charges -= 1`
@@ -1597,6 +1604,16 @@ class StatusSourceProxy:
                 f"at '{attr}' (via source).")
         return copy.deepcopy(view[attr])
 
+    def whole(self) -> Dict[str, Any]:
+        # What the level entries give under the instance's own fields (the
+        # definition's `data` among them), the engine's `__` keys left out.
+        inst = self._inst()
+        m = self._entity._match
+        view = m.status_level_data(self._status, m.status_level(inst))[0] \
+            if m is not None else {}
+        return {k: copy.deepcopy(v) for k, v in {**view, **inst}.items()
+                if not str(k).startswith("__")}
+
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, key, default): a field of the status instance, else
         of its definition at its level."""
@@ -1631,14 +1648,16 @@ class StatusSourceProxy:
         check_status_self_grant(self._status, attr, value)
         owned = _own_value(value)
         before = copy.deepcopy(inst)
-        inst[attr] = owned
-        if m is not None:
-            m.surface_log(m._emit_status_diff(
-                e.id, self._status, before, copy.deepcopy(inst),
-                written=attr in ("level", "duration")))
+        if m is None:
+            inst[attr] = owned
+            return
+        m.status_path_write(self._status, inst, attr, owned, where)
+        m.surface_log(m._emit_status_diff(
+            e.id, self._status, before, copy.deepcopy(inst),
+            written=attr in ("level", "duration")))
 
 
-class ZoneSourceProxy:
+class ZoneSourceProxy(DataProxy):
     """`source` of an action a zone grants (#338): the zone's data.
     `source.open` reads it; `source.open = true` writes through the zone
     store (its clamps, #364)."""
@@ -1661,6 +1680,9 @@ class ZoneSourceProxy:
                                  f"'{attr}' (via source).")
         return copy.deepcopy(v)
 
+    def whole(self) -> Dict[str, Any]:
+        return _store_dict(self._m, "zone", self._zone, "")
+
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, key, default): a path of the zone's data."""
         try:
@@ -1676,7 +1698,7 @@ class ZoneSourceProxy:
         self._m.store_write("zone", self._zone, attr, value)
 
 
-class StoreSourceProxy:
+class StoreSourceProxy(DataProxy):
     """`source` of a formula kept in a store's data (#656): a container of
     team data, a zone's data, a map's vars or the match vars. Reads and
     writes go through the store's own reader and writer (its clamps,
@@ -1706,6 +1728,9 @@ class StoreSourceProxy:
                                  f"'{self._full(attr)}' (via source).")
         return got
 
+    def whole(self) -> Dict[str, Any]:
+        return _store_dict(self._m, *self._ref, self._base_path)
+
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, key, default): a dotted path under the container."""
         try:
@@ -1719,6 +1744,16 @@ class StoreSourceProxy:
             object.__setattr__(self, attr, value)
             return
         self._m.store_write(*self._ref, self._full(attr), value)
+
+
+def _store_dict(m: "Match", kind: str, name: str, path: str
+                ) -> Dict[str, Any]:
+    """A copy of the dict a store holds at `path` ({} without one)."""
+    try:
+        _found, v = m.store_read(kind, name, path)
+    except VTTError:
+        return {}
+    return copy.deepcopy(v) if isinstance(v, dict) else {}
 
 
 def make_source(entity: "Entity", container_path: str) -> Any:
@@ -1836,14 +1871,53 @@ def action_value(match: "Match", action: "Action", key: str,
     return default if got is _MISS else got
 
 
+def _action_dict(match: "Match", action: "Action") -> Dict[str, Any]:
+    """A copy of the action's own dict; a zone's or a status's action
+    with the data kept beside it on top."""
+    layers: List[Any] = []
+    zname = zone_of_action(action)
+    holder = action_holder(match, action)
+    if zname is not None:
+        layers = [_dig(match.zone_actions(zname), action.name),
+                  _dig(_store_dict(match, "zone", zname, ""),
+                       f"{ZONE_ACTION_DATA_KEY}.{action.name}")]
+    elif holder is not None:
+        st = _status_action_names(action)
+        if st is None:
+            layers = [_dig(holder.vars, action.full_path)]
+        else:
+            inst = holder.status.get(st[0])
+            if isinstance(inst, dict):
+                layers = [_dig(match.status_field(inst, st[0], "actions"),
+                               st[1]),
+                          _dig(inst, f"{STATUS_ACTION_DATA_KEY}.{st[1]}")]
+    out: Dict[str, Any] = {}
+    for layer in layers:
+        if isinstance(layer, dict):
+            out.update(copy.deepcopy(layer))
+    return out
+
+
 def action_write(match: "Match", action: "Action", key: str,
                  value: Any) -> List[str]:
     """Write `key` (a dotted path) in the action's own dict through the
     store chokepoints: write_var for an action in a unit's vars, a status
     change (hooks, lines) for a status's action, whose data goes into the
     instance. Returns the log lines."""
-    from logic import check_store_path, _own_value
+    from logic import check_store_path, _own_value, _set_in
     check_store_path(key, "action data path")
+    if "." in key and (zone_of_action(action) is not None
+                       or _status_action_names(action) is not None):
+        # The data written here is kept apart from the action's own dict
+        # (the zone's / instance's action_data) and its key wins whole: a
+        # nested write starts from what the definition gives, or
+        # `cfg.n = 1` took `cfg.m` away.
+        top = key.split(".")[0]
+        whole = action_value(match, action, top)
+        if isinstance(whole, dict) and value is not None:
+            box = {top: copy.deepcopy(whole)}
+            _set_in(box, key, value, f"action `{action.name}`'s data")
+            key, value = top, box[top]
     zname = zone_of_action(action)
     if zname is not None:
         # A zone's action (#338): its data under action_data.<action>.
@@ -1888,7 +1962,7 @@ def action_write(match: "Match", action: "Action", key: str,
                                    copy.deepcopy(inst))
 
 
-class ActionDataProxy:
+class ActionDataProxy(DataProxy):
     """`this_action` (#22): the action's own dict, by attribute.
     `this_action.cooldown_left` reads it; `this_action.hits -= 1` writes
     through action_write (write_var for an action in vars, the status
@@ -1917,6 +1991,10 @@ class ActionDataProxy:
             return
         self._match.surface_log(action_write(self._match, self._action,
                                              attr, value))
+
+    def whole(self) -> Dict[str, Any]:
+        """The action's fields with what was written over them."""
+        return _action_dict(self._match, self._action)
 
     def proxy_get(self, key: str, default: Any = None) -> Any:
         """get(this_action, key, default)."""
@@ -2567,6 +2645,25 @@ class Coord:
             return [self.x, self.y, self.map]
         return [self.x, self.y]
 
+    # A cell is a coordinate list everywhere else in a formula, so the
+    # target compares, counts and is found in a list of cells as one:
+    # `target in cells_in_burst(3, 3, 1)` was always false.
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, Coord):
+            return (self.x, self.y) == (other.x, other.y) and (
+                self.map == other.map or None in (self.map, other.map))
+        if isinstance(other, (list, tuple)):
+            return list(other) == self.store_value() or (
+                self.map is not None
+                and list(other) == [self.x, self.y, self.map])
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash((self.x, self.y))
+
+    def __len__(self) -> int:
+        return len(self.store_value())
+
     def __iter__(self):
         # Allow `for cx, cy in [coord1, coord2]:` style unpacking
         # (the action validator's `for (cx, cy) in ...` form expects
@@ -2641,7 +2738,7 @@ def zone_targets(target_type: str, value: Any, match: Any) -> Any:
     return value
 
 
-class ArgsProxy:
+class ArgsProxy(DataProxy):
     """Body-language binding over the GM-supplied args dict. Attribute
     access only — `args.amount` reads, `args.amount = ...` writes
     (writes are local to the proxy; they DON'T persist beyond this
@@ -2669,11 +2766,19 @@ class ArgsProxy:
             object.__setattr__(self, attr, value)
             return
         d = object.__getattribute__(self, "_data")
-        d[attr] = value
+        *way, last = attr.split(".")
+        if way:
+            # `args.cfg.n = 1`: on a copy, the caller's dict stays.
+            d[way[0]] = copy.deepcopy(d.get(way[0], {}))
+        for seg in way:
+            d = d.setdefault(seg, {})
+            if not isinstance(d, dict):
+                raise AttributeError(f"`args.{attr}` passes through a value "
+                                     f"that isn't a dict.")
+        d[last] = value
 
-    def __contains__(self, key: str) -> bool:
-        d = object.__getattribute__(self, "_data")
-        return key in d
+    def whole(self) -> Dict[str, Any]:
+        return copy.deepcopy(object.__getattribute__(self, "_data"))
 
 
 # ----------------------------------------------------------------------
@@ -2683,9 +2788,10 @@ class ArgsProxy:
 def coerce_args_token(value: str) -> Any:
     """Best-effort scalar coercion of a value typed on the command
     line. Matches the convention used by !find and similar commands:
-    `true`/`false` → bool, integer → int, float → float, otherwise
-    raw string. Quotation marks aren't preserved — shlex already
-    stripped them at the command-parsing layer."""
+    `true`/`false` → bool, integer → int, float → float, a whole JSON
+    list or object → that data (as every stored value typed on a command
+    line, 1638), otherwise raw string. Quotation marks aren't preserved —
+    shlex already stripped them at the command-parsing layer."""
     if value.lower() in ("true", "false"):
         return value.lower() == "true"
     try:
@@ -2693,10 +2799,24 @@ def coerce_args_token(value: str) -> Any:
     except ValueError:
         pass
     try:
-        return float(value)
+        num = float(value)
+        # "inf", "nan" and "1e999" are words, as a stored value reads them.
+        return num if math.isfinite(num) else value
     except ValueError:
         pass
+    text = value.strip()
+    if text[:1] + text[-1:] in ("{}", "[]"):
+        try:
+            data = json.loads(text, parse_constant=_not_json, strict=False)
+        except (ValueError, RecursionError):
+            return value
+        if isinstance(data, (dict, list)):
+            return data
     return value
+
+
+def _not_json(word: str) -> Any:
+    raise ValueError(f"{word} isn't a JSON value")
 
 
 def parse_args_tokens(tokens: List[str],
@@ -2890,6 +3010,13 @@ def parse_target(
                 words.append(t)
             elif "=" in t:
                 break
+            elif select is not None and re.fullmatch(r"!?\w+:.+", t):
+                # No id holds a `:`; `team:mob` meant a selector.
+                kind, _, val = t.partition(":")
+                raise VTTError(
+                    f"`{t}` is neither a unit nor a selector (`!help find` "
+                    f"lists the kinds). A var is matched as "
+                    f"`find:\"{kind}={val}\"`.")
             elif target_type == "entity_list":
                 eid = _resolve_eid_for_action(t, match)
                 check(eid, t)
@@ -3180,6 +3307,9 @@ async def _run_action_impl(
     # reaction's cooldown.
     use_state: Optional[Dict[str, Any]] = None,
     reaction_half: bool = False,
+    # Called as the programs end, inside the run, with their locals and the
+    # target the checks kept; an ActionFail from it fails the run.
+    prepared: Optional[Callable[[Dict[str, Any], Any], None]] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Execute an action body transactionally.
 
@@ -3397,6 +3527,12 @@ async def _run_action_impl(
             )
         raise ActionFail(message, reason=reason, refund=refund_flag)
 
+    def _private_choices() -> bool:
+        """Whether this run's choices are private (`private_choice`), its
+        own or those of the typed action that started it."""
+        return bool(action.private_choice
+                    or getattr(match, "_choice_private", False))
+
     def _choose(prompt: Any, options: Any) -> Any:
         """choose(prompt, options): present `options` (a list) and return
         the chosen element. Consumes the next pre-supplied answer if any,
@@ -3421,9 +3557,14 @@ async def _run_action_impl(
                 raise ActionFail("choice cancelled.", reason="cancelled")
             picked = _match_option(raw, opts)
             if picked is _CHOICE_MISS:
+                # A private choice's options stay out of the refusal, the
+                # failure hook and the log, which others read.
                 raise ActionFail(
-                    f"invalid choice {raw!r} for '{prompt}' "
-                    f"(options: {opts}).", reason="invalid_choice")
+                    f"invalid choice for '{prompt}' (this action's options "
+                    f"are private)." if _private_choices() else
+                    f"invalid choice {raw!r} for '{prompt}' (options: "
+                    + ", ".join(f"`{o}`" for o in opts) + ").",
+                    reason="invalid_choice")
             return picked
         raise ChoiceNeeded(str(prompt), options=opts)
 
@@ -3455,6 +3596,9 @@ async def _run_action_impl(
                     reason="invalid_choice")
             if not (lo_i <= n <= hi_i):
                 raise ActionFail(
+                    f"the number for '{prompt}' is out of range (this "
+                    f"action's choices are private)."
+                    if _private_choices() else
                     f"{n} out of range [{lo_i},{hi_i}] for '{prompt}'.",
                     reason="invalid_choice")
             return n
@@ -3649,6 +3793,7 @@ async def _run_action_impl(
         # to this loop.
         if is_top_level:
             match._choice_answers = list(answers or [])
+            match._choice_private = bool(action.private_choice)
             rng_state = _snapshot_rng(match)
             # The run a resolving step started owns its react point counter
             # (#36); a later top-level run in the same step (a passive's
@@ -3743,6 +3888,10 @@ async def _run_action_impl(
                             if body_out is not None:
                                 body_out.clear()
                                 body_out.update(out_locals)
+                    if prepared is not None:
+                        # What the exchange needs from the prepare; an
+                        # ActionFail from it undoes the prepare too.
+                        prepared(carried, target)
                     if death_scope:
                         # the body ended: its held deaths happen now,
                         # before its used line
@@ -3863,6 +4012,7 @@ async def _run_action_impl(
         if is_top_level:
             match._choice_answers = []
             match._choice_cursor = 0
+            match._choice_private = False
             # #649: deal_damage(hold=True) holds to the end of the
             # top-level action.
             if match._death_hold_targets and match._death_hold_all == 0:
@@ -4257,13 +4407,15 @@ def expression_extras(action: Action, actor_id: str,
 
 
 def expression_bindings(action: Action, actor_id: str, match: "Match",
-                        args: Optional[Dict[str, Any]] = None
-                        ) -> Dict[str, Any]:
+                        args: Optional[Dict[str, Any]] = None,
+                        target: Any = None) -> Dict[str, Any]:
     """What an action's own expressions (its condition, target_condition,
     affects, cooldown, list note) read by attribute, as its body does:
-    `source` (its container), `args`, `this_action` and `source_zone` (the
-    zone granting it, else None: a door's condition reads the door)."""
+    `source` (its container), `args`, `target` (a cell's `.x` / `.y`, a
+    zone's `.cells`), `this_action` and `source_zone` (the zone granting
+    it, else None: a door's condition reads the door)."""
     out: Dict[str, Any] = {"args": ArgsProxy(dict(args or {})),
+                           "target": target,
                            "this_action": ActionDataProxy(match, action),
                            "source_zone": zone_of_action(action)}
     actor = match.entities.get(actor_id)
@@ -4339,7 +4491,8 @@ def action_condition_ok(action: Action, actor_id: str, match: "Match", *,
             action.condition,
             EvalCtx(this=match.current_entity_id(), target=actor_id,
                     extras=extras),
-            attr_bindings=expression_bindings(action, actor_id, match, args))
+            attr_bindings=expression_bindings(action, actor_id, match, args,
+                                              target))
         return bool(ok), ""
     except Exception as ex:      # noqa: BLE001 - reported, not raised
         return False, str(ex)
@@ -4442,11 +4595,8 @@ def target_condition_ok(action: Action, actor_id: str, tid: Any,
             action.target_condition,
             EvalCtx(this=match.current_entity_id(), target=actor_id,
                     extras=expression_extras(action, actor_id, extra, tid)),
-            # A zone target's `.cells` / `.name` read by attribute (#311).
-            attr_bindings={**expression_bindings(action, actor_id, match,
-                                                 args),
-                           **({"target": tid} if isinstance(tid, ZoneTarget)
-                              else {})})
+            attr_bindings=expression_bindings(action, actor_id, match, args,
+                                              tid))
         return bool(ok), ""
     except Exception as ex:      # noqa: BLE001 - reported, not raised
         return False, str(ex)
@@ -4885,7 +5035,7 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
         "_action_depth", "_runtime_buffer",
         # The mid-body choice queue + cursor must survive an action's
         # rollback-and-retry (the whole point of replay).
-        "_choice_answers", "_choice_cursor",
+        "_choice_answers", "_choice_cursor", "_choice_private",
         # In-flight operation guards/state that span a nested rollback.
         "_summon_count", "_death_processing", "_death_check_suppressed_ids",
         "_dying_ids", "_death_recheck", "_death_depth", "_death_draining",

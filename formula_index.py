@@ -1842,6 +1842,8 @@ class _Analyzer:
         self.pkinds: Dict[str, Set[str]] = {}
         self.pflows: List[Tuple[str, str, Any]] = []
         self.locals: Dict[str, Optional[List[ast.AST]]] = {}
+        # Locals -> what each assignment gives (None: a loop, an unpacking).
+        self.assigned: Dict[str, List[Optional[ast.AST]]] = {}
 
     def run(self) -> Analysis:
         try:
@@ -1884,6 +1886,7 @@ class _Analyzer:
         once any assignment isn't a literal (§4.5 rule 1); loop
         variables over a list of literals (rule 2)."""
         def note(name: str, value: Optional[ast.AST]) -> None:
+            self.assigned.setdefault(name, []).append(value)
             lits = self._literal_nodes(value) if value is not None else None
             cur = self.locals.get(name, [])
             if cur is None or lits is None:
@@ -1914,6 +1917,7 @@ class _Analyzer:
                     else [e for e in getattr(node.target, "elts", [])
                           if isinstance(e, ast.Name)]
                 for tg in tgs:
+                    self.assigned.setdefault(tg.id, []).append(None)
                     if lits is not None and isinstance(node.target, ast.Name):
                         cur = self.locals.get(tg.id, [])
                         self.locals[tg.id] = None if cur is None \
@@ -2065,6 +2069,10 @@ class _Analyzer:
                 if kw.arg is not None:
                     pairs.append((kw.arg, kw.value))
             first = node.args[0] if node.args else None
+            # var_move / var_copy write under their third argument.
+            dest = node.args[2] if len(node.args) > 2 else next(
+                (k.value for k in node.keywords
+                 if k.arg in ("dest_t", "dest", "dest_eid")), None)
             for pname, arg in pairs:
                 kind = param_kind(fname, pname)
                 if kind is None:
@@ -2076,7 +2084,9 @@ class _Analyzer:
                         fname == "var_get" and (
                             len(node.args) >= 3 or any(
                                 k.arg == "default" for k in node.keywords)))
-                    self._var_arg(fname, arg, first, pname, soft)
+                    self._var_arg(fname, arg,
+                                  dest if pname == "dest_path" else first,
+                                  pname, soft)
                     continue
                 if kind == "function" and isinstance(arg, ast.Lambda):
                     continue
@@ -2112,15 +2122,11 @@ class _Analyzer:
         """A var path argument of a var function: recorded with the root
         its first argument names (a unit id, a store, a token...)."""
         root, unit = "unit", None
-        if pname == "dest_path":
-            first = None
         if first is not None:
             root, unit = self._unit_root(first)
-            if isinstance(first, ast.Constant) and isinstance(first.value,
-                                                              str):
-                v = first.value
-                if v == "match" or v.startswith(_STORE_PREFIXES):
-                    root, unit = "store", v
+            store = self._store_text(first)
+            if store is not None:
+                root, unit = "store", store
         if fname == "eval_at" and isinstance(first, ast.Name) \
                 and first.id in ("source", "this_action"):
             root, unit = "source", first.id
@@ -2148,6 +2154,37 @@ class _Analyzer:
                 continue
             self.vars.append(VarRef(value, root, unit, sp, lit.lineno,
                                     fname in _VAR_WRITERS, soft))
+
+    def _store_text(self, node: ast.AST, depth: int = 0) -> Optional[str]:
+        """The store (`team:red`, `match`) an owner argument names, or as
+        much of it as stands there: `'team:' + t` and f'team:{t}' name one
+        whatever `t` is, as does a local holding a store's name."""
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = node.left
+            while isinstance(left, ast.BinOp) and isinstance(left.op,
+                                                             ast.Add):
+                left = left.left
+            got = self._store_text(left, depth)
+            return got if got and got != "match" else None
+        if isinstance(node, ast.JoinedStr):
+            node = node.values[0] if node.values else node
+        if isinstance(node, ast.Constant):
+            v = node.value
+            return v if isinstance(v, str) and (
+                v == "match" or v.startswith(_STORE_PREFIXES)) else None
+        if isinstance(node, (ast.Name, ast.IfExp)):
+            got_all = self._resolve(node)
+            if got_all:
+                return got_all[0][0] if all(
+                    v == "match" or v.startswith(_STORE_PREFIXES)
+                    for v, _n, _via in got_all) else None
+        if isinstance(node, ast.Name) and depth < 4:
+            # `s = 'team:' + t`, assigned nothing else.
+            given = [self._store_text(v, depth + 1) if v is not None
+                     else None for v in self.assigned.get(node.id, ())]
+            if given and all(given):
+                return given[0]
+        return None
 
     def _unit_root(self, node: ast.AST) -> Tuple[str, Optional[str]]:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -2293,6 +2330,9 @@ def _why(node: ast.AST) -> str:
 # -- command lines and tables (§4.6) ---------------------------------------
 
 _HOLE_RE = re.compile(r"\$\{[^}]*\}|\$[A-Za-z_@#][\w]*|\$\d+")
+# A macro line whose tail is a formula (`let x = <formula>`).
+_CONTROL_LINE_RE = re.compile(
+    r"^\s*(?:if|elif|repeat|let\s+\w+\s*=)\s+(\S.*?)\s*$", re.I)
 _QUOTED_RE = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'")
 
 
@@ -2317,7 +2357,11 @@ def _analyze_command(text: str) -> Analysis:
             pieces.append((a + 2, line[a + 2:b - 1], "eval"))
         stripped = line.lstrip().lstrip("!")
         words = stripped.split()
-        if stripped.startswith("eval ") and "$(" not in line:
+        ctrl = _CONTROL_LINE_RE.match(line)
+        if ctrl and "$(" not in line:
+            # A macro's `if` / `elif` / `repeat` / `let` line is a formula.
+            pieces.append((ctrl.start(1), ctrl.group(1), "eval"))
+        elif stripped.startswith("eval ") and "$(" not in line:
             body_at = line.find("eval ") + 5
             body = line[body_at:].strip()
             lead = len(line[body_at:]) - len(line[body_at:].lstrip())
@@ -2391,9 +2435,16 @@ _SELECTOR_WHERE_RE = re.compile(
     r"([^\s\"'|]+))|(?:(?<=^)|(?<=\s))'!?where:([^']*)'")
 
 
+# `gear.axe.weight>2`: a comparison word of a query, its key a unit var
+# path (a kind word's value follows a `:`).
+_SELECTOR_CMP_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s|!]))([A-Za-z_][\w.]*)(?:<=|>=|!=|=|<|>)")
+
+
 def _analyze_selector(text: str) -> Analysis:
-    """A named selector's words (#151): its `@name` words and each
-    `where:` formula, read as an expression."""
+    """A named selector's words (#151): its `@name` words, the var paths
+    its comparisons name and each `where:` formula, read as an
+    expression."""
     refs: List[Ref] = []
     calls: List[Call] = []
     vars_: List[VarRef] = []
@@ -2402,6 +2453,14 @@ def _analyze_selector(text: str) -> Analysis:
         a, b = mo.span(1)
         refs.append(Ref("selector", mo.group(1), (a, b),
                         text.count("\n", 0, a) + 1, "text"))
+    quoted = [mo.span() for mo in _SELECTOR_WHERE_RE.finditer(text)] \
+        + [mo.span() for mo in _QUOTED_RE.finditer(text)]
+    for mo in _SELECTOR_CMP_RE.finditer(text):
+        if any(a < mo.start() < b for a, b in quoted):
+            continue
+        vars_.append(VarRef(mo.group(1), "unit", None, mo.span(1),
+                            text.count("\n", 0, mo.start()) + 1, False,
+                            True))
     for mo in _SELECTOR_WHERE_RE.finditer(text):
         g = next(i for i in (1, 2, 3, 4) if mo.group(i) is not None)
         inner, at = mo.group(g), mo.start(g)
@@ -2757,6 +2816,42 @@ def func_arity(params: Tuple[str, ...], defaults: Dict[str, Any]) -> Arity:
     return Arity(tuple(params), req, frozenset(params), False, False)
 
 
+# Hooks that run for no unit: `self` is unbound there.
+_TIME_HOOKS = ("on_round_start", "on_round_end", "on_turn_start",
+               "on_turn_end", "on_expire")
+_SELFLESS = {
+    **{f"zone:{h}": "`for u in entities_in_zone(zone_name): ...`"
+       for h in _TIME_HOOKS},
+    **{f"tile:{h}": "`for u in entities_at(tile_x, tile_y): ...`"
+       for h in _TIME_HOOKS},
+    "on_side_start": "`for u in side_units(): ...`",
+    "on_side_end": "`for u in side_units(): ...`"}
+
+
+def selfless_note(kinds: Any, src: str) -> Optional[str]:
+    """What's wrong with a hook formula naming `self` when none of its
+    hooks (`zone:on_turn_end`, `on_side_start`) runs for a unit, else
+    None."""
+    kinds = list(kinds)
+    if not kinds or any(k not in _SELFLESS for k in kinds) \
+            or "self" not in src:
+        return None
+    try:
+        tree = ast.parse(normalize_body_source(src), mode="exec")
+    except SyntaxError:
+        return None
+    if not any(isinstance(n, ast.Name) and n.id == "self"
+               for n in ast.walk(tree)):
+        return None
+    k = kinds[0]
+    return (f"`self` is nobody in an `{k.split(':')[-1]}` hook"
+            + (f" of a {k.split(':')[0]}" if ":" in k else "")
+            + f": it runs once, for no unit. Loop over the units: "
+            f"{_SELFLESS[k]}"
+            + (" (`current` is the unit whose turn it is)."
+               if "turn" in k else "."))
+
+
 def lint_slot(sl: Slot, funcs: Dict[str, Tuple[Tuple[str, ...],
                                               Dict[str, Any]]]
               ) -> List[Tuple[int, str]]:
@@ -2803,6 +2898,9 @@ def lint_slot(sl: Slot, funcs: Dict[str, Tuple[Tuple[str, ...],
                 hooks = ", ".join(f"`{h}`" for h in sl.hooks)
                 out.append((line, f"reads `{name}`, which {hooks} never "
                                   f"binds (it reads None there)"))
+        nobody = selfless_note(sl.hooks, sl.text)
+        if nobody:
+            out.append((1, nobody.rstrip(".")))
     return out
 
 
@@ -3252,7 +3350,10 @@ def _command_formulas(text: str) -> List[Tuple[str, str]]:
         for a, b in _spans(line):
             out.append((line[a + 2:b - 1], "eval"))
         stripped = line.lstrip().lstrip("!")
-        if stripped.startswith("eval ") and "$(" not in line:
+        ctrl = _CONTROL_LINE_RE.match(line)
+        if ctrl and "$(" not in line:
+            out.append((ctrl.group(1), "eval"))
+        elif stripped.startswith("eval ") and "$(" not in line:
             body = stripped[5:].strip()
             if body[:1] in "'\"" and body.endswith(body[:1]) and len(body) > 1:
                 body = body[1:-1]

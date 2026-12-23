@@ -918,6 +918,10 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
         exp = _split_words(logic.entry_body(m.aliases[root])) or []
         if exp:
             return _command_candidates(exp + words[1:], word, mgr, ctx)
+    if root in ("batch", "foreach"):
+        # `ent hp a 5; ent ...`: a `;` ending a word separates too.
+        words = [w for t in words for w in (
+            (t[:-1], ";") if len(t) > 1 and t.endswith(";") else (t,))]
     if root in ("batch", "foreach") and ";" in words:
         tail = words[len(words) - words[::-1].index(";"):]
         return _command_candidates([w.lstrip("!") for w in tail], word,

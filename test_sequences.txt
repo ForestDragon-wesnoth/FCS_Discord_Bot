@@ -14367,8 +14367,8 @@ SCENARIO 553 — Non-numeric numeric args give ❌, not 💥 (ent hp/init/add/tp
 Expected: the four `!ent` subcommands that were missing int() guards
 (hp/init/add/tp) now return a clean ❌ on a non-numeric numeric arg instead of a
 💥 (`ent hp h abc` → "hp amount must be a whole number, `max`, `=n` or a signed change", `ent init h abc`, `ent tp h
-a b` → "x and y must be integers", `ent add z Z 10 x 2` → "hp, x, y ... must be
-integers"). The crash was pre-mutation so no state was corrupted — it was a 💥
+a b` → "x and y are whole numbers, got `a b`", `ent add z Z 10 x 2` → "hp, x, y
+(and init) are whole numbers"). The crash was pre-mutation so no state was corrupted — it was a 💥
 where a ❌ belongs. A valid `ent hp h -5` still works (damages by 5).
 
 SCENARIO 554 — summon creates entities + var_get default arg
@@ -22464,7 +22464,7 @@ SCENARIO 765 — break / continue and higher-order helpers with lambdas
 !assert "entity[a].hp == 10"
 !ent set_var a actions.bad.body "__builtins__ = 1"
 !action a bad
-?? ❌ `__builtins__` can't be a local's name
+?? ❌ action `bad`: `__builtins__` can't be a local's name
 !eval "for __read in range(2):\n    pass"
 ?? ❌ `__read` can't be a loop variable's name
 
@@ -24728,10 +24728,10 @@ SCENARIO 810 — Bounds on round, nested lists, text conversion, integers and st
 ?? ❌ join(...): the text would be over the formula_size_limit
 !ent set_var u actions.deep.body "x = []\nfor i in range(150):\n    x = [x]\nentity[self].deep = x"
 !action u deep
-?? ❌ Can't store a value nested more than 100 levels deep
+?? ❌ action `deep`: Can't store a value nested more than 100 levels deep
 !ent set_var u actions.wide.body "r = range(1000)\nx = [r, r, r, r, r, r, r, r, r, r]\ny = x\nfor i in range(10):\n    y = y + y\nentity[self].wide = y"
 !action u wide
-?? ❌ Can't store a value holding more than 1000000 values in all
+?? ❌ action `wide`: Can't store a value holding more than 1000000 values in all
 !ent dump u
 ?! "deep": [
 ?! "wide": [
@@ -56120,7 +56120,7 @@ SCENARIO 1440 — Fit-check fixes: unrounded cone bearings, `!turn roll <id>`, s
 !action solo reward
 ?? Pick one: `b` / `a` / `f`
 !action solo reward answer=zz
-?? options: ['b', 'a', 'f']
+?? options: `b`, `a`, `f`
 !action solo reward answer=a
 ?? got a
 !ent set_var solo kit.actions.dice.target none
@@ -67117,3 +67117,311 @@ SCENARIO 1672 — A wreck that loses a seat says where its rider stands
 Expected: Deleting a seat of a wreck puts its rider down beside it with
 the line a living vehicle's seat gives; it moved the rider without a
 word.
+
+SCENARIO 1673 — Dotted names under `source`, `this_action`, `args` and a local dict
+----------------------------------------------------------------------------------
+
+!match new dn1673 Dots 12 12
+!match use dn1673
+!ent add hero Hero 20 2 2 5 footprint_w=2 footprint_h=2
+!ent add gob Goblin 20 6 2
+!ent set_var hero gun {"stats":{"range":5,"dmg":3},"actions":{"fire":{"target":"entity","target_condition":"entity_distance(self, target) <= source.stats.range","cfg":{"left":2,"kept":7},"body":"s = {'hits': 1}\ndeal_damage(target, source.stats.dmg + args.opts.bonus + s.hits)\nthis_action.cfg.left -= 1\nsource.stats.heat = 1"}}}
+!action hero fire gob opts={"bonus":2}
+!assert "entity[gob].hp == 14"
+!assert "entity[hero].gun.actions.fire.cfg.left == 1 and entity[hero].gun.actions.fire.cfg.kept == 7"
+!assert "entity[hero].gun.stats.heat == 1 and entity[hero].gun.stats.range == 5"
+!ent set_var hero gun.stats.range 2
+!action hero fire gob opts={"bonus":2}
+?? target
+!assert "entity[gob].hp == 14"
+!ent set_var hero gun.actions.bad {"target":"entity","body":"entity[self].x1 = target.hp"}
+!action hero bad gob
+?? entity[target].hp
+!ent set_var hero gun.actions.bad2 {"target":"none","body":"s = {'a': 1}\ns.a = 2"}
+!action hero bad2
+?? with_key
+
+Expected: HARNESS-ALLOWS-ERRORS. A dotted name reads and writes inside a
+dict the item, the action or the arguments hold (`source.stats.range`,
+`this_action.cfg.left -= 1`, `args.opts.bonus`); it was refused after the
+first level. A unit's id has no vars of its own (the refusal names
+`entity[target].hp`), and a local dict is changed with `with_key`.
+
+
+SCENARIO 1674 — A nested write on a status, a zone's action or a ground tile keeps the definition's other values
+----------------------------------------------------------------------------------------------------------------
+
+!match new nw1674 Nested 12 12
+!match use nw1674
+!ent add hero Hero 20 2 2
+!status def ward
+!status data ward shield.radius 3
+!status data ward shield.power 5
+!status apply hero ward
+!status def aurora
+!status level aurora 1 cfg.a 1
+!status level aurora 1 cfg.b 2
+!status apply hero aurora level=1
+!eval "status_set('hero', 'aurora', 'cfg.a', 9)"
+!assert "status_get('hero', 'aurora', 'cfg.a') == 9 and status_get('hero', 'aurora', 'cfg.b') == 2"
+!zone new door
+!zone add door 3 2
+!zone action door open target none
+!zone action door open cfg {"uses":3,"noise":4}
+!zone action door open body "this_action.cfg.uses -= 1"
+!action hero open
+!action hero open
+!assert "action_get('hero', 'open', 'cfg.uses') == 1 and action_get('hero', 'open', 'cfg.noise') == 4"
+!tile def new grass
+!tile def data grass soil.wet 1
+!tile def data grass soil.deep 2
+!map ground grass
+!tile set 5 5 soil.wet 8
+!assert "tile_get(5, 5, 'soil.wet') == 8 and tile_get(5, 5, 'soil.deep') == 2"
+!assert "'soil' in tile_keys(6, 6)"
+
+Expected: A field written inside a dict that only a status's level entry,
+a zone's action or the map's ground gave starts from what they give, so
+the dict's other fields stay; the write alone used to replace the whole
+dict. `tile_keys` lists what the ground gives a cell.
+
+
+SCENARIO 1675 — A cell target compares, counts and measures as a cell
+---------------------------------------------------------------------
+
+!match new ct1675 Cells 12 12
+!match use ct1675
+!ent add ogre Ogre 40 5 5 5 footprint_w=2 footprint_h=2
+!ent add gob Goblin 20 9 5
+!ent set_var ogre actions.slam {"target":"location","target_condition":"entity_distance(self, target) <= 2 and target.x >= 7","affects":"entities_in_cells(cells_in_burst(target, 1))","body":"entity[self].seen = [target in cells_in_burst(9, 5, 1), target == [8, 5], len(target), entity_distance('gob', target)]\nfor u in affected:\n    deal_damage(u, 5)"}
+!action ogre slam 8 5
+!assert "entity[ogre].seen == [True, True, 2, 1]"
+!assert "entity[gob].hp == 15 and entity[ogre].hp == 40"
+!action ogre slam 10 5
+?? ❌
+!action ogre slam 5 8
+?? ❌
+!assert "entity[gob].hp == 15"
+!ent set_var ogre actions.mark {"target":"location_list","body":"entity[self].cells = target\nentity[self].n = len(cells_minus(target, [[1, 1]]))"}
+!action ogre mark 1 1 2 2 3 3
+!assert "entity[ogre].cells == [[1, 1], [2, 2], [3, 3]] and entity[ogre].n == 2"
+
+Expected: `target` of a location action is a cell wherever a formula
+takes one: found in a list of cells, equal to `[8, 5]`, measured to from a
+2x2 body by `entity_distance`, read by `affects` and `target_condition`
+as `target.x`. A list of cells goes through the cell functions the same
+way.
+
+
+SCENARIO 1676 — A refused `affects` takes back what the `prepare` did
+---------------------------------------------------------------------
+
+!match new ra1676 Refused 12 12
+!match use ra1676
+!ent add mage Mage 20 2 2 5 mana=10
+!ent add gob Goblin 20 6 2
+!ent set_var gob actions.duck {"target":"none","reacts_to":"spell","before":"incoming.damage_taken.hp = 0"}
+!ent set_var mage actions.bolt {"target":"entity","tags":["spell"],"prepare":"entity[self].mana -= 3\ndamage_forecast(target, 6)","affects":"nobody(target)","body":"deal_damage(target, incoming.damage_taken.hp)"}
+!action mage bolt gob
+?? ❌
+!assert "entity[mage].mana == 10 and entity[gob].hp == 20"
+!ent unset_var mage actions.bolt.affects
+!action mage bolt gob
+!react gob duck
+!assert "entity[mage].mana == 7 and entity[gob].hp == 20"
+
+Expected: HARNESS-ALLOWS-ERRORS. An action whose `affects` can't be read
+is refused whole: the mana its `prepare` spent comes back. A reaction's
+write inside `incoming.damage_taken` reaches the body (`hp` 0 here), as a
+write of the whole dict does.
+
+
+SCENARIO 1677 — A private choice stays out of every reply others read
+---------------------------------------------------------------------
+
+!match new pc1677 Private 12 12
+!match use pc1677
+!ent add spy Spy 20 2 2 5
+!passive add spy fails on_action_failed "say('failed:', fail_reason)"
+!ent set_var spy actions.pick {"target":"none","private_choice":true,"body":"entity[self].got = choose('which?', ['poison', 'knife'])"}
+!action spy pick answer=rope
+?? options are private
+?! poison
+!log 5
+?! poison
+!ent set_var spy actions.count {"target":"none","private_choice":true,"body":"entity[self].got = choose_number('how many?', 3, 7)"}
+!action spy count answer=9
+?? choices are private
+?! 7
+!action spy pick answer=knife
+!assert "entity[spy].got == 'knife'"
+
+Expected: HARNESS-ALLOWS-ERRORS. A wrong answer to a `private_choice`
+action is refused without its options or its range, in the reply, the
+failure hook and the log.
+
+
+SCENARIO 1678 — `!var rename` reads stores, named selectors and macro control lines
+----------------------------------------------------------------------------------
+
+!match new vr1678 Rename 12 12
+!match use vr1678
+!ent add hero Hero 20 2 2 5 gold=3
+!team set red gold 50
+!func def tax t,n=1 "var_add('team:' + t, 'gold', n)\nvar_move('hero', 'gold', 'team:red', 'gold')\nentity[hero].gold"
+!selector def rich gold>=3
+!macro set pay "if entity[hero].gold > 1 ; say rich ; end"
+!search var:gold
+?? `rich`
+?? macro `pay`
+!var rename gold coins
+!help function tax
+?? var_add('team:' + t, 'gold', n)
+?? var_move('hero', 'coins', 'team:red', 'gold')
+!selector show rich
+?? coins>=3
+!macro run pay
+!assert "len(select('rich')) == 1"
+!assert "team_get('red', 'gold') == 50"
+!assert "entity[hero].coins == 3"
+
+Expected: A unit var's rename follows a named selector's comparison and a
+macro's `if` line, and leaves a team's data alone where a formula names
+the team by an expression or as a destination.
+
+
+SCENARIO 1679 — A macro line that can't run is named when the macro is saved
+----------------------------------------------------------------------------
+
+!match new mc1679 Macros 12 12
+!match use mc1679
+!ent add hero Hero 20 2 2
+!func def big n "n > 3"
+!macro set a "if big(entity[hero].hp) ; ent hp hero 5 ; end"
+?? line 1: its `if` formula can't run: function 'big' is not allowed in a control line
+!macro set b "if entity[hero].hp > 3 ; ent hp hero 5 ; elif kill('hero') ; ent hp hero 6 ; end"
+?? line 3: its `elif` formula can't run
+!macro set c "let x = $1 + 2 ; if $x > 3 ; ent hp hero $x ; end ; repeat $1 ; ent hp hero -1 ; end"
+?! ⚠️
+!macro run c 4
+!assert "entity[hero].hp == 2"
+!system macro set default d "let n = entity[hero].hp + ; ent hp hero $n"
+?? line 1: its `let` formula can't run
+!system lint default
+?? macro `d` line 1
+?? match `mc1679` macro `b` line 3
+!batch ent hp hero 9; ent face hero left ; ent set_var hero mark 1
+!assert "entity[hero].hp == 9 and entity[hero].mark == 1"
+!foreach team=; ent hp $id 4
+?! ❌
+!macro set e "ent hp hero 7; ent face hero up"
+?? (2 line(s))
+
+Expected: HARNESS-ALLOWS-ERRORS. `!macro set` and `!system lint` name an
+`if`, `elif`, `repeat` or `let` formula that can't run (a `!func` or a
+function that changes something, a syntax error); a line with holes says
+nothing where the pasted text decides. A `;` at the end of a word cuts a
+batch, a sweep or a one-line macro as a `;` of its own does.
+
+
+SCENARIO 1680 — `self` in a hook that runs for no unit is named when it is stored
+--------------------------------------------------------------------------------
+
+!match new sh1680 Selfless 12 12
+!match use sh1680
+!ent add hero Hero 20 2 2
+!zone new fog
+!zone add fog 2 2
+!zone hook fog on_round_start "entity[self].hp -= 1"
+?? ⚠️
+?? self
+!zone hook fog on_enter "entity[self].hp -= 1"
+?! ⚠️
+!tile hook 3 3 on_turn_end "deal_damage(self, 1)"
+?? ⚠️
+!tile hook 3 3 on_turn_end "for u in entities_at(tile_x, tile_y):\n    deal_damage(u, 1)"
+?! ⚠️
+!gpassive add side on_side_start "entity[self].hp -= 1"
+?? ⚠️
+!system lint default
+?? on_round_start
+!teleport hero 4 4
+?? !ent tp
+!attack hero gob
+?? !action
+
+Expected: HARNESS-ALLOWS-ERRORS. A zone's or tile's turn and round hooks
+and a side's hooks run for no unit, so `self` in one fails when it runs:
+the reply that stores it says so, and `!system lint` lists it. A common
+word that is no command names the command that does it.
+
+
+SCENARIO 1681 — History names the side whose turn a snapshot holds
+------------------------------------------------------------------
+
+!match new hs1681 Sides 12 12
+!match use hs1681
+!system set default turn_mode team
+!ent add r1 Red1 20 2 2 5 team=red
+!ent add b1 Blue1 20 5 5 3 team=blue
+!turn next
+!ent hp r1 15
+!turn next
+!ent hp b1 14
+!history list turns
+?? (side red's turn)
+?? (side blue's turn)
+!history list commands
+?? (side blue's turn)
+!ent add r2 Red2 20 3 2 5 team=red
+!turn grant r1,r2
+?? r2
+!as restart
+!history list turns
+?? (side red's turn)
+?? (the group of r1, r2's turn)
+
+Expected: Under team turns a snapshot in `!history list` names the side
+or the group that was acting, after a restart too; the turn was left out.
+
+
+SCENARIO 1682 — `args`, `source` and the other data names handed on whole are dicts
+-----------------------------------------------------------------------------------
+
+!match new wd1682 Whole 12 12
+!match use wd1682
+!ent add hero Hero 20 2 2 5
+!ent add gob Goblin 20 6 2 3
+!func def total d "sum(values(d))"
+!ent set_var hero actions.spend {"target":"none","body":"entity[self].k = [keys(args), 'x' in args, len(args), is_dict(args), total(args), args == {'x': 1, 'y': 2}]\nsay('spent', args)\nuse_action(self, 'second', None, args=args)"}
+!ent set_var hero actions.second {"target":"none","body":"entity[self].z = args.y"}
+!action hero spend x=1 y=2
+?? spent {'x': 1, 'y': 2}
+!assert "entity[hero].k == [['x', 'y'], True, 2, True, 3, True] and entity[hero].z == 2"
+!ent set_var hero sword {"dmg":3,"formulas":{"hit":{"params":"item","body":"source.dmg + get(item, 'dmg')"}},"actions":{"swing":{"target":"none","body":"entity[self].hit = eval_at(source, 'hit', item=source)\nentity[self].fields = drop(keys(source), 1)"}}}
+!action hero swing
+!assert "entity[hero].hit == 6 and entity[hero].fields == ['formulas', 'actions']"
+!status def ward
+!status data ward power 5
+!status action ward zap target none
+!status action ward zap charges 3
+!status action ward zap body "this_action.charges -= 1\nentity[self].s = [source, this_action.charges, get(this_action, 'charges'), 'charges' in this_action]"
+!status apply hero ward level=2
+!action hero zap
+!assert "entity[hero].s == [{'power': 5, 'level': 2, 'action_data': {'zap': {'charges': 2}}}, 2, 2, True]"
+!passive add hero count on_turn_start "this_passive.n = get(this_passive, 'n', 0) + 1\nentity[self].p = [this_passive, len(this_passive_unit)]"
+!turn next
+!assert "entity[hero].p == [{'n': 1}, 0]"
+!damage step add see side=defender "entity[defender].seen = components"
+!ent damage gob 3
+!assert "entity[gob].seen == [{'amount': 3, 'pool': 'hp', 'tags': []}]"
+!ent set_var hero actions.typed {"target":"none","body":"entity[self].t = [args.cell, args.opts, args.word]"}
+!action hero typed cell=[3,4] opts={"a":1} word=nan
+!assert "entity[hero].t == [[3, 4], {'a': 1}, 'nan']"
+
+Expected: The names a formula reads by attribute (`args`, `source`,
+`this_action`, `this_passive`, a damage component) stand for their dict
+when a function takes them or a var stores them; they were refused as
+"got ArgsProxy" or printed as a Python object. `eval_at` and `get` still
+take the live thing. An action argument typed as JSON is data, and a word
+such as `nan` stays text.

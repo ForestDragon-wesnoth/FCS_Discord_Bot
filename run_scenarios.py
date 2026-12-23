@@ -88,6 +88,8 @@ _ERROR_MARKERS = ("❌ Runtime error:", "❌ Unexpected error:",
                   "isn't a valid command (unknown subcommand",
                   "is missing arguments (got", "❌ Usage:",
                   "❌ Unexpected `")
+# The same error from an action's programs names the action first.
+_ACTION_ERROR_RE = re.compile(r"❌ action `[^`]*`: Runtime error:")
 _ALLOW_ERRORS_TAG = "harness-allows-errors"
 
 # A failed `!assert` is a scenario checking its own end state and finding it
@@ -597,7 +599,10 @@ def _flagged(transcript: List[Tuple[str, List[str]]],
         for o in outs:
             if crash_hook and o.startswith("💥 Unexpected error (ref "):
                 continue
-            if any(marker in o for marker in markers) or _CRASH_RE.search(o):
+            if any(marker in o for marker in markers) \
+                    or _CRASH_RE.search(o) or (
+                        "errors" not in allows
+                        and _ACTION_ERROR_RE.search(o)):
                 hits.append((cmd, o))
     return hits
 

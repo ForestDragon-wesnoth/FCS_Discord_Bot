@@ -2389,7 +2389,8 @@ def parse_move_words(text: str) -> List[Tuple[str, int]]:
         try:
             n = int(t)
         except ValueError:
-            raise VTTError(f"Unexpected token '{t}'.")
+            raise VTTError(f"`{t}` is neither a direction nor a step count "
+                           f"(`2 right, up`).")
         if n < 1:
             # The walk ran max(1, n) steps: `0 right` moved one.
             raise VTTError(f"A step count must be at least 1, got {n}.")
@@ -3242,7 +3243,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "the configured name — for team_var='faction', use "
             "entity[X].faction in formulas. Unlike hp_var the team value is "
             "optional: entities don't have to belong to a team, and removing "
-            "the var (e.g. !ent del_var hero team) puts the entity back to "
+            "the var (e.g. !ent unset_var hero team) puts the entity back to "
             "'no team' rather than erroring."
         ),
     },
@@ -6273,7 +6274,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "without losing the hp check. `replace`: the per-entity "
             "condition WHOLLY replaces the rule — for entities the "
             "engine should track by entirely different state (a robot "
-            "that dies on `core_damaged == true` regardless of hp)."
+            "that dies on `entity[self].core_damaged == true` regardless of hp)."
         ),
     },
     "alive_condition": {
@@ -12896,7 +12897,41 @@ def passive_unit_write(m: "Match", unit_id: str, ukey: str, key: str,
     e.mark_changed()
 
 
-class PassiveDataProxy:
+class DataProxy:
+    """What a formula reads by attribute (`source`, `args`, `this_action`,
+    `this_passive`, `incoming`, a damage component). Handed to a function
+    or stored whole it is the dict it stands for (pass 69: `keys(args)`
+    was refused as "got ArgsProxy" and `say(source)` printed a Python
+    object): `whole()` gives a copy of that dict."""
+
+    __slots__ = ()
+
+    def whole(self) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def store_value(self) -> Dict[str, Any]:
+        """What `_own_value` stores."""
+        return self.whole()
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self.whole()
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, DataProxy):
+            return self is other or self.whole() == other.whole()
+        if isinstance(other, dict):
+            return self.whole() == other
+        return NotImplemented
+
+    __hash__ = object.__hash__
+
+    def __str__(self) -> str:
+        return str(self.whole())
+
+    __repr__ = __str__
+
+
+class PassiveDataProxy(DataProxy):
     """`this_passive` (#10): the passive's own data by attribute, shared by
     every unit it fires on. `this_passive.turn = turns_elapsed()` writes
     (passive_data_write); `get(this_passive, 'turn', -1)` reads with a
@@ -12926,13 +12961,17 @@ class PassiveDataProxy:
         self._m.surface_log(passive_data_write(self._m, self._place,
                                                self._pid, attr, value))
 
+    def whole(self) -> Dict[str, Any]:
+        got = passive_data_read(self._m, self._place, self._pid)
+        return jcopy(got) if isinstance(got, dict) else {}
+
     def proxy_get(self, key: str, default: Any = None) -> Any:
         got = _dig_path(passive_data_read(self._m, self._place, self._pid),
                         str(key))
         return default if got is _MISSING else got
 
 
-class PassiveUnitProxy:
+class PassiveUnitProxy(DataProxy):
     """`this_passive_unit` (#10): the data the passive keeps for the unit it
     fires on (Entity.passive_data), so a global passive counts per unit.
     For a unit's own passive it holds the same as this_passive would."""
@@ -12948,6 +12987,9 @@ class PassiveUnitProxy:
         e = self._m.entities.get(self._uid)
         box = e.passive_data.get(self._key) if e is not None else None
         return box if isinstance(box, dict) else {}
+
+    def whole(self) -> Dict[str, Any]:
+        return jcopy(self._box())
 
     def __getattr__(self, attr: str) -> Any:
         if attr.startswith("_"):
@@ -18234,12 +18276,15 @@ class Map:
             d = d[key]
         return True
 
-    def tile_set_path(self, x: int, y: int, path: str, value: Any) -> None:
+    def tile_set_path(self, x: int, y: int, path: str, value: Any,
+                      under: Optional[Dict[str, Any]] = None) -> None:
         """Set tile_data[x,y][a][b][c] = value, creating intermediate
         dicts as needed (same write semantics as Entity.write_var,
         but on tile dicts). Out-of-bounds raises; empty path raises;
         path that collides with a non-dict value mid-traversal raises
-        (we don't silently clobber a scalar with a dict)."""
+        (we don't silently clobber a scalar with a dict). `under`: the
+        data the cell reads beneath its own (the map's ground); a nested
+        write starts from the field it holds there."""
         if not self.in_bounds(x, y):
             raise OutOfBounds(
                 f"({x},{y}) {self.off_text(x, y)}"
@@ -18263,7 +18308,9 @@ class Map:
                     f"set a nested key under it without clobbering."
                 )
             if key not in d:
-                d[key] = {}
+                # `cfg.n = 1` keeps the ground's `cfg.m`.
+                was = (under or {}).get(key) if i == 0 else None
+                d[key] = copy.deepcopy(was) if isinstance(was, dict) else {}
             d = d[key]
         note_stored_tags(None, d.get(parts[-1]), value, parts[-1])
         d[parts[-1]] = owned
@@ -19931,6 +19978,8 @@ class Match:
     # bindings consume answers in order. Runtime-only, preserved across
     # an action's rollback retries (see action._rollback_match).
     _choice_answers: List[Any] = field(default_factory=list, repr=False, compare=False)
+    # Whether the typed action running now keeps its choices private.
+    _choice_private: bool = field(default=False, repr=False, compare=False)
     _choice_cursor: int = field(default=0, repr=False, compare=False)
     # Per-command summon counter, reset to 0 at the start of every
     # top-level command dispatch (see CommandRegistry.run). Incremented
@@ -30336,6 +30385,19 @@ class Match:
                     and isinstance(cell.get("_template"), str)) \
             and self.ground_name(mp) is not None
 
+    def tile_write(self, mp: "Map", x: int, y: int, path: str,
+                   value: Any) -> None:
+        """Set a field of a cell's tile data as a GM or a formula does: a
+        nested field of a cell that reads the map's ground starts from the
+        ground's, and a tile template placed this way arrives (#557)."""
+        under = None
+        if "." in path and self.from_ground(mp, mp.tiles.get((x, y))):
+            tpl = self.ground_template(mp)
+            under = tpl.data if tpl is not None else None
+        mp.tile_set_path(x, y, path, value, under=under)
+        if path == "_template":
+            self.tile_appeared(mp, x, y)
+
     @staticmethod
     def time_hooks_of(tpl: Any) -> List[str]:
         """The turn / round hooks a tile template holds (ground leaves them
@@ -35987,6 +36049,36 @@ class Match:
         if isinstance(inst, dict) and key in inst:
             return inst[key]
         return self.status_def_view(sname, self.status_level(inst)).get(key)
+
+    def status_path_write(self, sname: str, inst: Dict[str, Any],
+                          path: str, value: Any, where: str) -> None:
+        """Store `value` at the dotted `path` of status instance `inst` (in
+        place; the caller emits the change). A nested path whose top field
+        only the definition or a level entry holds starts from what they
+        give: `aura.radius` written alone would replace the whole `aura`
+        (an instance's own key wins whole). Raises VTTError, changing
+        nothing, when the path runs through a value that isn't a dict."""
+        segs = path.split(".")
+        if len(segs) == 1:
+            inst[path] = value
+            return
+        top = segs[0]
+        if top in inst:
+            box = copy.deepcopy(inst[top])
+        else:
+            got = None if top in STATUS_LEVEL_EXCLUDED else \
+                self.status_def_view(sname, self.status_level(inst)).get(top)
+            box = copy.deepcopy(got) if isinstance(got, dict) else {}
+        cur: Any = box
+        for i, seg in enumerate(segs[1:], 1):
+            if not isinstance(cur, dict):
+                raise VTTError(f"{where} value at '{'.'.join(segs[:i])}' is "
+                               f"{type(cur).__name__}, not a dict.")
+            if i == len(segs) - 1:
+                cur[seg] = value
+            else:
+                cur = cur.setdefault(seg, {})
+        inst[top] = box
 
     @staticmethod
     def status_level(inst: Any) -> Any:

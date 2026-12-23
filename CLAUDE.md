@@ -661,7 +661,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-68 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-69 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -1258,7 +1258,10 @@ process serves every server, so a formula's cost must follow the map, never
 its arguments.
 
 **Action mode** (`action_mode=True`) adds: `source.<path>`, `args.<key>`, `target.x` etc. (any bare-Name root)
-pass through to runtime attribute resolution — Python dunders (`__x__`) are
+pass through to runtime attribute resolution (a dotted chain reads and
+writes inside a dict: `source.stats.range`, `this_action.cfg.left -= 1`,
+`args.opts.bonus`; `__attr` / `__set_attr`, `formula._attr_read`; pass 69,
+1673) — Python dunders (`__x__`) are
 rejected there, engine dunder vars (`__follows`) are fine, and a name with
 ONE leading underscore (`_x`) is refused in every passthrough (F25, 1381:
 `source._entity`, `this_action._match`, `this_passive._m`, `incoming._m`
@@ -1266,6 +1269,13 @@ reached the live Match past every store check; a GM key of that shape is
 read with `get(x, '_key')`, SourceProxy / StatusSourceProxy take
 `proxy_get`); `for x in target`
 when target is a list; the builtins `cmd`, `fail`, `choose`, `choose_number`.
+What a formula reads by attribute (`source`, `args`, `this_action`,
+`this_passive`, `incoming`, a damage component) is a `logic.DataProxy`:
+handed whole to a function or stored, it is the dict it stands for
+(`whole()`; `formula._proxy_dict` in the wrapper of every built-in, but
+`get` and `eval_at`, which take the live one, `_PROXY_ARG_FUNCS`; a new
+proxy class subclasses it; 1682). A location target (`Coord`) equals, is
+found in a list and is counted as its [x, y] (1675).
 
 **Body sources** from chat contain a literal backslash-n.
 `formula.normalize_body_source` turns it into a line break, but not inside a
@@ -3080,6 +3090,12 @@ hardcodes**.
   `!status copy`. Zones, tables
   and macros rename the same way (`_rename_entry`); `!macro copy`,
   `!tile def copy`, `!passive copy <eid> <pid> <dest> [new_pid]` (767).
+- **A nested write** into an instance (`status_set(e, s, 'aura.radius', 3)`,
+  `!ent status set`, `source.a.b =` in its action) whose top field only the
+  definition or a level entry holds starts from what they give
+  (`Match.status_path_write`; an instance's key wins whole, so the write
+  alone dropped the rest); a zone's or status's action data (`action_write`)
+  and a tile on the map's ground (`Match.tile_write`) the same way (1674).
 - **Prims:** `status_level` / `status_duration` (#90, 983: 0 when the
   unit lacks the status, so no guard; a level-less status reads 1, a
   permanent one's duration None; read through the level entries),
@@ -3689,6 +3705,10 @@ hardcodes**.
   RNG back where it stood before (`action._restore_rng`, L121), so the
   retry sees the same options and rolls; the needs_choice refusal lists
   the options (1440).
+- **Typed action arguments** (`action.coerce_args_token`): a number, true /
+  false, a whole JSON list or object as data (as every stored value, 1638),
+  else text (`nan` and `inf` are words) (1682). A program error of an
+  action reads `❌ action `x`: Runtime error: ...` everywhere.
 - **Choice menus** (#633, 1470): a typed `!action` refused for a choice
   (`needs_choice`; `_obtain_answer` leaves the ChoiceNeeded on the ctx as
   `choice_needed`) is offered through the surface's `offer_choice`:
@@ -3894,7 +3914,9 @@ hardcodes**.
   `macro_repeat_limit`, `macro_step_limit` (counts
   dispatches AND loop iterations, shared by nested runs through
   `mgr._macro_budget`), `macro_recursion_limit`; an `if` whose condition
-  can't be read stops the macro, as does a `repeat` whose count can't be
+  can't be read stops the macro (`!macro set`, `!system macro set` and lint
+  name a control line that can't run whatever it is given,
+  `_macro_formula_problems`; 1679), as does a `repeat` whose count can't be
   read or is negative (pass 57: it skipped the block and ran on); one
   undo step
   (425-426, 544-546, 555-556, 817). The interpreter (`_parse_macro`,
@@ -4038,7 +4060,8 @@ hardcodes**.
   order, and a typed top-level command offers it as a pick
   (`offer_suggestions`, the W20 offer; batch / macro lines only name it).
   An unknown subcommand gets the closest subcommands by spelling and, from
-  the hand-written `_CROSS_REFS` table, the command that does what the
+  the hand-written `_CROSS_REFS` table (a one-word entry answers an unknown
+  root: `!attack` -> `!action`, `_root_cross_ref`; 1680), the command that does what the
   word suggests (`!ent teleport` → `!ent tp`); the stray refusal of a real
   subcommand carries the table's pointer too (`!status remove hero burn`
   → `!ent status hero remove burn`). A second word that is no subcommand
@@ -6407,6 +6430,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   is the copier for stored values (JSON shapes; anything else goes to
   `copy.deepcopy`). Measured on 1,000 units on a filled 150x150: `!eval 1`
   257 -> 10 ms, `!ent hp` 306 -> 18 ms.
+- A snapshot names whose turn it holds: the unit, or the side / group under
+  team and group turns (`Snapshot.side`, 1681).
 - **Undo** (`match_history.py`): autosaves per round (`autosave_round_retention`),
   turn (`autosave_turn_retention_rounds`, under ATB `_turns`), command
   (`autosave_command_retention_turns` / `_max`), manual (`!history save`).
@@ -6837,7 +6862,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   the JSON's brackets or ``` fence close, or a blank line; recalled as one
   history line).
   The same splitter runs on every line inside `!batch` / `!foreach` (cut at
-  a standalone `;` outside quotes, `_split_semicolons`), macro run lines,
+  a `;` standing alone or ending a word, outside quotes, `_split_semicolons`;
+  1679), macro run lines,
   action `cmd()` and alias expansions, so an import's JSON survives them,
   and a one-line `!batch` / `!dry` / `!simulate` keeps it too (1556); a
   `!run` file continues an import over the next lines while its JSON is open
@@ -7552,7 +7578,9 @@ lists what isn't built; 1093-1122).
   `args` as `args.at` or `get(args, 'at')` (#5, 1315). `run_action(steps=,
   preset_locals=, prepare_out=, body_out=, finish=, skip_checks=,
   extra_bindings=, fail_out=, target_out=)` runs any of the programs as
-  one transaction. `fail(...)` takes the word `refund` (`REFUND`, a
+  one transaction (`prepared=`: called inside the prepare's run, where
+  `_prepare` judges `affects`, so a refusal there takes back what the
+  prepare did; 1676). `fail(...)` takes the word `refund` (`REFUND`, a
   binding; `ActionFail.refund`).
 - **A reaction** is an action holding `before` and / or `after`
   (`ReactionSpec`: reacts_to, reacts_on target / any, condition,
@@ -7956,6 +7984,13 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   "..."}`) is a slot of its own, searched and rewritten, not linted; the
   layers written out in a marker are walked first, so a rewrite of one is
   in place before the container's values are compared with it.
+- **Command text** also reads a macro's control lines (`_CONTROL_LINE_RE`)
+  and a selector's comparisons (`_SELECTOR_CMP_RE`) as references, so
+  search, delete warnings and `!var rename` follow them; the var functions'
+  paths on a store named by an expression, a local or a move's destination
+  are the store's, never a unit's (1678). A hook that runs for no unit
+  (a zone's or tile's turn / round hooks, `on_expire`, a side's hooks)
+  naming `self` gets a ⚠️ when stored and in lint (`selfless_note`, 1680).
 - **Analysis** (`analyze(text, mode, params, func_params)`, memoized by
   text, `MEMO_LIMIT`): parses the stored text after
   `normalize_body_source` and maps spans back to the stored text

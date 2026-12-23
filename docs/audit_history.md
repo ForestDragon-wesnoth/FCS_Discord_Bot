@@ -3489,3 +3489,41 @@ hand; `run_commands.py` 200 boards.
     (1672).
   - **A status's or zone's action formula that can't run** was stored without
     the warning a unit's gets (1666).
+
+## Pass 69 (hand play of dotted data, actions, macros; scenarios 1673-1682)
+
+- What ran: the regression in both modes and under the spatial and binding
+  checks; main's build against the branch over every scenario (state equal,
+  replies differing where passes 67-68 meant them to); replies against the
+  board; run_commands, run_discord and run_disk on new seeds, all clean. The
+  bugs came from typing small systems by hand and reading each reply.
+- Found and fixed:
+  - **Dotted names stopped at the first level** (1673): `source.stats.range`,
+    `this_action.cfg.n -= 1`, `args.a.b` were refused, and a reaction's
+    `incoming.damage_taken.hp = 0` was accepted and lost (1676).
+  - **Data handed on whole** (1682): `keys(args)`, `len(source)`,
+    `use_action(..., args=args)` were refused as "got ArgsProxy", `say(args)`
+    printed a Python object. One base class (`DataProxy`) and one wrapper
+    answer for every such name.
+  - **A cell target wasn't a cell** (1675): `target in cells_in_burst(...)`
+    was always false, a list of targets failed in the cell functions,
+    `entity_distance` took no cell.
+  - **Nested writes dropped their siblings** (1674) on a status whose level
+    entry held the dict, a zone's or status's action data, a ground tile.
+  - **A refused `affects` kept what the prepare had spent** (1676).
+  - **A private choice's options** stood in its refusal, the failure hook and
+    the log (1677).
+  - **`!var rename`** (1678) rewrote the paths of a team, zone or map named by
+    an expression, and passed over named selectors and macro `if` lines.
+  - **Stored without a word** (1679-1680): a macro line that can't run, `self`
+    in a hook that runs for no unit.
+  - **`a; b`** (1679): a `;` ending a word was part of the word in a batch, a
+    sweep and a one-line macro.
+  - **Typed action arguments** (1682): JSON stayed text, `nan` became a
+    number no comparison answers.
+  - **Under team turns the history named nobody** (1681).
+  - A stored formula calling another through `source` in a condition failed;
+    a condition and a reaction's condition couldn't read `target.x`;
+    `tile_keys` left out the ground's; refusals of coordinates name the
+    word that isn't a number; unknown roots (`!move`, `!attack`) name the
+    command that does it.

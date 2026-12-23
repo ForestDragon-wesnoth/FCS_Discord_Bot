@@ -36,7 +36,7 @@ import math
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from logic import (VTTError, NotFound, jcopy, soft_breaks, check_tag, check_tag_filter,
+from logic import (DataProxy, VTTError, NotFound, jcopy, soft_breaks, check_tag, check_tag_filter,
                    tag_filter_matches, VAR_NAME_RULES, _check_var_path_rule,
                    _dict_path_get, view_piece, group_piece, near_whole)
 
@@ -331,7 +331,7 @@ def component_text(c: Dict[str, Any], default_pool: Optional[str] = None
     return " ".join(bits)
 
 
-class ComponentProxy:
+class ComponentProxy(DataProxy):
     """A component a step's formula reads and edits: `c.amount`, `c.pool`,
     `c.tags` (a copy; assign a new list to change it). Read-only for
     `damage_components` / `healing_components`."""
@@ -371,8 +371,15 @@ class ComponentProxy:
             raise AttributeError(f"a component has amount, pool and tags, "
                                  f"not `{name}`")
 
-    def __repr__(self) -> str:
+    def whole(self) -> Dict[str, Any]:
+        c = object.__getattribute__(self, "_c")
+        return {"amount": c["amount"], "pool": c["pool"],
+                "tags": list(c["tags"])}
+
+    def __str__(self) -> str:
         return component_text(object.__getattribute__(self, "_c"))
+
+    __repr__ = __str__
 
 
 # ----------------------------------------------------------------------
