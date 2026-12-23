@@ -227,7 +227,8 @@ code. How the harness works (`run_scenarios.py`, scenarios in
   missing arguments ("is missing arguments"), a usage refusal (`❌ Usage:`)
   and stray words ("❌ Unexpected ... — usage:") unless the prose carries
   `HARNESS-ALLOWS-ERRORS`; a false `!assert "<formula>"` (`❌ Assertion
-  failed`) and a missed `?? <text>` / `?! <text>` reply check (`❌ Expectation
+  failed`) and a missed `?? <text>` / `?! <text>` reply check
+  (`?? <a> >> <b>`: the texts in that order; `❌ Expectation
   failed`) ALWAYS (only `HARNESS-ALLOWS-ASSERT-FAIL` opts out, for a scenario
   demonstrating a failing assert); a "Syntax error" line unless the prose
   carries `HARNESS-ALLOWS-SYNTAX-ERRORS` (a scenario showing a syntax
@@ -1398,6 +1399,8 @@ Every class below shipped at least once and was fixed in an audit pass
   threw it away, so passives fired silently (the action hooks did until pass
   64). Formula mutators call
   `surface_log`; command handlers append the log of every write they make.
+  A dropped log loses more now: death lines, packet lines and what a hook
+  said travel in it (§7.2 "Output").
 - **Rollback / undo vs runtime state.** `_rollback_match` copies serialized
   state back and preserves an explicit list of runtime fields (event stack,
   summon budget, pending requests, held commands, undo history, ...); a
@@ -2436,7 +2439,16 @@ hardcodes**.
 - **Output:** every formula-driven change hands its log to
   `Match.surface_log` (action buffer, else the command's `FORMULA_LOG_SINK`),
   shown at the end of the command in order (651); an action's buffered
-  lines go out as one reply (one Discord message).
+  lines go out as one reply (one Discord message). What a hook prints
+  stands right under its own fired line (user call, 1697): each fire site
+  (passives, tile / zone hooks, status ticks, schedules, death effects)
+  takes a mark (`_surface_mark`) before the run and returns its lines with
+  what was surfaced since (`Match.said_with`; a failure comes after what was
+  said before it). The engine's own lines (a death, a revive, a packet, a
+  unit put down) are in the returned log too, where they happened: a
+  death's line before its on_death hooks, a packet's before what its writes
+  set off. A NEW fire site does the same, and a new engine line goes into
+  the log it belongs to.
 - **Player-facing lines** (#215, user design, 1083-1088): `say(text, ...,
   about=, private=False, name=value)` and `print` (the same function)
   and `say_to(team, text, ...)`, mutating (refused in `$()`: a player's
@@ -4857,11 +4869,20 @@ hardcodes**.
   part (side_hit, flanking, face_toward: `body_box`) measures the body it
   sits on (`Match.unglued_body`), as its aura does, and so do distances to
   and from it (`body_rects`, nearest_cell, `burst from=`; user call, 1591).
+  **Riders turn the same way** (user call, 1694): a rider boards facing as
+  its vehicle does (`_face_like_mount`) and turns by the same amount, per
+  its `__turns_with_mount` > the seat's `turns_with_mount` > the rule
+  `riders_turn_with_mount` (default on) (`Match.rider_turns_with_mount`;
+  `turn_unit` walks parts and riders, `_turns_with`); its own turn (`!ent
+  face`, its attack) leaves the vehicle, and a switch of seats or a
+  dismount turns nobody.
 - **Damage:** a damage packet on a part (deal_damage, `damage_part(part,
   n)`, `damage_spread`, `!ent damage`) sends a share to main (§7.24
   "Body parts": `damage_to_main_percent`, `to_main_cap` (none / max_hp /
   remaining_hp / absolute:<n ≥ 0> — a typo is refused), the share modes),
-  `vital`, `indestructible`; a raw hp write never does. A destroyed part lingers dead, fires
+  `vital`, `indestructible`; a raw hp write never does. Nor does a formula's
+  hp write destroy a part (it stands at 0 hp), but the command `!ent hp`
+  does (`_part_hp_gone`; user call, 1693). A destroyed part lingers dead, fires
   on_death once (`__part_destroyed` latch, cleared by any heal above 0) and
   kills the parent if vital. The unit placeholders give `{state}`
   (`destroyed`, else empty) and `destroyed` for `{?destroyed?}...{/?}`
@@ -4972,7 +4993,11 @@ hardcodes**.
   with no effects (`_release_riders`). Ejection (`_eject_rider`) takes
   the cell around the vehicle's body nearest its centre (`_eject_spot`)
   and fires on_dismounted then on_entity_moved, so a rider carries its
-  own riders (814, 849-851); a vehicle's riders don't block its own
+  own riders (814, 849-851), and prints `put_down_message_format`
+  (`_put_down_line`: the unit where it stands afterwards, {vehicle},
+  {slot}, {map}, {from_map}; about the unit, so a view that can't see it
+  drops it; none when the landing killed it; also a unit off a carried map,
+  `_eject_from_maps`; 1695); a vehicle's riders don't block its own
   placement; dismount takes the free cell nearest the vehicle's centre
   (rings outward, ties by y then x), and a typed cell must be free for a
   rider hidden inside too (`_validate_placement(standing=)`). Riders
@@ -5006,7 +5031,8 @@ hardcodes**.
 - **Death and revive lines:** every death (any source, a destroyed body
   part too) and revive prints `death_message_format` /
   `revive_message_format` (`Match._announce`, placeholders incl. vars;
-  empty = silent) through `surface_log`. The line carries an invisible tag
+  empty = silent; the caller puts it in its log, before what the death or
+  revive sets off). The line carries an invisible tag
   (`logic.UNIT_LINE_TAG`: match, unit, cell); `CommandRegistry._run_top`
   wraps the reply context in `_UnitLineCtx`, which drops a tagged line the
   channel's view can't see (the unit, its corpse, or the cell when
@@ -5169,7 +5195,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   an `@<rule>` entry is the var a VAR_NAME_RULES rule names, so it
   follows a rename) and the unit's `__transform_keep_vars` list (which
   survives too) name keep the unit's values
-  (`Match.transform_keep_paths`); the old statblock is stashed at
+  (`Match.transform_keep_paths`; the stash records which of them the unit
+  held, `TRANSFORM_KEPT_KEY`, so one it lacks at the revert was used up and
+  stays gone, user call, 1692; a partial's marker records both); the old
+  statblock is stashed at
   a caller-chosen var path, so transforms stack. New vars are checked
   before the old parts go (481-483, 586); a refusal after that (a stash
   path that can't hold the old form, riders put down for a form that
@@ -8087,7 +8116,14 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   replay or rerun leaves the libraries alone (`_ReplayCtx.is_replay`).
 - **`!template rename` / `!prefab rename`** list the stored formulas and
   command texts of the whole server that still name the old one, left as
-  written (`_fi_renamed_note`, 1664).
+  written (`_fi_renamed_note`, 1664). `formulas=yes` (user call, 1696; an
+  administrator or `systems`, as `!search ... server`) rewrites them
+  (`_fi_server_follow`): every match (an undo step each), every system,
+  parents first (one `!system undo` step), the library entries the caller
+  may edit; a bare word in a macro stays, since units are named after their
+  template. The channel's match journals it as a state; another match the
+  command changed gets its state before the `systems` entry
+  (`mgr._journal_touched`, 1698).
 - **`!func rename <name> <new_name> [templates=yes]`** (#492, 1493) and
   `!system func rename <system> <name> <new_name>`: calls, the name
   handed to map_with / filter_with / sort_by, a recursive call, macro

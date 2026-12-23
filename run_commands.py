@@ -232,6 +232,7 @@ RULES: List[Tuple[str, List[str]]] = [
     ("segment_follow_mode", ["path"]),
     ("initiative_reroll_each_round", ["true"]),
     ("parts_turn_with_body", ["false"]),
+    ("riders_turn_with_mount", ["false"]),
     ("destroyed_parts_act", ["true"]),
 ]
 

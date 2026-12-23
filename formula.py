@@ -15886,7 +15886,8 @@ class FormulaEngine:
             """set_facing(eid, dir): turn a unit to `dir` (any direction
             alias, or cw/ccw to rotate one step) — same rules as `!ent face`
             (diagonals need allow_diagonal_facing); its glued and region parts
-            turn with it (parts_turn_with_body). Returns the new facing."""
+            turn with it (parts_turn_with_body), and so do its riders
+            (riders_turn_with_mount). Returns the new facing."""
             eid, e = _resolve_entity(eid_t, "set_facing")
             if not isinstance(direction, str):
                 raise FormulaError("set_facing(eid, dir): dir must be a string.")

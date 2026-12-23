@@ -29,7 +29,8 @@ They run in order with the commands (above the Expected: prose) and a miss
 prints `❌ Expectation failed`, which is always flagged — the way to check
 wording and refusal messages, which `!assert` (formulas only) can't see.
 Surrounding double quotes on <text> are stripped, so `?? "  spaced "` keeps
-its inner spaces.
+its inner spaces. `?? <a> >> <b> >> <c>` checks that the texts stand in the
+reply in that order.
 
 Tab completion: a line `?tab <text>` runs the completer (completion.py, the
 GUI's and the CLI's) on <text> as if Tab were pressed at its end, in the
@@ -413,7 +414,14 @@ def _check_expectation(line: str, previous: List[str]) -> str:
     reply = "\n".join(previous)
     if not want:
         return f"❌ Expectation failed: `{line}` has no text to look for."
-    present = want in reply
+    # `?? a >> b >> c`: the texts stand in the reply in this order.
+    at, present = 0, True
+    for piece in want.split(" >> "):
+        i = reply.find(piece, at)
+        if i < 0:
+            present = False
+            break
+        at = i + len(piece)
     if line.startswith("??"):
         return ("✅ reply contains the text" if present else
                 f"❌ Expectation failed: the reply doesn't contain {want!r}")

@@ -454,6 +454,9 @@ def _note_other_match(mgr: "MatchManager", mid: Optional[str]) -> None:
     if pre is None or mid is None or mid in pre or mid not in mgr.matches:
         return
     pre[mid] = mgr.matches[mid].to_dict(include_history=False)
+    touched = getattr(mgr, "_journal_touched", None)
+    if touched is not None:
+        touched.add(mid)
 
 
 # Access levels from the most open to the most closed: of several role
@@ -3146,6 +3149,11 @@ def _journal_systems(mgr: MatchManager, ctx: ReplyContext,
         if now == known_systems(m.journal):
             continue                # it already holds these (a replay)
         handled = getattr(mgr, "_journal_handled", None)
+        if mid in (getattr(mgr, "_journal_touched", None) or ()) \
+                and not (handled and mid in handled):
+            # The command also changed this match itself (a rewrite across
+            # the server): its state, then the systems.
+            _journal_catch_up(mgr, m)
         rng = getattr(mgr, "_journal_rng", None)
         # The dice before the settling ran on this match; a command with an
         # entry of its own (a batch holding the edit) has them there.
@@ -3177,6 +3185,8 @@ def _journal_before(mgr: MatchManager) -> None:
     """Before a typed command: every match with its journal on has one
     (started from its state now, before the command) and room in it."""
     mgr._journal_handled = set()
+    # The other matches the command itself changed (_note_other_match).
+    mgr._journal_touched = set()
     mgr._journal_rng = None
     mgr._journal_cmd_as = None
     mgr._journal_held = None
@@ -12415,9 +12425,11 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "rename":
         if await return_help_if_not_enough_args(ctx, args, 3, "template", sub):
             return
-        usage = "!template rename <name> <new_name> [force]"
-        force = len(args) > 3 and args[3].lower() == "force"
-        _check_tail(args, 4 if force else 3, (), usage)
+        usage = "!template rename <name> <new_name> [force] [formulas=yes]"
+        tail = [a for a in args[3:] if a.lower() != "force"]
+        force = len(tail) < len(args) - 3
+        _check_tail(args[:3] + tail, 3, ("formulas",), usage)
+        follow = _fi_formulas_opt(ctx, tail)
         name, tpl = _get_template(mgr, args[1])
         new_name = check_template_name(args[2])
         if new_name == name:
@@ -12494,7 +12506,10 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                          f"`{name}` keep that name in their markers until "
                          f"resynced or saved.")
         notes += _prefab_ref_note(mgr, name)
-        notes += _fi_renamed_note(ctx, mgr, "template", name)
+        if follow:
+            notes += _fi_server_follow(ctx, mgr, "template", name, new_name)
+        notes += _fi_renamed_note(ctx, mgr, "template", name,
+                                  "" if follow else new_name)
         return await ctx.send("\n".join(
             [f"🏷️ Renamed template `{name}` to `{new_name}`"
              + (" (replacing the old one)." if old is not None else ".")
@@ -13629,11 +13644,15 @@ for _subs, _usage, _desc in (
         (("part",), "!template part remove <name> <part>",
          "Remove a body part from a template, with the parts attached under "
          "it; a snake segment behind it follows the next one ahead."),
-        (("rename",), "!template rename <name> <new_name> [force]",
+        (("rename",),
+         "!template rename <name> <new_name> [force] [formulas=yes]",
          "Rename a template (new spawns take the new name). A partial other "
          "templates reference needs `force` (an administrator or a "
          "`templates` holder), which updates "
-         "those references."),
+         "those references. Stored formulas and macros naming it are listed; "
+         "`formulas=yes` (an administrator or a `systems` holder) rewrites "
+         "them in every match (an undo step in each), every system (one "
+         "`!system undo` step) and the templates and prefabs you may edit."),
         (("copy",), "!template copy <name> <new_name> [folder=<folder>]",
          "Save a copy under another name; you are the copy's saver."),
         (("remove",), "!template remove <name> [force] [confirm]",
@@ -13848,7 +13867,7 @@ _PREFAB_USAGE = {
     "list": "!prefab list [tag=<filter>] [folder=<folder>] [prefix]",
     "tags": "!prefab tags <name> [<tag ...> | -]",
     "import": "!prefab import <name> [folder=<folder>] <json ...>",
-    "rename": "!prefab rename <name> <new_name>",
+    "rename": "!prefab rename <name> <new_name> [formulas=yes]",
     "copy": "!prefab copy <name> <new_name> [folder=<folder>]",
     "remove": "!prefab remove <name> [confirm]",
     "trash": "!prefab trash [name]",
@@ -14142,7 +14161,9 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             + _in_folder_note(mgr, "prefabs", name) + notes))
 
     if sub in ("rename", "copy"):
-        _check_tail(args, 3, ("folder",) if sub == "copy" else (), usage)
+        _check_tail(args, 3, ("folder" if sub == "copy" else "formulas",),
+                    usage)
+        follow = _fi_formulas_opt(ctx, args[3:]) if sub == "rename" else False
         name, pf = _get_prefab(mgr, args[1])
         new = check_prefab_name(args[2])
         if new in mgr.prefabs:
@@ -14166,7 +14187,10 @@ async def prefab_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _prefab_changed(mgr, name, f"renamed to `{new}`")
         return await ctx.send("\n".join(
             [f"Renamed prefab `{name}` to `{new}`."]
-            + _fi_renamed_note(ctx, mgr, "prefab", name)))
+            + (_fi_server_follow(ctx, mgr, "prefab", name, new)
+               if follow else [])
+            + _fi_renamed_note(ctx, mgr, "prefab", name,
+                               "" if follow else new)))
 
     if sub == "remove":
         sure = _confirm_word(args, 2, "!prefab remove <name> [confirm]")
@@ -14237,8 +14261,9 @@ for _sub, _usage in _PREFAB_USAGE.items():
                  "(or map=) as a prefab: the units whose whole body (parts "
                  "and riders included) lies inside it, the tile data, the "
                  "corpses, and the zones' cells inside it (an aura only with "
-                 "its anchor). A body reaching past the edge, or a unit "
-                 "carrying a map, is left out with a ⚠️. `only=` keeps some "
+                 "its anchor). A body reaching past the edge is left out "
+                 "with a ⚠️; a unit carrying a map brings it. `only=` keeps "
+                 "some "
                  "kinds (units,tiles,zones,corpses); `definitions=all` "
                  "stores every definition the contents use, so it stamps on "
                  "any game system. Needs a host of this channel's match or "
@@ -14268,7 +14293,12 @@ for _sub, _usage in _PREFAB_USAGE.items():
         "import": ("Save pasted JSON as a prefab, or replace one with JSON "
                    "edited elsewhere (the rest of the line is the JSON; a "
                    "```json fence is fine). It is checked like a save."),
-        "rename": "Rename a prefab (its saver or an administrator).",
+        "rename": ("Rename a prefab (its saver or an administrator). Stored "
+                   "formulas and macros naming it are listed; `formulas=yes` "
+                   "(an administrator or a `systems` holder) rewrites them "
+                   "in every match (an undo step in each), every system (one "
+                   "`!system undo` step) and the templates and prefabs you "
+                   "may edit."),
         "copy": "Save a copy under another name; you are the copy's saver.",
         "remove": ("Remove a prefab (its saver or an administrator); it is "
                    "kept 24 hours (`del` / `delete` / `drop` / `rm` too)."),
@@ -15510,6 +15540,7 @@ async def _rerun_one(ctx: ReplyContext, mgr: MatchManager, mid: str,
     rctx.role_ids = tuple(str(r) for r in roles) \
         if isinstance(roles, list) else ()
     cache_token = PARTIAL_CACHE.set({})
+    once_token = WARNED_ONCE.set(set())
     ab_token = APPROVED_BY.set(
         str(e["approved_by"]) if e.get("approved_by") else None)
     # An approved menu's pick (L130) ran unasked as its picker.
@@ -15523,6 +15554,7 @@ async def _rerun_one(ctx: ReplyContext, mgr: MatchManager, mid: str,
         MENU_APPROVAL.reset(ma_token)
         APPROVED_BY.reset(ab_token)
         PARTIAL_CACHE.reset(cache_token)
+        WARNED_ONCE.reset(once_token)
     return next((r for r in rctx.replies
                  if is_refusal(r) or r.lstrip().startswith("💥")), None)
 
@@ -15784,6 +15816,7 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                 # Each entry was a top-level command with its own partial
                 # cache, whose template_data budget it spent alone.
                 cache_token = PARTIAL_CACHE.set({})
+                once_token = WARNED_ONCE.set(set())
                 # The prefabs it read, as it read them.
                 pf_token = PREFAB_REPLAY.set(
                     journal_replay_prefabs(e, prefabs_seen))
@@ -15800,6 +15833,7 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                     MENU_APPROVAL.reset(ma_token)
                     APPROVED_BY.reset(ab_token)
                     PARTIAL_CACHE.reset(cache_token)
+                    WARNED_ONCE.reset(once_token)
                     PREFAB_REPLAY.reset(pf_token)
                 if verbose:
                     out.append(f"#{n} `!{' '.join(toks)}`")
@@ -19557,6 +19591,17 @@ def _hp_ack(eid: str, mode: str, delta: int, before: int, after: int,
     return msg
 
 
+def _part_hp_gone(m: Match, eid: str) -> List[str]:
+    """After `!ent hp` on `eid`: a body part it left at 0 hp or below is
+    destroyed, as the command kills a unit (user call; a formula's hp write
+    leaves the part standing at 0). An indestructible part isn't. Returns
+    the log."""
+    p = m.entities.get(eid)
+    if p is None or not p.is_part or p.hp > 0 or m.is_indestructible(p):
+        return []
+    return m._process_part_death(p)
+
+
 async def _ent_group_dispatch(ctx, args, mgr, m, sub: str):
     """Handle a `group:NAME` target on the !ent command."""
     if sub in _ENT_GROUP_REJECTING_SUBS:
@@ -21105,6 +21150,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             hook_log = e.write_var(hp_var, before + delta, bypass_clamp=True)
             ack = _hp_ack(eid, mode, delta, before, before + delta,
                           ", clamp bypassed")
+            hook_log = (hook_log or []) + _part_hp_gone(m, eid)
             if hook_log:
                 ack += "\n" + "\n".join(hook_log)
             return await ctx.send(ack)
@@ -21114,7 +21160,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         was_alive = e.is_alive
         hook_log = e.write_var(hp_var, before + delta)
         if eid not in m.entities:
-            # Its death line (death_message_format) follows the reply.
+            # It died: its death line is in the write's log.
             ack = _hp_ack(eid, mode, delta, before, before + delta, "")
         else:
             if e._match is not None and e.is_alive != was_alive:
@@ -21122,6 +21168,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 # that ignores hp), changes who is in the turn order.
                 m._rebuild_turn_order()
             ack = _hp_ack(eid, mode, delta, before, e.hp, "")
+            hook_log = (hook_log or []) + _part_hp_gone(m, eid)
         if hook_log:
             ack += "\n" + "\n".join(hook_log)
         return await ctx.send(ack)
@@ -22021,7 +22068,9 @@ registry.annotate_sub(
         "sitting on the unit (glued and region parts) turn by the same "
         "amount, so a turret keeps its aim relative to its tank "
         "(parts_turn_with_body; a part's `__turns_with_body` var overrides "
-        "it)."
+        "it). Its riders turn along the same way (riders_turn_with_mount; a "
+        "rider's `__turns_with_mount` var or its seat's `turns_with_mount` "
+        "overrides it)."
     ),
 )
 registry.annotate_sub(
@@ -22089,8 +22138,9 @@ registry.annotate_sub(
           "computed change is `-$(expr)` / `+$(expr)`, while a bare "
           "`$(expr)` sets. Clamps, var hooks and death apply as for any hp "
           "write; the reply names the final hp when a clamp or a death "
-          "changed the result. Optional bypass_clamp=yes skips the clamps "
-          "(overheal).")
+          "changed the result. A body part brought to 0 is destroyed, as by "
+          "damage (a formula's write of its hp leaves it standing). Optional "
+          "bypass_clamp=yes skips the clamps (overheal).")
 )
 registry.annotate_sub(
     "ent", "damage",
@@ -43221,7 +43271,9 @@ def _seat_not_kept(m: Match, rid: str, did: str) -> str:
         "slot's riders, see mount_death_effect_var), `on_vehicle_death` "
         "(eject / kill / keep, see mount_on_vehicle_death) and `on_wreck` "
         "(seated / free: how a kept rider sits on the wreck, see "
-        "mount_on_wreck). "
+        "mount_on_wreck). A rider faces the way its vehicle does when it "
+        "boards and turns with it; `turns_with_mount` (true / false) on a "
+        "slot overrides riders_turn_with_mount for it. "
         "Define slots with `!ent set_var <vehicle> slots.<name>.<field> "
         "<value>`. `<rider> <vehicle> <slot>` boards (validated: capacity + "
         "condition + no cycle). A driver's own move steers the vehicle; a "
@@ -46210,16 +46262,99 @@ _FI_KIND_NOUN = {"function": "function", "status": "status", "table": "table",
 _FI_KIND_QUERY = {"function": "call:{n}"}
 
 
-def _fi_templates_opt(args: List[str]) -> bool:
+def _fi_templates_opt(args: List[str], key: str = "templates") -> bool:
     """`templates=yes|no` on a rename (§9.4): rewrite the server templates
-    and prefabs the caller may edit."""
+    and prefabs the caller may edit. `key`: another yes / no option, the
+    `formulas=` of a template's or prefab's rename."""
     for a in args:
-        if a.lower().startswith("templates="):
+        if a.lower().startswith(key + "="):
             v = a.split("=", 1)[1].lower()
             if v not in ("yes", "no", "on", "off", "true", "false"):
-                raise VTTError("`templates=` takes yes or no.")
+                raise VTTError(f"`{key}=` takes yes or no.")
             return v in ("yes", "on", "true")
     return False
+
+
+def _fi_formulas_opt(ctx: ReplyContext, args: List[str]) -> bool:
+    """`formulas=yes` on `!template rename` / `!prefab rename`: whether the
+    stored formulas of the whole server follow. It writes to every match and
+    system, so it needs what `!search ... server` does."""
+    on = _fi_templates_opt(args, "formulas")
+    if on and not ctx_can(ctx, "systems"):
+        raise VTTError(
+            "`formulas=yes` rewrites formulas in every match and system of "
+            "the server: it needs a server administrator or a role with the "
+            "`systems` capability. Without it the rename lists them.")
+    return on
+
+
+def _fi_server_follow(ctx: ReplyContext, mgr: MatchManager, noun: str,
+                      old: str, new: str) -> List[str]:
+    """After renaming template or prefab (`noun`) `old`: rewrite the stored
+    formulas and command texts naming it in every match (an undo step each,
+    as `!search ... replace= server`), every system (parents first, so a
+    child inherits the rewrite) and the library entries the caller may edit.
+    A bare word of that spelling in a macro stays: units are named after
+    their template. Returns the reply's lines; what still names it is
+    _fi_renamed_note's to list."""
+    kind = _MENTION_KINDS[noun]
+    rewrites: List[Any] = []
+    left: List[Any] = []
+    defaults: List[Tuple[str, str]] = []
+    log: List[str] = []
+
+    def follow(slots: List[Any], funcs: Dict[str, Any]) -> Any:
+        plan = formula_index.plan_rename(slots, kind, old, new, funcs,
+                                         whole_word=False)
+        rewrites.extend(plan.rewrites)
+        left.extend(plan.left)
+        defaults.extend(plan.defaults)
+        return plan
+    changed = False
+    for mid, mm in sorted(mgr.matches.items()):
+        plan = follow(list(_fi_prefixed(f"match `{mid}` ",
+                                        formula_index.match_slots(mm))),
+                      _fi_funcs(mm, None))
+        if not plan.rewrites and not plan.defaults:
+            continue
+        changed = True
+        _note_other_match(mgr, mid)
+        log += formula_index.apply_plan(plan)
+        for fname, param in plan.defaults:
+            if fname in mm.formula_functions:
+                mm.formula_functions[fname].defaults[param] = new
+    for sy in sorted(mgr.systems.values(),
+                     key=lambda x: (len(mgr.system_chain(x)), x.name)):
+        plan = follow(list(_fi_prefixed(
+            f"system `{sy.name}` ", formula_index.system_slots(mgr, sy))),
+            _fi_funcs(None, mgr.system_library(sy, "formula_functions")))
+        log += formula_index.apply_plan(plan)
+        if plan.defaults:
+            lib = mgr.system_library(sy, "formula_functions")
+            for fname, param in plan.defaults:
+                if isinstance(lib.get(fname), dict):
+                    lib[fname].setdefault("defaults", {})[param] = new
+            mgr.system_library_write(sy, "formula_functions", lib)
+        if plan.rewrites:
+            mgr.refresh_match_rules(sy.name)
+    done, listed = _fi_rewrite_library(ctx, mgr, kind, old, new, True,
+                                       left=left)
+    jstate = _JOURNAL_AS_STATE.get()
+    if changed and jstate is not None:
+        # A replay meets the library as the rename left it: the matches keep
+        # what the rewrite made of them.
+        jstate[0] = True
+    m = _channel_match_or_none(mgr, ctx)
+    limit = int(m.rules.get("search_result_limit", 50)) if m else 50
+    text = _fi_rename_report(noun, old, new, formula_index.RenamePlan(
+        rewrites, left, [], list(dict.fromkeys(defaults))), limit, done, [],
+        [])
+    out = [text] if text else [f"No stored formula named {noun} `{old}`."]
+    if listed:
+        out.append("⚠️ Server templates / prefabs left as written (saved by "
+                   "someone else):")
+        out += _fi_capped(listed, limit)
+    return out + log
 
 
 def _fi_rewrite_library(ctx: ReplyContext, mgr: MatchManager, kind: str,
@@ -47016,21 +47151,26 @@ def _fi_copy_note(m: Match, kind: str, old: str, new: str,
 
 
 def _fi_renamed_note(ctx: ReplyContext, mgr: MatchManager, kind: str,
-                     old: str) -> List[str]:
+                     old: str, new: str = "") -> List[str]:
     """After renaming template or prefab `old` (server-wide things, §8 of
     the formula index design): the stored formulas and command texts on the
     server still naming it, which find nothing now. They are left as
-    written, since they may stand in any match or system."""
+    written, since they may stand in any match or system, unless the rename
+    was given `formulas=yes` (_fi_server_follow; without `new` only what
+    the index can't be sure of is counted)."""
     hits, unf = _fi_uses(ctx, mgr, None, kind, old, server_wide=True)
     loose = [h for h in hits if not h.certain]
     hits = [h for h in hits if h.certain]
     m = _channel_match_or_none(mgr, ctx)
     limit = int(m.rules.get("search_result_limit", 50)) if m else 50
     out = []
-    if hits:
+    if hits and new:
         out.append(f"⚠️ {len(hits)} stored formula(s) still name {kind} "
                    f"`{old}`, left as written:")
         out += _fi_capped([_fi_line(h) for h in hits], limit)
+        out.append(f"ℹ️ `formulas=yes` on the rename rewrites them; "
+                   f"`!search {old} replace={new} server templates "
+                   f"prefabs` shows what a plain replace would do now.")
     if loose or unf:
         what = ([f"{len(loose)} uncertain mention(s) in macro or alias text"]
                 if loose else []) + (

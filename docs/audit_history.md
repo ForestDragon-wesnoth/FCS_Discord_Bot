@@ -3579,3 +3579,26 @@ hand; `run_commands.py` 200 boards.
 - Read and left: the settings of the 90 rules did what their descriptions
   say; a kept var spent while transformed comes back on a revert
   (documented; asked).
+
+## After pass 70: six questions answered (scenarios 1692-1698)
+
+- Built (user: "Build all six"): what a hook says under its own fired line
+  (1697), `formulas=yes` on template and prefab renames (1696),
+  `!ent hp <part> 0` destroying the part (1693), riders turning with their
+  mount (1694), a line for each unit put down (1695), kept vars used up
+  while transformed staying gone (1692).
+- The order change was checked against the build before it over all 1,691
+  scenarios: each reply's lines compared as a multiset (none lost) and the
+  182 replies in another order read in samples. Taking a hook's lines out of
+  the command's sink alone made it worse at first: death and packet lines
+  stayed in the sink, so a chain of barrels printed its deaths before its
+  hits. They went into the returned log as well.
+- Found on the way: `!search ... replace= server confirm` with a system in
+  its scope left another match's rewritten formulas out of that match's
+  journal (its replay diverged at the `systems` entry, 1698); every entry of a
+  replay or rerun shared one "said once per command" set, so a unit removed
+  by an earlier entry still counted as removed by this command (1688's
+  replay); a var kept through a transform wasn't recorded in a partial's
+  marker, so a template saved afterwards lost it.
+- Known: a rider that turned to attack keeps that offset from its mount
+  until it is turned again, as a turret does.

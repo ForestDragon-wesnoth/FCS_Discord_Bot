@@ -910,6 +910,7 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
     runs it once, after the hooks)."""
     from logic import PACKET_WRITE
     log: List[str] = result["log"]
+    at = len(log)
     target = e.id
     hp_var = str(m.rules.get("hp_var", "hp"))
     skip_hp = m.is_indestructible(e)
@@ -963,7 +964,7 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
     if kind == "damage" and target in m.entities:
         log.extend(_break_statuses(m, result))
     if target in m.entities:
-        _announce_packet(m, kind, result, quiet, message)
+        _announce_packet(m, kind, result, quiet, message, at)
     _log_packet(m, kind, result)
 
 
@@ -1248,11 +1249,12 @@ def _sub_breakdown_sections(fmt: str, fn: Callable[[str], str]) -> str:
 
 
 def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
-                     quiet: bool, message: Optional[str] = None) -> None:
+                     quiet: bool, message: Optional[str] = None,
+                     at: int = 0) -> None:
     """The packet's line (the call's `message`, else
     damage_message_format / healing_message_format), tagged as a line
-    about the target, through surface_log; result['line'] records whether
-    one was shown."""
+    about the target, put into result['log'] at `at`, before what its
+    writes set off; result['line'] records whether one was shown."""
     info = kind_info(kind)
     result["line"] = None
     if quiet:
@@ -1290,7 +1292,7 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
     text = m.render_unit_message(fmt, e.id, e.name, e.x, e.y, e.vars,
                                  part_of=e.part_of or "", extra=extra)
     result["line"] = text
-    m.surface_log([m.unit_tag(e.id) + soft_breaks(text)])
+    result["log"].insert(at, m.unit_tag(e.id) + soft_breaks(text))
 
 
 def _source_text(m: Any, result: Dict[str, Any], about: str) -> str:

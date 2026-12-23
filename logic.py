@@ -622,6 +622,10 @@ def merged_effect_bundle(*bundles: Any) -> List[Tuple[str, Any]]:
 # `!ent transform`, `replace` for `!ent replace`).
 TRANSFORM_FORM_KEY = "__transform_form"
 TRANSFORM_MODE_KEY = "__transform_mode"
+# The transform-proof var paths (transform_keep_vars) the unit held when it
+# was transformed, recorded in the stash: one it no longer holds at the
+# revert was used up meanwhile and stays gone.
+TRANSFORM_KEPT_KEY = "__transform_kept"
 # A status's `on_transform`: keep = survives every transform, drop = gone
 # after every transform.
 TRANSFORM_STATUS_FLAGS = ("keep", "drop")
@@ -3213,7 +3217,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "whatever its form), `@atb_charge, xp, quest.flags, "
             "inventory` (a shapeshifter keeps its pack), `gold, "
             "reputation`. The unit's value at each path replaces the new "
-            "form's; a path the unit lacks keeps the new form's. A unit "
+            "form's; a path the unit lacks keeps the new form's. On a "
+            "revert, a path the unit held when it was transformed and holds "
+            "no longer stays gone (a potion drunk as a wolf). A unit "
             "adds its own paths in its `__transform_keep_vars` list (or "
             "comma text), which survives too."
         ),
@@ -4693,6 +4699,22 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "otherwise keeps its own facing."
         ),
     },
+    "riders_turn_with_mount": {
+        "default": True,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Whether a rider turns when its mount does (a walk, !ent face, a "
+            "formula, an action facing its target): on (default), a rider "
+            "faces the way its mount faces when it boards and then turns by "
+            "the same amount, so a knight looks where the horse goes and a "
+            "gunner facing left of the tank still does after the tank "
+            "turns. Turning the rider itself (`!ent face <rider>`, its own "
+            "attack) leaves the mount as it is. Off, riders keep the facing "
+            "they have. Per rider the first of these applies: the rider's "
+            "`__turns_with_mount` var, its seat's `turns_with_mount` key "
+            "(both true / false), this rule."
+        ),
+    },
     # Diagonal direction support
     "allow_diagonal_movement": {
         "default": False,
@@ -4886,7 +4908,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "each rider's death effect runs (mount_death_effect) and "
             "on_mount_vehicle_death fires. A vehicle removed without dying "
             "(a despawn, a transfer) ejects its riders with no effects. "
-            "What a kept rider may do on the wreck: mount_on_wreck."
+            "What a kept rider may do on the wreck: mount_on_wreck. The line "
+            "saying where a rider lands: put_down_message_format."
         ),
     },
     # A rider kept on its dead vehicle (mount_on_vehicle_death keep): still
@@ -6060,7 +6083,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "(default): every one, as a GM reads them while building. "
             "`with_result`: only a formula that returned a value (its "
             "`→ value` line). `none`: no fired lines; a table plays with "
-            "say() lines alone. A formula's error or crash (`⚠️ ... "
+            "say() lines alone. What a hook says, deals or kills prints "
+            "right under its fired line. A formula's error or crash (`⚠️ ... "
             "FAILED`, `CRASHED`) shows under every value; under `none` it is a "
             "private line, shown only to a host reading a channel without "
             "a team view (else held for that host's next command there, as "
@@ -9377,7 +9401,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "The line printed for EVERY death, whatever caused it (a command, "
             "a formula, a passive, a status tick, a turn-start effect), and "
-            "for a destroyed body part. Placeholders: {name}, {id}, {x}, {y} "
+            "for a destroyed body part, before what the death sets off (its "
+            "on_death passives, ...). Placeholders: {name}, {id}, {x}, {y} "
             "(where it died), {team}, {part_of} (the parent of a part, else "
             "empty), {round}, {match}, and any of the unit's vars by name or "
             "dotted path ({max_hp}, {stats.str}; missing = empty), and "
@@ -9467,6 +9492,25 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "The line printed for every revive (`!ent revive`, revive(), an "
             "action), with the death_message_format placeholders. Hidden "
             "from a channel whose view can't see the unit. Empty = no line."
+        ),
+    },
+    "put_down_message_format": {
+        "default": ("⤵️ **{name}** (`{id}`) is put down at ({x},{y})"
+                    "{?from_map?} on map `{map}`{/?}."),
+        "schema": {"type": "str"},
+        "desc": (
+            "The line printed for each unit put down on the ground because "
+            "what carried it died or left: a rider of a vehicle "
+            "(mount_on_vehicle_death eject, a despawn, a transfer, a "
+            "transform that loses its seat) and a unit on a map its carrier "
+            "takes away with it. The death_message_format placeholders of "
+            "the unit where it stands afterwards, plus {vehicle} (the "
+            "carrier's name, as the reader sees it), {slot} (the seat it "
+            "had, empty for a unit off a carried map), {map} (the map it "
+            "stands on) and {from_map} (the carried map it left, empty for "
+            "a rider). A unit its landing killed has its death line alone. "
+            "Hidden from a channel whose view can't see the unit. Empty = "
+            "no line."
         ),
     },
     "skip_all_round_limit": {
@@ -12555,11 +12599,7 @@ def _run_passive_safely(engine, p: "Passive", ctx, *, target_id: str,
     engine.last_passive_kind = kind
     lines = Match.tag_lines(tag or _hook_line_tag(m, target_id),
                             hook_output(m, kind, line))
-    if kind == "error" and m is not None:
-        # What the passive printed before it failed reads before the
-        # failure (pass 80: the FAILED line came first).
-        lines = m._take_surfaced(mark) + lines
-    return lines
+    return lines if m is None else m.said_with(mark, lines, kind == "error")
 
 
 def _hook_line_tag(m: Any, eid: str) -> str:
@@ -13197,6 +13237,7 @@ ENGINE_UNIT_VAR_KEYS: "frozenset[str]" = frozenset("__" + k for k in (
     "modifier_sources_add", "roster_show", "source", "layers",
     "zone_grant", "zone_linger", "zone_lingering", "zone_spec",
     "delete_when_empty", "home_team", "turns_with_body",
+    "turns_with_mount",
     "acts_when_destroyed"))
 
 # The body parts whose destruction is running its hooks: what those hooks
@@ -14208,6 +14249,25 @@ def _dict_path_set(d: Dict[str, Any], path: str, value: Any) -> None:
             node[key] = {}
         node = node[key]
     node[keys[-1]] = value
+
+
+def _yes_no_word(v: Any) -> Optional[bool]:
+    """A yes / no setting kept in data (true, "yes", 1, ...); None = not
+    set."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "yes", "on", "1")
+    return bool(v)
+
+
+def _dict_path_drop(d: Dict[str, Any], path: str) -> None:
+    """Take dotted `path` out of nested dict `d` (nothing when it isn't
+    there)."""
+    head, _dot, last = path.rpartition(".")
+    found, node = _dict_path_get(d, head) if head else (True, d)
+    if found and isinstance(node, dict):
+        node.pop(last, None)
 
 
 # ---- zone-granted actions (#338) ----------------------------------------
@@ -15452,7 +15512,13 @@ class Entity:
         # event-firing-wise when the entity isn't yet bound to a match
         # (e.g. during deserialization), so this stays safe pre-bind.
         hp_var, _, _ = self._vital_var_names()
-        self.write_var(hp_var, int(value))
+        self._setter_log(self.write_var(hp_var, int(value)))
+
+    def _setter_log(self, log: List[str]) -> None:
+        """What a property's write set off (hook lines, a death) goes to the
+        running command: an attribute assignment has no log to return."""
+        if self._match is not None:
+            self._match.surface_log(log)
 
     @property
     def max_hp(self) -> Optional[int]:
@@ -15471,9 +15537,9 @@ class Entity:
             # if the var doesn't exist, which would surprise callers of the
             # setter who don't know the underlying state.
             if max_hp_var in self.vars:
-                self.remove_var(max_hp_var, allow_protected=True)
+                self._setter_log(self.remove_var(max_hp_var, allow_protected=True))
         else:
-            self.write_var(max_hp_var, int(value))
+            self._setter_log(self.write_var(max_hp_var, int(value)))
 
     @property
     def initiative(self) -> Optional[int]:
@@ -15488,9 +15554,9 @@ class Entity:
         _, _, init_var = self._vital_var_names()
         if value is None:
             if init_var in self.vars:
-                self.remove_var(init_var, allow_protected=True)
+                self._setter_log(self.remove_var(init_var, allow_protected=True))
         else:
-            self.write_var(init_var, int(value))
+            self._setter_log(self.write_var(init_var, int(value)))
 
     @property
     def team(self) -> Optional[str]:
@@ -15519,9 +15585,9 @@ class Entity:
         name = self._team_var_name()
         if value is None:
             if name in self.vars:
-                self.remove_var(name)
+                self._setter_log(self.remove_var(name))
         else:
-            self.write_var(name, value)
+            self._setter_log(self.write_var(name, value))
 
     # ---------- binding ----------
     #bind this entity to a specific match
@@ -23670,8 +23736,10 @@ class Match:
                 try:
                     if spot is None:
                         raise Occupied("no free cell fits its body")
-                    log.extend(self.move_to_map(u, spot[0], spot[1],
-                                                outer.name))
+                    landed = self.move_to_map(u, spot[0], spot[1],
+                                              outer.name)
+                    log += self._put_down_line(u, vid, from_map=mp.name)
+                    log += landed
                 except VTTError as ex:
                     log.append(self.unit_line(
                         u.id, f"⚠️ `{u.id}` couldn't leave map `{mp.name}` "
@@ -23707,11 +23775,12 @@ class Match:
         engine = FormulaEngine(self)
         ctx = EvalCtx(this=self.current_entity_id(), target=target,
                       extras=extras)
+        mark = self._surface_mark()
         try:
             run_in_hook_chain(self, lambda: engine.eval_program(src, ctx))
         except FormulaError as ex:
-            return [f"⚠️ {what} failed: {ex}"]
-        return []
+            return self.said_with(mark, [f"⚠️ {what} failed: {ex}"], True)
+        return self.said_with(mark, [])
 
     def _map_vehicle_died(self, vid: str, vars_: Dict[str, Any],
                           box: Tuple[int, int, int, int], outer_name: str
@@ -25236,14 +25305,19 @@ class Match:
         self.surface_log(self.sync_part_team(p) + self.sync_part_teams(p))
         return p
 
+    def _face_like_mount(self, r: "Entity") -> None:
+        """A rider that boarded faces the way its mount does, when it turns
+        with it (riders_turn_with_mount)."""
+        veh = self.entities.get(r.mounted_on) if r.mounted_on else None
+        if veh is not None and self.rider_turns_with_mount(r):
+            self._turn_and_reseat(r, veh.facing)
+
     def _face_like_body(self, p: "Entity") -> None:
         """A part starting to sit on its body faces the way the body does,
         when it turns with it (parts_turn_with_body)."""
         body = self.entities.get(p.part_of) if p.part_of else None
         if body is not None and self.part_turns_with_body(p):
-            for uid in [p.id] + self.turn_unit(p, body.facing):
-                self._restamp_riders_for(uid)
-                self._restamp_region_parts(uid)
+            self._turn_and_reseat(p, body.facing)
 
     def detach_part(self, part_id: str) -> "Entity":
         """Unlink a body part — it becomes an ordinary free entity at its
@@ -26114,6 +26188,7 @@ class Match:
         self._restamp_anchors_for(rider_id)
         self._restamp_parts_for(rider_id)
         self._restamp_riders_for(rider_id)
+        self._face_like_mount(rider)
         # Occupancy changed (rider left the ground); rebuild turn order so a
         # large rider no longer blocks, etc. (the rider keeps its initiative).
         self._rebuild_turn_order()
@@ -26592,7 +26667,7 @@ class Match:
             got = self._eject_rider(
                 rider, self.map_of(veh),
                 (veh.x, veh.y) + self.entity_footprint(veh),
-                sd if isinstance(sd, dict) else {})
+                sd if isinstance(sd, dict) else {}, tell=False)
             if self.entities.get(rider.id) is rider \
                     and not rider.is_mounted:
                 got.insert(0, self._seat_gone_line(rider, slot, veh.id))
@@ -26601,14 +26676,20 @@ class Match:
 
     def _eject_rider(self, rider: "Entity", mp: "Map",
                      box: Tuple[int, int, int, int],
-                     sat_in: Optional[Dict[str, Any]] = None) -> List[str]:
+                     sat_in: Optional[Dict[str, Any]] = None,
+                     tell: bool = True) -> List[str]:
         """Dismount `rider` (on_dismounted) and put it on the free cell of
         map `mp` nearest the vehicle body `box` (x, y, w, h), its own riders
         carried, with the hooks of landing there; with no room it stays
         where it is, with a ⚠️. `sat_in`: the definition of the seat it had,
         when the vehicle doesn't hold it any more (it died, the seat was
-        deleted)."""
-        vid = rider.mounted_on
+        deleted). `tell`: print put_down_message_format (a caller with a line
+        of its own doesn't)."""
+        vid, slot = rider.mounted_on, rider.mount_slot
+
+        def told(log: List[str]) -> List[str]:
+            return (self._put_down_line(rider, vid, slot=slot) if tell
+                    else []) + log
         ox, oy, was_on = rider.x, rider.y, rider.map
         omp = self.map_of(rider)
         if sat_in is None:
@@ -26621,7 +26702,7 @@ class Match:
             nested = [(r, mname, []) for r, mname, _cells in nested]
         log = self._detach_rider(rider)
         if rider.map != was_on or self._left_its_seat(rider, ox, oy):
-            return log
+            return told(log)
         spot = self._eject_spot(rider, mp, box)
         if spot is None:
             log.append(self.unit_line(
@@ -26630,8 +26711,22 @@ class Match:
             return log
         ox, oy = rider.x, rider.y
         rider.move_to(*spot)
-        return log + self._land_from_seat(rider, seat, omp, ox, oy, nested,
-                                          "carried")
+        return told(log + self._land_from_seat(rider, seat, omp, ox, oy,
+                                               nested, "carried"))
+
+    def _put_down_line(self, u: "Entity", vid: Optional[str],
+                       slot: Optional[str] = None, from_map: str = ""
+                       ) -> List[str]:
+        """The put_down_message_format line of `u`, which `vid` carried (in
+        seat `slot`, or on map `from_map`) and which stands on the ground
+        now; [] when its landing killed it or its hooks seated it again."""
+        if self.entities.get(u.id) is not u or u.is_aboard:
+            return []
+        return self._announce(
+            "put_down_message_format", u.id, u.name, u.x, u.y, u.vars,
+            part_of=u.part_of or "", map_name=u.map,
+            extra={"vehicle": self.say_name(vid) if vid else "",
+                   "slot": slot or "", "map": u.map, "from_map": from_map})
 
     _MOUNT_FATES = ("eject", "kill", "keep")
 
@@ -28481,7 +28576,7 @@ class Match:
             x, y, corpse, mp = loc
             got = self._eject_rider(
                 r, mp, (x, y) + tuple(self._corpse_footprint(corpse, mp)),
-                sd if isinstance(sd, dict) else {})
+                sd if isinstance(sd, dict) else {}, tell=False)
             if self.entities.get(r.id) is r and not r.is_aboard:
                 log.append(self._seat_gone_line(r, slot, cid))
             log.extend(got)
@@ -34851,25 +34946,29 @@ class Match:
         # Who may read the trace (V38).
         _seen = lambda t: self.tile_visible_to(x, y, t, mp)
         about = _hook_line_tag(self, entity_id or "")
+        mark = self._surface_mark()
         try:
             result = run_in_hook_chain(
                 self, lambda: engine.eval_program(formula_src, ctx))
             if result is HOOK_SPENT:
                 return []
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ tile ({x},{y}) hook `{when}`{tag} FAILED: {ex}"))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ tile ({x},{y}) hook `{when}`{tag} FAILED: {ex}")), True)
         except Exception as ex:
             # Defensive: any non-FormulaError exception is a bug, but
             # don't bring down the move on it.
             ref = crash_ref(f"tile ({x},{y}) hook `{when}`{tag}", ex)
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ tile ({x},{y}) hook `{when}`{tag} "
-                f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
-            f"⚙️ tile ({x},{y}) hook `{when}` fired{tag}", result))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ tile ({x},{y}) hook `{when}`{tag} "
+                    f"CRASHED{ref}: {type(ex).__name__}: {ex}")), True)
+        return self.said_with(mark, self._hook_lines_about(
+            entity_id, about, seen=_seen, lines=self._hook_fired(
+                f"⚙️ tile ({x},{y}) hook `{when}` fired{tag}", result)))
 
     def _hook_lines_about(self, entity_id: Optional[str], about: str,
                           lines: List[str],
@@ -35000,23 +35099,27 @@ class Match:
         # Who may read the trace (V38).
         _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
+        mark = self._surface_mark()
         try:
             result = run_in_hook_chain(
                 self, lambda: engine.eval_program(formula_src, ctx))
             if result is HOOK_SPENT:
                 return []
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ zone `{name}` hook `{when}`{tag} FAILED: {ex}"))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ zone `{name}` hook `{when}`{tag} FAILED: {ex}")), True)
         except Exception as ex:
             ref = crash_ref(f"zone `{name}` hook `{when}`{tag}", ex)
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ zone `{name}` hook `{when}`{tag} "
-                f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
-            f"⚙️ zone `{name}` hook `{when}` fired{tag}", result))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ zone `{name}` hook `{when}`{tag} "
+                    f"CRASHED{ref}: {type(ex).__name__}: {ex}")), True)
+        return self.said_with(mark, self._hook_lines_about(
+            entity_id, about, seen=_seen, lines=self._hook_fired(
+                f"⚙️ zone `{name}` hook `{when}` fired{tag}", result)))
 
     # ---- footprint-aware movement hook firing ------------------------
     # A large entity fires tile/zone movement hooks per CELL it covers:
@@ -35482,23 +35585,27 @@ class Match:
         # Who may read the trace (V38).
         _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
+        mark = self._surface_mark()
         try:
             result = run_in_hook_chain(
                 self, lambda: engine.eval_program(formula_src, ctx))
             if result is HOOK_SPENT:
                 return []
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ zone `{name}` hook `{when}`{tag} FAILED: {ex}"))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ zone `{name}` hook `{when}`{tag} FAILED: {ex}")), True)
         except Exception as ex:
             ref = crash_ref(f"zone `{name}` hook `{when}`{tag}", ex)
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ zone `{name}` hook `{when}`{tag} "
-                f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
-            f"⚙️ zone `{name}` hook `{when}` fired{tag}", result))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ zone `{name}` hook `{when}`{tag} "
+                    f"CRASHED{ref}: {type(ex).__name__}: {ex}")), True)
+        return self.said_with(mark, self._hook_lines_about(
+            entity_id, about, seen=_seen, lines=self._hook_fired(
+                f"⚙️ zone `{name}` hook `{when}` fired{tag}", result)))
 
     # ---- status definitions (self-describing statuses) --------------
     # A status DEFINITION holds the behaviour a status of that name has:
@@ -37904,8 +38011,8 @@ class Match:
                         when, this_id)
                     # The tick's own say() lines read before what follows
                     # it (pass 80: the countdown's "loses burn" came
-                    # first).
-                    log.extend(tick_log + self._take_surfaced(mark))
+                    # first), its failure included.
+                    log.extend(self.said_with(mark, tick_log, True))
                 # Automatic durations (#233): after the tick, at the
                 # status's duration_when.
                 e = self.entities.get(eid)
@@ -41458,9 +41565,13 @@ class Match:
         chain_tok = (DEATH_KILLER.set((self.id, killer))
                      if killer is not None else None)
         try:
-            log = self.fire_hook("on_death", target_ids=[entity_id],
-                                 extras={"killer": killer,
-                                         "death_cause": cause_src})
+            # The death's line first, then what the death sets off.
+            log = self._announce("death_message_format", entity_id, dead_name,
+                                 dead_x, dead_y, dead_vars,
+                                 map_name=dead_map, extra=line_extra)
+            log += self.fire_hook("on_death", target_ids=[entity_id],
+                                  extras={"killer": killer,
+                                          "death_cause": cause_src})
             # Statuses that end at their bearer's death (on_death), after
             # the on_death passives read them, before the corpse is made.
             if entity_id in self.entities:
@@ -41471,9 +41582,6 @@ class Match:
             if entity_id not in self.entities:
                 self.log_event("death", entity=entity_id, name=dead_name,
                                x=dead_x, y=dead_y)
-                self._announce("death_message_format", entity_id, dead_name,
-                               dead_x, dead_y, dead_vars, map_name=dead_map,
-                               extra=line_extra)
                 return log
             result = self._effective_death_result(e)
             # What a zone held on the body goes with its life (#136): the
@@ -41515,9 +41623,6 @@ class Match:
                     part.remove(despawn=False, defer_riders=True)
             self.log_event("death", entity=entity_id, name=dead_name,
                            x=dead_x, y=dead_y)
-            self._announce("death_message_format", entity_id, dead_name,
-                           dead_x, dead_y, dead_vars, map_name=dead_map,
-                           extra=line_extra)
         finally:
             self._death_processing = max(0, self._death_processing - 1)
             self._dying_ids.discard(entity_id)
@@ -41578,19 +41683,19 @@ class Match:
     def _announce(self, rule: str, eid: str, name: str, x: Any, y: Any,
                   unit_vars: Dict[str, Any], part_of: str = "",
                   map_name: Optional[str] = None,
-                  extra: Optional[Dict[str, Any]] = None) -> None:
-        """Show the `rule` line (death_message_format /
-        revive_message_format) for unit `eid`, tagged for the channel-view
-        filter, through surface_log (the running command shows it last).
-        `extra`: placeholders beyond the unit's (a death's #515 ones)."""
+                  extra: Optional[Dict[str, Any]] = None) -> List[str]:
+        """The `rule` line (death_message_format, revive_message_format,
+        put_down_message_format) for unit `eid`, tagged for the channel-view
+        filter; [] when the format is empty. The caller puts it in its log
+        where it happened, before what it set off. `extra`: placeholders
+        beyond the unit's (a death's #515 ones)."""
         fmt = str(self.rules.get(rule, "") or "")
         if not fmt:
-            return
+            return []
         text = self.render_unit_message(fmt, eid, name, x, y, unit_vars,
                                         part_of=part_of, extra=extra)
-        self.surface_log([f"{UNIT_LINE_TAG}{self.id}|{eid}|{x}|{y}|"
-                          f"{map_name or ''}{UNIT_LINE_TAG}"
-                          f"{soft_breaks(text)}"])
+        return [f"{UNIT_LINE_TAG}{self.id}|{eid}|{x}|{y}|"
+                f"{map_name or ''}{UNIT_LINE_TAG}{soft_breaks(text)}"]
 
     def render_unit_message(self, fmt: str, eid: str, name: str, x: Any,
                             y: Any, unit_vars: Dict[str, Any],
@@ -41864,6 +41969,7 @@ class Match:
                      ) -> Tuple[bool, List[str]]:
         """kill_entity's two steps, run with the kill's credit set."""
         effects = str(self.rules.get("default_kill_function_effects", "")).strip()
+        mark = self._surface_mark()
         if effects:
             from formula import FormulaEngine, EvalCtx, FormulaError
             engine = FormulaEngine(self)
@@ -41886,10 +41992,12 @@ class Match:
         # tripped natural death and removed the entity; only run the
         # pipeline if it's still present.
         was_part = before.is_part
-        log: List[str] = []
+        # What the effects set off (often the death itself) reads here, after
+        # what the caller has logged so far.
+        log = self._take_surfaced(mark)
         if self.entities.get(eid) is before and not (
                 was_part and before.vars.get("__part_destroyed")):
-            log = self._process_death(eid)
+            log += self._process_death(eid)
         # A killed body part is destroyed IN PLACE (lingers as a dead limb),
         # so "still in the match" does not mean "not killed" — count it as
         # killed once it carries the __part_destroyed latch.
@@ -42080,13 +42188,13 @@ class Match:
         self._leave_turns(p.id)
         self.log_event("part_destroyed", entity=p.id, name=p.name,
                        part_of=p.part_of or "")
-        self._announce("death_message_format", p.id, p.name, p.x, p.y,
-                       p.vars, part_of=p.part_of or "", map_name=p.map,
-                       extra=self.death_line_extra(p.id))
+        log = self._announce("death_message_format", p.id, p.name, p.x, p.y,
+                             p.vars, part_of=p.part_of or "", map_name=p.map,
+                             extra=self.death_line_extra(p.id))
         killer, cause_src = self.kill_credit(p.id)
         dying = PARTS_DYING.set(PARTS_DYING.get() | {p.id})
         try:
-            log = self._part_death_hooks(p, killer, cause_src, cascade)
+            log += self._part_death_hooks(p, killer, cause_src, cascade)
         finally:
             PARTS_DYING.reset(dying)
         # A destroyed limb LINGERS attached (it doesn't route through
@@ -42950,6 +43058,7 @@ class Match:
             # state (matching on_death's "see settled state" contract).
             # Skipped silently when the rule is empty.
             effects = str(self.rules.get("default_revive_function_effects", "")).strip()
+            mark = self._surface_mark()
             if effects and self.entities.get(e.id) is e:
                 from formula import FormulaEngine, EvalCtx, FormulaError
                 engine = FormulaEngine(self)
@@ -42961,6 +43070,7 @@ class Match:
                     self.surface_log([self.unit_tag(e.id)
                                       + f"⚠️ default_revive_function_effects "
                                         f"for `{e.id}` failed: {ex}"])
+            spawn_log += self._take_surfaced(mark)
         finally:
             self._death_check_suppressed_ids.discard(e.id)
         # on_revive fires with death checks active again — by now the
@@ -42980,8 +43090,10 @@ class Match:
         # healed entity passes this check as a no-op.
         if e.id in self.entities:
             self.log_event("revive", entity=e.id, name=e.name)
-            self._announce("revive_message_format", e.id, e.name, e.x, e.y,
-                           e.vars, part_of=e.part_of or "", map_name=e.map)
+            # The line first, then what coming back set off.
+            spawn_log = self._announce(
+                "revive_message_format", e.id, e.name, e.x, e.y, e.vars,
+                part_of=e.part_of or "", map_name=e.map) + spawn_log
         death_log: List[str] = []
         if e.id in self.entities:
             death_log = self.check_death(e.id)
@@ -43436,7 +43548,8 @@ class Match:
                         revert_tag: Optional[str] = None,
                         add_form: bool = True,
                         kind: str = "transform",
-                        stash_path: Optional[str] = None) -> List[str]:
+                        stash_path: Optional[str] = None,
+                        kept: Optional[List[str]] = None) -> List[str]:
         """Replace `e`'s statblock in place from `statblock` (a
         capture_statblock dict or a summon-style template), PRESERVING e's id,
         position, facing, team, and turn-order slot. HP carries per `hp_mode`
@@ -43444,7 +43557,8 @@ class Match:
         entity's current attached parts are despawned (no corpse) and the
         statblock's `parts`/`segments` spawned. The vars the
         transform_keep_vars rule and the unit's __transform_keep_vars name
-        keep the unit's values.
+        keep the unit's values; one of `kept` (those it held when it was
+        transformed, a revert's) it lacks now is taken out of the form.
 
         Statuses (`_transform_status_swap`): `statuses` merge keeps the
         unit's and adds the form's, replace keeps only the form's; a
@@ -43551,10 +43665,15 @@ class Match:
             new_vars[hp_var] = target_hp
         # Vars that survive the transform (the rule's paths and the unit's
         # own list) keep the unit's values; the list itself survives too.
+        held_over: List[Tuple[str, bool]] = []
         for path in self.transform_keep_paths(e):
             found, val = _dict_path_get(e.vars, path)
             if found:
                 _dict_path_set(new_vars, path, copy.deepcopy(val))
+                held_over.append((path, False))
+            elif kept and path in kept and _dict_path_get(new_vars, path)[0]:
+                _dict_path_drop(new_vars, path)
+                held_over.append((path, True))
         # Preserve team membership + turn-order slot (identity), overriding
         # whatever the statblock carried. The new form keeps its allegiance
         # and initiative; a GM who wants a slow form sets it explicitly after.
@@ -43670,6 +43789,10 @@ class Match:
             e.clamps = new_clamps
             # The statuses swap once the new body stands (below).
             e.var_names = new_names
+            # A form built from a partial records what it kept, or a save
+            # would lose it.
+            for path, gone in held_over:
+                self.track_template_change(e, path, deleted=gone)
             # Riders a hook seated since the check, on seats the new form
             # doesn't have.
             for rider in self.vehicle_riders(e.id):
@@ -43902,6 +44025,9 @@ class Match:
         snap = self.capture_statblock(e) if stash_path else None
         if snap is not None:
             snap[TRANSFORM_MODE_KEY] = statuses
+            snap[TRANSFORM_KEPT_KEY] = [
+                p for p in self.transform_keep_paths(e)
+                if _dict_path_get(e.vars, p)[0]]
 
         def run() -> List[str]:
             log = self.apply_statblock(
@@ -43911,7 +44037,7 @@ class Match:
             if stash_path and e.id in self.entities:
                 # The stashed form's partials aren't the unit's (W22).
                 with template_route(TEMPLATE_QUIET):
-                    e.write_var(str(stash_path), snap)
+                    log += e.write_var(str(stash_path), snap)
             return log
         # A stash path that can't hold the old form (a vital, a derived var)
         # refuses once the new form stands, and the eject mode puts the
@@ -43967,9 +44093,11 @@ class Match:
         merge = snap.get(TRANSFORM_MODE_KEY) == "merge"
         how = (dict(statuses="merge", revert_tag=str(stash_path),
                     add_form=False) if merge else dict(statuses="replace"))
+        kept = snap.get(TRANSFORM_KEPT_KEY)
+        kept = kept if isinstance(kept, list) else None
         return self._undone_if_refused(
             lambda: self.apply_statblock(e, snap, hp_mode=hp_mode,
-                                         kind="revert",
+                                         kind="revert", kept=kept,
                                          stash_path=str(stash_path), **how),
             bool(self.vehicle_riders(eid)))
 
@@ -44861,6 +44989,7 @@ class Match:
         engine = FormulaEngine(self)
         ctx = EvalCtx(this=self.current_entity_id(), target=eid)
         name = entry.get("name", "?")
+        mark = self._surface_mark()
         try:
             # `args` (a dict captured at scheduling): `args.unit` or
             # get(args, 'unit'); a key nobody gave reads None.
@@ -44871,8 +45000,9 @@ class Match:
             engine.eval_program(entry.get("body", ""), ctx, locals_in=pre,
                                 attr_roots=frozenset({"args"}))
         except FormulaError as ex:
-            return [f"⚠️ scheduled effect `{name}` failed: {ex}"]
-        return [f"⏰ scheduled effect `{name}` fired."]
+            return self.said_with(
+                mark, [f"⚠️ scheduled effect `{name}` failed: {ex}"], True)
+        return self.said_with(mark, [f"⏰ scheduled effect `{name}` fired."])
 
     def fire_scheduled_round(self) -> List[str]:
         """Fire (and remove) every due MATCH-level round schedule —
@@ -48457,15 +48587,19 @@ class Match:
         """Turn `e` to the direction `raw` names (any normalize_direction
         alias) or rotate it one step with cw/ccw. Raises VTTError on an
         unknown direction, or a diagonal while allow_diagonal_facing is off.
-        The parts that turn with it do (turn_unit), and riders in a
+        The parts and riders that turn with it do (turn_unit), and riders in a
         facing-relative slot region, its own or a turned part's, are
         re-seated, since the region turns with the vehicle. Returns the new
         facing."""
         canon = self.checked_facing(raw, e.facing)
+        self._turn_and_reseat(e, canon)
+        return canon
+
+    def _turn_and_reseat(self, e: "Entity", canon: str) -> None:
+        """set_entity_facing for a direction already checked."""
         for uid in [e.id] + self.turn_unit(e, canon):
             self._restamp_riders_for(uid)
             self._restamp_region_parts(uid)
-        return canon
 
     def part_turns_with_body(self, p: "Entity") -> bool:
         """Whether body part `p` turns when its body does: its
@@ -48474,30 +48608,54 @@ class Match:
         segment) keeps its own facing."""
         if not p.is_part:
             return False
-        ov = p.vars.get("__turns_with_body")
-        if isinstance(ov, str):
-            ov = ov.strip().lower() in ("true", "yes", "on", "1")
+        ov = _yes_no_word(p.vars.get("__turns_with_body"))
         if ov is not None:
-            return bool(ov)
+            return ov
         if not (p.is_glued_part or p.is_region_part):
             return False
         return bool(self.rules.get("parts_turn_with_body", True))
 
+    def rider_turns_with_mount(self, r: "Entity") -> bool:
+        """Whether rider `r` turns when the living vehicle it rides does: its
+        `__turns_with_mount` var, else its seat's `turns_with_mount`, else
+        the riders_turn_with_mount rule."""
+        if not r.is_mounted:
+            return False
+        for v in (r.vars.get("__turns_with_mount"),
+                  (self.slot_def(r.mounted_on, r.mount_slot) or {}).get(
+                      "turns_with_mount")):
+            ov = _yes_no_word(v)
+            if ov is not None:
+                return ov
+        return bool(self.rules.get("riders_turn_with_mount", True))
+
+    def _turns_with(self, e: "Entity") -> Optional[str]:
+        """The unit `e` turns with when that one turns: the body of a part
+        that does, the vehicle of a rider that does; None for neither."""
+        if e.is_part:
+            return e.part_of if self.part_turns_with_body(e) else None
+        return e.mounted_on if self.rider_turns_with_mount(e) else None
+
     def facing_order(self, ids: List[str], rotate: bool) -> List[str]:
         """The members of a group facing command in the order they turn:
-        bodies before their parts, since a body turning later would take a
-        part past the direction it was given. A rotation (cw / ccw) leaves
-        out the parts that turn with another member already."""
+        bodies before their parts and vehicles before their riders, since one
+        turning later would take what turns with it past the direction it was
+        given. A rotation (cw / ccw) leaves out the members that turn with
+        another member already."""
         depth: Dict[str, int] = {}
         carried: Set[str] = set()
         for eid in ids:
             e, seen, along = self.entities.get(eid), {eid}, True
-            while e is not None and e.is_part and e.part_of not in seen:
-                along = along and self.part_turns_with_body(e)
-                seen.add(e.part_of)
-                if along and e.part_of in ids:
+            while e is not None:
+                on = (e.part_of if e.is_part
+                      else e.mounted_on if e.is_mounted else None)
+                if on is None or on in seen:
+                    break
+                along = along and self._turns_with(e) is not None
+                seen.add(on)
+                if along and on in ids:
                     carried.add(eid)
-                e = self.entities[e.part_of]
+                e = self.entities.get(on)
             depth[eid] = len(seen)
         return [i for i in sorted(ids, key=lambda i: depth[i])
                 if not (rotate and i in carried)]
@@ -48517,10 +48675,10 @@ class Match:
         return ring[i]
 
     def turn_unit(self, e: "Entity", new: str) -> List[str]:
-        """Set `e`'s facing to `new` and turn the parts that turn with it by
-        the same amount, theirs with them. Returns the ids of the parts
-        turned; the caller re-seats riders and re-stamps region parts when
-        nothing moves the body right after."""
+        """Set `e`'s facing to `new` and turn the parts and riders that turn
+        with it by the same amount, theirs with them. Returns the ids of the
+        units turned; the caller re-seats riders and re-stamps region parts
+        when nothing moves the body right after."""
         was = e.facing
         e.facing = new
         turned: List[str] = []
@@ -48529,9 +48687,9 @@ class Match:
         todo = [(e, was, new)]
         while todo:
             body, was, new = todo.pop()
-            for p in self.entity_parts(body.id):
+            for p in self.entity_parts(body.id) + self.vehicle_riders(body.id):
                 if p.id in turned or p.id == e.id \
-                        or not self.part_turns_with_body(p):
+                        or self._turns_with(p) != body.id:
                     continue
                 old = p.facing
                 p.facing = self._turned_along(old, was, new)
@@ -49205,6 +49363,15 @@ class Match:
         out = lst[n:]
         del lst[n:]
         return out
+
+    def said_with(self, mark: Optional[Tuple[Optional[List[str]], int]],
+                  lines: List[str], failed: bool = False) -> List[str]:
+        """A hook's own `lines` (fired, its result, a failure) with what its
+        run surfaced since `mark` right under them (user call: every fired
+        line of a turn came first and what the hooks said after them all);
+        a failure comes after what was said before it."""
+        said = self._take_surfaced(mark)
+        return said + lines if failed else lines + said
 
     def _pull_surfaced(self, log: List[str]) -> None:
         """Move the lines surfaced so far in this command (deaths, ...) into

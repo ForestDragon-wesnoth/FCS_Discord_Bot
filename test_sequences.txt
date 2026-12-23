@@ -15355,7 +15355,7 @@ Expected: transforming Bob into a copy of the segment w1 gives him w1's stats
 but not w1's place in the worm — his place in a snake chain is identity, like
 his id/position/team — so `var_has('bob', '__follows')` is False (before the
 fix he claimed to follow `worm` without being part of it), and w1 still follows
-`worm`. The ogre's arm is knocked to 0 hp (a part never dies by itself) and
+`worm`. The ogre's arm is knocked to 0 hp (destroyed, it stays on the body) and
 detached, leaving a 0-hp free entity; transforming it into the ogre keeps its
 hp fraction (percent mode: 0), so the death check removes it as the swap
 settles. The reply now says it "transformed …, then died in its new form" —
@@ -41647,8 +41647,9 @@ SCENARIO 1155 — A revive keeps the facing: a 2x2 body with a region part, a se
 !ent face ogre left
 !ent face head up
 !ent add imp Imp 5 1 1 3
-!ent face imp right
 !mount imp ogre seat
+!assert "facing_of('imp') == 'left'"
+!ent face imp right
 !assert "entity[imp].x == 4 and facing_of('ogre') == 'left' and facing_of('head') == 'up'"
 !ent kill ogre
 !ent revive ogre
@@ -41662,7 +41663,8 @@ SCENARIO 1155 — A revive keeps the facing: a 2x2 body with a region part, a se
 
 Expected: the 2x2 ogre faces left, its located head up, its `tail`
 covers the `back` region (the right column while it faces left) and the
-imp rides the `front` seat. Killed and revived, the ogre faces left again
+imp rides the `front` seat (it faces the ogre's way when it boards, then is
+turned right). Killed and revived, the ogre faces left again
 and the head up: a revive spawned the body and each part anew, which
 turned them the spawn_face_toward_center way, so a revived body's region
 parts and seats moved to other cells. The tail's region is the right
@@ -47547,8 +47549,8 @@ SCENARIO 1277 — message= on a damage or healing packet: the call's own line be
 
 Expected: `message=` replaces damage_message_format for one packet. A
 lethal deal_damage on the cat prints "Cat burns for 50 damage from the
-trap" ahead of everything the death prints (the on_death passive's
-line, then the death line): the call's own line comes first and needs no
+trap" ahead of everything the death prints (the death line, then the
+on_death passive's): the call's own line comes first and needs no
 forecast. On `!ent damage` /
 `!ent heal` the option takes the rule's placeholders
 ({damage_taken.hp}, {amounts}); `message=` alone prints no packet line
@@ -67701,3 +67703,337 @@ SCENARIO 1691 — `!part add|segment ... key=value` is all or nothing: a var the
 !assert "not exists('arm') and exists('s1')"
 
 Expected: A refused `!part add` or `!part segment` leaves the 2x2 ogre as it was, and the id can be used again; with vars the part can take, it arrives with all of them.
+
+SCENARIO 1692 — A var kept through a transform and used up meanwhile stays gone at the revert: a whole var, a path inside an item bag, a partial's own var, a 2x2 form
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new kp Kp 12 12
+!match use kp
+!system set default transform_keep_vars "@atb_charge, gold, bag.potion"
+!ent add druid Druid 20 5 5 4 gold=5 str=3
+!ent set_vars druid bag.potion=1 bag.rope=1
+!ent add bear Bear 40 9 9 footprint_w=2 footprint_h=2 fur=2
+!ent transform druid bear old
+!assert "entity[druid].gold == 5 and entity[druid].bag.potion == 1 and not var_has('druid', 'bag.rope') and footprint_width('druid') == 2"
+!ent unset_var druid gold
+!ent unset_var druid bag.potion
+!ent revert druid old
+!assert "not var_has('druid', 'gold') and not var_has('druid', 'bag.potion')"
+!assert "entity[druid].bag.rope == 1 and entity[druid].str == 3 and footprint_width('druid') == 1"
+!ent transform druid bear old
+!ent set_var druid gold 7
+!ent revert druid old
+!assert "entity[druid].gold == 7"
+!system set default transform_keep_vars "@atb_charge"
+!ent transform druid bear old
+!ent revert druid old
+!assert "entity[druid].gold == 7 and entity[druid].bag.rope == 1"
+!system set default transform_keep_vars "gold, luck"
+!template import druid_base {"kind": "partial", "data": {"hp": 20, "max_hp": 20, "gold": 5, "luck": 2}}
+!template import elder {"vars": {"__template": "druid_base"}}
+!template spawn elder 2 2
+!ent transform elder bear old
+!ent set_var elder gold 9
+!ent unset_var elder luck
+!ent revert elder old
+!template save elder elder_later
+!template spawn elder_later 2 8
+!assert "entity[elder_later].gold == 9 and not var_has('elder_later', 'luck')"
+
+Expected: `transform_keep_vars` names gold and the potion. The druid turns into a 2x2 bear with both, spends the gold and drinks the potion as a bear, and has neither after the revert (the old form's copies brought them back); the rope and str, which weren't kept, come back with the old form. A kept var changed while transformed keeps its new value. Without the rule nothing is kept, so the old form returns whole. A unit built from a partial records what it kept or lost, so a template saved from it afterwards has gold 9 and no luck.
+
+SCENARIO 1693 — `!ent hp <part> 0` destroys the part, as the command kills a unit; a formula's write leaves it standing
+---------------------------------------------------------------------------------------------------------------------
+
+!match new ph Ph 14 8
+!match use ph
+!ent add dragon Dragon 40 3 3 5 footprint_w=2 footprint_h=2
+!part add dragon tail Tail 8 8
+!part add dragon claw Claw 6 6
+!part add dragon chest Chest 0 0
+!part add dragon head Head 10 10 vital=true
+!passive add tail thud on_death "say('the tail drops')"
+!gpassive add seen on_part_destroyed "entity[self].lost = destroyed_part"
+!ent hp tail -3
+?! died
+!ent hp tail 0
+?? **Tail** (`tail`) died. >> the tail drops
+!assert "entity[dragon].lost == 'tail' and part_of('tail') == 'dragon'"
+!ent hp tail 0
+?! died
+!ent hp tail 4
+!ent why tail
+?? `__part_destroyed`): no
+!ent hp tail -9
+?? **Tail** (`tail`) died.
+!eval "entity[claw].hp = 0"
+?! died
+!ent why claw
+?? `__part_destroyed`): no
+!ent hp claw 0
+?? **Claw** (`claw`) died.
+!ent hp chest 0
+?! died
+!ent hp head =-2 bypass_clamp=yes
+?? **Head** (`head`) died. >> **Dragon** (`dragon`) died.
+!assert "not exists('dragon') and has_corpse('dragon')"
+!ent add worm Worm 20 3 7 4
+!ent face worm right
+!part segment worm s1 S1 5 5
+!part segment worm s2 S2 5 5
+!ent set_var worm __segment_death_mode cascade
+!ent hp s1 0
+?? **S1** (`s1`) died. >> severed at `s1`
+!assert "len(parts('worm')) == 0"
+
+Expected: the typed command destroys the 2x2 dragon's tail at 0 hp: its death line, its on_death passive and on_part_destroyed on the dragon run, once, and a heal clears it. A formula writing the claw's hp to 0 leaves it at 0, not destroyed, until the command says so. A 0/0 part is indestructible. The vital head takes the dragon with it, and a segment destroyed this way severs the worm by its segment_death_mode.
+
+SCENARIO 1694 — A rider turns with its mount: it boards facing as the mount does and turns by the same amount; the rider's var, the seat and the rule decide
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new rt Rt 16 12
+!match use rt
+!ent add horse Horse 20 4 4 5 footprint_w=2 footprint_h=2
+!ent set_var horse slots {"saddle": {"controls_movement": true, "region": "front"}, "back": {"region": "back", "turns_with_mount": false}}
+!ent add knight Knight 20 2 2 6
+!part add knight shield Shield 5 5
+!ent add squire Squire 10 2 3 4
+!ent face horse left
+!ent face knight up
+!ent face squire up
+!mount knight horse saddle
+!mount squire horse back
+!assert "[facing_of('knight'), facing_of('shield'), facing_of('squire')] == ['left', 'left', 'up']"
+!ent move horse 1 down
+!assert "[facing_of('knight'), facing_of('shield'), facing_of('squire')] == ['down', 'down', 'up']"
+!ent face knight left
+!assert "facing_of('horse') == 'down' and facing_of('shield') == 'left'"
+!ent move knight 2 right
+!assert "[facing_of('horse'), facing_of('knight'), facing_of('shield'), facing_of('squire')] == ['right', 'down', 'down', 'up']"
+!ent group add cav horse knight
+!ent face group:cav cw
+!assert "[facing_of('horse'), facing_of('knight')] == ['down', 'left']"
+!ent face group:cav up
+!assert "[facing_of('horse'), facing_of('knight')] == ['up', 'up']"
+!ent push horse right 1
+!assert "[facing_of('horse'), facing_of('knight')] == ['up', 'up']"
+!ent set_var squire __turns_with_mount true
+!ent set_var knight __turns_with_mount no
+!ent face horse right
+!assert "[facing_of('knight'), facing_of('squire')] == ['up', 'right']"
+!ent unset_var squire __turns_with_mount
+!ent unset_var knight __turns_with_mount
+!system set default riders_turn_with_mount false
+!ent face horse left
+!assert "[facing_of('knight'), facing_of('squire')] == ['up', 'right']"
+!dismount
+!mount dismount knight
+!assert "facing_of('knight') == 'up'"
+!mount knight horse saddle
+!assert "facing_of('knight') == 'up'"
+!system unset default riders_turn_with_mount
+!ent add wagon Wagon 30 10 6 2 footprint_w=3 footprint_h=3
+!ent set_var wagon slots {"bed": {"region": "all"}}
+!ent face wagon up
+!mount horse wagon bed
+!ent face wagon right
+!assert "[facing_of('horse'), facing_of('knight')] == ['right', 'down']"
+HARNESS-ALLOWS-ERRORS
+
+Expected: the knight boards the 2x2 horse and faces left with it, its glued shield too; the `back` seat's `turns_with_mount: false` leaves the squire facing up. The horse turns down as it walks and the knight with it. Turned left by itself, the knight stays a quarter turn to the right of the horse, whoever moves it. A group turn turns the horse before its rider, and cw turns the rider once; a push turns nobody. The rider's own `__turns_with_mount` wins over its seat. With riders_turn_with_mount off, riders keep the facing they have, boarding included. A horse on a wagon passes the wagon's turn on to its own rider: it faced up with the wagon when it boarded (the knight a quarter turn past it), and all turn right.
+
+SCENARIO 1695 — What carried a unit dies: a line says where each occupant is put down, for the views that see it; its format is a rule
+-------------------------------------------------------------------------------------------------------------------------------
+
+!match new pd Pd 16 12
+!match use pd
+!ent add tank Tank 30 5 5 9 footprint_w=2 footprint_h=2 team=red
+!ent set_var tank slots {"turret": {"region": "center"}, "hold": {"capacity": 2}, "bunk": {"on_vehicle_death": "keep"}}
+!ent add gunner Gunner 10 1 1 8 team=red
+!ent add grunt Grunt 10 1 2 7 team=red
+!ent add medic Medic 10 1 3 6 team=red
+!mount gunner tank turret
+!mount grunt tank hold
+!mount medic tank bunk
+!passive add grunt roll on_dismounted "say('Grunt rolls out')"
+!ent kill tank
+?? **Tank** (`tank`) died. >> **Gunner** (`gunner`) is put down at (5,4). >> **Grunt** (`grunt`) is put down at (6,4). >> Grunt rolls out
+?! `medic`
+!map new deck 6 6
+!ent add ship Ship 50 10 5 3 map=main footprint_w=3 footprint_h=2 team=blue
+!map attach deck ship
+!ent add sailor Sailor 5 2 2 2 map=deck team=blue
+!ent add pup Pup 5 4 4 1 map=deck team=blue
+!passive add pup sink on_entity_moved "if from_map != to_map:\n    kill(self)"
+!ent kill ship
+?? **Ship** (`ship`) died. >> **Sailor** (`sailor`) is put down at
+?? on map `main`.
+?! (`pup`) is put down
+!undo command 1
+!match fog on map=main
+!as view red
+!eval "kill('ship')"
+?! ailor
+!as view clear
+!assert "map_of('sailor') == 'main' and has_corpse('ship')"
+!undo command 2
+!system set default put_down_message_format "{name} leaves {vehicle}{?slot?} ({slot}){/?}{?from_map?} from {from_map}{/?}"
+!ent add van Van 9 2 9 2 map=main
+!ent set_var van slots.seat.region front
+!mount gunner van seat
+!ent remove van
+?? Gunner leaves Van (seat)
+!ent kill ship
+?? Sailor leaves Ship from deck
+!undo command 1
+!system set default put_down_message_format ""
+!ent kill ship
+?! ailor
+!assert "map_of('sailor') == 'main'"
+
+Expected: the 2x2 tank dies: a line for each rider thrown clear, after the tank's own death line and before what the landing sets off; the medic, whose bunk keeps it on the wreck, has none. A unit off a carried map names the map it lands on, and one its landing kills has its death line alone. A red view that can't see the ship under fog reads nothing of its crew. The format is a rule: the carrier's name, the seat and the carried map are placeholders, a despawn uses it too, and an empty format prints nothing.
+
+SCENARIO 1696 — `!template rename ... formulas=yes` (and `!prefab rename`) rewrites the formulas naming it in every match, system and library entry
+-----------------------------------------------------------------------------------------------------------------------------------------
+
+!system new night parent=default
+!match new one One 14 14
+!match new two Two 14 14 system=night
+!template import goblin {"vars": {"hp": 5, "max_hp": 5}}
+!template import hive {"vars": {"hp": 5, "max_hp": 5, "actions": {"spawn": {"target": "none", "body": "summon_template_near('goblin', 3, 3, 4)"}}}}
+!match use two
+!ent add imp Imp 5 3 3 1
+!ent set_var imp actions.call {"target": "none", "body": "k = 'goblin'\nsummon_template(k, 1, 1)\nsay('goblin')"}
+!macro set raid "template spawn goblin 2 2"
+!match use one
+!ent add ogre Ogre 5 6 6 1 footprint_w=2 footprint_h=2
+!func def mk t='goblin' "summon_template(t, 9, 9)"
+!system defpassive add default war on_death "summon_template('goblin', 1, 9)"
+!prefab save camp 6 6 7 7
+!macro set fight "prefab stamp camp 1 5"
+!server perms grant templates smith
+!as player ana roles=smith
+!template rename goblin gob formulas=yes
+?? needs a server administrator or a role with the `systems` capability
+!as host
+!template rename goblin gob formulas=maybe
+?? `formulas=` takes yes or no
+!assert "has_template('goblin')"
+!template rename goblin gob formulas=yes
+?? match `two` `imp` action `actions.call` line 1
+?? match `two` macro `raid` line 1
+?? system `default` default passive `war`
+?? `mk(t=...)`
+?? template `hive`: 1 formula(s)
+?? prefab `camp`: 1 formula(s)
+?? Left as written (1)
+?! still name
+!eval mk()
+!assert "exists('gob')"
+!template spawn hive 12 12
+!action hive spawn
+!assert "exists('gob2')"
+!ent kill ogre
+!assert "exists('gob3')"
+!prefab rename camp tent formulas=yes
+?? match `one` macro `fight` line 1: `prefab stamp tent 1 5`
+!macro run fight
+?! ❌
+!match use two
+!action imp call
+?! ❌
+!undo command 2
+?? Reverted past `!template rename goblin gob formulas=yes`
+!macro show raid
+?? template spawn goblin 2 2
+!as restart
+!match use two
+!macro show raid
+?? template spawn goblin 2 2
+!match use one
+!macro show fight
+?? prefab stamp tent 1 5
+!system undo
+?? !template rename goblin gob formulas=yes
+!template rename gob goblin
+?? `formulas=yes` on the rename rewrites them
+HARNESS-ALLOWS-ERRORS
+
+Expected: the rename follows into both matches (an action's body through a local, a macro line, a `!func` default), the parent system's default passive (the child reads it, and the units' copies follow), the hive template and the camp prefab. A quoted text outside a known position is listed and left. It needs what a server-wide replace needs, and a bad value refuses before anything is renamed. Everything still works under the new name. In the other match it is an undo step of its own, and a `!system undo` step for the system. Without the word the formulas are listed, as before.
+
+SCENARIO 1697 — What a hook says, deals or kills prints right under its own fired line, in the order it happened
+--------------------------------------------------------------------------------------------------------------
+
+!match new ho Ho 14 8
+!match use ho
+!ent add ogre Ogre 20 3 3 9 footprint_w=2 footprint_h=2
+!ent add imp Imp 6 9 3 8
+!gpassive add count on_turn_start priority=2 "say('{s} is up', s=self)"
+!passive add ogre roar on_turn_start "say('RAAR')\ndeal_damage('imp', 2)"
+!schedule turns 1 "say('the bell tolls')"
+!turn next
+?? global passive `count` fired on `ogre` >> Ogre is up >> `ogre.roar` fired >> RAAR >> **Imp** (`imp`) takes 2 damage >> scheduled effect `sched_1` fired. >> the bell tolls >> It is now **Ogre**'s turn
+!tile set 5 3 trap yes
+!tile hook 5 3 on_enter "say('snap')\nentity[self].hp = entity[self].hp - 1"
+!zone new mud
+!zone add mud 5 4
+!zone hook mud on_enter "say('squelch')"
+!ent move ogre 1 right
+?? tile (5,3) hook `on_enter` fired for `ogre` >> snap >> zone `mud` hook `on_enter` fired >> squelch
+!passive remove ogre roar
+!passive add imp boom on_death "say('boom')\ndeal_damage('ogre', 5)"
+!passive add ogre fails on_damage_taken "say('ouch')\nentity[self].nope = entity[ghost].hp"
+!ent kill imp
+?? **Imp** (`imp`) died. >> `imp.boom` fired on `imp` >> boom >> **Ogre** (`ogre`) takes 5 damage >> ouch >> `ogre.fails` on `ogre` (on_damage_taken) FAILED
+!status def burn
+!status tick burn "say('sizzle')\nstatus_counter_add(self, 'burn', -1)"
+!status hook burn on_removed "say('the fire dies')"
+!status apply ogre burn 1 1
+!turn next
+?? sizzle >> Ogre loses burn. >> status `burn` on_removed fired >> the fire dies
+!system set default hook_output_lines none
+!ent add imp2 Imp2 6 10 6 8
+!passive add imp2 boom on_death "say('boom2')"
+!ent kill imp2
+?? **Imp2** (`imp2`) died. >> boom2
+?! fired
+HARNESS-ALLOWS-ERRORS
+
+Expected: each hook's lines follow its own `⚙️ ... fired` line: the global passive's, then the ogre's with the damage it dealt, then the scheduled effect's, then the turn line (every fired line used to come first, and what they said after them all). The 2x2 ogre's step springs the trap and enters the mud, each with its line. A death's line comes before what the death sets off, a chain reads from cause to effect, and what a failing passive printed before its error stays above it. With hook_output_lines none the said lines stand alone, in the same order.
+
+SCENARIO 1698 — A replace or a rename across the server replays from the journal of a match it reached from another channel; each entry's "gone" units are its own
+-----------------------------------------------------------------------------------------------------------------------------------------------------------
+
+!store save blank1698
+!match new one One 10 10
+!match new two Two 10 10
+!match use two
+!ent add ogre Ogre 9 3 3 1 footprint_w=2 footprint_h=2
+!ent set_var ogre actions.call.target none
+!ent set_var ogre actions.call.body "entity[self].mana = 1"
+!match use one
+!system defpassive add default surge on_turn_start "entity[self].mana = 5"
+!search mana replace=focus server system confirm
+?? match `two` `ogre`
+?? system `default`
+!template import goblin {"vars": {"hp": 5, "max_hp": 5}}
+!system defpassive add default war on_death "summon_template('goblin', 1, 9)"
+!template rename goblin gob formulas=yes
+?? match `two` `ogre` passive `war`
+!match use two
+!action ogre call
+!assert "entity[ogre].focus == 1 and not var_has('ogre', 'mana')"
+!ent add rat Rat 3 8 8 2
+!ent remove rat
+!eval "say('a', 'rat', about=None)"
+?? a rat
+!ent kill ogre
+!assert "exists('gob')"
+!match journal export two1698.json
+!store load blank1698
+!template remove gob
+!match replay two1698.json
+?? The state matched the recording after every command.
+!assert "exists('gob') and has_corpse('ogre')"
+
+Expected: both rewrites are run from match One's channel and change match Two and the default system. Two's journal holds its own state after each, so a replay of it on an empty server ends where Two did, every entry matching. A unit removed by an earlier command is a plain word again in the next one, in the replay too.
