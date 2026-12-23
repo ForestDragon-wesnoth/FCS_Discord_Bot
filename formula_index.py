@@ -2542,8 +2542,13 @@ def _arity_problem(fname: str, nargs: int, keywords: Tuple[str, ...],
         missing = [p for p in spec.positional[:spec.required]
                    if p not in given]
         if missing:
+            # A built-in's own names (`eid_t`) as its call form shows them.
+            form = _formula._call_form(fname)
+            if form:
+                missing = [_formula._PARAM_SHOWN.sub("", p) for p in missing]
             return (f"`{fname}` is missing "
-                    + ", ".join(f"`{p}`" for p in missing))
+                    + ", ".join(f"`{p}`" for p in missing)
+                    + (f" (`{form}`)" if form else ""))
     return None
 
 

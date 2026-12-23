@@ -15075,7 +15075,9 @@ def _size_rule_problems(mgr: MatchManager, name: str) -> List[str]:
             if isinstance(v, (int, float)) and v < 0:
                 out.append(f"{who}{k} is {v}, a negative size, and "
                            f"size_allow_negative is off.")
-    return out
+    own = {p for p in out if not p.startswith("(in `")}
+    return [p for p in out if p in own
+            or p.split("which inherits it) ", 1)[-1] not in own]
 
 
 def _size_rule_effective(mgr: MatchManager, name: str) -> Dict[str, Any]:
@@ -23519,8 +23521,9 @@ def _parse_shape_mask(raw: str) -> List[str]:
     """The rows of a `!map shape` / `!map new ... shape=` mask: one
     character per cell, a space for a void, any other character a cell.
     Rows are lines (a ``` fence and its language word dropped, leading and
-    trailing blank lines too), or, on a single line, separated by `/`."""
-    text = raw.replace("\r", "")
+    trailing blank lines too; a typed `\\n` ends one, as in a formula), or,
+    on a single line, separated by `/`."""
+    text = raw.replace("\r", "").replace("\\n", "\n")
     st = text.strip()
     if st.startswith("```"):
         body = text[text.index("```") + 3:]
@@ -45004,15 +45007,47 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
         # A rule rewritten (a formula rule, a default passive or var, a
         # line kind) reaches the live matches.
         mgr.refresh_match_rules(system.name)
-    if rename_defaults and plan.defaults:
+
+    def func_default(sy: Any, fname: str, p: str) -> None:
+        lib = mgr.system_library(sy, "formula_functions")
+        if isinstance(lib.get(fname), dict):
+            lib[fname].setdefault("defaults", {})[p] = new
+            mgr.system_library_write(sy, "formula_functions", lib)
+    heirs: List[Any] = []
+    if system is not None and kind in _FI_LIBRARIES:
+        # The systems inheriting the entry: what they add names it too
+        # (what they inherit is rewritten above). One still holding an
+        # entry `old` of its own keeps its formulas (follow_library_rename).
+        for sn in mgr.system_descendants(system.name):
+            x = mgr.systems.get(sn)
+            if x is None or old in mgr.system_library(
+                    x, _FI_LIBRARIES[kind]):
+                continue
+            heirs.append(x)
+    if system is not None and rename_defaults:
         for fname, p in plan.defaults:
-            if system is not None:
-                lib = mgr.system_library(system, "formula_functions")
-                if isinstance(lib.get(fname), dict):
-                    lib[fname].setdefault("defaults", {})[p] = new
-                    mgr.system_library_write(system, "formula_functions",
-                                             lib)
-            elif fname in m.formula_functions:
+            func_default(system, fname, p)
+    for x in heirs:
+        sub = formula_index.plan_rename(
+            _fi_prefixed(f"system `{x.name}` ",
+                         formula_index.system_slots(mgr, x)),
+            kind, old, new, _fi_funcs(None, mgr.system_library(
+                x, "formula_functions")), whole_word=kind != "selector")
+        log += formula_index.apply_plan(sub)
+        if sub.rewrites:
+            mgr.refresh_match_rules(x.name)
+        if rename_defaults:
+            for fname, p in sub.defaults:
+                func_default(x, fname, p)
+        told = {(h.where, h.line) for h in plan.left}
+        plan.rewrites.extend(sub.rewrites)
+        plan.left.extend(h for h in sub.left if (re.sub(
+            r"^system `[^`]*` ", "", h.where), h.line) not in told)
+        plan.defaults.extend(d for d in sub.defaults
+                             if d not in plan.defaults)
+    if system is None and rename_defaults and plan.defaults:
+        for fname, p in plan.defaults:
+            if fname in m.formula_functions:
                 m.formula_functions[fname].defaults[p] = new
     plan.left.extend(h for h in tpl_left if h.certain)
     data: List[str] = []
@@ -45022,8 +45057,9 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
     tail = ""
     if system is not None:
         users = []
+        on = {system.name} | {x.name for x in heirs}
         for mid, mm in sorted(mgr.matches.items()):
-            if mm.system_name != system.name:
+            if mm.system_name not in on:
                 continue
             hits, _u = _fi_uses(ctx, mgr, mm, kind, old)
             if any(h.certain for h in hits):
@@ -45271,14 +45307,41 @@ def _library_data_naming(ctx: ReplyContext, mgr: MatchManager, kind: str,
     return out
 
 
+# The system library holding the entries of an index kind.
+_FI_LIBRARIES = {"function": "formula_functions",
+                 "status": "status_definitions",
+                 "zone_def": "zone_definitions",
+                 "tile_template": "tile_templates", "macro": "macros",
+                 "table": "tables", "selector": "selectors"}
+
+
+def _fi_heirs(mgr: MatchManager, s: Any, kind: str, name: str) -> List[Any]:
+    """The systems inheriting entry `name` of `s`'s library for `kind`,
+    nearest first: those between which and `s` nobody holds an entry of
+    that name of its own, or hides it."""
+    lib = _FI_LIBRARIES.get(kind)
+    out = []
+    for sn in mgr.system_descendants(s.name) if lib else ():
+        x = mgr.systems.get(sn)
+        if x is None:
+            continue
+        chain = mgr.system_chain(x)
+        below = chain[chain.index(s) + 1:] if s in chain else [x]
+        if not any(name in (getattr(y, lib, None) or {})
+                   or name in (y.removed.get(lib) or ()) for y in below):
+            out.append(x)
+    return out
+
+
 def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
              kind: str, name: str, own: str = "",
              system: Any = None, server_wide: bool = False,
              system_matches: bool = True):
     """(hits, unfollowed) of stored formulas naming `name` as a `kind`
     (§7 of the formula index design): in match `m` (and its copies of
-    the libraries); with `system`, in that system's rules and libraries
-    and in every match on it; with `server_wide`, everywhere on the
+    the libraries); with `system`, in that system's rules and libraries,
+    in what the systems inheriting the entry add to them, and in every
+    match on any of these; with `server_wide`, everywhere on the
     server (every match, system, template and prefab). Hits inside the
     thing's own definition (labels, past a `match` / `system` prefix,
     starting with `own`) are left out: they go with it."""
@@ -45286,6 +45349,7 @@ def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
     funcs: Dict[str, Tuple[Tuple[str, ...], Dict[str, Any]]] = {}
     matches: List[Match] = []
     systems: List[Any] = []
+    heirs: List[Any] = []
     if server_wide:
         matches = [mm for _mid, mm in sorted(mgr.matches.items())]
         systems = [sy for _sn, sy in sorted(mgr.systems.items())]
@@ -45294,10 +45358,11 @@ def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
             matches.append(m)
         if system is not None:
             systems.append(system)
+            heirs = _fi_heirs(mgr, system, kind, name)
             if system_matches:
+                on = {system.name} | {x.name for x in heirs}
                 matches += [mm for _mid, mm in sorted(mgr.matches.items())
-                            if mm.system_name == system.name
-                            and mm is not m]
+                            if mm.system_name in on and mm is not m]
     many = len(matches) + len(systems) > 1
     for mm in matches:
         prefix = f"match `{mm.id}` " if many else ""
@@ -45309,6 +45374,17 @@ def _fi_uses(ctx: ReplyContext, mgr: MatchManager, m: Optional[Match],
         slots += _fi_prefixed(prefix, formula_index.system_slots(mgr, sy))
         for fname, (ps, dv) in _fi_funcs(None, mgr.system_library(
                 sy, "formula_functions")).items():
+            funcs.setdefault(fname, (ps, dv))
+    told = {(sl.where, str(sl.text)) for sl in slots} if heirs else set()
+    for x in heirs:
+        # What a child adds to its parent's formulas (it reads the
+        # parent's own through the chain).
+        mine_ = [sl for sl in formula_index.system_slots(mgr, x)
+                 if (sl.where, str(sl.text)) not in told]
+        told |= {(sl.where, str(sl.text)) for sl in mine_}
+        slots += _fi_prefixed(f"system `{x.name}` ", mine_)
+        for fname, (ps, dv) in _fi_funcs(None, mgr.system_library(
+                x, "formula_functions")).items():
             funcs.setdefault(fname, (ps, dv))
     if server_wide:
         for tname, tpl in sorted(mgr.templates.items()):
@@ -45342,8 +45418,9 @@ def _fi_system_delete(ctx: ReplyContext, mgr: MatchManager, s: Any,
     if _confirm_word(args, 4, usage):
         return None
     users = []
+    on = {s.name} | {x.name for x in _fi_heirs(mgr, s, kind, name)}
     for mid, mm in sorted(mgr.matches.items()):
-        if mm.system_name != s.name:
+        if mm.system_name not in on:
             continue
         hits, _unf = _fi_uses(ctx, mgr, mm, kind, name, own)
         if any(h.certain for h in hits):

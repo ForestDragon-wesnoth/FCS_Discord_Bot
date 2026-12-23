@@ -65040,6 +65040,10 @@ SCENARIO 1624 — Formulas that can't run are named where they are stored
 !func def two x "y = x\nreturn 'a\nb' + str(y)"
 !eval "two(3)"
 ?? 'a\nb3'
+!ent set_var b watchers.low.condition "entity[self].hp < 5"
+!ent set_var b watchers.low.effect "x = entity[self].hp\nsay('low: {0}', x)"
+!ent hp b 3
+?? low: 3
 !eval "[x for x in [1]]"
 ?? 💡 Build it with `map_with(items, lambda x: ...)`
 !eval "roll(1d6)"
@@ -65052,6 +65056,63 @@ An action body with a mistake (`x is None`, a `while`) was stored without a
 word and failed at its first use; it is named when it is written, imported or
 given (data_warnings), with what to write in its place. A line break inside a
 text of a formula (`'one\ntwo'`, a body handed to schedule()) was refused as
-an unterminated string; it stays part of the text. say() takes a value where
+an unterminated string; it stays part of the text. A held watcher's effect
+over two lines, typed in chat, failed when it fired: every formula read out
+of data takes its line breaks as typed now. say() takes a value where
 its text goes.
 HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+
+
+SCENARIO 1625 — A parent system's rename or delete reaches what its children add
+--------------------------------------------------------------------------------
+
+!system func def default shout u "say(u)"
+!system status def default burn
+!system table def default loot "a, b"
+!system new kid parent=default
+!system new grandkid parent=kid
+!system new own parent=default
+!system func def kid yell u "shout(u)\nshout(u)"
+!system defpassive add grandkid p on_turn_start "shout(self)"
+!system status def kid wet
+!system status tick kid wet "x = 1\nstatus_apply(self, 'burn')"
+!system func def own shout u "say('own', u)"
+!system func def own roar u "shout(u)"
+!match new g1 G1 8 8 system=grandkid
+!match use g1
+!ent add a Ann 5 1 1 5
+!system func remove default shout
+?? system `kid` function `yell` line 1: `shout(u)`
+?? system `grandkid` default passive `p` line 1: `shout(self)`
+?? Match(es) `g1` use their own copy of it
+?! `own`
+!system status remove default burn
+?? system `kid` status `wet` tick line 2
+!system func rename default shout bark
+?? - system `kid` function `yell` line 2: `bark(u)`
+?? - system `grandkid` default passive `p` line 1: `bark(self)`
+!system status rename default burn fire
+?? system `kid` status `wet` tick line 2: `status_apply(self, 'fire')`
+!system func list own
+?? `roar(u)` → bark(u)
+!system func list grandkid
+?? bark(u)
+!system lint grandkid
+!match sync funcs
+!turn next
+?! CRASHED
+!system undo
+!system func list kid
+?? bark(u)
+!system undo
+!system func list kid
+?? shout(u)
+
+Expected:
+Deleting or renaming an entry of a parent system read only the parent's own
+formulas: a child whose function, default passive or status tick used the
+inherited entry was left calling something that no longer exists, without a
+word. A child holding an entry of its own under that name (`own`) isn't
+using the parent's, so a delete doesn't name it; a rename takes its override
+along (#555), its formulas with it.
+HARNESS-ALLOWS-ERRORS

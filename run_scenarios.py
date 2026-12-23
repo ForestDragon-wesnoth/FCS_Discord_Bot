@@ -17,11 +17,11 @@ command catches the failures that matter most:
         written with literal `\n` that nothing un-escaped).
 
 Multi-line formulas: scenarios write newlines inside a command as the
-two-character escape `\n` (and tabs as `\t`) so the whole command stays
-on one physical line — the SCENARIO parser is line-oriented. The real
-bot receives actual newlines (Discord message content / CLI stdin), so
-this runner converts `\n`/`\t` back to real characters BEFORE shlex,
-exactly reproducing what the command layer would see.
+two-character escape `\n` (and tabs as `\t`), as a GM types a command on
+one line in chat. The commands get them AS TYPED: whatever stores or runs
+a formula must read them (formula.normalize_body_source). With
+FCS_REAL_LINES=1 they arrive as real line breaks, as in a message typed
+over several lines; run it that way too after touching how bodies are read.
 
 Reply expectations: a line `?? <text>` right after a command checks that
 the command's reply CONTAINS <text>; `?! <text>` checks that it does NOT.
@@ -191,11 +191,17 @@ class _Ctx:
 
 
 def _interpret_escapes(raw: str) -> str:
-    """Convert the documentation escapes `\\n` and `\\t` into the real
-    characters the command layer would receive. Done on the raw line
-    before shlex so a quoted multi-line formula keeps its newlines
-    (shlex preserves real newlines inside quotes)."""
+    """The escapes `\\n` and `\\t` as real characters: a `?file` line's text,
+    and every command under FCS_REAL_LINES=1 (done before shlex, which
+    keeps real newlines inside quotes)."""
     return raw.replace("\\n", "\n").replace("\\t", "\t")
+
+
+def chat_text(raw: str) -> str:
+    """A scenario line as the command layer receives it: as typed, or
+    with real line breaks under FCS_REAL_LINES=1."""
+    return _interpret_escapes(raw) if os.environ.get("FCS_REAL_LINES") \
+        else raw
 
 
 def parse_scenarios(path: str) -> List[Tuple[int, str, List[str], "frozenset[str]"]]:
@@ -552,7 +558,7 @@ async def _run_cmds(cmds: List[str], workspaces) -> List[Tuple[str, List[str]]]:
             previous = out
             continue
         ctx.out = []
-        body = _interpret_escapes(line.lstrip("!"))
+        body = chat_text(line.lstrip("!"))
         try:
             parts = split_command_line(body)
         except ValueError as e:

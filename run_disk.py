@@ -377,7 +377,7 @@ class Play:
         ctx.out = []
         try:
             parts = vtt_commands.split_command_line(
-                run_scenarios._interpret_escapes(line.lstrip("!")))
+                run_scenarios.chat_text(line.lstrip("!")))
         except ValueError:
             return []
         if parts:

@@ -16855,7 +16855,7 @@ class FormulaEngine:
         known_funcs = self._known_funcs()
         known_params = frozenset(fdef.params)
         try:
-            full = ast.parse(fdef.body, mode="exec")
+            full = ast.parse(normalize_body_source(fdef.body), mode="exec")
         except SyntaxError as e:
             raise FormulaError(
                 f"function '{fdef.name}' body syntax error: {e.msg}"
@@ -16930,6 +16930,9 @@ class FormulaEngine:
     def _prepare_impl(src: str, mode: str, known_funcs: "frozenset[str]",
                       known_params: "frozenset[str]", action_mode: bool,
                       attr_roots: "frozenset[str]") -> ast.AST:
+        # A formula read out of a unit's or a definition's data holds the
+        # line breaks as they were typed in chat (two characters).
+        src = normalize_body_source(src)
         try:
             tree = ast.parse(src, mode=mode)
         except SyntaxError as e:
@@ -17078,6 +17081,7 @@ class FormulaEngine:
         if ctx.match is None:
             ctx.match = self._match  # enable `parent`-token resolution
         self._reset_affected()
+        src = normalize_body_source(src)
         try:
             full = ast.parse(src, mode="exec")
         except SyntaxError as e:
