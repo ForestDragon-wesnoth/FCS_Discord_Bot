@@ -65651,6 +65651,22 @@ A `;` inside one cuts no batch, and a rename reads what is stored:
 !ent hp hero 4
 ?? hurt
 
+A `!run` file's block holds blank, `#` and `!` lines too:
+?file write saves/code.txt !macro set n ```\n# to 9\n\n!ent hp hero 9\n```\n!passive add hero up on_turn_end ```py\nif True:\n\n    say('up "now"')\n``` priority=2
+!run code.txt
+!macro run n
+!assert "entity[hero].hp == 9"
+!passive info hero up
+?? Priority: 2
+!turn next
+?? up "now"
+
+A selector's formula:
+!find where:`entity[self].hp > 3 and entity[self].name == 'Hero'` count
+?? **1** match
+!selector def hale where:`entity[self].hp > 3`
+!assert "select('hale') == ['hero']"
+
 A text keeps its backticks:
 !say `hero` waits
 ?? `hero` waits

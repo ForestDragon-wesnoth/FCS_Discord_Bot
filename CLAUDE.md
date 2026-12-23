@@ -307,6 +307,24 @@ install). Between the scenario's commands it types disk-heavy ones
 seeds: a rare one takes several runs. A new command that writes a file goes
 into its `_storage_command` pool.
 
+**Any command at all** has a third: after a change to a command's handler or
+usage string, to a rollback, an undo path or a hook's fire site, run
+
+```bash
+python run_commands.py
+```
+
+It types random commands made from the usage strings (72 boards of 120
+commands, about a minute; nothing to install): names that exist, nonsense,
+broken formulas, huge numbers, on a crowded board under some random rules,
+with FCS_SPATIAL_CHECK=1. After each command: no crash, a ❌ left every
+match, system, template and prefab as it was, the state survives JSON,
+`!undo command 1` gives back the state before, 8 seconds at most. A finding
+comes back with `run_commands.py <board> --seed <seed>`; `--only zone` types
+one root's commands, `-v` prints every reply. Try a few seeds. It reaches a
+new command by itself through its usage string; a new part of the board goes
+into its `BOARD`.
+
 ### Don't trust your own scenario expected-text
 
 You'll write Expected prose from your mental model and sometimes be wrong (the
@@ -608,7 +626,8 @@ back, load the schema with `ToolSearch` before calling
   `cli.py` (REPL), `gui.py` (tkinter canvas over the scene model),
     `run_scenarios.py` (the harness), `run_discord.py` (the scenarios through
   the Discord adapter on a fake server, §2), `run_disk.py` (the scenarios on
-  a failing disk, §2). All of them are live code that features touch.
+  a failing disk, §2), `run_commands.py` (random commands from the usage
+  strings, §2). All of them are live code that features touch.
 - **Surface capabilities are optional ctx attributes**, read with
   `getattr`, so the engine stays surface-agnostic and the harness exercises
   the fallback: `supports_color`, `viewport_capable`, `message_limit`,
@@ -1178,7 +1197,8 @@ tile_x, corpse_id, vehicle, slot, skip_status, event_name, ...),
 `this` / `current` are the unit whose turn it is, `self` the unit the
 formula is about, never falling back to the turn unit: unbound in a
 tile's or zone's time hook, a targetless event's handlers and a plain
-`!eval`, and `parent` is `self`'s body only, 1422),
+`!eval`, and `parent` is `self`'s body only, 1422; bare or in `entity[...]`,
+None for a unit that is no part, 1637),
 `known_funcs` (the match's `!func`s), `known_params` (loop variables, and
 the locals of every program).
 
@@ -1230,7 +1250,10 @@ plus 1/100 of those it copies, so collecting n items one at a time costs
 about n + n²/200, 872) against 10 x
 `formula_size_limit`, so a `$()` list of `range()` calls or `map_with` over
 ranges stops early; geometry builders charge `formula_cell_limit`, sight
-lines `_check_line_budget`; `!func` recursion has its own limit. One bot
+lines `_check_line_budget`; `!func` recursion has its own limit, and each
+`!func` call counts as a step of `formula_loop_limit` (user call: a function
+calling itself twice ran 2^depth times), as one action starts at most
+`action_chain_limit` (500) others (§7.6; 1636). One bot
 process serves every server, so a formula's cost must follow the map, never
 its arguments.
 
@@ -1249,7 +1272,10 @@ when target is a list; the builtins `cmd`, `fail`, `choose`, `choose_number`.
 string literal (`say('a\nb')`, a program handed to schedule(): the escape
 stays; `body_text_map`). The commands call it, and so does the engine wherever
 a formula compiles, so a body stored in a unit's data without it runs too
-(1624-1625).
+(1624-1625). It also drops the backticks around a formula written as code
+(all of it inside `` `...` `` or a ``` block, `formula.code_range`; `code=False`
+for a text that is no formula), which `body_text_map` maps for the formula
+index (1639).
 
 **Runtime guards** (all restored in `finally`): `_var_event_depth` (var-hook
 recursion), `_event_depth` / `_event_stack` (the event bus), `_action_depth`
@@ -1537,6 +1563,8 @@ descriptions (pass numbers point at `docs/audit_history.md`):
   and explored fog on 500x500, and far-off coordinates (10⁹) in every
   placement search.
 - **Disk faults** (61): kept in the repo as `run_disk.py` (§2).
+- **Commands from the usage strings** (63, 66): kept in the repo as
+  `run_commands.py` (§2).
 - **Journal in step** (61): after every command of every scenario, each
   match's state hash equals the one its journal recorded last
   (`Journal.last_state_hash`); a command that changes the match after its
@@ -1884,7 +1912,14 @@ hardcodes**.
   one all-or-nothing undo step (684); the unit's death check runs once,
   after every var is written (`_death_check_deferred_ids`), and a rollback
   drops the lines its writes surfaced. `!ent set_var` coerces only lowercase
-  `true` / `false` to bools and keeps `inf` / `nan` as text.
+  `true` / `false` to bools and keeps `inf` / `nan` as text. A value that is
+  a whole JSON object or list is stored as data (user call, 1638), here and
+  wherever a command stores a typed value (`_parse_scalar(token, field)`:
+  spawn vars, team / match / map / zone / tile / status data, default vars,
+  template edits), with or without quotes around the JSON (`_json_span` keeps
+  an unquoted one as one word); a formula field (`FIELD_MODES`) keeps its
+  text, and a word that looks like a JSON object and isn't one is stored as
+  text with a ⚠️ naming why.
   `!ent get <id> <path>` (a player read) prints one var or subtree (a dict
   as JSON) through the channel's view and the reader (§7.22): a private
   var reads as missing, and for a non-host `__` keys read as missing and
@@ -2217,7 +2252,8 @@ hardcodes**.
   `pull_entity` push / pull (their inner walk passes `move_kind=`),
   `swap_entities` swap, `move_to_map` map, `_zone_step_once` zone, a
   rider ejected by its vehicle's fate or carried into a zone by its
-  moving vehicle (`carry_riders`, §7.10) carried, a landing unit `arrive`
+  moving vehicle (`carry_riders`, §7.10) carried, a unit boarding `mount`
+  and getting off `dismount` (§7.10), a landing unit `arrive`
   (#557); a redirected driver keeps
   the kind), is bound as `move_kind` in on_entity_moved / on_entity_step,
   the tile and zone hooks and the unit-side hooks. `fire_tile_hook` /
@@ -3011,6 +3047,8 @@ hardcodes**.
   `status_apply` / `status_force` / `status_get` / `status_set` /
   `status_has` / `status_tags` / `status_has_tag` / `statuses_with_tag` /
   `status_resist_of` / `is_status_immune` / counters / dispel / transfer.
+  `status_apply` / `status_force` return whether the status landed (user
+  call, 1635; `apply_status(refused=)` collects why not).
 - **Tags and tokens:** a definition's `tags`; a token is a bare name or
   `tag:<x>` (so a status name can't start with `tag:` or hold a comma,
   `check_status_name`) (`_status_token_matches`), used by `removes` / `blocked_by`
@@ -3416,7 +3454,10 @@ hardcodes**.
   (tagged with the unit's cell at the start), no say_format line, and
   on_action_used fires only while the unit is still in the match; a
   fail() still rolls everything back.
-  `action_recursion_limit`. `cmd('...')` dispatches commands on
+  `action_recursion_limit` bounds how deep actions nest, `action_chain_limit`
+  how many one top-level action starts in all (`action.ACTION_RUNS`; past it
+  the whole action is refused and rolled back, 1636). `cmd('...')` dispatches
+  commands on
   `action_cmd_allowlist` (default `ent`) through `_BufferCtx`, which carries
   the channel and identity of the command that ran the action
   (`_BufferCtx.for_ctx`), so target-host checks (`!ent transfer` / `copy`)
@@ -3561,6 +3602,17 @@ hardcodes**.
   vehicle on any rider's turn (a vehicle outside the turn order acts on
   its riders'). No host bypass (user call). `!action info` names the
   setting and its source.
+- **Destroyed parts** (user design, 1637): an action of a body part that
+  lies destroyed (`__part_destroyed`), or a rider's from a seat on one, is
+  refused, typed or by use_action (reason `destroyed`,
+  `action_destroyed_part_message_format`, `action.destroyed_actor`), unless
+  the rule `destroyed_parts_act` (off) or the part's
+  `__acts_when_destroyed` says otherwise. An action whose part a reaction
+  destroyed before it resolved is cancelled (`_body_phase`; `ex["part_down"]`
+  marks one that began destroyed). What the destruction's own hooks start
+  may still act (`logic.PARTS_DYING`: on_death, on_part_destroyed). Lists
+  mark such actions, `usable_actions` leaves them out; reactions need a
+  living unit anyway.
 - **List notes and refusals** (W23, the Solis / FCS1 request, 1311-1313):
   the rule `action_list_note` (an expression; empty = none) or an
   action's `list_note` (replacing it; "" = no note) gives a note at the
@@ -3749,6 +3801,22 @@ hardcodes**.
   CLI's `...` prompt continues one the same way; Y10, 1221); an unclosed
   quote or block refuses the file before anything runs. Both nest
   within `macro_recursion_limit`.
+- **Code marks** (user call, 1639): on every surface a ``` block outside
+  quotes is one argument, its text as typed (quotes, line breaks; the
+  language word, blank lines around it and common indentation dropped), and
+  an inline `` `code` `` word keeps its inner text and its backticks (a text
+  may want them; a formula drops them, §4 "Body sources")
+  (`_split_words` / `_code_span`; `_split_semicolons` cuts nothing inside
+  one). A line that leaves a block open goes on up to the closing ```, blank,
+  `#` and `!` lines included, on Discord, in the GUI and `!run` files when
+  the block closes later (`in_fence`), in the CLI until it does.
+- **Typed cells** (user call, 1640): `(3,4)`, `(3, 4)`, `[3, 4]` and `3,4`
+  are two words wherever the command's usage takes `<x> <y>` (a shape
+  too): `_typed_cells`, before `_slot_keywords`, reads the usage forms
+  (`_CellReading`) and splits the fewest cells that make a form fit, so a
+  name or a value of that shape stays one word. A new coordinate slot is
+  written `<x> <y>` / `<x1> <y1>` / `<dx> <dy>` in the usage string to get
+  this. Action targets do the same (`action._spread_cells`), and `origin=`.
 - **Positions of refused lines** (#588, 1505): a container running more
   than one line passes each line a `_PosCtx`, which puts the line's place
   before a refusal's first line (`Refusal.at`, `where` outermost first):
@@ -4644,6 +4712,11 @@ hardcodes**.
   cell_entity_distance, `entity_occupies` tests its cells, `body_center`
   (the region cell nearest its box's centre) behind entity_center /
   aoe_origin; it never is a cell's occupant (its parent is) (934).
+  A GLUED part has no cells of its own: every read of where it stands uses
+  the body it sits on (user call, 1632; `Match.body_cells` =
+  `entity_cells(unglued_body(e))`: zones, areas, sight, centre, footprint_*,
+  occupies, corners); only the engine's own occupancy and hook code reads
+  its anchor.
 - Movement hooks fire per covered cell (a 2×2 crossing a fire band burns once
   per fire cell). A large corpse keeps one id; its cells derive from its
   stored footprint vars. Prims: `footprint_width/height`, `footprint_cells`,
@@ -4709,7 +4782,9 @@ hardcodes**.
   `damage_spread(target, total[, mode, fragments, origin, radius])` divides
   a total across parts (`aoe_default_mode`: weighted by `aoe_weight` /
   hit_weights, uniform, fragment × `aoe_fragment_count`, main_only;
-  largest-remainder) and skips parts a cascade removed. Property searches
+  largest-remainder) and skips parts a cascade removed; a blast (`origin`,
+  `radius`) that reaches neither the body nor a part deals 0 (user call,
+  1636). Property searches
   (`entities_with_status` / `_var`) include parts; spatial ones skip glued
   parts. `hit_location(target,
   x, y[, aim, aim_weight, aim_bonus, mode])`: TWO modes, weighted
@@ -4792,7 +4867,16 @@ hardcodes**.
   moves it or removes the vehicle leaves no link: the reply tells the end
   state, `mount()` / `switch_slot()` answer whether it sits there, and
   `slot_capacity` / `slot_free` refuse a slot the vehicle lacks
-  (1593-1594). A rider kept on a wreck (`keep`) is freed when the corpse
+  (1593-1594). **Boarding leaves the ground, getting off enters it** (user
+  call, 1633): `mount_entity` first fires the exit hooks of the rider's
+  cells (tile on_exit per cell, zone exits; `_leave_the_ground`), reads the
+  seat again, then the seat's zone hooks and on_mounted (`_took_seat`);
+  `_land_from_seat` (dismount, ejections) fires zone exit, tile enter /
+  stop, zone enter / stop, then on_entity_moved, each only while the unit
+  stays there; move_kind `mount` / `dismount`, `carried` for an ejection by
+  the vehicle's fate. A write that takes a slot away (`_seats_gone`, after
+  the var hooks of a write or delete under `slots`) puts its riders down
+  beside the vehicle with a line (user call, 1634). A rider kept on a wreck (`keep`) is freed when the corpse
   goes for good (`corpses_gone`, `_off_the_wreck`: the link latched onto a
   later unit under the id) and is back on its seat's cells when it is
   revived (1596);
@@ -7904,6 +7988,11 @@ rejected already. Update this section in the PR that resolves an item.
 
 ### Undecided (ask before changing)
 
+- **Riders kept on a wreck** (`mount_on_vehicle_death keep`; user: not sure
+  in either direction, discuss later, maybe a gamerule): such a rider can
+  walk away while its link to the wreck stays. Options: a) it stays seated
+  until it dismounts, and dragging the wreck takes it along; b) it is free,
+  and moving off ends the link.
 - **Partial references in status instances and passives** (user: discuss
   after partial templates shipped): today only var subtrees reference
   partials; statuses and passives stay template-owned.

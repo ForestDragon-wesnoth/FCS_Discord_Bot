@@ -75,7 +75,7 @@ capabilities `!server perms` and per-role `!host access ... role=`).
   - For phones, where Discord wraps an ASCII map, and for play-by-post (#198).
   - `!find near:<eid>:<r>` already lists the units, without directions, so this is a presentation shortcut and low priority.
 - **#214 CI and kept audit harnesses.**
-  - A GitHub Actions workflow running `python run_scenarios.py`, `python run_discord.py` (the Discord adapter on a fake server, kept since audit pass 60), `python run_disk.py` (the data folder on a failing disk, kept since pass 61) and pyflakes on every push and PR. The repo has no `.github/` folder, so the checks run only when a session runs them.
+  - A GitHub Actions workflow running `python run_scenarios.py`, `python run_discord.py` (the Discord adapter on a fake server, kept since audit pass 60), `python run_disk.py` (the data folder on a failing disk, kept since pass 61), `python run_commands.py` (random commands made from the usage strings, kept since pass 66) and pyflakes on every push and PR. The repo has no `.github/` folder, so the checks run only when a session runs them.
   - The audit harnesses kept in the repo (`tools/audit/`: stateful chaos, POV leak and existence-oracle detectors, replay differential, renderer parity, suite-as-detector), with a short seeded chaos run in CI. CLAUDE.md §5 has each session rebuild them from descriptions; working copies live in this fork's `audit/doc2/harness/` and drift from main between passes.
   - The combat prototypes in `audit/combat/` can run in CI as well, as a check that real systems keep working.
 - **#219 Directional patterns.**

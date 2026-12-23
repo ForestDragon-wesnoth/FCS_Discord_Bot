@@ -769,6 +769,13 @@ class CommandRegistry:
                 if len(first) > 90:
                     first = first[:89].rstrip() + "…"
                 lines.append(f"`!{root}`" + (f" — {first}" if first else ""))
+            lines += [
+                "",
+                "**Typing:** quote what holds spaces (`\"burning aura\"`), or "
+                "put a formula or a longer text in a code block "
+                "(three backticks around it): it is one argument, its quotes and line breaks "
+                "as typed. A list or an object is JSON "
+                "(`{\"capacity\": 2}`). A cell is `3 4`, `(3,4)` or `3,4`."]
             return ("Help", "\n".join(lines))
         root = path[0]
         if root not in self._handlers:
@@ -6190,7 +6197,8 @@ def _json_value(token: str, field: str) -> Any:
     def no_const(word: str) -> Any:
         raise ValueError(f"{word} isn't a JSON value")
     try:
-        value = json.loads(text, parse_constant=no_const)
+        # (strict=False: a real line break inside a JSON text is one.)
+        value = json.loads(text, parse_constant=no_const, strict=False)
         return value if isinstance(value, (dict, list)) else None
     except RecursionError:
         raise VTTError(f"That JSON nests too deep; a stored value holds at "
@@ -9541,7 +9549,7 @@ def _code_span(text: str, i: int) -> Optional[Tuple[int, str]]:
             lines.pop()
         inner = textwrap.dedent("\n".join(lines)).rstrip()
         return end + 3, re.sub(r"(?:\\n)+\Z", "", inner)
-    if i and not (text[i - 1].isspace() or text[i - 1] == "="):
+    if i and not (text[i - 1].isspace() or text[i - 1] in "=:"):
         return None
     tick = "``" if text.startswith("``", i) else "`"
     end = text.find(tick, i + len(tick))
@@ -9583,7 +9591,7 @@ def _json_span(text: str, i: int) -> Optional[int]:
     if j > n or (j < n and not text[j].isspace()):
         return None
     try:
-        json.loads(text[i:j])
+        json.loads(text[i:j], strict=False)
     except (ValueError, RecursionError):
         return None
     return j
@@ -21463,7 +21471,9 @@ registry.annotate_sub(
     desc=(
         "Set a value in the entity's vars. <key> supports dotted paths (e.g. "
         "'!ent set_var adventurer inventory.sword.damage 10' creates "
-        "inventory/sword sub-dicts as needed); value auto-coerces int/float/string. "
+        "inventory/sword sub-dicts as needed); value auto-coerces int/float/string, "
+        "and a JSON object or list is stored as data (`!ent set_var horse "
+        "slots {\"back\": {\"capacity\": 2}}`). "
         "Fires `on_var_created` for any newly-created path levels and "
         "`on_var_changed` if the value differs from before. The catch-all "
         "`on_var_written` also fires alongside each. "
@@ -25667,6 +25677,8 @@ def _parse_find_predicate(token: str) -> Tuple[str, str, Optional[str]]:
         # candidate; checked here so a bad one is refused before anything
         # is read.
         src = token[len("where:"):]
+        start, end = formula_code_range(src)    # written as `code`
+        src = src[start:end]
         if not src.strip():
             raise VTTError("`where:` needs a formula: "
                            "`where:\"entity[self].hp < entity[self].max_hp\"`.")

@@ -3371,3 +3371,27 @@ and 230 hp values named in replies against the board; main's 1545 scenarios on
 main's build and this one, state and reply after each command (every
 difference a fix); the data folders main's build saved, loaded and replayed
 here.
+
+## Pass 66 (the answers to thirteen questions, random commands kept in the repo)
+
+The questions passes 63-65 had saved up, answered by the user in one go and
+built: 12 of 13; riders kept on a wreck stay open (CLAUDE.md §8).
+
+  - **Glued parts** (1632): every read of where one stands uses its body.
+  - **Boarding and getting off** (1633) fire the ground's hooks, move_kind
+    `mount` / `dismount`.
+  - **A deleted seat** (1634) puts its rider down beside the vehicle.
+  - **`status_apply()`** (1635) returns whether the status landed.
+  - **Limits** (1636): a `!func` call counts toward formula_loop_limit; one
+    action starts at most action_chain_limit others; a blast that reaches no
+    part of its target deals 0.
+  - **Destroyed parts** (1637) don't act (destroyed_parts_act).
+  - **Typing** (1638-1640): JSON values, code blocks and cells as the bot
+    prints them.
+
+The generator of random commands from the usage strings is kept as
+`run_commands.py` (user call). Its first runs found two refusals that had
+changed something (1641): `!zone place ... owner=<nobody>` left the zone
+behind, and a refused spawn had already forgotten the own-turn record, the
+zones and the `me` of the id's earlier holder. Writing the scenarios found a
+bare `parent` in a formula answering "name 'parent' is not defined" (1637).

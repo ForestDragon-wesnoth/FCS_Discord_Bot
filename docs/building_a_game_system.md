@@ -38,8 +38,13 @@ both buffs) each had an answer the text alone didn't settle (5b7e05c).
   `system defvar`); per-match switches are default match vars
   (`solis.stealth`, `solis.auto_end_turn`) read with a default, so a match
   made before the var existed plays like a new one (fb3dcd4).
-- `!ent set_var u path {}` stores the text "{}": write dicts and lists with
-  `var_set` in a formula.
+- `!ent set_var u path {"a": 1}` stores the object: a value that is a whole
+  JSON object or list is data (1638). A long body goes in a ``` block, its
+  quotes and line breaks as typed (1639).
+- A body part that lies destroyed can't act (`destroyed_parts_act`, off): an
+  ability a broken part should keep needs `__acts_when_destroyed` on it.
+  Effects of its destruction go in its on_death passive, whose actions still
+  run.
 
 ## Data shape
 
