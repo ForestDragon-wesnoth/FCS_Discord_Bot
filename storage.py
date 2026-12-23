@@ -1190,14 +1190,23 @@ class Storage:
         """A match the load changed (data an older build wrote, brought up
         to date; a file edited by hand) no longer has the state its journal
         last recorded: a `state` entry records the loaded one, so a replay
-        goes on from what the server holds."""
-        from journal import effective_seed, state_hash
+        goes on from what the server holds. So does a match whose systems
+        are others than its journal's (a wipe undone after its system was
+        edited, a systems.json put back by hand): a `systems` entry."""
+        from journal import (chain_systems, effective_seed, known_systems,
+                             state_hash)
         for m in mgr.matches.values():
             if m.journal is None or not m.journal.segments:
                 continue
             post = m.to_dict(include_history=False)
             h = state_hash(post, m)
-            if h == m.journal.last_state_hash():
+            now = chain_systems(mgr, m)
+            moved = bool(now) and now != known_systems(m.journal)
+            if moved:
+                m.journal.add({"kind": "systems", "at": _now_iso(),
+                               "by": "", "cmd": ["(loaded from disk)"],
+                               "system_name": m.system_name, "systems": now})
+            if h == m.journal.last_state_hash() and not moved:
                 continue
             m.journal.add_state({"kind": "state", "at": _now_iso(),
                                  "by": "", "cmd": ["(loaded from disk)"],

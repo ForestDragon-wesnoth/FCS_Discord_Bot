@@ -206,6 +206,16 @@ def chain_systems(mgr: Any, m: Any) -> Dict[str, Any]:
     return {x.name: x.to_dict() for x in mgr.system_chain(s)}
 
 
+def known_systems(j: "Journal") -> Dict[str, Any]:
+    """The system chain a journal last recorded."""
+    for seg in reversed(j.segments):
+        for e in reversed(seg["entries"]):
+            if e.get("kind") == "systems":
+                return e.get("systems") or {}
+        return seg["start"].get("systems") or {}
+    return {}
+
+
 def start_header(mgr: Any, m: Any, reason: str,
                  state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     import copy

@@ -34,14 +34,14 @@ from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY
                    folder_within)
 from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
 from logic import var_schema_path_problem, parse_var_schema, checked_var_schema, var_schema_text, schema_check, SchemaSet, schema_problem_text
-from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
+from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, DEFAULT_VAR_RULES, fill_default_vars, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
 import formula_index
 from formula_index import (_function_or_none, _status_level_formulas,
                            _system_formula_slots)
-from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
+from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, known_systems, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
 from logic import is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD
 
@@ -3104,7 +3104,7 @@ def _journal_systems(mgr: MatchManager, ctx: ReplyContext,
         if not (chain & changed) and pre_matches.get(mid) == m.system_name:
             continue
         now = chain_systems(mgr, m)
-        if now == _journal_known_systems(m.journal):
+        if now == known_systems(m.journal):
             continue                # it already holds these (a replay)
         handled = getattr(mgr, "_journal_handled", None)
         rng = getattr(mgr, "_journal_rng", None)
@@ -3132,16 +3132,6 @@ def _journal_systems(mgr: MatchManager, ctx: ReplyContext,
                                           m)})
         if handled is not None:
             handled.add(mid)
-
-
-def _journal_known_systems(j: Journal) -> Dict[str, Any]:
-    """The system chain a journal last recorded."""
-    for seg in reversed(j.segments):
-        for e in reversed(seg["entries"]):
-            if e.get("kind") == "systems":
-                return e.get("systems") or {}
-        return seg["start"].get("systems") or {}
-    return {}
 
 
 def _journal_before(mgr: MatchManager) -> None:
@@ -4099,7 +4089,7 @@ def _stray_check(registry: "CommandRegistry", name: str,
             return None, None    # an unknown subcommand: the handler says so
     reach = _usage_reach(tails, words, 0)
     if reach >= len(words):
-        return None, None
+        return _unknown_option(name, tails, words, args, from_root), None
     extra = words[reach:]
     if words and any(_leading_word(t) == words[0].lower() for t in tails):
         tails = [t for t in tails if _leading_word(t) == words[0].lower()]
@@ -4107,6 +4097,98 @@ def _stray_check(registry: "CommandRegistry", name: str,
         tails = [t for t in tails if _leading_word(t) is None] or tails
     return _stray_refusal_parts(name, tails, words, args, extra, subs,
                                 from_root)
+
+
+def _expanded_forms(tail: str, depth: int = 0) -> List[str]:
+    """A usage form with its groups of alternatives written out:
+    `tile <new <name> | info <name>>` gives `tile new <name>` and `tile
+    info <name>` (a `<a|b>` of single words stays one token)."""
+    toks = _usage_tokens(tail)
+    for i, tok in enumerate(toks):
+        if tok[0] != "<" or " " not in tok or depth > 4:
+            continue
+        alts = _split_top(tok[1:-1])
+        if len(alts) < 2:
+            continue
+        return [f for alt in alts for f in _expanded_forms(
+            " ".join(toks[:i] + [alt] + toks[i + 1:]), depth + 1)]
+    return [tail]
+
+
+def _literals_typed(tail: str, words: List[str]) -> bool:
+    """Whether the form's literal words stand where the words were typed,
+    as far as each token before them takes one word (`def new <name>` for
+    `def new grass`, not for `def data grass`)."""
+    i = 0
+    for tok in _usage_tokens(tail):
+        if i >= len(words):
+            break
+        if _is_option_group(tok):
+            continue
+        if tok[0] == "<" and " " not in tok and "|" not in tok \
+                and not _is_variadic(tok):
+            i += 1
+        elif tok[0] in "[<" or _is_variadic(tok):
+            break
+        elif words[i].lower() in tok.lower().split("|"):
+            i += 1
+        else:
+            return False
+    return True
+
+
+_FORMULA_SLOT_RE = re.compile(r"formula|expr|body|condition|value|text")
+_OPTION_KEY = re.compile(r"(?<![\w<])([A-Za-z_]\w*)(?:\.<[^<>]*>)?=")
+
+
+def _unknown_option(name: str, tails: List[str], words: List[str],
+                    args: List[str], from_root: bool) -> Optional[str]:
+    """The refusal of a `key=value` word none of the usage forms the typed
+    words fit takes as an option or as a word in a slot, or None: it used to
+    be dropped without a word (`!tile def new grass glyph=,` made an empty
+    template)."""
+    opts = [a for a in args if _OPTION_WORD.match(a)]
+    if not opts:
+        return None
+    if words and any(_leading_word(t) == words[0].lower() for t in tails):
+        tails = [t for t in tails if _leading_word(t) == words[0].lower()]
+    elif from_root:
+        tails = [t for t in tails if _leading_word(t) is None] or tails
+    shown = tails
+    tails = [t for form in tails for t in _expanded_forms(form)]
+    tails = [t for t in tails if _literals_typed(t, words)] or tails
+    tails = [t for t in tails
+             if _usage_reach([t], words, 0) >= len(words)] or tails
+    if len(tails) <= 3:
+        shown = tails
+    keys = {k.lower() for t in tails for k in _OPTION_KEY.findall(t)}
+    if keys & {"key", "k"} or any(re.search(r"<\w+>=", t) for t in tails):
+        return None                 # any `key=value`: the handler's own data
+
+    def known(a: str) -> bool:
+        k = a.split("=", 1)[0].lower()
+        return k in keys or k.split(".", 1)[0] in keys
+    bad = [a for a in opts if not known(a)]
+    if not bad:
+        return None
+    # A word such as `a=b` in a required slot, free text or a formula
+    # (`d=2\n...`) is a value, no option; any other optional one-word slot
+    # takes a number or a name.
+    rest = [a for a in args if not (_OPTION_WORD.match(a) and known(a))]
+    full = [" ".join(tok for tok in _usage_tokens(t)
+                     if tok[0] != "[" or " " in tok or _is_variadic(tok)
+                     or _FORMULA_SLOT_RE.search(tok))
+            for t in tails]
+    if _usage_reach(full, rest, 0) >= len(rest):
+        return None
+    key = bad[0].split("=", 1)[0]
+    near = near_names(key.lower(), sorted(keys), 60)
+    where = [name] + ([args[0].lower()] if args and not from_root else [])
+    return Refusal(
+        f"❌ Unknown option `{key}=` for `!{' '.join(where)}`"
+        + (f" (did you mean `{near[0]}=`?)" if near else "")
+        + " — usage: " + _forms_text(name, shown, words, len(shown),
+                                     name) + ".")
 
 
 def _stray_refusal_parts(name: str, tails: List[str], words: List[str],
@@ -5719,6 +5801,17 @@ def _hide_formula_at(path: str, value: Any, root: Any = None) -> Any:
     return out
 
 
+def _hide_default_vars(vals: Dict[str, Any]) -> Dict[str, Any]:
+    """A default vars rule ({dotted path -> value}) with its formulas
+    hidden from this caller, each value read inside the vars the other
+    paths make (`actions.bite.body`, a modifier's `value`)."""
+    if not FORMULA_TEXT_HIDDEN.get() or not isinstance(vals, dict):
+        return vals
+    tree: Dict[str, Any] = {}
+    fill_default_vars(tree, vals)
+    return {k: _hide_formula_at(k, v, tree) for k, v in vals.items()}
+
+
 def _formula_hidden_at(path: str, value: Any, root: Any) -> bool:
     """Whether the text `value` at `path` of `root` is formula text this
     caller may not read: `!find`'s selectors, `sort:` and aggregates read
@@ -7181,6 +7274,10 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             raise VTTError("Usage: `!match rng [set <seed> [<pos>]]` "
                            "(seed `auto` = a fresh one).")
         seed = new_rng_seed() if args[2].lower() == "auto" else args[2]
+        if not str(seed).strip():
+            # An empty seed reads as none: a restart would make a new one.
+            raise VTTError("A seed is a word or a number (`auto` makes a "
+                           "fresh one).")
         pos = None
         if len(args) == 4:
             try:
@@ -14022,9 +14119,8 @@ async def _match_trash_cmd(ctx: ReplyContext, args: List[str],
                        f"({_mention(rec.get('owner'))}) or an administrator "
                        f"may restore it.")
     if mid in mgr.matches:
-        raise VTTError(f"A match `{mid}` exists now: delete or rename it "
-                       f"first (`!match rename` keeps its id, so delete "
-                       f"it), then restore.")
+        raise VTTError(f"A match `{mid}` exists now: remove it first "
+                       f"(`!match remove {mid}`), then restore.")
     mgr._check_match_id_case(mid)
     m = Match.from_dict(copy.deepcopy(rec["state"]))
     if m.system_name not in mgr.systems:
@@ -14042,6 +14138,7 @@ async def _match_trash_cmd(ctx: ReplyContext, args: List[str],
     if any(x.uid == m.uid for x in mgr.matches.values()):
         m.uid = new_rng_seed()      # a replay of its journal is here
     mgr.matches[mid] = m
+    _drop_dead_links(mgr, m)
     notes = mgr.apply_system_rules(m)
     _journal_returned(mgr, ctx, m, ["match", "restore", mid])
     handled = getattr(mgr, "_journal_handled", None)
@@ -14364,6 +14461,13 @@ async def _match_rerun(ctx: ReplyContext, args: List[str],
     await ctx.send("\n".join(out))
 
 
+def _drop_dead_links(mgr: MatchManager, m: Match) -> None:
+    """A match put back (an undo, the trash) keeps no link to a match
+    deleted since: deleting one drops it from every match's links."""
+    m.links = [i for i in m.links if i in mgr.matches]
+    m.link_stamps = {i: s for i, s in m.link_stamps.items() if i in m.links}
+
+
 def _journal_returned(mgr: MatchManager, ctx: ReplyContext, m: Match,
                       cmd: List[str]) -> None:
     """J19: a match put back from the trash comes back under today's rules
@@ -14373,7 +14477,7 @@ def _journal_returned(mgr: MatchManager, ctx: ReplyContext, m: Match,
     if m.journal is None or m.system_name not in mgr.systems:
         return
     now = chain_systems(mgr, m)
-    if now != _journal_known_systems(m.journal):
+    if now != known_systems(m.journal):
         m.journal.add({"kind": "systems", "at": _now_iso(),
                        "by": COMMAND_USER.get() or "",
                        "uid": ctx_user(ctx), "cmd": list(cmd),
@@ -14411,6 +14515,7 @@ async def _match_rerun_undo(ctx: ReplyContext, mgr: MatchManager, mid: str,
         _rerun_live(m, old)
     mgr.matches[mid] = old
     notes = mgr.apply_system_rules(old)
+    _drop_dead_links(mgr, old)
     _journal_returned(mgr, ctx, old, ["match", "rerun", "undo", mid])
     handled = getattr(mgr, "_journal_handled", None)
     if handled is not None:
@@ -17768,7 +17873,8 @@ registry.annotate_sub(
         "[<key>=<value> ...] | ungrant <system> <name> <status> | "
         "grant_condition <system> <name> [<formula ...> | -] | "
         "grant_bodies <system> <name> <root|all|-> | "
-        "rename <system> <name> <new_name> | copy <system> <name> <new_name> | "
+        "rename <system> <name> <new_name> [templates=yes] | "
+        "copy <system> <name> <new_name> | "
         "remove <system> <name> [confirm] | "
         "promote <system> <name>>"
     ),
@@ -17838,7 +17944,8 @@ registry.annotate_sub(
         "[<key>=<value> ...] | ungrant <system> <name> <status> | "
         "grant_condition <system> <name> [<formula ...>] | "
         "grant_bodies <system> <name> <root|all|-> | "
-        "rename <system> <name> <new_name> | copy <system> <name> <new_name> | "
+        "rename <system> <name> <new_name> [templates=yes] | "
+        "copy <system> <name> <new_name> | "
         "remove <system> <name> [confirm] | "
         "promote <system> <name>>"
     ),
@@ -17858,7 +17965,8 @@ registry.annotate_sub(
     "system", "status",
     usage=(
         "!system status <list <system> | info <system> <name> | "
-        "def <system> <name> | rename <system> <name> <new_name> | "
+        "def <system> <name> | "
+        "rename <system> <name> <new_name> [templates=yes] | "
         "copy <system> <name> <new_name> | tick <system> <name> <formula ...> | "
         "hook <system> <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...>] | "
         "message <system> <name> <gained|lost|changed|blocked|suppressed|resumed> [<format ...>|none|-] | "
@@ -17964,7 +18072,7 @@ for _sub, _write, _what, _gram in (
             f"!system {_sub} <list <system> | info <system> <name> | "
             f"show <system> <name> | {_write} | "
             f"describe <system> <name> [<text ...> | -] | "
-            f"rename <system> <name> <new_name> | "
+            f"rename <system> <name> <new_name> [templates=yes] | "
             f"copy <system> <name> <new_name> | "
             f"remove <system> <name> [confirm] | "
             f"promote <system> <name>" + (" [trust]" if _sub == "macro"
@@ -23662,7 +23770,7 @@ for _sub, _usage in (
                 "!map new <new_map> shape=<mask ...>"),
         ("list", "!map list"),
         ("remove", "!map remove <map>"),
-        ("rename", "!map rename <map> <new_map>"),
+        ("rename", "!map rename <map> <new_map> [templates=yes]"),
         ("copy", "!map copy <map> <new_map>"),
         ("use", "!map use [<map> | clear]"),
         ("var", "!map var <set <path> <value> | get <path> | unset <path> | list> [map=<map>]"),
@@ -27561,9 +27669,7 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
     new_match = Match.from_dict(snapshot.state)
     # A link to a match deleted since stays gone (deleting a match drops
     # it from every match's links).
-    new_match.links = [i for i in new_match.links if i in mgr.matches]
-    new_match.link_stamps = {i: s for i, s in new_match.link_stamps.items()
-                             if i in new_match.links}
+    _drop_dead_links(mgr, new_match)
     # Transfer history pointer first so the truncate below targets the
     # same object we just attached to the new match.
     new_match.history = old.history
@@ -28878,9 +28984,11 @@ registry.annotate_sub(
 registry.annotate_sub(
     "history", "undo",
     usage=(
-        "!history undo turn [N] [confirm|preview] | !history undo round [N] "
-        "[confirm|preview] | !history undo command [N] [confirm|preview] | "
-        "!history undo to round <X> [confirm|preview]"
+        "!history undo turn [N] [confirm|preview] [bindings=<keep|revert>] | "
+        "!history undo round [N] [confirm|preview] [bindings=<keep|revert>] "
+        "| !history undo command [N] [confirm|preview] "
+        "[bindings=<keep|revert>] | !history undo to round <X> "
+        "[confirm|preview] [bindings=<keep|revert>]"
     ),
     desc=(
         "Roll the match back to an earlier autosave. Add `preview` to see "
@@ -28948,10 +29056,10 @@ def undo_offer_stale(m: Optional["Match"], stamp: Any) -> Optional[str]:
 @registry.command(
     "undo",
     usage=(
-        "!undo turn [N] [confirm|preview] | "
-        "!undo round [N] [confirm|preview] | "
-        "!undo command [N] [confirm|preview] | "
-        "!undo to round <X> [confirm|preview]"
+        "!undo turn [N] [confirm|preview] [bindings=<keep|revert>] | "
+        "!undo round [N] [confirm|preview] [bindings=<keep|revert>] | "
+        "!undo command [N] [confirm|preview] [bindings=<keep|revert>] | "
+        "!undo to round <X> [confirm|preview] [bindings=<keep|revert>]"
     ),
     desc=(
         "Shortcut for `!history undo ...`. Forwards every arg to the "
@@ -30811,8 +30919,9 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
                 f"System `{sys_name}` has no default {kind} vars."
             )
         lines = [f"**System `{sys_name}` default {kind} vars:**"]
-        for k in sorted(existing.keys()):
-            lines.append(f"- `{k}` = {_hide_formula_at(k, existing[k])!r}")
+        shown = _hide_default_vars(existing)
+        for k in sorted(shown):
+            lines.append(f"- `{k}` = {shown[k]!r}")
         return await ctx.send("\n".join(lines))
 
     raise VTTError(f"Unknown !defvar subcommand: {sub}")
@@ -32563,10 +32672,10 @@ registry.annotate_sub(
 registry.annotate_sub(
     "tile", "hook",
     usage=(
-        "!tile hook add <x> <y> <when> <formula> | "
-        "!tile hook remove <x> <y> <when> | "
-        "!tile hook list <x> <y> | "
-        "!tile hook <x> <y> [<when> <formula>]"
+        "!tile hook add <x> <y> <when> <formula> [map=<map>] | "
+        "!tile hook remove <x> <y> <when> [map=<map>] | "
+        "!tile hook list <x> <y> [map=<map>] | "
+        "!tile hook <x> <y> [<when> <formula>] [map=<map>]"
     ),
     desc=(
         "Per-tile ad-hoc hook formulas (#598: `!tile hook <x> <y> <when> "
@@ -32594,7 +32703,7 @@ registry.annotate_sub(
         "!tile def list | "
         "!tile def info <name> | "
         "!tile def copy <name> <new_name> | "
-        "!tile def rename <name> <new_name> | "
+        "!tile def rename <name> <new_name> [templates=yes] | "
         "!tile def tags <name> <tag ...> | "
         "!tile def looks <name> [<json> | -] | "
         "!tile def variants <name> [<sprite ...> | -] | "
@@ -36605,11 +36714,11 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 return await refuse(ctx, f"❌ {label} can't be negative, got {v}.")
         # Why an application to a unit already holding the status changes
         # nothing (fully resisted; #232), judged before it runs.
-        pre_reason = None
-        if not force and eid in m.entities and name in m.entities[eid].status:
-            pre_reason = m.status_apply_block_reason(eid, name, level,
-                                                     duration, rounding,
-                                                     stack=stack)
+        pre_reason = pre_inst = None
+        if eid in m.entities and name in m.entities[eid].status:
+            if not force:
+                pre_reason = m.status_apply_block_reason(
+                    eid, name, level, duration, rounding, stack=stack)
             pre_inst = copy.deepcopy(m.entities[eid].status[name])
         ae = m.entities.get(eid)
         try:
@@ -36666,13 +36775,16 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # The duration as the status reads it, level entries included (S14).
         dur = m.status_field(inst, name, "duration")
         kind, layers = stored_status_layers(inst)
-        return await ctx.send(
-            f"{verb} `{name}` to `{eid}` "
-            f"(level={inst.get('level', '?')}, "
-            f"duration={'∞' if dur is None else dur}"
-            + (f": {status_layers_text(layers, kind)}" if layers else "")
-            + f").{tail}"
-        )
+        now = (f"(level={inst.get('level', '?')}, "
+               f"duration={'∞' if dur is None else dur}"
+               + (f": {status_layers_text(layers, kind)}" if layers else "")
+               + ")")
+        if pre_inst is not None and same_value(inst, pre_inst):
+            mode = stack or m.status_stack_mode(name)
+            return await ctx.send(
+                f"`{eid}` keeps `{name}` as it was {now}: under its stack "
+                f"mode `{mode}` this application adds nothing.{tail}")
+        return await ctx.send(f"{verb} `{name}` to `{eid}` {now}.{tail}")
 
     return await _help_fallback(ctx, ["status"], args[0] if args else None)
 
@@ -37381,7 +37493,8 @@ _ZONE_DEF_USAGE = (
     "[<key>=<value> ...] | !zone def ungrant <name> <status> | "
     "!zone def grant_condition <name> [<formula ...>] | "
     "!zone def grant_bodies <name> <root|all|-> | "
-    "!zone def rename <name> <new_name> | !zone def copy <name> <new_name> | "
+    "!zone def rename <name> <new_name> [templates=yes] | "
+    "!zone def copy <name> <new_name> | "
     "!zone def remove <name> [confirm] | !zone def remove <name> [confirm] | "
     "!zone def delete <name> [confirm] | !zone def remove <name> [confirm] | "
     "!zone def rm <name> [confirm] | !zone def list | !zone def info <name>"
@@ -37719,7 +37832,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "list",
-    usage="!zone list [tag=<tag>] [def=<definition>]",
+    usage="!zone list [tag=<tag>] [def=<definition>] [map=<map>]",
     desc=(
         "List every zone on the active match with cell counts and a "
         "summary of its definition, tags, data keys, hooks (its own and its "
@@ -37757,30 +37870,37 @@ registry.annotate_sub(
     ),
 )
 registry.annotate_sub(
-    "zone", "rename", usage="!zone rename <name> <new_name>",
+    "zone", "rename", usage="!zone rename <name> <new_name> [templates=yes]",
     desc=("Rename a zone (cells, data, hooks and anchor go with it). Formulas "
-          "and macros naming the old name as text are listed with a ⚠️ and "
-          "left as written."))
+          "and macros naming it are rewritten; what could only be guessed is "
+          "listed and left. `templates=yes` rewrites the server's templates "
+          "and prefabs too."))
 registry.annotate_sub(
-    "table", "rename", usage="!table rename <name> <new_name>",
-    desc=("Rename a named table. Formulas (`table_roll('old')`) and macros "
-          "still naming the old one are listed with a ⚠️."))
+    "table", "rename", usage="!table rename <name> <new_name> [templates=yes]",
+    desc=("Rename a named table. Formulas (`table_roll('old')`), macros and "
+          "other tables naming it are rewritten; what could only be guessed "
+          "is listed and left. `templates=yes` rewrites the server's "
+          "templates and prefabs too."))
 registry.annotate_sub(
-    "macro", "rename", usage="!macro rename <name> <new_name>",
-    desc=("Rename a macro. Other macros naming it (`macro run old`) and "
-          "formulas quoting it are listed with a ⚠️."))
+    "macro", "rename", usage="!macro rename <name> <new_name> [templates=yes]",
+    desc=("Rename a macro. Other macros and aliases running it (`macro run "
+          "old`) are rewritten; what could only be guessed is listed and "
+          "left. `templates=yes` rewrites the server's templates and prefabs "
+          "too."))
 registry.annotate_sub(
     "macro", "copy", usage="!macro copy <name> <new_name>",
     desc="Copy a macro under a new name, to make a variant.")
 registry.annotate_sub(
-    "status", "rename", usage="!status rename <name> <new_name>",
+    "status", "rename",
+    usage="!status rename <name> <new_name> [templates=yes]",
     desc=("Rename a status definition with its live instances (units, body "
           "parts, corpses) and the references naming it: other definitions' "
           "removes / blocked_by and status_immune / status_resist / "
           "__status_immune / __status_redirect anywhere in units' vars "
-          "(equipped items too). No status hooks fire. Formulas naming it as "
-          "text are listed with a ⚠️ and left as written; server templates "
-          "keep the old name."))
+          "(equipped items too). No status hooks fire. Formulas and macros "
+          "naming it are rewritten; what could only be guessed is listed and "
+          "left. Server templates and prefabs keep the old name (listed) "
+          "unless `templates=yes` rewrites them too."))
 registry.annotate_sub(
     "status", "level", usage=_STATUS_LEVEL_USAGE,
     desc=(
@@ -41032,7 +41152,7 @@ async def emit_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         else:
             payload[k] = _parse_scalar(v)
     log = m.emit_event(name, payload or None, target, zone=zone)
-    fired = len([x for x in log if x])
+    fired = m.event_handlers_run
     at = f" at `{target}`" if target else ""
     tail = ("\n" + "\n".join(x for x in log if x)) if any(log) else ""
     return await ctx.send(
@@ -44173,6 +44293,8 @@ def _hide_rule_fields(name: str, value: Any) -> Any:
     and the look rules, which hold JSON text."""
     if not FORMULA_TEXT_HIDDEN.get():
         return value
+    if name in DEFAULT_VAR_RULES and isinstance(value, dict):
+        return _hide_default_vars(value)
     if name == "modifier_stack_groups" and isinstance(value, dict):
         return {k: ({**g, "pick": formula_text(g["pick"])}
                     if isinstance(g, dict) and isinstance(g.get("pick"), str)
@@ -44849,9 +44971,9 @@ def _rename_rewrite(ctx: ReplyContext, m: Optional[Match], what: str,
                                                   "\0", ""):
                 m.track_template_change(e, path, deleted=False)
     log = formula_index.apply_plan(plan)
-    if system is not None and any(
-            rw.slot.where.startswith(("rule `", "default passive `"))
-            for rw in plan.rewrites):
+    if system is not None and plan.rewrites:
+        # A rule rewritten (a formula rule, a default passive or var, a
+        # line kind) reaches the live matches.
         mgr.refresh_match_rules(system.name)
     if rename_defaults and plan.defaults:
         for fname, p in plan.defaults:

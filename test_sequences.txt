@@ -18523,7 +18523,7 @@ SCENARIO 676 — words past the end of a command's usage are refused
 !map pna up
 ?? `pna` isn't a `!map` subcommand either
 !ent status a add burn level=3
-?? Unexpected `level=3`
+?? Unknown option `level=` for `!ent status`
 !ent status a add burn extra
 ?? Unexpected `extra`
 !undo command zz
@@ -21886,7 +21886,7 @@ SCENARIO 755 — GameSystem inheritance: refusals, flattening, persistence
 !system delete skirm
 ?? ❌ GameSystem 'skirm' is inherited by `night`.
 !system new solo parent=default extra=1
-?? `!system new <name>` takes only `parent=<system>`.
+?? Unknown option `extra=` for `!system new`
 !system unset skirm flanking_min_angle
 ?? sets nothing for `flanking_min_angle` itself
 !owner ceiling system_chain_depth 3
@@ -27021,7 +27021,7 @@ SCENARIO 859 — Teams stored as text; corpses vs place_random and resize; a str
 !ent set_var b team.x 1
 ?? ❌ Cannot nest under the team var
 !ent kill c
-!tile def new grass glyph=,
+!tile def new grass
 !tile place_random grass 3
 ?? Placed template `grass` at 3 random cell(s): (1,1), (2,1), (3,1).
 !assert "has_corpse('c') and tile_get(3, 1, '_template') == 'grass'"
@@ -38214,7 +38214,7 @@ SCENARIO 1079 — Edits made in place reach the save (#197): tile template renam
 !match new ip Ip 8 6
 !match use ip
 !map new cellar 4 4
-!tile def new mud map=main
+!tile def new mud
 !tile place mud 2 2 map=main
 !tile def rename mud bog
 !zone new gust map=main
@@ -44637,7 +44637,7 @@ SCENARIO 1219 — reactions_while_hidden: what a unit the acting side can't see 
 !react set spy hidden=sometimes
 ?? ❌ `hidden=` takes all, affected, none or default, not `sometimes`.
 !react set spy color=red
-?? ❌ Unexpected `color=red`
+?? ❌ Unknown option `color=` for `!react set`
 !react set nobody
 ?? ❌ Entity 'nobody' not found.
 !system set default reactions_while_hidden all
@@ -54211,7 +54211,7 @@ SCENARIO 1409 — Status auras: spawns and stamps make their own, copies and pre
 !status aura holy holy_ring radius=1 metric=bad
 ?? ❌ metric must be one of
 !status aura holy holy_ring speed=3
-?? ❌ Unexpected `speed=3`
+?? ❌ Unknown option `speed=` for `!status aura`
 
 Expected: A unit spawned from a template holding the status gets its
 own aura zone (`holy_ring2`, owned by `ogre_t`). `!zone copy` of an
@@ -61592,7 +61592,7 @@ SCENARIO 1542 — Cone auras turn with their unit (#446)
 !zone anchor shield ogre 3 shape=ring
 ?? ❌ An aura's shape is burst or cone, got 'ring'.
 !zone anchor shield ogre 3 bogus=1
-?? ❌ Unexpected `bogus=1`
+?? ❌ Unknown option `bogus=` for `!zone anchor`
 !assert "zone_cells('shield') == [[5, 7], [6, 7]]"
 Expected: HARNESS-ALLOWS-ERRORS. `shape=cone` (#446) draws an aura as a
 cone from the edge of its unit's body, round-ended at the radius. The
@@ -64065,7 +64065,7 @@ SCENARIO 1598 — Hooks that multiply: hook_chain_limit, a damage step that deal
 !system set default hook_chain_limit 60
 !ent damage hero 5
 ?? damage step `echo` was passed over: steps dealing damage nested 16 deep
-!damage step edit echo filter="not echo" formula="deal_damage(defender, 1, packet_tags='echo')"
+!damage step edit echo filter="not echo" "deal_damage(defender, 1, packet_tags='echo')"
 !ent set_var hero hp 100
 !ent damage hero 5
 ?! was passed over
@@ -64760,3 +64760,163 @@ SCENARIO 1617 — A batch whose lines switch matches is journaled as the state i
 Expected:
 Replayed where `other` isn't, the line `match use other` fails and the ones
 after it ran on `g`: the replay left Ann at 15.
+
+SCENARIO 1618 — A mistyped option is refused, in every command that names its options
+--------------------------------------------------------------------------------
+!match new g G 10 6
+!match use g
+!ent add a Ann 10 1 1 5
+!tile def new grass glyph=,
+?? ❌ Unknown option `glyph=` for `!tile def` — usage: `!tile def new <name>`
+!tile def list
+?! grass
+!log 5 typ=damage
+?? (did you mean `type=`?)
+!zone new z mpa=main
+?? (did you mean `map=`?)
+!turn next foo=1
+?? Unknown option `foo=` for `!turn next`
+!assert "turns_elapsed() == 0"
+!system status def default burn stak=none
+?? Unknown option `stak=`
+!undo command 1 confrm=yes
+?? Unknown option `confrm=`
+!ent set_var a note x=3
+!assert "entity[a].note == 'x=3'"
+!schedule round 1 "x=1"
+?? Scheduled
+!batch strict ent hp a 5 ; ent info a sort=hp
+?? Unknown option `sort=`
+!assert "entity[a].hp == 10"
+
+Expected:
+An option no usage form takes used to be dropped without a word (`!tile def
+new grass glyph=,` made an empty template). A `key=value` word standing in a
+value's place stays a value: the note `x=3`, a formula `x=1`.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1619 — part_indestructible_default is about body parts; emit() counts handlers; an empty seed
+--------------------------------------------------------------------------------
+!match new g G 10 6
+!match use g
+!system set default part_indestructible_default true
+!ent add ogre Ogre 40 2 2 5 footprint_w=2 footprint_h=2
+!part add ogre arm Arm 10 10
+!ent damage arm 100
+!ent damage ogre 5
+!assert "entity[arm].hp == 10 and entity[ogre].hp <= 35"
+!gpassive add g1 event:ping "1"
+!gpassive add g2 event:ping "2" condition="False"
+!passive add ogre p1 event:ping "say('hi')"
+!assert "True"
+!emit ping to=ogre
+?? 2 handler(s) fired
+!system set default hook_output_lines none
+!emit ping to=ogre
+?? 2 handler(s) fired
+!eval "emit('ping', {}, 'ogre')"
+?? = `2`
+!match rng set ""
+?? A seed is a word or a number
+!status def burn
+!status stack burn none
+!status apply ogre burn 2 3
+!status apply ogre burn 5 9
+?? `ogre` keeps `burn` as it was (level=2, duration=3)
+
+Expected:
+With part_indestructible_default on, whole units were indestructible too. The
+emit count followed the printed lines: a skipped passive's none, a say()'s
+extra one, 0 under `hook_output_lines none`. An application that changes
+nothing said "Applied".
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1620 — Formulas in default vars: searched, linted, renamed and hidden like a unit's
+--------------------------------------------------------------------------------
+!match new g G 10 6
+!match use g
+!system func def default shout who "say('hey')"
+!defvar add actions.yell.target none
+!defvar add actions.yell.body "shout(self)"
+!defvar match add modifiers.k.condition "'mk_m' == 'x'"
+!system set default segment_split_head_template '{"passives": {"p": {"when": "on_turn_start", "formula": "shout(self)"}}}'
+!system effect default team add glowy glow color=red condition="'mk_g' == 'mk_g'"
+!search call:shout system
+?? default var action `actions.yell` line 1: `shout(self)`
+?? split head var passive `p`
+!search mk_ system
+?? default match var modifier `modifiers.k` condition
+?? rule `team_sprite_effects` effect
+!system func remove default shout
+?? ❌
+!system func rename default shout holler
+?? - default var action `actions.yell` line 1: `holler(self)`
+!ent add a Ann 10 1 1 5
+!eval "entity[a].actions.yell.body"
+?? holler(self)
+!defvar add status_immune burn
+!defvar add gear.ring.grants.burn.level 2
+!system status def default burn
+!system status rename default burn scorch
+?? default unit vars
+!defvar list
+?? - `gear.ring.grants.scorch.level` = 2
+?? - `status_immune` = 'scorch'
+!system set default segment_split_head_template red
+?? takes a JSON object of var paths and values
+!system set default default_clamps x
+?? `!gclamp <add|remove|list>`
+!system set default formula_text_visibility host
+!as player bob
+!system info default
+?? 'actions.yell.body': '(hidden)'
+?! holler
+!help rule default_entity_vars
+?! holler
+!defvar list
+?! holler
+!as host
+
+Expected:
+default_entity_vars, default_match_vars, default_map_vars and
+segment_split_head_template hold actions, passives and modifiers that new
+units, matches, maps and split snake heads get: the formula index read none of
+them, a system's status rename left their names behind, and `!system info` and
+`!help rule` showed their formulas to players under formula_text_visibility
+host. segment_split_head_template had no command that could set it.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1621 — A wipe undone after its system was edited replays; a restored match drops dead links
+--------------------------------------------------------------------------------
+!store save blank1621
+!system new kid parent=default
+!match new g G 8 8 system=kid
+!match use g
+!ent add a Ann 10 1 1 5
+!server wipe matches
+!server wipe confirm wipe matches of local
+!system set kid size_enabled true
+!server wipe undo
+!match use g
+!ent add b Bo 10 2 2 4
+!assert "size_of('b') == 100"
+!match journal export g1621.json overwrite
+!store load blank1621
+!match replay g1621.json
+?? The state matched the recording after every command.
+!match new h H 6 6
+!match new k K 6 6
+!match use k
+!match link h
+!match remove k confirm
+!match remove h confirm
+!match restore k
+!match use k
+!match links
+?! `h`
+
+Expected:
+The match came back under today's `kid`, and its journal still held the
+systems from before the wipe, so a replay ran the commands after it under the
+old rules. A match restored from the trash kept its link to `h`, removed since.
+

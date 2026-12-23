@@ -3639,11 +3639,12 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "segment_split_head_template": {
         "default": {},
-        "schema": {"type": "dict"},
+        "schema": {"type": "dict", "vars": True},
         "desc": (
             "Vars merged onto a segment when it is PROMOTED to a head by a "
             "`split` sever (dotted paths -> values, like default_entity_vars; "
-            "applied only to keys missing on the promoted segment). The home "
+            "applied only to keys missing on the promoted segment), typed as "
+            "a JSON object: '{\"color\": \"red\", \"speed\": 4}'. The home "
             "for the head's actions / passives / AI vars so each severed worm "
             "comes up fully functional. Per-snake override: the original "
             "head's `__segment_split_head_template` var (an inline dict)."
@@ -10059,6 +10060,44 @@ _FORMAT_RULE_CHECKS = {
 }
 
 
+# The commands that edit each structured (dict / list) rule.
+STRUCTURED_RULE_COMMANDS: Dict[str, str] = {
+    "default_entity_vars": "`!defvar <add|remove|list>`",
+    "default_match_vars": "`!defvar match <add|remove|list>`",
+    "default_map_vars": "`!defvar map <add|remove|list>`",
+    "default_clamps": "`!gclamp <add|remove|list>`",
+    "default_entity_passives": "`!defpassive <add|remove|list>`",
+    "event_log_format": "`!log format <type> <template>`",
+    "command_access": "`!system access <system> ...`",
+    "line_kinds": "`!system linekind <list|set|remove> <system>`",
+    "modifier_stack_groups": "`!system modgroup <list|set|remove> <system>`",
+}
+
+
+def _structured_rule_command(key: str) -> str:
+    return STRUCTURED_RULE_COMMANDS.get(key, "`!system import`")
+
+
+def _coerce_vars_rule(key: str, raw_value: str) -> Dict[str, Any]:
+    """A rule holding vars to fill in (dotted paths -> values), typed as a
+    JSON object; `{}` empties it."""
+    try:
+        raw = json.loads(raw_value)
+    except ValueError:
+        raw = None
+    if not isinstance(raw, dict):
+        raise VTTError(
+            f"Setting '{key}' takes a JSON object of var paths and values, "
+            f"e.g. '{{\"color\": \"red\", \"ai.mood\": 2}}' ('{{}}' "
+            f"empties it).")
+    for path in raw:
+        check_store_path(path, "var path")
+        if path.split(".", 1)[0] in RESERVED_VAR_PATHS:
+            raise VTTError(f"`{path.split('.', 1)[0]}` is a reserved var path "
+                           f"(read from the entity itself).")
+    return _own_value(raw)
+
+
 def _coerce_rule_value(key: str, raw_value: str):
     # Unknown key? block (prevents typos or unimplemented settings).
     # When the rule schema gets large the bare "Allowed: ..." dump is
@@ -10174,23 +10213,17 @@ def _coerce_rule_value(key: str, raw_value: str):
         return raw_value
 
     if t == "list":
-        # Structured list-valued rules (currently: default_clamps) aren't
-        # editable via the flat key=value !system set command. Route the GM
-        # to the dedicated commands instead.
+        # Structured rules have commands of their own.
         raise VTTError(
-            f"Setting '{key}' is a structured list and can't be edited via "
-            f"!system set. Use the dedicated commands for this rule "
-            f"(e.g. !gclamp add/remove/list for default_clamps)."
-        )
+            f"Setting '{key}' is a list with commands of its own: "
+            f"{_structured_rule_command(key)}.")
 
     if t == "dict":
-        # Structured dict-valued rules (currently: event_log_format) aren't
-        # editable via the flat key=value !system set command either.
+        if spec.get("vars"):
+            return _coerce_vars_rule(key, raw_value)
         raise VTTError(
-            f"Setting '{key}' is a structured dict and can't be edited via "
-            f"!system set. Use the dedicated command for this rule "
-            f"(e.g. !log format <type> <template> for event_log_format)."
-        )
+            f"Setting '{key}' holds named entries with commands of its own: "
+            f"{_structured_rule_command(key)}.")
 
     raise VTTError(f"Invalid schema for setting '{key}'.")
 
@@ -12335,6 +12368,7 @@ def _run_passive_safely(engine, p: "Passive", ctx, *, target_id: str,
     mark = m._surface_mark() if m is not None else None
     kind, line = _run_passive_line(engine, p, ctx, target_id=target_id,
                                    is_global=is_global, label=label)
+    engine.last_passive_kind = kind
     lines = Match.tag_lines(tag or _hook_line_tag(m, target_id),
                             hook_output(m, kind, line))
     if kind == "error" and m is not None:
@@ -19679,6 +19713,8 @@ class Match:
     _event_warned: bool = field(default=False, repr=False, compare=False)
     _event_warnings: List[str] = field(
         default_factory=list, repr=False, compare=False)
+    # How many handlers the last emit_event ran (read by its caller).
+    event_handlers_run: int = field(default=0, repr=False, compare=False)
     # Per-entity death-check suppression. Holds the ids whose automatic
     # death-condition re-check is currently deferred — used by
     # revive_corpse to shield ONLY the entity being respawned from its
@@ -34946,6 +34982,33 @@ class Match:
                 changed += cls._rename_status_refs(val, old, new, path + ".")
         return changed
 
+    @classmethod
+    def _rename_status_default_vars(cls, vals: Dict[str, Any], old: str,
+                                    new: str, moved: Dict[str, str]
+                                    ) -> Optional[Dict[str, Any]]:
+        """A default vars rule ({dotted path -> value}) with status `old`
+        renamed as `_rename_status_refs` renames it in a unit's vars, the
+        name read in the paths too (`gear.ring.grants.burn.level`; `moved`
+        gets each path that changed); None when nothing names it."""
+        out: Dict[str, Any] = {}
+        hit = False
+        for path, val in vals.items():
+            parts = str(path).split(".")
+            node: Any = copy.deepcopy(val)
+            for seg in reversed(parts):
+                node = {seg: node}
+            if cls._rename_status_refs(node, old, new, ""):
+                hit = True
+                keys = []
+                for _ in parts:
+                    (k, node), = node.items()
+                    keys.append(k)
+                if ".".join(keys) != path:
+                    moved[path] = ".".join(keys)
+                path, val = ".".join(keys), node
+            out[path] = val
+        return out if hit else None
+
     def remove_status_def(self, name: str) -> None:
         """Delete a status definition. Existing instances of that name on
         entities are left in place (they just lose their tick behaviour
@@ -40391,12 +40454,13 @@ class Match:
 
     def is_indestructible(self, e: "Entity") -> bool:
         """True when `e` cannot die on its own: its `indestructible` var
-        (default from part_indestructible_default), OR it's a body part
+        (a body part's default from part_indestructible_default; a whole
+        unit has none, or the rule made everyone immortal), OR it's a part
         with max_hp <= 0 (a 0/0 passthrough zone — always indestructible).
         Such entities are skipped by the automatic death check; only
         damage_part / kill_entity / the parent-death cascade end them."""
-        if bool(e.vars.get("indestructible",
-                           self.rules.get("part_indestructible_default", False))):
+        if bool(e.vars.get("indestructible", e.is_part and self.rules.get(
+                "part_indestructible_default", False))):
             return True
         if e.is_part:
             _, mhp_var, _ = e._vital_var_names()
@@ -42476,7 +42540,10 @@ class Match:
         the global handlers' self, zone_name / zone_map / event_name bound;
         a zone an earlier handler deleted is skipped. `zone` fires that
         zone alone (no passive runs).
-        Returns one log line per fired handler."""
+        Returns the handlers' log lines; `event_handlers_run` holds how many
+        handlers ran (a line hidden by hook_output_lines, or a warning
+        beside one, is no handler)."""
+        self.event_handlers_run = 0
         when = _EVENT_WHEN_PREFIX + str(name)
         limit = int(self.rules.get("event_recursion_limit", 64))
         top = self._event_depth == 0
@@ -42495,6 +42562,7 @@ class Match:
         self._event_depth += 1
         self._event_stack.append(dict(payload or {}))
         log: List[str] = []
+        ran = 0
         try:
             # self is the target or unbound: never the turn unit (the
             # this / self split, docs/team_turns_design.md §6).
@@ -42520,6 +42588,7 @@ class Match:
                     log.extend(_run_passive_safely(
                         engine, p, tctx, target_id=target,
                         is_global=kind == "team"))
+                ran += engine.last_passive_kind != "skip"
             # The zones answering it (#438): levers and doors are objects.
             listeners = [(mp, zn) for mp in list(self.maps.values())
                          for zn in list(mp.zones)
@@ -42532,9 +42601,12 @@ class Match:
                 log.extend(self._fire_zone_hook(
                     when, zn, unit, None, None, mp,
                     extra={"event_name": str(name)}))
+                ran += 1
         finally:
             self._event_stack.pop()
             self._event_depth -= 1
+        # Set last: an emit inside a handler set its own count.
+        self.event_handlers_run = ran
         if top:
             # Back at the outermost emit: surface any buffered recursion
             # warning and reset the latch for the next chain.
@@ -49085,6 +49157,14 @@ SECRET_RULES = frozenset(n for n, spec in RULES_REGISTRY.items()
 # GM's formula text does (formula_text_visibility, FORMULA_TEXT_HIDDEN).
 FORMULA_RULES = frozenset(n for n, spec in RULES_REGISTRY.items()
                           if spec["schema"].get("formula"))
+# Rules holding vars to fill in, as {dotted path -> value}.
+DEFAULT_VAR_RULES = ("default_entity_vars", "default_match_vars",
+                     "default_map_vars", "segment_split_head_template")
+# Rules whose value may hold formulas inside it.
+FORMULA_HOLDING_RULES = frozenset(DEFAULT_VAR_RULES) | {
+    "default_entity_passives", "line_kinds", "modifier_stack_groups",
+    "team_sprite_effects", "active_unit_sprite_effects",
+    "corpse_sprite_effects"}
 
 VAR_NAME_RULES = ("hp_var", "max_hp_var", "turnorder_var", "team_var",
                   "part_name_var", "footprint_width_var", "footprint_height_var",
@@ -49786,7 +49866,12 @@ class MatchManager:
                 "tile_templates": ("tile_templates",)}.get(kind, ())
         words = {"status_definitions": "status", "zone_definitions":
                  "zone definition", "tile_templates": "tile template"}
+        def own_rule(x: "GameSystem", rule: str) -> Any:
+            r = x.settings.get(rule)
+            return None if r is None else r.value
         out: List[str] = []
+        moved: Dict[str, Dict[str, str]] = {}
+        touched: List[str] = []
         for x in sorted(self.systems.values(), key=lambda g: g.name):
             if x is not s and s not in self.system_chain(x)[:-1]:
                 continue
@@ -49805,27 +49890,38 @@ class MatchManager:
                 bits.append(f"{words[lib]} "
                             + ", ".join(f"`{n}`" for n in sorted(hit)))
             rules = False
-            if kind == "status_definitions" and \
-                    isinstance(x.settings.get("default_entity_vars"), dict):
-                dv = copy.deepcopy(x.settings["default_entity_vars"])
-                if Match._rename_status_refs(dv, old, new, ""):
-                    x.set("default_entity_vars", dv)
-                    bits.append("default unit vars")
+            for rule, noun in ((("default_entity_vars", "default unit vars"),
+                                ("segment_split_head_template",
+                                 "split head vars"))
+                               if kind == "status_definitions" else ()):
+                own = own_rule(x, rule)
+                dv = (Match._rename_status_default_vars(
+                          own, old, new, moved.setdefault(rule, {}))
+                      if isinstance(own, dict) else None)
+                if dv is not None:
+                    x.set(rule, dv)
+                    bits.append(noun)
                     rules = True
             gvar = str(self.system_value(x, "map_ground_var"))
-            if kind == "tile_templates" and \
-                    isinstance(x.settings.get("default_map_vars"), dict) \
-                    and x.settings["default_map_vars"].get(gvar) == old:
-                x.set("default_map_vars", dict(
-                    x.settings["default_map_vars"], **{gvar: new}))
+            maps = own_rule(x, "default_map_vars")
+            if kind == "tile_templates" and isinstance(maps, dict) \
+                    and maps.get(gvar) == old:
+                x.set("default_map_vars", dict(maps, **{gvar: new}))
                 bits.append("the default map ground")
                 rules = True
-            if rules:
-                self.refresh_match_rules(x.name)
+            touched += [x.name] if rules else []
             if bits:
                 out.append(f"`{x.name}`: " + "; ".join(bits)
                            + f" name{'' if len(bits) > 1 else 's'} "
                              f"`{new}` now.")
+        # A hide of an inherited default var follows its path.
+        for x in self.systems.values():
+            for rule, paths in moved.items():
+                gone = x.removed.get(rule)
+                if paths and gone and s in self.system_chain(x):
+                    x.removed[rule] = [paths.get(p, p) for p in gone]
+        for name in touched:
+            self.refresh_match_rules(name)
         return out
 
     def system_unset(self, s: "GameSystem", key: str,

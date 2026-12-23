@@ -19,6 +19,8 @@ which every feature built on it inherits and says in its replies.
 from __future__ import annotations
 
 import ast
+import copy
+import json
 import re
 from typing import (Any, Callable, Dict, Iterable, Iterator, List,
                     NamedTuple, Optional, Set, Tuple)
@@ -957,6 +959,14 @@ def _entity_dict_slots(owner: str, ent: Any,
                                       sub(key))
 
 
+_LOOK_RULES = ("team_sprite_effects", "active_unit_sprite_effects",
+               "corpse_sprite_effects")
+_DEFAULT_VAR_RULES = (("default_entity_vars", "default var"),
+                      ("default_match_vars", "default match var"),
+                      ("default_map_vars", "default map var"),
+                      ("segment_split_head_template", "split head var"))
+
+
 def system_slots(mgr: Any, s: Any) -> Iterator[Slot]:
     """Every formula, command and table text system `s` stores, read
     through its chain (`system_value` / `system_library`); each writer
@@ -1004,6 +1014,57 @@ def system_slots(mgr: Any, s: Any) -> Iterator[Slot]:
             cur[_k] = t
             mgr.system_rule_write(s, "line_kinds", cur)
         yield from _los_slot(f"line kind `{kname}`", kspec, kset, ())
+    # #640: a stack group's pick, when it is an expression.
+    groups = mgr.system_value(s, "modifier_stack_groups") or {}
+    for gname, grp in sorted((groups if isinstance(groups, dict)
+                              else {}).items()):
+        pick = grp.get("pick") if isinstance(grp, dict) else None
+        if not _str(pick) or pick in ("highest", "lowest"):
+            continue
+
+        def gset(p: Tuple[str, ...], t: str, _g: str = gname) -> None:
+            cur = copy.deepcopy(mgr.system_value(s, "modifier_stack_groups"))
+            cur[_g]["pick"] = t
+            mgr.system_rule_write(s, "modifier_stack_groups", cur)
+        yield Slot(f"modifier stack group `{gname}` pick", pick, "eval",
+                   frozenset({"stack_candidates", "stack_base"}),
+                   write=_w(gset, ("pick",)))
+    # The look rules hold JSON: their effects' conditions.
+    for k in _LOOK_RULES:
+        try:
+            look = json.loads(mgr.system_value(s, k) or "{}")
+        except ValueError:
+            continue
+
+        def eset(p: Tuple[str, ...], t: str, _k: str = k) -> None:
+            cur = {"sprite_effects":
+                   json.loads(mgr.system_value(s, _k) or "{}")}
+            set_in(cur, p, t)
+            mgr.system_rule_write(s, _k, json.dumps(cur["sprite_effects"],
+                                                    ensure_ascii=False))
+        for slot in walk_data(f"rule `{k}`", {"sprite_effects": look},
+                              setter=eset):
+            yield slot
+    # The vars new units, matches, maps and split snake heads start with:
+    # dotted paths, whose values may hold actions, modifiers, hooks.
+    for k, noun in _DEFAULT_VAR_RULES:
+        vals = mgr.system_value(s, k) or {}
+        for path, val in sorted((vals if isinstance(vals, dict)
+                                 else {}).items()):
+            parts = tuple(str(path).split("."))
+            node: Any = val
+            for seg in reversed(parts):
+                node = {seg: node}
+
+            def vset(p: Tuple[str, ...], t: str, _k: str = k,
+                     _path: str = path, _n: int = len(parts)) -> None:
+                cur = copy.deepcopy(mgr.system_value(s, _k))
+                if len(p) <= _n:
+                    cur[_path] = t
+                else:
+                    set_in(cur[_path], p[_n:], t)
+                mgr.system_rule_write(s, _k, cur)
+            yield from walk_data(noun, node, setter=vset)
     defaults = mgr.system_value(s, "default_entity_passives") or []
     for i, spec in enumerate(defaults if isinstance(defaults, list) else []):
         if not isinstance(spec, dict):
