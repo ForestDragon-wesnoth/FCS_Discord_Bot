@@ -17372,7 +17372,7 @@ def _stringify(v: Any, limit: int = _DEFAULT_SIZE_LIMIT) -> str:
 
 # --- public validation helper -----------------------------------------------
 
-def normalize_body_source(src: str) -> str:
+def normalize_body_source(src: str, code: bool = True) -> str:
     """Translate the two-character documentation escapes `\\n` and
     `\\t` (literal backslash + n / backslash + t) into the real
     characters Python's parser expects.
@@ -17395,10 +17395,31 @@ def normalize_body_source(src: str) -> str:
     A line break inside a string literal (`say('a\\nb')`, a body handed
     to schedule() as text) stays an escape there: the plain translation
     is taken when it parses, else the one that leaves string literals
-    alone when THAT parses (body_text_map)."""
+    alone when THAT parses (body_text_map).
+
+    A formula written as code, all of it inside `...` or a ``` block, is the
+    text inside (`code` False for a text that is no formula)."""
     if not isinstance(src, str):
         return src
+    if code and "`" in src:
+        a, b = code_range(src)
+        src = src[a:b]
     return _normalized(src)
+
+
+_CODE_MARKS = re.compile(
+    r"\s*(?:```(?:[\w+#-]*(?:\n|\\n))?(.*)```|``([^`]+)``|`([^`]+)`)\s*\Z",
+    re.DOTALL)
+
+
+def code_range(src: str) -> Tuple[int, int]:
+    """Where the formula of `src` stands: inside the backticks that wrap
+    all of it (`...`, ``...``, or a ``` block with its language word),
+    else the whole text. No formula starts with a backtick."""
+    mo = _CODE_MARKS.match(src)
+    if mo is None or "```" in (mo.group(1) or ""):
+        return 0, len(src)
+    return mo.span(mo.lastindex)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -17424,10 +17445,12 @@ def body_text_map(src: str, in_strings: bool) -> Tuple[str, List[int]]:
     """`src` with the two-character `\\n` / `\\t` read as a line break and
     a tab, and each result character's offset in `src`. With `in_strings`
     a string literal keeps its escapes, and a real line break inside a
-    one-line literal becomes one."""
+    one-line literal becomes one. Backticks around all of it are left out
+    (code_range)."""
     out: List[str] = []
     back: List[int] = []
-    quote, comment, i, n = "", False, 0, len(src)
+    quote, comment = "", False
+    i, n = code_range(src)
 
     def put(text: str, at: int) -> None:
         out.append(text)

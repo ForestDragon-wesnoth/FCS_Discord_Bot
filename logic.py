@@ -9577,6 +9577,35 @@ def brief_value(v: Any, limit: int = 80) -> str:
     return t if len(t) <= limit else t[:limit].rstrip() + " ..."
 
 
+# A cell as the bot prints it: `(3,4)`, `3,4`, `[3, 4]`.
+_CELL_WORD = re.compile(
+    r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)|\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]"
+    r"|(-?\d+),(-?\d+)")
+_CELL_HEAD = re.compile(r"\(-?\d+,")
+_CELL_TAIL = re.compile(r"-?\d+\)")
+
+
+def cell_of_word(word: str) -> Optional[Tuple[str, str]]:
+    """The x and y (as typed) of a word that is a cell, or None."""
+    mo = _CELL_WORD.fullmatch(word)
+    if mo is None:
+        return None
+    x, y = (g for g in mo.groups() if g is not None)
+    return x, y
+
+
+def join_cell_words(words: List[str]) -> List[str]:
+    """`words` with a cell typed with a space in it (`(3, 4)`, two words)
+    as one."""
+    out: List[str] = []
+    for w in words:
+        if out and _CELL_TAIL.fullmatch(w) and _CELL_HEAD.fullmatch(out[-1]):
+            out[-1] += w
+        else:
+            out.append(w)
+    return out
+
+
 def team_text(v: Any) -> Any:
     """A team var's value as the text the engine compares: a number or bool
     becomes text (`1`, `1.0` and "1" are one team; True is "true"), None and

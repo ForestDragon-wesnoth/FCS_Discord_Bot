@@ -34,7 +34,7 @@ from sprite_render import (
 from logic import LOCAL_WORKSPACE
 from storage import open_workspaces, load_local_settings, local_persistence_note
 from vtt_commands import (registry, _view_pov, split_command_line,
-                          quote_unclosed, shape_command)
+                          quote_unclosed, in_fence, shape_command)
 from completion import apply_completion, format_candidates
 
 
@@ -642,8 +642,12 @@ class GuiApp:
         # JSON spans lines), wherever it sits in the block, and so does a
         # line whose quote is still open (a multi-line body).
         lines: List[str] = []
-        for raw in block.splitlines():
+        every = block.splitlines()
+        for at, raw in enumerate(every):
             ln = raw.strip()
+            if lines and in_fence(lines[-1], every[at:]):
+                lines[-1] += "\n" + raw.rstrip()   # a ``` block, as typed
+                continue
             if (lines and not ln.startswith("!")
                     and shape_command(lines[-1].split("\n", 1)[0])):
                 # A shape mask's rows keep their indentation (a space is a

@@ -47,10 +47,15 @@ def _command_lines(content: str, prefix: str) -> List[str]:
     """The commands of a message, one per line (blank and `#` lines
     dropped), except that the lines after a `template import` line that
     don't start with the prefix continue it (its JSON spans lines), and so
-    do those after a line with a quote still open (a multi-line body), as
-    in the GUI."""
+    do those after a line with a quote or a ``` block still open (a
+    multi-line body), as in the GUI."""
     out: List[str] = []
-    for ln in content.splitlines():
+    every = content.splitlines()
+    for at, ln in enumerate(every):
+        if out and vtt_commands.in_fence(_strip_prefix(out[-1], prefix),
+                                         every[at:]):
+            out[-1] += "\n" + ln.rstrip()      # a ``` block, as typed
+            continue
         if (out and vtt_commands.shape_command(
                 _strip_prefix(out[-1].split("\n", 1)[0], prefix))
                 and not (prefix and ln.strip().startswith(prefix))):

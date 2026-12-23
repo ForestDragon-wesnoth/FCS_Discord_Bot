@@ -64208,8 +64208,10 @@ HARNESS-ALLOWS-ERRORS (a usage refusal on purpose)
 !ent looks hero "[{"glyph": "a"}]"
 ?? always: glyph "a"
 !passive add hero p on_turn_start "None"
-!passive data hero p a {"x": 1}
+!passive data hero p a "{x: 1}"
 ?? wrap the JSON in single quotes
+!passive data hero p a {"x": 1}
+!assert "passive_get('hero', 'p', 'a') == {'x': 1}"
 !ent set_var hero actions.stab.target none
 !ent set_var hero actions.stab.body "None"
 !ent set_var hero kit.actions.stab.target none

@@ -34,7 +34,7 @@ from vtt_commands import (registry, _usage_tokens, _split_top, _usage_tails,
 # Placeholder names whose words are free values (numbers, formulas, text,
 # new names): nothing to offer.
 _FREE_SLOTS = {
-    "half_angle", "new_pid", "dy_or_n",
+    "half_angle", "new_pid",
     "x", "y", "x1", "y1", "x2", "y2", "n", "value", "formula", "body", "dice",
     "hp", "maxhp", "w", "h", "number", "delay", "delta", "level", "duration", "count",
     "r", "radius", "dx", "dy", "expansion", "params", "spec", "json", "text", "mask",
@@ -51,7 +51,7 @@ _FREE_SLOTS = {
     # L151: numbers, text, formulas and new names.
     "amount", "format", "expression", "expr", "entries", "X", "sprite",
     "sprite:weight", "hours", "seconds", "identity", "arg", "description",
-    "dice_or_list", "length", "cells:word", "dx_or_dir",
+    "dice_or_list", "length", "cells:word",
     # The formula index's search (#203) and `!var rename` (#204).
     "query", "new_path",
     # A named selector's `!find` words (#151).

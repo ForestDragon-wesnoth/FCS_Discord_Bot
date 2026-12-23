@@ -904,7 +904,7 @@ class Action:
             target_refuses_tags=filters.get("target_refuses_tags"),
             actor_requires_tags=filters.get("actor_requires_tags"),
             actor_refuses_tags=filters.get("actor_refuses_tags"),
-            say_format=normalize_body_source(say_format),
+            say_format=normalize_body_source(say_format, code=False),
             prepare=prepare, cost=cost, affects=affects,
             target_condition=target_condition,
             cancelled_action_cost=cancel_cost, reaction=reaction,
@@ -2651,6 +2651,26 @@ def parse_args_tokens(tokens: List[str],
 # Target parsing (per declared target_type)
 # ----------------------------------------------------------------------
 
+def _spread_cells(tokens: List[str], limit: Optional[int]) -> List[str]:
+    """The target's words with cells typed as one word (`(3,4)`, `3,4`) as
+    their two numbers: the words a location target starts with, at most
+    `limit` cells of them."""
+    from logic import cell_of_word, join_cell_words
+    if not any("," in t for t in tokens[:2 if limit else None]):
+        return tokens
+    out: List[str] = []
+    joined = join_cell_words(tokens)
+    for i, t in enumerate(joined):
+        cell = cell_of_word(t)
+        if cell is not None and (limit is None or i < limit):
+            out += cell
+        elif cell is None and limit is None and "=" in t:
+            return out + joined[i:]
+        else:
+            out.append(t)
+    return out
+
+
 def parse_target(
     target_type: str, tokens: List[str], match: "Match",
     actor: Optional[str] = None,
@@ -2736,6 +2756,8 @@ def parse_target(
         tokens = rest
         if map_name is not None and map_of is not None:
             map_name = map_of(map_name)
+        tokens = _spread_cells(tokens, 1 if target_type == "location"
+                               else None)
     if target_type == "none":
         return None, list(tokens)
     if target_type == "entity":
