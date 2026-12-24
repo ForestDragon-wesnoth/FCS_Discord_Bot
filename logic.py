@@ -2402,7 +2402,10 @@ def parse_move_words(text: str) -> List[Tuple[str, int]]:
         if nxt != ",":
             # A count before a direction (`2 right`) wins.
             if normalize_direction(nxt) is None:
-                raise VTTError(f"'{nxt}' is not a direction.")
+                raise VTTError(
+                    f"'{nxt}' is not a direction."
+                    + (f" To go to a cell: `!ent tp <id> {t} {nxt}`."
+                       if nxt.isdigit() and len(tokens) == 2 else ""))
             moves.append((nxt, n))
             open_last = False
             i += 2
@@ -11064,6 +11067,90 @@ def checked_unit_vars(vars_: Any, vitals: Iterable[str], where: str,
     return out
 
 
+_NEW_VAR_RULES = {
+    "hp_var": "hp", "max_hp_var": "max_hp", "turnorder_var": "initiative",
+    "team_var": "team", "tags_var": "tags", "size_num_var": "size_num",
+    "size_text_var": "size_text", "size_total_var": "size_total",
+    "disguise_var": "disguise", "sprite_effects_var": SPRITE_EFFECTS_KEY,
+    "passive_sources": "equipped"}
+
+
+def checked_new_var(path: str, value: Any, rule: Callable[[str, Any], Any],
+                    who: str, *, sources: Optional[List[str]] = None,
+                    known_funcs: Any = frozenset()) -> Any:
+    """`value` for the var at dotted `path` of a unit about to exist (a
+    `key=value` of `!ent add`, a spawn's `set.`, a default var) or of a
+    corpse, held to the checks write_var makes on the path; the whole vars
+    then pass the spawn's own (vitals, team, schemas, the size number).
+    `rule(name, default)` reads the gamerules."""
+    names = {k: str(rule(k, d) or d) for k, d in _NEW_VAR_RULES.items()}
+    check_store_path(path, f"{who}: the path")
+    msg = reserved_var_path_error(path, who)
+    if msg:
+        raise VTTError(msg)
+    segs = path.split(".")
+    if TEMPLATE_MARKER in segs or TEMPLATE_REMOVED in segs:
+        raise VTTError(f"{who}: `{TEMPLATE_MARKER}` / `{TEMPLATE_REMOVED}` "
+                       f"belong to partial templates and can't be set.")
+    one = {names[k] for k in ("hp_var", "max_hp_var", "turnorder_var",
+                              "team_var", "size_num_var")}
+    if len(segs) > 1 and segs[0] in one:
+        raise VTTError(f"{who}: `{segs[0]}` holds one value; nothing nests "
+                       f"under it.")
+    if segs[0] in (names["size_text_var"], names["size_total_var"]):
+        raise VTTError(f"{who}: `{segs[0]}` is derived from "
+                       f"`{names['size_num_var']}`; set the size number "
+                       f"there.")
+    if segs[0] == HOME_TEAM_KEY:
+        raise VTTError(f"{who}: " + home_team_write_error(
+            None, names["team_var"]))
+    if path == "__size_total_mode" and value not in ("body", "sum", "max"):
+        raise VTTError(f"{who}: `{path}` is body, sum or max.")
+    if path == "__size_parts_inherit" and not isinstance(value, bool):
+        raise VTTError(f"{who}: `{path}` is true or false.")
+    value = _own_value(value)
+    check_live_markers(value, who)
+    value = checked_tag_vars(path, value, names["tags_var"], who)
+    checked_glyph_write(path, value, who, ("", names["disguise_var"]))
+    check_effect_write(path, value, names["sprite_effects_var"], who)
+    if sources is None:
+        sources = [r.strip() for r in names["passive_sources"].split(",")
+                   if r.strip()]
+    bad = held_passive_write_problem(path, value, sources, known_funcs)
+    if bad:
+        raise VTTError(f"{who}: {bad}")
+    return value
+
+
+def check_template_looks(tpl: Any, name: str) -> None:
+    """Refuse a glyph or sprite effect in an entity template (its parts
+    too) that a unit's own var couldn't hold, when one is typed or
+    imported; a template saved by an older build still loads."""
+    def plain(v: Any) -> bool:
+        return not (isinstance(v, dict)
+                    and any(str(k).startswith("__") for k in v))
+    if not isinstance(tpl, dict) or tpl.get("kind") == "partial":
+        return
+    parts = tpl.get("parts") or []
+    units = [(f"template `{name}`", tpl)] + [
+        (f"template `{name}` part `{p.get('id') or p.get('name') or k}`", p)
+        for k, p in (parts.items() if isinstance(parts, dict)
+                     else enumerate(parts)) if isinstance(p, dict)]
+    for who, u in units:
+        vars_ = u.get("vars")
+        if not isinstance(vars_, dict):
+            continue
+        vn = u.get("var_names") if isinstance(u.get("var_names"), dict) \
+            else {}
+        dis = str(vn.get("disguise_var") or "disguise")
+        fx = str(vn.get("sprite_effects_var") or SPRITE_EFFECTS_KEY)
+        for key in ("glyph", "glyphs", dis):
+            if key in vars_ and plain(vars_[key]):
+                checked_glyph_write(key, vars_[key], who, ("", dis))
+        if fx in vars_ and plain(vars_[fx]):
+            check_effect_write(fx, vars_[fx], fx, who)
+
+
 # Status instance fields the engine does arithmetic on (stacking, extend,
 # counters, the `name(level)` display).
 STATUS_NUMBER_FIELDS: Tuple[str, ...] = ("level", "duration")
@@ -11616,8 +11703,11 @@ def passive_hooks(when: Any) -> List[str]:
                            f"in a row, or one at an end).")
         if w not in HOOK_NAMES and not is_event_hook(w):
             allowed = ", ".join(sorted(HOOK_NAMES))
+            near = near_names(w, HOOK_NAMES, 70)
             raise VTTError(
-                f"Unknown passive hook '{w}'. Allowed: {allowed}; "
+                f"Unknown passive hook '{w}'. "
+                + (f"Did you mean {', '.join(f'`{n}`' for n in near)}? "
+                   if near else "") + f"Allowed: {allowed}; "
                 f"or a custom event subscription 'event:<name>'.")
         if w in out:
             raise VTTError(f"`{when}` names `{w}` twice.")
@@ -13330,7 +13420,8 @@ def near_names(token: str, pool: Any, threshold: int,
     """The names of `pool` at least `threshold`% similar to `token`
     (difflib's ratio), closest first, at most `most`. Names that are
     `token` apart from their digits (`hunter2` for `hunter3`) never count:
-    a typed digit is a choice, not a slip (user call)."""
+    a typed digit is a choice, not a slip (user call). A name that differs
+    in its capitals alone comes first."""
     import difflib as _dl
     if threshold <= 0:
         return []
@@ -13339,7 +13430,11 @@ def near_names(token: str, pool: Any, threshold: int,
     scored = []
     for name in dict.fromkeys(str(p) for p in pool):
         nl = name.lower()
-        if nl == low or _digitless(nl) == bare:
+        if nl == low:
+            if name != str(token):
+                scored.append((-101.0, name))
+            continue
+        if _digitless(nl) == bare:
             continue
         r = _dl.SequenceMatcher(None, low, nl).ratio() * 100
         if r >= threshold:
@@ -30163,6 +30258,44 @@ class Match:
                     detached += 1
         return detached
 
+    def checked_tile_fields(self, fields: Dict[str, Any]) -> Dict[str, Any]:
+        """The fields a placement sets over its template's data (dotted
+        paths), each held to what a tile takes there, as `!tile set`
+        does."""
+        bad = {k for k in fields
+               if str(k).split(".")[0] in TILE_RESERVED_KEYS}
+        if bad:
+            raise VTTError(f"placement overrides may not use reserved keys: "
+                           f"{', '.join(sorted(bad))}.")
+        out: Dict[str, Any] = {}
+        for path, value in fields.items():
+            check_store_path(path, "tile path")
+            value = checked_facing_data(path, self.tile_data_value(path,
+                                                                   value))
+            checked_glyph_write(path, value, "tile")
+            checked_lifetime_when(path, value, zone=False)
+            out[path] = value
+        return out
+
+    def placed_tile_data(self, name: str,
+                         overrides: Optional[Dict[str, Any]]
+                         ) -> Dict[str, Any]:
+        """A copy of template `name`'s data with the placement `overrides`
+        (dotted paths) on top; raises what a placement refuses."""
+        tile: Dict[str, Any] = copy.deepcopy(self.tile_templates[name].data)
+        for path, value in self.checked_tile_fields(overrides or {}).items():
+            node = tile
+            segs = path.split(".")
+            for i, seg in enumerate(segs[:-1]):
+                node = node.setdefault(seg, {})
+                if not isinstance(node, dict):
+                    raise VTTError(
+                        f"tile template `{name}` holds a value at "
+                        f"'{'.'.join(segs[:i + 1])}', so `{path}` can't be "
+                        f"set under it.")
+            node[segs[-1]] = copy.deepcopy(value)
+        return tile
+
     def place_tile_template(
         self, name: str, x: int, y: int,
         *, overrides: Optional[Dict[str, Any]] = None,
@@ -30194,19 +30327,7 @@ class Match:
                 f"tile ({x},{y}) already has data; pass replace=True "
                 f"or delete first."
             )
-        tpl = self.tile_templates[name]
-        tile: Dict[str, Any] = copy.deepcopy(tpl.data)
-        if overrides:
-            bad = TILE_RESERVED_KEYS & overrides.keys()
-            if bad:
-                raise VTTError(
-                    f"placement overrides may not use reserved keys: "
-                    f"{', '.join(sorted(bad))}."
-                )
-            if FACING_FIELD in overrides:
-                overrides = dict(overrides, **{FACING_FIELD: self.checked_facing(
-                    overrides[FACING_FIELD])})
-            tile.update(copy.deepcopy(overrides))
+        tile = self.placed_tile_data(name, overrides)
         tile["_template"] = name
         mp.tiles[(x, y)] = tile
         # Units standing there step onto the new tile (#557).
@@ -37089,6 +37210,9 @@ class Match:
             else self.rules.get("temp_hp_sources", "shields")
         shield_roots = {r.strip() for r in str(raw).split(",") if r.strip()}
 
+        sides = {str(self.rules.get("footprint_width_var", "footprint_w")),
+                 str(self.rules.get("footprint_height_var", "footprint_h"))}
+
         def num(v: Any) -> bool:
             return isinstance(v, (int, float)) and not isinstance(v, bool)
         for segs, v in leaves:
@@ -37124,6 +37248,13 @@ class Match:
             if prob is None and len(segs) == 3 and segs[0] in shield_roots \
                     and field in ("amount", "priority") and not num(v):
                 prob = f"a shield's {field} is a number"
+            if prob is None and len(segs) == 1 and field in sides:
+                try:
+                    ok = float(v) >= 1 and float(v) == int(float(v))
+                except (TypeError, ValueError, OverflowError):
+                    ok = False
+                if not ok:
+                    prob = "a body's side is a whole number, 1 or more"
             if prob and warn_once(("data", self.id, e.id, where)):
                 out.append(f"⚠️ `{e.id}`.{where}: {prob}; the engine "
                            f"can't use it (data_warnings).")
@@ -39359,11 +39490,7 @@ class Match:
             return
         self.sync_var_names(e)
         r = self.rules
-        vitals = {str(r.get("hp_var", "hp")), str(r.get("max_hp_var",
-                                                        "max_hp")),
-                  str(r.get("turnorder_var", "initiative"))}
         team_v = str(r.get("team_var", "team"))
-        num_v, text_v, total_v = self.size_names()
         for path, value in sets.items():
             path = str(path)
             who = f"{where} `set.{path}`"
@@ -39373,39 +39500,11 @@ class Match:
                     raise VTTError(f"{who}: a display name is text.")
                 e.name = str(value).strip()
                 continue
-            check_store_path(path, f"{who}: the path")
-            msg = reserved_var_path_error(path, who)
-            if msg:
-                raise VTTError(msg)
-            segs = path.split(".")
-            if TEMPLATE_MARKER in segs or TEMPLATE_REMOVED in segs:
-                raise VTTError(f"{who}: `{TEMPLATE_MARKER}` / "
-                               f"`{TEMPLATE_REMOVED}` belong to partial "
-                               f"templates and can't be set.")
-            if len(segs) > 1 and segs[0] in vitals | {team_v, num_v}:
-                raise VTTError(f"{who}: `{segs[0]}` holds one value; "
-                               f"nothing nests under it.")
-            if segs[0] in (text_v, total_v):
-                raise VTTError(f"{who}: `{segs[0]}` is derived from "
-                               f"`{num_v}`; set the size number there.")
-            if segs[0] == HOME_TEAM_KEY:
-                raise VTTError(f"{who}: " + home_team_write_error(
-                    None, team_v))
-            value = _own_value(value)
-            check_live_markers(value, who)
+            value = checked_new_var(
+                path, value, r.get, who,
+                sources=self._effective_passive_sources(e),
+                known_funcs=self.formula_functions.keys())
             check_no_value_ancestor(e.vars, path, who)
-            value = checked_tag_vars(path, value,
-                                     str(r.get("tags_var", "tags")), who)
-            checked_glyph_write(path, value, who,
-                                ("", str(r.get("disguise_var",
-                                               "disguise"))))
-            check_effect_write(path, value, str(r.get(
-                "sprite_effects_var", SPRITE_EFFECTS_KEY)), who)
-            bad = held_passive_write_problem(
-                path, value, self._effective_passive_sources(e),
-                self.formula_functions.keys())
-            if bad:
-                raise VTTError(f"{who}: {bad}")
             if path == team_v:
                 # A direct team write (#344): the home team of a unit
                 # arriving with team statuses.
@@ -42673,6 +42772,14 @@ class Match:
                 f"corpse `{cid}`: `{top}` is derived by the engine (sizes); "
                 f"write its size number instead.")
 
+    def _corpse_rule(self, corpse: Any) -> Callable[[str, Any], Any]:
+        """Reads a gamerule as a corpse does: a rule naming a var gives the
+        name the body was kept under."""
+        ent = corpse.get("entity") if isinstance(corpse, dict) else None
+        names = (ent or {}).get("var_names") or {}
+        return lambda key, default=None: names.get(key) or self.rules.get(
+            key, default)
+
     def corpse_vars_of(self, cid: str) -> Optional[Dict[str, Any]]:
         """The vars of the corpse of `cid` (the stored dict, read only), or
         None without a corpse."""
@@ -42709,8 +42816,14 @@ class Match:
         value before (None when absent). Store checks only (see above)."""
         x, y, corpse, mp = self._corpse_rec(cid)
         self._corpse_write_check(cid, path, corpse)
+        who = f"corpse `{cid}`"
+        value = checked_new_var(path, value, self._corpse_rule(corpse), who,
+                                known_funcs=self.formula_functions.keys())
+        num_v = self._corpse_rule(corpse)("size_num_var", "size_num")
+        if path == num_v:
+            value = self.checked_size_value(value, f"{who}.{num_v}")
         cur = jcopy(self.corpse_vars_of(cid) or {})
-        check_no_value_ancestor(cur, path, f"corpse `{cid}`")
+        check_no_value_ancestor(cur, path, who)
         keys = path.split(".")
         node = cur
         for k in keys[:-1]:
@@ -43710,6 +43823,11 @@ class Match:
                                      self.rules.get("tags_var", "tags"))
         new_vars = self.schema_checked(f"`{e.id}` (transform)", new_vars, "",
                                        new_vars, about=e.id)
+        num_v = self.size_names()[0]
+        if self.sizes_on() and num_v in new_vars:
+            # As a spawn of the form does (a category name converted).
+            new_vars[num_v] = self.checked_size_value(
+                new_vars[num_v], f"`{e.id}`.{num_v} (transform)")
         if hp_var not in new_vars:
             raise VTTError(f"transform: the new form has no `{hp_var}`.")
         # The new body must fit where the unit stands (its own parts, which
@@ -48754,6 +48872,77 @@ class Match:
                     f"(`!tile def list`), got {value!r}; `!tile place` "
                     f"places one.")
         return value
+
+    def cell_data_problem(self, kind: str, path: Any, value: Any
+                          ) -> Optional[str]:
+        """What is wrong with `value` at data path `path` of a `kind` (tile
+        or zone; a template's or a definition's data too): a block / opaque
+        / move_block condition that can't run (those fail open), a lifetime
+        that isn't a number, a successor this match lacks, a tile hook that
+        doesn't exist or can't run. None when the engine can use it; the
+        value is stored either way."""
+        from formula import FormulaError, validate_formula
+        path = str(path)
+
+        def broken(text: Any, mode: str) -> Optional[str]:
+            if not isinstance(text, str) or not text.strip():
+                return None
+            try:
+                validate_formula(text, mode=mode,
+                                 known_funcs=frozenset(self.formula_functions))
+            except FormulaError as ex:
+                return str(ex)
+            return None
+
+        if path in ("block", "opaque") or path == "move_block" \
+                and kind == "zone":
+            why = broken(value, "eval")
+            if why:
+                return (f"`{path}` isn't a working formula ({why}); until it "
+                        f"is fixed it never "
+                        f"{'hides' if path == 'opaque' else 'blocks'}.")
+        elif path == LIFETIME_KEY:
+            if _lifetime_number({path: value}) is None:
+                return (f"`{path}` counts down only as a number; "
+                        f"{value!r} never runs out.")
+        elif path == LIFETIME_INTO_KEY:
+            have, what, new = (
+                (self.zone_definitions, "zone definition", "!zone def new")
+                if kind == "zone" else
+                (self.tile_templates, "tile template", "!tile def new"))
+            if value not in (None, "", False) and not (
+                    isinstance(value, str) and value in have):
+                return (f"this match has no {what} {value!r}, so nothing "
+                        f"takes the {kind}'s place when it expires (`{new}` "
+                        f"makes one).")
+        elif kind == "tile" and path.split(".")[0] == "hooks":
+            rest = path.split(".")[1:]
+            hooks = {rest[0]: value} if len(rest) == 1 else \
+                value if not rest and isinstance(value, dict) else {}
+            if not hooks and (rest or value not in ({}, None)):
+                return ("a tile's `hooks` holds a formula text by hook name "
+                        "(`!tile hook <x> <y> <when> <formula>`).")
+            for when, body in hooks.items():
+                if when not in TILE_HOOK_NAMES:
+                    return (f"`{when}` isn't a tile hook, so it never runs "
+                            f"({', '.join(sorted(TILE_HOOK_NAMES))}).")
+                why = ("it isn't a text" if not isinstance(body, str)
+                       else broken(body, "exec"))
+                if why:
+                    return f"the hook `{when}` can't run: {why}"
+        return None
+
+    def surface_cell_data(self, kind: str, where: str, path: Any,
+                          value: Any) -> None:
+        """cell_data_problem for a formula's write, said once a command
+        (rule data_warnings): `where` names the tile or zone. A private
+        line, since a view may not see what a hook writes."""
+        if not self.rules.get("data_warnings", True):
+            return
+        why = self.cell_data_problem(kind, path, value)
+        if why and warn_once(("cell", self.id, where, str(path))):
+            self.surface_log(self.private_lines(
+                [f"⚠️ {where}: {why} (data_warnings)"]))
 
     def tile_face(self, x: int, y: int, raw: Any, mp: "Map") -> Direction:
         """Turn the tile at (x, y) of map `mp` to `raw` (a direction, or

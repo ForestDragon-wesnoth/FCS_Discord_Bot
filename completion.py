@@ -28,7 +28,7 @@ from vtt_commands import (registry, _usage_tokens, _split_top, _usage_tails,
                           _is_option_group, _is_variadic, _OPTION_WORD,
                           _SUB_ALIASES, _FLAG_WORDS, _query_pov,
                           _TEMPLATE_EDIT_FIELDS, _pov_hides, _MAP_LAYERS,
-                          _ENT_CORPSE_SUBS,
+                          _ENT_CORPSE_SUBS, _apostrophe, escaped_apostrophes,
                           _view_pov)
 
 # Placeholder names whose words are free values (numbers, formulas, text,
@@ -897,7 +897,7 @@ if _DRIFT:
 def _split_words(text: str) -> Optional[List[str]]:
     """The words of `text` (quotes honoured), or None inside an open quote."""
     try:
-        lex = shlex.shlex(text, posix=True)
+        lex = shlex.shlex(escaped_apostrophes(text), posix=True)
         lex.whitespace_split = True
         lex.commenters = ""
         return list(lex)
@@ -1109,7 +1109,7 @@ def _open_quote(body: str) -> Optional[int]:
             if c == "\\":
                 i += 2
                 continue
-            if c in "\"'":
+            if c in "\"'" and not _apostrophe(body, i):
                 quote, start = c, i + 1
         elif c == quote:
             quote = None

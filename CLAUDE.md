@@ -663,7 +663,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-70 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-71 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -1237,7 +1237,8 @@ wherever a function takes an x / y pair (`formula._coord_lists`, every
 built-in with `x, y` / `x1, y1` / `from_x, from_y` / `origin_x,
 origin_y` parameters): `[x, y]` fills both, an `[x, y, map]` cell's map
 goes to the function's map slot, and a function without one (it works
-on its unit's or zone's map) refuses a cell on another map; a call that
+on its unit's or zone's map) refuses a cell on another map, a cell given
+by keyword (`x=[2, 2, 'deck']`) judged the same way (1703); a call that
 fails with a map's name among its plain arguments says where a map
 goes (877). `get(container, key)`
 reads a list index / dict key / dotted path (subscripts are banned). Stored
@@ -1700,6 +1701,18 @@ descriptions (pass numbers point at `docs/audit_history.md`):
   under 20 random rule values, with every unit made 2x2, and typed by a
   player with every command opened. Set the overrides on the match directly
   (60 `!host access` commands per scenario cost more than the scenario).
+  Pass 71 added: formula arguments by keyword (every documented name, every
+  parameter), each plain argument as `$('...')`, typed cells in their three
+  spellings, the native condition shortcuts off.
+- **One odd value, every route** (71): the same bad value (a two-character
+  glyph, a text where a number goes, a derived var, a broken formula)
+  written to a unit, a status, a zone and a tile through each command and
+  function that can store it, the answers side by side in a table: the
+  route that takes what the others refuse is the bug. Half of pass 71's
+  store fixes.
+- **Reads sweep** (71): at each scenario's end, every read command and
+  every read-only function over the names on the board: no crash, no state
+  change, nothing slow (160,000 reads).
 - **Metamorphic checks** (58): at each scenario's end, `!match clone`,
   export / import, prefab save + stamp, template save + spawn, `!map copy`
   and a rename there and back, each compared with the original.
@@ -1945,7 +1958,22 @@ hardcodes**.
   (1690). Each is tagged as a line about the unit, so a
   team view that can't see it drops it, and said once per command
   (`logic.WARNED_ONCE` / `warn_once(key)`, a set `_run_top` gives each
-  outer command).
+  outer command). A footprint side that isn't a whole number of 1 or more is
+  named too. Zone and tile data (71, 1705): `Match.cell_data_problem` (a
+  block / opaque / move_block formula with an error, an `expires_in` that
+  isn't a number, an `expires_into` the match lacks, a tile hook that
+  doesn't exist or can't run) behind the commands' own warnings
+  (`_cell_data_warning`, whatever the rule says) and, under the rule, a
+  formula's tile_set / zone_set (`surface_cell_data`, a private line).
+- **New vars are held to write_var's checks** (71, 1704): a var given
+  before its unit is in play goes through `logic.checked_new_var` (reserved
+  paths, partial markers, nesting under a vital / team / size number, the
+  derived size pair, tags, glyphs, sprite effects, held passives; `!ent add
+  key=`, `!defvar add`, spawn overrides, a corpse's `corpse_var_set`), a
+  template's through `check_template_looks` (`!template set` / `import`).
+  A NEW route that stores a unit's vars calls one of them. Formula summon /
+  transform dicts stay lenient on glyphs and effects: they carry stored
+  snapshots.
 - **Commands:** `!ent` add / remove / rename / info / dump / diff / set_var /
   set_vars / unset_var / hp / init / tp / move / push / pull / swap / face /
   kill / revive / clone / copy / transfer / transform / revert / status /
@@ -3901,6 +3929,16 @@ hardcodes**.
   one). A line that leaves a block open goes on up to the closing ```, blank,
   `#` and `!` lines included, on Discord, in the GUI and `!run` files when
   the block closes later (`in_fence`), in the CLI until it does.
+- **Text as people type it** (71, 1699): a `'` after a letter or digit is an
+  apostrophe and opens no quote (`_apostrophe`; `f'...'` aside); a call or an
+  index typed without quotes around the formula keeps the quotes inside its
+  brackets (`_formula_span`: `!eval say('hi')`); the tail of a command that
+  takes a sentence is kept as typed (`_TEXT_HEADS`: say, log add, remind,
+  match pause, deny, history note, describe, zone legend, status message /
+  team_label, template notes; add a new free-text command there), as is a
+  `!macro set` body (`_RAW_MACRO_TAIL`), whose lines split on `;` outside
+  quotes. completion.py's splitter follows the same rules. `!func def <name>
+  "<body>"` defines a function without parameters.
 - **Typed cells** (user call, 1640): `(3,4)`, `(3, 4)`, `[3, 4]` and `3,4`
   are two words wherever the command's usage takes `<x> <y>` (a shape
   too): `_typed_cells`, before `_slot_keywords`, reads the usage forms
@@ -4093,7 +4131,10 @@ hardcodes**.
   way, naming `new` or the data command (`_names_second_word`); a usage
   that is one long form shows its closest alternatives (`_LONG_FORM`).
   `show` and `info` stand for each other where a command has one of them
-  (1669, 1671).
+  (1669, 1671). `_CROSS_REFS` also holds `(root, "*")`
+  entries for a word no subcommand is close to and tips for a command typed
+  without its arguments, and a channel without a match names the ids to
+  `!match use` (`_no_match_text`; 1701).
 - **Forgiving forms** (#584, #598, user picks, 1373-1374): `!ent move` /
   `!ent push` take count and direction in either order (`logic.
   parse_move_words`: a count before a direction wins, a count ending the
@@ -4108,7 +4149,12 @@ hardcodes**.
   usage form the words pick (`[level]`) may be given as `level=2`, never a
   key the form takes as an option itself or a literal flag
   (`_FLAG_WORDS`); a later slot named while an earlier one stays empty, or
-  a slot given both ways, is refused. `!status apply|force` read `level=`
+  a slot given both ways, is refused. A command with several forms (71,
+  1700): the forms whose fixed words fit the typed ones and that have the
+  slot are the candidates (`_fixed_words_fit`, `_named_slots`), then the one
+  whose slot comes next (`_slot_comes_next`), and a flag word after it stays
+  in its place (`!undo command N=1 confirm`, `!dist a b metric=manhattan`).
+  `!status apply|force` read `level=`
   and `duration=` themselves, each usable alone (1374). `!zone hook <name> <when> <formula>`
   / `!tile hook <x> <y> <when> <formula>` set a hook without `add` (the
   bare name / cell lists them); `!mount <rider> <vehicle>` takes a
@@ -4135,7 +4181,12 @@ hardcodes**.
   `suggestion_similarity` % close (difflib, default 75, 0 = off), at most
   3; ids equal apart from digits (and a minted `_<n>` counter,
   `logic._digitless`) never suggest each other; unit candidates
-  are what the channel's view shows (`_refuse_with_suggestions`). A typed
+  are what the channel's view shows (`_refuse_with_suggestions`). A name in
+  other capitals and the id of the unit shown under the typed name (`Big
+  Orc` for `orc_3`, `_ids_shown_as`) come first, and a pick also replaces
+  the word inside `near:<id>:<r>` or `for=<id>` (`_swapped_word`; 1701). A
+  handler that catches a VTTError refuses with `_refuse_ex(ctx, ex)`, which
+  passes a missing unit on to the offer. A typed
   top-level command on a surface with `offer_suggestions` asks the typer
   (Discord `_SuggestView` buttons + No, only the typer; the CLI / GUI
   prompt queues the pick, `ctx.queued`; the harness `?pick <name>|no`);
@@ -5300,7 +5351,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   along (`Match.rename_tile_template`); deleting a used template needs
   `confirm` and detaches them (`_template` cleared, their data stays, so
   a later template of the name takes none of them over;
-  `undefine_tile_template`, user call, 188). A stamp detaches the same
+  `undefine_tile_template`, user call, 188). A placement's overrides are
+  held to what `!tile set` takes, a dotted path nesting in the template's
+  data (`checked_tile_fields`, `placed_tile_data`, which `!tile
+  place_random` runs before it draws dice; 1702). A stamp detaches the same
   way a tile or zone naming a template / definition the match lacks, with
   a note, and `_template` tile data names only a template the match holds
   (Z1+, 955).

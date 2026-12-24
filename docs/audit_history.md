@@ -3602,3 +3602,49 @@ hand; `run_commands.py` 200 boards.
   marker, so a template saved afterwards lost it.
 - Known: a rider that turned to attack keeps that offset from its mount
   until it is turned again, as a turret does.
+
+## Pass 71 (typed text, keyword arguments, and one odd value through every route; scenarios 1699-1705)
+
+- Ran: every scenario again with its formula arguments by keyword (each
+  documented name, then every parameter), with each plain argument written
+  as `$('...')`, with the native condition shortcuts off, and with typed
+  cells in three spellings (4,472 cells); about 32,000 random formula
+  programs and the pure functions against Python; every read command and
+  read-only function after a quarter of the scenarios (160,000 reads); 70
+  examples of the help texts typed; games played by hand (monster taming, a
+  village with hidden roles, a space station of nested maps); a table of
+  odd values written to a unit, a status, a zone and a tile through every
+  route that stores them; the two-worlds view detector over display names
+  (4,142 command pairs); run_commands, run_disk and run_discord on new
+  seeds; the replay differential; the regression in its three modes.
+- Found and fixed:
+  - **Apostrophes and quotes in typed text** (1699): `!say don't wake it`
+    was refused for an unclosed quote, a macro body and a sentence lost
+    their quotes, `!passive add ogre roar on_turn_start say('GRR')` stored
+    `say(GRR)`. `!func def coin "chance(50)"` was refused for a missing
+    parameter list, `!status def list` defined a status named `list`.
+  - **A cell given by keyword lost its map** (1703):
+    `zone_add_cell(name='spill', x=[2, 2, 'deck'])` put the cell on the
+    zone's own map, and `occupies(eid=, x=[..., 'deck'])` answered True for
+    a unit on another one.
+  - **Routes that skipped the checks of `!ent set_var`** (1704): `!ent add
+    key=`, default vars, template edits, spawn overrides, corpse writes and
+    a transform's size number took a two-character glyph, a text in a
+    schema's number and the derived size vars.
+  - **Tile placement** (1702): `cfg.heat=9` stored a key of that name beside
+    the template's `cfg`, a placement took reserved keys and unknown
+    facings, and a refused `!tile place_random` had drawn its dice.
+  - **Values the engine ignores without a word** (1705): `expires_in` as a
+    text, an `expires_into` nothing answers to, an unknown tile hook, a
+    broken condition written by a formula, a zone's own fields written as
+    data; a footprint side of 0.
+  - **`$()` in the group forms** (1700): `!ent group add band $('ogre')`
+    looked for a unit of that text; `metric=`, `N=`, `n=`, `name=` were
+    refused on commands with several forms.
+  - **Refusals that point on** (1701): a missing unit offers the one shown
+    under the typed name or in other capitals, in every command (59 handlers
+    refused by themselves and skipped the offer) and inside `near:`; about
+    70 pointers for words people try first (`!attack`, `!wall`, `!zone
+    wall`, `!ent team`); a channel without a match names the ids.
+- Saved for later: whether `!eval` takes a formula with spaces typed without
+  quotes.

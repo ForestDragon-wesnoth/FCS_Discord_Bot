@@ -8353,6 +8353,7 @@ class FormulaEngine:
                 match.tile_write(_cur_map(), x, y, path, value)
             except VTTError as ex:
                 raise FormulaError(str(ex))
+            match.surface_cell_data("tile", f"tile ({x},{y})", path, value)
             return value
 
         def _tile_del(x: Any, y: Any, path: Any) -> bool:
@@ -11632,6 +11633,11 @@ class FormulaEngine:
             use summon(...) directly."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("summon_from: path must be a non-empty string.")
+            if isinstance(x, str) and path in match.entities:
+                raise FormulaError(
+                    f"summon_from: the path comes first, read on `self`: "
+                    f"summon_from('{x}', x, y). For another unit's vars: "
+                    f"summon(var_get('{path}', '{x}'), x, y).")
             self_id = ctx.target
             if self_id is None:
                 raise FormulaError(
@@ -13139,6 +13145,7 @@ class FormulaEngine:
                 match.zone_set_path(zn, path, value)
             except VTTError as ex:
                 raise FormulaError(str(ex))
+            match.surface_cell_data("zone", f"zone `{zn}`", path, value)
             # The value stored, after a clamp (#364).
             return match.zone_get_path(zn, path)
 
@@ -17251,16 +17258,18 @@ class FormulaEngine:
         # cell (one a function returned for another map) goes to the map
         # slot of a function that has one; any other function works on one
         # map (its unit's, its zone's), and a cell on another is refused.
-        def _ref_map(fname: str, params: List[str], a: List[Any]) -> Any:
+        def _ref_map(fname: str, params: List[str], a: List[Any],
+                     k: Dict[str, Any]) -> Any:
             first = params[0] if params else ""
-            if first in _UNIT_REF_PARAMS and a:
-                eid = _eid(a[0])
+            if first in _UNIT_REF_PARAMS and (a or first in k):
+                eid = _eid(a[0] if a else k[first])
                 ue = self._match.entities.get(eid) if eid else None
                 return ue.map if ue is not None else None
             if "name" in params and fname.startswith(("zone_", "cell_in_")):
                 i = params.index("name")
-                if i < len(a) and isinstance(a[i], str):
-                    zm = self._match.zone_map(a[i])
+                zn = a[i] if i < len(a) else k.get("name")
+                if isinstance(zn, str):
+                    zm = self._match.zone_map(zn)
                     return zm.name if zm is not None else None
             return None
 
@@ -17295,35 +17304,32 @@ class FormulaEngine:
             def _expand(*a: Any, **k: Any) -> Any:
                 # #528: a cell given by keyword (`x=[3, 3]`, or a form's
                 # `coord=`, which compiles to the x parameter) fills its
-                # pair as a positional one does.
-                for xi in xs:
-                    if xi + 1 < len(params) and xi >= len(a) \
-                            and _is_coord_value(k.get(params[xi])) \
-                            and params[xi + 1] not in k:
-                        c = k.pop(params[xi])
-                        k[params[xi]] = _coord_x(c)
-                        k[params[xi + 1]] = _coord_y(c)
-                        mv = _coord_map(c)
-                        if mv is not None and takes_map \
-                                and k.get("map") is None and not (
-                                    "map" in params
-                                    and params.index("map") < len(a)):
-                            k["map"] = mv
-                if not any(_is_coord_value(v) for v in a):
+                # pair as a positional one does, its map judged with theirs.
+                by_name = [xi for xi in xs
+                           if xi + 1 < len(params) and xi >= len(a)
+                           and _is_coord_value(k.get(params[xi]))
+                           and params[xi + 1] not in k]
+                if not by_name and not any(_is_coord_value(v) for v in a):
                     return fn(*a, **k)
                 args = list(a)
                 maps: List[str] = []
                 pairs = False          # a cell given without a map
                 for xi in xs:
-                    if xi < len(args) and _is_coord_value(args[xi]):
+                    if xi in by_name:
+                        c = k[params[xi]]
+                        k[params[xi]] = _coord_x(c)
+                        k[params[xi + 1]] = _coord_y(c)
+                    elif xi < len(args) and _is_coord_value(args[xi]):
                         c = args[xi]
                         args[xi:xi + 1] = [_coord_x(c), _coord_y(c)]
-                        mv = _coord_map(c)
-                        if mv is not None:
-                            maps.append(mv)
-                        else:
+                    else:
+                        if xi < len(args) or params[xi] in k:
                             pairs = True
-                    elif xi < len(args):
+                        continue
+                    mv = _coord_map(c)
+                    if mv is not None:
+                        maps.append(mv)
+                    else:
                         pairs = True
                 if not maps:
                     return fn(*args, **k)
@@ -17362,7 +17368,7 @@ class FormulaEngine:
                             f"{fname}(...): the cell is on map `{mv}` and "
                             f"map= names `{named}`.")
                     return fn(*args, **k)
-                ref = _ref_map(fname, params, args)
+                ref = _ref_map(fname, params, args, k)
                 if ref is not None and ref != mv:
                     if fname in _CROSS_MAP_NO_RELATION:
                         return _own_value(_CROSS_MAP_NO_RELATION[fname])

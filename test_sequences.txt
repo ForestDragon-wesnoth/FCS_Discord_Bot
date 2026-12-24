@@ -58623,7 +58623,8 @@ SCENARIO 1486 — A unit made at its death condition dies at its spawn on every 
 !action a ship b
 ?? 💀 **Beta** (`b`) died.
 !assert "len(entities_with_var('hp')) == 1"
-!ent add q Q -5 8 5 1 size_total=100 size_text=medium
+!template import q {"name": "Q", "vars": {"hp": -5, "max_hp": 10, "initiative": 1, "size_total": 100, "size_text": "medium"}}
+!template spawn q 8 5
 ?? 💀 **Q** (`q`) died.
 !system set default size_enabled false
 !ent add z Zed -3 8 3 1
@@ -58656,8 +58657,8 @@ SCENARIO 1486 — A unit made at its death condition dies at its spawn on every 
 Expected: a `deaths: end` action that clones (a 2×2 Gamma), snapshots
 (Delta) or transfers (a 2×2 Beta, to match `he`) the unit it just hit
 makes the copy at −20, and the copy dies at its spawn (the clone and the
-summon with the action's credit, the transfer in its new match); a unit
-added holding its size vars, one added with sizes off and a summon at 0
+summon with the action's credit, the transfer in its new match); a template
+saved holding its size vars, one added with sizes off and a summon at 0
 hp die at once. A flat cone of length 3 at 88.9, 89 and 89.9 degrees on
 a 30-wide board fills rows 12–14 (90 cells), the plain and cover forms
 list the same cells at 90 degrees, and the 2×2 W at (1,14) is in both
@@ -68037,3 +68038,284 @@ SCENARIO 1698 — A replace or a rename across the server replays from the journ
 !assert "exists('gob') and has_corpse('ogre')"
 
 Expected: both rewrites are run from match One's channel and change match Two and the default system. Two's journal holds its own state after each, so a replay of it on an empty server ends where Two did, every entry matching. A unit removed by an earlier command is a plain word again in the next one, in the replay too.
+
+SCENARIO 1699 — Text typed as people type it: apostrophes and quotes in a sentence, a macro body and a formula stay as written
+-----------------------------------------------------------------------------------------------------------------------------
+
+!match new t1699 T 12 10
+!match use t1699
+!ent add ogre "Big Ogre" 20 3 3 4 footprint_w=2 footprint_h=2
+!say don't wake the ogre, it's asleep
+?? don't wake the ogre, it's asleep
+!say she said "run!" and ran
+?? she said "run!" and ran
+!remind 1 the guards' hall closes
+!macro set hail say "who's there" ; say it's me
+?? 2 line(s)
+!macro run hail
+?? who's there >> it's me
+!macro set wave say "two  spaces; one line"
+?? 1 line(s)
+!macro run wave
+?? two  spaces; one line
+!macro describe hail the watchman's call
+!macro list
+?? the watchman's call
+!ent set_var ogre motto don't
+?tab "!say it's near:og"
+?! open quote
+!eval say('hi, ' + entity['ogre'].motto)
+?? hi, don't
+!passive add ogre roar on_turn_start say('GRR', 'loud')
+!turn next
+?? GRR loud >> the guards' hall closes
+!func def coin "chance(50)"
+!eval "'coin says ' + str(coin() in [True, False])"
+?? coin says True
+!func def nobody
+?? is missing arguments
+!status def burn
+!status def list
+?? Status definitions >> `burn`
+?! `list`
+HARNESS-ALLOWS-ERRORS
+
+Expected: an apostrophe after a letter is an apostrophe (it used to open a quote that nothing closed), and what `!say`, `!remind`, `!log add`, a description and a macro body say keeps its quotes. A formula typed without quotes around it keeps the ones inside its call, `say('GRR', 'loud')`, and a `;` inside quotes stays in its line. `!func def` takes a function without parameters as a name and a body, and `!status def list` lists (it defined a status called `list`).
+
+SCENARIO 1700 — Group forms take `$()`, and a slot named by its key works beside another slot or flag
+-----------------------------------------------------------------------------------------------------
+
+!match new t1700 T 12 10
+!match use t1700
+!ent add ogre Ogre 20 3 3 4 footprint_w=2 footprint_h=2
+!ent add gob Goblin 7 8 8 2
+!ent group add band $('ogre') $('gob')
+?? added `ogre`, `gob`
+!ent move group:$('band') 1 right
+!assert "[entity[ogre].x, entity[gob].x] == [4, 9]"
+!ent tp group:$('band') $(1 + 1) 5
+!assert "entity[ogre].x == 2"
+!ent focus $('ogre')
+!ent move me 1 up
+!assert "entity[ogre].y == 4"
+!dist ogre gob metric=manhattan
+?? (manhattan)
+!undo command N=1 confirm
+!assert "entity[ogre].y == 5"
+!log add one
+!log add two
+!log n=1
+?? showing 1 of >> two
+!system func def default twice x "x * 2"
+!match sync funcs name=twice
+!eval "twice(4)"
+?? 8
+!ent status ogre add burn
+!status def burn
+!template save ogre brute
+!template spawn brute 8 2
+!ent set_var ogre axe.damage 4
+!template save ogre axe path=axe
+!template give axe gob path=weapon
+!assert "entity[gob].weapon.damage == 4"
+
+Expected: `!ent group`, `!ent focus` and a move or teleport of `group:$(...)` work out their `$()` as every other command does (they stored or looked up the text). `metric=`, `N=`, `n=` and `name=` fill the slot of that name though the command has several forms or a flag follows, and `!template give ... path=` names the var path. The 2x2 ogre moves with its whole body.
+
+SCENARIO 1701 — A unit typed by its shown name or in other capitals is offered, wherever the command names it; a refusal points on
+----------------------------------------------------------------------------------------------------------------------------------
+
+!match new t1701 T 12 10
+!match use t1701
+!ent add ogre_2 "Big Ogre" 20 3 3 4 footprint_w=2 footprint_h=2
+!ent add gob_3 Goblin 7 8 8 2
+!ent add spy_9 Shadow 7 10 9 2 team=blue
+!ent info "Big Ogre"
+?? Did you mean `ogre_2`?
+?pick ogre_2
+?? Big Ogre
+!ent hp GOB_3 -2
+?? Did you mean `gob_3`?
+?pick gob_3
+!assert "entity[gob_3].hp == 5"
+!find near:goblin:9
+?? Did you mean `gob_3`?
+?pick gob_3
+?? ogre_2
+!ent set_var ogre_2 team red
+!ent set_var ogre_2 fog_vision_radius 3
+!match fog on
+!as player ana
+!as view red
+!ent info Shadow
+?? Could not find a unit named `Shadow`
+?! spy_9
+!ent info spy_8
+?! spy_9
+!as view off
+!as host
+!attack ogre_2
+?? !action <id> <name>
+!wall 3 3
+?? !help tile
+!zone wall
+?? !zone info <name>
+!ent team ogre_2 red
+?? !ent set_var <id> team <value>
+!undo 2
+?? !undo command 2
+!match unbind
+!ent info ogre_2
+?? !match use t1701
+!match new u1701 U 5 5
+!ent info ogre_2
+?? `t1701`, `u1701`
+HARNESS-ALLOWS-ERRORS
+
+Expected: a unit id nobody holds offers the unit shown under that name or written in other capitals, inside a `near:` word too, and the pick runs the command. A view that can't see the spy gets no offer that names it. A word that is no command or subcommand, a missing scope and a channel without a match each say which command does the job.
+
+SCENARIO 1702 — Placing a tile template: dotted overrides nest, a value a cell can't take is refused before the dice, a broken condition is named
+-------------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new t1702 T 12 10
+!match use t1702
+!tile def new lava
+!tile def data lava cfg.heat 5
+!tile def data lava cfg.glow 2
+!tile place lava 6 6 cfg.heat=9
+!assert "[tile_get(6, 6, 'cfg.heat'), tile_get(6, 6, 'cfg.glow')] == [9, 2]"
+!tile place lava 7 6 hooks.on_enter=1
+?? reserved keys
+!tile place lava 7 6 facing=sideways
+?? Unknown direction
+!tile place lava 7 6 glyph=ab
+?? exactly one character
+!tile place_area lava rect 7 6 8 7 expires_when=noon
+?? `expires_when` takes
+!assert "not tile_has(7, 6, 'cfg')"
+!match rng set seven
+!tile place_random lava 2 cfg=1 cfg.heat=3
+?? can't be set under it
+!tile place_random lava 2 glyph=ab
+?? exactly one character
+!match rng
+?? 0 word(s) in
+!tile place lava 7 6 block="entity[self].hp >"
+?? isn't a working formula >> never blocks
+!tile place_random lava 1 opaque="1 +"
+?? never hides
+!tile def data lava glyph ab
+?? exactly one character
+!ent add ogre Ogre 20 3 6 4 footprint_w=2 footprint_h=2
+!ent move ogre 2 right
+!assert "occupies('ogre', 6, 6)"
+HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+
+Expected: `cfg.heat=9` changes that key of the template's `cfg` and keeps the rest (it stored a key called `cfg.heat`). A placement takes what `!tile set` takes: a reserved key, an unknown facing, a two-character glyph and an unknown lifetime clock are refused with nothing placed and no dice drawn. A block or opacity formula with an error is stored with a warning, as `!tile set` gives.
+
+SCENARIO 1703 — A cell given by keyword keeps its map: a write or a test on the wrong map no longer goes through
+----------------------------------------------------------------------------------------------------------------
+
+!match new t1703 T 12 10
+!match use t1703
+!map new deck 6 6
+!ent add ogre Ogre 20 3 3 4 map=main footprint_w=2 footprint_h=2
+!zone new spill map=main
+!eval "zone_add_cell(name='spill', x=[2, 2, 'deck'])"
+?? on map `deck`, and zone_add_cell works on map `main`
+!eval "zone_add_cell('spill', x=[2, 2, 'main'])"
+!assert "zone_size('spill') == 1"
+!assert "occupies(eid='ogre', x=[4, 4, 'main'])"
+!assert "not occupies(eid='ogre', x=[4, 4, 'deck'])"
+!assert "not cell_in_zone(name='spill', x=[2, 2, 'deck'])"
+!eval "tile_set(x=[1, 1, 'deck'], path='wet', value=True)"
+!assert "tile_has(1, 1, 'wet', map='deck') and not tile_has(1, 1, 'wet', map='main')"
+HARNESS-ALLOWS-ERRORS
+
+Expected: `x=[2, 2, 'deck']` is judged as `[2, 2, 'deck']` in its place is: a function that works on its zone's or unit's map refuses a cell of another one (the zone on `main` took the cell), a test answers no, and a function that takes any map works there.
+
+SCENARIO 1704 — Every way to give a unit a var holds it to what `!ent set_var` takes: a spawn, a default var, a template, an override, a corpse
+-----------------------------------------------------------------------------------------------------------------------------------------------
+
+!match new t1704 T 14 10
+!match use t1704
+!system schema set default mana int
+!ent add ogre Ogre 20 3 3 4 mana=lots
+?? must be a whole number
+!ent add ogre Ogre 20 3 3 4 glyph=OG
+?? exactly one character
+!ent add ogre Ogre 20 3 3 4 size_total=5
+?? derived from `size_num`
+!assert "not exists('ogre')"
+!ent add ogre Ogre 20 3 3 4 footprint_w=2 footprint_h=2 mana=4 size_num=300
+!defvar add size_total 5
+?? derived from
+!defvar add glyph OG
+?? exactly one character
+!template save ogre brute
+!template set brute vars.glyph OG
+?? exactly one character
+!template import bad {"vars": {"hp": 5, "max_hp": 5, "glyph": "OG"}}
+?? exactly one character
+!template spawn brute 8 3 set.mana=lots
+?? must be a whole number
+!template spawn brute 8 3 set.glyph=OG
+?? exactly one character
+!assert "not exists('brute')"
+!ent kill ogre
+!ent set_var ogre mana lots
+?? must be a whole number
+!ent set_var ogre glyph OG
+?? exactly one character
+!ent set_var ogre size_total 5
+?? derived by the engine
+!ent set_var ogre mana 9
+!ent revive ogre
+!assert "entity[ogre].mana == 9 and occupies('ogre', 4, 4)"
+!ent set_var ogre footprint_w 0
+?? a body's side is a whole number, 1 or more
+!ent set_var ogre footprint_w 2
+HARNESS-ALLOWS-ERRORS
+
+Expected: a value `!ent set_var` refuses (a schema's kind, a two-character glyph, the size the engine derives) is refused by `!ent add ... key=`, `!defvar add`, a template edit or import, a spawn's `set.` and a write on a corpse, each before anything changes. A footprint side below 1 is stored with a warning, since the engine reads it as 1.
+
+SCENARIO 1705 — Zone and tile data the engine can't use is named when it is written, by a command or a formula
+--------------------------------------------------------------------------------------------------------------
+
+!match new t1705 T 12 10
+!match use t1705
+!zone new spill
+!zone fill spill 2 2 3 3
+!zone set spill expires_in soon
+?? counts down only as a number
+!zone set spill expires_into ash
+?? has no zone definition 'ash'
+!zone def new ash
+!zone set spill expires_into ash
+?! no zone definition
+!zone set spill move_block "1 +"
+?? never blocks
+!zone set spill hooks.on_enter "say('x')"
+?? plain data >> `!zone hook spill ...`
+!zone set spill facing left
+?? `!zone face spill ...`
+!tile set 6 6 hooks.on_step "say('x')"
+?? isn't a tile hook
+!tile set 6 6 hooks.on_enter "1 +"
+?? hook `on_enter` can't run
+!tile set 6 6 expires_into mud
+?? has no tile template 'mud'
+!eval "tile_set(6, 6, 'opaque', '1 +')"
+?? tile (6,6): `opaque` isn't a working formula
+!eval "zone_set('spill', 'expires_in', 'later')"
+?? zone `spill`: `expires_in` counts down only as a number
+!system set default data_warnings false
+!eval "zone_set('spill', 'expires_in', 'later')"
+?! counts down
+!eval "zone_set('spill', 'expires_in', 1)"
+!ent add ogre Ogre 20 2 2 4 footprint_w=2 footprint_h=2
+!turn next
+!turn next
+!assert "len(zone_names(definition='ash')) == 1 and len(entity_zones('ogre', definition='ash')) == 1"
+HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+
+Expected: a lifetime that isn't a number, a successor the match lacks, a hook name no tile has and a condition with an error are stored with a warning that says what won't happen. A zone keeps its hooks, facing, grants and tags beside its data, so writing them as data points to the command that sets them. A formula's write gets the same warning while data_warnings is on. Once the lifetime is a number, the spill turns to ash around the 2x2 ogre at the round's end.
