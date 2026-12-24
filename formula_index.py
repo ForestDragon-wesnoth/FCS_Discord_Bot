@@ -3269,7 +3269,12 @@ def compile_problem(text: str, sl: Slot) -> Optional[str]:
     try:
         tree = ast.parse(src, mode=sl.mode)
     except SyntaxError as ex:
-        return f"wouldn't parse ({ex.msg})"
+        lines, n = src.split("\n"), ex.lineno
+        hint = _formula.keyword_hint(
+            lines[n - 1] if isinstance(n, int) and 1 <= n <= len(lines)
+            else "")
+        return (f"wouldn't parse ({ex.msg})"
+                + (f". {hint}" if hint else ""))
     calls, names, roots = set(), set(), set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):

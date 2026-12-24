@@ -10295,24 +10295,85 @@ def _coerce_vars_rule(key: str, raw_value: str) -> Dict[str, Any]:
     return _own_value(raw)
 
 
+# Words of a typed rule name -> the word the rules' names use.
+_RULE_WORDS = {"unit": "entity", "entities": "entity", "health": "hp",
+               "hitpoint": "hp", "colour": "color", "grey": "gray",
+               "variable": "var", "picture": "image", "facing": "facing",
+               "max": "max", "diag": "diagonal", "init": "initiative"}
+
+
+def near_rules(name: str, most: int = 8) -> List[str]:
+    """Gamerules close to the unknown name `name`: the ones holding its
+    words (`fog` -> every fog rule, `dice_line` -> `action_dice_line`),
+    those starting with them first and the shorter names before the longer,
+    then by spelling. `fog` named one rule and `dice` printed all of them."""
+    import difflib as _difflib
+
+    def words(n: str) -> List[str]:
+        out = []
+        for w in str(n).lower().replace("-", "_").split("_"):
+            if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+                w = _RULE_WORDS.get(w, w[:-1])
+            if w:
+                out.append(_RULE_WORDS.get(w, w))
+        return out
+
+    mine = words(name)
+    flat = "".join(mine)
+    scored = []
+    for rule in RULE_SCHEMA:
+        theirs = words(rule)
+        whole = "".join(theirs)
+        if not flat:
+            continue
+        if whole.startswith(flat):
+            rank = 0
+        elif flat in whole and any(
+                "".join(theirs[i:]).startswith(flat)
+                for i in range(len(theirs))):
+            rank = 1
+        elif set(mine) <= set(theirs):
+            rank = 2
+        else:
+            continue
+        scored.append((rank, len(rule), rule))
+    hits = [r for _k, _n, r in sorted(scored)]
+    spelt = lambda cut: _difflib.get_close_matches(
+        str(name).lower(), sorted(RULE_SCHEMA), n=3, cutoff=cut)
+    if not hits:
+        hits = spelt(0.75)
+    if not hits:
+        # The rules of its rarest word (`atb_enabled`, `fog_of_war`).
+        by_word = [sorted((r for r in RULE_SCHEMA if w in words(r)),
+                          key=lambda r: (len(r), r)) for w in mine]
+        by_word = [rs for rs in by_word if 0 < len(rs) <= 2 * most]
+        hits = min(by_word, key=len) if by_word else spelt(0.6)
+    return hits[:most]
+
+
+# The other names of the distance metrics.
+_METRIC_WORDS = {"chebyshev": "square_radius", "square": "square_radius",
+                 "square_radius_distance": "square_radius",
+                 "manhattan_distance": "manhattan",
+                 "euclidean_distance": "euclidean",
+                 "euclid": "euclidean", "5-10-5": "alternating",
+                 "alternating_distance": "alternating"}
+_NO_LIMIT_WORDS = frozenset({"unlimited", "none", "infinite", "infinity",
+                             "inf", "nolimit", "no_limit"})
+
+
 def _coerce_rule_value(key: str, raw_value: str):
     # Unknown key? block (prevents typos or unimplemented settings).
-    # When the rule schema gets large the bare "Allowed: ..." dump is
-    # noise, so we put close-match suggestions FIRST (the common case
-    # for unknown rules is a typo) and only show the full list if we
-    # have no good guesses.
+    # The refusal names the close ones; the full list is `!system rules`.
     if key not in RULE_SCHEMA:
-        import difflib as _difflib
-        keys = sorted(RULE_SCHEMA.keys())
-        hits = _difflib.get_close_matches(key, keys, n=3, cutoff=0.55)
-        if hits:
-            suggestions = ", ".join(f"'{h}'" for h in hits)
-            raise VTTError(
-                f"Unknown setting '{key}'. Did you mean: {suggestions}? "
-                f"Use `!system rules` to see all settings."
-            )
-        allowed = ", ".join(keys)
-        raise VTTError(f"Unknown setting '{key}'. Allowed: {allowed}")
+        hits = near_rules(key)
+        words = " ".join(str(key).split("_"))
+        raise VTTError(
+            f"Unknown setting '{key}'."
+            + (" Did you mean: " + ", ".join(f"'{h}'" for h in hits) + "?"
+               if hits else "")
+            + f" `!help find {words}` searches the rules, `!system rules` "
+              f"lists them all.")
 
     spec = RULE_SCHEMA[key]
     t = spec["type"]
@@ -10324,7 +10385,13 @@ def _coerce_rule_value(key: str, raw_value: str):
         try:
             v = int(raw_value, 10)
         except ValueError:
-            raise VTTError(f"Setting '{key}' expects an integer.")
+            if spec.get("unlimited") and str(raw_value).strip().lower() \
+                    in _NO_LIMIT_WORDS:
+                return -1
+            raise VTTError(
+                f"Setting '{key}' takes a whole number"
+                + (" (-1 = unlimited)" if spec.get("unlimited") else "")
+                + f", got `{raw_value}`.")
         # Bounds: a limit set to -1 (the "unlimited" of the retention rules)
         # or an opacity of 150 used to be accepted and then refuse or
         # misbehave on use. `unlimited` rules also take -1.
@@ -10361,6 +10428,8 @@ def _coerce_rule_value(key: str, raw_value: str):
     if t == "enum":
         choices = spec["choices"]
         v = raw_value.strip().lower()
+        if "square_radius" in choices:
+            v = _METRIC_WORDS.get(v, v)     # as `!dist` and the functions
         if v in choices:
             return v
         allowed = ", ".join(sorted(choices))
@@ -15212,8 +15281,7 @@ class GameSystem:
     def set(self, key: str, value: Any) -> None:
         # Build a Rule object from the registry entry and store/overwrite it
         if key not in RULES_REGISTRY:
-            allowed = ", ".join(sorted(RULES_REGISTRY.keys()))
-            raise VTTError(f"Unknown setting '{key}'. Allowed: {allowed}")
+            raise VTTError(f"Unknown setting '{key}'.")
         reg = RULES_REGISTRY[key]
         self.settings[key] = Rule(
             key=key,

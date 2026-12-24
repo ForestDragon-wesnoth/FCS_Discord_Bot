@@ -68319,3 +68319,296 @@ SCENARIO 1705 — Zone and tile data the engine can't use is named when it is wr
 HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
 
 Expected: a lifetime that isn't a number, a successor the match lacks, a hook name no tile has and a condition with an error are stored with a warning that says what won't happen. A zone keeps its hooks, facing, grants and tags beside its data, so writing them as data points to the command that sets them. A formula's write gets the same warning while data_warnings is on. Once the lifetime is a number, the spill turns to ash around the 2x2 ogre at the round's end.
+
+SCENARIO 1706 — A macro line whose quoted body runs over several lines is one command; `a 6" nail` closes no quote
+------------------------------------------------------------------------------------------------------------------
+
+!match new t1706 T 8 8
+!match use t1706
+!ent add ogre Ogre 20 2 2 4 footprint_w=2 footprint_h=2
+!macro set arm "passive add ogre roar on_turn_start \"n = 1\nfor i in range(2):\n  n = n * 3\nsay('roars', n, about=None)\"\nent hp ogre -5"
+?? 2 line(s)
+!macro run arm
+!assert "entity[ogre].hp == 15"
+!turn next
+?? roars 9
+!say a 6" nail
+?? a 6" nail
+!batch say it's 5" long ; ent hp ogre max
+?? it's 5" long
+!assert "entity[ogre].hp == 20"
+
+Expected: the macro holds two lines, though the passive's program inside it runs over four: a line that leaves a quote open goes on to where it closes. Run, it gives the 2x2 ogre a passive that works. An inch mark or an apostrophe in a sentence opens no quote.
+
+SCENARIO 1707 — `\n` in a typed sentence is a line break, and a request is named by its number
+---------------------------------------------------------------------------------------------
+
+!match new t1707 T 8 8
+!match use t1707
+!ent add ann Ann 10 2 2 4
+!say first line\nsecond line
+?? first line >> second line
+?! \n
+!log add the gate opens\nthe crowd cheers
+!log 3
+?! \n
+!match win ann a clean win\nno losses
+!match outcome
+?? a clean win >> no losses
+?! \n
+!as player bob
+!ent move ann 1 right
+!ent move ann 2 right
+!ent move ann 1 down
+!cancel 1
+!as host
+!approve 2
+?? Moved `ann` 2 step(s)
+!deny R3 not now\nask later
+?? not now >> ask later
+!pending
+?! r1
+?! r2
+?! r3
+!assert "entity[ann].x == 4 and entity[ann].y == 2"
+
+Expected: a `\n` typed in a sentence (`!say`, `!log add`, a reason) breaks the line, as it does in a formula's text. A pending request answers to `r2`, `R2` or `2`.
+
+SCENARIO 1708 — A function name the engine doesn't have is answered with what to write, `choose` and `fail` have a help entry
+---------------------------------------------------------------------------------------------------------------------------
+
+!match new t1708 T 8 8
+!match use t1708
+!ent add ann Ann 10 2 2 4 team=red
+!ent add bob Bob 10 4 2 3 team=blue
+!eval "random(1, 6)"
+?? `random_int(lo, hi)`
+!eval "apply_status('ann', 'burn')"
+?? Write `status_apply(eid, name, level=1, duration=3)`
+!eval "neighbors(2, 2)"
+?? Write `cells_in_burst(x, y, 1)`
+!eval "nearest_enemy('ann')"
+?? Write `nearest_entity(eid, 'hostile')`
+!eval "d20()"
+?? Write `roll('1d20')`
+!eval "set_zone_owner('z', 'ann')"
+?? Did you mean: 'zone_set_owner'
+!eval "statusapply('ann', 'burn')"
+?? Did you mean: 'status_apply'
+!ent set_var ann foe "$(closest_enemy('ann'))"
+?? Write `nearest_entity(eid, 'hostile')`
+!eval --as ann "enemies"
+?? Write `entities_within(eid, n, relation='hostile')`
+!func def damage u "entity[u].hp * 2"
+!eval "damage('bob')"
+?? 20
+!help function randint
+?? Write `random_int(lo, hi)`
+!help function choose
+?? `choose(prompt, options)` >> an action's own programs
+!help function fail
+?? fail_reason
+!eval --as ann "nearest_entity(self, 'hostile')"
+?? bob
+HARNESS-ALLOWS-ERRORS
+
+Expected: a name from another language or engine gets the call to write here, one made of a function's words in another order gets that function, a typo the closest spelling. A `!func` of the match may take any of these names. The functions only an action has are explained by `!help function` too.
+
+SCENARIO 1709 — Mistakes in a formula name their fix: a missing var, `=>`, `if x then`, a function used as a value
+-----------------------------------------------------------------------------------------------------------------
+
+!match new t1709 T 8 8
+!match use t1709
+!ent add ann Ann 10 2 2 4 team=red armor.front=3
+!eval --as ann "entity[self].Hp + 1"
+?? `ann` has no `Hp`; it has `hp`
+!eval --as ann "x = 1\ny = entity[ann].armor.frnt + 1"
+?? (line 2: >> it has `armor.front`
+!eval --as ann "entity[self].mana -= 1"
+?? `var_get('ann', 'mana', 0)`
+!eval --as ann "entity[self].vars.hp"
+?? `entity[ann].hp`
+!eval --as ann "entity[self].status.burn"
+?? `status_has('ann', 'burn')`
+!eval --as ann "self.hp"
+?? `self.<var>` is written `entity[self].<var>`
+!eval --as ann "hp"
+?? `entity[self].hp`
+!eval --as ann "caster"
+?? is `self`
+!eval --as ann "entity[self].hp => 3"
+?? Write `>=` for `=>`
+!eval --as ann "if entity[self].hp > 3 then say('x')"
+?? An `if` ends with `:`
+!eval --as ann "if entity[self].hp > 3 { say('x') }"
+?? A block opens with `:`
+!eval --as ann "let x = 3"
+?? `x = ...`
+!eval --as ann "round > 3"
+?? `round` is a function >> `round_number()`
+!eval --as ann "say('hp is ' + entity[self].hp)"
+?? `str(x)`
+!eval --as ann "say(hello)"
+?? in quotes: `'hello'`
+!eval --as ann "TRUE"
+?? Write `true`
+!ent set_var ann actions.reap.body "say(source.yield)"
+?? `get(source, 'yield')`
+!eval --as ann "entity[self].armor.def + 1"
+?? `var_get(self, 'armor.def')`
+HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+
+Expected: each refusal ends with the line to write. A var that is missing names the unit read and the var it has under a close name, else a read with a default; nothing is changed by any of them.
+
+SCENARIO 1710 — An item held as a plain number is its own count
+---------------------------------------------------------------
+
+!match new t1710 T 8 8
+!match use t1710
+!ent add ann Ann 10 2 2 4 team=red inv.seeds=5
+!ent set_var ann actions.sow.target location
+!ent set_var ann actions.sow.condition "var_get(self, 'inv.seeds', 0) > 0"
+!ent set_var ann actions.sow.body "item_consume(self, 'inv.seeds')\nzone_place('seed', target, owner=self)"
+!zone def new seed
+!action ann sow 3 3
+!assert "entity[ann].inv.seeds == 4 and zone_exists('seed')"
+!eval "item_consume('ann', 'inv.seeds', 2)"
+?? 2
+!eval "item_add('ann', 'inv.seeds', 6)"
+?? 8
+!eval "item_consume('ann', 'inv.seeds', 8)"
+!assert "not var_has('ann', 'inv.seeds')"
+!action ann sow 3 4
+?? action `sow`
+!team set red ammo 5
+!eval "item_consume('team:red', 'ammo')"
+!assert "team_get('red', 'ammo') == 4"
+!eval "item_add('ann', 'inv.rope', 2)"
+!assert "entity[ann].inv.rope.amount == 2"
+HARNESS-ALLOWS-ERRORS
+
+Expected: `inv.seeds = 5` is five seeds: sowing takes one, and the stack goes with its last one. It was deleted whole on the first use. A new item still gets an `amount`.
+
+SCENARIO 1711 — `!find` words as people type them: spaces around a comparison, commas, `and`, one quoted text, `id=`
+-------------------------------------------------------------------------------------------------------------------
+
+!match new t1711 T 10 10
+!match use t1711
+!ent add ogre "Big Bad Ogre" 30 2 2 4 team=red footprint_w=2 footprint_h=2
+!ent add imp Imp 5 6 6 3 team=red
+!ent add ann Ann 10 8 8 5 team=blue
+!find hp > 5 count
+?? **2** matches
+!find hp >= 5 and team = red ids
+?? ogre >> imp
+!find team=red, hp>5
+?? Big Bad Ogre
+?! Imp
+!find "team=red hp<9"
+?? Imp
+?! Ogre
+!find name=Big Bad Ogre hp>5
+?? **1 match:**
+!find id=ogre|ann count
+?? **2** matches
+!foreach team = red, hp > 5 ; ent hp $id -3
+!assert "entity[ogre].hp == 27 and entity[imp].hp == 5"
+!selector def weak hp < 9, team=red
+?? `hp<9 team=red`
+!find @weak
+?? Imp
+!find name=imp
+?? Capitals count >> `Imp`
+!find imp
+?? `name=imp` >> `id=imp`
+!find team=red or team=blue
+?? `team=red|team=blue`
+!foreach team=red sort:hp ; ent info $id
+?? shapes a `!find` listing
+!ent kill ogre imp
+?? `!foreach id=ogre|imp ; ent kill $id`
+!foreach id=ogre|imp ; ent kill $id
+!find dead id=ogre count
+?? **1** match
+!emit bell
+?! 💡
+!passive add ann ring event:bell "entity[self].hp += 1"
+!ent hp ann 5
+!emit bell
+?? 0 handler(s) >> `!emit bell to=<id>`
+!emit bell to=ann
+?? 1 handler(s)
+!assert "entity[ann].hp == 6"
+HARNESS-ALLOWS-ERRORS
+
+Expected: `!find`, `!foreach` and a named selector read `hp > 5`, `team=red, hp>5`, `a and b` and a quoted text of several words as the words they stand for, where `red,` was looked for as a team. `id=` picks units by id, so one sweep names several. A word that is no predicate says what it could be, and an event only a unit's own passive listens for says how to reach it.
+
+SCENARIO 1712 — A gamerule typed by one of its words is answered with the rules that hold it
+-------------------------------------------------------------------------------------------
+
+!match new t1712 T 8 8
+!match use t1712
+!ent add ann Ann 10 2 2 4
+!system set default fog on
+?? 'fog_los' >> 'fog_enabled_by_default' >> `!help find fog`
+!system set default dice on
+?? 'action_dice_line'
+!system set default atb_enabled on
+?? 'atb_threshold'
+!system set default max_units 5
+?? 'max_entities_per_match'
+!system set default friendly_fire on
+?? 'friendlyfire'
+!system set default teem_var side
+?? 'team_var'
+!system set default max_entities_per_match unlimited
+?? = -1
+!system set default max_entities_per_match lots
+?? takes a whole number (-1 = unlimited), got `lots`
+!system set default default_distance_metric chebyshev
+?? 'square_radius'
+!help rule diagonal
+?? `allow_diagonal_movement`
+!system unset default undo
+?? `persist_undo_history`
+HARNESS-ALLOWS-ERRORS
+
+Expected: `fog` lists the fog rules, `dice` the dice rules, where one gave a single rule and the other printed all of them. A rule without a limit takes `unlimited`, and a metric any of the names the functions take.
+
+SCENARIO 1713 — Commands typed the wrong way point to the right one
+-------------------------------------------------------------------
+
+!match new t1713 T 10 10
+!match use t1713
+!ent add ann Ann 10 2 2 4 team=red
+!ent add ogre Ogre 30 5 5 3 team=blue footprint_w=2 footprint_h=2
+!status def new burn
+?? Defined status `burn`
+!ent face ann ogre
+?? `!ent face ann toward ogre`
+!ent hp ann +1d6
+?? `+$(roll('1d6'))`
+!ent set ann hp 5
+?? `!ent set_var <id> <path> <value>`
+!turn back
+?? `!undo turn 1`
+!turn ann
+?? `!turn set <id>`
+!map create cave 5 5
+?? `!map new <name> <width> <height>`
+!map zoom
+?? `!map center
+!clamp new ann mp min=0
+?? `!clamp add
+!roll d20 adv
+?? 2d20kh1
+!roll 1d20+5 vs 15
+?? `!roll odds 1d20+5 >= 15`
+!roll 1d20 1d6
+?? `1d20+1d6`
+!roll 2d6 fire
+?? takes dice and numbers
+!assert "entity[ann].hp == 10 and facing_of('ann') != 'x' and len(maps()) == 1"
+HARNESS-ALLOWS-ERRORS
+
+Expected: `!status def new burn` defines `burn`, as a tile or a zone is defined. The rest are refused, each naming the command that does it; nothing changes.

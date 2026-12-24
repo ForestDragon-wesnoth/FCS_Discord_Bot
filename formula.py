@@ -404,7 +404,7 @@ from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURR
 from logic import segment_pieces as _segment_pieces
 from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
-from logic import near_whole, whole_number, DataProxy
+from logic import near_whole, whole_number, DataProxy, near_names
 from logic import HOOK_SPENT, run_in_hook_chain
 from logic import (FORMULAS_KEY, FormulaFunction, check_formula_args,
                    stored_formula)
@@ -477,6 +477,12 @@ _KEYWORD_ASSIGN_RE = re.compile(r"^\s*(?:for\s+)?([A-Za-z_]\w*)\s*(?:=(?!=)|\bin
 _KEYWORD_ARG_RE = re.compile(r"[(,]\s*([A-Za-z_]\w*)\s*=(?!=)")
 
 
+# The bindings whose attributes are keys of data.
+_DATA_ROOTS = frozenset({"source", "args", "this_action", "incoming",
+                         "this_passive", "this_passive_unit",
+                         "this_hook_unit", "data", "c"})
+
+
 def keyword_hint(text: str) -> str:
     """L118: the reason a line fails to parse when a Python keyword stands
     where a name goes (soft keywords such as `match` parse as names), with
@@ -485,6 +491,22 @@ def keyword_hint(text: str) -> str:
     for m_ in _KEYWORD_DOT_RE.finditer(text):
         w = m_.group(1)
         if _kw.iskeyword(w):
+            # What stands before the dot: a binding holding data reads its
+            # key with get() (`source.yield`), a unit with var_get().
+            base = re.search(r"([A-Za-z_][\w.]*)$", text[:m_.start()])
+            if base and base.group(1).split(".")[0] in _DATA_ROOTS:
+                return (f"`{w}` is a reserved word: read it with "
+                        f"`get({base.group(1)}, '{w}')`")
+            unit = re.search(r"entity\[\s*([^\[\]]+?)\s*\]\.([\w.]*)$",
+                             text[:m_.end()])
+            if unit:
+                who, path = unit.groups()
+                if re.fullmatch(r"[A-Za-z_]\w*", who) \
+                        and who not in _ENTITY_TOKEN_NAMES \
+                        and who not in HOOK_CONTEXT_NAMES:
+                    who = "<unit>"
+                return (f"`{w}` is a reserved word: read it with "
+                        f"`var_get({who}, '{path}')`")
             return (f"`{w}` is a reserved word: read it with "
                     f"`var_get(<unit>, '{w}')` (`get(<dict>, '{w}')` for a "
                     f"nested key)")
@@ -610,11 +632,275 @@ _METHOD_HINTS = {
 }
 
 
+# What to write for a function name the engine doesn't have, by the names
+# people try first (the words other engines, languages and tables use). A
+# value is code ("Write `code`."), or a sentence when it starts with a
+# capital. Every function named in it must exist (`_check_func_refs`).
+_FUNC_REFS: Dict[str, str] = {}
+
+
+def _func_refs(names: str, text: str) -> None:
+    for w in names.split():
+        _FUNC_REFS[w] = text
+
+
+_func_refs("neighbors neighbours neighbor_cells neighbour_cells "
+           "adjacent_cells cells_around",
+           "cells_in_burst(x, y, 1)")
+_func_refs("cells_within cells_in_radius cells_in_range circle_cells "
+           "cells_in_circle circle burst radius", "cells_in_burst(x, y, r)")
+_func_refs("line_cells cells_on_line line", "cells_in_line(x1, y1, x2, y2)")
+_func_refs("is_adjacent adjacent is_next_to next_to",
+           "entity_distance(a, b) <= 1")
+_func_refs("get_distance dist distance_to dist_to entity_dist unit_distance "
+           "distance_between",
+           "Between units it is `entity_distance(a, b)`, between cells "
+           "`distance(x1, y1, x2, y2)`.")
+_func_refs("damage hit hurt take_damage do_damage deal_damage_to "
+           "inflict_damage apply_damage damage_unit",
+           "deal_damage(eid, amount)")
+_func_refs("restore heal_unit restore_hp apply_heal", "heal(eid, amount)")
+_func_refs("get_hp hp", "entity[eid].hp")
+_func_refs("set_hp", "entity[eid].hp = n")
+_func_refs("add_hp", "entity[eid].hp += n")
+_func_refs("apply_status set_status give_status inflict_status "
+           "add_condition apply_condition apply_effect add_effect",
+           "status_apply(eid, name, level=1, duration=3)")
+_func_refs("add_status", "status_apply(eid, name, level=1, duration=3)")
+_func_refs("remove_status clear_status del_status delete_status "
+           "remove_condition remove_effect", "status_remove(eid, name)")
+_func_refs("has_status has_condition has_effect", "status_has(eid, name)")
+_func_refs("get_status", "A status's level is `status_level(eid, name)`, a "
+           "field of it `status_get(eid, name, path)`.")
+_func_refs("has_tag", "unit_has_tag(eid, 'undead')")
+_func_refs("get_tags tags", "unit_tags(eid)")
+_func_refs("add_tag", "A unit's own tags are the list in its `tags` var: "
+           "`entity[eid].tags = var_get(eid, 'tags', []) + ['fire']`.")
+_func_refs("remove_tag", "A unit's own tags are the list in its `tags` var; "
+           "`remove_at(list, index_of(list, 'fire'))` gives it without one.")
+_func_refs("move move_to teleport tp move_unit set_position",
+           "move_entity(eid, x, y)")
+_func_refs("walk step", "move_step(eid, 'right')")
+_func_refs("push push_unit knockback shove knock_back",
+           "push_entity(eid, 'right', n)")
+_func_refs("pull pull_unit drag", "pull_entity(eid, x, y, n)")
+_func_refs("swap swap_units swap_places", "swap_entities(a, b)")
+_func_refs("spawn spawn_unit spawn_entity create_entity create_unit "
+           "summon_unit spawn_template add_entity add_unit",
+           "summon_template(name, x, y)")
+_func_refs("kill_unit kill_entity die", "kill(eid)")
+_func_refs("despawn delete_entity remove_unit delete_unit destroy",
+           "`remove_entity(eid)` takes a unit off the board, `kill(eid)` "
+           "kills it.")
+_func_refs("is_dead dead", "not is_alive(eid)")
+_func_refs("alive", "is_alive(eid)")
+_func_refs("get_var var getvar", "entity[eid].path, or var_get(eid, 'path')")
+_func_refs("set_var setvar", "entity[eid].path = value, or "
+           "var_set(eid, 'path', value)")
+_func_refs("has_var", "var_has(eid, 'path')")
+_func_refs("del_var delete_var unset_var remove_var clear_var",
+           "var_del(eid, 'path')")
+_func_refs("random", "`random_int(lo, hi)` is a random whole number, "
+           "`chance(25)` true 25% of the time, `pick(list)` a random item.")
+_func_refs("rand randint random_number randrange rand_int random_range",
+           "random_int(lo, hi)")
+_func_refs("dice roll_die rolldice rolls dice_roll", "roll('1d6')")
+_func_refs("choice random_choice random_pick random_item pick_random sample "
+           "random_element", "pick(list)")
+_func_refs("message echo announce notify tell print_line printf println "
+           "send output write chat send_message", "say(text)")
+_func_refs("log_event add_log", "log(message)")
+_func_refs("get_team team team_of", "entity[eid].team")
+_func_refs("set_team change_team", "entity[eid].team = 'red'")
+_func_refs("same_team", "is_same_team(a, b)")
+_func_refs("is_enemy is_foe is_hostile_to hostile", "is_hostile(a, b)")
+_func_refs("is_ally is_friend is_friendly allied", "is_same_team(a, b)")
+_func_refs("enemies foes enemies_within enemies_in_range hostiles",
+           "entities_within(eid, n, relation='hostile')")
+_func_refs("allies friends allies_within allies_in_range",
+           "entities_within(eid, n, relation='ally')")
+_func_refs("nearest_enemy closest_enemy nearest_hostile",
+           "nearest_entity(eid, 'hostile')")
+_func_refs("nearest_ally closest_ally", "nearest_entity(eid, 'ally')")
+_func_refs("closest nearest find_nearest nearest_unit closest_unit "
+           "closest_entity", "nearest_entity(eid)")
+_func_refs("units all_units entities get_entities get_units unit_list "
+           "entity_list", "all_entities()")
+_func_refs("count_units unit_count", "len(all_entities())")
+_func_refs("current_unit active_unit current_turn whose_turn "
+           "current_entity active_entity", "current_id()")
+_func_refs("turn get_turn turn_count turn_number turn_num",
+           "turns_elapsed()")
+_func_refs("get_round round_num current_round", "round_number()")
+_func_refs("time now", "`round_number()` is the round, `turns_elapsed()` "
+           "counts turns.")
+_func_refs("next_turn turn_end pass_turn finish_turn", "end_turn()")
+_func_refs("skip_turn", "A status with `skips_turn` true makes its bearer "
+           "miss its turns; `end_turn()` ends the turn under way.")
+_func_refs("extra_turn give_turn add_turn", "grant_turn(eid)")
+_func_refs("round_down trunc truncate", "floor(x)")
+_func_refs("round_up ceiling", "ceil(x)")
+_func_refs("avg average mean", "sum(xs) / len(xs)")
+_func_refs("median", "sorted(xs)[len(xs) // 2]")
+_func_refs("mod modulo", "a % b")
+_func_refs("length count_items", "len(list)")
+_func_refs("sort order_by", "sorted(list), or sort_by(list, lambda x: ...)")
+_func_refs("filter", "filter_with(list, lambda x: ...)")
+_func_refs("map", "map_with(list, lambda x: ...)")
+_func_refs("foreach", "for x in each(list):")
+_func_refs("enumerate", "`for i in range(len(xs)):` counts them, `xs[i]` "
+           "reads one.")
+_func_refs("append push_list add_to_list extend", "xs = xs + [x]")
+_func_refs("pop", "remove_at(list, i)")
+_func_refs("insert", "insert_at(list, i, value)")
+_func_refs("contains in_list includes", "x in list")
+_func_refs("has", "`x in list` for a list, `var_has(eid, 'path')` for a var.")
+_func_refs("index find", "index_of(list, value)")
+_func_refs("format", "f'{hits} hits', or fmt(text, ...)")
+_func_refs("concat", "str(a) + str(b)")
+_func_refs("substring substr", "slice(text, start, end)")
+_func_refs("trim", "strip(text)")
+_func_refs("starts_with", "startswith(text, prefix)")
+_func_refs("ends_with", "endswith(text, suffix)")
+_func_refs("schedule_in delay after timer wait later set_timeout",
+           "schedule(delay, body)")
+_func_refs("emit_event fire trigger dispatch fire_event raise_event "
+           "trigger_event send_event", "emit(name)")
+_func_refs("facing get_facing", "facing_of(eid)")
+_func_refs("look_at face turn_to face_to", "face_toward(eid, target)")
+_func_refs("direction get_direction", "direction_to(x1, y1, x2, y2)")
+_func_refs("angle_to get_angle", "angle(x1, y1, x2, y2)")
+_func_refs("los line_of_sight has_line_of_sight check_los",
+           "has_los(x1, y1, x2, y2)")
+_func_refs("visible is_visible sees can_see_unit can_see_entity",
+           "target in visible_entities(eid)")
+_func_refs("tile get_tile tile_at", "`tile_get(x, y, 'key')` reads a tile's "
+           "data, `tile_template_of(x, y)` names its template.")
+_func_refs("set_tile place_tile", "tile_place(template, x, y)")
+_func_refs("zone_at get_zone get_zones", "zones_at(x, y)")
+_func_refs("unit_at entity_at who_is_at get_unit_at get_entity_at "
+           "unit_on_cell", "cell_entity(x, y)")
+_func_refs("is_occupied occupied cell_occupied", "cell_entity(x, y) != ''")
+_func_refs("is_free is_empty cell_free is_cell_free", "cell_entity(x, y) == ''")
+_func_refs("is_blocked blocked is_passable passable is_walkable",
+           "cell_blocked(eid, x, y)")
+_func_refs("can_move can_move_to can_stand_at", "fits_at(eid, x, y)")
+_func_refs("path find_path path_to pathfind get_path",
+           "The engine has no route finder; `raycast(x1, y1, x2, y2)` "
+           "tests a straight line.")
+_func_refs("use use_item", "use_action(eid, 'name')")
+_func_refs("give_item add_item", "item_add(eid, 'inv.potion', 1)")
+_func_refs("take_item remove_item", "item_consume(eid, 'inv.potion', 1)")
+_func_refs("has_item", "var_has(eid, 'inv.potion')")
+_func_refs("item_count count_item", "var_get(eid, 'inv.potion.amount', 0)")
+_func_refs("equip", "var_move(eid, 'bag.sword', eid, 'equipped.sword')")
+_func_refs("unequip", "var_move(eid, 'equipped.sword', eid, 'bag.sword')")
+_func_refs("choose_one ask prompt pick_one menu input",
+           "`choose(prompt, options)` asks, in an action's own programs.")
+_func_refs("cooldown set_cooldown reset_cooldown", "An action's `cooldown` "
+           "field starts one; `action_set(eid, 'name', 'cooldown_left', n)` "
+           "writes what is left of it.")
+_func_refs("get_stat with_mods get_modified_stat stat",
+           "apply_mods(eid, 'attack', base)")
+_func_refs("modifiers mods get_mods", "list_mods(eid, 'attack')")
+_func_refs("win end_match game_over victory end_game win_game",
+           "declare_winner(team, reason)")
+_func_refs("type isinstance typeof",
+           "`is_number(x)`, `is_text(x)`, `is_list(x)` and `is_dict(x)` "
+           "test a value.")
+_func_refs("dict", "{'key': value}")
+_func_refs("list tuple", "`[a, b]` is a list, `keys(d)` a dict's keys; "
+           "range() gives a list already.")
+_func_refs("set", "unique(list)")
+_func_refs("bool", "x != 0")
+_func_refs("divmod", "`a // b` is the whole part, `a % b` the rest.")
+
+# The words of a function name that mean the same.
+_FUNC_WORDS = {"unit": "entity", "units": "entities", "enemy": "hostile",
+               "target": "entity", "square": "cell", "squares": "cells"}
+
+
+def function_ref_text(name: str) -> str:
+    """What to write for the unknown function `name` ("Write `...`."), or
+    ""."""
+    low = str(name).lower()
+    m_ = re.fullmatch(r"(?:roll_?)?(\d*)d(\d+)", low)
+    if m_:
+        return f"Write `roll('{m_.group(1) or 1}d{m_.group(2)}')`."
+    ref = _FUNC_REFS.get(low)
+    if ref is None:
+        return ""
+    if ref[0] == "`" or (ref[0].isupper() and ref.endswith(".")):
+        return ref
+    return "Write " + " or ".join(
+        f"`{part}`" for part in ref.split(", or ")) + "."
+
+
+def near_functions(name: str, pool: Any) -> List[str]:
+    """Up to three names of `pool` close to the unknown function `name`:
+    the ones made of the same words in another order or with one more
+    (`get_corpse_var`, `corpse_var`), then by spelling."""
+    import difflib as _difflib
+    words = lambda n: frozenset(
+        _FUNC_WORDS.get(w, w) for w in str(n).lower().split("_")
+        if w and w != "get")
+    mine = words(name)
+    pool = sorted(set(pool))
+    same = []
+    if mine:
+        for cand in pool:
+            theirs = words(cand)
+            if theirs == mine or (len(mine) > 1 and mine < theirs):
+                same.append((len(theirs), cand))
+    hits = [c for _n, c in sorted(same)]
+    for c in _difflib.get_close_matches(str(name), pool, n=3, cutoff=0.6):
+        if c not in hits:
+            hits.append(c)
+    return hits[:3]
+
+
+# Words people write for the unit a formula is about.
+_SELF_WORDS = frozenset({"me", "myself", "my", "caster", "user", "holder",
+                         "bearer", "wielder", "character", "player", "pc"})
+# Hook bindings that hold a unit's id.
+_UNIT_BINDINGS = frozenset({"actor", "target", "attacker", "defender",
+                            "healer", "killer", "victim", "rider", "vehicle",
+                            "giver", "other", "record_holder",
+                            "healing_giver", "healing_receiver"})
+_FUNC_AS_VALUE_RE = re.compile(
+    r"instances of '\w+' and '\w+'|unsupported operand type|"
+    r"object is not subscriptable|not iterable")
+
+
+def _var_words(match: Any) -> "frozenset[str]":
+    """The names the match's rules give the engine's vars (hp, team, ...),
+    x, y and name included."""
+    return frozenset({"x", "y", "name"} | {
+        str(match.rules.get(r, "")) for r in
+        ("hp_var", "max_hp_var", "turnorder_var", "team_var",
+         "footprint_width_var", "footprint_height_var", "size_num_var")})
+
+
 def mistake_hints(src: str, msg: str, mode: str = "exec",
                   match: Any = None) -> List[str]:
     """The hints (#537) for formula `src` failing with `msg`."""
     code = _code_only(src)
     out: List[str] = []
+    miss = re.search(r"[Uu]nknown entity id '([^']+)'|Entity '([^']+)' not "
+                     r"found", msg)
+    if miss and match is not None:
+        # `var_get('gold', 'match')`: the unit (or store) given second.
+        word = miss.group(1) or miss.group(2)
+        call = re.search(r"\b(\w+)\(\s*(['\"])" + re.escape(word)
+                         + r"\2\s*,\s*(?:(self|this|current)\b"
+                         r"|(['\"])([^'\"]+)\4)", src)
+        second = call and (call.group(3) or call.group(5))
+        if second and (call.group(3) or second in match.entities
+                       or parse_store_ref(second) is not None):
+            store = " or store" if "var" in call.group(1) else ""
+            form = _call_form(call.group(1)) or (
+                f"{call.group(1)}({second}, {word!r}, ...)")
+            out.append(f"The unit{store} comes first: `{form}`.")
     if "syntax" in msg.lower():
         pairs = []
         if "&&" in code:
@@ -636,7 +922,31 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
         die = re.search(r"(?<!\w)\d*d\d+(?!\w)", code)
         if die and "decimal literal" in msg:
             out.append(f"Dice are text: `roll('{die.group(0)}')`.")
-        if re.search(r"\bthen\b", code) or re.search(
+        for bad, good in ((r"=<", "<="), (r"=>", ">="), (r"<>", "!="),
+                          (r"===", "==")):
+            if re.search(re.escape(bad), code):
+                out.append(f"Write `{good}` for `{bad}`.")
+        decl = re.search(r"^\s*(var|let|const|local|int|float|string|set)\s+"
+                         r"([A-Za-z_]\w*)\s*=(?!=)", code, re.M)
+        if decl:
+            out.append(f"A value is named without a word in front: "
+                       f"`{decl.group(2)} = ...`.")
+        if re.search(r"\b(?:if|elif|else|for)\b[^\n:{]*\{", code):
+            out.append("A block opens with `:`, its lines indented: "
+                       "`if a > 3:\\n  say('big')`.")
+        if re.search(r"\d\s*%(?!\s*[\w(])|\d\s*%\s+of\b", code):
+            out.append("`%` gives the rest of a division; 50% of x is "
+                       "`x * 0.5`.")
+        if "$" in code:
+            out.append("A formula reads a var without a `$`: "
+                       "`entity[self].hp`.")
+        if "unexpected indent" in msg:
+            out.append("That line has more spaces in front than its block.")
+        cond = re.search(r"^\s*(?:if|elif)\b[^\n:]*?\s+then\b", code, re.M)
+        if cond and not re.search(r"\belse\b", code):
+            out.append("An `if` ends with `:`, what it does goes on the next "
+                       "line: `if a > 3:\\n  say('big')`.")
+        elif re.search(r"\bthen\b", code) or re.search(
                 r"^\s*if\b[^\n]*:[^\n]*\S[^\n]*\b(?:else|elif)\b", code, re.M):
             out.append("`else` starts a line of its own (`if a:\\n    "
                        "...\\nelse:\\n    ...`), or write `b if a else c`.")
@@ -661,6 +971,11 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
         word = m_.group(1)
         if word in _NULL_WORDS:
             out.append(f"Write `none` for `{word}`.")
+        elif word.lower() in ("true", "false", "none"):
+            out.append(f"Write `{word.lower()}` for `{word}`.")
+        elif word == "match":
+            out.append("A match var is read `match.<var>`, or "
+                       "`match_var_get('<path>')`.")
         elif _known_unit(word, match) and re.search(
                 rf"(?<![\w.\]]){re.escape(word)}\.\w", code):
             out.append(f"`{word}.<var>` is written `entity[{word}].<var>`.")
@@ -668,6 +983,36 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
             out.append(f"`{word}` is a unit: write it in quotes "
                        f"(`'{word}'`) where a function takes a unit, or "
                        f"`entity[{word}].<var>` for its vars.")
+        elif word.lower() in _SELF_WORDS:
+            out.append(f"The unit a formula is about is `self`: "
+                       f"`entity[self].hp`.")
+        elif match is not None and word in _var_words(match):
+            out.append(f"A unit's var is read `entity[self].{word}`.")
+        elif function_ref_text(word):
+            out.append(function_ref_text(word))
+        elif re.search(rf"[(,]\s*{re.escape(word)}\s*[,)]", code):
+            out.append(f"A name or a text goes in quotes: `'{word}'`.")
+    fn = "function" in msg and _FUNC_AS_VALUE_RE.search(msg)
+    if fn:
+        for w in dict.fromkeys(re.findall(
+                r"(?<![\w.\]])([a-z_]\w*)\b(?!\s*[(=\w])", code)):
+            if w in _ALLOWED_FUNCS or w in _MATCH_FUNC_NAMES:
+                extra = {"round": " The round is `round_number()`."}.get(w, "")
+                out.append(f"`{w}` is a function: call it, "
+                           f"`{_call_form(w) or w + '()'}`.{extra}")
+                break
+    if "can only concatenate str" in msg:
+        out.append("Text and a number join in an f'...' text "
+                   "(`f'hp {entity[self].hp}'`) or with `str(x)`.")
+    if "can only concatenate list" in msg:
+        out.append("A list grows with a list: `xs + [x]`.")
+    if "NoneType" in msg and "unsupported operand" in msg:
+        out.append("One of the values is None: what it was read from gave "
+                   "nothing. A default helps: `get(d, 'key', 0)`.")
+    if msg.startswith("Variable 'vars.") and "match.vars." in code:
+        path = re.match(r"Variable 'vars\.([^']+)'", msg)
+        if path:
+            out.append(f"A match var is read `match.{path.group(1)}`.")
     call = re.search(r"([\w\])\"'])\.([a-z]\w*)\(", code)
     if call and msg.startswith(("Attribute access is only allowed",
                                 "Only direct function calls")):
@@ -687,7 +1032,23 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
             out.append(f"`entity.{dot.group(1)}.{dot.group(2)}` is written "
                        f"`entity[{dot.group(1)}].{dot.group(2)}`.")
             return out
+        paren = re.search(r"(?<![\w.])entity\(\s*(['\"]?)([^()]*?)\1\s*\)"
+                          r"\.(\w+)", src)
+        if paren:
+            out.append(f"`{paren.group(0)}` is written "
+                       f"`entity[{paren.group(2)}].{paren.group(3)}`.")
+            return out
         for w in dict.fromkeys(re.findall(r"(?<![\w.\]])(\w+)\.\w", code)):
+            if w in _SELF_WORDS and not re.search(
+                    rf"^\s*(?:for\s+)?{re.escape(w)}\s*(?:=(?!=)|in\b)", code,
+                    re.M):
+                out.append("The unit a formula is about is `self`: "
+                           "`entity[self].hp`.")
+                break
+            if w in _ENTITY_TOKEN_NAMES or w in _UNIT_BINDINGS \
+                    and w not in _ACTION_BINDING_NAMES:
+                out.append(f"`{w}.<var>` is written `entity[{w}].<var>`.")
+                break
             if _known_unit(w, match):
                 out.append(f"`{w}.<var>` is written `entity[{w}].<var>`.")
                 break
@@ -710,7 +1071,53 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
                            f"`get({w}, '<key>')`); a unit's var, "
                            f"`entity[{w}].<var>`.")
                 break
+        if not out and re.search(r"[)\]]\.[A-Za-z_]", code):
+            out.append("A unit another expression gives stands in the "
+                       "brackets: `entity[nearest_entity(self)].hp`.")
     return out
+
+
+def _missing_var_hint(eid: str, path: str, msg: str, match: Any
+                      ) -> List[str]:
+    """The hint of a formula that read a var its unit lacks: which unit (one
+    the command's view sees), the var it has under a close name, else how to
+    read it with a default."""
+    if not msg.startswith("Variable '") or not _known_unit(eid, match):
+        return []
+    e = match.entities.get(eid)
+    if e is None:
+        return []
+    who = eid if eid.isidentifier() else repr(eid)
+    seg = path.split(".")
+    if len(seg) > 1 and seg[0] == "vars":
+        return [f"The path starts at the unit's vars: `entity[{who}]."
+                f"{'.'.join(seg[1:])}`."]
+    if seg[0] in ("status", "statuses"):
+        name = seg[1] if len(seg) > 1 else "burn"
+        return [f"A status is read with `status_has('{eid}', '{name}')` and "
+                f"`status_level('{eid}', '{name}')`."]
+    node, at = e.vars, []
+    for k in seg:
+        if not isinstance(node, dict) or k not in node:
+            break
+        node, at = node[k], at + [k]
+    if isinstance(node, dict):
+        missing = seg[len(at)]
+        near = [n for n in near_names(
+                    missing, [k for k in node if isinstance(k, str)
+                              and not k.startswith("__")], 60, 2)
+                if not match.var_hidden(e, ".".join(at + [n]))]
+        if not at:
+            near = near or [n for n in ("x", "y", "name")
+                            if n == missing.lower()]
+        if near:
+            rest = seg[len(at) + 1:]
+            return [f"`{eid}` has no `{'.'.join(at + [missing])}`; it has "
+                    + " and ".join(
+                        f"`{'.'.join(at + [n] + rest)}`" for n in near)
+                    + "."]
+    return [f"`{eid}` has no such var; `var_get('{eid}', '{path}', 0)` "
+            f"reads 0 while it is missing."]
 
 
 def _hinted(err: "FormulaError", src: str, mode: str = "exec",
@@ -727,6 +1134,9 @@ def _hinted(err: "FormulaError", src: str, mode: str = "exec",
     if not isinstance(msg, str):
         return err
     hints = mistake_hints(src, msg, mode, match)
+    read = getattr(err, "_read_of", None)
+    if read is not None and not hints:
+        hints = _missing_var_hint(read[0], read[1], msg, match)
     if hints:
         err.args = (msg + " 💡 " + " ".join(hints),) + tuple(err.args[1:])
     return err
@@ -739,11 +1149,15 @@ def _noted(err: "FormulaError", note: str) -> "FormulaError":
         msg = err.args[0] if err.args else ''
         # The note goes before a closing period ("not found (in `g`, line
         # 2: ...)." read "not found. (in" before, L69).
+        hint = ""
+        if isinstance(msg, str) and " 💡 " in msg:
+            msg, hint = msg.split(" 💡 ", 1)
+            hint = " 💡 " + hint
         if isinstance(msg, str) and msg.endswith(".") \
                 and not msg.endswith(".."):
-            msg = f"{msg[:-1]}{note}."
+            msg = f"{msg[:-1]}{note}.{hint}"
         else:
-            msg = f"{msg}{note}"
+            msg = f"{msg}{note}{hint}"
         err.args = (msg,) + tuple(err.args[1:])
     if note:
         err._line_noted = True
@@ -5604,6 +6018,11 @@ def validate_arg_safe(src: str) -> None:
                         f"in a $() inline argument (only read-only functions "
                         f"are allowed). 💡 To change the game, run it with "
                         f"`!eval`, or from an action's body.")
+                if (fname not in _ALLOWED_FUNCS
+                        and fname not in _MATCH_FUNC_NAMES
+                        and function_ref_text(fname)):
+                    raise FormulaError(f"No function '{fname}'. "
+                                       f"{function_ref_text(fname)}")
                 raise FormulaError(
                     f"function '{fname}' is not allowed in a $() inline "
                     f"argument (only read-only functions are; user-defined "
@@ -7143,15 +7562,16 @@ def _validate_tree(
                     and fname not in _MATCH_FUNC_NAMES
                     and fname not in known_funcs
                     and fname not in extra_calls):
-                import difflib as _difflib
                 pool = (set(_ALLOWED_FUNCS) | set(_MATCH_FUNC_NAMES)
                         | set(known_funcs) | set(extra_calls))
-                hits = _difflib.get_close_matches(fname, list(pool), n=3, cutoff=0.6)
                 if fname in _ACTION_BUILTINS:
                     raise FormulaError(
                         f"'{fname}' works in an action's own programs only.")
+                ref = function_ref_text(fname)
+                hits = [] if ref else near_functions(fname, pool)
                 raise FormulaError(
                     f"No function '{fname}' (neither built in nor a `!func`)."
+                    + (f" {ref}" if ref else "")
                     + (" Did you mean: " + ", ".join(
                         f"'{h}'" for h in hits) + "?" if hits else ""))
 
@@ -7355,7 +7775,11 @@ class FormulaEngine:
         e = self._match.entities.get(eid)
         if e is None:
             raise FormulaError(f"Entity '{eid}' not found.")
-        value = _read_entity_path(e, path)
+        try:
+            value = _read_entity_path(e, path)
+        except FormulaError as err:
+            err._read_of = (eid, path)
+            raise
         if self.trace_reads and VAR_TRACE.get() is not None:
             record_trace("read", eid, path, new=value,
                          depth=self._match._var_event_depth)
@@ -10539,7 +10963,8 @@ class FormulaEngine:
             """item_add(eid, path, amount=1, field=None): add `amount` to the
             container's amount FIELD (`field`, default the amount_field rule =
             'amount'), creating it if absent. The stacking 'pick up N' helper
-            over var_add. Returns the new amount."""
+            over var_add. An item held as a plain number (`inv.seeds = 5`) is
+            its own count. Returns the new amount."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("item_add(eid, path, amount, field): path must be a non-empty string.")
             if isinstance(amount, bool) or not isinstance(amount, (int, float)):
@@ -10547,15 +10972,30 @@ class FormulaEngine:
                     "item_add(eid, path, amount=1): amount must be a number"
                     + (" (the item's data is written first: `var_set(eid, "
                        "path, data)`)." if isinstance(amount, dict) else "."))
-            fld = field if (isinstance(field, str) and field) else _amount_field()
-            return _var_add(eid_t, path + "." + fld, amount)
+            if isinstance(field, str) and field:
+                return _var_add(eid_t, path + "." + field, amount)
+            if _plain_count(eid_t, path, "item_add") is not None:
+                return _var_add(eid_t, path, amount)
+            return _var_add(eid_t, path + "." + _amount_field(), amount)
+
+        def _plain_count(eid_t: Any, path: str, fn: str) -> Any:
+            """The number at `path` when the item is held as a plain count
+            (`inv.seeds = 5`), else None: item_consume deleted such a stack
+            whole on its first use."""
+            eid, e = _var_end(eid_t, fn)
+            found, cur = _end_read(eid, e, path)
+            if found and isinstance(cur, (int, float)) \
+                    and not isinstance(cur, bool):
+                return cur
+            return None
 
         def _item_consume(eid_t: Any, path: Any, amount: Any = 1,
                           field: Any = None) -> Any:
             """item_consume(eid, path, amount=1, field=None): subtract `amount`
             from the container's amount FIELD (`field`, default the amount_field
             rule = 'amount'); if the result is <= 0, DELETE THE WHOLE CONTAINER
-            at `path` (the item). Returns the remaining amount (0 when removed).
+            at `path` (the item). An item held as a plain number (`inv.seeds =
+            5`) is its own count. Returns the remaining amount (0 when removed).
             The consumable 'use one, drop the stack when empty' boilerplate."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("item_consume(eid, path, amount, field): path must be a non-empty string.")
@@ -10564,6 +11004,10 @@ class FormulaEngine:
             fld = field if (isinstance(field, str) and field) else _amount_field()
             eid, e = _var_end(eid_t, "item_consume")
             full = path + "." + fld
+            count = None if field else _plain_count(eid_t, path,
+                                                    "item_consume")
+            if count is not None:
+                full = path
             found, cur = _end_read(eid, e, full)
             if not found:
                 cur = 0
@@ -17644,7 +18088,8 @@ class FormulaEngine:
                 # occupied, a budget exceeded) and its message says what.
                 # "Runtime error:" is kept for raw Python errors.
                 raise FormulaError(str(e))
-            raise FormulaError(f"Runtime error: {_runtime_msg(e)}")
+            raise _hinted(FormulaError(f"Runtime error: {_runtime_msg(e)}"),
+                          src, "eval", self._match)
 
     def _returned(self, value: Any, action_mode: bool) -> Any:
         """A program's `return value` (#324). An action, a reaction half
@@ -17811,8 +18256,9 @@ class FormulaEngine:
                 raise _noted(FormulaError(
                     f"`{name}` is used before it is assigned (it is a "
                     f"local of this formula).{unit}"), note)
-            raise _noted(FormulaError(f"Runtime error: {_runtime_msg(e)}"),
-                         note)
+            raise _noted(_hinted(
+                FormulaError(f"Runtime error: {_runtime_msg(e)}"), src,
+                "exec", self._match), note)
 
 
 # --- arg-token resolution ($(...) substitution) -----------------------------
@@ -18535,6 +18981,31 @@ class _DocKeywords(ast.NodeTransformer):
         return node
 
 
+# The functions an action's own programs alone have (`_ACTION_BUILTINS`).
+_ACTION_BUILTIN_DOCS: Dict[str, str] = {
+    "cmd": "cmd(command): run a command line (without its `!`), such as "
+           "`cmd('ent move hero 2 right')`. The rule action_cmd_allowlist "
+           "names the commands an action may run.",
+    "fail": "fail() / fail(message) / fail(reason, message): end the action "
+            "as failed: the message is shown and everything it changed is "
+            "taken back. `reason` is a word of yours that on_action_failed "
+            "passives read as `fail_reason`. `return fail` does the same "
+            "without a message. In a body that ran after reactions, the word "
+            "`refund` among the arguments takes the reactions back too.",
+    "choose": "choose(prompt, options): ask the player to pick one of the "
+              "list `options`; gives the pick. Typed ahead with "
+              "`answer=<pick>`.",
+    "choose_number": "choose_number(prompt, lo, hi): ask the player for a "
+                     "whole number from `lo` to `hi`; gives it. Typed ahead "
+                     "with `answer=<n>`.",
+    "incoming_of": "incoming_of(eid): in an action a reaction window opened "
+                   "for, the unit's own copy of the action's prepared "
+                   "values: `incoming_of(target).damage`.",
+    "redirect": "redirect(old, new): in a reaction's before half, make the "
+                "incoming action hit the unit `new` where it named `old`.",
+}
+
+
 def function_reference() -> Dict[str, Dict[str, Any]]:
     """name -> {signature, doc, kind ('reads' / 'changes' / 'pure'),
     loopable, in_args} for every built-in formula function."""
@@ -18588,5 +19059,29 @@ def function_reference() -> Dict[str, Dict[str, Any]]:
             "loopable": name in _LOOPABLE_FUNCS,
             "in_args": name in ARG_SAFE_FUNC_NAMES,
         }
+    for name, doc in _ACTION_BUILTIN_DOCS.items():
+        out[name] = {"signature": _doc_call_forms(name, doc) or f"{name}(...)",
+                     "doc": " ".join(doc.split()), "kind": "action",
+                     "loopable": False, "in_args": False}
     _FUNCTION_REFERENCE = out
     return out
+
+
+def _check_func_refs() -> None:
+    """Refuse a _FUNC_REFS entry for a name that is a function, and one
+    whose text calls a function that doesn't exist."""
+    known = (set(_ALLOWED_FUNCS) | set(_MATCH_FUNC_NAMES)
+             | set(_ACTION_BUILTINS))
+    if set(_ACTION_BUILTIN_DOCS) != set(_ACTION_BUILTINS):
+        raise RuntimeError("_ACTION_BUILTIN_DOCS and _ACTION_BUILTINS name "
+                           "different functions")
+    for name, text in _FUNC_REFS.items():
+        if name in known:
+            raise RuntimeError(f"_FUNC_REFS: `{name}` is a function")
+        for call in re.findall(r"([A-Za-z_]\w*)\(", text):
+            if call not in known:
+                raise RuntimeError(f"_FUNC_REFS[{name!r}] names `{call}()`, "
+                                   f"which doesn't exist")
+
+
+_check_func_refs()

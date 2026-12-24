@@ -44,10 +44,10 @@ from formula_index import (_function_or_none, _status_level_formulas,
                            _system_formula_slots)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, known_systems, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
-from logic import checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
+from logic import near_rules, checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
-from formula import UNKNOWN_FUNC_RE, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
+from formula import UNKNOWN_FUNC_RE, function_ref_text, near_functions, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
 
 import ast
 import os
@@ -934,7 +934,7 @@ class CommandRegistry:
             return
         stray = _stray_words_error(self, name, _usage_args(name, args, mgr, ctx))
         if stray:
-            await refuse(ctx, stray)
+            await refuse(ctx, _with_units_note(ctx, mgr, name, args, stray))
             return
         # Server-wide commands need an admin even here: this path is ungated
         # (batch / macro / foreach / run lines, action cmd()), so without the
@@ -1487,7 +1487,7 @@ class CommandRegistry:
                 await asker(f"💡 Did you mean `{shown}`?", name,
                             [(shown, reorder)])
                 return
-            await refuse(ctx, stray)
+            await refuse(ctx, _with_units_note(ctx, mgr, name, args, stray))
             return
 
         # Server-wide commands: an administrator, checked BEFORE the per-match
@@ -4029,7 +4029,7 @@ _CROSS_REFS: Dict[Tuple[str, ...], str] = {
                        "<x1> <y1> <x2> <y2>`") for w in ("new", "create",
                                                          "add", "make")},
     **{("status", w): "to define a status: `!status def <name>`"
-       for w in ("new", "create", "make")},
+       for w in ("new", "create", "make", "define")},
     ("zone", "create"): "to make a zone: `!zone new <name>`",
     ("zone", "*"): "to read a zone: `!zone info <name>`",
     **{(r, w): f"to make one: `!{r} {form}`"
@@ -4039,9 +4039,38 @@ _CROSS_REFS: Dict[Tuple[str, ...], str] = {
                        ("table", "def <name> <entries>"),
                        ("selector", "def <name> <words>"),
                        ("watch", "add <name> <condition> <effect>"),
-                       ("passive", "add <id> <name> <when> <formula>"))
-       for w in ("new", "create", "make", "add", "def", "set")
-       if w != form.split()[0]},
+                       ("passive", "add <id> <name> <when> <formula>"),
+                       ("gpassive", "add <name> <when> <formula>"),
+                       ("defpassive", "add <name> <when> <formula>"),
+                       ("clamp", "add <id> <path> [max=<n>] [min=<n>]"),
+                       ("gclamp", "add <path> [max=<n>] [min=<n>]"),
+                       ("defvar", "add <path> <value>"),
+                       ("system", "new <name>"),
+                       ("match", "new <id> <name> <width> <height>"),
+                       ("map", "new <name> <width> <height>"),
+                       ("ent", "add <id> <name> <hp> <x> <y>"))
+       for w in ("new", "create", "make", "add", "def", "define", "set")
+       if w != form.split()[0]
+       and (r, w) not in (("system", "set"), ("ent", "set"),
+                          ("match", "set"), ("map", "set"))},
+    **{("ent", w): "to set a unit's var: `!ent set_var <id> <path> <value>`"
+       for w in ("set", "var", "vars", "edit", "change", "update")},
+    **{("ent", w): "a unit's team is a var: `!ent set_var <id> team <value>`"
+       for w in ("set_team", "side")},
+    ("match", "set"): ("a gamerule is set on the match's system: `!system "
+                       "set <system> <rule> <value>`; a match var, `!match "
+                       "var set <name> <value>`"),
+    ("map", "set"): ("a map's own data: `!map var set <name> <value>`; one "
+                     "cell's tile, `!tile set <x> <y> <path> <value>`"),
+    **{("map", w): ("to look at another part: `!map center <id | x y>`, "
+                    "`!map pan <direction> [n]`")
+       for w in ("zoom", "move", "scroll", "look", "show", "go")},
+    **{("turn", w): "to go back: `!undo turn 1`"
+       for w in ("back", "prev", "previous", "undo")},
+    ("turn", "*"): "to give a unit the turn: `!turn set <id>`",
+    **{(r, "def", w): f"to define one: `!{r} def new <name>`"
+       for r in ("tile", "zone")
+       for w in ("add", "create", "make", "def", "define")},
     ("macro", "*"): "to run a macro: `!macro run <name>`",
     ("passive", "*"): "to list a unit's passives: `!passive list <id>`",
     ("system", "rule"): ("to read a gamerule: `!help rule <rule>`; to set "
@@ -4276,6 +4305,10 @@ def _canonical_sub(name: str, args: List[str]) -> List[str]:
             if word is not None:
                 args = list(args)
                 args[idx] = word
+    if name == "status" and len(args) == 3 and str(args[0]).lower() == "def" \
+            and str(args[1]).lower() in ("new", "add", "create"):
+        # `!status def new burn`, the way tiles and zones are defined.
+        args = [args[0], args[2]]
     if name == "status" and [str(a).lower() for a in args] == ["def",
                                                                "list"]:
         # `!tile def list` and `!zone def list` list; this made a status
@@ -4401,6 +4434,22 @@ def _stray_words_error(registry: "CommandRegistry", name: str,
     """The refusal for positional words past the end of the command's
     usage, or None. `key=value` words are options (left to the handler)."""
     return _stray_check(registry, name, args)[0]
+
+
+def _with_units_note(ctx: ReplyContext, mgr: MatchManager, name: str,
+                     args: List[str], stray: str) -> str:
+    """The stray-word refusal of a command that takes one unit and was given
+    several (`!ent kill a b`), with the sweep that runs it for each."""
+    ids = [str(a) for a in args[1:]]
+    m = mgr.matches.get(mgr.active_by_channel.get(ctx.channel_key) or "")
+    if m is None or len(ids) < 2 or not all(i in m.entities for i in ids):
+        return stray
+    pov = _query_pov(ctx, m)
+    if any(_pov_hides(m, pov, i) for i in ids):
+        return stray
+    return Refusal(f"{stray}\n💡 For several units: `!foreach "
+                   f"id={'|'.join(dict.fromkeys(ids))} ; {name} {args[0]} "
+                   f"$id`.")
 
 
 def _stray_check(registry: "CommandRegistry", name: str,
@@ -7374,7 +7423,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         m = active_match(mgr, ctx)
         if m.paused:
             return await ctx.send(_paused_msg(m))
-        reason = " ".join(args[1:]).strip()
+        reason = _typed_text(args[1:])
         m.paused = {"by": ctx_user_name(ctx), "reason": reason}
         hosts_too = bool(m.rules.get("pause_affects_hosts", False))
         return await ctx.send(
@@ -7794,7 +7843,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "match", "win"):
             return
         winner = args[1]
-        reason = " ".join(args[2:]) if len(args) >= 3 else ""
+        reason = _typed_text(args[2:])
         # Collect anything the built-in `match_outcome` event's handlers log,
         # so a victory reaction is visible in the same reply.
         fired: List[str] = []
@@ -10383,9 +10432,10 @@ def escaped_apostrophes(text: str) -> str:
 def quote_unclosed(line: str) -> bool:
     """Whether `line` leaves a quote or a ``` block open: a quoted body
     typed over several lines (Shift+Enter on Discord or in the GUI)
-    continues on the next."""
+    continues on the next. `line` may keep its `!`, without which the
+    command words a sentence follows aren't known (`!say a 6" nail`)."""
     try:
-        split_command_line(line)
+        split_command_line(line.lstrip().lstrip("!"))
     except ValueError as ex:
         return "closing quotation" in str(ex)
     return False
@@ -14704,6 +14754,12 @@ for _sub, _usage in _PREFAB_USAGE.items():
     }[_sub])
 
 
+def _request_id(word: str) -> str:
+    """A waiting request's id as typed: `r1`, `R1` or its number alone."""
+    w = str(word).strip().lower()
+    return f"r{int(w)}" if w.isascii() and w.isdigit() else w
+
+
 @registry.command(
     "cancel", access="all", snapshot=False,
     usage="!cancel [<request id> | all]",
@@ -14720,6 +14776,8 @@ async def cancel_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     user = ctx_user(ctx)
     gone = [req for req in m.expire_pending_requests()
             if user is not None and req.get("user") == user]
+    if args:
+        args = [_request_id(args[0])]
     if args and any(req["id"] == args[0] for req in gone):
         return await ctx.send(f"`{args[0]}` had already expired; nothing "
                               f"to withdraw.")
@@ -14910,7 +14968,7 @@ async def approve_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     m = active_match(mgr, ctx)
     if await return_help_if_not_enough_args(ctx, args, 1, "approve"):
         return
-    target = args[0]
+    target = _request_id(args[0])
     always = len(args) > 1 and args[1].lower() == "always"
     if len(args) > 1 and not always:
         raise VTTError("Usage: `!approve <id|all> [always]`.")
@@ -16468,8 +16526,8 @@ async def deny_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     m = active_match(mgr, ctx)
     if await return_help_if_not_enough_args(ctx, args, 1, "deny"):
         return
-    target = args[0]
-    reason = " ".join(str(a) for a in args[1:]).strip()
+    target = _request_id(args[0])
+    reason = _typed_text(args[1:])
     gone = m.expire_pending_requests()
     if target.lower() == "all":
         n = len(m.pending_requests)
@@ -17196,8 +17254,11 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         s = mgr.get_system(name)
         key, colon, entry = spec.partition(":")
         if key not in RULES_REGISTRY and key not in SYSTEM_LIBRARIES:
+            near = near_rules(key)
             raise VTTError(f"`{key}` isn't a gamerule or a library "
-                           f"({', '.join(SYSTEM_LIBRARIES)}).")
+                           f"({', '.join(SYSTEM_LIBRARIES)})."
+                           + (f" Did you mean {', '.join(f'`{n}`' for n in near)}?"
+                              if near else ""))
         if colon and key not in MERGE_RULES and key not in SYSTEM_LIBRARIES:
             raise VTTError(f"`{key}` has no entries to unset one by one; "
                            f"`!system unset {name} {key}` drops it whole.")
@@ -19375,11 +19436,11 @@ async def _system_text_lib(ctx: ReplyContext, args: List[str],
                               f"`{sys_name}`." + (f"\n{kids}" if kids else "")
                               + (f"\n{note}" if note else ""))
     body = (" ".join(args[4:]).strip() if sub == "table"
-            else selector_text(list(args[4:])) if sub == "selector"
+            else selector_text(_find_tokens(args[4:])) if sub == "selector"
             else _macro_body_lines(normalize_body_source(
                 " ".join(args[4:]).strip())))
     if sub == "selector":
-        notes = check_selector_text(name, list(args[4:]), lib)
+        notes = check_selector_text(name, _find_tokens(args[4:]), lib)
         reply = (f"Defined selector `@{name}` = `{body}` on `{sys_name}`."
                  + "".join(f"\n⚠️ {n}" for n in notes))
     elif sub == "table":
@@ -19973,8 +20034,11 @@ def _parse_hp_amount(raw: str, resolved: str, e, m,
                 raise ValueError
             value = int(value)
     except (TypeError, ValueError, OverflowError):
+        dice = re.fullmatch(r"([+-]?)(\d*d\d+.*)", str(raw).strip())
         raise VTTError(f"hp amount must be a whole number, `max`, `=n` or a "
-                       f"signed change like `-5` — got `{raw}`.")
+                       f"signed change like `-5` — got `{raw}`."
+                       + (f" `{dice.group(1)}$(roll('{dice.group(2)}'))` "
+                          f"rolls it." if dice else ""))
     if sign:
         return "change", sign * value
     return "set", value
@@ -21496,6 +21560,13 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             raise NotFound(f"Entity '{eid}' not found.")
         e = m.entities[eid]
         raw = args[2].strip().lower()
+        if normalize_direction(raw) is None \
+                and args[2] in m.entities and args[2] != eid \
+                and raw not in m._FACING_CW | m._FACING_CCW \
+                and not _pov_hides(m, _query_pov(ctx, m), args[2]):
+            return await refuse(ctx,
+                f"❌ `{args[2]}` is a unit, no direction: `!ent face {eid} "
+                f"toward {args[2]}` turns `{eid}` to it.")
         if raw == "toward":
             # !ent face <id> toward <eid> | toward <x> <y>
             tail = args[3:]
@@ -22967,7 +23038,7 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         notes: List[str] = []
         view = _query_pov(ctx, m)
         pov = None if _acts_as_host(ctx, m) else view
-        for t in args[1:]:
+        for t in _find_tokens(args[1:]):
             if (":" not in t and not t.startswith("@")
                     and not any(op in t for op in "=<>!")
                     and t not in ("dead", "all", "count", "ids")):
@@ -26465,6 +26536,13 @@ def _roster_groups(m: "Match", units: List["Entity"], pov: Optional[str],
 _SAY_UNIT_RE = re.compile(r"\{([^{}\s]+)\}")
 
 
+def _typed_text(words: Sequence[Any]) -> str:
+    """The sentence a command's `<text ...>` words make: a `\\n` (a line
+    break typed so, or a quoted text typed over several lines) is a line
+    break, as in say() and a description."""
+    return " ".join(str(w) for w in words).replace("\\n", "\n").strip()
+
+
 @registry.command(
     "say",
     usage="!say [to=<team>] <text ...>",
@@ -26487,7 +26565,7 @@ async def say_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         team = words.pop(0)[3:].strip()
         if not team:
             raise VTTError("`to=` needs a team: `!say to=<team> <text>`.")
-    text = " ".join(str(w) for w in words).strip()
+    text = _typed_text(words)
     if not text:
         raise VTTError("`!say` needs the text to post: `!say [to=<team>] "
                        "<text ...>`.")
@@ -26949,6 +27027,89 @@ def autoupdate_board_messages(m: "Match", text: str, slots: int, kind: str,
 _FIND_OPS = ("!=", "<=", ">=", "=", "<", ">")
 
 
+_FIND_OP_AT_START = re.compile(r"(!=|<=|>=|=|<|>)(.*)$", re.DOTALL)
+_FIND_PATH_WORD = re.compile(r"!?[A-Za-z_][\w.]*$")
+# Words of a `!find` listing (what it shows, in which order).
+_FIND_LISTING_WORDS = ("show:", "sort:", "sum:", "avg:", "min:", "max:")
+
+
+def _find_tokens(words: List[str]) -> List[str]:
+    """`!find` words as people type them, as one word per predicate: a
+    comparison typed with spaces (`hp > 5`) joined, the `and` or the comma
+    between two words left out, and predicates typed as one quoted text
+    (`"team=red hp>5"`) taken apart. `team=red, hp>5` looked for a team
+    named `red,` and `!find "team=red hp>5"` for one named `red hp>5`,
+    and both answered that nothing matches."""
+    out: List[str] = []
+    want = False                    # the word before ends in an operator
+    for i, w in enumerate(words):
+        w = str(w)
+        if w.endswith(",") and len(w) > 1 and i + 1 < len(words) \
+                and not w.lower().startswith(("where:", "!where:", "show:")):
+            w = w[:-1]
+        if want:
+            out[-1] += w
+            want = False
+            continue
+        op = _FIND_OP_AT_START.match(w)
+        if op and out and _FIND_PATH_WORD.match(out[-1]) \
+                and out[-1].lower() not in ("dead", "all", "count", "ids",
+                                            "and", "or", "not"):
+            out[-1] += w
+            want = not op.group(2) and i + 1 < len(words)
+            continue
+        if i and w.lower() in ("and", "&", "&&", ",") and i + 1 < len(words):
+            continue
+        if out and re.match(r"!?name!?=\w", out[-1]) \
+                and re.fullmatch(r"[\w'-]+", w) \
+                and w.lower() not in ("count", "ids", "or", "not", "limit"):
+            # `name=Big Goblin`: a bare word is no predicate of its own.
+            out[-1] += " " + w
+            continue
+        if w.endswith((">", "<", ">=", "<=")) and i + 1 < len(words) \
+                and _FIND_PATH_WORD.match(w.rstrip("<>=")):
+            out.append(w)
+            want = True
+            continue
+        if any(c.isspace() for c in w) and ":" not in w.split("=")[0] \
+                and any(o in w for o in "=<>"):
+            pieces = _find_tokens(w.split())
+            if len(pieces) > 1 and all(_is_find_predicate(x)
+                                       for x in pieces):
+                out.extend(pieces)
+                continue
+        out.append(w)
+    return out
+
+
+def _is_find_predicate(token: str) -> bool:
+    try:
+        _parse_find_selector(token)
+        return True
+    except VTTError:
+        return False
+
+
+def _find_word_hint(token: str) -> str:
+    """What to write for a word that is no `!find` predicate, or ""."""
+    low = token.lower()
+    if low in ("or", "||"):
+        return "Either of two goes in one word: `team=red|team=blue`."
+    if low == "not":
+        return "`!` in front negates a word: `!team=red`."
+    if low == "*":
+        return "`!find all` lists every unit and corpse."
+    if low.startswith(_FIND_LISTING_WORDS) or low in ("count", "ids"):
+        return (f"`{token}` shapes a `!find` listing. A sweep takes every "
+                f"match, in turn order.")
+    if low.startswith(("limit", "top", "first")):
+        return "A listing has no limit; `sort:<var>` puts the first on top."
+    if ID_RE.fullmatch(token):
+        return (f"By name: `name={token}`; by id: `id={token}`; a var is "
+                f"compared, `hp>5`.")
+    return ""
+
+
 def _parse_find_predicate(token: str) -> Tuple[str, str, Optional[str]]:
     """Return (kind, key, value). kind is one of:
         "status"  — status:NAME            (value is None, key is NAME)
@@ -27086,6 +27247,7 @@ def _parse_find_predicate(token: str) -> Tuple[str, str, Optional[str]]:
         f"`zone:NAME`, `part_of:<eid>`, `riding:<eid>[:<slot>]`, "
         f"`sees:<eid>`, `@NAME` (a named selector) or "
         f"`where:\"<formula>\"`."
+        + (f"\n💡 {_find_word_hint(token)}" if _find_word_hint(token) else "")
     )
 
 
@@ -27164,6 +27326,8 @@ def _entity_path_value(m: Match, e: Entity, path: str,
     # Private vars (#70) read as missing to a reader who may not see them:
     # a selector, `show:` or `sort:` can't answer what the listing hides.
     rv = m.reader_vars(e, pov)
+    if path == "id" and "id" not in rv:
+        return True, e.id
     found, val = _resolve_dotted_var(rv, path)
     if found and path == e._team_var_name() and val is not None:
         val = str(val)      # team 1 and team "1" are one team (Entity.team)
@@ -27438,7 +27602,7 @@ def _target_selector(ctx: ReplyContext, m: Match, notes: List[str]):
                 raise VTTError(f"`{w}`: `!` goes on a word inside "
                                f"`find:\"...\"`, not on `find:`.")
             if w.startswith("find:"):
-                inner = split_command_line(w[len("find:"):])
+                inner = _find_tokens(split_command_line(w[len("find:"):]))
                 if not inner:
                     raise VTTError("`find:` needs selector words: "
                                    "`find:\"team=blue hp<5\"`.")
@@ -27726,12 +27890,44 @@ def _selector_notes(m: Match, selectors, pov: Optional[str] = None
                     and any(
                         _entity_path_value(m, e, val, pov)[0]
                         for e in m.entities.values()
-                        if not _pov_hides(m, pov, e.id)):
+                        if not _pov_hides(m, pov, e.id)) \
+                    and not (kind in ("=", "!=") and any(
+                        # A team called `x`: the text is what is meant.
+                        _entity_path_value(m, e, key, pov)[1] == val
+                        for e in m.entities.values()
+                        if not _pov_hides(m, pov, e.id))):
                 notes.append(
                     f"⚠️ `{key}{kind}{val}` compares `{key}` with the text "
                     f"`{val}`, though units hold a var `{val}`. To compare "
                     f"two vars use `where:`: `where:\"entity[self].{key} "
                     f"{'==' if kind == '=' else kind} entity[self].{val}\"`.")
+    return notes
+
+
+def _case_notes(m: Match, selectors, pov: Optional[str] = None
+                ) -> List[str]:
+    """For a query that matched nothing: each `name=goblin` whose value the
+    units it sees hold in other capitals only."""
+    notes: List[str] = []
+    for neg, alts in selectors:
+        for kind, key, val in alts:
+            if neg or kind != "=" or not isinstance(val, str) or not val:
+                continue
+            held = []
+            for e in m.entities_in_turn_order():
+                if _pov_hides(m, pov, e.id):
+                    continue
+                found, v = _entity_path_value(m, e, key, pov)
+                if not found or not isinstance(v, str):
+                    continue
+                if v == val:
+                    held = []
+                    break
+                if v.lower() == val.lower() and v not in held:
+                    held.append(v)
+            if held:
+                notes.append(f"💡 Capitals count: units have `{key}` "
+                             + ", ".join(f"`{v}`" for v in held[:3]) + ".")
     return notes
 
 
@@ -28055,6 +28251,8 @@ def _corpse_path_value(m: Match, loc: Tuple[Any, ...],
     cv = (m.corpse_reader_vars(corpse, reader) if reader is not None
           else (ent.get("vars") or {}))
     cv = cv if isinstance(cv, dict) else {}
+    if path == "id" and "id" not in cv and ent.get("id"):
+        return True, ent["id"]
     found, val = _resolve_dotted_var(cv, path)
     if found and path == str(m.rules.get("team_var", "team")) \
             and val is not None:
@@ -28280,6 +28478,7 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
     scope = "units"
     if args[0].lower() in ("dead", "all"):
         scope, args = args[0].lower(), args[1:]
+    args = _find_tokens(args)
     # Split off the DISPLAY directives (show: / sort:) so they aren't parsed
     # as predicates. Everything else is a filter predicate.
     show_cols: List[str] = []
@@ -28333,6 +28532,8 @@ async def _find_cmd_impl(ctx: ReplyContext, args: List[str],
     except VTTError as ex:
         return await _refuse_ex(ctx, ex)
     notes = _selector_notes(m, predicates, pov)
+    if not hits:
+        notes += _case_notes(m, predicates, pov)
 
     def hit_id(h) -> str:
         return h[1].id if h[0] == "unit" else h[1][0]
@@ -28547,6 +28748,26 @@ def _action_args_hint(action: Any, actor_id: str,
             f"describes it.")
 
 
+def _roll_word_hint(word: str, terms: List[str]) -> str:
+    """What a word that is no dice term was typed for in a `!roll` (`adv`,
+    `vs 15`, a label), or ""."""
+    low = word.lower()
+    first = terms[0]
+    if low in ("adv", "advantage", "dis", "disadvantage", "disadv"):
+        keep = "kh1" if low.startswith("adv") else "kl1"
+        return (f"`{word}` is no dice term. Two dice keeping the "
+                f"{'higher' if keep == 'kh1' else 'lower'}: `!roll 2d20{keep}` "
+                f"(`!roll 2d20{keep}+5` with a bonus).")
+    if low in ("vs", "vs.", "against", "dc", "ac", "to"):
+        return (f"`{word}` is no dice term. `!eval \"roll('{first}') >= 15\"` "
+                f"compares a roll, `!roll odds {first} >= 15` gives its "
+                f"chance.")
+    if re.fullmatch(r"[a-z][a-z_]{2,}", low):
+        return (f"`{word}` is no dice term: a roll takes dice and numbers "
+                f"joined with `+` or `-`.")
+    return ""
+
+
 @registry.command(
     "roll", access="all",
     usage="!roll [<n>x] <dice_or_list ...> | !roll odds <dice> [<op> <n>]",
@@ -28646,6 +28867,9 @@ async def roll_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     ops = ("+", "-", "<", ">", "=", "!")
     for left, right in zip(terms, terms[1:]):
         if not left.endswith(ops) and not right.startswith(ops):
+            word = _roll_word_hint(right, terms)
+            if word:
+                return await refuse(ctx, f"❌ {word}")
             return await refuse(ctx,
                 f"❌ `{left} {right}`: put `+` or `-` between dice terms "
                 f"(`{left}+{right}`).")
@@ -29228,6 +29452,7 @@ async def _foreach_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # real board.
     pov = (None if _acts_as_host(ctx, m) and _host_names_hidden(ctx, m)
            else _query_pov(ctx, m))
+    sel_tokens = _find_tokens(sel_tokens)
     if any(_is_cells_word(t) for t in sel_tokens):
         return await _foreach_cells(ctx, mgr, m, scope, sel_tokens,
                                     commands, pov)
@@ -31853,7 +32078,7 @@ async def clamp_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await ctx.send("No entity-level clamps in this match.")
         return await ctx.send("\n".join(lines))
 
-    raise VTTError(f"Unknown !clamp subcommand: {sub}")
+    return await _help_fallback(ctx, ["clamp"], sub)
 
 
 def _store_ref_text(ref: Tuple[str, str]) -> str:
@@ -32114,7 +32339,7 @@ async def _gclamp_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
                 lines.append(f"- ⚠️ malformed: {cd!r} ({ex})")
         return await ctx.send("\n".join(lines))
 
-    raise VTTError(f"Unknown !gclamp subcommand: {sub}")
+    return await _help_fallback(ctx, ["gclamp"], sub)
 
 
 registry.annotate_sub(
@@ -32465,7 +32690,7 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
                 lines.append(f"- ⚠️ malformed: {sd!r} ({ex})")
         return await ctx.send("\n".join(lines))
 
-    raise VTTError(f"Unknown !defpassive subcommand: {sub}")
+    return await _help_fallback(ctx, ["defpassive"], sub)
 
 
 registry.annotate_sub(
@@ -32697,7 +32922,7 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
             lines.append(f"- `{k}` = {shown[k]!r}")
         return await ctx.send("\n".join(lines))
 
-    raise VTTError(f"Unknown !defvar subcommand: {sub}")
+    return await _help_fallback(ctx, ["defvar"], sub)
 
 
 registry.annotate_sub(
@@ -33058,7 +33283,7 @@ async def log_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # W18: log() as a command, a ruling noted in the combat log.
         if await return_help_if_not_enough_args(ctx, args, 2, "log", "add"):
             return
-        text = " ".join(str(a) for a in args[1:]).strip()
+        text = _typed_text(args[1:])
         if not text:
             raise VTTError("`!log add` needs the text to record.")
         if not m.log_event("custom", message=text):
@@ -41487,7 +41712,7 @@ def _macro_body_lines(body: str) -> str:
                    for w in words)
 
     out: List[str] = []
-    for line in body.split("\n"):
+    for line in _quoted_over_lines(body.split("\n")):
         try:
             pieces = [p.strip() for p in _split_semicolons(line)]
         except OpenFence:
@@ -41503,6 +41728,31 @@ def _macro_body_lines(body: str) -> str:
             if piece:
                 out.append(piece)
     return "\n".join(out)
+
+
+def _quoted_over_lines(lines: List[str]) -> List[str]:
+    """A macro body's lines, one that leaves a quote open joined with the
+    lines up to where it closes, the breaks between them the `\\n` a body
+    reads, as in a `!run` file: `passive add o x on_turn_start "a = 1\\nsay(a)"`
+    was cut into two lines that both failed. A line starting with `!` starts
+    a command, and a quote that never closes stays on its own line."""
+    out: List[str] = []
+    i = 0
+    while i < len(lines):
+        line, end = lines[i], i + 1
+        if ('"' in line or "'" in line) and quote_unclosed(line) \
+                and not line.lstrip().startswith("#"):
+            joined = line
+            for j in range(i + 1, min(len(lines), i + 200)):
+                if lines[j].lstrip().startswith("!"):
+                    break
+                joined += "\\n" + lines[j].rstrip()
+                if not quote_unclosed(joined):
+                    line, end = joined, j + 1
+                    break
+        out.append(line)
+        i = end
+    return out
 
 
 def _parse_macro(body: Any):
@@ -42347,7 +42597,7 @@ async def remind_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         raise VTTError("Usage: `!remind [secret] <n> <text ...>`: n turns "
                        "from now, then the text.")
     n = _parse_count(rest[0], "!remind <n> <text ...>")
-    text = " ".join(str(a) for a in rest[1:]).strip()
+    text = _typed_text(rest[1:])
     if not text:
         raise VTTError("A reminder needs a text.")
     m.reminder_seq += 1
@@ -42400,7 +42650,7 @@ def select_ids(m: Match, name: str, dead: bool = False) -> List[str]:
 
 # `!find` words a selector can't hold: they shape a listing or pick the
 # scope, which the query naming the selector decides (#151).
-_SELECTOR_LISTING_WORDS = ("show:", "sort:", "sum:", "avg:", "min:", "max:")
+_SELECTOR_LISTING_WORDS = _FIND_LISTING_WORDS
 
 
 def selector_text(words: List[str]) -> str:
@@ -42497,7 +42747,7 @@ async def selector_cmd(ctx: ReplyContext, args: List[str],
                                                 "def"):
             return
         name = args[1]
-        words = list(args[2:])
+        words = _find_tokens(args[2:])
         notes = check_selector_text(name, words, m.selectors)
         text = selector_text(words)
         m.selectors[name] = with_body(m.selectors.get(name), text)
@@ -43028,6 +43278,18 @@ async def watch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     return await _help_fallback(ctx, ["watch"], args[0] if args else None)
 
 
+def _event_only_on_units(m: Match, name: str) -> bool:
+    """Whether some unit's own, held or team passive listens for the event
+    `name` (its global passives didn't, as nothing fired)."""
+    hook = f"event:{name}"
+    for e in m.entities.values():
+        if any(p.fires_on(hook) for p in e.passives.values()) \
+                or any(p.fires_on(hook) for p in m.held_passives(e)):
+            return True
+    return any(p.fires_on(hook)
+               for ps in m.team_passives.values() for p in ps.values())
+
+
 @registry.command(
     "emit",
     usage="!emit <name> [to=<eid>] [zone=<zone>] [key=value ...]",
@@ -43083,6 +43345,12 @@ async def emit_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     fired = m.event_handlers_run
     at = f" at `{target}`" if target else ""
     tail = ("\n" + "\n".join(x for x in log if x)) if any(log) else ""
+    if not fired and target is None and zone is None \
+            and _event_only_on_units(m, name):
+        # An own or team passive never hears an event sent to nobody.
+        tail += (f"\n💡 A unit's own passives, its statuses' and its team's "
+                 f"answer an event sent to that unit: `!emit {name} "
+                 f"to=<id>`; a `!gpassive` answers every `{name}`.")
     return await ctx.send(
         f"Emitted `{name}`{at}; {fired} handler(s) fired.{tail}")
 
@@ -46359,7 +46627,7 @@ def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str) -> str:
     channel's match (else the channel's default system) and its source."""
     spec = RULES_REGISTRY.get(name)
     if spec is None:
-        near = difflib.get_close_matches(name, list(RULES_REGISTRY), n=3)
+        near = near_rules(name)
         raise NotFound(f"No gamerule `{name}`"
                        + (f" — did you mean {', '.join(f'`{n}`' for n in near)}?"
                           if near else "; `!help find <word>` searches them."))
@@ -46472,7 +46740,8 @@ def _help_find(ctx: ReplyContext, mgr: MatchManager, words: List[str]) -> str:
 
 _FUNC_KINDS = {"reads": "reads the match", "changes": "changes the match "
                "(not allowed in `$()` arguments)", "pure": "a pure helper "
-               "(no match needed)"}
+               "(no match needed)", "action": "works in an action's own "
+               "programs only"}
 
 
 def _func_doc_body(ref: Dict[str, Any]) -> str:
@@ -46496,10 +46765,10 @@ def _help_function(m: Optional[Match], name: str) -> str:
             return (f"**`{fdef.signature()}`** — a function of this match "
                     f"(`!func`):" + _description_block(fdef.description)
                     + f"\n```\n{formula_text(fdef.body)}\n```")
-        import difflib
-        near = difflib.get_close_matches(name, list(function_reference()),
-                                         n=3, cutoff=0.6)
-        hint = (" Did you mean " + ", ".join(f"`{n}`" for n in near) + "?"
+        near = near_functions(name, function_reference())
+        hint = function_ref_text(name)
+        hint = (f" {hint}" if hint else
+                " Did you mean " + ", ".join(f"`{n}`" for n in near) + "?"
                 if near else " `!help functions` lists them.")
         return Refusal(f"❌ No formula function `{name}`.{hint}")
     notes = [_FUNC_KINDS[ref["kind"]]]
@@ -46521,7 +46790,8 @@ def _help_functions(kind: Optional[str]) -> str:
     if kind is not None and kind not in _FUNC_LIST_KINDS:
         raise VTTError(f"`{kind}` — list one of: "
                        f"{', '.join(_FUNC_LIST_KINDS)} (or none for all).")
-    groups = ([kind] if kind is not None else ["reads", "changes", "pure"])
+    groups = ([kind] if kind is not None
+              else ["reads", "changes", "pure", "action"])
     out = [f"**Formula functions** ({len(ref)}; `!help function <name>` "
            f"for one)"]
     for g in groups:
