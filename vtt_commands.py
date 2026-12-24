@@ -47,7 +47,7 @@ from logic import reserved_var_path_error, file_refs, _check_template_passives_c
 from logic import near_rules, checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
-from formula import UNKNOWN_FUNC_RE, function_ref_text, near_functions, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
+from formula import eval_typed, UNKNOWN_FUNC_RE, function_ref_text, near_functions, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
 
 import ast
 import os
@@ -27099,6 +27099,8 @@ def _find_word_hint(token: str) -> str:
         return "`!` in front negates a word: `!team=red`."
     if low == "*":
         return "`!find all` lists every unit and corpse."
+    if low in ("sum:", "avg:", "min:", "max:"):
+        return f"`{token}` needs a var: `{token}hp`."
     if low.startswith(_FIND_LISTING_WORDS) or low in ("count", "ids"):
         return (f"`{token}` shapes a `!find` listing. A sweep takes every "
                 f"match, in turn order.")
@@ -28413,7 +28415,9 @@ def _find_compare(kind: str, lhs: Any, rhs: Any) -> bool:
         "`status:burn|poison`. `!` covers the whole word: `!team=red|green` = "
         "on neither team. Predicate forms: "
         "`var=value`, `var!=value`, `var<value`, `var<=value`, "
-        "`var>value`, `var>=value` for vars; `status:NAME` for a status "
+        "`var>value`, `var>=value` for vars (`name=Goblin` for the name, "
+        "`id=gob|gob2` for unit ids; `hp > 5` with spaces, and a comma or "
+        "`and` between two, read the same); `status:NAME` for a status "
         "flag; `group:NAME` for group membership; `action:NAME` for "
         "discoverable-action availability; `tag:<filter>` for the units "
         "whose tags match a tag filter (`tag:undead`, `tag:animal,beast` = "
@@ -43852,8 +43856,8 @@ async def assert_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         validate_arg_safe(src)
         # Read as the caller may read (#70: private vars read as missing).
         with m.private_view(VAR_READER.get()):
-            val = FormulaEngine(m).eval_expression(
-                src, EvalCtx(this=m.current_entity_id(), target=self_id))
+            val = eval_typed(m, src, EvalCtx(
+                this=m.current_entity_id(), target=self_id))
     except FormulaError as ex:
         raise AssertionStop(
             f"Assertion failed: `{src}` couldn't be evaluated ({ex}){suffix}")

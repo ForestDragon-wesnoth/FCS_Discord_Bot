@@ -663,7 +663,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-71 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-72 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -1140,7 +1140,20 @@ assignments too, and a call with the wrong arguments names its call form
 argument of the wrong kind (`_BAD_ARG_RE`: its `name(...)` becomes the
 form). Two units given to a cell function (`_UNITS_FORM`) and an empty id
 used as a unit (`_no_unit_hint`: cell_entity() gives '' when nobody is
-there) name the fix (1690).
+there) name the fix (1690). A function that doesn't exist is answered from
+`_FUNC_REFS` (the names people try, `apply_status`, `neighbors`, `random`,
+`d20` -> the call to write; checked at import, so a new function under one of
+those names drops the entry), else by `near_functions` (the same words in
+another order, then spelling; 1708). A read of a var the unit lacks names the
+unit (when the command's view sees it) and the var it has under a close name,
+else the read with a default (`_missing_var_hint`, from `_read_of` on the
+error); `=>`, `<>`, `if x then`, `{ }`, `let x =`, `50%`, `self.hp`, a bare
+`hp` / `me` / `TRUE`, a function used as a value, text + a number, a call
+argument without quotes have theirs, and a reserved word after a dot reads
+`get(source, 'yield')` or `var_get(self, 'stats.def')` (1709). `$()` and
+`!assert` take the hints through `eval_typed`; a condition read per unit goes
+without (it would compare the unit's var names on every failure). The line
+note stands before the hint (`_noted`).
 
 **Garbage.** An evaluation leaves a few thousand objects in cycles;
 formula.py raises Python's collection threshold to 10,000 at import, since
@@ -2039,7 +2052,8 @@ hardcodes**.
   report the stored value (`!team set`, `!zone set`, team_add).
 - **Container helpers** (the engine has no inventory concept): `var_add`,
   `var_move` (looting), `var_copy`, `var_sum_field`, `item_add` /
-  `item_consume` (drops the container at 0; `amount_field` rule; `var_move`
+  `item_consume` (drops the container at 0; `amount_field` rule; an item held
+  as a plain number, `inv.seeds = 5`, is its own count, 1710; `var_move`
   onto its own path is a no-op, into its own subtree refused), `var_keys`,
   `var_sum`, `var_clear`, `get`, `keys` / `values` / `index_of` / `unique`
   (547-548, 685-686); list surgery: `take` / `drop` / `slice` (0-based,
@@ -3938,7 +3952,21 @@ hardcodes**.
   team_label, template notes; add a new free-text command there), as is a
   `!macro set` body (`_RAW_MACRO_TAIL`), whose lines split on `;` outside
   quotes. completion.py's splitter follows the same rules. `!func def <name>
-  "<body>"` defines a function without parameters.
+  "<body>"` defines a function without parameters. A macro line that leaves a
+  quote open goes on over the next ones to where it closes
+  (`_quoted_over_lines`, 1706), and `\n` in a sentence is a line break
+  (`_typed_text`: say, log add, remind, the pause / deny / win reasons, 1707).
+- **`!find` words as typed** (72, 1711): `_find_tokens` turns the words of
+  `!find`, `!foreach`, `!selector def`, `!turn roll` and `find:"..."` into
+  one word per predicate before they are parsed: `hp > 5` joined, a comma or
+  `and` between two left out, `"team=red hp>5"` taken apart, `name=Big Ogre`
+  kept together; a new command taking `!find` words calls it. `id=` compares
+  a unit's (a corpse's) id unless it holds a var of that name, so `!foreach
+  id=a|b ; ...` sweeps named units, which a stray-word refusal of several ids
+  points to (`_with_units_note`). A word that is no predicate says what it
+  could be (`_find_word_hint`), an empty result that capitals count
+  (`_case_notes`). A gamerule typed by one of its words lists the rules
+  holding it (`logic.near_rules`, 1712).
 - **Typed cells** (user call, 1640): `(3,4)`, `(3, 4)`, `[3, 4]` and `3,4`
   are two words wherever the command's usage takes `<x> <y>` (a shape
   too): `_typed_cells`, before `_slot_keywords`, reads the usage forms
@@ -5818,7 +5846,7 @@ and carried maps' handling; L71). Message and log conditionals nest
   target-host checks.
 - **Approval queue:** `Match.add_pending_request` (runtime-only; carried
   across undo); `!pending` / `!approve` / `!deny` / `!cancel`, Discord
-  buttons. A request records its wall-clock `queued_at` and expires after
+  buttons (`3` names request `r3`, `_request_id`). A request records its wall-clock `queued_at` and expires after
   `pending_request_expiry_seconds` (default 3600, -1 = never; #135, 1090):
   lazily, wherever the queue is read or resolved
   (`Match.expire_pending_requests`, the commands above, `!whoami`, a new
@@ -6774,7 +6802,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   `!help function <name>` shows one (a close-name suggestion when unknown;
   a match `!func` shows its parameters and body), `!help functions
   [reads|changes|pure|loopable]` lists them, `!help find` searches them, and
-  Tab completes the names (`function` slot) (889, 901).
+  Tab completes the names (`function` slot) (889, 901). The functions an
+  action's programs alone have are in it with kind `action`
+  (`_ACTION_BUILTIN_DOCS`, which must name every `_ACTION_BUILTINS` entry).
 - **Crash log** (`logic.CrashLog`, `Workspaces.crashes`, bot-wide, saved in
   `data/errors.json` by `Storage.attach_crash_log`; memory only with match
   persistence off): an exception a command handler didn't expect, a passive,

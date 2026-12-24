@@ -1092,6 +1092,9 @@ def _missing_var_hint(eid: str, path: str, msg: str, match: Any
     if len(seg) > 1 and seg[0] == "vars":
         return [f"The path starts at the unit's vars: `entity[{who}]."
                 f"{'.'.join(seg[1:])}`."]
+    if path == "id":
+        return ["A unit's id is no var: it is what stands in the brackets "
+                "(`self`, `this`, a loop's `u`)."]
     if seg[0] in ("status", "statuses"):
         name = seg[1] if len(seg) > 1 else "burn"
         return [f"A status is read with `status_has('{eid}', '{name}')` and "
@@ -1103,13 +1106,11 @@ def _missing_var_hint(eid: str, path: str, msg: str, match: Any
         node, at = node[k], at + [k]
     if isinstance(node, dict):
         missing = seg[len(at)]
+        own = ["x", "y", "name"] if not at else []
         near = [n for n in near_names(
-                    missing, [k for k in node if isinstance(k, str)
-                              and not k.startswith("__")], 60, 2)
-                if not match.var_hidden(e, ".".join(at + [n]))]
-        if not at:
-            near = near or [n for n in ("x", "y", "name")
-                            if n == missing.lower()]
+                    missing, own + [k for k in node if isinstance(k, str)
+                                    and not k.startswith("__")], 60, 2)
+                if n in own or not match.var_hidden(e, ".".join(at + [n]))]
         if near:
             rest = seg[len(at) + 1:]
             return [f"`{eid}` has no `{'.'.join(at + [missing])}`; it has "
@@ -18304,6 +18305,16 @@ def _dollar_spans(token: str) -> List[Tuple[int, int]]:
         i = j + 1
 
 
+def eval_typed(match: Any, src: str, ctx: EvalCtx) -> Any:
+    """eval_expression for a formula typed in a command (`$()`, `!assert`):
+    a refusal ends with its hint. A condition the engine reads for every
+    unit of a pass goes without (a hint compares the unit's var names)."""
+    try:
+        return FormulaEngine(match).eval_expression(src, ctx)
+    except FormulaError as e:
+        raise _hinted(e, src, "eval", match)
+
+
 def resolve_arg_token(token: str, match, self_id: Optional[str] = None) -> str:
     """
     If `token` is a $("...") or $(...) formula, evaluate it as an expression
@@ -18374,7 +18385,7 @@ def _resolve_whole_token(token: str, match, self_id: Optional[str]) -> str:
             else contextlib.nullcontext())
     try:
         with view:
-            val = FormulaEngine(match).eval_expression(body, ctx)
+            val = eval_typed(match, body, ctx)
     finally:
         _IN_ARG_TOKEN.reset(token)
     rules = getattr(match, "rules", None) or {}

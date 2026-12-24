@@ -3648,3 +3648,37 @@ hand; `run_commands.py` 200 boards.
     wall`, `!ent team`); a channel without a match names the ids.
 - Saved for later: whether `!eval` takes a formula with spaces typed without
   quotes.
+
+## Pass 72 (what people type first; scenarios 1706-1713)
+
+- Ran: games played by hand (a museum heist with vision cones, a farm with
+  crops that grow through `expires_into`, a football match in team turns, a
+  race under ATB, a segmented boss, a battle of 19 units under side_auto_end,
+  a market, a convoy with riders and a carried map), every reply read; 243
+  function names, 75 formulas, 60 gamerule names, 80 command lines and the
+  creating words of every command typed as a newcomer would, the answers
+  read; the suite's replies compared with the build before (every changed
+  line read); run_commands, run_disk and run_discord on new seeds; the replay
+  differential; the regression in its three modes; the new notes from a
+  player's fogged view.
+- Found and fixed:
+  - **`item_consume` deleted a stack held as a plain number** (1710):
+    `inv.seeds = 5` was gone after sowing one, since the helper looked for an
+    `amount` inside it.
+  - **Predicates typed with spaces, commas or `and`** (1711): `team=red,
+    hp>5` looked for the team `red,` and `"team=red hp>5"` for the team `red
+    hp>5`, both answering "No entities match"; `hp > 5` was refused.
+  - **A macro body in quotes over several lines** (1706) was cut into broken
+    lines; `!say a 6" nail` waited for a closing quote in the GUI, the CLI
+    and on Discord.
+  - **`\n` in a sentence** (1707) was posted as two characters by `!say`,
+    `!log add`, `!remind` and the reasons.
+  - **Answers that led nowhere** (1708, 1709, 1712, 1713): an unknown
+    function was answered by spelling alone (`apply_status` -> `apply_mods`,
+    `map_tags`), `fog` by one of its eight rules, `dice` by the list of all
+    400; a missing var didn't say on which unit, which a loop over the board
+    left open; `choose` and `fail` had no help entry; `1d20+5 vs 15` was
+    advised to add a `+`.
+- Saved for the user: `!eval` and other formula slots typed without quotes,
+  sentences over several Discord lines, `!tile def glyph`, the draw layer of
+  a map's default ground, one word for creating, ids sorted as numbers.
