@@ -69446,3 +69446,158 @@ SCENARIO 1734 — An alias typed without quotes around its command
 Expected: the rest of the line is the command, its quotes kept, as in
 `!macro set`. It was refused with "quote a value that contains spaces". An
 alias with a macro's `$1` says that a macro is what takes arguments.
+
+SCENARIO 1735 — say() reads the formula's own names, and get() reads `incoming` and `args`
+--------------------------------------------------
+!match new t1735 T 12 8
+!match use t1735
+!ent add ann Ann 20 2 2 9
+!ent add ogre Ogre 40 4 2 5 footprint_w=2 footprint_h=2
+!ent set_var ann actions.hit.target entity
+!ent set_var ann actions.hit.body "dmg = 2 + args['n']\nsay('{self} hits {target} for {dmg}.')\ndeal_damage(target, dmg)"
+!action ann hit ogre n=3
+?? Ann hits Ogre for 5.
+!passive add ogre ouch on_damage_taken "say('{self} glares at {attacker}.')"
+!action ann hit ogre n=1
+?? Ogre glares at Ann.
+!func def greet who,what='hello' "say('{who}: {what}')"
+!eval greet('ann')
+?? Ann: hello
+!eval say('{nobody}')
+?? no nobody= argument
+!ent set_var ann actions.hit.prepare "hit = args.n > 1"
+!ent set_var ogre actions.block.reacts_to true
+!ent set_var ogre actions.block.condition "get(incoming, 'hit', False) and not get(incoming, 'magic', False)"
+!ent set_var ogre actions.block.before "say('{self} braces.')"
+!action ann hit ogre n=1
+?! can react
+!action ann hit ogre n=2
+?? `!react ogre block`
+!react ogre block
+?? Ogre braces.
+
+Expected: a field without an argument reads a local, what the action or hook
+binds, or a !func's parameter, as an action's say_format does; it was refused
+("no target= argument"). `get(incoming, 'hit', False)` in a reaction's
+condition failed on every use, so the reaction was never offered.
+
+SCENARIO 1736 — A key after an index: match.cards[card].cost
+--------------------------------------------------
+!match new t1736 T 12 8
+!match use t1736
+!ent add ann Ann 20 2 2 9 footprint_w=2 footprint_h=2
+!ent set_var ann bag [{"name":"rope","n":2,"dim":{"w":3}},{"name":"lamp","n":1}]
+!match var set cards.strike {"cost":1}
+!assert "entity[ann].bag[1].name == 'lamp' and entity[ann].bag[0].dim.w == 3"
+!eval "c = 'strike'\nmatch.cards[c].cost + 1"
+?? `2`
+!roll $(entity[ann].bag[0].n)d1
+?? **2**
+!ent set_var ann actions.play.default_arg card
+!ent set_var ann actions.play.body "say('costs', match.cards[args.card].cost)"
+!action ann play strike
+?? costs 1
+!action ann play bash
+?? no key 'bash'
+!eval "entity[ann].bag[1].n = 5"
+?? only reads
+!eval entity[ann].bag[1].upper()
+?? `upper` is a function
+!eval "x = [1, 2]\nx[0].real"
+?? ❌
+
+Expected: a key after `[...]` reads the dict the index gave. The refusal of
+`match.cards[args.card].cost` in an action used to say that `args` is known in
+an action's own programs only.
+
+SCENARIO 1737 — Spell slots kept in `slots` don't make a unit a vehicle
+--------------------------------------------------
+!match new t1737 T 12 8
+!match use t1737
+!ent add mage Mage 20 2 2 9 slots.lvl1=2 slots.lvl2=1
+!ent add horse Horse 30 5 2 5 footprint_w=2 footprint_h=1 slots.lvl1=1
+!ent set_var horse slots.saddle.capacity 1
+!assert "not is_vehicle('mage') and is_vehicle('horse')"
+!find tag:vehicle
+?? Horse
+?! Mage
+!mount mage horse lvl1
+?? no slot 'lvl1'
+!mount mage horse
+!assert "slot_of('mage') == 'saddle' and entity[mage].slots.lvl1 == 2"
+?tab "!mount switch mage "
+?! lvl1
+
+Expected: a seat is a record under `slots`; a plain number there is the GM's
+own. The mage read as a mount with the seats lvl1 and lvl2.
+
+SCENARIO 1738 — A cell or a list where a function takes one unit: the refusal names the function and what to use
+--------------------------------------------------
+!match new t1738 T 12 8
+!match use t1738
+!ent add ogre Ogre 40 4 2 5 footprint_w=2 footprint_h=2
+!eval entities_within(3, 3, 2)
+?? entities_within: >> `entities_in_area(x, y, radius)`
+!eval kill([4, 2])
+?? `cell_entity(x, y)`
+!eval deal_damage(['ogre'], 3)
+?? one unit at a time
+!assert "entity[ogre].hp == 40"
+
+Expected: these read "Entity id argument must be a string, got int".
+
+SCENARIO 1739 — A team's name a slip away, and the view a binding keeps
+--------------------------------------------------
+!match new t1739 T 12 8
+!match use t1739
+!ent add ann Ann 20 2 2 9 team=blue
+!ent add ogre Ogre 40 4 2 5 team=foes footprint_w=2 footprint_h=2
+!match bind pov=blu
+?? did you mean `blue`?
+!match bind pov=blue
+?! did you mean
+!match bind label=Table
+?? POV blue, as before
+!match bind pov=omniscient
+!reveal_fog Blue all
+?? did you mean `blue`?
+!ent add bob Bob 20 8 2 4 team=Blue
+?? capitals tell teams apart
+!ent set_var ogre team FOES
+?! capitals tell teams apart
+!ent add cat Cat 5 9 4 1 team=blue
+?! capitals tell teams apart
+
+Expected: a view of a team nobody is on showed an empty board without a word.
+A second `!match bind` keeps the view the channel had, and says so.
+
+SCENARIO 1740 — !undo after a turn, a shape filled with a template, fields given to a command that only makes a thing
+--------------------------------------------------
+!match new t1740 T 9 5
+!match use t1740
+!tile def new water glyph=~
+?? `!tile def data water glyph ~`
+!tile def new water
+!tile def glyph water ~
+!tile fill water rect 1 5 9 5
+!assert "tile_template_of(4, 5) == 'water'"
+!tile fill water burst 5 2 1 depth=3
+!assert "tile_get(5, 2, 'depth') == 3"
+!tile fill rect 2 2 2 4 glyph #
+!status def burn stack=add_level
+?? `!status stack burn add_level`
+!ent add ogre Ogre 20 2 2 9 footprint_w=2 footprint_h=2
+!ent hp ogre 15
+!undo
+?! turn advance
+!turn next
+!undo
+?? That also takes back the 1 turn advance(s) made since it.
+!ent set_var ogre actions.nap.body 1
+!ent set_var ogre actions.nap.cooldown 0
+!action list ogre
+?! cooldown
+
+Expected: a turn advance is no command step, so the question says that
+undoing the last command takes it back too. A cooldown of 0 is no cooldown and
+gives no tag.

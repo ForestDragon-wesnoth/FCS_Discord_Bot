@@ -397,7 +397,7 @@ import sys
 import contextvars
 import contextlib
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import random
 
 from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_HOLDING_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
@@ -884,7 +884,9 @@ def _var_words(match: Any) -> "frozenset[str]":
 
 def mistake_hints(src: str, msg: str, mode: str = "exec",
                   match: Any = None) -> List[str]:
-    """The hints (#537) for formula `src` failing with `msg`."""
+    """The hints (#537) for formula `src` failing with `msg`. `mode` "action"
+    is a program that knows `args`, `source` and the like."""
+    acting, mode = mode == "action", "exec" if mode == "action" else mode
     code = _code_only(src)
     out: List[str] = []
     miss = re.search(r"[Uu]nknown entity id '([^']+)'|Entity '([^']+)' not "
@@ -1054,6 +1056,8 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
             if _known_unit(w, match):
                 out.append(f"`{w}.<var>` is written `entity[{w}].<var>`.")
                 break
+            if w in _ACTION_BINDING_NAMES and acting:
+                continue
             if w in _ACTION_BINDING_NAMES:
                 out.append(f"`{w}` is known in an action's own programs "
                            f"only: hand what it holds over as an argument.")
@@ -3241,6 +3245,28 @@ _UNITS_FORM = {
 }
 
 
+def _not_a_unit_text(value: Any) -> str:
+    """The refusal of a value that is no unit's id where a built-in takes
+    one, naming the built-in and what a cell or a list of units needs."""
+    frame, name = sys._getframe(1), ""
+    while frame is not None and frame.f_globals.get("__builtins__") != {}:
+        word = frame.f_code.co_name.lstrip("_")
+        if word in _MATCH_FUNC_NAMES:
+            name = word
+        frame = frame.f_back
+    text = (f"{name + ': ' if name else ''}a unit is named by its id (a "
+            f"text), got {_kind_word(value)}.")
+    if isinstance(value, (list, tuple)) and any(
+            isinstance(v, str) for v in value):
+        return (text + " 💡 It takes one unit at a time: `for u in "
+                "each(units): ...`.")
+    if isinstance(value, (list, tuple, int, float)) \
+            and not isinstance(value, bool):
+        return (text + " 💡 For a cell: `cell_entity(x, y)` is the unit on "
+                "it, `entities_in_area(x, y, radius)` those around it.")
+    return text
+
+
 _ARITY_RE = re.compile(
     r"(\w+)\(\) (missing \d+ required (?:positional |keyword-only )?"
     r"arguments?|takes (?:from |at most |at least |exactly )?\d+(?: to \d+)? "
@@ -4983,6 +5009,27 @@ def _dicts_as_text(t: str) -> str:
         out.append(t[i:i + 2] if t[i:i + 2] == "{{" else t[i])
         i += len(out[-1])
     return "".join(out)
+
+
+def _text_fields(template: str) -> Set[str]:
+    """The names a fmt() text's {name} fields ask for."""
+    out = set()
+    for mo in _FMT_FIELD.finditer(template):
+        f = _FMT_NAME.match(mo.group(1) or "")
+        if f and not f.group(1).isdigit():
+            out.add(f.group(1))
+    return out
+
+
+def _formula_scope() -> Dict[str, Any]:
+    """The names of the formula calling the running built-in (a lambda's or
+    a !func's own too); {} outside one."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_globals.get("__builtins__") == {}:
+            return {**frame.f_globals, **frame.f_locals}
+        frame = frame.f_back
+    return {}
 
 
 def _fmt(template: Any, *args: Any, _limit: int = _DEFAULT_SIZE_LIMIT,
@@ -7013,6 +7060,25 @@ class _SugarTransformer(ast.NodeTransformer):
             args=[self.visit(node.value), self.visit(node.slice)],
             keywords=[]), node)
 
+    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+        # `match.cards[c].cost`: a key of what an index gave, read as
+        # `[...]['cost']` is.
+        node.value = self.visit(node.value)
+        v = node.value
+        if not (isinstance(v, ast.Call) and isinstance(v.func, ast.Name)
+                and v.func.id == "__index"):
+            return node
+        if not isinstance(node.ctx, ast.Load):
+            raise FormulaError(
+                f"A key after `[...]` only reads; `.{node.attr}` can't be "
+                f"assigned there. In a dict, write it by its path: "
+                f"`var_set(unit, f'bag.{{key}}.{node.attr}', value)`; a "
+                f"list takes a new item: `insert_at(remove_at(xs, i), i, "
+                f"with_key(xs[i], '{node.attr}', value))`.")
+        return ast.copy_location(ast.Call(
+            func=ast.Name(id="__index", ctx=ast.Load()),
+            args=[v, ast.Constant(value=node.attr)], keywords=[]), node)
+
     def visit_JoinedStr(self, node: ast.JoinedStr) -> ast.AST:
         parts: List[ast.AST] = []
         for v in node.values:
@@ -8579,9 +8645,7 @@ class FormulaEngine:
                     "a variable holds no unit."
                 )
             if not isinstance(token, str):
-                raise FormulaError(
-                    f"Entity id argument must be a string, got {type(token).__name__}."
-                )
+                raise FormulaError(_not_a_unit_text(token))
             return ctx.resolve_who(token)
         def _group_has(name: Any, eid_token: Any) -> bool:
             """group_has(name, eid): whether the unit is in group `name`."""
@@ -13165,6 +13229,12 @@ class FormulaEngine:
             kw = {k: _say_value(v) for k, v in kwargs.items()}
             if "self" not in kw and ctx.target:
                 kw["self"] = _say_value(ctx.target)
+            for k in _text_fields(t) - set(kw):
+                # A name of the formula itself: a local, what its action or
+                # hook binds, a !func's parameter (as say_format reads).
+                v = _formula_scope().get(k)
+                if v is not None and not callable(v):
+                    kw[k] = _say_value(v)
             pos = tuple(_say_value(a) for a in args)
             try:
                 out = _fmt(t, *pos, _limit=size_limit, **kw)
@@ -13195,7 +13265,9 @@ class FormulaEngine:
             may stand in the text's place (say(self, 'hits', target)); a value
             that is a unit's id prints its name as each channel's view
             sees it (a disguise's name to a view it fools), a list of ids
-            each name. {self} is the formula's unit. The line is about
+            each name. {self} is the formula's unit, and a field without an
+            argument reads the formula's own name: a local, or what its
+            action or hook binds ({target}, {killer}). The line is about
             `self` (a channel whose view can't see that unit drops it, as it
             drops death lines); about=<unit> names another, about=None shows
             it to every view. private=True shows it to hosts only: in this
@@ -18026,7 +18098,7 @@ class FormulaEngine:
                 src, mode, known_funcs, known_params, action_mode,
                 attr_roots)
         except FormulaError as e:
-            raise _hinted(e, src, mode)
+            raise _hinted(e, src, "action" if action_mode else mode)
 
     @staticmethod
     def _prepare_impl(src: str, mode: str, known_funcs: "frozenset[str]",
@@ -18185,6 +18257,7 @@ class FormulaEngine:
             ctx.match = self._match  # enable `parent`-token resolution
         self._reset_affected()
         src = normalize_body_source(src)
+        prog = "action" if action_mode else "exec"      # for the hints
         try:
             full = ast.parse(src, mode="exec")
         except SyntaxError as e:
@@ -18224,7 +18297,7 @@ class FormulaEngine:
                 action_mode=action_mode,
             )
         except FormulaError as e:
-            raise _hinted(e, src, "exec", self._match)
+            raise _hinted(e, src, prog, self._match)
 
         ns = self._namespace(ctx)
         if action_bindings:
@@ -18264,7 +18337,7 @@ class FormulaEngine:
             except _ReturnSignal as r:
                 return self._returned(r.value, action_mode)
         except FormulaError as e:
-            raise _noted(_hinted(e, src, "exec", self._match),
+            raise _noted(_hinted(e, src, prog, self._match),
                          _line_note(e, src, "<formula>"))
         except Exception as e:
             # Action-system exceptions (ActionFail / ActionEngineFault)
@@ -18294,7 +18367,7 @@ class FormulaEngine:
                     f"local of this formula).{unit}"), note)
             raise _noted(_hinted(
                 FormulaError(f"Runtime error: {_runtime_msg(e)}"), src,
-                "exec", self._match), note)
+                prog, self._match), note)
 
 
 # --- arg-token resolution ($(...) substitution) -----------------------------

@@ -1242,7 +1242,7 @@ def discover_actions(
     for acts in out.values():
         for act in acts:
             act.holder = holder
-            if cd_tags and act.cooldown is not None:
+            if cd_tags and act.cooldown not in (None, 0):
                 # #22: the action_cooldown_tags rule's tags, after its own
                 # and inherited ones; ordinary tag words.
                 for t in cd_tags:

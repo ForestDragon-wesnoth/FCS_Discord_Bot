@@ -34,7 +34,7 @@ from logic import LOCAL_WORKSPACE
 from storage import open_workspaces, load_local_settings, local_persistence_note
 from vtt_commands import (registry, _view_pov, split_command_line,
                           message_commands)
-from completion import apply_completion, format_candidates
+from completion import apply_completion, format_candidates, picked_option
 
 
 # ----------------------------------------------------------------------------
@@ -110,11 +110,7 @@ class GuiCtx:
         if not ans:
             return None
         ans = ans.strip()
-        if options is not None and ans.isdigit():
-            i = int(ans) - 1
-            if 0 <= i < len(options):
-                return options[i]
-        return ans
+        return picked_option(ans, options) if options is not None else ans
 
 
 class GuiApp:

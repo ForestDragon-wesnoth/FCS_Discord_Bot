@@ -675,8 +675,8 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         if holder is None and binds.get("rider") in seen:
             holder = m.entities[binds["rider"]].mounted_on
         e = m.entities.get(holder or "") if holder in seen else None
-        slots = e.vars.get("slots") if e is not None else None
-        return by_name(str(s) for s in slots) if isinstance(slots, dict) else []
+        return by_name(str(s) for s in m.vehicle_slots(e.id)) \
+            if e is not None else []
     if slot == "folder" and root in ("template", "prefab"):
         lib = "templates" if root == "template" else "prefabs"
         readable = (set(_readable_template_names(mgr, ctx))
@@ -1406,9 +1406,24 @@ def common_prefix(cands: Iterable[str]) -> str:
     return lo[:i]
 
 
+def word_gap(candidate: str) -> str:
+    """The space after a completed word; none after one that goes on
+    (`inventory.`, `metric=`, `near:`, `floor(`, `entity[`)."""
+    return "" if candidate.endswith((".", "=", ":", "(", "[")) else " "
+
+
+def picked_option(answer: str, options: List) -> object:
+    """What a typed answer to a list of choices means: the option it spells,
+    else the one it numbers (`1` from [2, 1] is the 1), else itself."""
+    if answer in [str(o) for o in options] or not answer.isdecimal():
+        return answer
+    i = int(answer) - 1
+    return options[i] if 0 <= i < len(options) else answer
+
+
 def apply_completion(text: str, mgr, ctx) -> Tuple[str, List[str]]:
     """Bash-style: (new text, candidates to list). One candidate replaces
-    the word (plus a space unless it continues with `.` / `=` / `:`); several
+    the word (plus its word_gap); several
     extend it to their common prefix and are returned for listing when
     nothing could be added."""
     start, cands = complete(text, mgr, ctx)
@@ -1417,8 +1432,7 @@ def apply_completion(text: str, mgr, ctx) -> Tuple[str, List[str]]:
         return text, []
     if len(cands) == 1:
         c = cands[0]
-        return text[:start] + c + ("" if c.endswith((".", "=", ":", "(",
-                                                      "[")) else " "), []
+        return text[:start] + c + word_gap(c), []
     pre = common_prefix(cands)
     if len(pre) > len(word):
         return text[:start] + pre, []

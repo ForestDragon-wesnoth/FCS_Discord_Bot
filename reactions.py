@@ -161,6 +161,13 @@ class IncomingProxy(DataProxy):
     def whole(self) -> Dict[str, Any]:
         return jcopy(self._copy())
 
+    def proxy_get(self, key: Any, default: Any = None) -> Any:
+        """get(incoming, key, default); the engine's own two keys too."""
+        if key in ("cancelled", "cancelled_by"):
+            v = getattr(self, key)
+            return default if v is None else v
+        return _attr_view(super().proxy_get(key, default))
+
 
 def _ex(m: Any, seq: Any) -> Optional[Dict[str, Any]]:
     """Exchange `seq` on the match's reaction stack, or None."""

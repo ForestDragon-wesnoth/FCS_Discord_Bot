@@ -3683,9 +3683,11 @@ hand; `run_commands.py` 200 boards.
   sentences over several Discord lines, `!tile def glyph`, the draw layer of
   a map's default ground, one word for creating, ids sorted as numbers.
 
-## Pass 73 (what the texts promise, what the suite never enters; scenarios 1720-1734)
+## Pass 73 (what the texts promise, what the suite never enters, the window and the prompt; scenarios 1720-1740)
 
-- Ran: every gamerule's description read as a promise and played; every
+- Ran: gui.py's window under Xvfb and cli.py in a pty, every scenario typed
+  into the first; three known games ported from memory; every gamerule's
+  description read as a promise and played; every
   command, rule and function name inside the help texts checked against the
   code; the suite's line coverage taken with `sys.monitoring` (Python 3.13)
   and the uncovered branches of formula.py, vtt_commands.py, logic.py,
@@ -3723,8 +3725,23 @@ hand; `run_commands.py` 200 boards.
     units, `!schedule add round 1`, `!help rule fog los`.
   - **A dead unit's id** (1726) was answered "not found"; the refusal says
     where the corpse lies when the view sees it.
+  - **`get(incoming, 'hit', False)`** (1735) failed in every reaction condition
+    that used it, so the reaction was never offered; `args['n']` failed too,
+    and `say('{self} hits {target}')` refused a name the action binds.
+  - **`match.cards[card].cost`** (1736) was refused, in an action with a hint
+    that `args` is known in an action's own programs only.
+  - **Spell slots kept as `slots.lvl1 = 2`** (1737) made the caster a mount.
+  - **A mistyped team** (1739) in `!match bind pov=` showed an empty board;
+    a bind without `pov=` kept the old view without naming it.
+  - **The CLI and the GUI**: `1` typed for a choice between 2 and 1 took the 2;
+    Tab in the middle of a quoted formula closed the quote (CLI), and put a
+    space after `floor(`. The window drew every scenario without an error.
+  - "Entity id argument must be a string, got int" names the function and what
+    to use for a cell (1738); a bare `!undo` says when it takes a turn back
+    (1740).
   - Some thirty rule descriptions and function docstrings that no longer
     matched the code.
 - Saved for the user: whether a group extra turn's lone unit takes a plain
   extra turn; where "behind" lies when an even body shares a row with the
-  target (cell_behind against side_hit).
+  target (cell_behind against side_hit); `!turn next` as an undo step of its
+  own; writing at an index; default vars reaching units in play.

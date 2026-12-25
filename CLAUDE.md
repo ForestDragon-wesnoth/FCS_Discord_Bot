@@ -1086,7 +1086,9 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
 - `x[i]` / `d['key']` (#351) becomes `__index(x, i)`: a list index
   (negative from the end), a dict key, a character, a `Coord`'s x / y; a
   miss is refused naming it (user call; `get(x, k, default)` is the soft
-  read); a slice or an assigned subscript is refused.
+  read); a slice or an assigned subscript is refused. A key after it reads
+  the dict the index gave (`match.cards[card].cost`,
+  `entity[self].bag[0].name`; read only, 1736).
 - f"..." (#352) becomes `__fstr(...)` with `__fval(value, spec)` per
   field: the spec is fmt()'s `_FMT_SPEC` (alignment, sign, width up to 3
   digits, precision up to 2, a type; user call: number and alignment
@@ -1297,6 +1299,7 @@ read with `get(x, '_key')`, SourceProxy / StatusSourceProxy take
 when target is a list; the builtins `cmd`, `fail`, `choose`, `choose_number`.
 What a formula reads by attribute (`source`, `args`, `this_action`,
 `this_passive`, `incoming`, a damage component) is a `logic.DataProxy`:
+`get(incoming, 'hit', False)` and `args['n']` read a key (`proxy_get`);
 handed whole to a function or stored, it is the dict it stands for
 (`whole()`; `formula._proxy_dict` in the wrapper of every built-in, but
 `get` and `eval_at`, which take the live one, `_PROXY_ARG_FUNCS`; a new
@@ -1764,6 +1767,14 @@ descriptions (pass numbers point at `docs/audit_history.md`):
 - **Options first** (73): every scenario command with its options moved in
   front of the first needed word, replies compared (625 differences at first,
   30 after the fix, each a clean refusal).
+- **The window and the prompt for real** (73): every scenario typed into
+  gui.py's window under Xvfb (`python3.12` with python3-tk and
+  python3-pil.imagetk; simpledialog answered by a stub), looking for render
+  errors and callback tracebacks; cli.py in a pty with Tab, Ctrl+R, choices
+  and pasted blocks.
+- **A known game, ported** (73): a fifth-edition skirmish, a deck-builder and
+  a push-and-telegraph game written from memory with the features a GM would
+  reach for; each found refusals no scenario showed.
 - **Two maps, every function** (73): on a match with several maps, a
   function that asks for `map=` must take it.
 - **What no scenario runs** (63; 73 with Python 3.12's `sys.monitoring`,
@@ -2523,7 +2534,10 @@ hardcodes**.
   and `say_to(team, text, ...)`, mutating (refused in `$()`: a player's
   argument could forge lines). Fields as `fmt()`; in a text without a
   {0}-style field the positional values follow it, spaces between, as
-  Python's print (user call, 1570: they were dropped). A value that is a unit
+  Python's print (user call, 1570: they were dropped). A field without an argument reads
+  the formula's own name: a local, what its action or hook binds
+  (`{target}`, `{killer}`), a `!func`'s parameter (`_formula_scope`, 1735).
+  A value that is a unit
   or corpse id becomes a name marker (`Match.say_name`, `logic.SAY_NAME_RE`;
   `Match.names_unit` says which texts are ids: a unit, a corpse, a body
   part a corpse holds, a unit this command removed, 1688) which the reply filter (`vtt_commands._filter_unit_lines`)
@@ -3667,7 +3681,7 @@ hardcodes**.
   (`strip_cooldown_stamps`, L73). A cooldown past `COOLDOWN_MAX` (1e9)
   turns starts none, with a ⚠️.
   `action_cooldown_tags` (default `cooldown`) are added to every action
-  with a cooldown at discovery (source `rule action_cooldown_tags`), an
+  with a cooldown (other than a plain 0) at discovery (source `rule action_cooldown_tags`), an
   ordinary tag a status can forbid. The two formula rules lint as
   expressions with their names (`vtt_commands._ATTR_EXPRESSION_RULES`,
   `formula.RULE_ATTR_ROOTS`).
@@ -4251,7 +4265,10 @@ hardcodes**.
   `foreach` piece on); a bare `!ent status <id>` lists; a bare `!undo`
   asks yes / no for `!undo command 1` (`offer_confirm` with a `("command",
   seq)` stamp, `undo_offer_stale`; else `prompt_choice`; elsewhere it names
-  the command). `_slot_keywords`: an optional single-word slot of the one
+  the command; it says when turn advances made since go with it, 1740).
+  `!tile fill <template> <shape>` runs as `place_area`; an option given to a
+  command that only makes a thing (`!tile def new water glyph=~`) is answered
+  with the command that sets it (`_set_after_text`). `_slot_keywords`: an optional single-word slot of the one
   usage form the words pick (`[level]`) may be given as `level=2`, never a
   key the form takes as an option itself or a literal flag
   (`_FLAG_WORDS`); a later slot named while an earlier one stays empty, or
@@ -5122,7 +5139,9 @@ hardcodes**.
   the linked ones, `!mount list` the wrecks. A vehicle that died in the
   middle of a move keeps its riders where it died (`seats`). A body part
   destroyed as a limb stays a unit: its riders ride on as before.
-- **Mounts:** a vehicle is any unit with a `slots` var; a slot has
+- **Mounts:** a vehicle is any unit with a seat: a record in its `slots` var
+  (`vehicle_slots`; a plain value there, a caster's `slots.lvl1 = 2`, is the
+  GM's own, 1737); a slot has
   `capacity`, `cost` (formula), `condition` (formula, fail-open), `region`
   (where the rider is drawn and targeted; none = hidden inside; several
   riders spread over its cells front to back and from the vehicle's left,
@@ -6010,6 +6029,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   capabilities"; `caller_hosts`). A check on the caller's host authority
   goes through `caller_hosts` / `_acts_as_host`, never `m.is_host(user)`.
   Pause (§7.3).
+- **A team's name a slip away** (73, 1739): `!match bind pov=`, `!as view`
+  and `!reveal_fog` name the team meant when nobody is on the one typed
+  (`Match.team_slip`), and a unit put on `Red` beside a `red` gets a data
+  warning; a bind without `pov=` keeps the view it had and says so.
 - **POV:** a channel's view is its binding's `pov` (`!match bind pov=<team>`;
   absent = omniscient), or a CLI `!as view` preview, or a host's one-off
   `as=<team>` (`_view_pov`). `full` forces omniscient (host).
@@ -6182,7 +6205,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   a board on unbind or `!server wipe` (first message noted, the rest
   deleted), replaces an old board of the kind when turned on again, and
   keeps the server loaded while one is up.
-- **Input editing** (gui.py and cli.py): Tab completes (`completion.py`;
+- **Input editing** (gui.py and cli.py; a typed answer to a list of choices
+  is the option it spells before the one it numbers,
+  `completion.picked_option`): Tab completes (`completion.py`;
   bash-style, a second Tab lists the choices), Up / Down recall this
   session's commands (GUI: only on the input's first / last line, so they
   still move through a multi-line block; an unsent draft comes back past

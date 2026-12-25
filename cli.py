@@ -7,6 +7,7 @@ from logic import LOCAL_WORKSPACE
 from storage import open_workspaces, load_local_settings, local_persistence_note
 from vtt_commands import (registry, split_command_line, import_unfinished,
                           quote_unclosed, fence_unclosed)
+from completion import picked_option
 
 
 def _enable_terminal_color() -> bool:
@@ -104,11 +105,7 @@ class CLICtx:
         if not line:
             return None
         # Allow picking an option by its 1-based number, too.
-        if options is not None and line.isdigit():
-            idx = int(line) - 1
-            if 0 <= idx < len(options):
-                return options[idx]
-        return line
+        return picked_option(line, options) if options is not None else line
 
 def _install_readline(workspaces, ctx) -> bool:
     """Line editing for the prompt where the terminal has readline (Linux,
@@ -119,7 +116,7 @@ def _install_readline(workspaces, ctx) -> bool:
         import readline
     except ImportError:
         return False
-    from completion import complete
+    from completion import complete, word_gap
 
     matches: List[str] = []
 
@@ -133,15 +130,17 @@ def _install_readline(workspaces, ctx) -> bool:
                 # readline replaces from ITS word start; ours can begin
                 # later (after the `!`).
                 lead = line[readline.get_begidx():start]
-                if len(cands) == 1 and not cands[0].endswith((".", "=", ":")):
-                    cands = [cands[0] + " "]
+                if len(cands) == 1:
+                    cands = [cands[0] + word_gap(cands[0])]
                 matches.extend(lead + c for c in cands)
             except Exception:
                 pass             # completion must never break the prompt
         return matches[state] if state < len(matches) else None
 
     readline.set_completer(completer)
-    readline.set_completer_delims(" \t\n\"'")
+    # No quote among them: readline closes the quote a completed word stands
+    # in (`"entity[he` became `"entity[hero]."`).
+    readline.set_completer_delims(" \t\n")
     if "libedit" in (getattr(readline, "__doc__", "") or ""):
         readline.parse_and_bind("bind ^I rl_complete")     # macOS
     else:
@@ -245,7 +244,7 @@ async def main():
 
         if not line:
             continue
-        if line in {"quit", "exit"}:
+        if line.lower().lstrip("!") in {"quit", "exit"}:
             break
 
         if line.startswith("!"):

@@ -4694,7 +4694,31 @@ def _unknown_option(name: str, tails: List[str], words: List[str],
         f"❌ Unknown option `{key}=` for `!{' '.join(where)}`"
         + (f" (did you mean `{near[0]}=`?)" if near else "")
         + " — usage: " + _forms_text(name, shown, words, len(shown),
-                                     name) + ".")
+                                     name) + "."
+        + _set_after_text(name, words, bad[0]))
+
+
+def _set_after_text(name: str, words: List[str], option: str) -> str:
+    """The tip under an option given to a command that only makes a thing
+    (`!tile def new water glyph=~`): how its fields are set."""
+    low = [w.lower() for w in words[:2]]
+    key, _eq, value = option.partition("=")
+    thing = words[-1] if words else "<name>"
+    if name in ("tile", "zone") and low == ["def", "new"]:
+        cmd = f"!{name} def data {thing} {key} {value}"
+    elif name == "status" and low[:1] == ["def"]:
+        cmd = (f"!status {key} {thing} {value}" if key in _STATUS_SETTERS
+               else f"!status data {thing} {key} {value}")
+    else:
+        return ""
+    return f"\n💡 Make it first, then `{cmd}`."
+
+
+# A status definition's fields with a subcommand of their own.
+_STATUS_SETTERS = frozenset({
+    "tick", "when", "stack", "maxlevel", "maxduration", "tags", "removes",
+    "blockedby", "color", "glyph", "sprite", "duration_mode", "display",
+    "visibility", "on_death", "team_while"})
 
 
 def _stray_refusal_parts(name: str, tails: List[str], words: List[str],
@@ -7858,14 +7882,17 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             bits.append(f"follow {follow}")
         if label is not None:
             bits.append(f"label '{label}'")
-        if pov is not None:
-            eff = m.channel_pov(ctx.channel_key)
-            bits.append(f"POV {eff}" if eff else "POV omniscient")
+        # A binding keeps the view it had when none is given.
+        eff = m.channel_pov(ctx.channel_key)
+        if pov is not None or eff:
+            bits.append((f"POV {eff}" if eff else "POV omniscient")
+                        + (", as before" if pov is None else ""))
         tail = f" ({', '.join(bits)})" if bits else ""
         verb = "Bound this channel to" if newly else "Updated binding of this channel to"
         return await ctx.send(
             f"{verb} **{m.name}** (`{target_mid}`){tail}. "
             f"{len(m.bound_channels)} channel(s) bound."
+            + (_team_slip_note(m, eff) if pov is not None and eff else "")
         )
     if sub == "unbind":
         # !match unbind [<match_id>] — unbind THIS channel.
@@ -9189,7 +9216,9 @@ async def as_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # Preserve original casing of the team name (args[1], not lowered).
         team = args[1]
         ctx.pov_override = team
-        return await ctx.send(f"POV is now team `{team}`.")
+        mid = mgr.active_by_channel.get(ctx.channel_key)
+        return await ctx.send(f"POV is now team `{team}`."
+                              + _team_slip_note(mgr.matches.get(mid), team))
     if role in ("host", "owner"):
         ctx.user_id = "cli"
         ctx.user_name = "cli"
@@ -24416,6 +24445,14 @@ def _as_arg(args: List[str]) -> Any:
     return _NO_POV
 
 
+def _team_slip_note(m: Optional["Match"], team: str) -> str:
+    """The line after a view of `team` was asked for, when nobody is on it
+    and another team's name is a slip away."""
+    near = m.team_slip(team) if m is not None else None
+    return (f"\n💡 Nobody is on team `{team}`; did you mean `{near}`?"
+            if near else "")
+
+
 def _as_note(args: List[str]) -> str:
     """A header line marking an `as=` preview, so a host can't mistake it
     for the channel's normal view."""
@@ -28737,8 +28774,7 @@ def _bind_find_refs(ctx: ReplyContext, m: Match, selectors) -> list:
             return frozenset(p.id for p in m.entity_part_subtree(ref.id))
         if kind == "riding":
             if val is not None:
-                slots = ref.vars.get("slots")
-                if not isinstance(slots, dict) or val not in slots:
+                if val not in m.vehicle_slots(ref.id):
                     raise VTTError(f"`riding:` `{ref.id}` has no seat "
                                    f"`{val}`.")
             return frozenset(r.id for r in m.vehicle_riders(ref.id)
@@ -30216,7 +30252,8 @@ async def reveal_fog_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         f"Revealed {n} cell(s) to team `{team}` {span}."
         + ("" if m.fog_on(mp) else f" ⚠️ fog is OFF on "
            f"{'map `' + mp.name + '`' if len(m.maps) > 1 else 'this match'}, "
-           f"so the reveal has no visible effect until `!match fog on`."))
+           f"so the reveal has no visible effect until `!match fog on`.")
+        + _team_slip_note(m, team))
 
 
 # ---- !foreach -----------------------------------------------------------
@@ -32013,7 +32050,11 @@ async def undo_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                  if _whole_board_read_blocked(ctx, m)
                  or _host_private_read_refusal(ctx, m, "x")
                  else f"`{snap.shown_label()}`")
-        question = f"Undo the last command, {label}?"
+        turns = int(m.turns_elapsed) - int(
+            snap.state.get("turns_elapsed", 0) or 0)
+        question = (f"Undo the last command, {label}?"
+                    + (f" That also takes back the {turns} turn advance(s) "
+                       f"made since it." if turns > 0 else ""))
         offer = getattr(ctx, "offer_confirm", None)
         if offer is not None:
             await offer(m, question, "undo", ["command", "1", "confirm"],
@@ -35211,6 +35252,10 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # EVERY placed instance (same as a single !tile place). Existing
     # tile data in the rectangle is replaced — matches single-place
     # semantics (which defaults to replace=True).
+    if sub == "fill" and len(args) > 2 and args[1] in m.tile_templates:
+        # `!tile fill water rect 1 8 8 8`: a shape filled with a template.
+        args = ["place_area"] + list(args[1:])
+        sub = "place_area"
     if sub == "place_area":
         if await return_help_if_not_enough_args(ctx, args, 3, "tile", "place_area"):
             return

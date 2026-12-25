@@ -485,6 +485,9 @@ class Play:
                 names = sorted({p[1] for pic in (before, after)
                                 for p, t in pic.items()
                                 if p[0] == lib and t == text})
+                if self.at.startswith("!server wipe ") and any(
+                        self._in_trash(f"{n}.json") for n in names):
+                    continue              # a wipe's stop: it can be undone
                 self.report(f"{lib} {' / '.join(names)}: gone under every "
                             f"name")
         self._adopt(fresh)
@@ -492,6 +495,11 @@ class Play:
             held = picture(self.mgr)
             loaded = picture(self._fresh()[0].get(self.key))
             self._compare(held, loaded, "after a stop and a save")
+
+    def _in_trash(self, name: str) -> bool:
+        """Whether a file of this name lies in what a wipe put away."""
+        root = os.path.join(self.storage._trash_root(), self.key)
+        return any(name in files for _d, _s, files in os.walk(root))
 
     async def _saves_again(self) -> bool:
         """A command on a healthy disk. False when the server won't save (a

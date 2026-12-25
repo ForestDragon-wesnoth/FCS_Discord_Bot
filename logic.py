@@ -13177,6 +13177,15 @@ class DataProxy:
     def whole(self) -> Dict[str, Any]:
         raise NotImplementedError
 
+    def proxy_get(self, key: Any, default: Any = None) -> Any:
+        """`get(incoming, 'a.b', default)` and `args['a']`: a dotted path of
+        the dict, a key of that very name first."""
+        d = self.whole()
+        if key in d:
+            return d[key]
+        got = _dig_path(d, str(key))
+        return default if got is _MISSING else got
+
     def store_value(self) -> Dict[str, Any]:
         """What `_own_value` stores."""
         return self.whole()
@@ -25837,13 +25846,17 @@ class Match:
     #   scanning (no second structure), mirroring body parts.
 
     def vehicle_slots(self, vid: str) -> Dict[str, Any]:
-        """The slot-definition dict of vehicle `vid` (its `slots` var), or
-        {} if it has none / isn't a vehicle."""
+        """The seats of vehicle `vid`: the records in its `slots` var. A
+        plain value there (a caster's `slots.lvl1 = 2`) is no seat, nor is a
+        `__` key; {} for a unit without any."""
         v = self.entities.get(vid)
         if v is None:
             return {}
         slots = v.vars.get("slots")
-        return slots if isinstance(slots, dict) else {}
+        if not isinstance(slots, dict):
+            return {}
+        return {k: sd for k, sd in slots.items()
+                if isinstance(sd, dict) and not str(k).startswith("__")}
 
     def slot_def(self, vid: str, slot: Optional[str]) -> Optional[Dict[str, Any]]:
         """The definition dict for one slot, or None if absent/malformed."""
@@ -34222,6 +34235,41 @@ class Match:
             c = [0, 0]
         self.own_turn_counts[eid] = [c[0] + 1, c[1] + (1 if acted else 0)]
 
+    def team_slip(self, team: str) -> Optional[str]:
+        """The team of this match a typed `team` nobody is on was probably
+        meant to be (`blu` for `blue`, `Red` for `red`), else None."""
+        var = str(self.rules.get("team_var", "team"))
+        names = {str(t) for t in self.team_data if t}
+        names.update(str(e.team) for e in self.entities.values()
+                     if e.team not in (None, ""))
+        for _mp, _x, _y, _cid, corpse in self.every_corpse():
+            ent = corpse.get("entity") if isinstance(corpse, dict) else None
+            cv = ent.get("vars") if isinstance(ent, dict) else None
+            t = cv.get(var) if isinstance(cv, dict) else None
+            if t not in (None, ""):
+                names.add(str(t))
+        if str(team) in names:
+            return None
+        near = near_names(str(team), names, self._similarity(), 1)
+        return near[0] if near else None
+
+    def _team_case_note(self, eid: str, team: Any) -> Optional[str]:
+        """The data warning for a unit put on a team whose name differs from
+        another team's in its capitals alone (`Red` beside `red`)."""
+        if not isinstance(team, str) or not team \
+                or not warn_once(("teamcase", self.id, team)):
+            return None
+        low = team.lower()
+        other = next((str(x.team) for x in self.entities.values()
+                      if x.id != eid and x.team is not None
+                      and str(x.team) != team
+                      and str(x.team).lower() == low), None)
+        if other is None or any(x.id != eid and x.team == team
+                                for x in self.entities.values()):
+            return None
+        return (f"⚠️ `{eid}` is on team `{team}`, and another unit on "
+                f"`{other}`: capitals tell teams apart (data_warnings).")
+
     def _root_team(self, e: "Entity") -> Any:
         """The team of `e`'s root body (a part counts as its parent's)."""
         root, seen = e, set()
@@ -37405,6 +37453,10 @@ class Match:
             if near and warn_once(("dunder", self.id, e.id, k)):
                 out.append(f"⚠️ `{e.id}`: `{k}` isn't a var the engine "
                            f"reads; did you mean `{near[0]}`? (data_warnings)")
+        if path == str(self.rules.get("team_var", "team")):
+            note = self._team_case_note(e.id, value)
+            if note:
+                out.append(note)
         ov = e.vars.get("__temp_hp_sources")
         raw = ov if (isinstance(ov, str) and ov.strip()) \
             else self.rules.get("temp_hp_sources", "shields")
@@ -37591,6 +37643,9 @@ class Match:
                 if why is not None:
                     broken.append(f"`{where}`: {why}")
         out: List[str] = []
+        note = self._team_case_note(e.id, e.team)
+        if note:
+            out.append(self.unit_tag(e.id) + note)
         if broken and warn_once(("broken", self.id, e.id, tuple(broken))):
             more = len(broken) - 3
             out.append(self.unit_tag(e.id) + f"⚠️ `{e.id}` holds formulas "
