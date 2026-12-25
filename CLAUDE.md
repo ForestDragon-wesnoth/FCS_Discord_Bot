@@ -715,7 +715,7 @@ back, load the schema with `ToolSearch` before calling
 
 | Chokepoint | What flows through | What hooks in |
 |---|---|---|
-| `Entity.write_var` / `remove_var` | every var write / delete | store checks (vitals, reserved paths, footprint fit, partial-template markers), clamps, partial-template change tracking, var hooks (`on_var_*`), death check (top level only) |
+| `Entity.write_var` / `remove_var` | every var write / delete | store checks (vitals, reserved paths, footprint fit, partial-template markers), clamps, partial-template change tracking, var hooks (`on_var_*`), death checks (at the end of the outermost write: its unit, then every unit its hooks wrote) |
 | `Match._emit_status_diff` | every status change | status hooks (`on_status_*`), death check |
 | `CommandRegistry.run` → `_run_top` / `_run` | every typed `!command` | command lock, alias resolution, access / admin gate, pause, inline `$()`, undo snapshot, formula log sink, `CURRENT_WORKSPACE`, watcher poll, storage commit, `!system undo` step + `!server audit` entry (`_record_server_changes`), command journal (`_journal_command`, `_journal_before` / `_after`) |
 | `dispatch_no_snapshot` | batch / run / macro / foreach lines, action `cmd()` | admin check, inline `$()`, `!assert` stop sentinel, no gate (reached only from an already-gated command) |
@@ -2336,6 +2336,13 @@ hardcodes**.
   SIZE_DERIVING, TEMPLATE_TRACK_OFF and PLACEMENT_IGNORE): a resync's hooks'
   writes are tracked, a stamped rider's spawn hooks can't place a unit on
   its vehicle (S15, S17, 1020).
+  A write inside a hook runs no death check in the middle of the chain:
+  `Match.note_hook_write` records its unit with its kill credit, and
+  `settle_hook_deaths` runs the checks when the outermost write ends (after
+  the outer unit's own), also after the template hooks of a spawn, a resync
+  and a transform; an hp change a hook makes on another unit is an
+  `hp_change` log entry (1719: a raw hp write in a thorns or twin passive
+  left its victim standing alive below 0 hp until its next change).
 - **Turn / round hooks** fire for the acting unit; its attached parts fire
   only their OWN passives (`own_only_targets`). Movement hooks per footprint
   cell (`fire_footprint_tile_*` / `fire_footprint_zone_*`) plus
@@ -8547,6 +8554,9 @@ hasn't named the next.
   over it" — the GM composes it).
 - An "undispellable" status guard (keep such effects outside the token).
 - A built-in objectives table (win conditions are composed).
+- Plain-language commands, or anything else that calls a language model or a
+  paid service while the bot runs (user: language models develop the bot;
+  running it takes a normal computer and nothing else).
 - Live-linked partial templates (materialize instead).
 - An `on_facing_changed` hook; the minimap; struck idea-list items small #7,
   medium #156, large #45 (translation).

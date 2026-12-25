@@ -16209,6 +16209,7 @@ class Entity:
             if news:
                 log += match.template_change(self, [], news,
                                              route or "spawn")
+                log += match.settle_hook_deaths()
         # Spawn event — but NOT during a revive (the entity sits in the
         # death-suppressed set only across the revive's spawn window), so
         # a revive emits just its own "revive" event, not a duplicate
@@ -17125,17 +17126,20 @@ class Entity:
         if is_top_level_write and self._match is not None and self._match._var_event_warnings:
             combined.extend(self._match._var_event_warnings)
             self._match._var_event_warnings = []
-        # hp_change event logging. A top-level NUMERIC change to the
+        # hp_change event logging. A NUMERIC change to the
         # hp var made outside a damage / healing packet (`!ent hp`, a
         # direct write; a packet logs its own `damage` / `healing` entry,
-        # PACKET_WRITE) — logged before the death check so a fatal blow
+        # PACKET_WRITE), by a top-level write or by a hook writing another
+        # unit than the one whose write set it off (that one's entry holds
+        # what its own hooks did to it) — logged before the death check so a fatal blow
         # reads "hp_change ... then death" in the log. Only 'changed' events count
         # (an initial 'created' hp write at spawn isn't damage). Skipped
         # while this entity is in the revive window (its hp-restore is the
         # revive mechanic, not combat healing — the revive emits a single
         # 'revive' event, same reason spawn is suppressed there). No-op
         # unless those event types are enabled.
-        if (is_top_level_write and self._match is not None
+        if (self._match is not None
+                and (is_top_level_write or self._match._hook_root != self.id)
                 and self.id in self._match.entities
                 and self.id not in self._match._death_check_suppressed_ids
                 and PACKET_WRITE.get() != (self._match.id, self.id)
@@ -17167,12 +17171,19 @@ class Entity:
         # handles that. This is the single chokepoint for "did this
         # write kill the entity?" — it covers hp damage, status writes,
         # arbitrary GM conditions, and writes via formulas/actions.
+        # A unit a hook wrote in the chain is noted, and its check runs
+        # here too, once the chain has ended (settle_hook_deaths).
         if (self._match is not None and path == self._team_var_name()
                 and self.id in self._match.entities and not self.is_part):
             combined.extend(self._match.sync_part_teams(self))
-        if (is_top_level_write and self._match is not None
-                and self.id in self._match.entities):
-            combined.extend(self._match.check_death(self.id))
+        match = self._match     # (None on the unit once it died)
+        if match is not None:
+            if not is_top_level_write:
+                match.note_hook_write(self.id)
+            else:
+                if self.id in match.entities:
+                    combined.extend(match.check_death(self.id))
+                combined.extend(match.settle_hook_deaths())
         return combined
 
     def remove_var(self, path: str, *, allow_protected: bool = False,
@@ -17295,9 +17306,14 @@ class Entity:
         if (self._match is not None and path == self._team_var_name()
                 and self.id in self._match.entities and not self.is_part):
             log.extend(self._match.sync_part_teams(self))
-        if (is_top_level_write and self._match is not None
-                and self.id in self._match.entities):
-            log.extend(self._match.check_death(self.id))
+        match = self._match     # (None on the unit once it died)
+        if match is not None:
+            if not is_top_level_write:
+                match.note_hook_write(self.id)
+            else:
+                if self.id in match.entities:
+                    log.extend(match.check_death(self.id))
+                log.extend(match.settle_hook_deaths())
         return log
 
     def remove_var_silent(self, path: str) -> List[str]:
@@ -20374,6 +20390,15 @@ class Match:
         default_factory=dict, repr=False, compare=False)
     _death_depth: int = field(default=0, repr=False, compare=False)
     _death_draining: bool = field(default=False, repr=False, compare=False)
+    # Units a var or template hook wrote while another write was under way
+    # (their death check waits for the end of that write, as its own unit's
+    # does): unit id -> the kill credit at that moment, or None, in the
+    # order they were written. settle_hook_deaths runs the checks. The id
+    # beside it is the unit whose write or template change set the hooks
+    # off. Not serialized.
+    _hook_written: Dict[str, Any] = field(
+        default_factory=dict, repr=False, compare=False)
+    _hook_root: str = field(default="", repr=False, compare=False)
     # Units whose automatic death check waits until a multi-var command
     # (`!ent set_vars`) has written every var; the command runs the check
     # itself afterwards. Unlike _death_check_suppressed_ids it leaves the
@@ -40758,6 +40783,7 @@ class Match:
             if found:
                 log += self.template_change(
                     e, olds, template_marker_list(now, path), "resync")
+                log += self.settle_hook_deaths()
         return log
 
     def detach_container(self, e: "Entity", path: str) -> str:
@@ -41440,6 +41466,38 @@ class Match:
             if self.death_held(eid) or eid not in self._death_hold_queue:
                 continue
             credit = self._death_hold_queue.pop(eid)
+            if eid not in self.entities:
+                continue
+            token = PACKET_KILLER.set(credit) if credit is not None else None
+            try:
+                log.extend(self.check_death(eid))
+            finally:
+                if token is not None:
+                    PACKET_KILLER.reset(token)
+        return log
+
+    # ---- Units a hook wrote in the middle of another unit's write ----
+    def note_hook_write(self, eid: str) -> None:
+        """A var or template hook wrote unit `eid` while another write was
+        under way: its death check waits for the end of that write."""
+        if eid in self.entities and eid not in self._hook_written:
+            killer, source = self.kill_credit(eid)
+            self._hook_written[eid] = (
+                (self.id, eid, killer, source) if killer or source else None)
+
+    def settle_hook_deaths(self) -> List[str]:
+        """The death checks of the units note_hook_write recorded, in the
+        order they were written, each with its kill credit; nothing while a
+        write is still under way (its end runs them). Without them a unit
+        brought to its death condition by another unit's var hook (a raw hp
+        write in an on_var_written passive) stood there alive until its
+        next change."""
+        log: List[str] = []
+        if not self._hook_written or self._var_event_depth:
+            return log
+        waiting = self._hook_written
+        self._hook_written = {}
+        for eid, credit in waiting.items():
             if eid not in self.entities:
                 continue
             token = PACKET_KILLER.set(credit) if credit is not None else None
@@ -44071,6 +44129,7 @@ class Match:
         if e.id in self.entities and TEMPLATE_ROUTE.get() != TEMPLATE_QUIET:
             log += self.template_change(e, old_marks,
                                         template_marker_list(e.vars), kind)
+            log += self.settle_hook_deaths()
         if e.id in self.entities:
             log += self.fire_hook("on_transformed", target_ids=[e.id],
                                   extras={"transform_kind": kind})
@@ -44629,6 +44688,8 @@ class Match:
                 )
             return []
 
+        if self._var_event_depth == 0:
+            self._hook_root = entity_id
         self._var_event_depth += 1
         try:
             return self._fire_var_event_inner(entity_id, ev)
@@ -44751,6 +44812,8 @@ class Match:
         ctx = EvalCtx(this=self.current_entity_id(), target=eid,
                       extras=extras)
         log: List[str] = []
+        if self._var_event_depth == 0:
+            self._hook_root = eid
         self._var_event_depth += 1
         try:
             with _outside_derivation():
@@ -44814,6 +44877,8 @@ class Match:
                 )
             return []
 
+        if self._var_event_depth == 0:
+            self._hook_root = entity_id
         self._var_event_depth += 1
         try:
             return self._fire_var_attempt_inner(

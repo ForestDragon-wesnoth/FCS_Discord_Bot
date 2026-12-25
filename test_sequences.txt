@@ -68922,3 +68922,46 @@ SCENARIO 1718 — Numbered names in counting order
 HARNESS-ALLOWS-ERRORS
 
 Expected: a number in a name or an id counts as a number: `goblin2` acts before `goblin10` on a tied initiative, and lists and formulas name `area2` before `area10`.
+
+
+SCENARIO 1719 — A unit another unit's var hook brings to 0 hp dies
+------------------------------------------------------------------
+
+!match new t1719 T 12 8
+!match use t1719
+!ent add a A 10 1 1 3 team=red
+!ent add b B 10 3 1 3 team=red
+!passive add a twin on_var_written target=hp "entity['b'].hp = entity['a'].hp"
+!passive add b twin on_var_written target=hp "entity['a'].hp = entity['b'].hp"
+!ent damage a 4
+!assert "entity[b].hp == 6"
+!ent damage b 20
+?? died. >> died.
+!assert "has_corpse('a') and has_corpse('b')"
+!undo command 1
+!assert "entity[a].hp == 6 and entity[b].hp == 6"
+!ent add knight Knight 20 5 5 2 team=red
+!ent add ogre Ogre 6 8 4 1 team=blue footprint_w=2 footprint_h=2
+!passive add knight thorns on_var_changed target=hp "if new_value < old_value:\n    entity['ogre'].hp -= 7"
+!ent set_var ogre actions.bite.target entity
+!ent set_var ogre actions.bite.body "entity[target].hp -= 2"
+!action ogre bite knight
+?? thorns >> **Ogre** (`ogre`) died.
+!assert "has_corpse('ogre') and entity[knight].hp == 18"
+!log
+?? Ogre (`ogre`) hp 6→-1 >> Knight (`knight`) hp 20→18 >> Ogre (`ogre`) died
+!ent add c C 10 10 1 1 team=red
+!passive add c curse on_template_applied "entity['knight'].hp = 0"
+!template import relic1719 {"kind": "partial", "data": {"power": 3}}
+!template give relic1719 c inventory.relic
+?? **Knight** (`knight`) died.
+!assert "has_corpse('knight') and exists('c')"
+
+Expected: twins sharing one hp value through two on_var_written passives
+live and die together: the hit that takes b past 0 kills a too, whose hp
+only b's hook wrote. The knight's thorns kill the ogre (a 2x2 body) in the
+middle of its bite, its hp change in the event log, and a template hook on
+c that empties the knight's hp kills the knight. Before, only the unit the
+outer write named had its death check, and the other one stood there alive
+below 0 hp until its next change.
+

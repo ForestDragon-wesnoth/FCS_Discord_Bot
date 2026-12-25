@@ -1964,10 +1964,12 @@ def _release_holds(m: Optional[Match]) -> bool:
     """End the deaths `deal_damage(hold=True)` held outside an action
     (#649): they hold to the end of the command. Returns whether any were
     held."""
-    if m is None or not (m._death_hold_targets or m._death_hold_queue) \
+    if m is None or not (m._death_hold_targets or m._death_hold_queue
+                         or m._hook_written) \
             or getattr(m, "_action_depth", 0) or m._death_hold_all:
         return False
-    m.surface_log(m.release_death_holds())
+    # (_hook_written: a write that was refused after its hooks ran.)
+    m.surface_log(m.settle_hook_deaths() + m.release_death_holds())
     return True
 
 
