@@ -2,10 +2,11 @@
 
 The open idea list, kept in the repo so it survives between sessions. Numbers
 stay fixed so the user can pick by number; new ideas take the next free number
-(the highest so far is #687). #264-#615 come from review passes by
+(the highest so far is #714). #264-#615 come from review passes by
 another model; #264-#348 share their numbers with the GitHub issues filed for them. #656-#687 are new ideas the
 user picked from a list of 37; their "today" statements were tried or read in
-the code on `e160e4d`. Items marked (§8) come from CLAUDE.md's deferred
+the code on `e160e4d`. #688-#714 are the user's picks from a second list of 30,
+their "today" statements tried or read on `5d21fcc`. Items marked (§8) come from CLAUDE.md's deferred
 list. #200-#255 come from the audit fork's review of three tabletop combat
 systems built inside the bot (Solis Hunting Lodge 2, FCS1 and the New Combat
 System); their background, the rule terms they use and the limits and costs
@@ -27,6 +28,8 @@ capabilities `!server perms` and per-role `!host access ... role=`).
 **Off the list:**
 - Rejected: edge-aware boarding.
 - Proposed beside #656-#687 and left out by the user: letter coordinates (`C7`), team sketches on a board, practice copies of a match as one team sees it, emoji maps, matches across two Discord servers. The full army-list feature became #684's building blocks.
+- Rejected beside #688-#714: plain-language commands, a language model turning a typed sentence into commands (user: too expensive per use; the bot is developed with language models and has to run on a normal computer without one).
+- Left out beside #688-#714 (user): nightly copies of every match; charts of a var over the rounds or of `!simulate` results.
 - Merged into another entry: #563 (layer-aware status writes, into #625), #517 (non-stacking modifier groups, into #640's stack groups, user design W41).
 - Covered by what shipped: #251 (template values worked out at spawn: a `level` spawn arg and on_spawn code writing the stats from it, #627, scenario 1525), #129 (`!ent export` / `import`: `!template save` + `!template show` on one server, `!template import` + `!template spawn` on the other, scenario 1526), #6 (a map marker is a zone of a definition with a glyph, a legend, `expires_in` and a visibility condition), #462 (a one-shot passive is a condition on `this_passive` / `this_passive_unit` plus a formula setting it, scenario 1358), #23 (range, sight and relation are a `target_condition` reading the action's own data, scenario 1357), #287 (a list target's count limit is a `condition` on `len(target)`, scenario 1357), #247, #420, #421 (hp change lines, hp following max hp, spawn / despawn / mount / transform lines are global passives with `say()`, scenario 1358), #73 (a rest is a `!func` run by `!foreach`, scenario 1359), #35 (a preset is a parent system), #85 (`!history
   export` + `!history import` into a new match), #137 (a reach aura: a zone
@@ -294,6 +297,55 @@ capabilities `!server perms` and per-role `!host access ... role=`).
 - **#671 GUI clicks fill the input.** Clicking a cell puts its coordinates in the input line at the cursor, clicking a unit its id.
   - Today a left-drag pans the canvas and a plain click does nothing.
   - Proposed: a press and release without a drag; with Shift the unit's cell, with Ctrl a right-hand card of the unit (`!ent info`) in the log. The click-to-cell mapping is what #687 paints with.
+
+- **#688 Boards that return to the bottom** (Discord). A map or roster board that chat has scrolled away is posted again under the newest messages.
+  - Today a board is one message (a roster board a set of them) edited in place for as long as it lives.
+  - Proposed: a rule `board_repost_after` (messages since the board, 0 = off, the default). The adapter counts messages in the board's channel; once the count is reached, the next refresh posts the board anew and deletes the old messages. A pan or a browse stays an edit.
+  - Open: whether bot replies count (rec: every message).
+- **#689 A camera that follows a unit.** `!map follow <eid> | turn | off`, per channel.
+  - Today `!map center hero` sets the window once: in a probe the hero walked 30 cells and the window stayed at the start.
+  - Proposed: the window recentres when the unit's body comes within a margin of its edge; `turn` follows whoever is acting. A pan or `!map view` ends it. A unit the channel's view loses is no longer followed, so the camera gives nothing away. Kept beside `channel_views` (display state, no undo step).
+- **#690 Connected areas.** `cells_connected(x, y, same='template')` and a shape word `connected <x> <y>`: every cell reachable from a point through its neighbours.
+  - Today `cells:tag:water` takes every water cell of the map, two separate lakes included, and an irregular room takes several rectangles.
+  - Proposed: `same='template'` spreads over cells of the same tile template (a paint bucket: `!tile fill connected 5 5 glyph ~`), `los=<kind>` through whatever a line kind (#107) lets pass (a room up to its walls: `!reveal_fog red connected 5 5`). Charged to `formula_cell_limit`. #660 is the same flood with a number of cells; build them together.
+  - Open: whether cells touching only at a corner connect (rec: no, 4 neighbours).
+- **#691 Group moves through tight places** (user: more ways to handle allies in each other's way are wanted, the shape is open; discuss before building).
+  - Today a group keeps its shape while walking and moves all or nothing: in a probe a squad of three was refused at a one-cell gap because one member hit the wall ("Group 'sq' move aborted: member 'b' is blocked"). Members ignore each other; an ally outside the group blocks the cell a walk ends on.
+  - Candidates, each a word on the move or a rule with a per-unit override:
+    - `column`: the first member walks the path and each other member steps into the cells the one ahead leaves, as snake segments do.
+    - `loose`: each member ends on the free cell nearest its place in the formation.
+    - `swap`: a mover ending on an ally's cell changes places with it.
+    - `yield`: an ally in the way steps to the nearest free cell and the mover goes on.
+  - Related: #637 (who may pass through whom), #419, #643 (steps inside actions). `move_step` in a custom action should be able to use the same words.
+- **#692 Choosing several options.** `choose_many(prompt, options, n, up_to=False)` returns a list.
+  - Today `choose()` takes one: three targets are three menus, with the picked option taken out of the list by hand.
+  - Proposed: one Discord menu that takes several picks (at most 25 options a page), `answer=a,b,c` typed; the replay, the journal and `private_choice` treat it as one answer. `up_to=True` accepts fewer, none included.
+  - Open: the same option twice (rec: refused unless `repeat=True`, for three missiles at one target).
+- **#693 Events between linked matches.** `emit(name, payload, match='arena2')` fires the event in a match that links the sender (`!match link`, the receiver's consent, as for `transfer_entity`).
+  - Today units cross between linked matches and events don't: `emit()` takes no `match`.
+  - Proposed: the receiver's global handlers and zones run on their own match, with `sender_match` bound; its own undo step ` (event from <src>)`, both journals recording a state, as a transfer does. No reply value comes back.
+- **#694 Calls that may fail.** `attempt('<function>', ...)` runs a built-in or a `!func` and gives None on a refusal; only what that call changed is undone, and the program goes on.
+  - Today a function that refuses inside an action (a full vehicle, no free cell, a missing slot) cancels the whole action (`use_action` answers False when the action it runs fails). The way around is testing first (`can_mount`, `fits_at`, ...).
+  - Proposed: the inner rollback `use_action` has; `attempt_error()` gives the last refusal's text. Mutating, so refused in `$()`. `fail()` inside a `!func` counts as a refusal.
+  - Open: a formula error such as a misspelt var (rec: still cancels the action, so mistakes stay visible).
+- **#695 Show the working.** `!eval show "<expr>"` prints an expression step by step: `roll('1d20') + str + 2` → `14 + 3 + 2` → `19`.
+  - Today `--trace` lists reads and writes, and a false `!assert` shows the values it compared.
+  - Proposed: the values of calls, reads and names filled in, then each operation; a program shows its last expression and its locals. Read-only unless the formula writes, as `!eval`. Follows `formula_text_visibility`.
+- **#696 Whole-map effects.** Sprite-effect records (#624) on a map, applied to the finished image: a night tint, a sepia flashback, a red alert.
+  - Today effects act on a unit, tile, zone, corpse or overlay.
+  - Proposed: `!map effect add | remove | list | clear` in the grammar the other effect commands share, stored in a map var named by a rule; conditions read match and map vars (`match.hour >= 20`). Outline and glow don't apply. Images only.
+  - Open: coordinates and legend (rec: left clear).
+- **#697 Accessible map images.** Line styles on outlines, and a text description on every posted map.
+  - Today the default look tells teams apart by outline colour alone, and an outline record holds color, width and opacity; posted map images give Discord no description for screen readers.
+  - Proposed: `style` on the `outline` effect (solid, dashed, dotted, double) and per team in `team_colors`; the description lists what the channel's view shows, from the scene model behind `!map scene list`, cut at Discord's limit.
+- **#698 Sprite check.** `!sprite list [prefix]`, `!sprite show <name>`, `!sprite missing`.
+  - Today a unit whose `sprite` names no file is stored without a word (probe: `no_such_picture`), and no command lists the pictures a server has.
+  - Proposed: `list` covers the server's and the shared folder, `show` posts one, `missing` names every unit, tile, zone, status, template and rule of the match that asks for a picture the server lacks. `!system lint` lists the same for a system.
+- **#699 Crash alerts.** `!owner alerts here | off`: each new crash posts one line in that channel (ref, server, match, command).
+  - Today crashes wait in `!owner errors` until someone looks.
+  - Proposed: the channel kept in bot_settings.json; the same crash again within an hour updates its line with a count. Failed disk saves count as crashes, as in the log.
+- **#700 README and generated reference.** The repo has no README, no list of required packages and no install steps; the reference exists only inside the bot's `!help`.
+  - Proposed: a README for hosting the bot, a `requirements.txt`, and `tools/make_reference.py` writing pages for every command, gamerule and formula function from the texts `!help` prints. A check in the suite refuses pages that are out of date.
 
 ## Medium (a subsystem slice)
 
@@ -611,6 +663,61 @@ capabilities `!server perms` and per-role `!host access ... role=`).
     - The engine knows no points: a system rule `template_list_check` (an expression, empty by default, the list bound) answers true or a text saying what is wrong, judged when a list is saved and when it is deployed.
   - Open: 1. players saving lists (rec: a rule, off by default; a player's list is theirs to edit, and only a host deploys it); 2. lists inside lists (rec: yes, for a squad in an army, bounded in depth); 3. a list growing from its result, survivors and wounds after a battle (rec: later, with #158).
 
+- **#701 Groups with their own data** (user: useful for some systems; an operation names the group it works on, so a unit can be in any number of groups).
+  - Today a group is a list of names. Shared ammo or morale lives in team data or is copied onto each member: `var_get('group:sq', 'ammo')` is an unknown unit, and `applies_to` knows team and team_others.
+  - Proposed: a store `group:<name>` beside `team:`, `zone:`, `map:` and `match` for the container helpers, `!ent var_add` and clamps. Every read and write names its group, so two groups holding a var of the same name never mix, and no merged read exists. `groups_of(eid)` lists a unit's groups for a formula that has to pick.
+  - What reaches members without naming a group: `modifiers` (source `group:<name>`), `grants_unit_tags`, passives and watchers, as a team's do. Two groups' records add up as records of any two sources do (stack groups, #640, narrow it).
+  - Goes with the match: saved, undone, cloned, in prefabs with the group. An empty group keeps its data until removed.
+  - Open: 1. data visibility under a team view (rec: `team_data_visibility`, by the members' team); 2. a group that dies out (rec: a `group_emptied` event, the data stays).
+- **#702 Effects that change actions.** A status, item, team or group alters the actions a unit already has: flaming oil makes `melee` actions `fire`, a focus gives spells 2 more range, a silence doubles their cooldown.
+  - Today a status's `action_tags` reach only the actions the status itself grants: in a probe `slash` stayed `melee` under a status with `action_tags fire`. Numbers change only where the action's body asks for them (`apply_mods`), so every body needs code for every item that might matter.
+  - Proposed: `action_changes: {<id>: {filter, add_tags, remove_tags, set, condition, priority}}` in statuses (level entries too), under an `action_change_sources` roots rule (default `equipped`), and in team, group and match data. `filter` is a tag filter over the action's tags. `set` holds fields with the change words of template layers (`__add`, `__mul`, `__append`, `__set`). Worked out when an action is looked up, highest priority last, so restrictions, `!action info` (naming each source), cooldowns and reactions all see the changed action; the stored action stays as written.
+  - Open: 1. changing the container's stats (`source.range`) as well as the action's own fields (rec: yes, a `source` part that acts on reads only); 2. whether an added tag can bring in further changes (rec: no, filters read the tags the action has by itself); 3. replacing or wrapping the body (rec: later).
+- **#703 Conditions and costs on typed commands** (user: discuss before building; movement mostly runs through custom actions there).
+  - Today access has four fixed levels (all, host, host_only, owner). A player allowed to type `!ent move` can move any distance.
+  - Proposed: a rule `command_conditions` (`{"ent move": {"condition": "entity[unit].mp >= steps", "after": "entity[unit].mp -= steps"}}`), read for non-hosts after the gate, with the command's own values bound (`unit`, `steps`, `target`, ...). A false condition is a refusal with its own text.
+  - Open: which commands offer values (rec: move, face, mount, action); whether it stays useful beside actions, which already carry conditions and costs.
+- **#704 Partial sight blocking.** `opaque` as a share between 0 and 1: woods, smoke, tall grass, dirty water that sight enters and loses itself in.
+  - Today a number is read as yes or no: in a probe one cell with `opaque 0.3` blocked a line completely.
+  - Proposed: along a line the shares of the cells between viewer and target add up, and sight stops once they reach 1. With woods at 0.34 a unit is seen up to the third woods cell and hidden from the fourth on. Fog, `has_los`, `raycast`, `can_see`, auras with `los` and the line kinds follow; a condition may return a share. 1 and true stay a wall.
+  - Open: 1. corners, where two cells flank the line (rec: the smaller share of the two, the permissive mode's reading); 2. a tile and a zone on one cell (rec: they add); 3. a `sight_strength` per viewer dividing the shares (rec: a var, default 1: thermal optics). #617 reads the same sums in formulas.
+- **#705 Leaning around corners.** A unit beside a wall also looks from the free cells next to it.
+  - Today sight starts from the cells a body covers.
+  - Proposed: a rule `sight_lean` (off by default) and a per-unit override. A unit touching a cell that blocks sight adds the free orthogonal neighbours of its body as viewpoints, for fog and for `has_los(..., lean=True)`, `can_see`, `visible_entities`. A viewpoint has to be reachable: a wall between the unit and that cell rules it out.
+  - Open: whether leaning exposes the unit to those it sees (rec: yes, mutual, with a rule to turn that off).
+- **#706 Vars shared between units.** `!ent share <path> <eid> <eid> ...` / `var_share(path, ids)`: one value that several units read and write. Twin bosses with one hp pool, two heads with one mana pool, a crew on the ship's shield.
+  - Today each sharer holds an `on_var_written` passive copying its value to every other, which works for a pair (scenario 1719). Each formula names all the other sharers, so a unit joining or leaving means editing every one, and clamps and max_hp have to be kept equal by hand.
+  - Proposed: each unit keeps its copy, so every read works unchanged, and a write to one goes through to the others inside the same write: one damage packet, one line, hooks once per unit, then the death check for each. `!ent unshare`. Prefabs and templates carry a share inside one body or one save.
+  - Open: 1. different clamps (rec: the tightest bound wins); 2. a sharer leaving (rec: the others keep the value) or copied (rec: the copy gets its own); 3. max_hp (rec: shared only when named).
+- **#707 Stacks of units** (user: not decided; each member stays a true unit, and the turn belongs to the whole stack).
+  - Today units with `__cell_stackable` can stand on one cell, each with its own turn, and a map shows one of them. A shared turn exists as an extra turn (`!turn grant group:<name>`, #653) and as a side's turn in team mode.
+  - Sketch: a stack is a group (#701) whose members share a cell, move as one and hold one slot in the turn order. Each member keeps its hp, statuses, items and actions; ticks and turn hooks run for each, as they do for a side. The map draws one of them with a count, `!ent info <stack>` lists them, and `!ent split <stack> <n>` / `!ent merge <a> <b>` part and join. The group extra turn's machinery (`_start_side(units=)`) is a base for the shared turn.
+  - Open: 1. an attack on the cell (the first member, a picked one, all of them); 2. members of different kinds, sizes or teams; 3. initiative (highest, lowest, the leader's); 4. a limit per cell; 5. a member that moves away alone during the stack's turn (rec: it leaves the stack and has acted). #229 (rider and mount) needs the same shared slot in the order.
+- **#708 GM channel.** `!match bind gm`: a channel marked as the hosts' own.
+  - Today a request is announced in the channel it was typed in; private lines and secret reminders wait until a host types in a channel without a team view; roster and state boards read as a player there, so private vars stay hidden.
+  - Proposed: requests with their buttons, private lines, hook errors, watcher errors and secret reminders arrive in the GM channel at once, through the post queue reaction windows use. Its boards show private vars. Only hosts' commands run there. Covers #503 where a GM channel is bound.
+  - Open: the original request message in the player's channel (rec: stays, without buttons once a GM channel exists).
+- **#709 Private replies** (Discord; user: discuss before building). `!private <command>` posts a button only the typer can open; the reply appears to them alone.
+  - Today a player reading a secret in a shared channel shows it to everyone. Discord allows a message for one person only as the answer to a click, hence the button; `private_choice` menus work that way.
+  - Proposed: read commands only. Other surfaces print the reply as usual.
+  - Open: which private vars it may show. A unit's own player should see more than the channel does, which needs #28 or #294 (who plays what).
+- **#710 Player data.** A store `player:<name>` for what belongs to the person: hero points that outlive a character, a win count, preferences, notes.
+  - Today data belongs to units, teams, zones, maps or the match.
+  - Proposed: kept per server, addressed by user id and shown by name; the container helpers and `!player get | set | list` reach it; hosts write anything, a player their own `notes` without approval. Reads and writes go into the journal the way prefab reads do. `caller()` (#28) names who typed the command.
+  - Open: 1. undo (rec: undoing a command takes back what it changed in player data); 2. two matches at once (rec: last write wins, `var_add` adds to the value as it is). Shares its server-level storage with #298.
+- **#711 Handouts** (user: discuss before building). Letters, clues, briefings and pictures prepared ahead and given to a team, which can read them again.
+  - Today `!say` posts a text once, and players scroll back to find it.
+  - Proposed: `!handout def <name> "<text>" [sprite=] | give <name> <team|all> | take | list | show`, `handout_give(name, team)` for a chest or a zone. Given handouts are match state; the texts are a system library. A player's list holds what their channel's team was given.
+  - Open: how it differs from pinned notes (#79) enough to be its own command.
+- **#712 System test run.** `!system tryout [<n>]` uses every action of every unit on the channel's match against suitable targets, passes turns between, and puts everything back.
+  - Today `!system lint` reads formulas without running them, so a mistake that depends on the board shows up in play.
+  - Proposed: `!simulate`'s machinery, n actions within its owner limit, seeded; choices answered at random, reactions passed. The report lists each formula error once with the action and unit that led to it, refusals by reason, and the stored formulas that never ran (from the formula index's slots). A tool for finding mistakes: it judges nothing about balance.
+  - Open: hooks no action reaches (rec: listed as never run, with `!hooks fire`, #207, as the way to try one).
+- **#713 Guided lessons and setup** (user: may consider it).
+  - Today a newcomer starts from `!help`.
+  - Lessons: a list of steps, each a text and a condition that moves on once it holds ("Move your knight next to the goblin"), with a hint after a few wrong tries. The bot ships one for the basics; a system library holds a GM's own, so a ruleset can teach itself. `!lesson start | next | stop` on a scratch match.
+  - Setup: `!start` on Discord opens a form for a name, a map size, a system and teams, then makes the match and binds the channel.
+
 ## Large (arcs of several PRs)
 
 ### Still open
@@ -721,6 +828,12 @@ capabilities `!server perms` and per-role `!host access ... role=`).
   - Proposed: an edit mode with a palette (the match's tile templates and zone definitions, the entity templates, void, eraser) and brush, line, rectangle and fill tools. Every stroke runs ordinary commands (`!tile place_area`, `!zone fill`, `!zone place`, `!template spawn`, `!map void`) as one undo step, so the editor holds no rules of its own. A selection saves as a prefab, and its JSON goes to a Discord server with `!prefab import`, by attachment (#659).
   - Builds on #671's click-to-cell mapping; panning moves to the middle button in edit mode.
   - Open: hooks while painting (rec: a spawn's hooks fire as they do for the command, and arrivals stay quiet unless `arrival_fires_enter_hooks` is on).
+
+- **#714 Battles opened from a world map** (user: potentially useful). A meeting on a campaign map opens a battle with its own turn order, and its result comes back.
+  - Today a world map and a battle map can be two maps of one match, which share one turn order and one round count; a second match is made and filled by hand (`!match new`, `!prefab stamp`, `!ent transfer`), and no formula makes one.
+  - Proposed: `battle_open(prefab, units, x=, y=, on_end=)` makes a linked match from a prefab, moves the units in with their statuses and items and marks their place on the world map. `declare_winner` there sends the survivors back, removes the dead and emits `battle_ended` in the campaign match (winner, survivors, rounds); the battle match goes to the trash or an archive (#299).
+  - Builds on links and `transfer_entity`, #693 (events between linked matches) and #634 (channels following their team). #306 (encounter library) would hold what a battle starts from.
+  - Open: 1. a linked match, or a map with its own turn order inside the match (rec: the linked match, whose parts exist); 2. the campaign going on while a battle runs (rec: yes, the units there are away); 3. undo across both (rec: each match its own steps, as transfers do).
 
 ## Suggested groupings
 
@@ -876,3 +989,14 @@ From the user's picks out of 37 new ideas (#656-#687):
 - **Pictures:** #668, #669, #681, #682
 - **Formula reads:** #662, #663, #664, #665
 - **Building systems and maps outside the chat:** #686, #671 → #687
+
+From the user's picks out of 30 new ideas (#688-#714):
+
+- **Discord boards and channels:** #688, #708, #709; with #503 and #545
+- **Pictures:** #696, #697, #698; with #689
+- **Sight:** #704, #705; with #617 and #20
+- **Rules kept in data:** #701, #702; then #707
+- **Formula reads and calls:** #692, #694, #695, #690 (with #660)
+- **Between matches:** #693 → #714
+- **For whoever hosts the bot:** #699, #700, #712
+- **To discuss first:** #691, #703, #707, #709, #711, #713

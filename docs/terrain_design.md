@@ -67,7 +67,9 @@ touching tiles, zones or corpses.
   rule; a tile's `sprite_layer` data else `sprite_layer_tile`. In text maps
   each cell shows the highest-layer glyph; on a tie a tile is above a zone
   and a later-made zone above an earlier one, the order images already
-  use. So a zone set above the tile layer draws over the ground in both.
+  use. So a zone set above the tile layer draws over a placed tile in both.
+  A map's default ground (`!map ground`) draws at `sprite_layer_ground`
+  (10), under zones (user call, later).
 - **Time-hook index:** zone time hooks read an index of the zones holding
   a hook of that kind (own or through the definition), kept by
   `zone_touch` and definition edits, so thousands of one-cell zones cost

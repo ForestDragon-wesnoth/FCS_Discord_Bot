@@ -37,7 +37,7 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import logic
-from logic import (ZONE_STATUS_AURA_KEY, STATUS_AURA_FIELD, status_aura_spec, VTTError, Entity, Match, Map, check_id,
+from logic import (by_name, ZONE_STATUS_AURA_KEY, STATUS_AURA_FIELD, status_aura_spec, VTTError, Entity, Match, Map, check_id,
                    normalize_zone_def, rotate_direction)
 
 PREFAB_KINDS: Tuple[str, ...] = ("units", "tiles", "zones", "corpses")
@@ -183,7 +183,8 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
         if kept:
             data["groups"][g] = kept
     data["definitions"] = collect_definitions(mgr, m, data, definitions_all)
-    return data, notes
+    # One note each: two units built on one lost partial say the same.
+    return data, list(dict.fromkeys(notes))
 
 
 def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,
@@ -588,7 +589,7 @@ def collect_definitions(mgr: Any, m: Match, data: Dict[str, Any],
             used[key] = entry
             nodes.append((logic.entry_body(entry) if key[0] == "tables"
                           else entry, key[0] == "tables"))
-        for r in sorted(refs - partials):
+        for r in by_name(refs - partials):
             partials.add(r)
             pdata = m.partial_data(r)
             if isinstance(pdata, dict):
@@ -597,7 +598,7 @@ def collect_definitions(mgr: Any, m: Match, data: Dict[str, Any],
     for lib in PREFAB_LIBRARIES:
         held = (mgr.system_library(sysobj, lib)
                 if sysobj is not None else {})
-        for (kind, name), entry in sorted(
+        for (kind, name), entry in by_name(
                 used.items(), key=lambda kv: kv[0]):
             if kind == lib and (every or not _same_definition(
                     lib, held.get(name), entry)):
@@ -755,7 +756,7 @@ def check_record_refs(d: Dict[str, Any], who: str, ids: Set[str],
                   for c in lv.get("corpses") or []
                   if isinstance(c, list) and len(c) >= 3
                   and isinstance(c[2], str)}
-    dup = sorted({n for n in rnames if rnames.count(n) > 1})
+    dup = by_name({n for n in rnames if rnames.count(n) > 1})
     if dup:
         raise VTTError(f"{who}: carried map name(s) "
                        + ", ".join(f"`{n}`" for n in dup)
@@ -1464,7 +1465,7 @@ def replace_victims(m: Match, mp: Map, x: int, y: int, w: int, h: int
         return x <= cx < x + w and y <= cy < y + h
     tops: List[str] = []
     seen: Set[str] = set()
-    for e in sorted(m.entities.values(), key=lambda e: e.id):
+    for e in by_name(m.entities.values(), key=lambda e: e.id):
         if e.map != mp.name or e.id in seen:
             continue
         top = m.body_root(e)
@@ -1478,7 +1479,7 @@ def replace_victims(m: Match, mp: Map, x: int, y: int, w: int, h: int
             seen |= {u.id for u in tree}
     corpses = [cid for cx, cy, cid, _c in m.all_corpses(mp)
                if inside(cx, cy)]
-    return tops, sorted(corpses)
+    return tops, by_name(corpses)
 
 
 class NeedsConfirm(VTTError):
@@ -1614,7 +1615,7 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
     if prefix is not None:
         taken_z = set(m.zone_names())
         clash = []
-        for zname in sorted(pf.get("zones") or {}):
+        for zname in by_name(pf.get("zones") or {}):
             nz = f"{prefix}_{zname}"
             logic.check_zone_name(nz)
             if nz in taken_z:
@@ -1656,8 +1657,10 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
         if differs:
             notes.append("⚠️ The match already has its own "
                          + definitions_text(differs)
-                         + ", which differ from the prefab's; the match's "
-                           "are kept.")
+                         + (", which differs from the prefab's; the match's "
+                            "is kept." if len(differs) == 1 else
+                            ", which differ from the prefab's; the match's "
+                            "are kept."))
         # Arrival hooks (#557): the stamped units' once all of them and the
         # zones stand, before prefab_stamped; the stamped zones' on the
         # units already there.
@@ -1927,7 +1930,7 @@ def _stamp_tiles(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
         mp.tiles[(cx, cy)] = new
     if missing:
         notes.append("Tile template(s) " + ", ".join(
-            f"`{t}`" for t in sorted(missing)) + " aren't in this match: "
+            f"`{t}`" for t in by_name(missing)) + " aren't in this match: "
             "those tiles keep their data and name no template.")
 
 
@@ -2139,6 +2142,6 @@ def _stamp_zones(m: Match, mp: Map, pf: Dict[str, Any], turn: Turn,
         made.append(new)
     if missing:
         notes.append("Zone definition(s) " + ", ".join(
-            f"`{d}`" for d in sorted(missing)) + " aren't in this match: "
+            f"`{d}`" for d in by_name(missing)) + " aren't in this match: "
             "those zones keep their data and name no definition.")
     return made

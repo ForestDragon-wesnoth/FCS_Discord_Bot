@@ -227,7 +227,8 @@ code. How the harness works (`run_scenarios.py`, scenarios in
   missing arguments ("is missing arguments"), a usage refusal (`❌ Usage:`)
   and stray words ("❌ Unexpected ... — usage:") unless the prose carries
   `HARNESS-ALLOWS-ERRORS`; a false `!assert "<formula>"` (`❌ Assertion
-  failed`) and a missed `?? <text>` / `?! <text>` reply check (`❌ Expectation
+  failed`) and a missed `?? <text>` / `?! <text>` reply check
+  (`?? <a> >> <b>`: the texts in that order; `❌ Expectation
   failed`) ALWAYS (only `HARNESS-ALLOWS-ASSERT-FAIL` opts out, for a scenario
   demonstrating a failing assert); a "Syntax error" line unless the prose
   carries `HARNESS-ALLOWS-SYNTAX-ERRORS` (a scenario showing a syntax
@@ -256,6 +257,10 @@ code. How the harness works (`run_scenarios.py`, scenarios in
 - **Tab completion** is tested in scenarios too: `?tab "<text>"` replies with
   what Tab does at the end of the text (`→ '<line>'` and `candidates: ...`)
   in the scenario's workspace; check it with `??` / `?!` (738-739).
+- **Chat messages of several lines:** `?message <text>` (`⏎` a line break)
+  is cut into its commands as Discord and the GUI cut one
+  (`vtt_commands.message_commands`); run_discord.py types it as one
+  message (1715).
 - **"Did you mean" offers** (W20): `?pick <name>` answers the last offer
   as a click would (runs the corrected command), `?pick no` drops it
   (1275).
@@ -323,7 +328,8 @@ match, system, template and prefab as it was, the state survives JSON,
 comes back with `run_commands.py <board> --seed <seed>`; `--only zone` types
 one root's commands, `-v` prints every reply. Try a few seeds. It reaches a
 new command by itself through its usage string; a new part of the board goes
-into its `BOARD`.
+into its `BOARD`, a name the engine reserves into `FREE_KEYS` (the keys it
+tries in a `[key=value ...]` slot).
 
 ### Don't trust your own scenario expected-text
 
@@ -467,7 +473,9 @@ Each of these was learned from a shipped bug.
   §7.7); alias spellings in `_SUB_ALIASES`, alias words deeper in the
   command in `_NESTED_ALIASES` (both applied by `_canonical_sub` before
   the access tables read the words, so a table names the canonical
-  word); player-available reads
+  word); one that makes a thing: its word in `_CREATORS` / `_creating`; a
+  last slot that is a formula: `_FORMULA_HEADS`, a sentence: `_SENTENCES`
+  (§7.7); player-available reads
   in `READ_ONLY_SUBCOMMANDS[root]` (a two-word read form of a gated
   subcommand in `_READ_ONLY_FORMS`); a host-only READ in `_HOST_READS` (or a
   pause with `pause_affects_hosts` holds it); a read form of an elevated arg
@@ -661,7 +669,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-65 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-73 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -707,7 +715,7 @@ back, load the schema with `ToolSearch` before calling
 
 | Chokepoint | What flows through | What hooks in |
 |---|---|---|
-| `Entity.write_var` / `remove_var` | every var write / delete | store checks (vitals, reserved paths, footprint fit, partial-template markers), clamps, partial-template change tracking, var hooks (`on_var_*`), death check (top level only) |
+| `Entity.write_var` / `remove_var` | every var write / delete | store checks (vitals, reserved paths, footprint fit, partial-template markers), clamps, partial-template change tracking, var hooks (`on_var_*`), death checks (at the end of the outermost write: its unit, then every unit its hooks wrote) |
 | `Match._emit_status_diff` | every status change | status hooks (`on_status_*`), death check |
 | `CommandRegistry.run` → `_run_top` / `_run` | every typed `!command` | command lock, alias resolution, access / admin gate, pause, inline `$()`, undo snapshot, formula log sink, `CURRENT_WORKSPACE`, watcher poll, storage commit, `!system undo` step + `!server audit` entry (`_record_server_changes`), command journal (`_journal_command`, `_journal_before` / `_after`) |
 | `dispatch_no_snapshot` | batch / run / macro / foreach lines, action `cmd()` | admin check, inline `$()`, `!assert` stop sentinel, no gate (reached only from an already-gated command) |
@@ -1078,7 +1086,9 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
 - `x[i]` / `d['key']` (#351) becomes `__index(x, i)`: a list index
   (negative from the end), a dict key, a character, a `Coord`'s x / y; a
   miss is refused naming it (user call; `get(x, k, default)` is the soft
-  read); a slice or an assigned subscript is refused.
+  read); a slice or an assigned subscript is refused. A key after it reads
+  the dict the index gave (`match.cards[card].cost`,
+  `entity[self].bag[0].name`; read only, 1736).
 - f"..." (#352) becomes `__fstr(...)` with `__fval(value, spec)` per
   field: the spec is fmt()'s `_FMT_SPEC` (alignment, sign, width up to 3
   digits, precision up to 2, a type; user call: number and alignment
@@ -1134,7 +1144,24 @@ message. `!system lint` shows the same hints for stored formulas
 `_METHOD_HINTS`: `is None`, comprehensions, `while`, `x.upper()`, `1d6`,
 an inline `else`; `_TYPED_SIGNS`: `≥`, `×`, `−`, `²`), in a program's
 assignments too, and a call with the wrong arguments names its call form
-(`_runtime_msg` / `_call_form`; 1623-1624).
+(`_runtime_msg` / `_call_form`; 1623-1624), as does the refusal of an
+argument of the wrong kind (`_BAD_ARG_RE`: its `name(...)` becomes the
+form). Two units given to a cell function (`_UNITS_FORM`) and an empty id
+used as a unit (`_no_unit_hint`: cell_entity() gives '' when nobody is
+there) name the fix (1690). A function that doesn't exist is answered from
+`_FUNC_REFS` (the names people try, `apply_status`, `neighbors`, `random`,
+`d20` -> the call to write; checked at import, so a new function under one of
+those names drops the entry), else by `near_functions` (the same words in
+another order, then spelling; 1708). A read of a var the unit lacks names the
+unit (when the command's view sees it) and the var it has under a close name,
+else the read with a default (`_missing_var_hint`, from `_read_of` on the
+error); `=>`, `<>`, `if x then`, `{ }`, `let x =`, `50%`, `self.hp`, a bare
+`hp` / `me` / `TRUE`, a function used as a value, text + a number, a call
+argument without quotes have theirs, and a reserved word after a dot reads
+`get(source, 'yield')` or `var_get(self, 'stats.def')` (1709). `$()` and
+`!assert` take the hints through `eval_typed`; a condition read per unit goes
+without (it would compare the unit's var names on every failure). The line
+note stands before the hint (`_noted`).
 
 **Garbage.** An evaluation leaves a few thousand objects in cycles;
 formula.py raises Python's collection threshold to 10,000 at import, since
@@ -1231,7 +1258,8 @@ wherever a function takes an x / y pair (`formula._coord_lists`, every
 built-in with `x, y` / `x1, y1` / `from_x, from_y` / `origin_x,
 origin_y` parameters): `[x, y]` fills both, an `[x, y, map]` cell's map
 goes to the function's map slot, and a function without one (it works
-on its unit's or zone's map) refuses a cell on another map; a call that
+on its unit's or zone's map) refuses a cell on another map, a cell given
+by keyword (`x=[2, 2, 'deck']`) judged the same way (1703); a call that
 fails with a map's name among its plain arguments says where a map
 goes (877). `get(container, key)`
 reads a list index / dict key / dotted path (subscripts are banned). Stored
@@ -1258,7 +1286,10 @@ process serves every server, so a formula's cost must follow the map, never
 its arguments.
 
 **Action mode** (`action_mode=True`) adds: `source.<path>`, `args.<key>`, `target.x` etc. (any bare-Name root)
-pass through to runtime attribute resolution — Python dunders (`__x__`) are
+pass through to runtime attribute resolution (a dotted chain reads and
+writes inside a dict: `source.stats.range`, `this_action.cfg.left -= 1`,
+`args.opts.bonus`; `__attr` / `__set_attr`, `formula._attr_read`; pass 69,
+1673) — Python dunders (`__x__`) are
 rejected there, engine dunder vars (`__follows`) are fine, and a name with
 ONE leading underscore (`_x`) is refused in every passthrough (F25, 1381:
 `source._entity`, `this_action._match`, `this_passive._m`, `incoming._m`
@@ -1266,6 +1297,14 @@ reached the live Match past every store check; a GM key of that shape is
 read with `get(x, '_key')`, SourceProxy / StatusSourceProxy take
 `proxy_get`); `for x in target`
 when target is a list; the builtins `cmd`, `fail`, `choose`, `choose_number`.
+What a formula reads by attribute (`source`, `args`, `this_action`,
+`this_passive`, `incoming`, a damage component) is a `logic.DataProxy`:
+`get(incoming, 'hit', False)` and `args['n']` read a key (`proxy_get`);
+handed whole to a function or stored, it is the dict it stands for
+(`whole()`; `formula._proxy_dict` in the wrapper of every built-in, but
+`get` and `eval_at`, which take the live one, `_PROXY_ARG_FUNCS`; a new
+proxy class subclasses it; 1682). A location target (`Coord`) equals, is
+found in a list and is counted as its [x, y] (1675).
 
 **Body sources** from chat contain a literal backslash-n.
 `formula.normalize_body_source` turns it into a line break, but not inside a
@@ -1383,6 +1422,8 @@ Every class below shipped at least once and was fixed in an audit pass
   threw it away, so passives fired silently (the action hooks did until pass
   64). Formula mutators call
   `surface_log`; command handlers append the log of every write they make.
+  A dropped log loses more now: death lines, packet lines and what a hook
+  said travel in it (§7.2 "Output").
 - **Rollback / undo vs runtime state.** `_rollback_match` copies serialized
   state back and preserves an explicit list of runtime fields (event stack,
   summon budget, pending requests, held commands, undo history, ...); a
@@ -1682,6 +1723,18 @@ descriptions (pass numbers point at `docs/audit_history.md`):
   under 20 random rule values, with every unit made 2x2, and typed by a
   player with every command opened. Set the overrides on the match directly
   (60 `!host access` commands per scenario cost more than the scenario).
+  Pass 71 added: formula arguments by keyword (every documented name, every
+  parameter), each plain argument as `$('...')`, typed cells in their three
+  spellings, the native condition shortcuts off.
+- **One odd value, every route** (71): the same bad value (a two-character
+  glyph, a text where a number goes, a derived var, a broken formula)
+  written to a unit, a status, a zone and a tile through each command and
+  function that can store it, the answers side by side in a table: the
+  route that takes what the others refuse is the bug. Half of pass 71's
+  store fixes.
+- **Reads sweep** (71): at each scenario's end, every read command and
+  every read-only function over the names on the board: no crash, no state
+  change, nothing slow (160,000 reads).
 - **Metamorphic checks** (58): at each scenario's end, `!match clone`,
   export / import, prefab save + stamp, template save + spawn, `!map copy`
   and a rename there and back, each compared with the original.
@@ -1709,7 +1762,23 @@ descriptions (pass numbers point at `docs/audit_history.md`):
   system and template as it was, the state survives a JSON round trip,
   `!undo command 1` gives back the state before. Its first 150,000
   commands found a dozen bugs that pools of loose words had missed.
-- **What no scenario runs** (63): the code blocks the suite never enters
+- **Rule texts as promises** (73): every gamerule's description and allowed
+  values read, each claim played.
+- **Options first** (73): every scenario command with its options moved in
+  front of the first needed word, replies compared (625 differences at first,
+  30 after the fix, each a clean refusal).
+- **The window and the prompt for real** (73): every scenario typed into
+  gui.py's window under Xvfb (`python3.12` with python3-tk and
+  python3-pil.imagetk; simpledialog answered by a stub), looking for render
+  errors and callback tracebacks; cli.py in a pty with Tab, Ctrl+R, choices
+  and pasted blocks.
+- **A known game, ported** (73): a fifth-edition skirmish, a deck-builder and
+  a push-and-telegraph game written from memory with the features a GM would
+  reach for; each found refusals no scenario showed.
+- **Two maps, every function** (73): on a match with several maps, a
+  function that asks for `map=` must take it.
+- **What no scenario runs** (63; 73 with Python 3.12's `sys.monitoring`,
+  which costs little): the code blocks the suite never enters
   (`sys.settrace` per line, grouped by function), read and then driven with
   real commands.
 - `pyflakes` after edits to error paths (catches NameErrors in except clauses).
@@ -1920,12 +1989,35 @@ hardcodes**.
   given) with formulas calling a `!func` the match lacks is named with
   each formula's path (`arrival_notes`, `unit_formula_texts`,
   `formula.unknown_calls`). An action formula that can't compile is named
-  when it is written, when a unit arrives with it and when a template holding
-  it is saved (`formula_index.stored_problem` / `broken_slots`,
-  `ACTION_FIELD_MODES`; 1624). Each is tagged as a line about the unit, so a
+  when it is written, when a unit arrives with it and when a template or a
+  default var holding it is stored (`formula_index.stored_problem` /
+  `broken_slots`, `ACTION_FIELD_MODES`; 1624); an action or stored formula
+  written on a unit that calls a function the match lacks is named too
+  (1690). Each is tagged as a line about the unit, so a
   team view that can't see it drops it, and said once per command
   (`logic.WARNED_ONCE` / `warn_once(key)`, a set `_run_top` gives each
-  outer command).
+  outer command). A footprint side that isn't a whole number of 1 or more is
+  named too. Zone and tile data (71, 1705): `Match.cell_data_problem` (a
+  block / opaque / move_block formula with an error, an `expires_in` that
+  isn't a number, an `expires_into` the match lacks, a tile hook that
+  doesn't exist or can't run) behind the commands' own warnings
+  (`_cell_data_warning`, whatever the rule says) and, under the rule, a
+  formula's tile_set / zone_set (`surface_cell_data`, a private line).
+  `status_immune` written as a value per status, `status_resist` as a plain
+  value and a `passives` entry at the top of a unit's vars (never run) are
+  named too (73, 1730). A typed `1` / `true` in a program field (an action's
+  body / before / after / prepare, a held passive's or watcher's formula, a
+  `formulas` entry) is kept as its text (`vtt_commands._program_field`); an
+  action's `cost` isn't one, GMs keep numbers under it.
+- **New vars are held to write_var's checks** (71, 1704): a var given
+  before its unit is in play goes through `logic.checked_new_var` (reserved
+  paths, partial markers, nesting under a vital / team / size number, the
+  derived size pair, tags, glyphs, sprite effects, held passives; `!ent add
+  key=`, `!defvar add`, spawn overrides, a corpse's `corpse_var_set`), a
+  template's through `check_template_looks` (`!template set` / `import`).
+  A NEW route that stores a unit's vars calls one of them. Formula summon /
+  transform dicts stay lenient on glyphs and effects: they carry stored
+  snapshots.
 - **Commands:** `!ent` add / remove / rename / info / dump / diff / set_var /
   set_vars / unset_var / hp / init / tp / move / push / pull / swap / face /
   kill / revive / clone / copy / transfer / transform / revert / status /
@@ -1991,7 +2083,8 @@ hardcodes**.
   report the stored value (`!team set`, `!zone set`, team_add).
 - **Container helpers** (the engine has no inventory concept): `var_add`,
   `var_move` (looting), `var_copy`, `var_sum_field`, `item_add` /
-  `item_consume` (drops the container at 0; `amount_field` rule; `var_move`
+  `item_consume` (drops the container at 0; `amount_field` rule; an item held
+  as a plain number, `inv.seeds = 5`, is its own count, 1710; `var_move`
   onto its own path is a no-op, into its own subtree refused), `var_keys`,
   `var_sum`, `var_clear`, `get`, `keys` / `values` / `index_of` / `unique`
   (547-548, 685-686); list surgery: `take` / `drop` / `slice` (0-based,
@@ -2127,8 +2220,11 @@ hardcodes**.
   one string). Every fire site matches with `Passive.fires_on(hook)`
   (never `p.when ==`); `fire_hook` binds `hook_name` for every hook, so
   the body tells which fired, and a multi-hook passive's fired / error
-  line names that hook. Listed and removed once; target / scope apply to
-  its var hooks (`Passive.var_hooks`).
+  line names that hook. A target is one path taken as written, so one
+  with a `*` is refused (`logic.watched_path_problem`; a clamp's path too;
+  1663). Listed and removed once; target / scope apply to
+  its var hooks (`Passive.var_hooks`), and an add giving either to hooks
+  that have no path is refused (`logic.check_path_hook`, 1669).
 - **Template hooks** (W22, user design, 1279-1281): `on_template_applied`
   / `on_template_removed` fire when a partial template's live marker lands
   on a unit or leaves it, one event per marker (`template_marker_list`),
@@ -2265,6 +2361,13 @@ hardcodes**.
   SIZE_DERIVING, TEMPLATE_TRACK_OFF and PLACEMENT_IGNORE): a resync's hooks'
   writes are tracked, a stamped rider's spawn hooks can't place a unit on
   its vehicle (S15, S17, 1020).
+  A write inside a hook runs no death check in the middle of the chain:
+  `Match.note_hook_write` records its unit with its kill credit, and
+  `settle_hook_deaths` runs the checks when the outermost write ends (after
+  the outer unit's own), also after the template hooks of a spawn, a resync
+  and a transform; an hp change a hook makes on another unit is an
+  `hp_change` log entry (1719: a raw hp write in a thorns or twin passive
+  left its victim standing alive below 0 hp until its next change).
 - **Turn / round hooks** fire for the acting unit; its attached parts fire
   only their OWN passives (`own_only_targets`). Movement hooks per footprint
   cell (`fire_footprint_tile_*` / `fire_footprint_zone_*`) plus
@@ -2416,15 +2519,28 @@ hardcodes**.
 - **Output:** every formula-driven change hands its log to
   `Match.surface_log` (action buffer, else the command's `FORMULA_LOG_SINK`),
   shown at the end of the command in order (651); an action's buffered
-  lines go out as one reply (one Discord message).
+  lines go out as one reply (one Discord message). What a hook prints
+  stands right under its own fired line (user call, 1697): each fire site
+  (passives, tile / zone hooks, status ticks, schedules, death effects)
+  takes a mark (`_surface_mark`) before the run and returns its lines with
+  what was surfaced since (`Match.said_with`; a failure comes after what was
+  said before it). The engine's own lines (a death, a revive, a packet, a
+  unit put down) are in the returned log too, where they happened: a
+  death's line before its on_death hooks, a packet's before what its writes
+  set off. A NEW fire site does the same, and a new engine line goes into
+  the log it belongs to.
 - **Player-facing lines** (#215, user design, 1083-1088): `say(text, ...,
   about=, private=False, name=value)` and `print` (the same function)
   and `say_to(team, text, ...)`, mutating (refused in `$()`: a player's
   argument could forge lines). Fields as `fmt()`; in a text without a
   {0}-style field the positional values follow it, spaces between, as
-  Python's print (user call, 1570: they were dropped). A value that is a unit
-  or corpse id becomes a name marker (`Match.say_name`, `logic.
-  SAY_NAME_RE`) which the reply filter (`vtt_commands._filter_unit_lines`)
+  Python's print (user call, 1570: they were dropped). A field without an argument reads
+  the formula's own name: a local, what its action or hook binds
+  (`{target}`, `{killer}`), a `!func`'s parameter (`_formula_scope`, 1735).
+  A value that is a unit
+  or corpse id becomes a name marker (`Match.say_name`, `logic.SAY_NAME_RE`;
+  `Match.names_unit` says which texts are ids: a unit, a corpse, a body
+  part a corpse holds, a unit this command removed, 1688) which the reply filter (`vtt_commands._filter_unit_lines`)
   prints as the channel's view sees the unit: its disguise's name to a
   view it fools, `say_hidden_unit_name` (`someone`) to a view that can't
   see it. `Match.say`: a line is tagged with `about` (default the
@@ -2482,6 +2598,12 @@ hardcodes**.
   the units it ties with (within its team under grouping) and how the
   tiebreak var and tiebreaker settle it, the change policy, queued extra
   turns and skipping statuses; under ATB the bar, rate and threshold.
+- **Numbered names** (user call, 1718): numbers in a name or an id count as
+  numbers wherever names are sorted (`logic.name_key`, `by_name`): goblin,
+  goblin2, goblin10, in the turn order's name / id tiebreak, ATB ties,
+  distance ties in formulas, the order zones' hooks fire on a cell, lists,
+  `!find sort:` and Tab. New code that sorts names uses them; files and
+  state keep plain order.
 - **Turn order:** sorted by `turnorder_var` per the `turnorder_*` rules
   (direction, `turnorder_tiebreak_var` / `_direction` (a GM var such as
   `dex` or `stats.agi`; a unit without a number there goes after), then
@@ -2890,8 +3012,9 @@ hardcodes**.
   commands; `pause_affects_hosts` holds hosts' commands until `!match
   resume` runs them (`resume drop` discards); held commands are saved with
   the match (`paused.held`), so a restart keeps them; never an undo step;
-  `!dry` runs during a pause (637-638, 822). A held command records its
-  holder's admin / bot-owner flags (and capabilities, roles; the resume
+  `!dry` runs during a pause (637-638, 822), as does every read (`_HOST_READS`,
+  `_host_read_form` for a read form of a changing subcommand, 1671). A held
+  command records its holder's admin / bot-owner flags (and capabilities, roles; the resume
   reads the holder's current ones where the surface can, §3 "Role
   capabilities", G8) and runs at the resume as the holder
   (`_HolderCtx`, COMMAND_USER: handler checks and the log judge and name
@@ -3076,6 +3199,12 @@ hardcodes**.
   `!status copy`. Zones, tables
   and macros rename the same way (`_rename_entry`); `!macro copy`,
   `!tile def copy`, `!passive copy <eid> <pid> <dest> [new_pid]` (767).
+- **A nested write** into an instance (`status_set(e, s, 'aura.radius', 3)`,
+  `!ent status set`, `source.a.b =` in its action) whose top field only the
+  definition or a level entry holds starts from what they give
+  (`Match.status_path_write`; an instance's key wins whole, so the write
+  alone dropped the rest); a zone's or status's action data (`action_write`)
+  and a tile on the map's ground (`Match.tile_write`) the same way (1674).
 - **Prims:** `status_level` / `status_duration` (#90, 983: 0 when the
   unit lacks the status, so no guard; a level-less status reads 1, a
   permanent one's duration None; read through the level entries),
@@ -3259,7 +3388,9 @@ hardcodes**.
   undispellable guard, user call); `status_transfer(from, to, name)` removes
   from the source unconditionally and re-applies on the destination through
   apply_status — resistible, consumed on rejection, and the moved instance
-  keeps its custom data (`seed_data`) (528-529, 683).
+  keeps its custom data (`seed_data`) (528-529, 683). It answers whether the
+  destination took an application; `!status transfer` names why it didn't
+  stick and refuses a status the source lacks or a move onto itself (1728).
 - **Action restrictions** (#234, `logic.ACTION_RESTRICTION_FIELDS`):
   `forbids_actions_with_tag` / `forbids_actions_with_name` (the bearer
   can't use such actions) and `immune_to_actions_with_tag` /
@@ -3550,7 +3681,7 @@ hardcodes**.
   (`strip_cooldown_stamps`, L73). A cooldown past `COOLDOWN_MAX` (1e9)
   turns starts none, with a ⚠️.
   `action_cooldown_tags` (default `cooldown`) are added to every action
-  with a cooldown at discovery (source `rule action_cooldown_tags`), an
+  with a cooldown (other than a plain 0) at discovery (source `rule action_cooldown_tags`), an
   ordinary tag a status can forbid. The two formula rules lint as
   expressions with their names (`vtt_commands._ATTR_EXPRESSION_RULES`,
   `formula.RULE_ATTR_ROOTS`).
@@ -3601,7 +3732,17 @@ hardcodes**.
   info` names it). A target its `target_condition` turns down is refused
   in the action's `target_condition_message` when it has one (filled as
   condition_message plus {target}, `action.target_condition_text`; a
-  reaction's pick and halves too, #10, 1317). `run_action` reads the
+  reaction's pick and halves too, #10, 1317). Every expression of an
+  action (condition, target_condition, affects, cooldown, list note) reads
+  the names its body does: `source`, `args`, `this_action`, `source_zone`
+  by attribute (`action.expression_bindings`), actor / action_name /
+  action_tags / action_path / vehicle / rider / slot
+  (`expression_extras`), so a gun's reach is `source.range`. Both refusal
+  messages and say_format fill `{source.<path>}` through the reader
+  (`source_field`; one the body used up prints as it was at the start) and `{source_zone}` (1665-1666), and `{self.<path>}` /
+  `{target.<path>}` as say_format does (`_format_values`); every
+  action_*_message_format takes the acting unit's placeholders beside its
+  own (`Match.actor_message`, 1683). `run_action` reads the
   checks in order on what the last kept: `_restriction_refusal`, then
   the target_condition (it was skipped once a list had dropped an
   immune unit), then taunt and fear (§7.4, `action.
@@ -3672,11 +3813,16 @@ hardcodes**.
   `prompt_choice`; the harness must pre-supply; answers the body never asks
   for are named in a ⚠️, user call). Per attempt the RNG, output
   buffer and summon budget are reset, so side effects before a choice apply
-  once. `cancel` aborts; `action_choice_limit` (394-395). A top-level
+  once. `cancel` aborts; `action_choice_limit` bounds an action's
+  choices, answers typed up front included (394-395, 1683). A top-level
   action refused (a choice left unanswered, a fail(), an error) puts the
   RNG back where it stood before (`action._restore_rng`, L121), so the
   retry sees the same options and rolls; the needs_choice refusal lists
   the options (1440).
+- **Typed action arguments** (`action.coerce_args_token`): a number, true /
+  false, a whole JSON list or object as data (as every stored value, 1638),
+  else text (`nan` and `inf` are words) (1682). A program error of an
+  action reads `❌ action `x`: Runtime error: ...` everywhere.
 - **Choice menus** (#633, 1470): a typed `!action` refused for a choice
   (`needs_choice`; `_obtain_answer` leaves the ChoiceNeeded on the ctx as
   `choice_needed`) is offered through the surface's `offer_choice`:
@@ -3772,7 +3918,13 @@ hardcodes**.
 - **Rider actions:** a rider gets its slot's actions, those of containers
   inside the slot (`slots.gunner.turret.actions.fire`, 1631), plus the
   vehicle's actions whose `allowed_slots` list its slot; `mount_action_actor` decides
-  who is `source`; `vehicle` / `rider` / `slot` are always bound.
+  who is `source`; `vehicle` / `rider` / `slot` are always bound. A rider's
+  own action and the vehicle's can stand at one path (`actions.dodge`): they
+  are told apart by identity, never by path; the bare path is the rider's
+  own and `<vehicle>:<path>` names the vehicle's (`action.action_by_path`,
+  `action_menu_path`; `!action`, `!action info`, `!react`, Tab; 1731).
+  use_action takes a full path when two items share a name
+  (`formula._one_action`, 1732).
 - **Status actions** (#412, 1301-1302): `discover_actions` adds each
   held status's `actions` (`status_field`, level entries included) with
   container `status:<name>` and path `status:<name>.actions.<a>`
@@ -3804,7 +3956,8 @@ hardcodes**.
   expression after the access gate (`raw_args=True` commands — eval, batch,
   run, foreach, macro, ent — resolve their own). `validate_arg_safe` allows
   only `ARG_SAFE_FUNC_NAMES` (no mutators, no `!func`s); a result with spaces
-  stays one argument. `inline_args_access` = host refuses players' `$()`
+  stays one argument, and a list or a dict is typed as JSON, so a command
+  stores it as data (`_stringify`, 1664). `inline_args_access` = host refuses players' `$()`
   (fog matches: formulas see everything) (539-543, 549-550). The command
   line splitter keeps an unquoted `$(...)`'s inner text as typed
   (`_split_words` / `_dollar_end`: `$(len('abc'))` lost its quotes to
@@ -3845,6 +3998,55 @@ hardcodes**.
   one). A line that leaves a block open goes on up to the closing ```, blank,
   `#` and `!` lines included, on Discord, in the GUI and `!run` files when
   the block closes later (`in_fence`), in the CLI until it does.
+- **Text as people type it** (71, 1699): a `'` after a letter or digit is an
+  apostrophe and opens no quote (`_apostrophe`; `f'...'` aside); a call or an
+  index typed without quotes around the formula keeps the quotes inside its
+  brackets (`_formula_span`: `!eval say('hi')`); the tail of a command that
+  takes a sentence is kept as typed (`_TEXT_HEADS`, from `_SENTENCES`: say,
+  log add, remind, match pause, deny, history note, describe, template notes;
+  and `_LABELS`, of one line: legend, status message / team_label; add a new
+  free-text command to one of them), as is a
+  `!macro set` body (`_RAW_MACRO_TAIL`), whose lines split on `;` outside
+  quotes. completion.py's splitter follows the same rules. `!func def <name>
+  "<body>"` defines a function without parameters. A macro line that leaves a
+  quote open goes on over the next ones to where it closes
+  (`_quoted_over_lines`, 1706), and `\n` in a sentence is a line break
+  (`_typed_text`: say, log add, remind, the pause / deny / win reasons, 1707).
+- **Formulas typed without quotes** (user call, 1714): a command whose last
+  slot is a formula takes it as typed, its own quotes included, as one
+  argument (`_formula_tail` over `_FORMULA_HEADS`, what stands before the
+  formula per root; completion.py refuses to import while a usage string
+  ends in a formula no head finds, so a new one is added there), with the
+  command's options before or after it (`_FORMULA_END_KEYS`). Also: a
+  `set_var` / `data` value whose path names a formula field, a formula or
+  free-text rule of `!system set`. A quoted formula reads as before
+  (`_starts_quoted`; `'a' + x` is unquoted). `!assert` takes a quoted message
+  after it (`_assert_words`); `!func def total a + b` has no parameters
+  (`_func_params_end`). `!watch add` takes two formulas and keeps its
+  quotes. Tab completes in them. Checked over the suite: 6,397 of 6,440
+  quoted formulas split the same without their quotes (the rest are
+  `!assert` with two texts, or a formula that is itself one quoted text).
+- **Chat lines that go on with a command** (user call, 1715):
+  `message_commands` cuts a Discord message or a GUI block into commands.
+  The lines after a command that don't start with `!` go on with it when it
+  is left open (a ``` block, a shape mask, an import's JSON, a quote), when
+  it ends in a sentence typed without quotes (`_text_goes_on`: blank lines
+  make paragraphs; a history note joins them with a space; a text rule's
+  value too) or in an unquoted formula (`_formula_goes_on`: the most lines
+  that read as one formula with it; lines that are code with a mistake
+  (`_LIKE_CODE`) belong to it, so the refusal names the mistake; a remark
+  (`gg, nice`, `_holds_remark`) stays out). Any other line stands alone.
+- **`!find` words as typed** (72, 1711): `_find_tokens` turns the words of
+  `!find`, `!foreach`, `!selector def`, `!turn roll` and `find:"..."` into
+  one word per predicate before they are parsed: `hp > 5` joined, a comma or
+  `and` between two left out, `"team=red hp>5"` taken apart, `name=Big Ogre`
+  kept together; a new command taking `!find` words calls it. `id=` compares
+  a unit's (a corpse's) id unless it holds a var of that name, so `!foreach
+  id=a|b ; ...` sweeps named units, which a stray-word refusal of several ids
+  points to (`_with_units_note`). A word that is no predicate says what it
+  could be (`_find_word_hint`), an empty result that capitals count
+  (`_case_notes`). A gamerule typed by one of its words lists the rules
+  holding it (`logic.near_rules`, 1712).
 - **Typed cells** (user call, 1640): `(3,4)`, `(3, 4)`, `[3, 4]` and `3,4`
   are two words wherever the command's usage takes `<x> <y>` (a shape
   too): `_typed_cells`, before `_slot_keywords`, reads the usage forms
@@ -3881,7 +4083,9 @@ hardcodes**.
   `macro_repeat_limit`, `macro_step_limit` (counts
   dispatches AND loop iterations, shared by nested runs through
   `mgr._macro_budget`), `macro_recursion_limit`; an `if` whose condition
-  can't be read stops the macro, as does a `repeat` whose count can't be
+  can't be read stops the macro (`!macro set`, `!system macro set` and lint
+  name a control line that can't run whatever it is given,
+  `_macro_formula_problems`; 1679), as does a `repeat` whose count can't be
   read or is negative (pass 57: it skipped the block and ran on); one
   undo step
   (425-426, 544-546, 555-556, 817). The interpreter (`_parse_macro`,
@@ -3977,7 +4181,8 @@ hardcodes**.
   share it) plus a work counter `formula.QUERY_WORK` charged by the list
   budget (1439); a runtime error is no match,
   counted in one ⚠️, and a comparison whose value names a var the units
-  hold (`hp<max_hp`) ends with a ⚠️ naming `where:` (`_selector_notes`).
+  hold (`hp<max_hp`) ends with a ⚠️ naming `where:` (`_selector_notes`);
+  `var:hp>5` is the comparison `hp>5`.
   A `|` inside a `where:` formula is formula text.
 - **Cell sweeps** (#455, 1366): `!foreach cells:<x1>:<y1>:<x2>:<y2> |
   cells:zone:<name> | cells:tag:<filter> | cells:all | cells:free ; ...`
@@ -4017,6 +4222,18 @@ hardcodes**.
   word. A zone's single cells are `!zone cell add | remove <name> <x>
   <y>` (`!zone add` stays the short add); `!zone remove <name>` deletes
   the zone.
+- **Words for making a thing** (user call, 1717): `new`, `create`, `make`,
+  `add`, `def`, `define`, `set` (`_CREATE_WORDS`) are aliases of a command's
+  own creating word (`_CREATORS`, `_NESTED_ALIASES` for `tile def`, the
+  system libraries, `team passive`, `zone hook`, ...), unless the word is a
+  subcommand there or means something else (`!ent set`, `!match set`,
+  `!status add <unit> <status>`: `_CROSS_REFS` points on; `!status add burn`
+  defines). `!tile def set` / `!zone def set` write data. The tail readers
+  look for the canonical words, so `split_command_args` and
+  `_formula_tail` read the line through `_canonical_tail`; the args keep the
+  words typed (undo labels, the journal). A map can't take one of these
+  names (`MAP_RESERVED_NAMES`, asserted). `!help ent new` reads as `!help
+  ent add`.
 - **Refusals that point somewhere** (#562, #597, 1375): a stray-word or
   missing-argument refusal shows the one or two usage forms closest to the
   words typed (`_rank_forms`: the form's literal words typed, then a form
@@ -4025,10 +4242,19 @@ hardcodes**.
   order, and a typed top-level command offers it as a pick
   (`offer_suggestions`, the W20 offer; batch / macro lines only name it).
   An unknown subcommand gets the closest subcommands by spelling and, from
-  the hand-written `_CROSS_REFS` table, the command that does what the
+  the hand-written `_CROSS_REFS` table (a one-word entry answers an unknown
+  root: `!attack` -> `!action`, `_root_cross_ref`; 1680), the command that does what the
   word suggests (`!ent teleport` → `!ent tp`); the stray refusal of a real
   subcommand carries the table's pointer too (`!status remove hero burn`
-  → `!ent status hero remove burn`).
+  → `!ent status hero remove burn`). A second word that is no subcommand
+  there (`!tile def wall`, `!tile def glyph wall #`) is answered the same
+  way, naming `new` or the data command (`_names_second_word`); a usage
+  that is one long form shows its closest alternatives (`_LONG_FORM`).
+  `show` and `info` stand for each other where a command has one of them
+  (1669, 1671). `_CROSS_REFS` also holds `(root, "*")`
+  entries for a word no subcommand is close to and tips for a command typed
+  without its arguments, and a channel without a match names the ids to
+  `!match use` (`_no_match_text`; 1701).
 - **Forgiving forms** (#584, #598, user picks, 1373-1374): `!ent move` /
   `!ent push` take count and direction in either order (`logic.
   parse_move_words`: a count before a direction wins, a count ending the
@@ -4039,16 +4265,36 @@ hardcodes**.
   `foreach` piece on); a bare `!ent status <id>` lists; a bare `!undo`
   asks yes / no for `!undo command 1` (`offer_confirm` with a `("command",
   seq)` stamp, `undo_offer_stale`; else `prompt_choice`; elsewhere it names
-  the command). `_slot_keywords`: an optional single-word slot of the one
+  the command; it says when turn advances made since go with it, 1740).
+  `!tile fill <template> <shape>` runs as `place_area`; an option given to a
+  command that only makes a thing (`!tile def new water glyph=~`) is answered
+  with the command that sets it (`_set_after_text`). `_slot_keywords`: an optional single-word slot of the one
   usage form the words pick (`[level]`) may be given as `level=2`, never a
   key the form takes as an option itself or a literal flag
   (`_FLAG_WORDS`); a later slot named while an earlier one stays empty, or
-  a slot given both ways, is refused. `!status apply|force` read `level=`
+  a slot given both ways, is refused. A command with several forms (71,
+  1700): the forms whose fixed words fit the typed ones and that have the
+  slot are the candidates (`_fixed_words_fit`, `_named_slots`), then the one
+  whose slot comes next (`_slot_comes_next`), and a flag word after it stays
+  in its place (`!undo command N=1 confirm`, `!dist a b metric=manhattan`).
+  `!status apply|force` read `level=`
   and `duration=` themselves, each usable alone (1374). `!zone hook <name> <when> <formula>`
   / `!tile hook <x> <y> <when> <formula>` set a hook without `add` (the
   bare name / cell lists them); `!mount <rider> <vehicle>` takes a
   vehicle's only seat; `!prefab save <name>` without a rectangle saves the
   whole map.
+- **Forms typed another way** (73): `_typed_form` rewrites a line's text
+  before anything splits it: `!func def dbl(x) x * 2` (`_plain_signature`),
+  a `where:` formula without quotes (`_quoted_where`: the longest text that
+  parses), spaces around a data write's `=`, a damage step's side or `before
+  x` as plain words, `!schedule add round ...` (1720-1721, 1724, 1733).
+  Options typed before the words a command needs go behind them
+  (`_options_behind`, before `_typed_cells`; `!gclamp add max=100 mana`
+  clamped a var called `max=100`), and a word with an `=` can't name a new
+  table, macro, alias, status, watcher, passive, clamp or tile template
+  (`_option_as_name`, `_NEW_NAME_AT`; 1722). A rule holding a comma list takes
+  a JSON list (`logic._listed_words`). `!alias def` keeps the rest of the line
+  as typed, as `!macro set` does (`_RAW_COMMAND_TAILS`, 1734).
 - **Command twins of formula functions** (W18, user picks, 1272-1274):
   `!ent clear_var` (var_clear), `!say [to=<team>] <text>` (say / say_to:
   posted here and, through the R5 post queue `mgr._window_posts`, to every
@@ -4057,7 +4303,7 @@ hardcodes**.
   (log()), `!ent spawn_from_var` (summon_from), `!ent damage ...
   spread[=<mode>] [fragments=] [origin=<x,y> radius=]` (damage_spread),
   `!ent hit_location` (side_hit + hit_location), `!dist <a> <b> side
-  [flank=<c>]`, `!map raycast` and `!map random [free] [rect|zone=]
+  [flank=<c>]`, `!map raycast` (cells or units) and `!map random [free] [rect|zone=]
   [for=] [fit=]` (host-elevated, reserved map names), `!find` / `!foreach`
   `chain:<eid>:<count>[:<jump>]` (chain_targets in chain order;
   `formula.QUERY_HIDDEN` keeps the bounce off units the query view hides).
@@ -4070,7 +4316,13 @@ hardcodes**.
   `suggestion_similarity` % close (difflib, default 75, 0 = off), at most
   3; ids equal apart from digits (and a minted `_<n>` counter,
   `logic._digitless`) never suggest each other; unit candidates
-  are what the channel's view shows (`_refuse_with_suggestions`). A typed
+  are what the channel's view shows (`_refuse_with_suggestions`). A name in
+  other capitals and the id of the unit shown under the typed name (`Big
+  Orc` for `orc_3`, `_ids_shown_as`) come first, and a pick also replaces
+  the word inside `near:<id>:<r>` or `for=<id>` (`_swapped_word`; 1701). A
+  handler that catches a VTTError refuses with `_refuse_ex(ctx, ex)`, which
+  passes a missing unit on to the offer. A missing unit whose corpse the
+  view sees is answered with where it lies (`_corpse_note`, 1726). A typed
   top-level command on a surface with `offer_suggestions` asks the typer
   (Discord `_SuggestView` buttons + No, only the typer; the CLI / GUI
   prompt queues the pick, `ctx.queued`; the harness `?pick <name>|no`);
@@ -4137,7 +4389,8 @@ hardcodes**.
   corpses the query view hides are left out (a run ending with a unit out
   of sight shows only that), vars through the reader (private ones out,
   a disguise's decoys), and `until=` / `tally=` run in the reader's
-  `private_view`.
+  `private_view`. A run in which `tally=` can't be read (its unit died) is an
+  outcome of its own; it is refused only when no run could read it (1729).
 - **`!again`** reruns the caller's last top-level command in the channel
   (runtime-only `mgr._last_commands`; never records `again` / `as` / clicks;
   refused inside dispatch_no_snapshot; always player-available) (639, 646).
@@ -4145,7 +4398,8 @@ hardcodes**.
   word, or the value of a `key=<word>` argument (`_again_swapped`; a swap
   matching nothing is refused), and the remembered command stays the one
   typed (user call), so `!again gob1=gob2`, `!again gob1=gob3` work from
-  one attack.
+  one attack. Every swap is read from the command as typed, so `a=b b=a`
+  trades two units, and `7=9` swaps a number (1727).
 - **Aliases** (`!alias`, per match; system aliases via `!system alias`)
   resolve BEFORE the access gate; an alias can't take a command's name
   (refused at def / promote, ignored if saved). Command roots, aliases and
@@ -4327,7 +4581,7 @@ hardcodes**.
   Helpers `maps_carried_by`, `outer_map_of`, `map_depth`, `maps_inside`;
   formulas `map_carrier(map)`, `inner_maps(eid)` (loopable),
   `outer_map(map)`. Inner maps are ordinary maps otherwise (lists,
-  boards, unseen rules, `map=`); `!map list` says "carried by `x`" only
+  boards, unseen rules, `map=`); `!map list` says "carried by `x`" (or "in the wreck of `x`") only
   when the view can see x. Boarding is composed (an action in, a hatch
   tile out; `!help map attach`). `on_map_vehicle_moved` fires from
   `fire_entity_moved` for the units on every map the moved body carries
@@ -4804,11 +5058,20 @@ hardcodes**.
   part (side_hit, flanking, face_toward: `body_box`) measures the body it
   sits on (`Match.unglued_body`), as its aura does, and so do distances to
   and from it (`body_rects`, nearest_cell, `burst from=`; user call, 1591).
+  **Riders turn the same way** (user call, 1694): a rider boards facing as
+  its vehicle does (`_face_like_mount`) and turns by the same amount, per
+  its `__turns_with_mount` > the seat's `turns_with_mount` > the rule
+  `riders_turn_with_mount` (default on) (`Match.rider_turns_with_mount`;
+  `turn_unit` walks parts and riders, `_turns_with`); its own turn (`!ent
+  face`, its attack) leaves the vehicle, and a switch of seats or a
+  dismount turns nobody.
 - **Damage:** a damage packet on a part (deal_damage, `damage_part(part,
   n)`, `damage_spread`, `!ent damage`) sends a share to main (§7.24
   "Body parts": `damage_to_main_percent`, `to_main_cap` (none / max_hp /
   remaining_hp / absolute:<n ≥ 0> — a typo is refused), the share modes),
-  `vital`, `indestructible`; a raw hp write never does. A destroyed part lingers dead, fires
+  `vital`, `indestructible`; a raw hp write never does. Nor does a formula's
+  hp write destroy a part (it stands at 0 hp), but the command `!ent hp`
+  does (`_part_hp_gone`; user call, 1693). A destroyed part lingers dead, fires
   on_death once (`__part_destroyed` latch, cleared by any heal above 0) and
   kills the parent if vital. The unit placeholders give `{state}`
   (`destroyed`, else empty) and `destroyed` for `{?destroyed?}...{/?}`
@@ -4868,14 +5131,17 @@ hardcodes**.
   (`fire_entity_moved`), boarding something, or the wreck dragged from
   under it ends the link (on_dismounted). Either way a revive has it aboard
   again, seat actions and steering need a living vehicle, and nobody boards
-  a wreck. A corpse write that takes the seat (`_wreck_seats_gone`) or the
+  a wreck. A corpse write that takes the seat (`_wreck_seats_gone`, with the
+  living vehicle's line, 1672) or the
   corpse going for good (`corpses_gone`, given the records taken) puts it
   down on the ground there. The formulas is_mounted / mount_of / slot_of
   answer for a seated one (mount_of a corpse's id), `riders(<corpse>)` lists
   the linked ones, `!mount list` the wrecks. A vehicle that died in the
   middle of a move keeps its riders where it died (`seats`). A body part
   destroyed as a limb stays a unit: its riders ride on as before.
-- **Mounts:** a vehicle is any unit with a `slots` var; a slot has
+- **Mounts:** a vehicle is any unit with a seat: a record in its `slots` var
+  (`vehicle_slots`; a plain value there, a caster's `slots.lvl1 = 2`, is the
+  GM's own, 1737); a slot has
   `capacity`, `cost` (formula), `condition` (formula, fail-open), `region`
   (where the rider is drawn and targeted; none = hidden inside; several
   riders spread over its cells front to back and from the vehicle's left,
@@ -4918,7 +5184,11 @@ hardcodes**.
   with no effects (`_release_riders`). Ejection (`_eject_rider`) takes
   the cell around the vehicle's body nearest its centre (`_eject_spot`)
   and fires on_dismounted then on_entity_moved, so a rider carries its
-  own riders (814, 849-851); a vehicle's riders don't block its own
+  own riders (814, 849-851), and prints `put_down_message_format`
+  (`_put_down_line`: the unit where it stands afterwards, {vehicle},
+  {slot}, {map}, {from_map}; about the unit, so a view that can't see it
+  drops it; none when the landing killed it; also a unit off a carried map,
+  `_eject_from_maps`; 1695); a vehicle's riders don't block its own
   placement; dismount takes the free cell nearest the vehicle's centre
   (rings outward, ties by y then x), and a typed cell must be free for a
   rider hidden inside too (`_validate_placement(standing=)`). Riders
@@ -4952,7 +5222,8 @@ hardcodes**.
 - **Death and revive lines:** every death (any source, a destroyed body
   part too) and revive prints `death_message_format` /
   `revive_message_format` (`Match._announce`, placeholders incl. vars;
-  empty = silent) through `surface_log`. The line carries an invisible tag
+  empty = silent; the caller puts it in its log, before what the death or
+  revive sets off). The line carries an invisible tag
   (`logic.UNIT_LINE_TAG`: match, unit, cell); `CommandRegistry._run_top`
   wraps the reply context in `_UnitLineCtx`, which drops a tagged line the
   channel's view can't see (the unit, its corpse, or the cell when
@@ -5109,12 +5380,16 @@ and carried maps' handling; L71). Message and log conditionals nest
 - **Transform** (`!ent transform <id> <ref> [stash]`, `transform` /
   `revert`; `!ent replace`, `replace_form`): swaps name, vars, passives,
   clamps and the part subtree; keeps id, position, facing, team, turn slot
-  and the unit's own segment linkage; hp per `transform_hp_mode` (percent
+  (having none included: a unit of no team or no initiative takes neither
+  from the form, 1686) and the unit's own segment linkage; hp per `transform_hp_mode` (percent
   / keep / full); the vars `transform_keep_vars` (default `@atb_charge`:
   an `@<rule>` entry is the var a VAR_NAME_RULES rule names, so it
   follows a rename) and the unit's `__transform_keep_vars` list (which
   survives too) name keep the unit's values
-  (`Match.transform_keep_paths`); the old statblock is stashed at
+  (`Match.transform_keep_paths`; the stash records which of them the unit
+  held, `TRANSFORM_KEPT_KEY`, so one it lacks at the revert was used up and
+  stays gone, user call, 1692; a partial's marker records both); the old
+  statblock is stashed at
   a caller-chosen var path, so transforms stack. New vars are checked
   before the old parts go (481-483, 586); a refusal after that (a stash
   path that can't hold the old form, riders put down for a form that
@@ -5171,7 +5446,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   renderers draw `ground_cells`, the window's only, `_tile_render_items`),
   block, opaque, tags, grants (`_desired_tile_grants`, `_grants_present`)
   and movement hooks (`fire_tile_hook`); `tile_get` / `tile_has` read its
-  data under the cell's own. Turn and round hooks are left out (user call:
+  data under the cell's own, `tile_template_of` names it and
+  `tiles_with_tag` lists its bare cells (1687). Turn and round hooks are left out (user call:
   every cell would fire each turn; known limitation): a template holding
   one is refused as ground (`time_hooks_of`), one added later never fires
   from it. A template rename follows into the ground var; deleting the
@@ -5215,7 +5491,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   along (`Match.rename_tile_template`); deleting a used template needs
   `confirm` and detaches them (`_template` cleared, their data stays, so
   a later template of the name takes none of them over;
-  `undefine_tile_template`, user call, 188). A stamp detaches the same
+  `undefine_tile_template`, user call, 188). A placement's overrides are
+  held to what `!tile set` takes, a dotted path nesting in the template's
+  data (`checked_tile_fields`, `placed_tile_data`, which `!tile
+  place_random` runs before it draws dice; 1702). A stamp detaches the same
   way a tile or zone naming a template / definition the match lacks, with
   a note, and `_template` tile data names only a template the match holds
   (Z1+, 955).
@@ -5262,7 +5541,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   field, `looks` and `sprite_effects` included, saved through
   `logic.zone_draw_fields`: a new one goes there, 1554), `zone_shift`,
   `zone_*` prims, `zone_distance`; `create_zone` / `delete_zone` in
-  formulas. entities_in_zone / cell_in_zone / in_zone / zone_has /
+  formulas. create_zone, zone_add_cell and zone_fill make a zone on the map
+  `map=` names, else the formula's (a hook's own), and refuse a `map=` that
+  isn't an existing zone's (`_new_zone_map`, 1725). entities_in_zone / cell_in_zone / in_zone / zone_has /
   zone_size answer empty for a missing zone with a ⚠️ once per command
   (`_known_zone`, user call); zone_exists is the silent test (946).
 - **Ground and objects** (user design, `docs/terrain_design.md`): a tile
@@ -5283,12 +5564,21 @@ and carried maps' handling; L71). Message and log conditionals nest
   definition's, `!zone layer` / `!zone def layer`) else
   `sprite_layer_zone` (25), a tile's `sprite_layer` data else
   `sprite_layer_tile` (50) (`Match.zone_draw_layer` /
-  `tile_draw_layer`). Text maps show each cell's highest layer; a tie
+  `tile_draw_layer`), a cell showing the map's default ground its ground
+  template's `sprite_layer` else `sprite_layer_ground` (10, under zones,
+  user call: a trap on the ground was hidden; 1716); a cell whose own data
+  gives it a look (`_OWN_LOOK_KEYS`) is a tile. Text maps show each cell's highest layer; a tie
   goes to a tile, then to the zone made later (the scene's stable sort;
   every saved form keeps the zones in the order they were made, undo diffs
   and prefabs too, 1586);
   a colour without a glyph tints the cell when it is the highest colour
-  there. A parity harness (3,000 random boards, 38,764 cells) matched.
+  there. A parity harness (3,000 random boards, 38,764 cells) matched, and
+  again with ground layers (1,500 boards, 28,425 drawn cells).
+- **Shorthands** (user call, 1716): `!tile def` / `!system tile` `glyph`,
+  `sprite` (`[<facing>]`), `color` (`[ascii=]`), `legend`, `layer`, `block`,
+  `opaque` set those fields of the template's data (`_TILE_DEF_SHORTS`,
+  `_tile_def_short`), as `!zone def` has them; `!zone def` / `!system zone`
+  `block` and `opaque` too.
 - **Lifetimes** (#117, #404, user design: rounds by default; 1351): a
   zone's or tile's data number `expires_in` (`LIFETIME_KEY`, copied in
   from a definition / template like other data) counts down at
@@ -5303,7 +5593,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   then unless the hook removed it or set expires_in above 0, the zone is
   deleted / the tile's data cleared, and `expires_into` (#404) makes a
   zone of that definition on the same cells (the owner carried) or places
-  that tile template. Counting is plain: 1 placed in a round ends at that
+  that tile template; what the expired ones granted ends at once, before
+  the next turn begins (1685). Counting is plain: 1 placed in a round ends at that
   round's end. A tick formula of the shape `expires_in - <n>` (the
   default) is worked out without the formula engine (`_LIFETIME_FAST`);
   any other reads at most the owner limit `lifetime_formula_checks`
@@ -5609,7 +5900,8 @@ and carried maps' handling; L71). Message and log conditionals nest
 - **Visibility conditions** (expressions; empty = visible; a broken one shows
   everything): `entity_visibility_condition` (`self`, `pov_team`),
   `tile_visibility_condition` (`tile_x` / `tile_y`), `zone_visibility_condition`
-  (`zone_name`), `corpse_visibility_condition` (`corpse_team`, no `self`).
+  (`zone_name`), `corpse_visibility_condition` (`corpse_id`, `corpse_team`,
+  no `self`).
   All through `Match._visibility_visible`; `entity_visible_to` etc. Your own
   team's units (root body's team) are always visible to you while
   `pov_own_team_visible` is on (`own_team_unit`).
@@ -5677,7 +5969,7 @@ and carried maps' handling; L71). Message and log conditionals nest
   target-host checks.
 - **Approval queue:** `Match.add_pending_request` (runtime-only; carried
   across undo); `!pending` / `!approve` / `!deny` / `!cancel`, Discord
-  buttons. A request records its wall-clock `queued_at` and expires after
+  buttons (`3` names request `r3`, `_request_id`). A request records its wall-clock `queued_at` and expires after
   `pending_request_expiry_seconds` (default 3600, -1 = never; #135, 1090):
   lazily, wherever the queue is read or resolved
   (`Match.expire_pending_requests`, the commands above, `!whoami`, a new
@@ -5737,6 +6029,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   capabilities"; `caller_hosts`). A check on the caller's host authority
   goes through `caller_hosts` / `_acts_as_host`, never `m.is_host(user)`.
   Pause (§7.3).
+- **A team's name a slip away** (73, 1739): `!match bind pov=`, `!as view`
+  and `!reveal_fog` name the team meant when nobody is on the one typed
+  (`Match.team_slip`), and a unit put on `Red` beside a `red` gets a data
+  warning; a bind without `pov=` keeps the view it had and says so.
 - **POV:** a channel's view is its binding's `pov` (`!match bind pov=<team>`;
   absent = omniscient), or a CLI `!as view` preview, or a host's one-off
   `as=<team>` (`_view_pov`). `full` forces omniscient (host).
@@ -5909,7 +6205,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   a board on unbind or `!server wipe` (first message noted, the rest
   deleted), replaces an old board of the kind when turned on again, and
   keeps the server loaded while one is up.
-- **Input editing** (gui.py and cli.py): Tab completes (`completion.py`;
+- **Input editing** (gui.py and cli.py; a typed answer to a list of choices
+  is the option it spells before the one it numbers,
+  `completion.picked_option`): Tab completes (`completion.py`;
   bash-style, a second Tab lists the choices), Up / Down recall this
   session's commands (GUI: only on the input's first / last line, so they
   still move through a multi-line block; an unsent draft comes back past
@@ -5988,7 +6286,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   and an `overlays` var record's `effects` act on that overlay. The three
   look rules hold JSON text (`_check_effects_rule`). `_read_effects` reads
   each condition (expression; self = the unit, `pov_team`, tile_x / tile_y
-  / zone_name / corpse_id bound; failing = left out, named through
+  / zone_name / zone_map / corpse_id bound, `data` the thing's data as in
+  its `looks`, 1668; failing = left out, named through
   `EFFECT_PROBLEMS` under `!map scene list`; `EFFECT_READING` stops a
   condition reading effects from reading conditions again) and
   `settle_effects` orders them: highest priority first, ties as gathered,
@@ -6276,7 +6575,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   hide the file's own entry undoes goes; replace: the file's system.
   `as=` renames the file's system only.
 - **System tooling:** `!system rename` (`MatchManager.rename_system`: the
-  matches on it, children's parent links, server / channel defaults follow;
+  matches on it, children's parent links, server / channel defaults follow,
+  and the prefabs saved under it, `_prefabs_follow_system`; the undo step
+  keeps the command's `renames`, so `!system undo` moves them back, and an
+  import `as=` gives the file's prefabs the new name, 1662;
   `system_name` survives `_rollback_match` and `_restore_snapshot` keeps
   the live one, since undo snapshots still name the old system), `!system
   describe` (`GameSystem.description`, own, not inherited), `!system diff
@@ -6306,7 +6608,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   default), `entity_info_format` (`{statuses}`, §7.4),
   `corpse_line_format`, `body_part_entity_line_suffix`,
   `mount_entity_line_suffix`, `show_corpses_in_entity_list`; `{placeholder}`
-  templates over vars. Event log: `!log`, `event_log_*` rules, `log()`.
+  templates over vars. Event log: `!log`, `event_log_*` rules, `log()`;
+  part_destroyed, segment_severed, watcher_fired and winner_declared are
+  recorded only when `event_log_events` lists them (1670).
 - **Transfers and undo:** `!ent transfer` is one undo step per match: the
   source's command step and an `(arrival from <src>)` step on the
   destination; undoing either changes only its own match, and the
@@ -6381,6 +6685,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   is the copier for stored values (JSON shapes; anything else goes to
   `copy.deepcopy`). Measured on 1,000 units on a filled 150x150: `!eval 1`
   257 -> 10 ms, `!ent hp` 306 -> 18 ms.
+- A snapshot names whose turn it holds: the unit, or the side / group under
+  team and group turns (`Snapshot.side`, 1681).
 - **Undo** (`match_history.py`): autosaves per round (`autosave_round_retention`),
   turn (`autosave_turn_retention_rounds`, under ATB `_turns`), command
   (`autosave_command_retention_turns` / `_max`), manual (`!history save`).
@@ -6390,7 +6696,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   rules from the system, drops command snapshots past it, carries pending
   requests / held commands / `paused`, and handles channel bindings per
   `undo_channel_bindings_mode` (keep / revert / confirm, `bindings=`
-  override). The diff (`_format_snapshot_diff`) reports positions, vars,
+  override). `!history diff <a> [<b>]` compares a snapshot with another, or with the
+  board as it stands (`now`, the default; a manual save by its bare name;
+  1727). The diff (`_format_snapshot_diff`) reports positions, vars,
   statuses, names, links, tiles, zones, groups, match vars, team data, the
   turn and "other changes" (a secret rule's value is `(hidden)` to
   non-hosts, `_diff_rule_text`). The RNG's seed and position are saved with
@@ -6398,7 +6706,10 @@ and carried maps' handling; L71). Message and log conditionals nest
   position. A rollback (`!dry`, `!batch strict`, a failed action) rewinds
   the history to a mark taken before it (`MatchHistory.mark` / `rewind`):
   autosaves of turns that never happened go, autosaves pruned meanwhile
-  come back (816). `!alias`, `!table` and `!turn set` are undo steps.
+  come back (816). `!alias`, `!table` and `!turn set` are undo steps. An
+  action that was refused leaves its line in the event log and is no step
+  (`_changed_for_undo`), nor does it spend a `once` access override
+  (1684).
   Storage (#197): a manual save and a chain's first autosave hold the
   full state; every other autosave a diff against the autosave before it
   by sequence (`state_diff`: top-level fields whole, units by id, maps by
@@ -6622,7 +6933,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   `!help function <name>` shows one (a close-name suggestion when unknown;
   a match `!func` shows its parameters and body), `!help functions
   [reads|changes|pure|loopable]` lists them, `!help find` searches them, and
-  Tab completes the names (`function` slot) (889, 901).
+  Tab completes the names (`function` slot) (889, 901). The functions an
+  action's programs alone have are in it with kind `action`
+  (`_ACTION_BUILTIN_DOCS`, which must name every `_ACTION_BUILTINS` entry).
 - **Crash log** (`logic.CrashLog`, `Workspaces.crashes`, bot-wide, saved in
   `data/errors.json` by `Storage.attach_crash_log`; memory only with match
   persistence off): an exception a command handler didn't expect, a passive,
@@ -6811,12 +7124,13 @@ and carried maps' handling; L71). Message and log conditionals nest
   the JSON's brackets or ``` fence close, or a blank line; recalled as one
   history line).
   The same splitter runs on every line inside `!batch` / `!foreach` (cut at
-  a standalone `;` outside quotes, `_split_semicolons`), macro run lines,
+  a `;` standing alone or ending a word, outside quotes, `_split_semicolons`;
+  1679), macro run lines,
   action `cmd()` and alias expansions, so an import's JSON survives them,
   and a one-line `!batch` / `!dry` / `!simulate` keeps it too (1556); a
   `!run` file continues an import over the next lines while its JSON is open
   (`import_unfinished`, shared with the CLI). Discord groups a message's
-  lines like the GUI (`discord_commands._command_lines`), so an import
+  lines like the GUI (`vtt_commands.message_commands`), so an import
   anywhere in a pasted batch keeps its JSON lines.
 - **Spawn args and code** (#627, 1320-1322): an entity template's
   library metadata `args` (as a partial's give args; no arg may take
@@ -7368,7 +7682,9 @@ dump` is the raw data for the GM.
 - **Data:** the unit's vars as an indented list (`_description_vars` /
   `_description_tree`: a dict of plain values on one line, a dict's
   `description` after its key, plain lists joined, bools yes / no), cut at
-  `entity_description_line_limit` (default -1, none; a cut ends with a
+  `entity_description_line_limit` (default -1, none; a unit stored in a
+  var reads as its name, a transform's stash is left out,
+  `_stored_units_named`, 1663; a cut ends with a
   bullet naming `!ent get`, `_description_cut`: as a plain line Discord
   ran it into the next header). `__` keys and `actions` dicts never
   show; `entity_description_shown_vars` (paths, empty = all) is the
@@ -7524,7 +7840,9 @@ lists what isn't built; 1093-1122).
   `args` as `args.at` or `get(args, 'at')` (#5, 1315). `run_action(steps=,
   preset_locals=, prepare_out=, body_out=, finish=, skip_checks=,
   extra_bindings=, fail_out=, target_out=)` runs any of the programs as
-  one transaction. `fail(...)` takes the word `refund` (`REFUND`, a
+  one transaction (`prepared=`: called inside the prepare's run, where
+  `_prepare` judges `affects`, so a refusal there takes back what the
+  prepare did; 1676). `fail(...)` takes the word `refund` (`REFUND`, a
   binding; `ActionFail.refund`).
 - **A reaction** is an action holding `before` and / or `after`
   (`ReactionSpec`: reacts_to, reacts_on target / any, condition,
@@ -7535,7 +7853,7 @@ lists what isn't built; 1093-1122).
   reaction's container, through `mount_routing`, as the halves do;
   `eval_expression(attr_bindings=)`, Y7). `reacts_on: any` without a
   condition and an unparseable `reacts_to` are never offered (named in
-  `!action info`). A reaction without a body can't be used by `!action`
+  `!action info`); `reacts_to: true` or `all` means every action (1730). A reaction without a body can't be used by `!action`
   or use_action; it is refused before an exchange takes a number
   (`reactions._body_less`), so the refusal changes nothing (L54).
   `UnitFlags.REACTIONS` indexes the units whose vars hold one; a rider is
@@ -7928,6 +8246,13 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   "..."}`) is a slot of its own, searched and rewritten, not linted; the
   layers written out in a marker are walked first, so a rewrite of one is
   in place before the container's values are compared with it.
+- **Command text** also reads a macro's control lines (`_CONTROL_LINE_RE`)
+  and a selector's comparisons (`_SELECTOR_CMP_RE`) as references, so
+  search, delete warnings and `!var rename` follow them; the var functions'
+  paths on a store named by an expression, a local or a move's destination
+  are the store's, never a unit's (1678). A hook that runs for no unit
+  (a zone's or tile's turn / round hooks, `on_expire`, a side's hooks)
+  naming `self` gets a ⚠️ when stored and in lint (`selfless_note`, 1680).
 - **Analysis** (`analyze(text, mode, params, func_params)`, memoized by
   text, `MEMO_LIMIT`): parses the stored text after
   `normalize_body_source` and maps spans back to the stored text
@@ -7960,6 +8285,9 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   name). Rule `search_result_limit` (50, ceiling 500). `system` /
   `server` need an administrator or `systems`; refused in a team-view
   channel.
+- **Copies:** `!status copy`, `!zone def copy` and `!tile def copy` name
+  the copy's formulas that still name the first one and act on it
+  (`_fi_copy_note`, 1689).
 - **Delete warnings:** `!func`, `!status`, `!table`, `!macro`, `!watch`
   remove, `!tile def remove`, `!zone def remove`, `!template remove`,
   `!prefab remove` and the `!system func|status|zone|tile|table|macro|
@@ -8001,6 +8329,16 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   reads every entry first, then stores, partials before what is built on
   them; one that can't be stored is listed and the rest go on. A journal
   replay or rerun leaves the libraries alone (`_ReplayCtx.is_replay`).
+- **`!template rename` / `!prefab rename`** list the stored formulas and
+  command texts of the whole server that still name the old one, left as
+  written (`_fi_renamed_note`, 1664). `formulas=yes` (user call, 1696; an
+  administrator or `systems`, as `!search ... server`) rewrites them
+  (`_fi_server_follow`): every match (an undo step each), every system,
+  parents first (one `!system undo` step), the library entries the caller
+  may edit; a bare word in a macro stays, since units are named after their
+  template. The channel's match journals it as a state; another match the
+  command changed gets its state before the `systems` entry
+  (`mgr._journal_touched`, 1698).
 - **`!func rename <name> <new_name> [templates=yes]`** (#492, 1493) and
   `!system func rename <system> <name> <new_name>`: calls, the name
   handed to map_with / filter_with / sort_by, a recursive call, macro
@@ -8282,6 +8620,9 @@ hasn't named the next.
   over it" — the GM composes it).
 - An "undispellable" status guard (keep such effects outside the token).
 - A built-in objectives table (win conditions are composed).
+- Plain-language commands, or anything else that calls a language model or a
+  paid service while the bot runs (user: language models develop the bot;
+  running it takes a normal computer and nothing else).
 - Live-linked partial templates (materialize instead).
 - An `on_facing_changed` hook; the minimap; struck idea-list items small #7,
   medium #156, large #45 (translation).

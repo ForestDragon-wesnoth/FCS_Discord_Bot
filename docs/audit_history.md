@@ -3414,3 +3414,334 @@ once) found, beside the rule:
 A move made by an ejected rider's on_mount_vehicle_death hook was undone by
 the ejection; it now holds (1644). 180 random boards drew the same riders in
 text and images.
+
+## Pass 67 (a short pass over the data and template bundle and what it touches)
+
+Hand probes of #656 / #673 / #676 with exports, renames, undo, corpses,
+transfers, clamps, schemas, private partials and descriptions, and the kept
+checkers on new seeds (`run_commands.py` 380 boards, 43,000 commands;
+`run_disk.py` 650 scenarios; `run_discord.py` 185): the bundle itself held.
+Found beside it:
+
+  - **Prefabs lost their system** (1662): a prefab stamps only on the system
+    it was saved under, by name, and `!system rename` left that name behind,
+    so every prefab of the system refused to stamp (and a later system of the
+    old name would have taken them). They follow a rename and its undo; a
+    system imported `as=` another name brings its prefabs with it.
+  - **`!prefab show`** said it had brought definitions "to this match": the
+    throwaway one it draws on (1662).
+  - **Watching a pattern** (1663): `target=equipped.*` on a passive and
+    `equipped.*.damage` on a clamp were stored and never matched. Refused,
+    naming what to write.
+  - **Stored units in descriptions** (1663): a transformed unit's `!ent info`
+    printed its whole original form to players.
+  - **Lists from `$()`** (1664): `$(team_members('red'))` was stored as the
+    text `['ana']` since typed JSON is read as data (1638), while a list of
+    numbers was stored as a list.
+  - **`!template rename` / `!prefab rename`** (1664) said nothing of the
+    actions and macros naming the old one, though the formula index's design
+    (§8) lists them among the renames that report.
+  - **A partial's paths** (1664): `!template show <partial> data.x` and its own
+    fields weren't reachable, and `set ... data.x` added a var named `data`
+    in silence.
+  - **`!template take`** named a layer the caller may not read in its refusal.
+  - **A stop in the middle of `!server wipe all`** lost the role capabilities,
+    which outlive a wipe (`run_disk.py 1026 --seed 91`).
+
+## Pass 68 (what a formula field can read, what a refusal says, typed games)
+
+Three matrices, then games typed by hand (a dungeon, a tank platoon, a
+tower defense, a race, a zombie horde, a card game, Pathfinder-like
+rounds) with every reply read; every formula field that takes names
+(~50 places) tried with every name its neighbours read; every `*_format`
+rule filled with each placeholder its description documents; each
+`!system <library>` edit against the match command of the same words; ~250
+command forms and 26 formula functions no scenario types; a coverage run
+of the suite over the code of passes 66-67, its unreached parts driven by
+hand; `run_commands.py` 200 boards.
+
+  - **An action's expressions read less than its body** (1665-1666):
+    `source` was unknown to `target_condition`, `affects` and `cooldown`
+    (a weapon's range had to be written twice), `source_zone` to a zone
+    action's condition, `actor` and `action_path` to the body. One pair of
+    helpers binds them everywhere; messages and say_format fill
+    `{source.<path>}`.
+  - **Effects and looks** (1668): a sprite effect's condition couldn't read
+    `data`, which a look's can; a look's quick test said 1.0 isn't 1, where
+    the formula says it is; corpse_visibility_condition had no `corpse_id`.
+  - **Raw placeholders** (1667): a corpse's team line under a charm printed
+    `<?team_status?>`, a permanent status's `{duration}` `<?duration?>`.
+  - **Options that did nothing** (1669): `target=` / `scope=` on a passive
+    whose hooks have no path. `!zone set z glyph /` stores plain data; the
+    reply says so.
+  - **Refusals** (1669): "Function 'x' is not allowed" for one that doesn't
+    exist, `!tile def wall` answered with the whole usage, "expected integer
+    x and y" without the form, an action one step out of a zone's reach
+    called missing, `entity[X]` "must be followed by .path".
+  - **A new status said "the status_tick_formula rule ticks it"** under
+    rules where nothing did (1669).
+  - **Event log** (1670): four kinds that can be switched on had no format
+    and printed raw data; the rule's help didn't name them.
+  - **Reads** (1671): `!table show` and `!passive hooks` waited for approval
+    though `!table list` prints as much; a pause held `!damage step list`,
+    `!macro step <m> status`, `!status resist` and `!match templates`.
+  - **A wreck's rider moved without a word** when its seat was deleted
+    (1672).
+  - **A status's or zone's action formula that can't run** was stored without
+    the warning a unit's gets (1666).
+
+## Pass 69 (hand play of dotted data, actions, macros; scenarios 1673-1682)
+
+- What ran: the regression in both modes and under the spatial and binding
+  checks; main's build against the branch over every scenario (state equal,
+  replies differing where passes 67-68 meant them to); replies against the
+  board; run_commands, run_discord and run_disk on new seeds, all clean. The
+  bugs came from typing small systems by hand and reading each reply.
+- Found and fixed:
+  - **Dotted names stopped at the first level** (1673): `source.stats.range`,
+    `this_action.cfg.n -= 1`, `args.a.b` were refused, and a reaction's
+    `incoming.damage_taken.hp = 0` was accepted and lost (1676).
+  - **Data handed on whole** (1682): `keys(args)`, `len(source)`,
+    `use_action(..., args=args)` were refused as "got ArgsProxy", `say(args)`
+    printed a Python object. One base class (`DataProxy`) and one wrapper
+    answer for every such name.
+  - **A cell target wasn't a cell** (1675): `target in cells_in_burst(...)`
+    was always false, a list of targets failed in the cell functions,
+    `entity_distance` took no cell.
+  - **Nested writes dropped their siblings** (1674) on a status whose level
+    entry held the dict, a zone's or status's action data, a ground tile.
+  - **A refused `affects` kept what the prepare had spent** (1676).
+  - **A private choice's options** stood in its refusal, the failure hook and
+    the log (1677).
+  - **`!var rename`** (1678) rewrote the paths of a team, zone or map named by
+    an expression, and passed over named selectors and macro `if` lines.
+  - **Stored without a word** (1679-1680): a macro line that can't run, `self`
+    in a hook that runs for no unit.
+  - **`a; b`** (1679): a `;` ending a word was part of the word in a batch, a
+    sweep and a one-line macro.
+  - **Typed action arguments** (1682): JSON stayed text, `nan` became a
+    number no comparison answers.
+  - **Under team turns the history named nobody** (1681).
+  - A stored formula calling another through `source` in a condition failed;
+    a condition and a reaction's condition couldn't read `target.x`;
+    `tile_keys` left out the ground's; refusals of coordinates name the
+    word that isn't a number; unknown roots (`!move`, `!attack`) name the
+    command that does it.
+
+## Pass 70 (games played by hand, and what the suite never uses; scenarios 1683-1691)
+
+- What ran: fifteen small games typed from scratch and read reply by reply
+  (a squad shooter, a heist, a necromancer, football, a shop, an ATB race,
+  chess, an investigation, ships with decks, an auto-battle under
+  `!simulate`, overwatch reactions, a tower defence, mechs with limbs and a
+  pilot, a siege, a card duel); every gamerule, formula function, command
+  form and option no scenario names (90, 26, 20 and about 60 of them; listed
+  by a script over the registries and test_sequences.txt) used once by hand;
+  the regression in both modes and under the spatial and binding checks;
+  replies against the board, forecasts against acts, run_commands,
+  run_discord and run_disk on new seeds; main's build against this one over
+  main's 1,661 scenarios (four commands left another state, each a fix meant;
+  584 undid one command too many since, and was corrected).
+- Found and fixed:
+  - **A refused action was an undo step** (1684): its event-log line counted
+    as a change, so `!undo command 1` took back the refusal (and the turns
+    since), and a one-use access override was spent on it.
+  - **An expired zone's status outlived it** (1685) to the end of the
+    command: the next round's ticks ran on it, and the turn's autosave held
+    it, so `!undo turn 1` said it undid a turn and nothing changed.
+  - **A transform gave a teamless unit the form's team** (1686), and a unit
+    outside the turn order the form's initiative; a revert left both.
+  - **The default ground was missing from `tiles_with_tag` and
+    `tile_template_of`** (1687), which `tile_has_tag` and `tile_get` read.
+  - **say() printed raw ids** (1688) for a limb whose body died and for a unit
+    the same formula removed.
+  - **Refusals that couldn't name the unit** (1683): an action's own messages
+    printed nothing for `{self.<var>}` / `{target.<var>}`, and seven of the
+    engine's refusal formats took ids only. `action_choice_limit` didn't
+    count answers typed up front, which is how every menu pick arrives.
+  - **Mistakes found late or worded badly** (1690): a default var's broken
+    formula, an action calling a missing function; `can_see(self, target)`,
+    an empty id, an argument of the wrong kind; `incoming.cancelled = true`.
+  - **Copies and lists** (1689): a copied status, zone definition or tile
+    template whose formulas act on the first one says so; a status's passive
+    list hid its condition, joiner and group-turn settings; a rename's
+    "left as written" lines showed the text before the rename.
+  - **`!part add|segment ... x=1` refused and left the part** (1691).
+    run_commands had typed `[key=value ...]` as the literal `key=`, so it
+    never tried a name the engine reserves; it draws from `FREE_KEYS` now
+    (9 findings on the old code, none on the new).
+  - Smaller: `!undo round 1` asked to confirm an undo that then changed
+    nothing; "No one is left to take a turn." came before what emptied the
+    order; `!turn why` printed 24.999999999999986; `!find var:hp>5` matched
+    nothing; `!map list` didn't say a map waits in a wreck; `!simulate`
+    tallied an empty text as nothing; `!status max_level` / `max_duration` /
+    `blocked_by`, the names `!status info` shows, weren't commands.
+- Read and left: the settings of the 90 rules did what their descriptions
+  say; a kept var spent while transformed comes back on a revert
+  (documented; asked).
+
+## After pass 70: six questions answered (scenarios 1692-1698)
+
+- Built (user: "Build all six"): what a hook says under its own fired line
+  (1697), `formulas=yes` on template and prefab renames (1696),
+  `!ent hp <part> 0` destroying the part (1693), riders turning with their
+  mount (1694), a line for each unit put down (1695), kept vars used up
+  while transformed staying gone (1692).
+- The order change was checked against the build before it over all 1,691
+  scenarios: each reply's lines compared as a multiset (none lost) and the
+  182 replies in another order read in samples. Taking a hook's lines out of
+  the command's sink alone made it worse at first: death and packet lines
+  stayed in the sink, so a chain of barrels printed its deaths before its
+  hits. They went into the returned log as well.
+- Found on the way: `!search ... replace= server confirm` with a system in
+  its scope left another match's rewritten formulas out of that match's
+  journal (its replay diverged at the `systems` entry, 1698); every entry of a
+  replay or rerun shared one "said once per command" set, so a unit removed
+  by an earlier entry still counted as removed by this command (1688's
+  replay); a var kept through a transform wasn't recorded in a partial's
+  marker, so a template saved afterwards lost it.
+- Known: a rider that turned to attack keeps that offset from its mount
+  until it is turned again, as a turret does.
+
+## Pass 71 (typed text, keyword arguments, and one odd value through every route; scenarios 1699-1705)
+
+- Ran: every scenario again with its formula arguments by keyword (each
+  documented name, then every parameter), with each plain argument written
+  as `$('...')`, with the native condition shortcuts off, and with typed
+  cells in three spellings (4,472 cells); about 32,000 random formula
+  programs and the pure functions against Python; every read command and
+  read-only function after a quarter of the scenarios (160,000 reads); 70
+  examples of the help texts typed; games played by hand (monster taming, a
+  village with hidden roles, a space station of nested maps); a table of
+  odd values written to a unit, a status, a zone and a tile through every
+  route that stores them; the two-worlds view detector over display names
+  (4,142 command pairs); run_commands, run_disk and run_discord on new
+  seeds; the replay differential; the regression in its three modes.
+- Found and fixed:
+  - **Apostrophes and quotes in typed text** (1699): `!say don't wake it`
+    was refused for an unclosed quote, a macro body and a sentence lost
+    their quotes, `!passive add ogre roar on_turn_start say('GRR')` stored
+    `say(GRR)`. `!func def coin "chance(50)"` was refused for a missing
+    parameter list, `!status def list` defined a status named `list`.
+  - **A cell given by keyword lost its map** (1703):
+    `zone_add_cell(name='spill', x=[2, 2, 'deck'])` put the cell on the
+    zone's own map, and `occupies(eid=, x=[..., 'deck'])` answered True for
+    a unit on another one.
+  - **Routes that skipped the checks of `!ent set_var`** (1704): `!ent add
+    key=`, default vars, template edits, spawn overrides, corpse writes and
+    a transform's size number took a two-character glyph, a text in a
+    schema's number and the derived size vars.
+  - **Tile placement** (1702): `cfg.heat=9` stored a key of that name beside
+    the template's `cfg`, a placement took reserved keys and unknown
+    facings, and a refused `!tile place_random` had drawn its dice.
+  - **Values the engine ignores without a word** (1705): `expires_in` as a
+    text, an `expires_into` nothing answers to, an unknown tile hook, a
+    broken condition written by a formula, a zone's own fields written as
+    data; a footprint side of 0.
+  - **`$()` in the group forms** (1700): `!ent group add band $('ogre')`
+    looked for a unit of that text; `metric=`, `N=`, `n=`, `name=` were
+    refused on commands with several forms.
+  - **Refusals that point on** (1701): a missing unit offers the one shown
+    under the typed name or in other capitals, in every command (59 handlers
+    refused by themselves and skipped the offer) and inside `near:`; about
+    70 pointers for words people try first (`!attack`, `!wall`, `!zone
+    wall`, `!ent team`); a channel without a match names the ids.
+- Saved for later: whether `!eval` takes a formula with spaces typed without
+  quotes.
+
+## Pass 72 (what people type first; scenarios 1706-1713)
+
+- Ran: games played by hand (a museum heist with vision cones, a farm with
+  crops that grow through `expires_into`, a football match in team turns, a
+  race under ATB, a segmented boss, a battle of 19 units under side_auto_end,
+  a market, a convoy with riders and a carried map), every reply read; 243
+  function names, 75 formulas, 60 gamerule names, 80 command lines and the
+  creating words of every command typed as a newcomer would, the answers
+  read; the suite's replies compared with the build before (every changed
+  line read); run_commands, run_disk and run_discord on new seeds; the replay
+  differential; the regression in its three modes; the new notes from a
+  player's fogged view.
+- Found and fixed:
+  - **`item_consume` deleted a stack held as a plain number** (1710):
+    `inv.seeds = 5` was gone after sowing one, since the helper looked for an
+    `amount` inside it.
+  - **Predicates typed with spaces, commas or `and`** (1711): `team=red,
+    hp>5` looked for the team `red,` and `"team=red hp>5"` for the team `red
+    hp>5`, both answering "No entities match"; `hp > 5` was refused.
+  - **A macro body in quotes over several lines** (1706) was cut into broken
+    lines; `!say a 6" nail` waited for a closing quote in the GUI, the CLI
+    and on Discord.
+  - **`\n` in a sentence** (1707) was posted as two characters by `!say`,
+    `!log add`, `!remind` and the reasons.
+  - **Answers that led nowhere** (1708, 1709, 1712, 1713): an unknown
+    function was answered by spelling alone (`apply_status` -> `apply_mods`,
+    `map_tags`), `fog` by one of its eight rules, `dice` by the list of all
+    400; a missing var didn't say on which unit, which a loop over the board
+    left open; `choose` and `fail` had no help entry; `1d20+5 vs 15` was
+    advised to add a `+`.
+- Saved for the user: `!eval` and other formula slots typed without quotes,
+  sentences over several Discord lines, `!tile def glyph`, the draw layer of
+  a map's default ground, one word for creating, ids sorted as numbers.
+
+## Pass 73 (what the texts promise, what the suite never enters, the window and the prompt; scenarios 1720-1740)
+
+- Ran: gui.py's window under Xvfb and cli.py in a pty, every scenario typed
+  into the first; three known games ported from memory; every gamerule's
+  description read as a promise and played; every
+  command, rule and function name inside the help texts checked against the
+  code; the suite's line coverage taken with `sys.monitoring` (Python 3.13)
+  and the uncovered branches of formula.py, vtt_commands.py, logic.py,
+  action.py, reactions.py, damage.py and prefab.py read, most of them played by
+  hand; every scenario command again with its options moved in front of the
+  first needed word; every formula function on a match with two maps; the
+  suite under Python 3.13; run_commands, run_disk and run_discord on new
+  seeds; the replay differential; the regression in its three modes.
+- Found and fixed:
+  - **A rider's own action ran as its vehicle's** (1731) when both stood at the
+    same path (`actions.dodge`): the runner kept the vehicle's actions by path.
+    Reactions were mixed up the same way, and the menu printed one path twice.
+  - **Options before the words a command needs** (1722): `!gclamp add max=100
+    mana` made a clamp on a var called `max=100`, `!table def x=1 a` a table
+    named `x=1`; most others were refused as "Unexpected".
+  - **`private_vars ["a.b"]`** (1723) was stored as typed and hid nothing; the
+    description printed a held passive's formula to players; a corpse showed
+    players the tags its private containers grant.
+  - **create_zone, zone_add_cell and zone_fill** (1725) asked for `map=` on a
+    match with several maps and refused it, in a tile's own hook too.
+  - **A formula typed as `1` or `true`** (1730) was stored as a number or a
+    yes / no: `actions.wait.body 1` was no action. `reacts_to true` was never
+    offered. `status_immune.burn true` and a `passives` entry at the top of a
+    unit's vars did nothing and said nothing.
+  - **`!status transfer`** (1728) said "did not stick" without a reason, and
+    "Transferred" when the destination held the status already and refused
+    this one.
+  - **`!simulate ... tally=`** (1729) refused the whole simulation when one run
+    killed the unit it reads; a chance of one in 46656 printed as 0.00%.
+  - **Boarding the seat a unit sits in** (1724) ran on_mounted again.
+  - **Forms people type** (1720, 1721, 1724, 1727, 1732-1734): `!func def
+    dbl(x) x * 2`, `where:` without quotes, `mana = 5`, `!again a=b b=a`,
+    `!history diff <save>` against the board as it stands, `use_action(self,
+    'axe.actions.hit')`, `!alias def` without quotes, `!map raycast` between
+    units, `!schedule add round 1`, `!help rule fog los`.
+  - **A dead unit's id** (1726) was answered "not found"; the refusal says
+    where the corpse lies when the view sees it.
+  - **`get(incoming, 'hit', False)`** (1735) failed in every reaction condition
+    that used it, so the reaction was never offered; `args['n']` failed too,
+    and `say('{self} hits {target}')` refused a name the action binds.
+  - **`match.cards[card].cost`** (1736) was refused, in an action with a hint
+    that `args` is known in an action's own programs only.
+  - **Spell slots kept as `slots.lvl1 = 2`** (1737) made the caster a mount.
+  - **A mistyped team** (1739) in `!match bind pov=` showed an empty board;
+    a bind without `pov=` kept the old view without naming it.
+  - **The CLI and the GUI**: `1` typed for a choice between 2 and 1 took the 2;
+    Tab in the middle of a quoted formula closed the quote (CLI), and put a
+    space after `floor(`. The window drew every scenario without an error.
+  - "Entity id argument must be a string, got int" names the function and what
+    to use for a cell (1738); a bare `!undo` says when it takes a turn back
+    (1740).
+  - Some thirty rule descriptions and function docstrings that no longer
+    matched the code.
+- Saved for the user: whether a group extra turn's lone unit takes a plain
+  extra turn; where "behind" lies when an even body shares a row with the
+  target (cell_behind against side_hit); `!turn next` as an undo step of its
+  own; writing at an index; default vars reaching units in play.

@@ -97,7 +97,7 @@ def prefab_read_names(ws: Any) -> List[str]:
     if rep is not None and "names" in rep:
         names = list(rep["names"])
     else:
-        names = sorted(getattr(ws, "prefabs", None) or {})
+        names = by_name(getattr(ws, "prefabs", None) or {})
     reads = PREFAB_READS.get()
     if reads is not None:
         if "names" not in reads:
@@ -622,6 +622,10 @@ def merged_effect_bundle(*bundles: Any) -> List[Tuple[str, Any]]:
 # `!ent transform`, `replace` for `!ent replace`).
 TRANSFORM_FORM_KEY = "__transform_form"
 TRANSFORM_MODE_KEY = "__transform_mode"
+# The transform-proof var paths (transform_keep_vars) the unit held when it
+# was transformed, recorded in the stash: one it no longer holds at the
+# revert was used up meanwhile and stays gone.
+TRANSFORM_KEPT_KEY = "__transform_kept"
 # A status's `on_transform`: keep = survives every transform, drop = gone
 # after every transform.
 TRANSFORM_STATUS_FLAGS = ("keep", "drop")
@@ -2389,7 +2393,8 @@ def parse_move_words(text: str) -> List[Tuple[str, int]]:
         try:
             n = int(t)
         except ValueError:
-            raise VTTError(f"Unexpected token '{t}'.")
+            raise VTTError(f"`{t}` is neither a direction nor a step count "
+                           f"(`2 right, up`).")
         if n < 1:
             # The walk ran max(1, n) steps: `0 right` moved one.
             raise VTTError(f"A step count must be at least 1, got {n}.")
@@ -2397,7 +2402,10 @@ def parse_move_words(text: str) -> List[Tuple[str, int]]:
         if nxt != ",":
             # A count before a direction (`2 right`) wins.
             if normalize_direction(nxt) is None:
-                raise VTTError(f"'{nxt}' is not a direction.")
+                raise VTTError(
+                    f"'{nxt}' is not a direction."
+                    + (f" To go to a cell: `!ent tp <id> {t} {nxt}`."
+                       if nxt.isdigit() and len(tokens) == 2 else ""))
             moves.append((nxt, n))
             open_last = False
             i += 2
@@ -2480,6 +2488,11 @@ EVENT_LOG_DEFAULT_FORMATS: Dict[str, str] = {
     "action_failed":  "✖️ {actor_name} (`{actor}`) failed `{action}`: {message}",
     "custom":         "{message}",
     "say":            "💬 {message}",
+    # Recorded only when event_log_events lists them.
+    "part_destroyed": "🦴 {name} (`{entity}`), part of `{part_of}`, was destroyed.",
+    "segment_severed": "✂️ Segment `{entity}` of `{part_of}` was severed ({mode}).",
+    "watcher_fired":  "👁️ Watcher `{name}` fired{?unit?} on `{unit}`{/?}.",
+    "winner_declared": "🏆 {winner} won{?reason?}: {reason}{/?}.",
 }
 
 # ---- Rule registry & model ---------------------------------------------------
@@ -2656,7 +2669,7 @@ class SchemaSet:
 
     def __init__(self, lib: Dict[str, Dict[str, Any]]) -> None:
         self.items: List[Tuple[str, Any, Dict[str, Any], List[str]]] = []
-        for path in sorted(lib):
+        for path in by_name(lib):
             spec = lib[path]
             if not isinstance(spec, dict):
                 continue
@@ -3150,9 +3163,10 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "schema": {"type": "enum", "choices": ["tracked", "existing", "refuse"]},
         "desc": (
             "Each unit remembers the var names it uses for the unit-var rules "
-            "(hp_var, max_hp_var, turnorder_var, team_var, part_name_var, "
-            "footprint_width_var / _height_var, atb_charge_var, disguise_var, "
-            "fog_vision_radius_var, overlay_var). When a rule names a different "
+            "(hp_var, max_hp_var, turnorder_var, team_var, tags_var, "
+            "footprint_width_var / _height_var, atb_charge_var, the size "
+            "vars, disguise_var, fog_vision_radius_var and the other rules "
+            "whose name ends in _var and names a var the engine reads). When a rule names a different "
             "var than a unit remembers (`!system set default hp_var health`, a "
             "template saved under another system, an old snapshot restored), "
             "the unit's var moves to the new name, silently (no var hooks), "
@@ -3207,7 +3221,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "whatever its form), `@atb_charge, xp, quest.flags, "
             "inventory` (a shapeshifter keeps its pack), `gold, "
             "reputation`. The unit's value at each path replaces the new "
-            "form's; a path the unit lacks keeps the new form's. A unit "
+            "form's; a path the unit lacks keeps the new form's. On a "
+            "revert, a path the unit held when it was transformed and holds "
+            "no longer stays gone (a potion drunk as a wolf). A unit "
             "adds its own paths in its `__transform_keep_vars` list (or "
             "comma text), which survives too."
         ),
@@ -3237,7 +3253,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "the configured name — for team_var='faction', use "
             "entity[X].faction in formulas. Unlike hp_var the team value is "
             "optional: entities don't have to belong to a team, and removing "
-            "the var (e.g. !ent del_var hero team) puts the entity back to "
+            "the var (e.g. !ent unset_var hero team) puts the entity back to "
             "'no team' rather than erroring."
         ),
     },
@@ -4131,7 +4147,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "How to resolve ties when two entities have the same "
             "turnorder_var (or two teams have the same group score). "
             "'name' (default): alphabetical by display name, then id. "
-            "'id': by entity id only. 'insertion_order': order entities "
+            "'id': by entity id only. Numbers in a name or an id count as "
+            "numbers: goblin, goblin2, goblin10. 'insertion_order': order entities "
             "were added to the match (oldest first). 'random_stable': "
             "seeded by (the match's RNG seed, round_number) so the order is stable "
             "within a round but reshuffles between rounds — useful for "
@@ -4250,7 +4267,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "schema": {"type": "str"},
         "desc": (
             "Under turn_mode team: the refusal of an action typed for a "
-            "unit marked done for the side's turn ({actor}, {action})."
+            "unit marked done for the side's turn ({actor}, {action}, "
+            "and the unit's own: {name}, {x}, {y}, {team}, its vars)."
         ),
     },
     "side_start_message_format": {
@@ -4341,8 +4359,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "ending; 'round_start' / 'round_end' fire once per status "
             "across every entity in turn order. Empty / unset status "
             "dicts on an entity simply contribute no ticks. Tile-hook "
-            "ordering applies: round-end ticks fire AFTER the "
-            "on_round_end hook, round-start ticks BEFORE on_round_start."
+            "ordering applies: a round's ticks fire after its hooks, "
+            "on_round_end at its end and on_round_start at its start."
         ),
     },
     "status_tick_formula": {
@@ -4356,8 +4374,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "counts down; a permanent one doesn't). A definition's own "
             "tick replaces it. Empty (default) is a no-op "
             "even if status_tick_when is set. Context bindings: "
-            "entity[self] = the bearing entity, this = "
-            "current_entity_id(), status_name = the status being "
+            "entity[self] = the bearing entity, this = the unit whose "
+            "turn it is, status_name = the status being "
             "ticked (as a string). Use the status_* formula functions "
             "to read/write the status's data. A status_remove call "
             "during the tick safely removes the current status without "
@@ -4523,7 +4541,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "are built a field at a time); a unit arriving in a match (a "
             "spawn, summon, give, `!ent copy` / `transfer`) whose actions, "
             "passives or held records call `!func`s the match lacks "
-            "(#371). Off: none of them."
+            "(#371), or an action or stored formula calling one written on "
+            "a unit in play. Off: none of them."
         ),
     },
     "status_default_suppressed_countdown": {
@@ -4683,6 +4702,22 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "the tank turns (its own actions then turn it alone, "
             "action_faces_target), true for a part on its own cell, which "
             "otherwise keeps its own facing."
+        ),
+    },
+    "riders_turn_with_mount": {
+        "default": True,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Whether a rider turns when its mount does (a walk, !ent face, a "
+            "formula, an action facing its target): on (default), a rider "
+            "faces the way its mount faces when it boards and then turns by "
+            "the same amount, so a knight looks where the horse goes and a "
+            "gunner facing left of the tank still does after the tank "
+            "turns. Turning the rider itself (`!ent face <rider>`, its own "
+            "attack) leaves the mount as it is. Off, riders keep the facing "
+            "they have. Per rider the first of these applies: the rider's "
+            "`__turns_with_mount` var, its seat's `turns_with_mount` key "
+            "(both true / false), this rule."
         ),
     },
     # Diagonal direction support
@@ -4878,7 +4913,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "each rider's death effect runs (mount_death_effect) and "
             "on_mount_vehicle_death fires. A vehicle removed without dying "
             "(a despawn, a transfer) ejects its riders with no effects. "
-            "What a kept rider may do on the wreck: mount_on_wreck."
+            "What a kept rider may do on the wreck: mount_on_wreck. The line "
+            "saying where a rider lands: put_down_message_format."
         ),
     },
     # A rider kept on its dead vehicle (mount_on_vehicle_death keep): still
@@ -5313,9 +5349,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Max depth of nested `!macro run` / `!run` calls (a macro line or "
             "script line that runs another macro or script, counted as one "
             "stack). Guards against self/mutually-recursive macros and scripts "
-            "exhausting the Python stack — the step limit can't, since each "
-            "`!macro run` starts with a fresh step budget. The run aborts with "
-            "an error when exceeded."
+            "exhausting the Python stack — the step limit can't, since "
+            "a nested run costs one step of macro_step_limit's 10,000. The run "
+            "aborts with an error when exceeded."
         ),
     },
     "side_hit_hitbox_mode": {
@@ -5599,10 +5635,18 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
                     "*.watchers, *.modifiers, *.action_tags, "
                     "*.exclude_inherited_action_tags, *.inner_tags, "
                     "*.exclude_inherited_tags, *.glyph, *.glyphs, *.color, "
-                    "*.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, "
-                    "*.legend, *.allowed_slots, *.sprite_label, "
-                    "*.sprite_fallback, *.sprite_label_color, "
-                    "*.sprite_label_background_color"),
+                    "*.ascii_color, *.looks, *.sprite, *.sprites, "
+                    "*.sprite_variants, *.sprite_effects, *.sprite_mirror, "
+                    "*.sprite_mode, *.sprite_layer, *.corpse_sprite, "
+                    "*.corpse_sprites, *.legend, *.allowed_slots, "
+                    "*.sprite_label, *.sprite_fallback, "
+                    "*.sprite_label_color, *.sprite_label_background_color, "
+                    "*.sprite_label_per_line_size, "
+                    "*.sprite_label_split_after, "
+                    "*.sprite_label_split_min_length, "
+                    "*.sprite_label_split_scales_with_width, "
+                    "*.passives, *.grants, *.grants_unit_tags, "
+                    "mount_action_actor"),
         "schema": {"type": "str"},
         "desc": (
             "A blacklist for the description's data section, comma-"
@@ -5611,7 +5655,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "`@engine` hides every var a var-name rule names (hp, max_hp, "
             "initiative, team, tags, the footprint, the size vars, ...: "
             "the vitals, size and tag sections show those). `__` keys never "
-            "show."
+            "show. The default hides how a unit is drawn and the records the "
+            "engine reads (watchers, modifiers, held passives, grants, ...)."
         ),
     },
     # #526: what players read about an object (a zone) and the ground (a
@@ -5882,9 +5927,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "What a reader who can't see a private container (or a private "
             "var path) reads of what its contents give the unit. `show`: "
-            "the actions, modifiers and granted tags still show, without "
-            "the path they come from (`private_var_text` in its place) or "
-            "an action's body. `hide`: they are left out too, as if the "
+            "the modifiers and granted tags still show, without the path "
+            "they come from (`private_var_text` in its place), and an "
+            "action is listed as private_action_name_text. `hide`: they are left out too, as if the "
             "container weren't there: the description, `!action list` / "
             "`info`, `!find action:` / `tag:`, the tag placeholders and "
             "`!mod show` (whose result folds without them). Formulas in "
@@ -6052,7 +6097,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "(default): every one, as a GM reads them while building. "
             "`with_result`: only a formula that returned a value (its "
             "`→ value` line). `none`: no fired lines; a table plays with "
-            "say() lines alone. A formula's error or crash (`⚠️ ... "
+            "say() lines alone. What a hook says, deals or kills prints "
+            "right under its fired line. A formula's error or crash (`⚠️ ... "
             "FAILED`, `CRASHED`) shows under every value; under `none` it is a "
             "private line, shown only to a host reading a channel without "
             "a team view (else held for that host's next command there, as "
@@ -6268,7 +6314,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "without losing the hp check. `replace`: the per-entity "
             "condition WHOLLY replaces the rule — for entities the "
             "engine should track by entirely different state (a robot "
-            "that dies on `core_damaged == true` regardless of hp)."
+            "that dies on `entity[self].core_damaged == true` regardless of hp)."
         ),
     },
     "alive_condition": {
@@ -6769,11 +6815,11 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "Formula expression deciding whether a CORPSE row (Dead: "
             "section of !list/!state) is visible to a team POV. Truthy = "
-            "visible. Bindings: pov_team = viewing team, corpse_team = "
+            "visible. Bindings: pov_team = viewing team, corpse_id (for "
+            "corpse_var, corpse_status_has, ...), corpse_team = "
             "the dead entity's team at death (\"\" if none), tile_x / "
             "tile_y = the corpse tile. (A corpse is a snapshot, not a "
-            "live entity — entity[X]/self are NOT available; key off "
-            "corpse_team / coords.) Empty (default) = all corpses "
+            "live entity — entity[X]/self are NOT available.) Empty (default) = all corpses "
             "visible. Omniscient / full reveals bypass it. Malformed = "
             "visible. Example: \"corpse_team == pov_team\"."
         ),
@@ -6882,8 +6928,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "schema": {"type": "str"},
         "desc": (
             "Map var holding each map's hidden render layers, a list of zones / tiles / entities / fog (`!map layer`). A map without the var "
-            "uses nothing hidden, so a system edit reaches every map that "
-            "hasn't set its own value. Set per map with `!map var set "
+            "hides none. Set per map with `!map var set "
             "<path> <value> map=<name>` (or the command that writes it). "
             "Changing this rule renames the var on every map."
         ),
@@ -7058,8 +7103,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "Entity var name holding each unit's vision radius for fog. A "
             "team sees every cell within this many cells (per "
-            "fog_range_mode) of any alive member. Missing / non-integer "
-            "var = radius 0 (sees only its own cell) — set a sensible "
+            "fog_range_mode) of any alive member; a fraction is rounded "
+            "down. Missing, or no number = radius 0 (sees only its own "
+            "cell) — set a sensible "
             "default with `!defvar add fog_vision_radius <n>`."
         ),
     },
@@ -7499,18 +7545,32 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "default": 25,
         "schema": {"type": "int"},
         "desc": (
-            "Z-layer (draw order) for zone sprites/tints in the graphics "
-            "surface. Higher = on top. Background is the floor (always below). "
-            "Defaults: zone 25 < tile 50 < corpse 75 < entity 100 < rider 110."
+            "Z-layer (draw order) for zones in text maps and images. Higher "
+            "= on top. A zone's own layer (`!zone layer`), else its "
+            "definition's, wins. In images the background is the floor "
+            "(always below). Defaults: ground 10 < zone 25 < tile 50 < corpse 75 < entity 100 < rider 110."
+        ),
+    },
+    "sprite_layer_ground": {
+        "default": 10,
+        "schema": {"type": "int"},
+        "desc": (
+            "Draw order of a map's default ground (!map ground <template>) "
+            "in text maps and images. Higher = on top. The default 10 is "
+            "under zones (sprite_layer_zone 25), so a trap or a door on the "
+            "ground shows. The template's own `sprite_layer` data wins, and "
+            "a cell with a look of its own (glyph, color, sprite) draws at "
+            "sprite_layer_tile."
         ),
     },
     "sprite_layer_tile": {
         "default": 50,
         "schema": {"type": "int"},
         "desc": (
-            "Z-layer (draw order) for special-tile sprites in the graphics "
-            "surface. Higher = on top. Per-tile override: the tile's "
-            "`sprite_layer` data field."
+            "Z-layer (draw order) for special tiles in text maps and "
+            "images. Higher = on top. Per-tile override: the tile's "
+            "`sprite_layer` data field. A map's default ground draws at "
+            "sprite_layer_ground."
         ),
     },
     "sprite_layer_corpse": {
@@ -7922,7 +7982,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "acting unit, its body root, or the vehicle / rider of a mount "
             "action). Placeholders: {actor}, {action}, {status}, {unit} "
             "(the unit bearing the status), {matched} (`ranged` actions / "
-            "`aimed_shot`), {tags} (the action's tags), {field}. Empty = the "
+            "`aimed_shot`), {tags} (the action's tags), {field}. The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the "
             "default text."
         ),
     },
@@ -7936,7 +7998,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "target or its body root), and the note naming a unit dropped "
             "from an entity_list target. Placeholders: {target}, {actor}, "
             "{action}, {status}, {unit} (the unit bearing the status), "
-            "{matched}, {tags}, {field}. Empty = the default text."
+            "{matched}, {tags}, {field}. The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "action_target_source_message_format": {
@@ -7952,7 +8016,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "unit bearing the status), {source} (the unit that applied it, "
             "named as the channel's view sees it), {rule} (`makes it target "
             "<source>` / `keeps it from targeting <source>`), {kind} (must / "
-            "cannot), {field}, {tags}. Empty = the default text."
+            "cannot), {field}, {tags}. The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "action_target_tags_message_format": {
@@ -7965,7 +8031,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "the note naming a unit dropped from a list target. "
             "Placeholders: {target}, {actor}, {action}, {field}, {filter}, "
             "{target_tags}, {fails} (`don't match `animal`` / `match "
-            "`undead``). Empty = the default text."
+            "`undead``). The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "destroyed_parts_act": {
@@ -7992,7 +8060,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "The refusal of an action of a destroyed body part "
             "(destroyed_parts_act). Placeholders: {actor}, {part} (the "
             "destroyed part: the actor, or the part holding the seat's "
-            "action), {action}. Empty = the default text."
+            "action), {action}. The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "actions_need_own_turn": {
@@ -8017,7 +8087,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "The refusal of an own-turn action used off its actor's turn "
             "(#308, actions_need_own_turn). Placeholders: {actor}, "
-            "{action}. Empty = the default text."
+            "{action}. The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "action_actor_tags_message_format": {
@@ -8029,7 +8101,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "actor_requires_tags or actor_refuses_tags filter (#356; a "
             "reaction failing it isn't offered). Placeholders: {actor}, "
             "{action}, {field}, {filter}, {actor_tags}, {fails} (`don't "
-            "match `flyer`` / `match `undead``). Empty = the default text."
+            "match `flyer`` / `match `undead``). The acting unit's "
+            "({name}, {x}, {y}, {team}, its vars) work too. "
+            "Empty = the default text."
         ),
     },
     "action_cooldown_start_formula": {
@@ -8171,8 +8245,10 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "an expression judged before its prepare and body, self = the "
             "acting unit, `source` its container, `target` / `args` as "
             "typed) reads false. An action's own `condition_message` "
-            "replaces it. Placeholders: {actor}, {action}, {target}, and "
-            "the acting unit's ({name}, {x}, {y}, {team}, its vars). "
+            "replaces it. Placeholders: {actor}, {action}, {target}, the "
+            "acting unit's ({name}, {x}, {y}, {team}, its vars), and in "
+            "an action's own message also its say_format's {self.<var>}, "
+            "{target.<var>} and {source.<path>}. "
             "`!action list` marks an action whose condition is unmet now. "
             "A reaction's `condition` decides when it is offered instead. "
             "Empty = the default text."
@@ -8633,7 +8709,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "containers named in action_container_paths. `blacklist` "
             "searches everything EXCEPT those containers. Useful when "
             "an entity has a `notes` or `__meta` container the GM "
-            "wants the engine to ignore."
+            "wants the engine to ignore. The unit's own `actions`, and "
+            "those of its statuses, seat and zones, are found in every "
+            "mode."
         ),
     },
     "action_container_paths": {
@@ -8850,8 +8928,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "Undoing this many or more rounds requires `confirm`. Default 1 "
             "(any round-undo prompts, since a round is a lot of state). -1 "
-            "disables. The same `confirm` token applies to `!history undo "
-            "to round X` regardless of distance — that command is "
+            "disables. The same `confirm` token applies to `!undo to "
+            "round X` regardless of distance — that command is "
             "conceptually a 'big jump' and always prompts."
         ),
     },
@@ -8929,8 +9007,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "default": [],
         "schema": {"type": "list"},
         "desc": (
-            "List of passive specs (each {id, when, formula, target?, "
-            "scope?}) copied onto every entity at creation (add / summon "
+            "List of passive specs (each {id, when, formula} plus what a "
+            "passive may hold: target, scope, priority, condition, "
+            "extra_turns, ...) copied onto every entity at creation (add / summon "
             "/ revive — all route through Entity.spawn), applied before "
             "on_entity_spawned fires. A default whose id the entity "
             "already has is skipped (so revive is idempotent for kept "
@@ -8997,8 +9076,10 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Comma-separated list of which AUTO event types the engine "
             "records (subject to event_log_enabled). Default is all of "
             "them: " + ", ".join(EVENT_LOG_AUTO_TYPES) + ". Trim it to cut "
-            "noise — e.g. drop `move` and `damage`/`heal` for a "
-            "lifecycle-only log. The `custom` type (from the log() "
+            "noise — e.g. drop `move` and `damage`/`healing` for a "
+            "lifecycle-only log. Four more kinds are recorded only when "
+            "listed: part_destroyed, segment_severed, watcher_fired, "
+            "winner_declared. The `custom` type (from the log() "
             "primitive) is always allowed when logging is enabled and is "
             "not gated by this list."
         ),
@@ -9009,8 +9090,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "Cap on the number of event-log entries kept. When the log "
             "exceeds this, the oldest entries are dropped. Default 200. "
-            "-1 = unlimited (memory grows with the match); 0 = keep "
-            "nothing (logging effectively off even if enabled)."
+            "-1 = unlimited (memory grows with the match); 0 = nothing "
+            "new is recorded. A lowered cap drops the older entries when "
+            "the next one is recorded."
         ),
     },
     "event_log_format": {
@@ -9032,7 +9114,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "default": {},
         "schema": {"type": "dict"},
         "desc": (
-            "Per-match OVERRIDES for the command access gate, keyed by "
+            "This system's changes to who may run a command, keyed by "
             "command name or 'name sub' (e.g. \"find\" or \"ent dump\"). "
             "The value is one of: \"all\" (anyone may run it), \"host\" "
             "(hosts run directly, a non-host's invocation is held for "
@@ -9044,9 +9126,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "hidden information in a fog-of-war / invisibility match "
             "(e.g. {\"ent dump\": \"host\", \"find\": \"host\"}) or to "
             "loosen a normally-gated command. A 'name sub' key beats a "
-            "bare 'name' key. Edit via `!system set` is awkward for a "
-            "dict; set it through the system's settings or a future "
-            "dedicated command."
+            "bare 'name' key. Edit with `!system access <system> set "
+            "<command> <level>`; one match's own overrides are `!host access`, "
+            "which win over these."
         ),
     },
     "round_start_message_format": {
@@ -9271,14 +9353,16 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "group_turn_message_format": {
-        "default": "⏩ An extra turn for {units}, together: any of them "
-                   "acts, in any order.",
+        "default": "⏩ An extra turn for {units}{?several?}, together: any "
+                   "of them acts, in any order{/?}.",
         "schema": {"type": "str"},
         "desc": (
             "The line naming a group extra turn as it starts (#653). "
             "Placeholders: {units} (the units' names, as the channel's "
             "view sees each; a unit it can't see is left out), {count}, "
-            "{team}, {round}. Empty = no line; a view seeing none of the "
+            "{several} (empty when the view sees one unit, so "
+            "`{?several?}...{/?}` words it for more), {team}, {round}. "
+            "Empty = no line; a view seeing none of the "
             "units gets turn_start_hidden_message_format."
         ),
     },
@@ -9351,7 +9435,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "The line printed for EVERY death, whatever caused it (a command, "
             "a formula, a passive, a status tick, a turn-start effect), and "
-            "for a destroyed body part. Placeholders: {name}, {id}, {x}, {y} "
+            "for a destroyed body part, before what the death sets off (its "
+            "on_death passives, ...). Placeholders: {name}, {id}, {x}, {y} "
             "(where it died), {team}, {part_of} (the parent of a part, else "
             "empty), {round}, {match}, and any of the unit's vars by name or "
             "dotted path ({max_hp}, {stats.str}; missing = empty), and "
@@ -9407,7 +9492,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "The line when a unit loses a status (status_change_lines): "
             "status_gained_message_format's placeholders (as the status "
             "stood before it went) plus {removed_by} (expired, dispel, "
-            "transfer, removes, zone, damage, source, removed). Empty = no "
+            "transfer, removes, zone, tile, grant, damage, source, team, "
+            "removed). Empty = no "
             "line."
         ),
     },
@@ -9441,6 +9527,25 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "The line printed for every revive (`!ent revive`, revive(), an "
             "action), with the death_message_format placeholders. Hidden "
             "from a channel whose view can't see the unit. Empty = no line."
+        ),
+    },
+    "put_down_message_format": {
+        "default": ("⤵️ **{name}** (`{id}`) is put down at ({x},{y})"
+                    "{?from_map?} on map `{map}`{/?}."),
+        "schema": {"type": "str"},
+        "desc": (
+            "The line printed for each unit put down on the ground because "
+            "what carried it died or left: a rider of a vehicle "
+            "(mount_on_vehicle_death eject, a despawn, a transfer, a "
+            "transform that loses its seat) and a unit on a map its carrier "
+            "takes away with it. The death_message_format placeholders of "
+            "the unit where it stands afterwards, plus {vehicle} (the "
+            "carrier's name, as the reader sees it), {slot} (the seat it "
+            "had, empty for a unit off a carried map), {map} (the map it "
+            "stands on) and {from_map} (the carried map it left, empty for "
+            "a rider). A unit its landing killed has its death line alone. "
+            "Hidden from a channel whose view can't see the unit. Empty = "
+            "no line."
         ),
     },
     "skip_all_round_limit": {
@@ -10222,24 +10327,101 @@ def _coerce_vars_rule(key: str, raw_value: str) -> Dict[str, Any]:
     return _own_value(raw)
 
 
+# Words of a typed rule name -> the word the rules' names use.
+_RULE_WORDS = {"unit": "entity", "entities": "entity", "health": "hp",
+               "hitpoint": "hp", "colour": "color", "grey": "gray",
+               "variable": "var", "picture": "image", "facing": "facing",
+               "max": "max", "diag": "diagonal", "init": "initiative"}
+
+
+def near_rules(name: str, most: int = 8) -> List[str]:
+    """Gamerules close to the unknown name `name`: the ones holding its
+    words (`fog` -> every fog rule, `dice_line` -> `action_dice_line`),
+    those starting with them first and the shorter names before the longer,
+    then by spelling. `fog` named one rule and `dice` printed all of them."""
+    import difflib as _difflib
+
+    def words(n: str) -> List[str]:
+        out = []
+        for w in str(n).lower().replace("-", "_").split("_"):
+            if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+                w = _RULE_WORDS.get(w, w[:-1])
+            if w:
+                out.append(_RULE_WORDS.get(w, w))
+        return out
+
+    mine = words(name)
+    flat = "".join(mine)
+    scored = []
+    for rule in RULE_SCHEMA:
+        theirs = words(rule)
+        whole = "".join(theirs)
+        if not flat:
+            continue
+        if whole.startswith(flat):
+            rank = 0
+        elif flat in whole and any(
+                "".join(theirs[i:]).startswith(flat)
+                for i in range(len(theirs))):
+            rank = 1
+        elif set(mine) <= set(theirs):
+            rank = 2
+        else:
+            continue
+        scored.append((rank, len(rule), rule))
+    hits = [r for _k, _n, r in sorted(scored)]
+    spelt = lambda cut: _difflib.get_close_matches(
+        str(name).lower(), sorted(RULE_SCHEMA), n=3, cutoff=cut)
+    if not hits:
+        hits = spelt(0.75)
+    if not hits:
+        # The rules of its rarest word (`atb_enabled`, `fog_of_war`).
+        by_word = [sorted((r for r in RULE_SCHEMA if w in words(r)),
+                          key=lambda r: (len(r), r)) for w in mine]
+        by_word = [rs for rs in by_word if 0 < len(rs) <= 2 * most]
+        hits = min(by_word, key=len) if by_word else spelt(0.6)
+    return hits[:most]
+
+
+# The other names of the distance metrics.
+_METRIC_WORDS = {"chebyshev": "square_radius", "square": "square_radius",
+                 "square_radius_distance": "square_radius",
+                 "manhattan_distance": "manhattan",
+                 "euclidean_distance": "euclidean",
+                 "euclid": "euclidean", "5-10-5": "alternating",
+                 "alternating_distance": "alternating"}
+_NO_LIMIT_WORDS = frozenset({"unlimited", "none", "infinite", "infinity",
+                             "inf", "nolimit", "no_limit"})
+
+
+def _listed_words(raw: str) -> str:
+    """A rule that takes a comma list, typed as a JSON list: `["hp", "gold"]`
+    is `hp, gold`. Stored as typed, it named nothing."""
+    text = raw.strip()
+    if text[:1] != "[" or text[-1:] != "]":
+        return raw
+    try:
+        got = json.loads(text)
+    except ValueError:
+        return raw
+    if not all(isinstance(x, (str, int, float)) and not isinstance(x, bool)
+               for x in got):
+        return raw
+    return ", ".join(str(x) for x in got)
+
+
 def _coerce_rule_value(key: str, raw_value: str):
     # Unknown key? block (prevents typos or unimplemented settings).
-    # When the rule schema gets large the bare "Allowed: ..." dump is
-    # noise, so we put close-match suggestions FIRST (the common case
-    # for unknown rules is a typo) and only show the full list if we
-    # have no good guesses.
+    # The refusal names the close ones; the full list is `!system rules`.
     if key not in RULE_SCHEMA:
-        import difflib as _difflib
-        keys = sorted(RULE_SCHEMA.keys())
-        hits = _difflib.get_close_matches(key, keys, n=3, cutoff=0.55)
-        if hits:
-            suggestions = ", ".join(f"'{h}'" for h in hits)
-            raise VTTError(
-                f"Unknown setting '{key}'. Did you mean: {suggestions}? "
-                f"Use `!system rules` to see all settings."
-            )
-        allowed = ", ".join(keys)
-        raise VTTError(f"Unknown setting '{key}'. Allowed: {allowed}")
+        hits = near_rules(key)
+        words = " ".join(str(key).split("_"))
+        raise VTTError(
+            f"Unknown setting '{key}'."
+            + (" Did you mean: " + ", ".join(f"'{h}'" for h in hits) + "?"
+               if hits else "")
+            + f" `!help find {words}` searches the rules, `!system rules` "
+              f"lists them all.")
 
     spec = RULE_SCHEMA[key]
     t = spec["type"]
@@ -10251,7 +10433,13 @@ def _coerce_rule_value(key: str, raw_value: str):
         try:
             v = int(raw_value, 10)
         except ValueError:
-            raise VTTError(f"Setting '{key}' expects an integer.")
+            if spec.get("unlimited") and str(raw_value).strip().lower() \
+                    in _NO_LIMIT_WORDS:
+                return -1
+            raise VTTError(
+                f"Setting '{key}' takes a whole number"
+                + (" (-1 = unlimited)" if spec.get("unlimited") else "")
+                + f", got `{raw_value}`.")
         # Bounds: a limit set to -1 (the "unlimited" of the retention rules)
         # or an opacity of 150 used to be accepted and then refuse or
         # misbehave on use. `unlimited` rules also take -1.
@@ -10288,6 +10476,8 @@ def _coerce_rule_value(key: str, raw_value: str):
     if t == "enum":
         choices = spec["choices"]
         v = raw_value.strip().lower()
+        if "square_radius" in choices:
+            v = _METRIC_WORDS.get(v, v)     # as `!dist` and the functions
         if v in choices:
             return v
         allowed = ", ".join(sorted(choices))
@@ -10296,6 +10486,8 @@ def _coerce_rule_value(key: str, raw_value: str):
     if t == "str":
         # keep raw as-is; CLI passes a single token
         # (you can extend later to join the rest of args for multi-word strings)
+        if not spec.get("formula"):
+            raw_value = _listed_words(raw_value)
         if key in VAR_NAME_RULES:
             return check_var_name_rule(key, raw_value)
         if key in MAP_VAR_NAME_RULES:
@@ -10520,7 +10712,8 @@ MAP_RESERVED_NAMES = frozenset({
     "legend", "coords", "pan", "center", "new", "list", "delete", "rename",
     "remove", "del", "drop", "rm",
     "copy", "use", "var", "fog", "unseen", "attach", "detach", "void",
-    "shape", "raycast", "random", "ground"})
+    "shape", "raycast", "random", "ground",
+    "add", "create", "make", "def", "define"})
 
 
 def map_role_for(map_name: str, eid: str) -> str:
@@ -10994,6 +11187,90 @@ def checked_unit_vars(vars_: Any, vitals: Iterable[str], where: str,
     return out
 
 
+_NEW_VAR_RULES = {
+    "hp_var": "hp", "max_hp_var": "max_hp", "turnorder_var": "initiative",
+    "team_var": "team", "tags_var": "tags", "size_num_var": "size_num",
+    "size_text_var": "size_text", "size_total_var": "size_total",
+    "disguise_var": "disguise", "sprite_effects_var": SPRITE_EFFECTS_KEY,
+    "passive_sources": "equipped"}
+
+
+def checked_new_var(path: str, value: Any, rule: Callable[[str, Any], Any],
+                    who: str, *, sources: Optional[List[str]] = None,
+                    known_funcs: Any = frozenset()) -> Any:
+    """`value` for the var at dotted `path` of a unit about to exist (a
+    `key=value` of `!ent add`, a spawn's `set.`, a default var) or of a
+    corpse, held to the checks write_var makes on the path; the whole vars
+    then pass the spawn's own (vitals, team, schemas, the size number).
+    `rule(name, default)` reads the gamerules."""
+    names = {k: str(rule(k, d) or d) for k, d in _NEW_VAR_RULES.items()}
+    check_store_path(path, f"{who}: the path")
+    msg = reserved_var_path_error(path, who)
+    if msg:
+        raise VTTError(msg)
+    segs = path.split(".")
+    if TEMPLATE_MARKER in segs or TEMPLATE_REMOVED in segs:
+        raise VTTError(f"{who}: `{TEMPLATE_MARKER}` / `{TEMPLATE_REMOVED}` "
+                       f"belong to partial templates and can't be set.")
+    one = {names[k] for k in ("hp_var", "max_hp_var", "turnorder_var",
+                              "team_var", "size_num_var")}
+    if len(segs) > 1 and segs[0] in one:
+        raise VTTError(f"{who}: `{segs[0]}` holds one value; nothing nests "
+                       f"under it.")
+    if segs[0] in (names["size_text_var"], names["size_total_var"]):
+        raise VTTError(f"{who}: `{segs[0]}` is derived from "
+                       f"`{names['size_num_var']}`; set the size number "
+                       f"there.")
+    if segs[0] == HOME_TEAM_KEY:
+        raise VTTError(f"{who}: " + home_team_write_error(
+            None, names["team_var"]))
+    if path == "__size_total_mode" and value not in ("body", "sum", "max"):
+        raise VTTError(f"{who}: `{path}` is body, sum or max.")
+    if path == "__size_parts_inherit" and not isinstance(value, bool):
+        raise VTTError(f"{who}: `{path}` is true or false.")
+    value = _own_value(value)
+    check_live_markers(value, who)
+    value = checked_tag_vars(path, value, names["tags_var"], who)
+    checked_glyph_write(path, value, who, ("", names["disguise_var"]))
+    check_effect_write(path, value, names["sprite_effects_var"], who)
+    if sources is None:
+        sources = [r.strip() for r in names["passive_sources"].split(",")
+                   if r.strip()]
+    bad = held_passive_write_problem(path, value, sources, known_funcs)
+    if bad:
+        raise VTTError(f"{who}: {bad}")
+    return value
+
+
+def check_template_looks(tpl: Any, name: str) -> None:
+    """Refuse a glyph or sprite effect in an entity template (its parts
+    too) that a unit's own var couldn't hold, when one is typed or
+    imported; a template saved by an older build still loads."""
+    def plain(v: Any) -> bool:
+        return not (isinstance(v, dict)
+                    and any(str(k).startswith("__") for k in v))
+    if not isinstance(tpl, dict) or tpl.get("kind") == "partial":
+        return
+    parts = tpl.get("parts") or []
+    units = [(f"template `{name}`", tpl)] + [
+        (f"template `{name}` part `{p.get('id') or p.get('name') or k}`", p)
+        for k, p in (parts.items() if isinstance(parts, dict)
+                     else enumerate(parts)) if isinstance(p, dict)]
+    for who, u in units:
+        vars_ = u.get("vars")
+        if not isinstance(vars_, dict):
+            continue
+        vn = u.get("var_names") if isinstance(u.get("var_names"), dict) \
+            else {}
+        dis = str(vn.get("disguise_var") or "disguise")
+        fx = str(vn.get("sprite_effects_var") or SPRITE_EFFECTS_KEY)
+        for key in ("glyph", "glyphs", dis):
+            if key in vars_ and plain(vars_[key]):
+                checked_glyph_write(key, vars_[key], who, ("", dis))
+        if fx in vars_ and plain(vars_[fx]):
+            check_effect_write(fx, vars_[fx], fx, who)
+
+
 # Status instance fields the engine does arithmetic on (stacking, extend,
 # counters, the `name(level)` display).
 STATUS_NUMBER_FIELDS: Tuple[str, ...] = ("level", "duration")
@@ -11110,10 +11387,11 @@ def look_data_test(cond: str, data: Any) -> Optional[bool]:
         cur = cur.get(seg) if isinstance(cur, dict) else None
     want = _look_literal(mo.group(3))
     op = mo.group(2)
+    # As the formula compares them (1.0 == 1; same_value said they differ).
     if op == "==":
-        return same_value(cur, want)
+        return bool(cur == want)
     if op == "!=":
-        return not same_value(cur, want)
+        return bool(cur != want)
     if isinstance(cur, bool) or not isinstance(cur, (int, float)) \
             or isinstance(want, bool) or not isinstance(want, (int, float)):
         return False
@@ -11545,8 +11823,11 @@ def passive_hooks(when: Any) -> List[str]:
                            f"in a row, or one at an end).")
         if w not in HOOK_NAMES and not is_event_hook(w):
             allowed = ", ".join(sorted(HOOK_NAMES))
+            near = near_names(w, HOOK_NAMES, 70)
             raise VTTError(
-                f"Unknown passive hook '{w}'. Allowed: {allowed}; "
+                f"Unknown passive hook '{w}'. "
+                + (f"Did you mean {', '.join(f'`{n}`' for n in near)}? "
+                   if near else "") + f"Allowed: {allowed}; "
                 f"or a custom event subscription 'event:<name>'.")
         if w in out:
             raise VTTError(f"`{when}` names `{w}` twice.")
@@ -11736,6 +12017,18 @@ VAR_HOOKS: Set[str] = {
 TEMPLATE_HOOKS: Set[str] = {"on_template_applied", "on_template_removed"}
 PATH_HOOKS: Set[str] = VAR_HOOKS | TEMPLATE_HOOKS
 
+
+def check_path_hook(when: Any, what: str) -> None:
+    """Refuse a passive's `target` / `scope` (`what`) when none of its hooks
+    has a path it could narrow: it did nothing there, silently."""
+    hooks = [h.strip().lower() for h in str(when).split(",") if h.strip()]
+    if hooks and not any(h in PATH_HOOKS for h in hooks) and all(
+            h in HOOK_NAMES or h.startswith("event:") for h in hooks):
+        raise VTTError(
+            f"`{what}=` narrows a var or template hook to a path, and "
+            f"`{','.join(hooks)}` has none: test the unit in `condition=` "
+            f"or the formula.")
+
 # Valid values for Passive.scope (var-hook filtering).
 #   exact     — fires only when changed_key == target
 #   children  — fires when changed_key is a direct child of target
@@ -11743,6 +12036,27 @@ PATH_HOOKS: Set[str] = VAR_HOOKS | TEMPLATE_HOOKS
 #   deep      — fires when changed_key is target itself OR any descendant
 #               (used with target="" for entity-wide watch)
 PASSIVE_SCOPES: Set[str] = {"exact", "children", "deep"}
+
+
+def watched_path_problem(path: Any) -> Optional[str]:
+    """Why var path `path` can't be watched by a passive's target= (None =
+    it can): it is one path, matched as written, so a `*` would match
+    nothing and the passive never fire."""
+    if not isinstance(path, str) or not path:
+        return None
+    segs = path.split(".")
+    if "*" not in path and all(segs):
+        return None
+    if "*" not in path:
+        return f"`{path}` holds an empty path segment."
+    base = ".".join(segs[:next(i for i, s in enumerate(segs) if "*" in s)])
+    rest = any("*" not in s for s in segs[base.count(".") + bool(base):])
+    return (f"`{path}` would never fire: a target is one var path, taken as "
+            f"written. "
+            + (f"`target={base}` covers everything under it "
+               f"(scope=deep, the default)" if base else
+               "Without `target=` every var is watched")
+            + (", and the formula can test `changed_key`." if rest else "."))
 
 
 def checked_priority(v: Any, what: str = "priority") -> Any:
@@ -12495,11 +12809,7 @@ def _run_passive_safely(engine, p: "Passive", ctx, *, target_id: str,
     engine.last_passive_kind = kind
     lines = Match.tag_lines(tag or _hook_line_tag(m, target_id),
                             hook_output(m, kind, line))
-    if kind == "error" and m is not None:
-        # What the passive printed before it failed reads before the
-        # failure (pass 80: the FAILED line came first).
-        lines = m._take_surfaced(mark) + lines
-    return lines
+    return lines if m is None else m.said_with(mark, lines, kind == "error")
 
 
 def _hook_line_tag(m: Any, eid: str) -> str:
@@ -12855,7 +13165,50 @@ def passive_unit_write(m: "Match", unit_id: str, ukey: str, key: str,
     e.mark_changed()
 
 
-class PassiveDataProxy:
+class DataProxy:
+    """What a formula reads by attribute (`source`, `args`, `this_action`,
+    `this_passive`, `incoming`, a damage component). Handed to a function
+    or stored whole it is the dict it stands for (pass 69: `keys(args)`
+    was refused as "got ArgsProxy" and `say(source)` printed a Python
+    object): `whole()` gives a copy of that dict."""
+
+    __slots__ = ()
+
+    def whole(self) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def proxy_get(self, key: Any, default: Any = None) -> Any:
+        """`get(incoming, 'a.b', default)` and `args['a']`: a dotted path of
+        the dict, a key of that very name first."""
+        d = self.whole()
+        if key in d:
+            return d[key]
+        got = _dig_path(d, str(key))
+        return default if got is _MISSING else got
+
+    def store_value(self) -> Dict[str, Any]:
+        """What `_own_value` stores."""
+        return self.whole()
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self.whole()
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, DataProxy):
+            return self is other or self.whole() == other.whole()
+        if isinstance(other, dict):
+            return self.whole() == other
+        return NotImplemented
+
+    __hash__ = object.__hash__
+
+    def __str__(self) -> str:
+        return str(self.whole())
+
+    __repr__ = __str__
+
+
+class PassiveDataProxy(DataProxy):
     """`this_passive` (#10): the passive's own data by attribute, shared by
     every unit it fires on. `this_passive.turn = turns_elapsed()` writes
     (passive_data_write); `get(this_passive, 'turn', -1)` reads with a
@@ -12885,13 +13238,17 @@ class PassiveDataProxy:
         self._m.surface_log(passive_data_write(self._m, self._place,
                                                self._pid, attr, value))
 
+    def whole(self) -> Dict[str, Any]:
+        got = passive_data_read(self._m, self._place, self._pid)
+        return jcopy(got) if isinstance(got, dict) else {}
+
     def proxy_get(self, key: str, default: Any = None) -> Any:
         got = _dig_path(passive_data_read(self._m, self._place, self._pid),
                         str(key))
         return default if got is _MISSING else got
 
 
-class PassiveUnitProxy:
+class PassiveUnitProxy(DataProxy):
     """`this_passive_unit` (#10): the data the passive keeps for the unit it
     fires on (Entity.passive_data), so a global passive counts per unit.
     For a unit's own passive it holds the same as this_passive would."""
@@ -12907,6 +13264,9 @@ class PassiveUnitProxy:
         e = self._m.entities.get(self._uid)
         box = e.passive_data.get(self._key) if e is not None else None
         return box if isinstance(box, dict) else {}
+
+    def whole(self) -> Dict[str, Any]:
+        return jcopy(self._box())
 
     def __getattr__(self, attr: str) -> Any:
         if attr.startswith("_"):
@@ -13096,6 +13456,7 @@ ENGINE_UNIT_VAR_KEYS: "frozenset[str]" = frozenset("__" + k for k in (
     "modifier_sources_add", "roster_show", "source", "layers",
     "zone_grant", "zone_linger", "zone_lingering", "zone_spec",
     "delete_when_empty", "home_team", "turns_with_body",
+    "turns_with_mount",
     "acts_when_destroyed"))
 
 # The body parts whose destruction is running its hooks: what those hooks
@@ -13177,6 +13538,38 @@ def numbered_id(base: str, n: int) -> str:
     return f"{base}{n}"
 
 
+@functools.lru_cache(maxsize=65536)
+def _name_key_text(name: str) -> Tuple:
+    out: List[Any] = []
+    for i, part in enumerate(re.split(r"([0-9]+)", name)):
+        if i % 2:
+            digits = part.lstrip("0")
+            out.append((len(digits), digits))
+        else:
+            out.append(part)
+    return (tuple(out), name)
+
+
+def name_key(name: Any) -> Any:
+    """The sort key of a name whose numbers count as numbers: goblin,
+    goblin2, goblin10 (user call). A tuple's items are read the same way;
+    anything else is its own key."""
+    if isinstance(name, str):
+        return _name_key_text(name)
+    if isinstance(name, tuple):
+        return tuple(name_key(x) for x in name)
+    return name
+
+
+def by_name(items: Iterable[Any], key: Any = None) -> List[Any]:
+    """`items` (names, or the (name, value) pairs of a dict's items()) in
+    name order, as name_key reads them; `key` gives an item's name."""
+    if key is None:
+        return sorted(items, key=lambda it: name_key(
+            it[0] if isinstance(it, tuple) else it))
+    return sorted(items, key=lambda it: name_key(key(it)))
+
+
 def _digitless(name: str) -> str:
     """`name` without its digits, a minted id's counter (`_2` of
     `herot2_2`, numbered_id) going with them."""
@@ -13188,7 +13581,8 @@ def near_names(token: str, pool: Any, threshold: int,
     """The names of `pool` at least `threshold`% similar to `token`
     (difflib's ratio), closest first, at most `most`. Names that are
     `token` apart from their digits (`hunter2` for `hunter3`) never count:
-    a typed digit is a choice, not a slip (user call)."""
+    a typed digit is a choice, not a slip (user call). A name that differs
+    in its capitals alone comes first."""
     import difflib as _dl
     if threshold <= 0:
         return []
@@ -13197,7 +13591,11 @@ def near_names(token: str, pool: Any, threshold: int,
     scored = []
     for name in dict.fromkeys(str(p) for p in pool):
         nl = name.lower()
-        if nl == low or _digitless(nl) == bare:
+        if nl == low:
+            if name != str(token):
+                scored.append((-101.0, name))
+            continue
+        if _digitless(nl) == bare:
             continue
         r = _dl.SequenceMatcher(None, low, nl).ratio() * 100
         if r >= threshold:
@@ -14109,6 +14507,25 @@ def _dict_path_set(d: Dict[str, Any], path: str, value: Any) -> None:
     node[keys[-1]] = value
 
 
+def _yes_no_word(v: Any) -> Optional[bool]:
+    """A yes / no setting kept in data (true, "yes", 1, ...); None = not
+    set."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "yes", "on", "1")
+    return bool(v)
+
+
+def _dict_path_drop(d: Dict[str, Any], path: str) -> None:
+    """Take dotted `path` out of nested dict `d` (nothing when it isn't
+    there)."""
+    head, _dot, last = path.rpartition(".")
+    found, node = _dict_path_get(d, head) if head else (True, d)
+    if found and isinstance(node, dict):
+        node.pop(last, None)
+
+
 # ---- zone-granted actions (#338) ----------------------------------------
 # A zone (or zone definition) may carry `actions` (action name -> action
 # dict, read live from the definition with the zone's own entry winning by
@@ -14374,6 +14791,17 @@ def parse_func_params(token: str) -> Tuple[List[str], Dict[str, Any]]:
 # (search, lint, renames) and formula_text_visibility know every one.
 FORMULAS_KEY = "formulas"
 _FORMULA_RECORD_KEYS = frozenset({"params", "body", "description"})
+
+
+def stored_unit_name(v: Any) -> Optional[str]:
+    """What a player's description shows for a unit stored in data
+    (capture_statblock: a transform's stash, `!ent store_entity_into_var`,
+    entity_snapshot): its name, "" for a stash (the form to go back to is
+    the engine's bookkeeping). None = `v` is no stored unit."""
+    if not (isinstance(v, dict) and isinstance(v.get("vars"), dict)
+            and isinstance(v.get("var_names"), dict)):
+        return None
+    return "" if TRANSFORM_MODE_KEY in v else str(v.get("name") or "a unit")
 
 
 def stored_formula(rec: Any) -> Tuple[Optional[List[str]], Dict[str, Any],
@@ -14945,8 +15373,7 @@ class GameSystem:
     def set(self, key: str, value: Any) -> None:
         # Build a Rule object from the registry entry and store/overwrite it
         if key not in RULES_REGISTRY:
-            allowed = ", ".join(sorted(RULES_REGISTRY.keys()))
-            raise VTTError(f"Unknown setting '{key}'. Allowed: {allowed}")
+            raise VTTError(f"Unknown setting '{key}'.")
         reg = RULES_REGISTRY[key]
         self.settings[key] = Rule(
             key=key,
@@ -15340,7 +15767,13 @@ class Entity:
         # event-firing-wise when the entity isn't yet bound to a match
         # (e.g. during deserialization), so this stays safe pre-bind.
         hp_var, _, _ = self._vital_var_names()
-        self.write_var(hp_var, int(value))
+        self._setter_log(self.write_var(hp_var, int(value)))
+
+    def _setter_log(self, log: List[str]) -> None:
+        """What a property's write set off (hook lines, a death) goes to the
+        running command: an attribute assignment has no log to return."""
+        if self._match is not None:
+            self._match.surface_log(log)
 
     @property
     def max_hp(self) -> Optional[int]:
@@ -15359,9 +15792,9 @@ class Entity:
             # if the var doesn't exist, which would surprise callers of the
             # setter who don't know the underlying state.
             if max_hp_var in self.vars:
-                self.remove_var(max_hp_var, allow_protected=True)
+                self._setter_log(self.remove_var(max_hp_var, allow_protected=True))
         else:
-            self.write_var(max_hp_var, int(value))
+            self._setter_log(self.write_var(max_hp_var, int(value)))
 
     @property
     def initiative(self) -> Optional[int]:
@@ -15376,9 +15809,9 @@ class Entity:
         _, _, init_var = self._vital_var_names()
         if value is None:
             if init_var in self.vars:
-                self.remove_var(init_var, allow_protected=True)
+                self._setter_log(self.remove_var(init_var, allow_protected=True))
         else:
-            self.write_var(init_var, int(value))
+            self._setter_log(self.write_var(init_var, int(value)))
 
     @property
     def team(self) -> Optional[str]:
@@ -15407,9 +15840,9 @@ class Entity:
         name = self._team_var_name()
         if value is None:
             if name in self.vars:
-                self.remove_var(name)
+                self._setter_log(self.remove_var(name))
         else:
-            self.write_var(name, value)
+            self._setter_log(self.write_var(name, value))
 
     # ---------- binding ----------
     #bind this entity to a specific match
@@ -15821,6 +16254,7 @@ class Entity:
             if news:
                 log += match.template_change(self, [], news,
                                              route or "spawn")
+                log += match.settle_hook_deaths()
         # Spawn event — but NOT during a revive (the entity sits in the
         # death-suppressed set only across the revive's spawn window), so
         # a revive emits just its own "revive" event, not a duplicate
@@ -15872,6 +16306,9 @@ class Entity:
             m._gone_units.clear()
         m._gone_units[self.id] = (str(self.name), int(self.x), int(self.y),
                                   str(self.map or ""))
+        said = WARNED_ONCE.get()
+        if said is not None:
+            said.add(("gone", m.id, self.id))     # names_unit reads it
         # The riders it carries leave it while `self` is still in the match,
         # so the eject search can use its footprint. A death defers them
         # (`defer_riders`): Match._mount_vehicle_died runs their effects
@@ -16734,17 +17171,20 @@ class Entity:
         if is_top_level_write and self._match is not None and self._match._var_event_warnings:
             combined.extend(self._match._var_event_warnings)
             self._match._var_event_warnings = []
-        # hp_change event logging. A top-level NUMERIC change to the
+        # hp_change event logging. A NUMERIC change to the
         # hp var made outside a damage / healing packet (`!ent hp`, a
         # direct write; a packet logs its own `damage` / `healing` entry,
-        # PACKET_WRITE) — logged before the death check so a fatal blow
+        # PACKET_WRITE), by a top-level write or by a hook writing another
+        # unit than the one whose write set it off (that one's entry holds
+        # what its own hooks did to it) — logged before the death check so a fatal blow
         # reads "hp_change ... then death" in the log. Only 'changed' events count
         # (an initial 'created' hp write at spawn isn't damage). Skipped
         # while this entity is in the revive window (its hp-restore is the
         # revive mechanic, not combat healing — the revive emits a single
         # 'revive' event, same reason spawn is suppressed there). No-op
         # unless those event types are enabled.
-        if (is_top_level_write and self._match is not None
+        if (self._match is not None
+                and (is_top_level_write or self._match._hook_root != self.id)
                 and self.id in self._match.entities
                 and self.id not in self._match._death_check_suppressed_ids
                 and PACKET_WRITE.get() != (self._match.id, self.id)
@@ -16776,12 +17216,19 @@ class Entity:
         # handles that. This is the single chokepoint for "did this
         # write kill the entity?" — it covers hp damage, status writes,
         # arbitrary GM conditions, and writes via formulas/actions.
+        # A unit a hook wrote in the chain is noted, and its check runs
+        # here too, once the chain has ended (settle_hook_deaths).
         if (self._match is not None and path == self._team_var_name()
                 and self.id in self._match.entities and not self.is_part):
             combined.extend(self._match.sync_part_teams(self))
-        if (is_top_level_write and self._match is not None
-                and self.id in self._match.entities):
-            combined.extend(self._match.check_death(self.id))
+        match = self._match     # (None on the unit once it died)
+        if match is not None:
+            if not is_top_level_write:
+                match.note_hook_write(self.id)
+            else:
+                if self.id in match.entities:
+                    combined.extend(match.check_death(self.id))
+                combined.extend(match.settle_hook_deaths())
         return combined
 
     def remove_var(self, path: str, *, allow_protected: bool = False,
@@ -16904,9 +17351,14 @@ class Entity:
         if (self._match is not None and path == self._team_var_name()
                 and self.id in self._match.entities and not self.is_part):
             log.extend(self._match.sync_part_teams(self))
-        if (is_top_level_write and self._match is not None
-                and self.id in self._match.entities):
-            log.extend(self._match.check_death(self.id))
+        match = self._match     # (None on the unit once it died)
+        if match is not None:
+            if not is_top_level_write:
+                match.note_hook_write(self.id)
+            else:
+                if self.id in match.entities:
+                    log.extend(match.check_death(self.id))
+                log.extend(match.settle_hook_deaths())
         return log
 
     def remove_var_silent(self, path: str) -> List[str]:
@@ -18051,7 +18503,7 @@ class Map:
     def corpse_ids_at(self, x: int, y: int) -> List[str]:
         """The ids of the corpses whose anchor lies on (x, y), sorted."""
         held = self._corpse_index().cells.get((x, y))
-        return sorted(held) if held else []
+        return by_name(held) if held else []
 
     def corpse_holds_part(self, pid: str) -> bool:
         """Whether a corpse on this map holds a body part with id `pid`
@@ -18182,12 +18634,15 @@ class Map:
             d = d[key]
         return True
 
-    def tile_set_path(self, x: int, y: int, path: str, value: Any) -> None:
+    def tile_set_path(self, x: int, y: int, path: str, value: Any,
+                      under: Optional[Dict[str, Any]] = None) -> None:
         """Set tile_data[x,y][a][b][c] = value, creating intermediate
         dicts as needed (same write semantics as Entity.write_var,
         but on tile dicts). Out-of-bounds raises; empty path raises;
         path that collides with a non-dict value mid-traversal raises
-        (we don't silently clobber a scalar with a dict)."""
+        (we don't silently clobber a scalar with a dict). `under`: the
+        data the cell reads beneath its own (the map's ground); a nested
+        write starts from the field it holds there."""
         if not self.in_bounds(x, y):
             raise OutOfBounds(
                 f"({x},{y}) {self.off_text(x, y)}"
@@ -18211,7 +18666,9 @@ class Map:
                     f"set a nested key under it without clobbering."
                 )
             if key not in d:
-                d[key] = {}
+                # `cfg.n = 1` keeps the ground's `cfg.m`.
+                was = (under or {}).get(key) if i == 0 else None
+                d[key] = copy.deepcopy(was) if isinstance(was, dict) else {}
             d = d[key]
         note_stored_tags(None, d.get(parts[-1]), value, parts[-1])
         d[parts[-1]] = owned
@@ -18800,6 +19257,14 @@ def _zone_hook_rec(z: Any) -> frozenset:
 # lifetime_tick_formula of the shape `expires_in - <number>` (X29).
 _LIFETIME_FAST = re.compile(
     r"^\s*" + LIFETIME_KEY + r"\s*-\s*((?:0|[1-9]\d*)(?:\.\d+)?)\s*$")
+
+
+def _typed_yes_no(value: Any) -> Optional[bool]:
+    """yes / on as True, no / off as False, None for anything else: what
+    people type where data holds true, false or a formula."""
+    word = value.strip().lower() if isinstance(value, str) else ""
+    return (True if word in ("yes", "on") else
+            False if word in ("no", "off") else None)
 
 
 def _lifetime_number(data: Any) -> Optional[Any]:
@@ -19879,6 +20344,8 @@ class Match:
     # bindings consume answers in order. Runtime-only, preserved across
     # an action's rollback retries (see action._rollback_match).
     _choice_answers: List[Any] = field(default_factory=list, repr=False, compare=False)
+    # Whether the typed action running now keeps its choices private.
+    _choice_private: bool = field(default=False, repr=False, compare=False)
     _choice_cursor: int = field(default=0, repr=False, compare=False)
     # Per-command summon counter, reset to 0 at the start of every
     # top-level command dispatch (see CommandRegistry.run). Incremented
@@ -19976,6 +20443,15 @@ class Match:
         default_factory=dict, repr=False, compare=False)
     _death_depth: int = field(default=0, repr=False, compare=False)
     _death_draining: bool = field(default=False, repr=False, compare=False)
+    # Units a var or template hook wrote while another write was under way
+    # (their death check waits for the end of that write, as its own unit's
+    # does): unit id -> the kill credit at that moment, or None, in the
+    # order they were written. settle_hook_deaths runs the checks. The id
+    # beside it is the unit whose write or template change set the hooks
+    # off. Not serialized.
+    _hook_written: Dict[str, Any] = field(
+        default_factory=dict, repr=False, compare=False)
+    _hook_root: str = field(default="", repr=False, compare=False)
     # Units whose automatic death check waits until a multi-var command
     # (`!ent set_vars`) has written every var; the command runs the check
     # itself afterwards. Unlike _death_check_suppressed_ids it leaves the
@@ -20037,7 +20513,7 @@ class Match:
 
     def zone_names(self) -> List[str]:
         """Every zone name on any map, sorted."""
-        return sorted({n for mp in self.maps.values() for n in mp.zones})
+        return by_name({n for mp in self.maps.values() for n in mp.zones})
 
     def find_zone(self, name: str) -> Optional[Dict[str, Any]]:
         """The zone named `name` (on whichever map holds it), or None."""
@@ -20401,7 +20877,7 @@ class Match:
     def _turn_ordered(self, ids: Any) -> List[str]:
         ids = set(ids)
         first = [i for i in self.turn_order if i in ids]
-        return first + sorted(ids - set(first))
+        return first + by_name(ids - set(first))
 
     def _zone_unit_hook(self, name: str, eid: str, when: str,
                         cell: Tuple[int, int], mp: "Map",
@@ -21000,7 +21476,7 @@ class Match:
 
     def zones_using_def(self, definition: str) -> List[str]:
         """The zones (any map, sorted) naming zone definition `definition`."""
-        return sorted(n for mp in self.maps.values()
+        return by_name(n for mp in self.maps.values()
                       for n, z in mp.zones.items()
                       if isinstance(z, dict) and z.get("def") == definition)
 
@@ -21193,7 +21669,7 @@ class Match:
                     if self.tile_grant_setting(mp, c[0], c[1],
                                                "grant_bodies") == "all":
                         hits.setdefault(e.id, set()).add(c)
-            for eid in sorted(hits):
+            for eid in by_name(hits):
                 if scope is not None and eid not in scope:
                     continue
                 for (x, y) in sorted(hits[eid], key=lambda c: (c[1], c[0])):
@@ -21304,7 +21780,7 @@ class Match:
                     seen.add(p.id)
                 if p.id in hit:
                     hit.add(e.id)
-        return sorted(hit)
+        return by_name(hit)
 
     def _grant_condition_holds(self, cond: str, eid: str, zname: str,
                                mp: "Map", errors: Dict[str, Any],
@@ -21340,7 +21816,7 @@ class Match:
         units in `scope` (None = all)."""
         want: Dict[str, Dict[str, List[str]]] = {}
         for mp in self.maps.values():
-            for zname in sorted(mp.zones):
+            for zname in by_name(mp.zones):
                 z = mp.zones.get(zname)
                 grants = self.zone_grants_of(z)
                 if not grants or not z.get("cells"):
@@ -21361,7 +21837,7 @@ class Match:
         self._desired_tile_grants(want, errors, scope)
         # What the units' items and class hold (W21): alive units, hidden
         # riders included (the item travels with its unit).
-        for eid in sorted(self._uflags.holders_of(self,
+        for eid in by_name(self._uflags.holders_of(self,
                                                   UnitFlags.HELD_GRANTS)):
             if scope is not None and eid not in scope:
                 continue
@@ -21424,7 +21900,7 @@ class Match:
                          f"rider hidden in its vehicle).")
         # Zones, on every map.
         for mp in self.maps.values():
-            for zname in sorted(mp.zones):
+            for zname in by_name(mp.zones):
                 z = mp.zones.get(zname)
                 g = self.zone_grants_of(z).get(sname) if isinstance(
                     z, dict) else None
@@ -21635,7 +22111,7 @@ class Match:
             sink = FORMULA_LOG_SINK.get()
             if self._grant_warned[0] is not sink or sink is None:
                 self._grant_warned = (sink, set())
-            for zname, (first, units) in sorted(
+            for zname, (first, units) in by_name(
                     (k, v) for k, v in errors.items() if k is not None):
                 # Hidden formula text leaves the error out (V15).
                 why = ("" if FORMULA_TEXT_HIDDEN.get()
@@ -21644,7 +22120,7 @@ class Match:
                         if str(zname).startswith(TILE_GRANT_PREFIX)
                         else f"zone `{zname}`")
                 line = (f"⚠️ {what}: its grant_condition failed for "
-                        + ", ".join(f"`{u}`" for u in sorted(units))
+                        + ", ".join(f"`{u}`" for u in by_name(units))
                         + f"{why}; no grant.")
                 if line not in self._grant_warned[1]:
                     self._grant_warned[1].add(line)
@@ -21699,7 +22175,7 @@ class Match:
                    and any(isinstance(i, dict) and ZONE_GRANT_KEY in i
                            for i in e.status.values())}
         log: List[str] = []
-        for eid in sorted(holders | set(want)):
+        for eid in by_name(holders | set(want)):
             e = self.entities.get(eid)
             if e is None:
                 continue
@@ -21722,7 +22198,7 @@ class Match:
         per = want.get(eid, {})
         # What a zone holds and none covers any more: removed, or left
         # lingering for the linger of the zone it held it from.
-        for sname in sorted(e.status):
+        for sname in by_name(e.status):
             if eid not in self.entities:
                 break
             inst = e.status.get(sname)
@@ -21785,7 +22261,7 @@ class Match:
                 log += self._emit_status_diff(
                     eid, sname, before, None, removed_by=why)
         # What a covering zone grants and the unit lacks.
-        for sname in sorted(per):
+        for sname in by_name(per):
             e = self.entities.get(eid)
             # (The zones' targets are eligible units, the items' alive
             # ones: a hidden rider keeps what its gear holds.)
@@ -22675,7 +23151,7 @@ class Match:
         log: List[str] = []
         # Sorted: a reloaded match holds its units in id order (files are
         # written with sorted keys), so dict order would differ in a replay.
-        roots = sorted(e.id for e in self.units_on_map(name) if not e.part_of)
+        roots = by_name(e.id for e in self.units_on_map(name) if not e.part_of)
         if roots:
             if str(self.rules.get("map_delete_mode", "refuse")) != "kill":
                 ids = self.units_named_text(roots)
@@ -22688,7 +23164,7 @@ class Match:
                     f"Deleting map `{name}` would leave the match with no "
                     f"map: every other map is carried by a unit on it and "
                     f"would be destroyed with it ("
-                    + ", ".join(f"`{n}`" for n in sorted(lost - {name}))
+                    + ", ".join(f"`{n}`" for n in by_name(lost - {name}))
                     + "). Detach one first (`!map detach`).")
         before = set(self.maps)
         self._deleting_maps.add(name)
@@ -22726,7 +23202,7 @@ class Match:
                 corpse["maps"] = [k for k in kept if k != name]
                 _mp.corpse_changed(_cid)
         # Tagged with the gone map: only an unfiltered view reads it.
-        for n in sorted(before - set(self.maps) - {name}):
+        for n in by_name(before - set(self.maps) - {name}):
             log.append(f"{UNIT_LINE_TAG}{self.id}||0|0|{n}{UNIT_LINE_TAG}"
                        f"Destroyed with it: map `{n}`.")
         return log
@@ -23203,7 +23679,7 @@ class Match:
         unsized = (frozenset(info["unsized"]) if info["mode"] == "sum"
                    else frozenset())
         if warn and unsized - warned.get(root.id, frozenset()):
-            names = sorted(unsized)
+            names = by_name(unsized)
             shown = ", ".join(f"`{u}`" for u in names[:SIZE_WARN_NAMES])
             if len(names) > SIZE_WARN_NAMES:
                 shown += f" and {len(names) - SIZE_WARN_NAMES} more"
@@ -23504,7 +23980,8 @@ class Match:
     def _turn_sorted(self, units: List["Entity"]) -> List["Entity"]:
         """`units` in turn order, then the rest by id."""
         pos = {eid: i for i, eid in enumerate(self.turn_order)}
-        return sorted(units, key=lambda u: (pos.get(u.id, len(pos)), u.id))
+        return sorted(units, key=lambda u: (pos.get(u.id, len(pos)),
+                                            name_key(u.id)))
 
     def _eject_spot(self, u: "Entity", outer: "Map",
                     box: Tuple[int, int, int, int],
@@ -23548,8 +24025,10 @@ class Match:
                 try:
                     if spot is None:
                         raise Occupied("no free cell fits its body")
-                    log.extend(self.move_to_map(u, spot[0], spot[1],
-                                                outer.name))
+                    landed = self.move_to_map(u, spot[0], spot[1],
+                                              outer.name)
+                    log += self._put_down_line(u, vid, from_map=mp.name)
+                    log += landed
                 except VTTError as ex:
                     log.append(self.unit_line(
                         u.id, f"⚠️ `{u.id}` couldn't leave map `{mp.name}` "
@@ -23585,11 +24064,12 @@ class Match:
         engine = FormulaEngine(self)
         ctx = EvalCtx(this=self.current_entity_id(), target=target,
                       extras=extras)
+        mark = self._surface_mark()
         try:
             run_in_hook_chain(self, lambda: engine.eval_program(src, ctx))
         except FormulaError as ex:
-            return [f"⚠️ {what} failed: {ex}"]
-        return []
+            return self.said_with(mark, [f"⚠️ {what} failed: {ex}"], True)
+        return self.said_with(mark, [])
 
     def _map_vehicle_died(self, vid: str, vars_: Dict[str, Any],
                           box: Tuple[int, int, int, int], outer_name: str
@@ -23738,7 +24218,7 @@ class Match:
         a replay."""
         log: List[str] = []
         handled: Set[str] = set()
-        roots = sorted(e.id for e in self.units_on_map(name) if not e.part_of)
+        roots = by_name(e.id for e in self.units_on_map(name) if not e.part_of)
         while roots:
             for eid in roots:
                 e = self.entities.get(eid)
@@ -23750,7 +24230,7 @@ class Match:
                 handled.add(eid)
                 _, klog = self.kill_entity(eid)
                 log.extend(klog)
-            roots = sorted(e.id for e in self.units_on_map(name)
+            roots = by_name(e.id for e in self.units_on_map(name)
                            if not e.part_of)
         return log
 
@@ -23819,7 +24299,7 @@ class Match:
         if new_w < 1 or new_h < 1:
             raise VTTError("resize: width and height must be at least 1.")
         check_grid_dimensions(new_w, new_h, self.rules, "resize")
-        key = str(anchor).strip().lower()
+        key = str(anchor).strip().lower().replace("_", "-")
         if key not in _RESIZE_ANCHORS:
             raise VTTError(
                 f"resize: unknown anchor '{anchor}'. Use one of: top-left, "
@@ -23840,7 +24320,7 @@ class Match:
         # Entities whose post-shift footprint would fall (even partly) off
         # the new grid — a large entity is "cut" if ANY covered cell lands
         # off-grid.
-        cut = sorted(e.id for e in self.entities.values()
+        cut = by_name(e.id for e in self.entities.values()
                      if e.map == mp.name
                      and not all(in_new(cx + ox, cy + oy)
                                  for cx, cy in self.standing_cells(e)))
@@ -23883,7 +24363,7 @@ class Match:
                     _, klog = self.kill_entity(eid)
                     log.extend(klog)
                     killed.append(eid)
-                cut = sorted(e.id for e in self.entities.values()
+                cut = by_name(e.id for e in self.entities.values()
                              if e.map == mp.name
                              and not all(in_new(cx + ox, cy + oy)
                                          for cx, cy in self.standing_cells(e)))
@@ -24016,13 +24496,13 @@ class Match:
                 f"cell must exist.")
 
         def cut_ids() -> List[str]:
-            return sorted(e.id for e in self.entities.values()
+            return by_name(e.id for e in self.entities.values()
                           if e.map == mp.name
                           and any(c in added for c in self.standing_cells(e)))
 
         cut = cut_ids()
         mode = str(self.rules.get("map_void_occupied_mode", "refuse"))
-        roots = sorted({self.body_root(self.entities[i]).id for i in cut})
+        roots = by_name({self.body_root(self.entities[i]).id for i in cut})
         if cut and mode != "kill":
             raise VTTError(
                 f"Units stand on cells that would become void: "
@@ -24030,9 +24510,9 @@ class Match:
                 + ". Move them first, or set map_void_occupied_mode=kill "
                   "to kill them instead.")
         lost_tiles = sorted(c for c in added if mp.tiles.get(c))
-        lost_corpses = sorted(str(cid) for c in added
+        lost_corpses = by_name(str(cid) for c in added
                               for cid in mp.corpse_ids_at(*c))
-        lost_zones = sorted(name for name, z in mp.zones.items()
+        lost_zones = by_name(name for name, z in mp.zones.items()
                             if not z.get("anchor")
                             and any(c in added for c in z.get("cells", ())))
         unseen = self.unseen_names(roots + cut, lost_corpses, lost_zones)
@@ -24074,7 +24554,7 @@ class Match:
                 log.extend(klog)
                 killed.append(eid)
             cut = cut_ids()
-        dropped_corpses = sorted(str(cid) for c in added
+        dropped_corpses = by_name(str(cid) for c in added
                                  for cid in mp.corpse_ids_at(*c))
         gone_corpses = {cid: mp.take_corpse(cid) for cid in dropped_corpses}
         dropped_tiles = 0
@@ -24288,7 +24768,7 @@ class Match:
         in order and names sorted."""
         out = []
         for mp in self.maps.values():
-            for name in sorted(mp.zones):
+            for name in by_name(mp.zones):
                 z = mp.zones[name]
                 if isinstance(z, dict) and z.get("anchor") \
                         and z.get("anchor_los") not in (None, False, ""):
@@ -24375,7 +24855,7 @@ class Match:
     def restamp_all_anchors(self, mp: "Map") -> None:
         """Every anchored zone on map `mp` re-stamps around its anchor (a
         map that grew back gives a clipped ring its cells again, L88)."""
-        anchors = sorted({str(z.get("anchor")) for z in mp.zones.values()
+        anchors = by_name({str(z.get("anchor")) for z in mp.zones.values()
                           if isinstance(z, dict) and z.get("anchor")})
         for a in anchors:
             if a in self.entities:
@@ -25114,14 +25594,19 @@ class Match:
         self.surface_log(self.sync_part_team(p) + self.sync_part_teams(p))
         return p
 
+    def _face_like_mount(self, r: "Entity") -> None:
+        """A rider that boarded faces the way its mount does, when it turns
+        with it (riders_turn_with_mount)."""
+        veh = self.entities.get(r.mounted_on) if r.mounted_on else None
+        if veh is not None and self.rider_turns_with_mount(r):
+            self._turn_and_reseat(r, veh.facing)
+
     def _face_like_body(self, p: "Entity") -> None:
         """A part starting to sit on its body faces the way the body does,
         when it turns with it (parts_turn_with_body)."""
         body = self.entities.get(p.part_of) if p.part_of else None
         if body is not None and self.part_turns_with_body(p):
-            for uid in [p.id] + self.turn_unit(p, body.facing):
-                self._restamp_riders_for(uid)
-                self._restamp_region_parts(uid)
+            self._turn_and_reseat(p, body.facing)
 
     def detach_part(self, part_id: str) -> "Entity":
         """Unlink a body part — it becomes an ordinary free entity at its
@@ -25361,13 +25846,17 @@ class Match:
     #   scanning (no second structure), mirroring body parts.
 
     def vehicle_slots(self, vid: str) -> Dict[str, Any]:
-        """The slot-definition dict of vehicle `vid` (its `slots` var), or
-        {} if it has none / isn't a vehicle."""
+        """The seats of vehicle `vid`: the records in its `slots` var. A
+        plain value there (a caster's `slots.lvl1 = 2`) is no seat, nor is a
+        `__` key; {} for a unit without any."""
         v = self.entities.get(vid)
         if v is None:
             return {}
         slots = v.vars.get("slots")
-        return slots if isinstance(slots, dict) else {}
+        if not isinstance(slots, dict):
+            return {}
+        return {k: sd for k, sd in slots.items()
+                if isinstance(sd, dict) and not str(k).startswith("__")}
 
     def slot_def(self, vid: str, slot: Optional[str]) -> Optional[Dict[str, Any]]:
         """The definition dict for one slot, or None if absent/malformed."""
@@ -25529,7 +26018,7 @@ class Match:
                            f"maps.")
         sd = self.slot_def(vid, slot)
         if sd is None:
-            names = ", ".join(sorted(self.vehicle_slots(vid))) or "(none)"
+            names = ", ".join(by_name(self.vehicle_slots(vid))) or "(none)"
             return False, f"vehicle '{vid}' has no slot '{slot}'. Slots: {names}."
         # Cycle guard: walk vid's own mount chain; it must not lead back to
         # the rider (you can't put the cart inside the horse that's on it).
@@ -25960,6 +26449,9 @@ class Match:
         if not ok:
             raise VTTError(reason)
         rider = self.entities[rider_id]
+        if self.sits_in(rider_id, vid, slot):
+            raise VTTError(f"'{rider_id}' already sits in slot '{slot}' of "
+                           f"'{vid}'.")
         log: List[str] = []
         if rider.mounted_on and not rider.is_aboard:
             # It stands on a wreck it may leave (mount_on_wreck free).
@@ -25992,6 +26484,7 @@ class Match:
         self._restamp_anchors_for(rider_id)
         self._restamp_parts_for(rider_id)
         self._restamp_riders_for(rider_id)
+        self._face_like_mount(rider)
         # Occupancy changed (rider left the ground); rebuild turn order so a
         # large rider no longer blocks, etc. (the rider keeps its initiative).
         self._rebuild_turn_order()
@@ -26470,26 +26963,29 @@ class Match:
             got = self._eject_rider(
                 rider, self.map_of(veh),
                 (veh.x, veh.y) + self.entity_footprint(veh),
-                sd if isinstance(sd, dict) else {})
+                sd if isinstance(sd, dict) else {}, tell=False)
             if self.entities.get(rider.id) is rider \
                     and not rider.is_mounted:
-                got.insert(0, self.unit_line(
-                    rider.id, f"⤵️ `{rider.id}`'s seat `{slot}` on "
-                              f"`{veh.id}` is gone: it stands at "
-                              f"({rider.x},{rider.y})."))
+                got.insert(0, self._seat_gone_line(rider, slot, veh.id))
             log += got
         return log
 
     def _eject_rider(self, rider: "Entity", mp: "Map",
                      box: Tuple[int, int, int, int],
-                     sat_in: Optional[Dict[str, Any]] = None) -> List[str]:
+                     sat_in: Optional[Dict[str, Any]] = None,
+                     tell: bool = True) -> List[str]:
         """Dismount `rider` (on_dismounted) and put it on the free cell of
         map `mp` nearest the vehicle body `box` (x, y, w, h), its own riders
         carried, with the hooks of landing there; with no room it stays
         where it is, with a ⚠️. `sat_in`: the definition of the seat it had,
         when the vehicle doesn't hold it any more (it died, the seat was
-        deleted)."""
-        vid = rider.mounted_on
+        deleted). `tell`: print put_down_message_format (a caller with a line
+        of its own doesn't)."""
+        vid, slot = rider.mounted_on, rider.mount_slot
+
+        def told(log: List[str]) -> List[str]:
+            return (self._put_down_line(rider, vid, slot=slot) if tell
+                    else []) + log
         ox, oy, was_on = rider.x, rider.y, rider.map
         omp = self.map_of(rider)
         if sat_in is None:
@@ -26502,7 +26998,7 @@ class Match:
             nested = [(r, mname, []) for r, mname, _cells in nested]
         log = self._detach_rider(rider)
         if rider.map != was_on or self._left_its_seat(rider, ox, oy):
-            return log
+            return told(log)
         spot = self._eject_spot(rider, mp, box)
         if spot is None:
             log.append(self.unit_line(
@@ -26511,8 +27007,22 @@ class Match:
             return log
         ox, oy = rider.x, rider.y
         rider.move_to(*spot)
-        return log + self._land_from_seat(rider, seat, omp, ox, oy, nested,
-                                          "carried")
+        return told(log + self._land_from_seat(rider, seat, omp, ox, oy,
+                                               nested, "carried"))
+
+    def _put_down_line(self, u: "Entity", vid: Optional[str],
+                       slot: Optional[str] = None, from_map: str = ""
+                       ) -> List[str]:
+        """The put_down_message_format line of `u`, which `vid` carried (in
+        seat `slot`, or on map `from_map`) and which stands on the ground
+        now; [] when its landing killed it or its hooks seated it again."""
+        if self.entities.get(u.id) is not u or u.is_aboard:
+            return []
+        return self._announce(
+            "put_down_message_format", u.id, u.name, u.x, u.y, u.vars,
+            part_of=u.part_of or "", map_name=u.map,
+            extra={"vehicle": self.say_name(vid) if vid else "",
+                   "slot": slot or "", "map": u.map, "from_map": from_map})
 
     _MOUNT_FATES = ("eject", "kill", "keep")
 
@@ -26800,7 +27310,8 @@ class Match:
         out = [u for u in out if u.team == team and u.is_alive
                and u._match is self]
         order = {eid: n for n, eid in enumerate(self.turn_order)}
-        return sorted(out, key=lambda u: (order.get(u.id, len(order)), u.id))
+        return sorted(out, key=lambda u: (order.get(u.id, len(order)),
+                                          name_key(u.id)))
 
     def _status_modifier_records(self, e: "Entity"
                                  ) -> List[Tuple[dict, str]]:
@@ -28274,7 +28785,7 @@ class Match:
     def owned_zones(self, eid: str) -> List[Tuple["Map", str]]:
         """The zones naming `eid` as their owner, maps in order."""
         return [(mp, n) for mp in self.maps.values()
-                for n, z in sorted(mp.zones.items())
+                for n, z in by_name(mp.zones.items())
                 if isinstance(z, dict) and z.get(ZONE_OWNER_KEY) == eid]
 
     def _release_owned_zones(self, eid: str, corpse_kept: bool) -> None:
@@ -28354,15 +28865,24 @@ class Match:
             if loc is None or self.entities.get(r.id) is not r \
                     or self.wreck_seat(loc[2], r.mount_slot) is not None:
                 continue
+            slot = r.mount_slot
             if not r.is_aboard:
                 log.extend(self._off_the_wreck(r))
                 continue
-            sd = was.get(r.mount_slot) if isinstance(was, dict) else None
+            sd = was.get(slot) if isinstance(was, dict) else None
             x, y, corpse, mp = loc
-            log.extend(self._eject_rider(
+            got = self._eject_rider(
                 r, mp, (x, y) + tuple(self._corpse_footprint(corpse, mp)),
-                sd if isinstance(sd, dict) else {}))
+                sd if isinstance(sd, dict) else {}, tell=False)
+            if self.entities.get(r.id) is r and not r.is_aboard:
+                log.append(self._seat_gone_line(r, slot, cid))
+            log.extend(got)
         return log
+
+    def _seat_gone_line(self, r: "Entity", slot: str, vid: str) -> str:
+        return self.unit_line(
+            r.id, f"⤵️ `{r.id}`'s seat `{slot}` on `{vid}` is gone: it "
+                  f"stands at ({r.x},{r.y}).")
 
     def forget_unit_focus(self, eid: str) -> None:
         """Drop every user's `!ent focus` naming unit `eid` (L72)."""
@@ -29030,7 +29550,7 @@ class Match:
                     if tag_filter_matches(self.tile_tags(x, y, mp), val):
                         return True
                 return any(tag_filter_matches(self.zone_tags(zn), val)
-                           for zn in sorted(mp.zones_at(x, y)))
+                           for zn in by_name(mp.zones_at(x, y)))
         else:
             from formula import FormulaEngine, EvalCtx, FormulaError
             engine = FormulaEngine(self)
@@ -29768,8 +30288,8 @@ class Match:
             return False
         return self._visibility_visible(
             "corpse_visibility_condition", pov_team,
-            extras={"corpse_team": corpse_team, "tile_x": x, "tile_y": y,
-                    "tile_map": mp.name})
+            extras={"corpse_id": eid, "corpse_team": corpse_team,
+                    "tile_x": x, "tile_y": y, "tile_map": mp.name})
 
     def unbind_channel(self, channel_key: str) -> bool:
         """Unbind a channel. Returns False if it wasn't bound."""
@@ -29940,6 +30460,44 @@ class Match:
                     detached += 1
         return detached
 
+    def checked_tile_fields(self, fields: Dict[str, Any]) -> Dict[str, Any]:
+        """The fields a placement sets over its template's data (dotted
+        paths), each held to what a tile takes there, as `!tile set`
+        does."""
+        bad = {k for k in fields
+               if str(k).split(".")[0] in TILE_RESERVED_KEYS}
+        if bad:
+            raise VTTError(f"placement overrides may not use reserved keys: "
+                           f"{', '.join(sorted(bad))}.")
+        out: Dict[str, Any] = {}
+        for path, value in fields.items():
+            check_store_path(path, "tile path")
+            value = checked_facing_data(path, self.tile_data_value(path,
+                                                                   value))
+            checked_glyph_write(path, value, "tile")
+            checked_lifetime_when(path, value, zone=False)
+            out[path] = value
+        return out
+
+    def placed_tile_data(self, name: str,
+                         overrides: Optional[Dict[str, Any]]
+                         ) -> Dict[str, Any]:
+        """A copy of template `name`'s data with the placement `overrides`
+        (dotted paths) on top; raises what a placement refuses."""
+        tile: Dict[str, Any] = copy.deepcopy(self.tile_templates[name].data)
+        for path, value in self.checked_tile_fields(overrides or {}).items():
+            node = tile
+            segs = path.split(".")
+            for i, seg in enumerate(segs[:-1]):
+                node = node.setdefault(seg, {})
+                if not isinstance(node, dict):
+                    raise VTTError(
+                        f"tile template `{name}` holds a value at "
+                        f"'{'.'.join(segs[:i + 1])}', so `{path}` can't be "
+                        f"set under it.")
+            node[segs[-1]] = copy.deepcopy(value)
+        return tile
+
     def place_tile_template(
         self, name: str, x: int, y: int,
         *, overrides: Optional[Dict[str, Any]] = None,
@@ -29971,19 +30529,7 @@ class Match:
                 f"tile ({x},{y}) already has data; pass replace=True "
                 f"or delete first."
             )
-        tpl = self.tile_templates[name]
-        tile: Dict[str, Any] = copy.deepcopy(tpl.data)
-        if overrides:
-            bad = TILE_RESERVED_KEYS & overrides.keys()
-            if bad:
-                raise VTTError(
-                    f"placement overrides may not use reserved keys: "
-                    f"{', '.join(sorted(bad))}."
-                )
-            if FACING_FIELD in overrides:
-                overrides = dict(overrides, **{FACING_FIELD: self.checked_facing(
-                    overrides[FACING_FIELD])})
-            tile.update(copy.deepcopy(overrides))
+        tile = self.placed_tile_data(name, overrides)
         tile["_template"] = name
         mp.tiles[(x, y)] = tile
         # Units standing there step onto the new tile (#557).
@@ -30277,6 +30823,19 @@ class Match:
         return not (isinstance(cell, dict)
                     and isinstance(cell.get("_template"), str)) \
             and self.ground_name(mp) is not None
+
+    def tile_write(self, mp: "Map", x: int, y: int, path: str,
+                   value: Any) -> None:
+        """Set a field of a cell's tile data as a GM or a formula does: a
+        nested field of a cell that reads the map's ground starts from the
+        ground's, and a tile template placed this way arrives (#557)."""
+        under = None
+        if "." in path and self.from_ground(mp, mp.tiles.get((x, y))):
+            tpl = self.ground_template(mp)
+            under = tpl.data if tpl is not None else None
+        mp.tile_set_path(x, y, path, value, under=under)
+        if path == "_template":
+            self.tile_appeared(mp, x, y)
 
     @staticmethod
     def time_hooks_of(tpl: Any) -> List[str]:
@@ -31201,7 +31760,7 @@ class Match:
 
         def tie_key(e: "Entity") -> Tuple:
             if tiebreaker == "id":
-                return (e.id,)
+                return (name_key(e.id),)
             if tiebreaker == "insertion_order":
                 return (insertion_index.get(e.id, 1_000_000),)
             if tiebreaker == "random_stable":
@@ -31215,7 +31774,7 @@ class Match:
                 seed = f"{self._tie_salt()}:{rn}:{e.id}"
                 return (hashlib.sha256(seed.encode()).hexdigest(),)
             # default 'name'
-            return (e.name.lower(), e.id)
+            return (name_key(e.name.lower()), name_key(e.id))
 
         tb_var = str(self.rules.get("turnorder_tiebreak_var", "") or "")
         tb_dir = -1 if self.rules.get("turnorder_tiebreak_direction",
@@ -31278,18 +31837,18 @@ class Match:
                 # we fall back to team_name as the secondary key since
                 # those tiebreakers are entity-specific.
                 if tiebreaker == "id":
-                    return (team_name,)
+                    return (name_key(team_name),)
                 if tiebreaker == "insertion_order":
                     earliest = min(
                         insertion_index.get(m.id, 1_000_000) for m in members
                     )
-                    return (earliest, team_name)
+                    return (earliest, name_key(team_name))
                 if tiebreaker == "random_stable":
                     import hashlib
                     seed = (f"{self._tie_salt()}:{rn}:"
                             f"team:{team_name}")
                     return (hashlib.sha256(seed.encode()).hexdigest(),)
-                return (team_name.lower(), team_name)
+                return (name_key(team_name.lower()), name_key(team_name))
 
             def sort_group(members):
                 return sorted(members, key=member_key)
@@ -31744,7 +32303,7 @@ class Match:
             held = [self._skipping_statuses(self.entities[u]) for u in units
                     if u in self.entities]
             if held and all(held):
-                ent["skip"] = sorted({n for names in held for n in names})
+                ent["skip"] = by_name({n for names in held for n in names})
                 ent["skip_units"] = [u for u in units if u in self.entities]
 
     def _atb_forecast(self, n: int, notes: List[str]
@@ -31789,7 +32348,7 @@ class Match:
             for _ in range(n):
                 pick = min(bars.items(), key=lambda kv: (
                     max(0.0, (thr - kv[1][0]) / kv[1][1]), -kv[1][1],
-                    kv[0]))
+                    name_key(kv[0])))
                 t = max(0.0, (thr - pick[1][0]) / pick[1][1])
                 for v in bars.values():
                     v[0] += v[1] * t
@@ -32141,7 +32700,7 @@ class Match:
             e = self.entities.get(u)
             if e is None:
                 continue
-            matched = ", ".join(sorted(self._skipping_statuses(e)))
+            matched = ", ".join(by_name(self._skipping_statuses(e)))
             note = self.skip_note(u)
             log.append(self.unit_line(u, f"⏭️ `{u}`'s turn skipped{note}."))
             log.extend(self.fire_hook("on_turn_skipped", target_ids=[u],
@@ -32777,7 +33336,7 @@ class Match:
                 continue
             if u not in self.side_skipped:
                 self.side_skipped.append(u)
-            matched = ", ".join(sorted(self._skipping_statuses(e)))
+            matched = ", ".join(by_name(self._skipping_statuses(e)))
             note = self.skip_note(u)
             self.surface_log([self.unit_line(
                 u, f"⏭️ `{u}`'s turn skipped{note}.")])
@@ -33278,12 +33837,12 @@ class Match:
                         if self.rules.get("extra_turn_skippable", True)
                         else [])
             if skipping:
-                matched = ", ".join(sorted(skipping))
+                matched = ", ".join(by_name(skipping))
                 note = self.skip_note(eid)
                 log.append(self.unit_line(
                     eid, f"⏭️ `{eid}`'s extra turn skipped{note}."))
                 self._count_own_turn(eid, False)
-                stale = [n for n in sorted(skipping)
+                stale = [n for n in by_name(skipping)
                          if self._has_turn_tick(e, n)
                          and not self._ticks_on_extra_turn(e.status.get(n), n)]
                 if stale and self.rules.get("extra_turn_skip_warning", True):
@@ -33676,6 +34235,41 @@ class Match:
             c = [0, 0]
         self.own_turn_counts[eid] = [c[0] + 1, c[1] + (1 if acted else 0)]
 
+    def team_slip(self, team: str) -> Optional[str]:
+        """The team of this match a typed `team` nobody is on was probably
+        meant to be (`blu` for `blue`, `Red` for `red`), else None."""
+        var = str(self.rules.get("team_var", "team"))
+        names = {str(t) for t in self.team_data if t}
+        names.update(str(e.team) for e in self.entities.values()
+                     if e.team not in (None, ""))
+        for _mp, _x, _y, _cid, corpse in self.every_corpse():
+            ent = corpse.get("entity") if isinstance(corpse, dict) else None
+            cv = ent.get("vars") if isinstance(ent, dict) else None
+            t = cv.get(var) if isinstance(cv, dict) else None
+            if t not in (None, ""):
+                names.add(str(t))
+        if str(team) in names:
+            return None
+        near = near_names(str(team), names, self._similarity(), 1)
+        return near[0] if near else None
+
+    def _team_case_note(self, eid: str, team: Any) -> Optional[str]:
+        """The data warning for a unit put on a team whose name differs from
+        another team's in its capitals alone (`Red` beside `red`)."""
+        if not isinstance(team, str) or not team \
+                or not warn_once(("teamcase", self.id, team)):
+            return None
+        low = team.lower()
+        other = next((str(x.team) for x in self.entities.values()
+                      if x.id != eid and x.team is not None
+                      and str(x.team) != team
+                      and str(x.team).lower() == low), None)
+        if other is None or any(x.id != eid and x.team == team
+                                for x in self.entities.values()):
+            return None
+        return (f"⚠️ `{eid}` is on team `{team}`, and another unit on "
+                f"`{other}`: capitals tell teams apart (data_warnings).")
+
     def _root_team(self, e: "Entity") -> Any:
         """The team of `e`'s root body (a part counts as its parent's)."""
         root, seen = e, set()
@@ -33732,19 +34326,30 @@ class Match:
         except (TypeError, ValueError):
             return 100.0
 
-    def _atb_charge_rate(self, e: "Entity") -> float:
+    def _atb_charge_rate(self, e: "Entity",
+                         log: Optional[List[str]] = None) -> float:
         """Evaluate atb_charge_formula for `e` (self=e) → per-tick rate.
-        Malformed / non-numeric → 0.0 (the entity can't charge)."""
+        Malformed / non-numeric → 0.0 (the entity can't charge), named in
+        `log` once per command (the first such unit): a formula reading a
+        var no unit holds left "no one can act" as the whole answer."""
         src = str(self.rules.get("atb_charge_formula", "")).strip()
         if not src:
             return 0.0
-        from formula import FormulaEngine, EvalCtx, FormulaError
+        from formula import FormulaEngine, EvalCtx
         try:
             val = FormulaEngine(self).eval_expression(
                 src, EvalCtx(this=e.id, target=e.id))
-        except (FormulaError, Exception):
-            return 0.0
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            why = "" if isinstance(val, (int, float)) \
+                and not isinstance(val, bool) and math.isfinite(val) \
+                else f"gave {val!r}, which isn't a number"
+        except Exception as ex:
+            val, why = 0.0, f"failed: {ex}"
+        if why:
+            if log is not None and warn_once(("atb_rate", self.id)):
+                log.append(self.unit_line(
+                    e.id, f"⚠️ atb_charge_formula for `{e.id}` "
+                          f"{why.rstrip('.')}. "
+                          f"Without a charge rate a unit never acts."))
             return 0.0
         return float(val)
 
@@ -33808,7 +34413,7 @@ class Match:
                 e = self.entities.get(eid)
                 if e is None or not e.is_alive:
                     continue
-                rate = self._atb_charge_rate(e)
+                rate = self._atb_charge_rate(e, log)
                 if rate <= 0:
                     continue
                 cur = self._atb_charge(e, log)
@@ -33818,7 +34423,7 @@ class Match:
                            "no one can act.")
                 return None
             # Soonest fills; ties broken by higher rate, then id (stable).
-            entries.sort(key=lambda t: (t[0], -t[2], t[1]))
+            entries.sort(key=lambda t: (t[0], -t[2], name_key(t[1])))
             min_time = entries[0][0]
             if min_time > 0:
                 for (_t, eid, rate) in entries:
@@ -33994,7 +34599,7 @@ class Match:
                 if new_cur in self.entities else set()
             self._atb_last_skipped = bool(skipping)
             if skipping:
-                matched = ", ".join(sorted(skipping))
+                matched = ", ".join(by_name(skipping))
                 note = self.skip_note(new_cur)
                 log.append(self.unit_line(
                     new_cur, f"⏭️ `{new_cur}`'s turn skipped{note}."))
@@ -34267,10 +34872,14 @@ class Match:
                            if eid in self.round_acted else
                            "It hasn't had its turn this round yet.")
         if atb:
+            def tidy(x: float) -> Any:
+                # A bar's stored 24.999999999999986 reads 25 (the stored
+                # number stays: it orders the turns).
+                return self._atb_clean_num(round(x, 6))
             out.append(
                 f"ATB: bar `{self.rules.get('atb_charge_var', 'atb_charge')}`"
-                f" = {self._atb_clean_num(self._atb_charge(e))}, rate "
-                f"{self._atb_clean_num(self._atb_charge_rate(e))} per tick "
+                f" = {tidy(self._atb_charge(e))}, rate "
+                f"{tidy(self._atb_charge_rate(e))} per tick "
                 f"(atb_charge_formula), threshold "
                 f"{self._atb_clean_num(self._atb_threshold_value())}: the "
                 f"bar that fills soonest acts (ties: higher rate, then id).")
@@ -34343,7 +34952,7 @@ class Match:
     def skips_seen(self, e: "Entity", pov: Optional[str]) -> List[str]:
         """The statuses skipping `e`'s turns that the view of team `pov`
         sees (None = all of them)."""
-        return sorted(n for n in self._skipping_statuses(e)
+        return by_name(n for n in self._skipping_statuses(e)
                       if self.status_visible_to(n, e.status.get(n), pov,
                                                 eid=e.id))
 
@@ -34356,7 +34965,7 @@ class Match:
 
         def text(names: List[str]) -> str:
             return f" ({', '.join(names)})" if names else ""
-        full = sorted(self._skipping_statuses(e))
+        full = by_name(self._skipping_statuses(e))
         by: Dict[Tuple[str, ...], List[str]] = {}
         for t in self._line_teams():
             by.setdefault(tuple(self.skips_seen(e, t)), []).append(t)
@@ -34426,7 +35035,7 @@ class Match:
             # is skipped again (T9: the pass ended on it as if everyone
             # were skippable, and the round rested on the stunned unit).
             seen.add(cur)
-            matched = ", ".join(sorted(skipping))
+            matched = ", ".join(by_name(skipping))
             note = self.skip_note(cur)
             # A skipped turn is this round's turn.
             self._mark_acted(cur)
@@ -34706,25 +35315,29 @@ class Match:
         # Who may read the trace (V38).
         _seen = lambda t: self.tile_visible_to(x, y, t, mp)
         about = _hook_line_tag(self, entity_id or "")
+        mark = self._surface_mark()
         try:
             result = run_in_hook_chain(
                 self, lambda: engine.eval_program(formula_src, ctx))
             if result is HOOK_SPENT:
                 return []
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ tile ({x},{y}) hook `{when}`{tag} FAILED: {ex}"))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ tile ({x},{y}) hook `{when}`{tag} FAILED: {ex}")), True)
         except Exception as ex:
             # Defensive: any non-FormulaError exception is a bug, but
             # don't bring down the move on it.
             ref = crash_ref(f"tile ({x},{y}) hook `{when}`{tag}", ex)
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ tile ({x},{y}) hook `{when}`{tag} "
-                f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
-            f"⚙️ tile ({x},{y}) hook `{when}` fired{tag}", result))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ tile ({x},{y}) hook `{when}`{tag} "
+                    f"CRASHED{ref}: {type(ex).__name__}: {ex}")), True)
+        return self.said_with(mark, self._hook_lines_about(
+            entity_id, about, seen=_seen, lines=self._hook_fired(
+                f"⚙️ tile ({x},{y}) hook `{when}` fired{tag}", result)))
 
     def _hook_lines_about(self, entity_id: Optional[str], about: str,
                           lines: List[str],
@@ -34855,23 +35468,27 @@ class Match:
         # Who may read the trace (V38).
         _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
+        mark = self._surface_mark()
         try:
             result = run_in_hook_chain(
                 self, lambda: engine.eval_program(formula_src, ctx))
             if result is HOOK_SPENT:
                 return []
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ zone `{name}` hook `{when}`{tag} FAILED: {ex}"))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ zone `{name}` hook `{when}`{tag} FAILED: {ex}")), True)
         except Exception as ex:
             ref = crash_ref(f"zone `{name}` hook `{when}`{tag}", ex)
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ zone `{name}` hook `{when}`{tag} "
-                f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
-            f"⚙️ zone `{name}` hook `{when}` fired{tag}", result))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ zone `{name}` hook `{when}`{tag} "
+                    f"CRASHED{ref}: {type(ex).__name__}: {ex}")), True)
+        return self.said_with(mark, self._hook_lines_about(
+            entity_id, about, seen=_seen, lines=self._hook_fired(
+                f"⚙️ zone `{name}` hook `{when}` fired{tag}", result)))
 
     # ---- footprint-aware movement hook firing ------------------------
     # A large entity fires tile/zone movement hooks per CELL it covers:
@@ -34968,7 +35585,7 @@ class Match:
         for (cx, cy) in old_cells:
             if (cx, cy) in nc:
                 continue
-            for name in sorted(set(mp.zones_at(cx, cy))):
+            for name in by_name(set(mp.zones_at(cx, cy))):
                 if name in leaving and stays():
                     log.extend(self.fire_zone_hook("on_exit", name, eid, cx, cy, mp))
                     leaving.discard(name)
@@ -34994,7 +35611,7 @@ class Match:
         for (cx, cy) in new_cells:
             if (cx, cy) in oc:
                 continue
-            for name in sorted(set(mp.zones_at(cx, cy))):
+            for name in by_name(set(mp.zones_at(cx, cy))):
                 if name in entering and stays():
                     log.extend(self.fire_zone_hook("on_enter", name, eid, cx, cy, mp))
                     entering.discard(name)
@@ -35016,7 +35633,7 @@ class Match:
         log: List[str] = []
         stopped: set = set()
         for (cx, cy) in cells:
-            for name in sorted(set(mp.zones_at(cx, cy))):
+            for name in by_name(set(mp.zones_at(cx, cy))):
                 if name not in stopped and stays():
                     log.extend(self.fire_zone_hook("on_stop", name, eid, cx, cy, mp))
                     stopped.add(name)
@@ -35059,7 +35676,7 @@ class Match:
                     raise SpatialCheckError(
                         f"map `{mp.name}`: zones {sorted(want - names)} hold "
                         f"`{when}` but the hook index missed them")
-            for name in sorted(names):
+            for name in by_name(names):
                 if name not in mp.zones:
                     continue
                 # tile_x/tile_y default to None for time hooks (no single
@@ -35142,7 +35759,7 @@ class Match:
             mp = self.maps.get(mname)
             if mp is None:
                 continue
-            for name in sorted(mp.zones):
+            for name in by_name(mp.zones):
                 z = mp.zones.get(name)
                 data = z.get("data") if isinstance(z, dict) else None
                 if _lifetime_number(data) is not None and _counts(
@@ -35210,6 +35827,12 @@ class Match:
                 log.extend(self.expire_zone(key, mp))
             else:
                 log.extend(self.expire_tile(key[0], key[1], mp))
+        if due and self._grants_present():
+            # What an expired zone or tile granted ends with it, as with one
+            # a formula deletes: it lasted to the end of the command, so the
+            # next turn's ticks still ran on it and the turn's autosave held
+            # it (`!undo turn 1` came back to the board it left).
+            log.extend(self.sync_zone_grants())
         return log
 
     def _lifetime_clocks_held(self) -> bool:
@@ -35331,23 +35954,27 @@ class Match:
         # Who may read the trace (V38).
         _seen = lambda t: self.zone_visible_to(name, t, mp)
         about = _hook_line_tag(self, entity_id or "")
+        mark = self._surface_mark()
         try:
             result = run_in_hook_chain(
                 self, lambda: engine.eval_program(formula_src, ctx))
             if result is HOOK_SPENT:
                 return []
         except FormulaError as ex:
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ zone `{name}` hook `{when}`{tag} FAILED: {ex}"))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ zone `{name}` hook `{when}`{tag} FAILED: {ex}")), True)
         except Exception as ex:
             ref = crash_ref(f"zone `{name}` hook `{when}`{tag}", ex)
-            return self._hook_lines_about(entity_id, about, seen=_seen, lines=hook_output(
-                self, "error",
-                f"⚠️ zone `{name}` hook `{when}`{tag} "
-                f"CRASHED{ref}: {type(ex).__name__}: {ex}"))
-        return self._hook_lines_about(entity_id, about, seen=_seen, lines=self._hook_fired(
-            f"⚙️ zone `{name}` hook `{when}` fired{tag}", result))
+            return self.said_with(mark, self._hook_lines_about(
+                entity_id, about, seen=_seen, lines=hook_output(
+                    self, "error",
+                    f"⚠️ zone `{name}` hook `{when}`{tag} "
+                    f"CRASHED{ref}: {type(ex).__name__}: {ex}")), True)
+        return self.said_with(mark, self._hook_lines_about(
+            entity_id, about, seen=_seen, lines=self._hook_fired(
+                f"⚙️ zone `{name}` hook `{when}` fired{tag}", result)))
 
     # ---- status definitions (self-describing statuses) --------------
     # A status DEFINITION holds the behaviour a status of that name has:
@@ -35470,7 +36097,7 @@ class Match:
         check_status_name(new)
         if new in self.status_definitions:
             raise DuplicateId(f"Status definition '{new}' already exists.")
-        clash = sorted(e.id for e in self.entities.values()
+        clash = by_name(e.id for e in self.entities.values()
                        if old in e.status and new in e.status)
         if clash:
             raise VTTError(f"{', '.join(f'`{c}`' for c in clash)} already "
@@ -35930,6 +36557,36 @@ class Match:
             return inst[key]
         return self.status_def_view(sname, self.status_level(inst)).get(key)
 
+    def status_path_write(self, sname: str, inst: Dict[str, Any],
+                          path: str, value: Any, where: str) -> None:
+        """Store `value` at the dotted `path` of status instance `inst` (in
+        place; the caller emits the change). A nested path whose top field
+        only the definition or a level entry holds starts from what they
+        give: `aura.radius` written alone would replace the whole `aura`
+        (an instance's own key wins whole). Raises VTTError, changing
+        nothing, when the path runs through a value that isn't a dict."""
+        segs = path.split(".")
+        if len(segs) == 1:
+            inst[path] = value
+            return
+        top = segs[0]
+        if top in inst:
+            box = copy.deepcopy(inst[top])
+        else:
+            got = None if top in STATUS_LEVEL_EXCLUDED else \
+                self.status_def_view(sname, self.status_level(inst)).get(top)
+            box = copy.deepcopy(got) if isinstance(got, dict) else {}
+        cur: Any = box
+        for i, seg in enumerate(segs[1:], 1):
+            if not isinstance(cur, dict):
+                raise VTTError(f"{where} value at '{'.'.join(segs[:i])}' is "
+                               f"{type(cur).__name__}, not a dict.")
+            if i == len(segs) - 1:
+                cur[seg] = value
+            else:
+                cur = cur.setdefault(seg, {})
+        inst[top] = box
+
     @staticmethod
     def status_level(inst: Any) -> Any:
         """A status instance's level (1 when it has none, as an application
@@ -36081,8 +36738,7 @@ class Match:
                  "status": status, "unit": hit["unit"],
                  "target": target_id or "", "matched": what,
                  "tags": ", ".join(action_tags), "field": hit["field"]}
-        text = self._MSG_FMT_RE.sub(
-            lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+        text = self.actor_message(fmt, actor_id, fixed)
         if hit["error"]:
             text += (f" (its `{hit['field']}{UNLESS_SUFFIX}` formula failed: "
                      f"{hit['error']})")
@@ -36154,8 +36810,7 @@ class Match:
                           else f"keeps it from targeting {src}"),
                  "kind": hit["kind"], "field": hit["field"],
                  "tags": ", ".join(action_tags)}
-        text = self._MSG_FMT_RE.sub(
-            lambda mo: str(fixed.get(mo.group(1), mo.group(0))), fmt)
+        text = self.actor_message(fmt, actor_id, fixed)
         if hit["error"]:
             text += (f" (its `{hit['field']}{UNLESS_SUFFIX}` formula failed: "
                      f"{hit['error']})")
@@ -36232,7 +36887,7 @@ class Match:
                     break
             if ok:
                 _walk(node, root)
-        for sname in sorted(e.status):
+        for sname in by_name(e.status):
             inst = e.status.get(sname)
             if status_suppressed(inst):
                 continue        # #340: a suppressed status gives nothing
@@ -36767,6 +37422,7 @@ class Match:
         line about `e`. A missing field is never named (records are built
         a field at a time)."""
         from action import ALLOWED_TARGET_TYPES, REACTS_ON
+        from formula import unknown_calls
         from formula_index import ACTION_FIELD_MODES, stored_problem
         leaves: List[Tuple[List[str], Any]] = []
         keys: List[str] = [k for k in path.split(".") if k.startswith("__")]
@@ -36797,10 +37453,17 @@ class Match:
             if near and warn_once(("dunder", self.id, e.id, k)):
                 out.append(f"⚠️ `{e.id}`: `{k}` isn't a var the engine "
                            f"reads; did you mean `{near[0]}`? (data_warnings)")
+        if path == str(self.rules.get("team_var", "team")):
+            note = self._team_case_note(e.id, value)
+            if note:
+                out.append(note)
         ov = e.vars.get("__temp_hp_sources")
         raw = ov if (isinstance(ov, str) and ov.strip()) \
             else self.rules.get("temp_hp_sources", "shields")
         shield_roots = {r.strip() for r in str(raw).split(",") if r.strip()}
+
+        sides = {str(self.rules.get("footprint_width_var", "footprint_w")),
+                 str(self.rules.get("footprint_height_var", "footprint_h"))}
 
         def num(v: Any) -> bool:
             return isinstance(v, (int, float)) and not isinstance(v, bool)
@@ -36822,6 +37485,11 @@ class Match:
                         prob = "an action's body is a formula text"
             if FORMULAS_KEY in segs:
                 prob = self._stored_formula_problem(segs, v) or prob
+            if prob is None and field == "target" and len(segs) > 2 \
+                    and segs[-3] == PASSIVES_KEY:
+                bad = watched_path_problem(v)
+                if bad:
+                    prob = f"a passive's target {bad.rstrip('.')}"
             if prob is None and "modifiers" in segs and field == "op" \
                     and v not in MODIFIER_OPS:
                 prob = (f"`{v}` isn't a modifier op "
@@ -36832,9 +37500,47 @@ class Match:
             if prob is None and len(segs) == 3 and segs[0] in shield_roots \
                     and field in ("amount", "priority") and not num(v):
                 prob = f"a shield's {field} is a number"
+            if prob is None and "status_immune" in segs[:-1]:
+                prob = ("immunities are a list of status names and `tag:` "
+                        "words (`status_immune burn,tag:poison`)")
+            if prob is None and field == "status_resist" and v is not None:
+                prob = ("resistances are set per status "
+                        "(`status_resist.burn 2`)")
+            if prob is None and segs[0] == PASSIVES_KEY and len(segs) == 3 \
+                    and field in ("when", "formula") \
+                    and warn_once(("ownpassive", self.id, e.id, segs[1])):
+                out.append(f"⚠️ `{e.id}`.{where}: a `passives` entry runs in "
+                           f"a status or in a container under the "
+                           f"passive_sources roots (`equipped`); a unit's "
+                           f"own are made with `!passive add` "
+                           f"(data_warnings).")
+            if prob is None and len(segs) == 1 and field in sides:
+                try:
+                    ok = float(v) >= 1 and float(v) == int(float(v))
+                except (TypeError, ValueError, OverflowError):
+                    ok = False
+                if not ok:
+                    prob = "a body's side is a whole number, 1 or more"
             if prob and warn_once(("data", self.id, e.id, where)):
                 out.append(f"⚠️ `{e.id}`.{where}: {prob}; the engine "
                            f"can't use it (data_warnings).")
+            elif prob is None and isinstance(v, str) and (
+                    FORMULAS_KEY in segs or "actions" in segs
+                    and field in ACTION_FIELD_MODES
+                    and segs[-3:-2] == ["actions"]):
+                # A call to a function the match lacks, as a unit arriving
+                # with one is named (#371): it failed at its first use.
+                lacks = unknown_calls(v, self.formula_functions)
+                if lacks and warn_once(("lacks", self.id, e.id,
+                                        tuple(lacks))):
+                    out.append(
+                        f"⚠️ `{e.id}`.{where} calls "
+                        + ", ".join(f"`{fn}`" for fn in lacks)
+                        + f", which {'is' if len(lacks) == 1 else 'are'} "
+                        f"neither built in nor a `!func` of this match: it "
+                        f"fails until `!func def` makes "
+                        f"{'it' if len(lacks) == 1 else 'them'} "
+                        f"(data_warnings).")
         tag = self.unit_tag(e.id)
         return [tag + ln for ln in out]
 
@@ -36937,6 +37643,9 @@ class Match:
                 if why is not None:
                     broken.append(f"`{where}`: {why}")
         out: List[str] = []
+        note = self._team_case_note(e.id, e.team)
+        if note:
+            out.append(self.unit_tag(e.id) + note)
         if broken and warn_once(("broken", self.id, e.id, tuple(broken))):
             more = len(broken) - 3
             out.append(self.unit_tag(e.id) + f"⚠️ `{e.id}` holds formulas "
@@ -37541,11 +38250,15 @@ class Match:
         # the stacking applies (that instance keeps its own data).
         seed = {k: v for k, v in inst.items()
                 if k not in (STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY)}
+        refused: List[str] = []
         for lv, du in moves:
             if to_eid not in self.entities:
                 break
-            log += self.apply_status(to_eid, name, lv, du, seed_data=seed)
-        landed = (to_eid in self.entities
+            log += self.apply_status(to_eid, name, lv, du, seed_data=seed,
+                                     refused=refused)
+        # A destination holding the status already and refusing this one
+        # took nothing.
+        landed = (to_eid in self.entities and len(refused) < len(moves)
                   and name in self.entities[to_eid].status)
         return landed, log
 
@@ -37702,8 +38415,8 @@ class Match:
                         when, this_id)
                     # The tick's own say() lines read before what follows
                     # it (pass 80: the countdown's "loses burn" came
-                    # first).
-                    log.extend(tick_log + self._take_surfaced(mark))
+                    # first), its failure included.
+                    log.extend(self.said_with(mark, tick_log, True))
                 # Automatic durations (#233): after the tick, at the
                 # status's duration_when.
                 e = self.entities.get(eid)
@@ -38205,7 +38918,7 @@ class Match:
                   and meta.get("pov") != "omniscient"}
         teams.discard(None)
         teams.discard("")
-        return sorted(str(t) for t in teams)
+        return by_name(str(t) for t in teams)
 
     def status_blocked(self, eid: str, name: str, reason: str,
                        level: Any, duration: Any, source: Optional[str],
@@ -38995,7 +39708,8 @@ class Match:
             said.add(key)
             lines.append(
                 f"⚠️ This match has its own {definitions_text(differs)}, "
-                f"different from template `{name}`'s; the match's stay "
+                f"different from template `{name}`'s; the match's "
+                f"{'stays' if len(differs) == 1 else 'stay'} "
                 f"(`!template definitions {name}`).")
         return self.private_lines(lines) if lines else []
 
@@ -39049,11 +39763,7 @@ class Match:
             return
         self.sync_var_names(e)
         r = self.rules
-        vitals = {str(r.get("hp_var", "hp")), str(r.get("max_hp_var",
-                                                        "max_hp")),
-                  str(r.get("turnorder_var", "initiative"))}
         team_v = str(r.get("team_var", "team"))
-        num_v, text_v, total_v = self.size_names()
         for path, value in sets.items():
             path = str(path)
             who = f"{where} `set.{path}`"
@@ -39063,39 +39773,11 @@ class Match:
                     raise VTTError(f"{who}: a display name is text.")
                 e.name = str(value).strip()
                 continue
-            check_store_path(path, f"{who}: the path")
-            msg = reserved_var_path_error(path, who)
-            if msg:
-                raise VTTError(msg)
-            segs = path.split(".")
-            if TEMPLATE_MARKER in segs or TEMPLATE_REMOVED in segs:
-                raise VTTError(f"{who}: `{TEMPLATE_MARKER}` / "
-                               f"`{TEMPLATE_REMOVED}` belong to partial "
-                               f"templates and can't be set.")
-            if len(segs) > 1 and segs[0] in vitals | {team_v, num_v}:
-                raise VTTError(f"{who}: `{segs[0]}` holds one value; "
-                               f"nothing nests under it.")
-            if segs[0] in (text_v, total_v):
-                raise VTTError(f"{who}: `{segs[0]}` is derived from "
-                               f"`{num_v}`; set the size number there.")
-            if segs[0] == HOME_TEAM_KEY:
-                raise VTTError(f"{who}: " + home_team_write_error(
-                    None, team_v))
-            value = _own_value(value)
-            check_live_markers(value, who)
+            value = checked_new_var(
+                path, value, r.get, who,
+                sources=self._effective_passive_sources(e),
+                known_funcs=self.formula_functions.keys())
             check_no_value_ancestor(e.vars, path, who)
-            value = checked_tag_vars(path, value,
-                                     str(r.get("tags_var", "tags")), who)
-            checked_glyph_write(path, value, who,
-                                ("", str(r.get("disguise_var",
-                                               "disguise"))))
-            check_effect_write(path, value, str(r.get(
-                "sprite_effects_var", SPRITE_EFFECTS_KEY)), who)
-            bad = held_passive_write_problem(
-                path, value, self._effective_passive_sources(e),
-                self.formula_functions.keys())
-            if bad:
-                raise VTTError(f"{who}: {bad}")
             if path == team_v:
                 # A direct team write (#344): the home team of a unit
                 # arriving with team statuses.
@@ -39612,9 +40294,10 @@ class Match:
                         t = self._template_library().get(at)
                         if not (isinstance(t, dict)
                                 and t.get("kind") == "partial"):
-                            raise VTTError("it is no longer in this server's "
-                                           "library, only pinned in this "
-                                           "match")
+                            raise VTTError(
+                                "it is no longer in this server's library"
+                                + (", only pinned in this match"
+                                   if at in self.template_pins else ""))
                     at = name
                 for at in marker_names(m):
                     self.resolve_partial(at, fresh=False)
@@ -40066,6 +40749,11 @@ class Match:
                        f"which holds it there")
             else:
                 why = f"`{path}` on `{e.id}` has no layer `{name}`"
+            # A partial the caller may not read stays unnamed (V19).
+            ws, viewer = CURRENT_WORKSPACE.get(), TEMPLATE_VIEWER.get()
+            if ws is not None and viewer is not None:
+                private = private_template_names(ws.templates, viewer)
+                on = [PRIVATE_REF_TEXT if x in private else x for x in on]
             raise VTTError(why + (
                 f". Its layers: {', '.join(f'`{x}`' for x in on)}." if on
                 else ". It has no layers of its own."))
@@ -40227,6 +40915,7 @@ class Match:
             if found:
                 log += self.template_change(
                     e, olds, template_marker_list(now, path), "resync")
+                log += self.settle_hook_deaths()
         return log
 
     def detach_container(self, e: "Entity", path: str) -> str:
@@ -40409,6 +41098,12 @@ class Match:
         # Its passives, clamps, statuses and name as a stored template's are
         # checked (they used to fail as raw "Runtime error: 'id'").
         check_unit_form(d, "summon")
+        hp_name = str(self.rules.get("hp_var", "hp"))
+        if hp_name in d and hp_name not in (d.get("vars") or {}):
+            raise VTTError(
+                f"summon: `{hp_name}` stands beside `vars`, where nothing "
+                f"reads it. A unit's values go under `vars`: {{'name': 'Imp', "
+                f"'vars': {{'{hp_name}': 3}}}}.")
         prefix = id_prefix or template.get("name") or template.get("id") or "summon"
         if exact_id is not None:
             # A chosen id (W24): refused when taken, never numbered.
@@ -40919,6 +41614,38 @@ class Match:
                     PACKET_KILLER.reset(token)
         return log
 
+    # ---- Units a hook wrote in the middle of another unit's write ----
+    def note_hook_write(self, eid: str) -> None:
+        """A var or template hook wrote unit `eid` while another write was
+        under way: its death check waits for the end of that write."""
+        if eid in self.entities and eid not in self._hook_written:
+            killer, source = self.kill_credit(eid)
+            self._hook_written[eid] = (
+                (self.id, eid, killer, source) if killer or source else None)
+
+    def settle_hook_deaths(self) -> List[str]:
+        """The death checks of the units note_hook_write recorded, in the
+        order they were written, each with its kill credit; nothing while a
+        write is still under way (its end runs them). Without them a unit
+        brought to its death condition by another unit's var hook (a raw hp
+        write in an on_var_written passive) stood there alive until its
+        next change."""
+        log: List[str] = []
+        if not self._hook_written or self._var_event_depth:
+            return log
+        waiting = self._hook_written
+        self._hook_written = {}
+        for eid, credit in waiting.items():
+            if eid not in self.entities:
+                continue
+            token = PACKET_KILLER.set(credit) if credit is not None else None
+            try:
+                log.extend(self.check_death(eid))
+            finally:
+                if token is not None:
+                    PACKET_KILLER.reset(token)
+        return log
+
     def hold_mark(self) -> Tuple[Dict[str, Any], Set[str]]:
         """The death holds as they stand (#649), for a rollback to put
         back (L138: a rolled-back hit kept the queue entry and its kill
@@ -41250,9 +41977,13 @@ class Match:
         chain_tok = (DEATH_KILLER.set((self.id, killer))
                      if killer is not None else None)
         try:
-            log = self.fire_hook("on_death", target_ids=[entity_id],
-                                 extras={"killer": killer,
-                                         "death_cause": cause_src})
+            # The death's line first, then what the death sets off.
+            log = self._announce("death_message_format", entity_id, dead_name,
+                                 dead_x, dead_y, dead_vars,
+                                 map_name=dead_map, extra=line_extra)
+            log += self.fire_hook("on_death", target_ids=[entity_id],
+                                  extras={"killer": killer,
+                                          "death_cause": cause_src})
             # Statuses that end at their bearer's death (on_death), after
             # the on_death passives read them, before the corpse is made.
             if entity_id in self.entities:
@@ -41263,9 +41994,6 @@ class Match:
             if entity_id not in self.entities:
                 self.log_event("death", entity=entity_id, name=dead_name,
                                x=dead_x, y=dead_y)
-                self._announce("death_message_format", entity_id, dead_name,
-                               dead_x, dead_y, dead_vars, map_name=dead_map,
-                               extra=line_extra)
                 return log
             result = self._effective_death_result(e)
             # What a zone held on the body goes with its life (#136): the
@@ -41307,9 +42035,6 @@ class Match:
                     part.remove(despawn=False, defer_riders=True)
             self.log_event("death", entity=entity_id, name=dead_name,
                            x=dead_x, y=dead_y)
-            self._announce("death_message_format", entity_id, dead_name,
-                           dead_x, dead_y, dead_vars, map_name=dead_map,
-                           extra=line_extra)
         finally:
             self._death_processing = max(0, self._death_processing - 1)
             self._dying_ids.discard(entity_id)
@@ -41370,19 +42095,19 @@ class Match:
     def _announce(self, rule: str, eid: str, name: str, x: Any, y: Any,
                   unit_vars: Dict[str, Any], part_of: str = "",
                   map_name: Optional[str] = None,
-                  extra: Optional[Dict[str, Any]] = None) -> None:
-        """Show the `rule` line (death_message_format /
-        revive_message_format) for unit `eid`, tagged for the channel-view
-        filter, through surface_log (the running command shows it last).
-        `extra`: placeholders beyond the unit's (a death's #515 ones)."""
+                  extra: Optional[Dict[str, Any]] = None) -> List[str]:
+        """The `rule` line (death_message_format, revive_message_format,
+        put_down_message_format) for unit `eid`, tagged for the channel-view
+        filter; [] when the format is empty. The caller puts it in its log
+        where it happened, before what it set off. `extra`: placeholders
+        beyond the unit's (a death's #515 ones)."""
         fmt = str(self.rules.get(rule, "") or "")
         if not fmt:
-            return
+            return []
         text = self.render_unit_message(fmt, eid, name, x, y, unit_vars,
                                         part_of=part_of, extra=extra)
-        self.surface_log([f"{UNIT_LINE_TAG}{self.id}|{eid}|{x}|{y}|"
-                          f"{map_name or ''}{UNIT_LINE_TAG}"
-                          f"{soft_breaks(text)}"])
+        return [f"{UNIT_LINE_TAG}{self.id}|{eid}|{x}|{y}|"
+                f"{map_name or ''}{UNIT_LINE_TAG}{soft_breaks(text)}"]
 
     def render_unit_message(self, fmt: str, eid: str, name: str, x: Any,
                             y: Any, unit_vars: Dict[str, Any],
@@ -41455,6 +42180,19 @@ class Match:
                 break
             text = new
         return self._MSG_FMT_RE.sub(sub, text)
+
+    def actor_message(self, fmt: str, actor_id: Optional[str],
+                      extra: Dict[str, Any]) -> str:
+        """A refusal format of an action: the `extra` placeholders, then
+        the acting unit's ({name}, {x}, {y}, {team}, its vars), as every
+        action_*_message_format takes them."""
+        e = self.entities.get(actor_id or "")
+        if e is None:
+            return self.render_unit_message(fmt, actor_id or "",
+                                            actor_id or "", "", "", {},
+                                            extra=extra)
+        return self.render_unit_message(fmt, e.id, e.name, e.x, e.y, e.vars,
+                                        e.part_of or "", extra=extra)
 
     def var_schema_set(self) -> Optional["SchemaSet"]:
         """#192: this match's system's var schemas (read live through the
@@ -41543,7 +42281,7 @@ class Match:
             return []
         schemas = SchemaSet(lib)
         out: List[str] = []
-        for eid in sorted(self.entities):
+        for eid in by_name(self.entities):
             e = self.entities[eid]
             _v, probs = schema_check(schemas, "", copy.deepcopy(e.vars),
                                      e.vars, self._schema_unit_known,
@@ -41643,6 +42381,7 @@ class Match:
                      ) -> Tuple[bool, List[str]]:
         """kill_entity's two steps, run with the kill's credit set."""
         effects = str(self.rules.get("default_kill_function_effects", "")).strip()
+        mark = self._surface_mark()
         if effects:
             from formula import FormulaEngine, EvalCtx, FormulaError
             engine = FormulaEngine(self)
@@ -41665,10 +42404,12 @@ class Match:
         # tripped natural death and removed the entity; only run the
         # pipeline if it's still present.
         was_part = before.is_part
-        log: List[str] = []
+        # What the effects set off (often the death itself) reads here, after
+        # what the caller has logged so far.
+        log = self._take_surfaced(mark)
         if self.entities.get(eid) is before and not (
                 was_part and before.vars.get("__part_destroyed")):
-            log = self._process_death(eid)
+            log += self._process_death(eid)
         # A killed body part is destroyed IN PLACE (lingers as a dead limb),
         # so "still in the match" does not mean "not killed" — count it as
         # killed once it carries the __part_destroyed latch.
@@ -41859,13 +42600,13 @@ class Match:
         self._leave_turns(p.id)
         self.log_event("part_destroyed", entity=p.id, name=p.name,
                        part_of=p.part_of or "")
-        self._announce("death_message_format", p.id, p.name, p.x, p.y,
-                       p.vars, part_of=p.part_of or "", map_name=p.map,
-                       extra=self.death_line_extra(p.id))
+        log = self._announce("death_message_format", p.id, p.name, p.x, p.y,
+                             p.vars, part_of=p.part_of or "", map_name=p.map,
+                             extra=self.death_line_extra(p.id))
         killer, cause_src = self.kill_credit(p.id)
         dying = PARTS_DYING.set(PARTS_DYING.get() | {p.id})
         try:
-            log = self._part_death_hooks(p, killer, cause_src, cascade)
+            log += self._part_death_hooks(p, killer, cause_src, cascade)
         finally:
             PARTS_DYING.reset(dying)
         # A destroyed limb LINGERS attached (it doesn't route through
@@ -42344,6 +43085,14 @@ class Match:
                 f"corpse `{cid}`: `{top}` is derived by the engine (sizes); "
                 f"write its size number instead.")
 
+    def _corpse_rule(self, corpse: Any) -> Callable[[str, Any], Any]:
+        """Reads a gamerule as a corpse does: a rule naming a var gives the
+        name the body was kept under."""
+        ent = corpse.get("entity") if isinstance(corpse, dict) else None
+        names = (ent or {}).get("var_names") or {}
+        return lambda key, default=None: names.get(key) or self.rules.get(
+            key, default)
+
     def corpse_vars_of(self, cid: str) -> Optional[Dict[str, Any]]:
         """The vars of the corpse of `cid` (the stored dict, read only), or
         None without a corpse."""
@@ -42380,8 +43129,14 @@ class Match:
         value before (None when absent). Store checks only (see above)."""
         x, y, corpse, mp = self._corpse_rec(cid)
         self._corpse_write_check(cid, path, corpse)
+        who = f"corpse `{cid}`"
+        value = checked_new_var(path, value, self._corpse_rule(corpse), who,
+                                known_funcs=self.formula_functions.keys())
+        num_v = self._corpse_rule(corpse)("size_num_var", "size_num")
+        if path == num_v:
+            value = self.checked_size_value(value, f"{who}.{num_v}")
         cur = jcopy(self.corpse_vars_of(cid) or {})
-        check_no_value_ancestor(cur, path, f"corpse `{cid}`")
+        check_no_value_ancestor(cur, path, who)
         keys = path.split(".")
         node = cur
         for k in keys[:-1]:
@@ -42729,6 +43484,7 @@ class Match:
             # state (matching on_death's "see settled state" contract).
             # Skipped silently when the rule is empty.
             effects = str(self.rules.get("default_revive_function_effects", "")).strip()
+            mark = self._surface_mark()
             if effects and self.entities.get(e.id) is e:
                 from formula import FormulaEngine, EvalCtx, FormulaError
                 engine = FormulaEngine(self)
@@ -42740,6 +43496,7 @@ class Match:
                     self.surface_log([self.unit_tag(e.id)
                                       + f"⚠️ default_revive_function_effects "
                                         f"for `{e.id}` failed: {ex}"])
+            spawn_log += self._take_surfaced(mark)
         finally:
             self._death_check_suppressed_ids.discard(e.id)
         # on_revive fires with death checks active again — by now the
@@ -42759,8 +43516,10 @@ class Match:
         # healed entity passes this check as a no-op.
         if e.id in self.entities:
             self.log_event("revive", entity=e.id, name=e.name)
-            self._announce("revive_message_format", e.id, e.name, e.x, e.y,
-                           e.vars, part_of=e.part_of or "", map_name=e.map)
+            # The line first, then what coming back set off.
+            spawn_log = self._announce(
+                "revive_message_format", e.id, e.name, e.x, e.y, e.vars,
+                part_of=e.part_of or "", map_name=e.map) + spawn_log
         death_log: List[str] = []
         if e.id in self.entities:
             death_log = self.check_death(e.id)
@@ -42802,7 +43561,7 @@ class Match:
         # cell of where the vehicle stands now (the zones' hooks where that
         # is another cell), or off it when it left for another map or the
         # seat is gone.
-        for vid in sorted(i for i in back if i in self.entities):
+        for vid in by_name(i for i in back if i in self.entities):
             for r in self._turn_sorted(self.vehicle_riders(vid)):
                 if vid not in self.entities:
                     break
@@ -43215,7 +43974,8 @@ class Match:
                         revert_tag: Optional[str] = None,
                         add_form: bool = True,
                         kind: str = "transform",
-                        stash_path: Optional[str] = None) -> List[str]:
+                        stash_path: Optional[str] = None,
+                        kept: Optional[List[str]] = None) -> List[str]:
         """Replace `e`'s statblock in place from `statblock` (a
         capture_statblock dict or a summon-style template), PRESERVING e's id,
         position, facing, team, and turn-order slot. HP carries per `hp_mode`
@@ -43223,7 +43983,8 @@ class Match:
         entity's current attached parts are despawned (no corpse) and the
         statblock's `parts`/`segments` spawned. The vars the
         transform_keep_vars rule and the unit's __transform_keep_vars name
-        keep the unit's values.
+        keep the unit's values; one of `kept` (those it held when it was
+        transformed, a revert's) it lacks now is taken out of the form.
 
         Statuses (`_transform_status_swap`): `statuses` merge keeps the
         unit's and adds the form's, replace keeps only the form's; a
@@ -43330,13 +44091,21 @@ class Match:
             new_vars[hp_var] = target_hp
         # Vars that survive the transform (the rule's paths and the unit's
         # own list) keep the unit's values; the list itself survives too.
+        held_over: List[Tuple[str, bool]] = []
         for path in self.transform_keep_paths(e):
             found, val = _dict_path_get(e.vars, path)
             if found:
                 _dict_path_set(new_vars, path, copy.deepcopy(val))
+                held_over.append((path, False))
+            elif kept and path in kept and _dict_path_get(new_vars, path)[0]:
+                _dict_path_drop(new_vars, path)
+                held_over.append((path, True))
         # Preserve team membership + turn-order slot (identity), overriding
         # whatever the statblock carried. The new form keeps its allegiance
         # and initiative; a GM who wants a slow form sets it explicitly after.
+        # A unit of no team, or outside the turn order, stays so: it took the
+        # form's team and initiative, and kept them once reverted.
+        new_vars.pop(team_var, None)
         if old_team is not None:
             new_vars[team_var] = old_team
         # The unit's own team (#344) is identity too; the swapped statuses
@@ -43344,6 +44113,7 @@ class Match:
         new_vars.pop(HOME_TEAM_KEY, None)
         if HOME_TEAM_KEY in e.vars:
             new_vars[HOME_TEAM_KEY] = copy.deepcopy(e.vars[HOME_TEAM_KEY])
+        new_vars.pop(turnorder_var, None)
         if old_init is not None:
             new_vars[turnorder_var] = old_init
         # A unit's place in a snake chain is identity too (like part_of,
@@ -43366,6 +44136,11 @@ class Match:
                                      self.rules.get("tags_var", "tags"))
         new_vars = self.schema_checked(f"`{e.id}` (transform)", new_vars, "",
                                        new_vars, about=e.id)
+        num_v = self.size_names()[0]
+        if self.sizes_on() and num_v in new_vars:
+            # As a spawn of the form does (a category name converted).
+            new_vars[num_v] = self.checked_size_value(
+                new_vars[num_v], f"`{e.id}`.{num_v} (transform)")
         if hp_var not in new_vars:
             raise VTTError(f"transform: the new form has no `{hp_var}`.")
         # The new body must fit where the unit stands (its own parts, which
@@ -43445,6 +44220,10 @@ class Match:
             e.clamps = new_clamps
             # The statuses swap once the new body stands (below).
             e.var_names = new_names
+            # A form built from a partial records what it kept, or a save
+            # would lose it.
+            for path, gone in held_over:
+                self.track_template_change(e, path, deleted=gone)
             # Riders a hook seated since the check, on seats the new form
             # doesn't have.
             for rider in self.vehicle_riders(e.id):
@@ -43488,6 +44267,7 @@ class Match:
         if e.id in self.entities and TEMPLATE_ROUTE.get() != TEMPLATE_QUIET:
             log += self.template_change(e, old_marks,
                                         template_marker_list(e.vars), kind)
+            log += self.settle_hook_deaths()
         if e.id in self.entities:
             log += self.fire_hook("on_transformed", target_ids=[e.id],
                                   extras={"transform_kind": kind})
@@ -43677,6 +44457,9 @@ class Match:
         snap = self.capture_statblock(e) if stash_path else None
         if snap is not None:
             snap[TRANSFORM_MODE_KEY] = statuses
+            snap[TRANSFORM_KEPT_KEY] = [
+                p for p in self.transform_keep_paths(e)
+                if _dict_path_get(e.vars, p)[0]]
 
         def run() -> List[str]:
             log = self.apply_statblock(
@@ -43686,7 +44469,7 @@ class Match:
             if stash_path and e.id in self.entities:
                 # The stashed form's partials aren't the unit's (W22).
                 with template_route(TEMPLATE_QUIET):
-                    e.write_var(str(stash_path), snap)
+                    log += e.write_var(str(stash_path), snap)
             return log
         # A stash path that can't hold the old form (a vital, a derived var)
         # refuses once the new form stands, and the eject mode puts the
@@ -43742,9 +44525,11 @@ class Match:
         merge = snap.get(TRANSFORM_MODE_KEY) == "merge"
         how = (dict(statuses="merge", revert_tag=str(stash_path),
                     add_form=False) if merge else dict(statuses="replace"))
+        kept = snap.get(TRANSFORM_KEPT_KEY)
+        kept = kept if isinstance(kept, list) else None
         return self._undone_if_refused(
             lambda: self.apply_statblock(e, snap, hp_mode=hp_mode,
-                                         kind="revert",
+                                         kind="revert", kept=kept,
                                          stash_path=str(stash_path), **how),
             bool(self.vehicle_riders(eid)))
 
@@ -44041,6 +44826,8 @@ class Match:
                 )
             return []
 
+        if self._var_event_depth == 0:
+            self._hook_root = entity_id
         self._var_event_depth += 1
         try:
             return self._fire_var_event_inner(entity_id, ev)
@@ -44163,6 +44950,8 @@ class Match:
         ctx = EvalCtx(this=self.current_entity_id(), target=eid,
                       extras=extras)
         log: List[str] = []
+        if self._var_event_depth == 0:
+            self._hook_root = eid
         self._var_event_depth += 1
         try:
             with _outside_derivation():
@@ -44226,6 +45015,8 @@ class Match:
                 )
             return []
 
+        if self._var_event_depth == 0:
+            self._hook_root = entity_id
         self._var_event_depth += 1
         try:
             return self._fire_var_attempt_inner(
@@ -44373,7 +45164,7 @@ class Match:
                     continue
             return out
         old, new = norm(old_specs), norm(new_specs)
-        ids = sorted(set(old) | set(new))
+        ids = by_name(set(old) | set(new))
 
         def bare(d: Any) -> Any:
             """A passive's dict without its data (#10): a counter it keeps
@@ -44636,6 +45427,7 @@ class Match:
         engine = FormulaEngine(self)
         ctx = EvalCtx(this=self.current_entity_id(), target=eid)
         name = entry.get("name", "?")
+        mark = self._surface_mark()
         try:
             # `args` (a dict captured at scheduling): `args.unit` or
             # get(args, 'unit'); a key nobody gave reads None.
@@ -44646,8 +45438,9 @@ class Match:
             engine.eval_program(entry.get("body", ""), ctx, locals_in=pre,
                                 attr_roots=frozenset({"args"}))
         except FormulaError as ex:
-            return [f"⚠️ scheduled effect `{name}` failed: {ex}"]
-        return [f"⏰ scheduled effect `{name}` fired."]
+            return self.said_with(
+                mark, [f"⚠️ scheduled effect `{name}` failed: {ex}"], True)
+        return self.said_with(mark, [f"⏰ scheduled effect `{name}` fired."])
 
     def fire_scheduled_round(self) -> List[str]:
         """Fire (and remove) every due MATCH-level round schedule —
@@ -45907,7 +46700,7 @@ class Match:
             body = self.entities[body.part_of]
             seen.add(body.id)
         own = self.body_team(e)
-        return sorted(t for t in teams
+        return by_name(t for t in teams
                       if t == own or self.entity_visible_to(body.id, t))
 
     # ---- private vars (#70) ----------------------------------------------
@@ -46654,11 +47447,13 @@ class Match:
     def _read_effects(self, items: List[Tuple[Any, str]],
                       target: Optional[str], extras: Dict[str, Any],
                       problems: Optional[List[str]] = None,
+                      data: Optional[Dict[str, Any]] = None,
                       **flags: Any) -> List[Dict[str, Any]]:
         """The usable records of `items`, each checked (a malformed one is
         skipped and named in `problems`), its `condition` read (self =
-        `target`, `extras` bound; false or failing = left out) and tagged
-        with its `source` (plus `flags`)."""
+        `target`, `extras` bound, `data` the thing's data as a look's
+        condition reads it; false or failing = left out) and tagged with
+        its `source` (plus `flags`)."""
         out: List[Dict[str, Any]] = []
         engine = None
         if problems is None:
@@ -46671,7 +47466,11 @@ class Match:
                     problems.append(f"{src}: {ex}")
                 continue
             cond = rec.get("condition")
-            if isinstance(cond, str) and cond.strip():
+            quick = look_data_test(cond, data) \
+                if isinstance(cond, str) and cond.strip() else None
+            if quick is False:
+                continue
+            if quick is None and isinstance(cond, str) and cond.strip():
                 if EFFECT_READING.get():
                     # A condition reading effects (sprite_effects_of)
                     # reads the records that hold none.
@@ -46682,7 +47481,8 @@ class Match:
                 try:
                     ok = bool(engine.eval_expression(cond, EvalCtx(
                         this=self.current_entity_id(), target=target,
-                        extras=dict(extras))))
+                        extras=dict(extras)), attr_bindings={
+                            "data": LookData(data or {})}))
                 except (FormulaError, VTTError) as ex:
                     if problems is not None:
                         problems.append(f"{src}: condition: {ex}")
@@ -46780,14 +47580,24 @@ class Match:
         the one whose turn it is, active_unit_sprite_effects. Conditions
         read with self = the unit and `pov_team` bound."""
         extras = {"pov_team": pov_team}
+        data = self._effect_data(e, pov_team)
         recs = self._read_effects(self.entity_effect_items(e, pov_team),
-                                  e.id, extras, problems)
+                                  e.id, extras, problems, data)
         recs += self._read_effects(
             self._rule_effect_items("team_sprite_effects"), e.id, extras,
-            problems, picture_only=True)
+            problems, data, picture_only=True)
         if active:
             recs += self.active_effects(e.id, pov_team, problems)
         return self.settle_effects(recs)
+
+    def _effect_data(self, e: "Entity", pov_team: Optional[str]
+                     ) -> Dict[str, Any]:
+        """`data` in the conditions of a unit's effects, as in its `looks`:
+        its vars, a disguise's decoys for a view it fools."""
+        dis = self._effective_disguise(e, pov_team)
+        if dis is None:
+            return e.vars
+        return dis.get("vars") if isinstance(dis.get("vars"), dict) else {}
 
     def active_effects(self, eid: Optional[str], pov_team: Optional[str],
                        problems: Optional[List[str]] = None
@@ -46795,16 +47605,24 @@ class Match:
         """active_unit_sprite_effects' records for the acting unit."""
         return self._read_effects(
             self._rule_effect_items("active_unit_sprite_effects"), eid,
-            {"pov_team": pov_team}, problems)
+            {"pov_team": pov_team}, problems,
+            self._effect_data(self.entities[eid], pov_team)
+            if eid in self.entities else None)
 
     def corpse_sprite_effects(self, cid: str, pov_team: Optional[str],
                               problems: Optional[List[str]] = None
                               ) -> List[Dict[str, Any]]:
         """corpse_sprite_effects' records (a corpse drawn with its living
-        sprite, or its glyph), conditions read with corpse_id bound."""
+        sprite, or its glyph), conditions read with corpse_id bound and
+        `data` its vars."""
+        loc = self.find_corpse(cid)
+        ent = loc[2].get("entity") if loc is not None \
+            and isinstance(loc[2], dict) else None
+        cv = ent.get("vars") if isinstance(ent, dict) else None
         return self.settle_effects(self._read_effects(
             self._rule_effect_items("corpse_sprite_effects"), None,
-            {"pov_team": pov_team, "corpse_id": cid}, problems))
+            {"pov_team": pov_team, "corpse_id": cid}, problems,
+            cv if isinstance(cv, dict) else None))
 
     def tile_sprite_effects(self, x: int, y: int, mp: "Map",
                             pov_team: Optional[str] = None,
@@ -46825,16 +47643,20 @@ class Match:
             return []
         items = [(r, f"{SPRITE_EFFECTS_KEY}.{k}")
                  for k, r in merged_effect_bundle(*bundles)]
+        data: Dict[str, Any] = {}
+        for d in reversed(src):
+            data.update(d)
         return self.settle_effects(self._read_effects(
             items, None, {"pov_team": pov_team, "tile_x": x, "tile_y": y,
-                          "tile_map": mp.name}, problems))
+                          "tile_map": mp.name}, problems, data))
 
     def zone_sprite_effects(self, zname: str, z: Any,
                             pov_team: Optional[str] = None,
                             problems: Optional[List[str]] = None
                             ) -> List[Dict[str, Any]]:
         """A zone's sprite effects: its definition's merged with its own
-        (as tile_sprite_effects), conditions read with zone_name bound."""
+        (as tile_sprite_effects), conditions read with zone_name / zone_map
+        bound and `data` its data."""
         src = self._zone_look_sources(z)
         bundles = [d.get(SPRITE_EFFECTS_KEY) for d in reversed(src)]
         if all(b is None for b in bundles):
@@ -46842,9 +47664,15 @@ class Match:
         items = [(r, f"{SPRITE_EFFECTS_KEY}.{k}")
                  for k, r in merged_effect_bundle(*bundles)]
         anchor = z.get("anchor") if isinstance(z, dict) else None
+        d = self.zone_def_dict(z) or {}
+        data = dict(d.get("data") or {})
+        data.update((z.get("data") if isinstance(z, dict) else None) or {})
+        mp = self.zone_map(zname)
         return self.settle_effects(self._read_effects(
             items, anchor if isinstance(anchor, str) else None,
-            {"pov_team": pov_team, "zone_name": zname}, problems))
+            {"pov_team": pov_team, "zone_name": zname,
+             "zone_map": mp.name if mp is not None else None}, problems,
+            data))
 
     # ---- overlay sprites (status FX + entity overlay var) ----
     @staticmethod
@@ -46902,7 +47730,7 @@ class Match:
         default_layer = self._layer_rule("sprite_layer_overlay", 150)
         statuses = self.visible_statuses(active_statuses(e.status),
                                          pov_team, e.id)
-        for sname in sorted(statuses):
+        for sname in by_name(statuses):
             inst = statuses.get(sname)
             inst = inst if isinstance(inst, dict) else {}
             sdef = self.status_def_view(sname, self.status_level(inst))
@@ -46917,7 +47745,7 @@ class Match:
                 rec["effects"] = self.settle_effects(self._read_effects(
                     self._bundle_effect_items(
                         pick(OVERLAY_EFFECTS_KEY), f"status {sname} overlay"),
-                    e.id, {"pov_team": pov_team}))
+                    e.id, {"pov_team": pov_team}, None, e.vars))
                 out.append(rec)
         ovar = str(self.rules.get("overlay_var", "overlays")) or "overlays"
         bag = e.vars.get(ovar)
@@ -46930,7 +47758,7 @@ class Match:
                         self._bundle_effect_items(
                             raw.get("effects") if isinstance(raw, dict)
                             else None, f"{ovar}.{k}.effects"),
-                        e.id, {"pov_team": pov_team}))
+                        e.id, {"pov_team": pov_team}, None, e.vars))
                     out.append(rec)
         return out
 
@@ -47429,9 +48257,9 @@ class Match:
                     colors[zy][zx] = zc
                     c_layer[(zx, zy)] = lay
 
-        # A ground cell (#472) draws at the sprite_layer_tile rule's layer;
+        # A ground cell (#472) draws at the sprite_layer_ground rule's layer;
         # its look is read once when no cell can differ (tile_render_look).
-        ground_layer = self.tile_draw_layer(None)
+        ground_layer = self.tile_draw_layer(None, mp)
         ground_label: Any = _MISSING
         all_tiles_seen = self._all_tiles_visible(pov_team, mp)
         for (tx, ty), data in (self._tile_render_items(mp, viewport)
@@ -47444,13 +48272,18 @@ class Match:
             has_glyph = glyph is not None
             if not has_glyph and tc is None:
                 continue
-            lay = ground_layer if data is None else self.tile_draw_layer(data)
+            lay = ground_layer if data is None \
+                else self.tile_draw_layer(data, mp)
             if has_glyph:
                 if lay < g_layer.get((tx, ty), -math.inf):
                     continue
                 grid[ty][tx] = glyph
-                colors[ty][tx] = tc            # tile owns the cell (tc may be None)
-                g_layer[(tx, ty)] = c_layer[(tx, ty)] = lay
+                g_layer[(tx, ty)] = lay
+                if lay >= c_layer.get((tx, ty), -math.inf):
+                    # The tile's colour (tc may be None), unless a zone
+                    # drawn over it tints the cell.
+                    colors[ty][tx] = tc
+                    c_layer[(tx, ty)] = lay
                 if meanings is not None:
                     if data is None and self._ground_share(mp, True):
                         if ground_label is _MISSING:
@@ -47785,12 +48618,26 @@ class Match:
         return self._coerce_layer(self.zone_look(z, "sprite_layer"),
                                   self._layer_rule("sprite_layer_zone", 25))
 
-    def tile_draw_layer(self, data: Any) -> int:
+    # The tile data fields that give a cell a look of its own: it no longer
+    # draws as its map's ground.
+    _OWN_LOOK_KEYS = ("glyph", "glyphs", "sprite", "sprites",
+                      "sprite_variants", "color", LOOKS_KEY)
+
+    def tile_draw_layer(self, data: Any, mp: Optional["Map"] = None) -> int:
         """The layer tile data `data` draws at in both renderers: its
-        `sprite_layer` field, else sprite_layer_tile."""
-        return self._coerce_layer(
-            data.get("sprite_layer") if isinstance(data, dict) else None,
-            self._layer_rule("sprite_layer_tile", 50))
+        `sprite_layer` field, else sprite_layer_tile. A cell that shows map
+        `mp`'s default ground (#472; None = one without data) draws at the
+        ground template's `sprite_layer`, else sprite_layer_ground (user
+        call: under zones)."""
+        own = data.get("sprite_layer") if isinstance(data, dict) else None
+        tpl = self.ground_template(mp) if self.from_ground(mp, data) else None
+        if tpl is not None and not any(k in (data or ())
+                                       for k in self._OWN_LOOK_KEYS):
+            return self._coerce_layer(
+                tpl.data.get("sprite_layer") if own is None else own,
+                self._layer_rule("sprite_layer_ground", 10))
+        return self._coerce_layer(own,
+                                  self._layer_rule("sprite_layer_tile", 50))
 
     _LEGEND_LOOK = ("kind", "sprite", "glyph", "tint", "opacity",
                     "glyph_tint", "glyph_opacity", "flip_h", "flip_v",
@@ -48009,7 +48856,7 @@ class Match:
                 placements.append(pl)
 
         # Tile layer (20).
-        ground_layer = self.tile_draw_layer(None)
+        ground_layer = self.tile_draw_layer(None, mp)
         gshare = self._ground_share(mp, False)
         # A shared ground colour converts once; a ground without sprite
         # effects reads none on any cell.
@@ -48035,7 +48882,7 @@ class Match:
                 continue
             # Per-tile override: a `sprite_layer` data field wins over the rule.
             t_layer = ground_layer if data is None \
-                else self.tile_draw_layer(data)
+                else self.tile_draw_layer(data, mp)
             placements.append({
                 "kind": "tile", "ref": f"{tx},{ty}", "x": tx, "y": ty,
                 "w": 1, "h": 1, "mode": "single", "sprite": spr,
@@ -48197,15 +49044,19 @@ class Match:
         """Turn `e` to the direction `raw` names (any normalize_direction
         alias) or rotate it one step with cw/ccw. Raises VTTError on an
         unknown direction, or a diagonal while allow_diagonal_facing is off.
-        The parts that turn with it do (turn_unit), and riders in a
+        The parts and riders that turn with it do (turn_unit), and riders in a
         facing-relative slot region, its own or a turned part's, are
         re-seated, since the region turns with the vehicle. Returns the new
         facing."""
         canon = self.checked_facing(raw, e.facing)
+        self._turn_and_reseat(e, canon)
+        return canon
+
+    def _turn_and_reseat(self, e: "Entity", canon: str) -> None:
+        """set_entity_facing for a direction already checked."""
         for uid in [e.id] + self.turn_unit(e, canon):
             self._restamp_riders_for(uid)
             self._restamp_region_parts(uid)
-        return canon
 
     def part_turns_with_body(self, p: "Entity") -> bool:
         """Whether body part `p` turns when its body does: its
@@ -48214,30 +49065,54 @@ class Match:
         segment) keeps its own facing."""
         if not p.is_part:
             return False
-        ov = p.vars.get("__turns_with_body")
-        if isinstance(ov, str):
-            ov = ov.strip().lower() in ("true", "yes", "on", "1")
+        ov = _yes_no_word(p.vars.get("__turns_with_body"))
         if ov is not None:
-            return bool(ov)
+            return ov
         if not (p.is_glued_part or p.is_region_part):
             return False
         return bool(self.rules.get("parts_turn_with_body", True))
 
+    def rider_turns_with_mount(self, r: "Entity") -> bool:
+        """Whether rider `r` turns when the living vehicle it rides does: its
+        `__turns_with_mount` var, else its seat's `turns_with_mount`, else
+        the riders_turn_with_mount rule."""
+        if not r.is_mounted:
+            return False
+        for v in (r.vars.get("__turns_with_mount"),
+                  (self.slot_def(r.mounted_on, r.mount_slot) or {}).get(
+                      "turns_with_mount")):
+            ov = _yes_no_word(v)
+            if ov is not None:
+                return ov
+        return bool(self.rules.get("riders_turn_with_mount", True))
+
+    def _turns_with(self, e: "Entity") -> Optional[str]:
+        """The unit `e` turns with when that one turns: the body of a part
+        that does, the vehicle of a rider that does; None for neither."""
+        if e.is_part:
+            return e.part_of if self.part_turns_with_body(e) else None
+        return e.mounted_on if self.rider_turns_with_mount(e) else None
+
     def facing_order(self, ids: List[str], rotate: bool) -> List[str]:
         """The members of a group facing command in the order they turn:
-        bodies before their parts, since a body turning later would take a
-        part past the direction it was given. A rotation (cw / ccw) leaves
-        out the parts that turn with another member already."""
+        bodies before their parts and vehicles before their riders, since one
+        turning later would take what turns with it past the direction it was
+        given. A rotation (cw / ccw) leaves out the members that turn with
+        another member already."""
         depth: Dict[str, int] = {}
         carried: Set[str] = set()
         for eid in ids:
             e, seen, along = self.entities.get(eid), {eid}, True
-            while e is not None and e.is_part and e.part_of not in seen:
-                along = along and self.part_turns_with_body(e)
-                seen.add(e.part_of)
-                if along and e.part_of in ids:
+            while e is not None:
+                on = (e.part_of if e.is_part
+                      else e.mounted_on if e.is_mounted else None)
+                if on is None or on in seen:
+                    break
+                along = along and self._turns_with(e) is not None
+                seen.add(on)
+                if along and on in ids:
                     carried.add(eid)
-                e = self.entities[e.part_of]
+                e = self.entities.get(on)
             depth[eid] = len(seen)
         return [i for i in sorted(ids, key=lambda i: depth[i])
                 if not (rotate and i in carried)]
@@ -48257,10 +49132,10 @@ class Match:
         return ring[i]
 
     def turn_unit(self, e: "Entity", new: str) -> List[str]:
-        """Set `e`'s facing to `new` and turn the parts that turn with it by
-        the same amount, theirs with them. Returns the ids of the parts
-        turned; the caller re-seats riders and re-stamps region parts when
-        nothing moves the body right after."""
+        """Set `e`'s facing to `new` and turn the parts and riders that turn
+        with it by the same amount, theirs with them. Returns the ids of the
+        units turned; the caller re-seats riders and re-stamps region parts
+        when nothing moves the body right after."""
         was = e.facing
         e.facing = new
         turned: List[str] = []
@@ -48269,9 +49144,9 @@ class Match:
         todo = [(e, was, new)]
         while todo:
             body, was, new = todo.pop()
-            for p in self.entity_parts(body.id):
+            for p in self.entity_parts(body.id) + self.vehicle_riders(body.id):
                 if p.id in turned or p.id == e.id \
-                        or not self.part_turns_with_body(p):
+                        or self._turns_with(p) != body.id:
                     continue
                 old = p.facing
                 p.facing = self._turned_along(old, was, new)
@@ -48336,6 +49211,84 @@ class Match:
                     f"(`!tile def list`), got {value!r}; `!tile place` "
                     f"places one.")
         return value
+
+    def cell_data_problem(self, kind: str, path: Any, value: Any
+                          ) -> Optional[str]:
+        """What is wrong with `value` at data path `path` of a `kind` (tile
+        or zone; a template's or a definition's data too): a block / opaque
+        / move_block condition that can't run (those fail open), a lifetime
+        that isn't a number, a successor this match lacks, a tile hook that
+        doesn't exist or can't run. None when the engine can use it; the
+        value is stored either way."""
+        from formula import FormulaError, validate_formula
+        path = str(path)
+
+        def broken(text: Any, mode: str) -> Optional[str]:
+            if not isinstance(text, str) or not text.strip():
+                return None
+            try:
+                validate_formula(text, mode=mode,
+                                 known_funcs=frozenset(self.formula_functions))
+            except FormulaError as ex:
+                return str(ex)
+            return None
+
+        if path in ("block", "opaque") or path == "move_block" \
+                and kind == "zone":
+            why = broken(value, "eval")
+            if why:
+                yes = _typed_yes_no(value)
+                if yes is not None:
+                    return (f"`{path}` takes `true`, `false` or a formula; "
+                            f"write `{'true' if yes else 'false'}` for "
+                            f"`{value}`. Until then it never "
+                            f"{'hides' if path == 'opaque' else 'blocks'}.")
+                return (f"`{path}` isn't a working formula ({why}); until it "
+                        f"is fixed it never "
+                        f"{'hides' if path == 'opaque' else 'blocks'}.")
+        elif path == LIFETIME_KEY:
+            if _lifetime_number({path: value}) is None:
+                return (f"`{path}` counts down only as a number; "
+                        f"{value!r} never runs out.")
+        elif path == LIFETIME_INTO_KEY:
+            have, what, new = (
+                (self.zone_definitions, "zone definition", "!zone def new")
+                if kind == "zone" else
+                (self.tile_templates, "tile template", "!tile def new"))
+            if value not in (None, "", False) and not (
+                    isinstance(value, str) and value in have):
+                return (f"this match has no {what} {value!r}, so nothing "
+                        f"takes the {kind}'s place when it expires (`{new}` "
+                        f"makes one).")
+        elif kind == "tile" and path.split(".")[0] == "hooks":
+            rest = path.split(".")[1:]
+            hooks = {rest[0]: value} if len(rest) == 1 else \
+                value if not rest and isinstance(value, dict) else {}
+            if not hooks and (rest or value not in ({}, None)):
+                return ("a tile's `hooks` holds a formula text by hook name "
+                        "(`!tile hook <x> <y> <when> <formula>`).")
+            for when, body in hooks.items():
+                if when not in TILE_HOOK_NAMES:
+                    return (f"`{when}` isn't a tile hook, so it never runs "
+                            f"({', '.join(sorted(TILE_HOOK_NAMES))}).")
+                why = ("it isn't a text" if not isinstance(body, str)
+                       else broken(body, "exec"))
+                if why:
+                    return (f"the hook `{when}` can't run: "
+                            f"{why.rstrip('.')}.")
+        return None
+
+    def surface_cell_data(self, kind: str, where: str, path: Any,
+                          value: Any) -> None:
+        """cell_data_problem for a formula's write, said once a command
+        (rule data_warnings): `where` names the tile or zone. A private
+        line, since a view may not see what a hook writes."""
+        if not self.rules.get("data_warnings", True):
+            return
+        why = self.cell_data_problem(kind, path, value)
+        if why and warn_once(("cell", self.id, where, str(path))):
+            self.surface_log(self.private_lines(
+                [f"⚠️ {where}: {why} (data_warnings)"]))
 
     def tile_face(self, x: int, y: int, raw: Any, mp: "Map") -> Direction:
         """Turn the tile at (x, y) of map `mp` to `raw` (a direction, or
@@ -48727,7 +49680,7 @@ class Match:
                 f"Group '{group_name}' teleport refused: its members stand on "
                 f"{len(by_map)} maps ("
                 + "; ".join(f"`{mn}`: " + ", ".join(f"`{i}`" for i in ids)
-                            for mn, ids in sorted(by_map.items()))
+                            for mn, ids in by_name(by_map.items()))
                 + "), so the formation has no one shape.")
         src = self.get_map(next(iter(maps)))
         dest = src if map_name is None else self.get_map(map_name)
@@ -48946,6 +49899,15 @@ class Match:
         del lst[n:]
         return out
 
+    def said_with(self, mark: Optional[Tuple[Optional[List[str]], int]],
+                  lines: List[str], failed: bool = False) -> List[str]:
+        """A hook's own `lines` (fired, its result, a failure) with what its
+        run surfaced since `mark` right under them (user call: every fired
+        line of a turn came first and what the hooks said after them all);
+        a failure comes after what was said before it."""
+        said = self._take_surfaced(mark)
+        return said + lines if failed else lines + said
+
     def _pull_surfaced(self, log: List[str]) -> None:
         """Move the lines surfaced so far in this command (deaths, ...) into
         `log`, so they read in order with the lines a turn change returns."""
@@ -48978,6 +49940,19 @@ class Match:
             sink.extend(lines)
 
     # ---- say() lines (#215) ----
+    def names_unit(self, v: Any) -> bool:
+        """Whether a text value printed by say() or a say_format is a unit's
+        id, so its name prints: a unit, a corpse, a body part a corpse holds,
+        or a unit that left during this command (`remove_entity(u)`, then
+        `say('takes', u)`; an id gone earlier is a text again)."""
+        if not isinstance(v, str):
+            return False
+        if v in self.entities or self.find_corpse(v) is not None \
+                or any(mp.corpse_holds_part(v) for mp in self.maps.values()):
+            return True
+        said = WARNED_ONCE.get()
+        return said is not None and ("gone", self.id, v) in said
+
     def say_name(self, eid: str) -> str:
         """`eid`'s name inside a say() line: a marker the reply filter prints
         as the channel's view sees the unit (vtt_commands._filter_unit_lines);
@@ -48988,6 +49963,15 @@ class Match:
         else:
             loc = self.find_corpse(eid)
             if loc is None:
+                for mp in self.maps.values():
+                    # A body part the corpse of its body holds: named by its
+                    # own name, seen where the corpse is.
+                    cid = mp._corpse_index().parts.get(eid)
+                    if cid is None:
+                        continue
+                    for pd in mp.corpses[cid].get("parts") or []:
+                        if isinstance(pd, dict) and pd.get("id") == eid:
+                            return self._name_marker(cid, pd.get("name", eid))
                 gone = self._gone_units.get(eid)
                 if gone is None:
                     return eid
@@ -50793,7 +51777,7 @@ def template_refs_of(tpl: Dict[str, Any]) -> List[str]:
     """The partial names a stored template references (entity: its vars and
     its parts' vars; partial: its data)."""
     if tpl.get("kind") == "partial":
-        return sorted(set(file_refs(tpl.get("data"))))
+        return by_name(set(file_refs(tpl.get("data"))))
     names = file_refs(tpl.get("vars"))
     parts = tpl.get("parts")
     for p in (parts.values() if isinstance(parts, dict) else parts or []):
@@ -50809,7 +51793,7 @@ def template_refs_of(tpl: Dict[str, Any]) -> List[str]:
                 if isinstance(u, dict):
                     names += file_refs(u.get("vars"))
             todo += [r for r in rec.get("maps") or [] if isinstance(r, dict)]
-    return sorted(set(names))
+    return by_name(set(names))
 
 
 def _rel_get(d: Any, path: str) -> Tuple[bool, Any]:
@@ -51502,6 +52486,7 @@ class MatchManager:
         # the command and when (record_system_step). Saved as
         # system_history.json; kept to the owner's system_undo_steps.
         self.system_history: List[Dict[str, Any]] = []
+        self._system_renames: List[List[str]] = []   # of this command
         # `!server audit`: who changed what server-wide, oldest first
         # (record_audit). Saved as audit.json; kept to audit_log_entries.
         self.audit_log: List[Dict[str, Any]] = []
@@ -51529,13 +52514,16 @@ class MatchManager:
         return json.dumps(self.server_state(), sort_keys=True, default=str)
 
     def record_system_step(self, pre_text: str, matches: Dict[str, str],
-                           label: str, by: str) -> None:
+                           label: str, by: str,
+                           renames: Optional[List[List[str]]] = None) -> None:
         """Keep the server state from before a command that changed it
         (`pre_text`, server_state_text) with the system each match was on
-        then, so `!system undo` can follow a system rename back."""
+        then, so `!system undo` can follow a system rename back; `renames`:
+        the systems it renamed, [old, new] in order, for the prefabs."""
         self.system_history.append({
             "label": label, "by": by, "at": _utc_now(),
-            "state": json.loads(pre_text), "matches": dict(matches)})
+            "state": json.loads(pre_text), "matches": dict(matches),
+            **({"renames": [list(r) for r in renames]} if renames else {})})
         keep = owner_limit("system_undo_steps")
         if len(self.system_history) > keep:
             del self.system_history[:len(self.system_history) - keep]
@@ -51549,7 +52537,7 @@ class MatchManager:
 
     # ----- game systems -----
     def list_systems(self) -> List[str]:
-        return sorted(self.systems.keys())
+        return by_name(self.systems.keys())
 
     def get_system(self, name: str) -> GameSystem:
         if name not in self.systems:
@@ -51592,7 +52580,7 @@ class MatchManager:
         return out
 
     def system_children(self, name: str) -> List[str]:
-        return sorted(n for n, x in self.systems.items() if x.parent == name)
+        return by_name(n for n, x in self.systems.items() if x.parent == name)
 
     def system_descendants(self, name: str) -> List[str]:
         """Every system inheriting from `name`, directly or not."""
@@ -51687,7 +52675,7 @@ class MatchManager:
         inherited one) becomes its own `new`, unless it already holds an
         own `new`: then both stay. Returns a line per system changed."""
         notes: List[str] = []
-        for x in sorted(self.systems.values(), key=lambda g: g.name):
+        for x in by_name(self.systems.values(), key=lambda g: g.name):
             if x is s or s not in self.system_chain(x)[:-1]:
                 continue
             gone = list(x.removed.get(kind) or ())
@@ -51749,7 +52737,7 @@ class MatchManager:
         out: List[str] = []
         moved: Dict[str, Dict[str, str]] = {}
         touched: List[str] = []
-        for x in sorted(self.systems.values(), key=lambda g: g.name):
+        for x in by_name(self.systems.values(), key=lambda g: g.name):
             if x is not s and s not in self.system_chain(x)[:-1]:
                 continue
             bits: List[str] = []
@@ -51765,7 +52753,7 @@ class MatchManager:
                 else:
                     setattr(x, lib, entries)
                 bits.append(f"{words[lib]} "
-                            + ", ".join(f"`{n}`" for n in sorted(hit)))
+                            + ", ".join(f"`{n}`" for n in by_name(hit)))
             rules = False
             for rule, noun in ((("default_entity_vars", "default unit vars"),
                                 ("segment_split_head_template",
@@ -51879,7 +52867,7 @@ class MatchManager:
         owner's system_chain_depth bounds new links only: lowering it keeps
         existing chains working."""
         notes: List[str] = []
-        for name in sorted(self.systems):
+        for name in by_name(self.systems):
             s = self.systems[name]
             if not s.parent:
                 continue
@@ -51935,7 +52923,7 @@ class MatchManager:
                 f"(`!system parent <name> <other|none>`) first.")
         bound = [mid for mid, m in self.matches.items() if m.system_name == name]
         if bound:
-            shown = ", ".join(sorted(bound)[:5])
+            shown = ", ".join(by_name(bound)[:5])
             more = "" if len(bound) <= 5 else f" (+{len(bound) - 5} more)"
             raise VTTError(
                 f"GameSystem '{name}' is still used by {len(bound)} "
@@ -51977,6 +52965,10 @@ class MatchManager:
             if v == old:
                 self.default_system_per_channel[k] = new
                 moved["channels"] += 1
+        # The caller moves the prefabs saved under it (they are files); the
+        # `!system undo` step of the command keeps the renames, to move them
+        # back.
+        self._system_renames.append([old, new])
         return moved
 
     def set_default_system(self, name: str):
@@ -52590,7 +53582,7 @@ class MatchManager:
             if default_name not in systems:
                 raise VTTError(
                     f"its default system '{default_name}' isn't among its "
-                    f"systems ({', '.join(sorted(systems)) or 'none'})")
+                    f"systems ({', '.join(by_name(systems)) or 'none'})")
             per_channel = dict(data.get("default_system_per_channel", {}))
             # Re-snapshot each match's rules dict from its bound system so
             # mid-write rule edits since the save took effect when reloaded.

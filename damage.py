@@ -36,7 +36,7 @@ import math
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from logic import (VTTError, NotFound, jcopy, soft_breaks, check_tag, check_tag_filter,
+from logic import (DataProxy, VTTError, NotFound, jcopy, soft_breaks, check_tag, check_tag_filter,
                    tag_filter_matches, VAR_NAME_RULES, _check_var_path_rule,
                    _dict_path_get, view_piece, group_piece, near_whole)
 
@@ -219,8 +219,10 @@ def place_order(steps: Dict[str, Dict[str, Any]], kind: str, side: str,
             raise VTTError(f"a step can't go before or after itself "
                            f"(`{ref}`).")
         if steps[ref].get("side") != side:
-            raise VTTError(f"`{ref}` is a {steps[ref].get('side')} step: a "
-                           f"step goes among the steps of its own side.")
+            other = str(steps[ref].get("side"))
+            raise VTTError(f"`{ref}` is {'an' if other[:1] in 'aeiou' else 'a'}"
+                           f" {other} step: a step goes among the steps of "
+                           f"its own side.")
         i = names.index(ref)
         if before is not None:
             lo = orders[i - 1] if i > 0 else orders[i] - 20
@@ -285,8 +287,11 @@ def build_components(m: Any, kind: str, damage: Any, pool: Any = None,
     elif isinstance(damage, dict):
         items = [damage]
     else:
+        from formula import is_dice_text
         raise VTTError(f"the {kind} is a number or a list of components "
-                       f"({{amount, pool, tags}}), got {damage!r}.")
+                       f"({{amount, pool, tags}}), got {damage!r}."
+                       + (f" roll({damage!r}) rolls it."
+                          if is_dice_text(damage) else ""))
     out: List[Dict[str, Any]] = []
     for it in items:
         if isinstance(it, (int, float)) and not isinstance(it, bool):
@@ -326,7 +331,7 @@ def component_text(c: Dict[str, Any], default_pool: Optional[str] = None
     return " ".join(bits)
 
 
-class ComponentProxy:
+class ComponentProxy(DataProxy):
     """A component a step's formula reads and edits: `c.amount`, `c.pool`,
     `c.tags` (a copy; assign a new list to change it). Read-only for
     `damage_components` / `healing_components`."""
@@ -366,8 +371,15 @@ class ComponentProxy:
             raise AttributeError(f"a component has amount, pool and tags, "
                                  f"not `{name}`")
 
-    def __repr__(self) -> str:
+    def whole(self) -> Dict[str, Any]:
+        c = object.__getattribute__(self, "_c")
+        return {"amount": c["amount"], "pool": c["pool"],
+                "tags": list(c["tags"])}
+
+    def __str__(self) -> str:
         return component_text(object.__getattribute__(self, "_c"))
+
+    __repr__ = __str__
 
 
 # ----------------------------------------------------------------------
@@ -687,8 +699,12 @@ def _packet(m: Any, kind: str, target: str, damage: Any, *,
             v = unit_var(e, p)
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 result["dropped"].append(p)
-                notes.append(f"ℹ️ `{target}` has no number at `{p}`: its "
-                             f"{info['noun']} there is dropped.")
+                notes.append(
+                    f"ℹ️ `{target}` has no number at `{p}`: its "
+                    f"{info['noun']} there is dropped."
+                    + ("" if any(unit_var(u, p) is not None
+                                 for u in m.entities.values())
+                       else f" A {info['noun']} type goes in `tags=`."))
                 del totals[p]
         result["taken"] = totals
     finally:
@@ -898,6 +914,7 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
     runs it once, after the hooks)."""
     from logic import PACKET_WRITE
     log: List[str] = result["log"]
+    at = len(log)
     target = e.id
     hp_var = str(m.rules.get("hp_var", "hp"))
     skip_hp = m.is_indestructible(e)
@@ -951,7 +968,7 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
     if kind == "damage" and target in m.entities:
         log.extend(_break_statuses(m, result))
     if target in m.entities:
-        _announce_packet(m, kind, result, quiet, message)
+        _announce_packet(m, kind, result, quiet, message, at)
     _log_packet(m, kind, result)
 
 
@@ -1236,11 +1253,12 @@ def _sub_breakdown_sections(fmt: str, fn: Callable[[str], str]) -> str:
 
 
 def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
-                     quiet: bool, message: Optional[str] = None) -> None:
+                     quiet: bool, message: Optional[str] = None,
+                     at: int = 0) -> None:
     """The packet's line (the call's `message`, else
     damage_message_format / healing_message_format), tagged as a line
-    about the target, through surface_log; result['line'] records whether
-    one was shown."""
+    about the target, put into result['log'] at `at`, before what its
+    writes set off; result['line'] records whether one was shown."""
     info = kind_info(kind)
     result["line"] = None
     if quiet:
@@ -1278,7 +1296,7 @@ def _announce_packet(m: Any, kind: str, result: Dict[str, Any],
     text = m.render_unit_message(fmt, e.id, e.name, e.x, e.y, e.vars,
                                  part_of=e.part_of or "", extra=extra)
     result["line"] = text
-    m.surface_log([m.unit_tag(e.id) + soft_breaks(text)])
+    result["log"].insert(at, m.unit_tag(e.id) + soft_breaks(text))
 
 
 def _source_text(m: Any, result: Dict[str, Any], about: str) -> str:

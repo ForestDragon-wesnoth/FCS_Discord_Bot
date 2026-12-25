@@ -20,7 +20,6 @@
 # render_scene_png).
 from __future__ import annotations
 import os
-import re
 import asyncio
 from typing import Optional, Dict, Any, Tuple, List
 
@@ -34,8 +33,8 @@ from sprite_render import (
 from logic import LOCAL_WORKSPACE
 from storage import open_workspaces, load_local_settings, local_persistence_note
 from vtt_commands import (registry, _view_pov, split_command_line,
-                          quote_unclosed, in_fence, shape_command)
-from completion import apply_completion, format_candidates
+                          message_commands)
+from completion import apply_completion, format_candidates, picked_option
 
 
 # ----------------------------------------------------------------------------
@@ -111,11 +110,7 @@ class GuiCtx:
         if not ans:
             return None
         ans = ans.strip()
-        if options is not None and ans.isdigit():
-            i = int(ans) - 1
-            if 0 <= i < len(options):
-                return options[i]
-        return ans
+        return picked_option(ans, options) if options is not None else ans
 
 
 class GuiApp:
@@ -637,36 +632,9 @@ class GuiApp:
         self._preview = None  # a `!map preview` lasts until the next command
         self._preview_map = None
         self._view = None     # so does a `!map` view
-        # One command per `!` line; a `!template import <name> <json>`
-        # continues over the lines that follow it without a `!` (pasted
-        # JSON spans lines), wherever it sits in the block, and so does a
-        # line whose quote is still open (a multi-line body).
-        lines: List[str] = []
-        every = block.splitlines()
-        for at, raw in enumerate(every):
-            ln = raw.strip()
-            if lines and in_fence(lines[-1], every[at:]):
-                lines[-1] += "\n" + raw.rstrip()   # a ``` block, as typed
-                continue
-            if (lines and not ln.startswith("!")
-                    and shape_command(lines[-1].split("\n", 1)[0])):
-                # A shape mask's rows keep their indentation (a space is a
-                # void cell), blank rows too.
-                lines[-1] += "\n" + raw.rstrip()
-                continue
-            if not ln:
-                continue        # a blank line (in pasted JSON too) is nothing
-            if (lines and not ln.startswith("!")
-                    and re.match(r"!(template|prefab)\s+import\s", lines[-1],
-                                 re.IGNORECASE)):
-                lines[-1] += "\n" + ln
-            elif (lines and not ln.startswith("!")
-                    and quote_unclosed(lines[-1])):
-                # A quoted body typed over several lines (Shift+Enter): one
-                # command, its line breaks the `\n` a body reads.
-                lines[-1] += "\\n" + raw.rstrip()
-            else:
-                lines.append(ln)
+        # One command per `!` line, with the lines that go on with it (pasted
+        # JSON, an open quote, a sentence): as a Discord message is read.
+        lines = [ln.lstrip() for ln in message_commands(block)]
         if not lines:
             return
         for line in lines:
