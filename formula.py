@@ -990,7 +990,8 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
         elif match is not None and word in _var_words(match):
             out.append(f"A unit's var is read `entity[self].{word}`.")
         elif function_ref_text(word):
-            out.append(function_ref_text(word))
+            out.append(function_ref_text(word).replace(
+                "entity[eid]", "entity[self]"))
         elif re.search(rf"[(,]\s*{re.escape(word)}\s*[,)]", code):
             out.append(f"A name or a text goes in quotes: `'{word}'`.")
     fn = "function" in msg and _FUNC_AS_VALUE_RE.search(msg)
@@ -2473,8 +2474,7 @@ def _direction_to(x1: Any, y1: Any, x2: Any, y2: Any,
     With allow_diagonals=False, returns one of "up", "down", "left",
     "right". Pure diagonals are "clumsily rounded" to the dominant
     axis; perfect 45° ties (|dx| == |dy|) snap to the VERTICAL axis,
-    matching the per-step facing rule for cardinal-only systems
-    (see move_dirs in logic.py).
+    matching the per-step facing rule for cardinal-only systems.
 
     Same-point case (x1,y1) == (x2,y2) returns "" (empty string).
     There's no displacement and thus no direction; callers wanting a
@@ -4962,6 +4962,29 @@ def _list_text(items: Any, word: Any = "and") -> str:
     return f"{', '.join(parts[:-1])} {word} {parts[-1]}"
 
 
+def _dicts_as_text(t: str) -> str:
+    """A say() text with the braces of a dict written out in it (`str(d)`,
+    `'args: ' + str(args)`) doubled, so they print as they are: no field
+    starts with a quote or is empty."""
+    out: List[str] = []
+    i = 0
+    while i < len(t):
+        if t[i] == "{" and t[i + 1:i + 2] in ("'", '"', "}"):
+            depth, j = 0, i
+            while j < len(t):
+                depth += (t[j] == "{") - (t[j] == "}")
+                j += 1
+                if not depth:
+                    break
+            if not depth:
+                out.append(t[i:j].replace("{", "{{").replace("}", "}}"))
+                i = j
+                continue
+        out.append(t[i:i + 2] if t[i:i + 2] == "{{" else t[i])
+        i += len(out[-1])
+    return "".join(out)
+
+
 def _fmt(template: Any, *args: Any, _limit: int = _DEFAULT_SIZE_LIMIT,
          **kwargs: Any) -> str:
     """fmt(template, a, b, ..., name=value, ...): the template with each
@@ -4986,7 +5009,10 @@ def _fmt(template: Any, *args: Any, _limit: int = _DEFAULT_SIZE_LIMIT,
         if not f:
             raise FormulaError(
                 f"fmt(...): {{{m.group(1)}}} isn't a field — use {{0}}, {{1}}, "
-                f"... or {{name}}.")
+                f"... or {{name}}."
+                + (f" A formula stands in the braces of an f'...' text: "
+                   f"`f'... {{{m.group(1)}}}'`."
+                   if re.search(r"[\[(.]", m.group(1)) else ""))
         key, spec = f.group(1), f.group(2) or ""
         if key.isdigit():
             i = int(key)
@@ -10717,8 +10743,7 @@ class FormulaEngine:
 
         def _var_set(eid_t: Any, path: Any, value: Any) -> Any:
             """var_set(eid, path, value): runtime-path equivalent of
-            entity[eid].path = value. Routes through Entity.write_var so
-            var hooks fire — semantically identical to the static-path
+            entity[eid].path = value, var hooks included — the same as the static-path
             form, just with a computed path. Returns the written value."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_set(eid, path, value): path must be a non-empty string.")
@@ -10735,10 +10760,9 @@ class FormulaEngine:
 
         def _var_del(eid_t: Any, path: Any) -> bool:
             """var_del(eid, path): runtime-path equivalent of removing
-            a var. Routes through Entity.remove_var so on_var_removed
-            fires. Returns True iff the path existed (and was removed);
-            False if absent (no error, no hook). Vital vars are
-            engine-protected at the remove_var layer."""
+            a var, on_var_removed hooks included. Returns True iff the path existed (and was removed);
+            False if absent (no error, no hook). Vital vars (hp,
+            max_hp, initiative) can't be removed."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_del(eid, path): path must be a non-empty string.")
             eid, e = _resolve_entity(eid_t, "var_del")
@@ -10754,7 +10778,7 @@ class FormulaEngine:
         def _var_add(eid_t: Any, path: Any, delta: Any) -> Any:
             """var_add(eid, path, delta): create-or-increment a NUMERIC var at
             a dotted path — sets it to `delta` if absent, else adds `delta` to
-            the current value. Routes through write_var (var hooks fire).
+            the current value, var hooks included.
             Returns the new value. The entity twin of team_add; the clean
             'stack +N' / counter primitive (no var_has boilerplate). `eid`
             may be a corpse or a store (#436, as var_move)."""
@@ -11467,16 +11491,16 @@ class FormulaEngine:
         def _var_clear(eid_t: Any, path: Any = "") -> int:
             """var_clear(eid, path=""): drop the contents at `path`.
             If `path` resolves to a dict, removes each immediate child
-            (subtree removal — grandchildren fire on_var_removed too,
-            same as remove_var elsewhere). The container itself is
+            (subtree removal — grandchildren fire on_var_removed
+            too). The container itself is
             left in place as an empty dict, so `var_has(eid, path)`
             still returns True afterwards — the inventory still
             exists, it's just empty. If `path` is a leaf scalar, the
             var itself is removed (return 1). Missing path is a
             no-op (return 0). Empty path = clear ALL top-level vars,
             which the engine refuses on vital paths (initiative /
-            team_var / hp_var) at the remove_var layer; those will
-            simply be skipped and not counted as removed, as are the vars
+            team_var / hp_var); those are
+            skipped and not counted as removed, as are the vars
             that hold a body together (a part's place, a snake's links).
             `eid` may be a corpse or a store (#436, as var_move); a team's
             or map's clamps stay."""
@@ -11646,7 +11670,7 @@ class FormulaEngine:
 
         def _entity_groups(eid_t: Any) -> list:
             """entity_groups(eid): names of groups containing this
-            entity, in Match.groups insertion order. The reverse-index
+            entity, in the order the groups were made. The reverse-index
             companion to group_members."""
             eid, e = _resolve_entity(eid_t, "entity_groups")
             return [gname for gname, members in match.groups.items()
@@ -12705,7 +12729,7 @@ class FormulaEngine:
                  reads naturally (no 99/99hp corpses) and any GM-
                  configured pre-death effects fire. Skipped if the
                  rule is empty.
-              2. Call Match._process_death unconditionally — fires
+              2. Run the death unconditionally — fires
                  on_death, stores corpse (or deletes per
                  death_result), removes from turn order. Bypasses the
                  death CONDITION so kill works regardless of what the
@@ -12793,8 +12817,7 @@ class FormulaEngine:
 
         def _has_corpse(eid_t: Any) -> bool:
             """has_corpse(eid): True iff a corpse with id `eid` exists
-            in this match. The corpse-side companion to has_action /
-            has_status — useful for conditional revives, "necromancer
+            in this match. For conditional revives, "necromancer
             harvests bones" patterns, etc."""
             return match.find_corpse(str(_eid(eid_t))) is not None
 
@@ -13150,7 +13173,7 @@ class FormulaEngine:
                 # unit (say(self, 'hits', target)) is a value like the ones
                 # after it.
                 text, args = "", (text,) + tuple(args)
-            t = _text_arg(text, fname, "text")
+            t = _dicts_as_text(_text_arg(text, fname, "text"))
             kw = {k: _say_value(v) for k, v in kwargs.items()}
             if "self" not in kw and ctx.target:
                 kw["self"] = _say_value(ctx.target)
@@ -14872,7 +14895,7 @@ class FormulaEngine:
                         path: Any = None) -> Any:
             """action_set(eid, name, key, value, path=None): write `value`
             at `key` (a dotted path) in the own data of action `name` of
-            unit `eid`, through the var chokepoint (hooks, tracking); a
+            unit `eid`, as any var write (hooks, tracking); a
             status's action writes into the instance's
             `action_data.<action>`, a seat action onto its vehicle. Charges
             are composed with it: the action's cost checks and spends

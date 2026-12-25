@@ -183,7 +183,8 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
         if kept:
             data["groups"][g] = kept
     data["definitions"] = collect_definitions(mgr, m, data, definitions_all)
-    return data, notes
+    # One note each: two units built on one lost partial say the same.
+    return data, list(dict.fromkeys(notes))
 
 
 def capture_area(m: Match, mp: Map, xa: int, ya: int, xb: int, yb: int,

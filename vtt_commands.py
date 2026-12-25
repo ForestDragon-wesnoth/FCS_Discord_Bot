@@ -11,7 +11,7 @@ from logic import held_arrivals as logic_held_arrivals, ID_RE
 from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
 from logic import _rel_get, _rel_set, _rel_del, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
 from logic import Refusal, refuse, is_refusal, Lines, REFUSAL_PREFIXES
-from logic import by_name, name_key
+from logic import by_name, name_key, PASSIVE_ERRORS_KEY
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
@@ -929,6 +929,7 @@ class CommandRegistry:
             if refusal:
                 await ctx.send(refusal)
                 return
+        args = _options_behind(self, name, args)
         args = _typed_cells(self, name, args)
         args, slot_err = _slot_keywords(self, name, args)
         if slot_err:
@@ -1471,6 +1472,7 @@ class CommandRegistry:
             await refuse(ctx, self._unknown_command_message(name, mgr, ctx))
             return
 
+        args = _options_behind(self, name, args)
         args = _typed_cells(self, name, args)
         args, slot_err = _slot_keywords(self, name, args)
         if slot_err:
@@ -3376,13 +3378,15 @@ def _split_top(text: str, sep: str = "|") -> List[str]:
 
 
 def _is_option_group(tok: str) -> bool:
-    """`key=<v>`, `[key=<v>]` or `[key=value ...]`: options, not words."""
+    """`key=<v>`, `[key=<v>]`, `[a=<v> | b=<v>]` or `[key=value ...]`:
+    options, not words."""
     if tok.startswith("<"):
         return False
     if not tok.startswith("["):
         return "=" in tok
     words = _usage_tokens(tok[1:-1])
-    return bool(words) and all("=" in w or w in ("...", "…") for w in words)
+    return bool(words) and "=" in words[0] and all(
+        "=" in w or w in ("...", "…", "|") for w in words)
 
 
 _OPTION_WORD = re.compile(r"^[A-Za-z_][\w.]*=")
@@ -4850,6 +4854,33 @@ def _slot_comes_next(tail: str, words: int, keys: Set[str]) -> bool:
     return bool(at) and at[0] == words
 
 
+# Where a command that makes something reads its name (or the var path a
+# clamp is on), for those whose own check takes any word.
+_NEW_NAME_AT: Dict[Tuple[str, str], int] = {
+    ("alias", "def"): 1, ("table", "def"): 1, ("macro", "set"): 1,
+    ("status", "def"): 1, ("watch", "add"): 1, ("passive", "add"): 2,
+    ("gpassive", "add"): 1, ("defpassive", "add"): 1, ("clamp", "add"): 2,
+    ("gclamp", "add"): 1}
+
+
+def _option_as_name(name: str, args: List[str]) -> Optional[str]:
+    """The refusal of `x=y` where the name of a new thing goes (`!table def
+    rank=a,b loot ...` made a table named `rank=a,b`), or None."""
+    word = args[0].lower() if args else ""
+    at = _NEW_NAME_AT.get((name, word))
+    if (name, word) == ("tile", "def") and len(args) > 1 \
+            and args[1].lower() == "new":
+        at = 2
+    elif name == "system" and len(args) > 3:
+        canon = _NEW_NAME_AT.get((word, args[1].lower()))
+        if canon is not None or (word, args[1].lower()) == ("tile", "new"):
+            at = 3
+    if at is None or len(args) <= at or not _OPTION_WORD.match(args[at]):
+        return None
+    return Refusal(f"❌ `{args[at]}` can't be a name: a name holds no `=` "
+                   f"(an option goes behind the other words).")
+
+
 def _slot_keywords(registry: "CommandRegistry", name: str,
                    args: List[str]) -> Tuple[List[str], Optional[str]]:
     """#598: an optional positional slot of the usage (`[level]`) given as
@@ -4861,6 +4892,9 @@ def _slot_keywords(registry: "CommandRegistry", name: str,
     kw = [a for a in args if _OPTION_WORD.match(a)]
     if not kw:
         return args, None
+    named = _option_as_name(name, args)
+    if named:
+        return args, named
     if args and (name, args[0].lower()) in (("template", "give"),
                                              ("ent", "add")):
         # Their `key=value` words are data: a partial's own give args
@@ -4945,6 +4979,74 @@ def _slot_keywords(registry: "CommandRegistry", name: str,
                           f"it is an optional slot).")
         out_words.append(val)
     return out_words + opts, None
+
+
+# Slots whose word is an id, a name the bot checks or a number, so a word
+# with an `=` in it can't be meant for them.
+_ID_SLOTS = frozenset({
+    "a", "actor", "definition", "eid", "entity_id", "head", "id", "n",
+    "name", "parent", "part_id", "partial", "passive_id", "reaction",
+    "rider", "seg_id", "status", "system", "template", "unit", "x", "x1", "y"})
+
+
+def _options_behind(registry: "CommandRegistry", name: str,
+                    args: List[str]) -> List[str]:
+    """`args` with the options typed before a word the command needs moved
+    behind the last one: `!prefab stamp rotate=90 camp 6 1`, `!gclamp add
+    max=100 mana` (which made a clamp on a var `max=100`). Only options of
+    the usage forms the typed words fit, standing there after every word the
+    form needs (a `folder=` before an import's JSON stays); a form's own
+    `key=value` data only straight in front of an id or a name."""
+    at = [i for i, a in enumerate(args) if _OPTION_WORD.match(a)]
+    if not at or at[0] == 0 or all(_OPTION_WORD.match(a)
+                                   for a in args[at[0]:]):
+        return args
+    words = [a for a in args if not _OPTION_WORD.match(a)]
+    meta = registry._help.get(name) or {}
+    subs = meta.get("subs") or {}
+    sub = words[0].lower()
+    canon = sub if sub in subs else _SUB_ALIASES.get((name, sub))
+    usage = ((subs[canon].get("usage") or "").replace(
+        f"!{name} {canon}", f"!{name} {sub}", 1) if canon in subs
+        else meta.get("usage") or "")
+    tails = _usage_tails(usage, name)
+    tails = ([t for t in tails if _leading_word(t) == sub]
+             or [t for t in tails if _leading_word(t) is None])
+    forms = ([f for t in tails for f in _expanded_forms(t)
+              if _literals_typed(f, words)] or tails)
+    moved: Set[int] = set()
+    for form in forms:
+        toks = _usage_tokens(form)
+        if "|" in toks:
+            continue
+        place, slots, behind = 0, [], []
+        for tok in toks:
+            if _is_option_group(tok) or tok[0] == "[" and "=" in tok:
+                behind.append((place, tok))
+            else:
+                slots.append(tok)
+                if tok[0] != "[":
+                    place = len(slots)      # this many words are needed
+        keys = {k.lower() for n, tok in behind if n == place
+                for k in _OPTION_KEY.findall(tok)}
+        own = any(n == place and re.search(r"\[(?:key|k|<\w+>)=", tok)
+                  for n, tok in behind)
+        before = 0
+        for i, a in enumerate(args):
+            if not _OPTION_WORD.match(a):
+                before += 1
+                continue
+            if before >= place or before >= len(words):
+                break
+            slot = slots[before]
+            if a.split("=", 1)[0].lower() in keys - {"key", "k"} or (
+                    own and slot[0] == "<"
+                    and slot[1:-1].lower() in _ID_SLOTS):
+                moved.add(i)
+    if not moved:
+        return args
+    return ([a for i, a in enumerate(args) if i not in moved]
+            + [args[i] for i in sorted(moved)])
 
 
 def _unknown_subcommand(registry: "CommandRegistry", name: str,
@@ -5821,6 +5923,38 @@ def _reader_tag_pairs(m: Match, e: Entity,
     return out
 
 
+def _corpse_reader_tag_pairs(m: Match, corpse: Dict[str, Any]
+                             ) -> List[Tuple[str, str]]:
+    """A corpse's (tag, source) pairs as the command's reader reads them, by
+    the rules _reader_tag_pairs follows for a living unit."""
+    pairs = m.corpse_tag_sources(corpse)
+    reader = VAR_READER.get()
+    ent = corpse.get("entity") if isinstance(corpse, dict) else None
+    raw = ent.get("vars") if isinstance(ent, dict) else None
+    if reader is None or not isinstance(raw, dict):
+        return pairs
+    team = team_text(raw.get(str(m.rules.get("team_var", "team"))))
+    spec = privacy_spec(m.rules, raw)
+
+    def private(path: str) -> bool:
+        if reader_sees(path_privacy(spec, raw, path), reader, team):
+            return False
+        note = PRIVATE_WITHHELD.get()
+        if note is not None and reader.host:
+            note.append(True)
+        return True
+    if private(str(m.rules.get("tags_var", "tags"))):
+        pairs = [(t, src) for t, src in pairs if src != "own"]
+    out: List[Tuple[str, str]] = []
+    for t, src in pairs:
+        if src not in ("own", "engine") and " " not in src and private(src):
+            if _effects_hidden(m):
+                continue
+            src = _private_text(m)
+        out.append((t, src))
+    return out
+
+
 def _effects_hidden(m: Match) -> bool:
     """private_container_effects `hide`: what a private container gives
     (actions, modifiers, granted tags) is left out of a reader's reads."""
@@ -6178,7 +6312,7 @@ def _corpse_template_context(
             ctx["size"] = ptext
         if size_t in raw_vars and size_t not in ent_vars:
             ctx["size_class"] = ptext
-    pairs = m.corpse_tag_sources(corpse)
+    pairs = _corpse_reader_tag_pairs(m, corpse)
     ctx["tags"] = ", ".join(t for t, _s in pairs)
     ctx["tags_sourced"] = ", ".join(
         t if src == "own" else f"{t} ({src})" for t, src in pairs)
@@ -7110,7 +7244,10 @@ def _priority_text(p) -> str:
     cond = getattr(p, "condition", "")
     if cond:
         out += f" if `{formula_text(cond)}`"
-    data = getattr(p, "data", None)
+    # Its count of failed runs in a row (passive_error_limit) is the
+    # engine's, and 0 most of the time.
+    data = {k: v for k, v in (getattr(p, "data", None) or {}).items()
+            if k != PASSIVE_ERRORS_KEY or v}
     if data:
         out += " data " + json.dumps(data, ensure_ascii=False)[:200]
     return out
@@ -8201,7 +8338,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 registry.annotate_sub(
     "match", "new",
     usage="!match new <id> <name> <w> <h> [<system> | system=<name> | --system <name>]", 
-    desc="Create a match; optionally override the default GameSystem, the argument has to be started with --system."
+    desc="Create a match on the server's default game system, or on the one named last (`!match new m1 Duel 12 10 fantasy`)."
 )
 registry.annotate_sub(
     "match", "use",
@@ -10222,7 +10359,7 @@ def _formula_tail(root: str, tail: str
     pat = _FORMULA_HEADS.get(root)
     if pat is None:
         return None
-    tail = _canonical_tail(root, tail)
+    tail = _typed_form(root, _canonical_tail(root, tail))
     mo = pat.match(tail)
     if mo is None:
         return None
@@ -10289,6 +10426,117 @@ def _parses(text: str, mode: str = "exec") -> bool:
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return False
     return True
+
+
+_FUNC_SIGNATURE = re.compile(
+    rf"\s*(?P<sys>func\s+)?(?:{'|'.join(_CREATE_WORDS)})\s+"
+    rf"(?(sys)\S+\s+)[A-Za-z_]\w*\(", re.I)
+
+
+_WHERE_WORD = re.compile(r"(?:^|(?<=\s))!?where:(?=[^\s'\"`])", re.I)
+
+
+def _quoted_where(tail: str) -> str:
+    """`!find` words with each `where:` formula typed without quotes around
+    it (`where:entity[self].team == 'red' and entity[self].hp < 5 show:hp`)
+    put in quotes: the longest run of words after it that reads as one
+    expression."""
+    at = 0
+    while (mo := _WHERE_WORD.search(tail, at)) is not None:
+        at = mo.end()
+        ends = [m.start() for m in itertools.islice(
+            re.finditer(r"\s+|$", tail[at:]), 200)]
+        text = next((tail[at:at + n] for n in reversed(ends)
+                     if "@" not in tail[at:at + n]
+                     and _parses(tail[at:at + n], "eval")), None)
+        if text is None or not re.search(r"[\s'\"]", text):
+            continue
+        end = at + len(text)
+        if '"' not in text and "\\" not in text:
+            quoted = f'"{text}"'
+        else:
+            quoted = shlex.quote(text)
+        tail = tail[:at] + quoted + tail[end:]
+        at += len(quoted)
+    return tail
+
+
+# A damage / healing step's options typed as plain words: its side, and the
+# step a move names (`!damage step add ward defender step_drop()`, `!damage
+# step move ward before half`).
+_STEP_WORDS = re.compile(
+    rf"(?P<head>\s*(?:step|(?:damage|healing))\s+(?:"
+    rf"(?:{'|'.join(_CREATE_WORDS)}|edit)\s+(?:\S+\s+){{1,2}}?"
+    rf"(?=(?:attacker|defender|giver|receiver)\s+(?!and\b|or\b|if\b|in\b|is\b"
+    rf"|not\b|else\b)[\w\"'(\[{{-])"
+    rf"|move\s+(?:\S+\s+){{1,2}}?(?=(?:before|after)\s+[\w-]+\s*$)))"
+    rf"(?P<word>\w+)(?P<gap>\s+)", re.I)
+
+
+# A value set with a `=` between the path and it (`!ent set_var hero mana =
+# 5`, `!system set default hp_var = health`).
+_SPACED_EQUALS = {root: re.compile(rf"(\s*{head})\s+=\s+(?=\S)", re.I)
+                  for root, head in {
+    "ent": r"set_var\s+\S+\s+\S+",
+    "match": r"var\s+set\s+\S+", "map": r"var\s+set\s+\S+",
+    "team": r"set\s+\S+\s+\S+", "zone": r"set\s+\S+\s+\S+",
+    "system": r"set\s+\S+\s+\S+", "defvar": r"add\s+\S+"}.items()}
+
+
+def _typed_form(root: str, tail: str) -> str:
+    """The text after a command's root with a form people type written as the
+    command takes it (_plain_signature, _STEP_WORDS, _SPACED_EQUALS)."""
+    spaced = _SPACED_EQUALS.get(root)
+    if spaced is not None:
+        tail = spaced.sub(r"\1 ", tail, count=1) if spaced.match(tail) \
+            else tail
+    if root in ("damage", "healing", "system"):
+        mo = _STEP_WORDS.match(tail)
+        if mo is not None:
+            word = mo.group("word").lower()
+            move = word in ("before", "after")
+            return (mo.group("head") + (f"{word}=" if move
+                                        else f"side={word} ")
+                    + tail[mo.end():])
+    return _plain_signature(root, tail)
+
+
+def _plain_signature(root: str, tail: str) -> str:
+    """A `!func def` whose parameters stand in parentheses after the name, as
+    a call writes them (`!func def add(a, b=3) a + b`, a `:` or a `=` after
+    them left out), with the parameter word the command takes: `def add
+    a,b=3 a + b`."""
+    if root not in ("func", "system"):
+        return tail
+    mo = _FUNC_SIGNATURE.match(tail)
+    if mo is None or bool(mo.group("sys")) != (root == "system"):
+        return tail
+    depth, quote, at, start = 1, None, mo.end(), mo.end()
+    params: List[str] = []
+    while at < len(tail) and depth:
+        ch = tail[at]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 1:
+            params.append(tail[start:at])
+            start = at + 1
+        at += 1
+    if depth:
+        return tail
+    params.append(tail[start:at - 1])
+    word = ",".join("=".join(x.strip() for x in p.split("=", 1))
+                    for p in params if p.strip())
+    if not word or any(c.isspace() for c in word):
+        word = f'"{word}"' if '"' not in word else f"'{word}'"
+    rest = re.sub(r"^\s*(?::|=(?!=))", " ", tail[at:])
+    return f"{tail[:mo.end() - 1]} {word} {rest.lstrip()}".rstrip()
 
 
 def _func_params_end(rest: str) -> int:
@@ -10423,6 +10671,7 @@ def split_command_args(root: str, tail: str) -> List[str]:
     each split like a typed line, and as the command of a `!dry` or a
     `!simulate`."""
     low = root.strip().lower()
+    tail = _typed_form(low, tail)
     canon = tail if low in ("dry", "batch", "foreach") \
         else _canonical_tail(low, tail)
     out = _split_args(low, canon)
@@ -10455,7 +10704,7 @@ def _split_args(low: str, tail: str) -> List[str]:
                 out.append(";")
             piece = piece.strip()
             if i == 0 and low == "foreach":
-                out += _split_words(piece)
+                out += _split_words(_quoted_where(piece))
                 continue
             if i == 0 and low == "batch" and re.match(r"strict(\s|$)", piece):
                 out.append("strict")
@@ -10463,6 +10712,8 @@ def _split_args(low: str, tail: str) -> List[str]:
             if piece:
                 out += split_command_line(piece.lstrip("!"))
         return out
+    if low in ("find", "selector", "turn", "action", "react"):
+        tail = _quoted_where(tail)
     if low == "map":
         # A shape mask: spaces are void cells, so the rest of the line is
         # kept as typed (rows on lines, a ``` fence; _parse_shape_mask).
@@ -13154,6 +13405,8 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                  "!template unset <name> <path> [part=<part>]")
         name, tpl = _get_template(mgr, args[1])
         _require_saver(ctx, name, tpl, "edit")
+        if len(args) > need and str(args[2]).startswith("part="):
+            args = args[:2] + args[3:] + [args[2]]     # typed before the path
         path = args[2]
         _words, opts = _template_options(args, need, usage)
         part = opts.get("part")
@@ -23673,8 +23926,9 @@ def _extra_turn_lines(m: Match, pov: Optional[str]) -> List[str]:
     if m.extra_group and m.side_key:
         shown = [x for x in (name(u) for u in m.side_units) if x]
         if shown:
-            out.append("⏩ now taking an extra turn together: "
-                       + ", ".join(shown))
+            out.append("⏩ now taking an extra turn"
+                       + (" together" if len(shown) > 1 else "")
+                       + ": " + ", ".join(shown))
 
     def entry(x: str) -> Optional[str]:
         return _extra_entry_label(m, pov, x)
@@ -23708,7 +23962,8 @@ def _extra_entry_label(m: Match, pov: Optional[str], x: str) -> Optional[str]:
         return f"group **{x[len(GROUP_NAME_PREFIX):]}** (together)"
     if x.startswith(GROUP_TURN_PREFIX):
         shown = [n for n in (name(u) for u in m.extra_turn_units(x)) if n]
-        return ("(" + " + ".join(shown) + ", together)") if shown else None
+        return ("(" + " + ".join(shown) + ", together)"
+                if len(shown) > 1 else "".join(shown) or None)
     return name(x)
 
 
@@ -27348,8 +27603,8 @@ def _side_now_line(m: "Match", pov: Optional[str]) -> str:
         shown = [u for u in units if pov is None or not _pov_hides(m, pov, u)]
         return _render_template(fmt, {
             "units": ", ".join(m.say_name(u) for u in shown),
-            "count": len(shown), "team": m.side_label(m.side_key),
-            "round": m.round_number})
+            "count": len(shown), "several": len(shown) > 1,
+            "team": m.side_label(m.side_key), "round": m.round_number})
     fmt = str(m.rules.get("side_start_message_format", "") or "")
     if not fmt:
         return ""
@@ -28872,7 +29127,7 @@ def _find_match_corpse(m: Match, cid: str, loc: Tuple[Any, ...],
             return mp.name == key
         if kind == "tag":
             return tag_filter_matches(
-                [t for t, _s in m.corpse_tag_sources(corpse)], key)
+                [t for t, _s in _corpse_reader_tag_pairs(m, corpse)], key)
         if kind == "size":
             if not m.sizes_on():
                 raise VTTError("`size:` needs sizes on (size_enabled is off "
@@ -40245,9 +40500,8 @@ _ZONE_DEF_USAGE = (
     "!zone def grant_bodies <name> <root|all|-> | "
     "!zone def rename <name> <new_name> [templates=yes] | "
     "!zone def copy <name> <new_name> | "
-    "!zone def remove <name> [confirm] | !zone def remove <name> [confirm] | "
-    "!zone def delete <name> [confirm] | !zone def remove <name> [confirm] | "
-    "!zone def rm <name> [confirm] | !zone def list | !zone def info <name>"
+    "!zone def remove <name> [confirm] | "
+    "!zone def list | !zone def info <name>"
     " | " + effect_usage("!zone def effect <name>"))
 registry.annotate_sub(
     "zone", "def",
@@ -40962,8 +41216,8 @@ def _shown_cmd(tokens: Any) -> str:
         if words:
             words[0] = words[0].lstrip("!")
         text = "!" + " ".join(
-            shlex.quote(w) if (not w or any(c.isspace() for c in w)) else w
-            for w in words)
+            w if w and not any(c.isspace() for c in w)
+            else f'"{w}"' if '"' not in w else f"'{w}'" for w in words)
     text = " ".join(text.split())
     if len(text) > _POS_CMD_MAX:
         text = text[:_POS_CMD_MAX - 1] + "…"
@@ -49402,7 +49656,7 @@ async def search_cmd(ctx: ReplyContext, args: List[str],
     await ctx.send("\n".join(out))
 
 
-@registry.command("help", access="all", usage="!help [command [sub]] | !help find <word> [word ...] | !help rule <rule> | !help tag [<tag>] | !help size [<unit>|<number>] | !help effects | !help function <function> | !help functions [reads|changes|pure|loopable]", desc="Show command usage. Try `!help ent` or `!help ent move`. `!help find <word> [word ...]` searches every command, subcommand, formula function and gamerule (name and description, all words must match) and shows each matching rule's current value on this match. `!help tag [tag]` shows a tag's description from the tag vocabulary of this channel's game system (`!system tags`), or lists the declared tags. `!help size` shows this match's size categories with their ranges, `!help size <unit>` a unit's own and total size and what makes up the total, `!help size <number>` the category of a number. `!help effects` lists the sprite effects (#624) and their fields. `!help rule <rule>` shows one gamerule in full: description, allowed values, default, its value on this channel's match and the system in the inheritance chain that sets it. `!help function <name>` shows a formula function's signature, description and whether it reads or changes the match, works in `$()` and can be looped over (or one of this match's `!func`s); `!help functions [kind]` lists them. (`!help find` alone is the help for the `!find` command.)")
+@registry.command("help", access="all", usage="!help [command [sub]] | !help find <word> [word ...] | !help rule <rule ...> | !help tag [<tag>] | !help size [<unit>|<number>] | !help effects | !help function <function> | !help functions [reads|changes|pure|loopable]", desc="Show command usage. Try `!help ent` or `!help ent move`. `!help find <word> [word ...]` searches every command, subcommand, formula function and gamerule (name and description, all words must match) and shows each matching rule's current value on this match. `!help tag [tag]` shows a tag's description from the tag vocabulary of this channel's game system (`!system tags`), or lists the declared tags. `!help size` shows this match's size categories with their ranges, `!help size <unit>` a unit's own and total size and what makes up the total, `!help size <number>` the category of a number. `!help effects` lists the sprite effects (#624) and their fields. `!help rule <rule>` shows one gamerule in full: description, allowed values, default, its value on this channel's match and the system in the inheritance chain that sets it. `!help function <name>` shows a formula function's signature, description and whether it reads or changes the match, works in `$()` and can be looped over (or one of this match's `!func`s); `!help functions [kind]` lists them. (`!help find` alone is the help for the `!find` command.)")
 async def help_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if len(args) >= 2 and args[0].lower() == "find":
         return await ctx.send(_help_find(ctx, mgr, args[1:]))
@@ -49421,8 +49675,8 @@ async def help_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if len(args) < 2:
             return await refuse(ctx, "❌ Usage: `!help rule <rule>` (`!help "
                                      "find <words>` searches them).")
-        _check_tail(args, 2, (), "!help rule <rule>")
-        return await ctx.send(_help_rule(ctx, mgr, args[1]))
+        # A name typed with spaces: `!help rule fog los`.
+        return await ctx.send(_help_rule(ctx, mgr, "_".join(args[1:])))
     if args and args[0].lower() == "size":
         _check_tail(args, 2, (), "!help size [<unit>|<number>]")
         return await ctx.send(_help_size(ctx, mgr, args[1] if len(args) > 1

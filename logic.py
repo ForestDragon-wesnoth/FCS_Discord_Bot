@@ -3163,9 +3163,10 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "schema": {"type": "enum", "choices": ["tracked", "existing", "refuse"]},
         "desc": (
             "Each unit remembers the var names it uses for the unit-var rules "
-            "(hp_var, max_hp_var, turnorder_var, team_var, part_name_var, "
-            "footprint_width_var / _height_var, atb_charge_var, disguise_var, "
-            "fog_vision_radius_var, overlay_var). When a rule names a different "
+            "(hp_var, max_hp_var, turnorder_var, team_var, tags_var, "
+            "footprint_width_var / _height_var, atb_charge_var, the size "
+            "vars, disguise_var, fog_vision_radius_var and the other rules "
+            "whose name ends in _var and names a var the engine reads). When a rule names a different "
             "var than a unit remembers (`!system set default hp_var health`, a "
             "template saved under another system, an old snapshot restored), "
             "the unit's var moves to the new name, silently (no var hooks), "
@@ -4358,8 +4359,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "ending; 'round_start' / 'round_end' fire once per status "
             "across every entity in turn order. Empty / unset status "
             "dicts on an entity simply contribute no ticks. Tile-hook "
-            "ordering applies: round-end ticks fire AFTER the "
-            "on_round_end hook, round-start ticks BEFORE on_round_start."
+            "ordering applies: a round's ticks fire after its hooks, "
+            "on_round_end at its end and on_round_start at its start."
         ),
     },
     "status_tick_formula": {
@@ -4373,8 +4374,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "counts down; a permanent one doesn't). A definition's own "
             "tick replaces it. Empty (default) is a no-op "
             "even if status_tick_when is set. Context bindings: "
-            "entity[self] = the bearing entity, this = "
-            "current_entity_id(), status_name = the status being "
+            "entity[self] = the bearing entity, this = the unit whose "
+            "turn it is, status_name = the status being "
             "ticked (as a string). Use the status_* formula functions "
             "to read/write the status's data. A status_remove call "
             "during the tick safely removes the current status without "
@@ -5348,9 +5349,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Max depth of nested `!macro run` / `!run` calls (a macro line or "
             "script line that runs another macro or script, counted as one "
             "stack). Guards against self/mutually-recursive macros and scripts "
-            "exhausting the Python stack — the step limit can't, since each "
-            "`!macro run` starts with a fresh step budget. The run aborts with "
-            "an error when exceeded."
+            "exhausting the Python stack — the step limit can't, since "
+            "a nested run costs one step of macro_step_limit's 10,000. The run "
+            "aborts with an error when exceeded."
         ),
     },
     "side_hit_hitbox_mode": {
@@ -5634,10 +5635,18 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
                     "*.watchers, *.modifiers, *.action_tags, "
                     "*.exclude_inherited_action_tags, *.inner_tags, "
                     "*.exclude_inherited_tags, *.glyph, *.glyphs, *.color, "
-                    "*.sprite, *.sprites, *.sprite_mirror, *.sprite_layer, "
-                    "*.legend, *.allowed_slots, *.sprite_label, "
-                    "*.sprite_fallback, *.sprite_label_color, "
-                    "*.sprite_label_background_color"),
+                    "*.ascii_color, *.looks, *.sprite, *.sprites, "
+                    "*.sprite_variants, *.sprite_effects, *.sprite_mirror, "
+                    "*.sprite_mode, *.sprite_layer, *.corpse_sprite, "
+                    "*.corpse_sprites, *.legend, *.allowed_slots, "
+                    "*.sprite_label, *.sprite_fallback, "
+                    "*.sprite_label_color, *.sprite_label_background_color, "
+                    "*.sprite_label_per_line_size, "
+                    "*.sprite_label_split_after, "
+                    "*.sprite_label_split_min_length, "
+                    "*.sprite_label_split_scales_with_width, "
+                    "*.passives, *.grants, *.grants_unit_tags, "
+                    "mount_action_actor"),
         "schema": {"type": "str"},
         "desc": (
             "A blacklist for the description's data section, comma-"
@@ -5646,7 +5655,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "`@engine` hides every var a var-name rule names (hp, max_hp, "
             "initiative, team, tags, the footprint, the size vars, ...: "
             "the vitals, size and tag sections show those). `__` keys never "
-            "show."
+            "show. The default hides how a unit is drawn and the records the "
+            "engine reads (watchers, modifiers, held passives, grants, ...)."
         ),
     },
     # #526: what players read about an object (a zone) and the ground (a
@@ -5917,9 +5927,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "What a reader who can't see a private container (or a private "
             "var path) reads of what its contents give the unit. `show`: "
-            "the actions, modifiers and granted tags still show, without "
-            "the path they come from (`private_var_text` in its place) or "
-            "an action's body. `hide`: they are left out too, as if the "
+            "the modifiers and granted tags still show, without the path "
+            "they come from (`private_var_text` in its place), and an "
+            "action is listed as private_action_name_text. `hide`: they are left out too, as if the "
             "container weren't there: the description, `!action list` / "
             "`info`, `!find action:` / `tag:`, the tag placeholders and "
             "`!mod show` (whose result folds without them). Formulas in "
@@ -6918,8 +6928,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "schema": {"type": "str"},
         "desc": (
             "Map var holding each map's hidden render layers, a list of zones / tiles / entities / fog (`!map layer`). A map without the var "
-            "uses nothing hidden, so a system edit reaches every map that "
-            "hasn't set its own value. Set per map with `!map var set "
+            "hides none. Set per map with `!map var set "
             "<path> <value> map=<name>` (or the command that writes it). "
             "Changing this rule renames the var on every map."
         ),
@@ -7094,8 +7103,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "Entity var name holding each unit's vision radius for fog. A "
             "team sees every cell within this many cells (per "
-            "fog_range_mode) of any alive member. Missing / non-integer "
-            "var = radius 0 (sees only its own cell) — set a sensible "
+            "fog_range_mode) of any alive member; a fraction is rounded "
+            "down. Missing, or no number = radius 0 (sees only its own "
+            "cell) — set a sensible "
             "default with `!defvar add fog_vision_radius <n>`."
         ),
     },
@@ -7535,9 +7545,10 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "default": 25,
         "schema": {"type": "int"},
         "desc": (
-            "Z-layer (draw order) for zone sprites/tints in the graphics "
-            "surface. Higher = on top. Background is the floor (always below). "
-            "Defaults: zone 25 < tile 50 < corpse 75 < entity 100 < rider 110."
+            "Z-layer (draw order) for zones in text maps and images. Higher "
+            "= on top. A zone's own layer (`!zone layer`), else its "
+            "definition's, wins. In images the background is the floor "
+            "(always below). Defaults: ground 10 < zone 25 < tile 50 < corpse 75 < entity 100 < rider 110."
         ),
     },
     "sprite_layer_ground": {
@@ -8698,7 +8709,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "containers named in action_container_paths. `blacklist` "
             "searches everything EXCEPT those containers. Useful when "
             "an entity has a `notes` or `__meta` container the GM "
-            "wants the engine to ignore."
+            "wants the engine to ignore. The unit's own `actions`, and "
+            "those of its statuses, seat and zones, are found in every "
+            "mode."
         ),
     },
     "action_container_paths": {
@@ -8915,8 +8928,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "Undoing this many or more rounds requires `confirm`. Default 1 "
             "(any round-undo prompts, since a round is a lot of state). -1 "
-            "disables. The same `confirm` token applies to `!history undo "
-            "to round X` regardless of distance — that command is "
+            "disables. The same `confirm` token applies to `!undo to "
+            "round X` regardless of distance — that command is "
             "conceptually a 'big jump' and always prompts."
         ),
     },
@@ -8994,8 +9007,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "default": [],
         "schema": {"type": "list"},
         "desc": (
-            "List of passive specs (each {id, when, formula, target?, "
-            "scope?}) copied onto every entity at creation (add / summon "
+            "List of passive specs (each {id, when, formula} plus what a "
+            "passive may hold: target, scope, priority, condition, "
+            "extra_turns, ...) copied onto every entity at creation (add / summon "
             "/ revive — all route through Entity.spawn), applied before "
             "on_entity_spawned fires. A default whose id the entity "
             "already has is skipped (so revive is idempotent for kept "
@@ -9076,8 +9090,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "desc": (
             "Cap on the number of event-log entries kept. When the log "
             "exceeds this, the oldest entries are dropped. Default 200. "
-            "-1 = unlimited (memory grows with the match); 0 = keep "
-            "nothing (logging effectively off even if enabled)."
+            "-1 = unlimited (memory grows with the match); 0 = nothing "
+            "new is recorded. A lowered cap drops the older entries when "
+            "the next one is recorded."
         ),
     },
     "event_log_format": {
@@ -9099,7 +9114,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "default": {},
         "schema": {"type": "dict"},
         "desc": (
-            "Per-match OVERRIDES for the command access gate, keyed by "
+            "This system's changes to who may run a command, keyed by "
             "command name or 'name sub' (e.g. \"find\" or \"ent dump\"). "
             "The value is one of: \"all\" (anyone may run it), \"host\" "
             "(hosts run directly, a non-host's invocation is held for "
@@ -9111,9 +9126,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "hidden information in a fog-of-war / invisibility match "
             "(e.g. {\"ent dump\": \"host\", \"find\": \"host\"}) or to "
             "loosen a normally-gated command. A 'name sub' key beats a "
-            "bare 'name' key. Edit via `!system set` is awkward for a "
-            "dict; set it through the system's settings or a future "
-            "dedicated command."
+            "bare 'name' key. Edit with `!system access <system> set "
+            "<command> <level>`; one match's own overrides are `!host access`, "
+            "which win over these."
         ),
     },
     "round_start_message_format": {
@@ -9338,14 +9353,16 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         ),
     },
     "group_turn_message_format": {
-        "default": "⏩ An extra turn for {units}, together: any of them "
-                   "acts, in any order.",
+        "default": "⏩ An extra turn for {units}{?several?}, together: any "
+                   "of them acts, in any order{/?}.",
         "schema": {"type": "str"},
         "desc": (
             "The line naming a group extra turn as it starts (#653). "
             "Placeholders: {units} (the units' names, as the channel's "
             "view sees each; a unit it can't see is left out), {count}, "
-            "{team}, {round}. Empty = no line; a view seeing none of the "
+            "{several} (empty when the view sees one unit, so "
+            "`{?several?}...{/?}` words it for more), {team}, {round}. "
+            "Empty = no line; a view seeing none of the "
             "units gets turn_start_hidden_message_format."
         ),
     },
@@ -9475,7 +9492,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "The line when a unit loses a status (status_change_lines): "
             "status_gained_message_format's placeholders (as the status "
             "stood before it went) plus {removed_by} (expired, dispel, "
-            "transfer, removes, zone, damage, source, removed). Empty = no "
+            "transfer, removes, zone, tile, grant, damage, source, team, "
+            "removed). Empty = no "
             "line."
         ),
     },
@@ -10376,6 +10394,22 @@ _NO_LIMIT_WORDS = frozenset({"unlimited", "none", "infinite", "infinity",
                              "inf", "nolimit", "no_limit"})
 
 
+def _listed_words(raw: str) -> str:
+    """A rule that takes a comma list, typed as a JSON list: `["hp", "gold"]`
+    is `hp, gold`. Stored as typed, it named nothing."""
+    text = raw.strip()
+    if text[:1] != "[" or text[-1:] != "]":
+        return raw
+    try:
+        got = json.loads(text)
+    except ValueError:
+        return raw
+    if not all(isinstance(x, (str, int, float)) and not isinstance(x, bool)
+               for x in got):
+        return raw
+    return ", ".join(str(x) for x in got)
+
+
 def _coerce_rule_value(key: str, raw_value: str):
     # Unknown key? block (prevents typos or unimplemented settings).
     # The refusal names the close ones; the full list is `!system rules`.
@@ -10452,6 +10486,8 @@ def _coerce_rule_value(key: str, raw_value: str):
     if t == "str":
         # keep raw as-is; CLI passes a single token
         # (you can extend later to join the rest of args for multi-word strings)
+        if not spec.get("formula"):
+            raw_value = _listed_words(raw_value)
         if key in VAR_NAME_RULES:
             return check_var_name_rule(key, raw_value)
         if key in MAP_VAR_NAME_RULES:
@@ -19214,6 +19250,14 @@ _LIFETIME_FAST = re.compile(
     r"^\s*" + LIFETIME_KEY + r"\s*-\s*((?:0|[1-9]\d*)(?:\.\d+)?)\s*$")
 
 
+def _typed_yes_no(value: Any) -> Optional[bool]:
+    """yes / on as True, no / off as False, None for anything else: what
+    people type where data holds true, false or a formula."""
+    word = value.strip().lower() if isinstance(value, str) else ""
+    return (True if word in ("yes", "on") else
+            False if word in ("no", "off") else None)
+
+
 def _lifetime_number(data: Any) -> Optional[Any]:
     """The number a zone's or tile's data holds at `expires_in` (#117),
     None when it holds none (a bool isn't one)."""
@@ -24246,7 +24290,7 @@ class Match:
         if new_w < 1 or new_h < 1:
             raise VTTError("resize: width and height must be at least 1.")
         check_grid_dimensions(new_w, new_h, self.rules, "resize")
-        key = str(anchor).strip().lower()
+        key = str(anchor).strip().lower().replace("_", "-")
         if key not in _RESIZE_ANCHORS:
             raise VTTError(
                 f"resize: unknown anchor '{anchor}'. Use one of: top-left, "
@@ -26392,6 +26436,9 @@ class Match:
         if not ok:
             raise VTTError(reason)
         rider = self.entities[rider_id]
+        if self.sits_in(rider_id, vid, slot):
+            raise VTTError(f"'{rider_id}' already sits in slot '{slot}' of "
+                           f"'{vid}'.")
         log: List[str] = []
         if rider.mounted_on and not rider.is_aboard:
             # It stands on a wreck it may leave (mount_on_wreck free).
@@ -34231,19 +34278,30 @@ class Match:
         except (TypeError, ValueError):
             return 100.0
 
-    def _atb_charge_rate(self, e: "Entity") -> float:
+    def _atb_charge_rate(self, e: "Entity",
+                         log: Optional[List[str]] = None) -> float:
         """Evaluate atb_charge_formula for `e` (self=e) → per-tick rate.
-        Malformed / non-numeric → 0.0 (the entity can't charge)."""
+        Malformed / non-numeric → 0.0 (the entity can't charge), named in
+        `log` once per command (the first such unit): a formula reading a
+        var no unit holds left "no one can act" as the whole answer."""
         src = str(self.rules.get("atb_charge_formula", "")).strip()
         if not src:
             return 0.0
-        from formula import FormulaEngine, EvalCtx, FormulaError
+        from formula import FormulaEngine, EvalCtx
         try:
             val = FormulaEngine(self).eval_expression(
                 src, EvalCtx(this=e.id, target=e.id))
-        except (FormulaError, Exception):
-            return 0.0
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            why = "" if isinstance(val, (int, float)) \
+                and not isinstance(val, bool) and math.isfinite(val) \
+                else f"gave {val!r}, which isn't a number"
+        except Exception as ex:
+            val, why = 0.0, f"failed: {ex}"
+        if why:
+            if log is not None and warn_once(("atb_rate", self.id)):
+                log.append(self.unit_line(
+                    e.id, f"⚠️ atb_charge_formula for `{e.id}` "
+                          f"{why.rstrip('.')}. "
+                          f"Without a charge rate a unit never acts."))
             return 0.0
         return float(val)
 
@@ -34307,7 +34365,7 @@ class Match:
                 e = self.entities.get(eid)
                 if e is None or not e.is_alive:
                     continue
-                rate = self._atb_charge_rate(e)
+                rate = self._atb_charge_rate(e, log)
                 if rate <= 0:
                     continue
                 cur = self._atb_charge(e, log)
@@ -40163,9 +40221,10 @@ class Match:
                         t = self._template_library().get(at)
                         if not (isinstance(t, dict)
                                 and t.get("kind") == "partial"):
-                            raise VTTError("it is no longer in this server's "
-                                           "library, only pinned in this "
-                                           "match")
+                            raise VTTError(
+                                "it is no longer in this server's library"
+                                + (", only pinned in this match"
+                                   if at in self.template_pins else ""))
                     at = name
                 for at in marker_names(m):
                     self.resolve_partial(at, fresh=False)
@@ -40966,6 +41025,12 @@ class Match:
         # Its passives, clamps, statuses and name as a stored template's are
         # checked (they used to fail as raw "Runtime error: 'id'").
         check_unit_form(d, "summon")
+        hp_name = str(self.rules.get("hp_var", "hp"))
+        if hp_name in d and hp_name not in (d.get("vars") or {}):
+            raise VTTError(
+                f"summon: `{hp_name}` stands beside `vars`, where nothing "
+                f"reads it. A unit's values go under `vars`: {{'name': 'Imp', "
+                f"'vars': {{'{hp_name}': 3}}}}.")
         prefix = id_prefix or template.get("name") or template.get("id") or "summon"
         if exact_id is not None:
             # A chosen id (W24): refused when taken, never numbered.
@@ -49099,6 +49164,12 @@ class Match:
                 and kind == "zone":
             why = broken(value, "eval")
             if why:
+                yes = _typed_yes_no(value)
+                if yes is not None:
+                    return (f"`{path}` takes `true`, `false` or a formula; "
+                            f"write `{'true' if yes else 'false'}` for "
+                            f"`{value}`. Until then it never "
+                            f"{'hides' if path == 'opaque' else 'blocks'}.")
                 return (f"`{path}` isn't a working formula ({why}); until it "
                         f"is fixed it never "
                         f"{'hides' if path == 'opaque' else 'blocks'}.")
@@ -49130,7 +49201,8 @@ class Match:
                 why = ("it isn't a text" if not isinstance(body, str)
                        else broken(body, "exec"))
                 if why:
-                    return f"the hook `{when}` can't run: {why}"
+                    return (f"the hook `{when}` can't run: "
+                            f"{why.rstrip('.')}.")
         return None
 
     def surface_cell_data(self, kind: str, where: str, path: Any,

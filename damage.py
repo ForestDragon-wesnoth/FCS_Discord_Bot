@@ -699,8 +699,12 @@ def _packet(m: Any, kind: str, target: str, damage: Any, *,
             v = unit_var(e, p)
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 result["dropped"].append(p)
-                notes.append(f"ℹ️ `{target}` has no number at `{p}`: its "
-                             f"{info['noun']} there is dropped.")
+                notes.append(
+                    f"ℹ️ `{target}` has no number at `{p}`: its "
+                    f"{info['noun']} there is dropped."
+                    + ("" if any(unit_var(u, p) is not None
+                                 for u in m.entities.values())
+                       else f" A {info['noun']} type goes in `tags=`."))
                 del totals[p]
         result["taken"] = totals
     finally:

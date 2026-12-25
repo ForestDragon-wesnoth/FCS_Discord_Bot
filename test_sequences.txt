@@ -64991,7 +64991,6 @@ SCENARIO 1623 — What playing a home-made system trips over
 !ent set_var a modifiers.s.op add
 !ent set_var a modifiers.s.value 2
 !eval "f'{apply_mods('a', 'dice', 1)}d1'"
-?? 💡
 !eval "roll(str(apply_mods('a', 'dice', 1)) + 'd1')"
 ?? = `3`
 !eval "apply_mods('a', 'dice', 0.5)"
@@ -68964,4 +68963,200 @@ middle of its bite, its hp change in the event log, and a template hook on
 c that empties the knight's hp kills the knight. Before, only the unit the
 outer write named had its death check, and the other one stood there alive
 below 0 hp until its next change.
+
+
+SCENARIO 1720 — A function typed the way code writes one: name(params) and its body, unquoted, with a colon, over several lines
+------------------------------------------------------------------
+
+!match new t1720 T 10 8
+!match use t1720
+!func def dbl(x) x * 2
+!func def add2(a, b=3): return a + b
+!func def big() return 40
+?message !func def grade(n):⏎    if n > 5:⏎        return 'high'⏎    return 'low'
+!eval [dbl(4), add2(1), add2(1, 1), big()]
+?? [8, 4, 2, 40]
+!eval [grade(9), grade(2)]
+?? ['high', 'low']
+!func def trip x "x * 3"
+!eval trip(2)
+?? 6
+!system func def default half(x) x / 2
+!help function add2
+?? add2(a, b=3)
+!match sync funcs half
+!eval half(9)
+?? 4.5
+
+Expected: each form defines the function with its parameters and defaults;
+the forms with separate words work as before. `dbl(x)` was refused as a name
+holding parentheses.
+
+
+SCENARIO 1721 — A where: formula typed without quotes in !find, !foreach, !selector and !action's target list
+------------------------------------------------------------------
+
+!match new t1721 T 12 8
+!match use t1721
+!ent add orc Orc 4 1 1 team=red max_hp=10
+!ent add ogre Ogre 9 4 4 team=red max_hp=10 footprint_w=2 footprint_h=2
+!ent add elf Elf 3 8 1 team=blue max_hp=10
+!find where:entity[self].hp < 5 team=red
+?? 1 match >> orc
+!find team=red where:entity[self].name == 'Ogre' count
+?? **1** match
+!foreach where:entity[self].hp < 5 and entity[self].team == 'red' ; ent hp $id 7
+!assert "entity[orc].hp == 7 and entity[elf].hp == 3"
+!selector def weak where:entity[self].hp < 5
+!find @weak
+?? 1 match >> elf
+!ent set_var orc actions.roar.target entity_list
+!ent set_var orc actions.roar.body "for t in each(target):\n    entity[t].scared = 1"
+!action orc roar where:entity[self].hp > 8
+!assert "entity[ogre].scared == 1 and not var_has('elf', 'scared')"
+
+Expected: the formula runs to the longest text that reads as one, and the
+words after it stay words of the command. It stopped at the first space
+before (`where:entity[self].hp`), and the rest was refused.
+
+
+SCENARIO 1722 — Options typed before the words a command needs: they move behind them, and no `x=y` names a new thing
+------------------------------------------------------------------
+
+!match new t1722 T 12 8
+!match use t1722
+!ent add team=red footprint_w=2 footprint_h=2 ogre Ogre 30 2 2 3
+!assert "entity[ogre].team == 'red' and entity[ogre].x == 2 and footprint_width('ogre') == 2"
+!gclamp add max=100 min=0 mana
+?? on `mana` >> max=100
+!clamp add max=50 mode=hard ogre rage
+!ent set_var ogre rage 80
+!assert "entity[ogre].rage == 50"
+!ent damage tags=fire ogre 4
+!assert "entity[ogre].hp == 26"
+!ent hp bypass_clamp=yes ogre +100
+!assert "entity[ogre].hp == 126"
+!tile def new lava
+!tile place burn=20 lava 7 7
+!assert "tile_get(7, 7, 'burn') == 20"
+!prefab save only=tiles spot 7 7 7 7
+!prefab stamp rotate=90 spot 9 1
+!assert "tile_get(9, 1, 'burn') == 20"
+!table def loot gold, gem
+!table roll best=2 loot
+?? table `loot` best of 2
+!table def rank=gem,gold loot2 gold, gem
+?? can't be a name
+!macro set a=b say hi
+?? can't be a name
+!status def duration=3
+?? can't be a name
+!passive add ogre x=1 on_turn_start "1"
+?? can't be a name
+!template save folder=foes ogre brute
+?? `brute` >> foes/
+!template set brute vars.rage 5
+!part add ogre horn Horn 5 5
+!template save ogre brute
+!template set brute part=horn vars.hp 3
+?? vars.hp` = `3`
+!template import imp folder=foes {"name": "Imp", "vars": {"hp": 2}}
+?? foes/
+
+Expected: an option in front of an id, a name or a number means what it means
+at the end; `!gclamp add max=100 mana` made a clamp on a var called
+`max=100`, and most others were refused as "Unexpected". A word with an `=`
+can't name a table, macro, status or passive: it is an option in the wrong
+place. The `folder=` before an import's JSON stays where it is.
+
+
+SCENARIO 1723 — A corpse's private tags and a description's structure keys stay out of players' reads
+------------------------------------------------------------------
+
+!match new t1723 T 12 8
+!match use t1723
+!system set default private_vars ["equipped.amulet"]
+!system set default private_container_effects hide
+!ent add ogre Ogre 9 4 4 team=red footprint_w=2 footprint_h=2
+!ent set_var ogre equipped.amulet.grants_unit_tags cursed
+!ent set_var ogre equipped.ring.grants_unit_tags shiny
+!ent set_var ogre passives.fury {"when": "on_turn_start", "formula": "say('SECRETFURY')"}
+!ent set_var ogre looks [{"glyph": "X", "condition": "entity[self].hp < 3"}]
+!ent set_var ogre ascii_color red
+!host access set find all
+!as player ana
+!ent info ogre
+?! SECRETFURY
+?! ascii_color
+?! looks
+!find tag:shiny
+?? 1 match
+!find tag:cursed
+?! ogre
+!as host
+!ent kill ogre
+!find dead tag:cursed
+?? 1 match
+!as player ana
+!find dead tag:cursed
+?! ogre
+!find dead tag:shiny
+?? 1 match
+!ent info ogre
+?! cursed
+
+Expected: `["equipped.amulet"]` is read as the list it is (stored as typed, it
+hid nothing). The description leaves out held passives, looks and the other keys
+that describe how a unit is drawn (a held passive's formula was printed to
+players), and a corpse hides the tags its private containers grant, as the
+living unit does: `!find dead tag:cursed` told a player about the amulet.
+
+
+SCENARIO 1724 — Small forms people type: spaces around =, step words, a corner with an underscore, a rule name in words, the seat already sat in
+------------------------------------------------------------------
+
+!match new t1724 T 12 8
+!match use t1724
+!ent add hero Hero 10 2 2 team=red
+!ent set_var hero mana = 5
+!assert "entity[hero].mana == 5"
+!team set red gold = 40
+!assert "team_get('red', 'gold') == 40"
+!help rule fog los
+?? fog_los
+!map resize 13 9 top_left
+!assert "entity[hero].x == 2"
+!damage step add ward defender step_drop()
+!damage step add half second-word
+?? ❌
+!damage step info ward
+?? defender
+!damage step remove ward
+!ent add horse Horse 20 5 5 team=red footprint_w=2 footprint_h=2
+!ent set_var horse slots.saddle.capacity 2
+!passive add hero up on_mounted "entity[self].rides = var_get(self, 'rides', 0) + 1"
+!mount hero horse saddle
+!mount hero horse saddle
+?? already sits
+!assert "entity[hero].rides == 1"
+!eval "summon({'name': 'Rat', 'hp': 3}, 9, 9)"
+?? vars
+!eval "say(str({'a': 1}))"
+?? {'a': 1}
+!template save hero kn
+!template unset kn part=head vars.mana
+?? no part `head`
+!tile set 1 1 block yes
+?? write `true` for `yes`
+!passive add hero fine on_turn_start "1"
+!turn grant hero
+!turn next
+!passive list hero
+?? `fine`
+?! __errors
+
+Expected: `mana = 5` sets mana, `!help rule fog los` finds fog_los, and
+`top_left` names the corner as `topleft` does. Boarding the seat a unit sits
+in is refused; it ran the on_mounted passives again. A summon given `hp`
+beside its name says where the value goes.
 
