@@ -257,6 +257,10 @@ code. How the harness works (`run_scenarios.py`, scenarios in
 - **Tab completion** is tested in scenarios too: `?tab "<text>"` replies with
   what Tab does at the end of the text (`→ '<line>'` and `candidates: ...`)
   in the scenario's workspace; check it with `??` / `?!` (738-739).
+- **Chat messages of several lines:** `?message <text>` (`⏎` a line break)
+  is cut into its commands as Discord and the GUI cut one
+  (`vtt_commands.message_commands`); run_discord.py types it as one
+  message (1715).
 - **"Did you mean" offers** (W20): `?pick <name>` answers the last offer
   as a click would (runs the corrected command), `?pick no` drops it
   (1275).
@@ -469,7 +473,9 @@ Each of these was learned from a shipped bug.
   §7.7); alias spellings in `_SUB_ALIASES`, alias words deeper in the
   command in `_NESTED_ALIASES` (both applied by `_canonical_sub` before
   the access tables read the words, so a table names the canonical
-  word); player-available reads
+  word); one that makes a thing: its word in `_CREATORS` / `_creating`; a
+  last slot that is a formula: `_FORMULA_HEADS`, a sentence: `_SENTENCES`
+  (§7.7); player-available reads
   in `READ_ONLY_SUBCOMMANDS[root]` (a two-word read form of a gated
   subcommand in `_READ_ONLY_FORMS`); a host-only READ in `_HOST_READS` (or a
   pause with `pause_affects_hosts` holds it); a read form of an elevated arg
@@ -2557,6 +2563,12 @@ hardcodes**.
   the units it ties with (within its team under grouping) and how the
   tiebreak var and tiebreaker settle it, the change policy, queued extra
   turns and skipping statuses; under ATB the bar, rate and threshold.
+- **Numbered names** (user call, 1718): numbers in a name or an id count as
+  numbers wherever names are sorted (`logic.name_key`, `by_name`): goblin,
+  goblin2, goblin10, in the turn order's name / id tiebreak, ATB ties,
+  distance ties in formulas, the order zones' hooks fire on a cell, lists,
+  `!find sort:` and Tab. New code that sorts names uses them; files and
+  state keep plain order.
 - **Turn order:** sorted by `turnorder_var` per the `turnorder_*` rules
   (direction, `turnorder_tiebreak_var` / `_direction` (a GM var such as
   `dex` or `stats.agi`; a unit without a number there goes after), then
@@ -3947,15 +3959,40 @@ hardcodes**.
   apostrophe and opens no quote (`_apostrophe`; `f'...'` aside); a call or an
   index typed without quotes around the formula keeps the quotes inside its
   brackets (`_formula_span`: `!eval say('hi')`); the tail of a command that
-  takes a sentence is kept as typed (`_TEXT_HEADS`: say, log add, remind,
-  match pause, deny, history note, describe, zone legend, status message /
-  team_label, template notes; add a new free-text command there), as is a
+  takes a sentence is kept as typed (`_TEXT_HEADS`, from `_SENTENCES`: say,
+  log add, remind, match pause, deny, history note, describe, template notes;
+  and `_LABELS`, of one line: legend, status message / team_label; add a new
+  free-text command to one of them), as is a
   `!macro set` body (`_RAW_MACRO_TAIL`), whose lines split on `;` outside
   quotes. completion.py's splitter follows the same rules. `!func def <name>
   "<body>"` defines a function without parameters. A macro line that leaves a
   quote open goes on over the next ones to where it closes
   (`_quoted_over_lines`, 1706), and `\n` in a sentence is a line break
   (`_typed_text`: say, log add, remind, the pause / deny / win reasons, 1707).
+- **Formulas typed without quotes** (user call, 1714): a command whose last
+  slot is a formula takes it as typed, its own quotes included, as one
+  argument (`_formula_tail` over `_FORMULA_HEADS`, what stands before the
+  formula per root; completion.py refuses to import while a usage string
+  ends in a formula no head finds, so a new one is added there), with the
+  command's options before or after it (`_FORMULA_END_KEYS`). Also: a
+  `set_var` / `data` value whose path names a formula field, a formula or
+  free-text rule of `!system set`. A quoted formula reads as before
+  (`_starts_quoted`; `'a' + x` is unquoted). `!assert` takes a quoted message
+  after it (`_assert_words`); `!func def total a + b` has no parameters
+  (`_func_params_end`). `!watch add` takes two formulas and keeps its
+  quotes. Tab completes in them. Checked over the suite: 6,397 of 6,440
+  quoted formulas split the same without their quotes (the rest are
+  `!assert` with two texts, or a formula that is itself one quoted text).
+- **Chat lines that go on with a command** (user call, 1715):
+  `message_commands` cuts a Discord message or a GUI block into commands.
+  The lines after a command that don't start with `!` go on with it when it
+  is left open (a ``` block, a shape mask, an import's JSON, a quote), when
+  it ends in a sentence typed without quotes (`_text_goes_on`: blank lines
+  make paragraphs; a history note joins them with a space; a text rule's
+  value too) or in an unquoted formula (`_formula_goes_on`: the most lines
+  that read as one formula with it; lines that are code with a mistake
+  (`_LIKE_CODE`) belong to it, so the refusal names the mistake; a remark
+  (`gg, nice`, `_holds_remark`) stays out). Any other line stands alone.
 - **`!find` words as typed** (72, 1711): `_find_tokens` turns the words of
   `!find`, `!foreach`, `!selector def`, `!turn roll` and `find:"..."` into
   one word per predicate before they are parsed: `hp > 5` joined, a comma or
@@ -4142,6 +4179,18 @@ hardcodes**.
   word. A zone's single cells are `!zone cell add | remove <name> <x>
   <y>` (`!zone add` stays the short add); `!zone remove <name>` deletes
   the zone.
+- **Words for making a thing** (user call, 1717): `new`, `create`, `make`,
+  `add`, `def`, `define`, `set` (`_CREATE_WORDS`) are aliases of a command's
+  own creating word (`_CREATORS`, `_NESTED_ALIASES` for `tile def`, the
+  system libraries, `team passive`, `zone hook`, ...), unless the word is a
+  subcommand there or means something else (`!ent set`, `!match set`,
+  `!status add <unit> <status>`: `_CROSS_REFS` points on; `!status add burn`
+  defines). `!tile def set` / `!zone def set` write data. The tail readers
+  look for the canonical words, so `split_command_args` and
+  `_formula_tail` read the line through `_canonical_tail`; the args keep the
+  words typed (undo labels, the journal). A map can't take one of these
+  names (`MAP_RESERVED_NAMES`, asserted). `!help ent new` reads as `!help
+  ent add`.
 - **Refusals that point somewhere** (#562, #597, 1375): a stray-word or
   missing-argument refusal shows the one or two usage forms closest to the
   words typed (`_rank_forms`: the form's literal words typed, then a form
@@ -5450,12 +5499,21 @@ and carried maps' handling; L71). Message and log conditionals nest
   definition's, `!zone layer` / `!zone def layer`) else
   `sprite_layer_zone` (25), a tile's `sprite_layer` data else
   `sprite_layer_tile` (50) (`Match.zone_draw_layer` /
-  `tile_draw_layer`). Text maps show each cell's highest layer; a tie
+  `tile_draw_layer`), a cell showing the map's default ground its ground
+  template's `sprite_layer` else `sprite_layer_ground` (10, under zones,
+  user call: a trap on the ground was hidden; 1716); a cell whose own data
+  gives it a look (`_OWN_LOOK_KEYS`) is a tile. Text maps show each cell's highest layer; a tie
   goes to a tile, then to the zone made later (the scene's stable sort;
   every saved form keeps the zones in the order they were made, undo diffs
   and prefabs too, 1586);
   a colour without a glyph tints the cell when it is the highest colour
-  there. A parity harness (3,000 random boards, 38,764 cells) matched.
+  there. A parity harness (3,000 random boards, 38,764 cells) matched, and
+  again with ground layers (1,500 boards, 28,425 drawn cells).
+- **Shorthands** (user call, 1716): `!tile def` / `!system tile` `glyph`,
+  `sprite` (`[<facing>]`), `color` (`[ascii=]`), `legend`, `layer`, `block`,
+  `opaque` set those fields of the template's data (`_TILE_DEF_SHORTS`,
+  `_tile_def_short`), as `!zone def` has them; `!zone def` / `!system zone`
+  `block` and `opaque` too.
 - **Lifetimes** (#117, #404, user design: rounds by default; 1351): a
   zone's or tile's data number `expires_in` (`LIFETIME_KEY`, copied in
   from a definition / template like other data) counts down at
@@ -6999,7 +7057,7 @@ and carried maps' handling; L71). Message and log conditionals nest
   and a one-line `!batch` / `!dry` / `!simulate` keeps it too (1556); a
   `!run` file continues an import over the next lines while its JSON is open
   (`import_unfinished`, shared with the CLI). Discord groups a message's
-  lines like the GUI (`discord_commands._command_lines`), so an import
+  lines like the GUI (`vtt_commands.message_commands`), so an import
   anywhere in a pasted batch keeps its JSON lines.
 - **Spawn args and code** (#627, 1320-1322): an entity template's
   library metadata `args` (as a partial's give args; no arg may take

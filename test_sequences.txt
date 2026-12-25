@@ -68593,12 +68593,12 @@ SCENARIO 1713 — Commands typed the wrong way point to the right one
 ?? `!undo turn 1`
 !turn ann
 ?? `!turn set <id>`
-!map create cave 5 5
-?? `!map new <name> <width> <height>`
+!map set cave 5 5
+?? `!map var set <name> <value>`
 !map zoom
 ?? `!map center
-!clamp new ann mp min=0
-?? `!clamp add
+!status add ann burn
+?? `!status apply <eid> <name>
 !roll d20 adv
 ?? 2d20kh1
 !roll 1d20+5 vs 15
@@ -68611,3 +68611,314 @@ SCENARIO 1713 — Commands typed the wrong way point to the right one
 HARNESS-ALLOWS-ERRORS
 
 Expected: `!status def new burn` defines `burn`, as a tile or a zone is defined. The rest are refused, each naming the command that does it; nothing changes.
+
+
+SCENARIO 1714 — A formula typed without quotes around it
+--------------------------------------------------------
+
+!match new t1714 T 8 6
+!match use t1714
+!ent add ogre Ogre 10 2 2 5 team=red footprint_w=2 footprint_h=2
+!eval 2 + 2
+?? = `4`
+!eval --as ogre entity[self].team == 'red' and entity[self].hp > 3
+?? = `True`
+!eval 'a' + "b"
+?? = `'ab'`
+!zone new den
+!zone add den 5 5
+!zone grant_condition den entity[self].team == 'crew'
+?? `entity[self].team == 'crew'`
+!zone hook den on_enter say('Watch your step, ' + entity[self].name)
+!ent tp ogre 5 5
+?? Watch your step, Ogre
+!passive add ogre roar on_turn_start say('GRR, it is me') if entity[self].hp > 3 else None priority=4
+!passive list ogre
+?? (on_turn_start pri 4): `say('GRR, it is me') if entity[self].hp > 3 else None`
+!passive condition ogre roar entity[self].team == 'red'
+!func def worst a,b min(a, b)
+!func def total 3 + 4
+!eval worst(3, 9) + total()
+?? = `10`
+!func def bad a=1,b a
+?? a parameter without a default can't follow one with a default
+!status def burn
+!status tick burn entity[self].hp -= 1\nsay("it's hot")
+!status apply ogre burn
+!turn next
+?? GRR, it is me
+!turn next
+?? it's hot
+!assert entity[ogre].hp == 9
+?? passed: `entity[ogre].hp == 9`
+!assert entity[ogre].hp == 9 "the ogre's hp"
+?? — the ogre's hp
+!ent set_var ogre actions.bite.target entity
+!ent set_var ogre actions.bite.body entity[target].hp -= 3\nsay('CHOMP')
+!action ogre bite ogre
+?? CHOMP
+!system set default death_message_format {name}'s "gone" now
+!system set default death_condition entity[self].hp <= 2
+!passive add ogre odd on_turn_start prio=3 entity[self].hp += 1
+?? Unknown option `prio=`
+!tile hook (3, 4) on_enter entity[self].hp -= len(['a', 'b'])
+!tile hook list 3 4
+?? entity[self].hp -= len(['a', 'b'])
+!tile hook 3 4 on_exit
+?? `on_exit` needs its formula: `!tile hook 3 4 on_exit <formula>`
+!zone hook den on_exit
+?? `on_exit` needs its formula
+!status action burn char body say( "it's out" )
+!status action burn char description The ogre's "burn"
+!status info burn
+?? The ogre's \"burn\"
+!healing step add calm step_reduce( 1 ) side=receiver
+?? Added healing step `calm` (receiver)
+!passive add ogre deep on_turn_end transfer_note(self, map='deck') priority=2
+?? No function 'transfer_note'
+!ent hp ogre 2
+?? Ogre's "gone" now
+?tab "!eval 2 + dista"
+?? distance(
+?tab "!passive add ogre x on_turn_start kill(self) prio"
+?? priority=
+HARNESS-ALLOWS-ERRORS
+
+Expected: a command that ends in a formula takes it as typed, its own quotes included, with the command's options before or after it (`priority=4`). `!assert` takes a quoted message after an unquoted formula. The value of a text rule is the rest of the line. A mistyped option before the formula is still named, and Tab completes inside the formula.
+
+
+SCENARIO 1715 — A chat message: sentences and formulas go on over its lines
+---------------------------------------------------------------------------
+
+!match new t1715 T 8 6
+!match use t1715
+!ent add ogre Ogre 10 2 2 5 team=red
+?message !say The gate opens.⏎Dust falls.⏎⏎Nobody speaks.⏎!say Then a roar!
+?? The gate opens. >> Dust falls. >> Nobody speaks. >> Then a roar!
+?message !say "One line."⏎thanks all
+?! thanks
+?message !log add The king⏎is dead.
+!log 1
+?? is dead.
+?message !macro set hi say hi⏎!macro describe hi Greets⏎the table.
+!macro show hi
+?? the table.
+?message !history note before the⏎big fight
+?? before the big fight
+?message !eval 2 + 2⏎gg, nice
+?? = `4`
+?message !eval 2 + 2⏎that was easy
+?? = `4`
+?message !passive add ogre regen on_turn_start⏎for e in team_members('red'):⏎    entity[e].hp -= 1⏎say('they ache')⏎priority=4⏎!passive list ogre
+?? pri 4
+?? say('they ache')
+!turn next
+?? they ache
+!assert entity[ogre].hp == 9
+?message !func def worst a,b⏎x = min(a, b)⏎return x * 2⏎nice one⏎!eval worst(3, 9)
+?? = `6`
+?message !eval (1 +⏎2) * 3
+?? = `9`
+?message !eval 3 +⏎oops here
+?? Syntax error
+?message !deny r9⏎thanks
+?? r9
+?message !zone new den⏎!zone legend den the den⏎of wolves
+?? "the den"
+HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+
+Expected: in a message of several lines, a sentence typed without quotes takes the lines after it that don't start with `!`, blank ones as paragraphs; a history note, which is one line, joins them with a space. An unquoted formula takes the lines that read as code with it and leaves remarks out, unless it is unfinished without them. A quoted text is whole, and a legend is one line.
+
+
+SCENARIO 1716 — Tile template shorthands, and the default ground under zones
+-----------------------------------------------------------------------------
+
+!match new t1716 T 6 4
+!match use t1716
+!tile def new soil
+!tile def glyph soil :
+?? glyph `:`
+!tile def new wall
+!tile def glyph wall #
+!tile def glyph wall > right
+!tile def color wall #885522 ascii=yellow
+!tile def block wall entity[self].team == 'red'
+!tile def opaque wall true
+!tile def sprite wall stone
+!tile def legend wall a stone wall
+!tile def info wall
+?? "right": ">"
+?? "ascii_color": "yellow"
+?? entity[self].team == 'red'
+!tile def block wall nope(3
+?? `block` isn't a working formula
+!tile def block wall -
+?? Cleared template `wall`'s block
+!tile def set wall block true
+?? .block = True
+!tile place wall 2 2
+!tile def layer wall 5
+?? `!tile def reapply wall`
+!tile def glyph wall ##
+?? exactly one character
+!zone def new trap
+!zone def glyph trap ^
+!zone def opaque trap true
+!zone def info trap
+?? "opaque": true
+!map ground soil
+?? It draws under zones (layer 10)
+!zone place trap 3 3
+!zone new mist
+!zone add mist 5 3
+!zone glyph mist ~
+!map
+?? 1 : : : : : :
+?? 2 : # : : : :
+?? 3 : : ^ : ~ :
+!map scene list
+?? glyph : (layer 10)
+?? glyph ^ (layer 25)
+!tile set 3 3 loot 5
+!map
+?? 3 : : ^ : ~ :
+!tile set 3 3 glyph $
+!map
+?? 3 : : $ : ~ :
+!tile def layer soil 60
+!map
+?? 3 : : $ : : :
+!tile def layer soil -
+!system set default sprite_layer_ground 50
+!map
+?? 3 : : $ : : :
+!system tile new default pit
+!system tile glyph default pit O
+!system tile block default pit true
+!system tile info default pit
+?? "glyph": "O"
+!ent add ogre Ogre 5 2 2 1
+!ent tp ogre 1 1
+!ent move ogre right 1
+?? ogre
+!system set default sprite_layer_ground 10
+HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+
+Expected: `glyph`, `color`, `sprite`, `legend`, `layer`, `block` and `opaque` set those fields of a tile template, on a match and in a system. The map's default ground draws at sprite_layer_ground, under zones; a cell with data but no look of its own is still ground, one with a glyph is a tile above the zone, and the ground template's own layer wins over the rule.
+
+
+SCENARIO 1717 — The words for making a thing
+--------------------------------------------
+
+!match create t1717 T 8 6
+!match use t1717
+!ent new ogre Ogre 10 2 2 5
+!ent make orc Orc 10 4 2 4 team=red
+!zone create z
+!zone def create door
+!zone define gate
+?? To define `gate`: `!zone def new gate`
+!tile def add wall
+!tile create lava
+?? To define a kind of tile: `!tile def new <name>`
+!func new worst a,b min(a, b)
+!func set worst a,b max(a, b)
+?? Redefined
+!macro def hail say Hail $1!\nsay it's done
+!macro run hail Bob
+?? Hail Bob!
+?? it's done
+!alias add hh "ent hp"
+!table create loot gold:3,none
+!selector make reds team=red
+!find @reds
+?? orc
+!status new burn
+!status add chill
+?? Defined status `chill`
+!status add ogre burn
+?? `!status apply <eid> <name>
+!status passive burn create p1 on_turn_start say('it burns')
+!clamp set ogre hp max=10
+!gclamp new stamina max=5
+!defvar make stamina 10
+!passive def ogre roar on_turn_start say('GRR')
+!gpassive create g on_round_start 1
+!watch new low entity[ogre].hp<3 say('low')
+!template new ogre
+?? Saved template `ogre`
+!template folder make beasts
+!prefab create room 1 1 3 3
+!system make mysys1717
+!system tile create mysys1717 mud
+!system func new mysys1717 dbl x x * 2
+!system macro add mysys1717 hi say hi
+!system labels add mysys1717 hp Health
+!damage step new armor side=defender step_reduce(2)
+!match var new gold 5
+!ent group create raiders
+!ent group add raiders orc
+!history new before
+!log new The king is dead
+!ent set ogre hp 5
+?? `!ent set_var <id> <path> <value>`
+!match set fog on
+?? `!match var set <name> <value>`
+!help ent new
+?? !ent add
+!assert match_var_get('gold') == 5 and group_names() == ['raiders']
+!eval worst(2, 5)
+?? = `5`
+?tab "!ent new imp Imp 5 1 1 2 bo"
+?tab "!zone make den"
+HARNESS-ALLOWS-ERRORS
+
+Expected: `new`, `create`, `make`, `add`, `def`, `define` and `set` all run the command's own creating word, on a match and in a system's libraries. Where a word means something else (`!ent set`, `!status add` with a unit), the refusal names the command that does it.
+
+
+SCENARIO 1718 — Numbered names in counting order
+------------------------------------------------
+
+!match new t1718 T 12 6
+!match use t1718
+!ent add goblin10 Goblin 5 1 1 3
+!ent add goblin2 Goblin 5 2 1 3
+!ent add goblin Goblin 5 3 1 3
+!ent add wolf10 Wolf10 5 4 1 3
+!ent add wolf9 Wolf9 5 5 1 3
+!assert next_turns(5) == ['goblin', 'goblin2', 'goblin10', 'wolf9', 'wolf10']
+!turn next
+!turn forecast 5
+?? goblin >> goblin2 >> goblin10 >> wolf9 >> wolf10
+!system set default turnorder_tiebreaker id
+!match new t1718b T 12 6
+!match use t1718b
+!ent add b10 B 5 1 1 3 footprint_w=2 footprint_h=2
+!ent add b9 A 5 4 1 3
+!turn next
+!turn
+?? b9
+!zone new area10
+!zone new area2
+!zone new area
+!zone list
+?? area` >> area2 >> area10
+!eval zone_names()
+?? = `['area', 'area2', 'area10']`
+!ent add mid Mid 5 9 6 1
+!ent add c12 C 5 8 6 1
+!ent add c3 C 5 10 6 1
+!eval entities_within('mid', 1)
+?? ['c3', 'c12']
+!eval nearest_entity('mid')
+?? c3
+!ent set_var c12 rank tier10
+!ent set_var c3 rank tier9
+!find name=C sort:rank ids
+?? c3 c12
+!system set default turnorder_tiebreaker name
+!match rename t1718 t1718x
+!match list
+HARNESS-ALLOWS-ERRORS
+
+Expected: a number in a name or an id counts as a number: `goblin2` acts before `goblin10` on a tied initiative, and lists and formulas name `area2` before `area10`.

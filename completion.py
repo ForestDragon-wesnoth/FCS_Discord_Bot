@@ -27,8 +27,8 @@ import formula
 from logic import by_name
 from vtt_commands import (registry, _usage_tokens, _split_top, _usage_tails,
                           _is_option_group, _is_variadic, _OPTION_WORD,
-                          _SUB_ALIASES, _FLAG_WORDS, _query_pov,
-                          _formula_tail,
+                          _alias_words, _FLAG_WORDS, _query_pov,
+                          _formula_tail, _FORMULA_END_KEYS,
                           _TEMPLATE_EDIT_FIELDS, _pov_hides, _MAP_LAYERS,
                           _ENT_CORPSE_SUBS, _apostrophe, escaped_apostrophes,
                           _view_pov)
@@ -932,10 +932,7 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
     if gram is None:
         return []
     args = [w for w in words[1:] if not _OPTION_WORD.match(w)]
-    if args:
-        canon = _SUB_ALIASES.get((root, args[0].lower()))
-        if canon:
-            args[0] = canon
+    args = _alias_words(root, args)
     sub = args[0].lower() if args else None
     walk = _Walk(args)
     walk.visit(gram, 0, {}, lambda i, b: None)
@@ -1165,10 +1162,7 @@ def _formula_slot(before: str, mgr, ctx) -> Optional[Tuple[str, Set[str],
     if gram is None:
         return None
     args = [w for w in words[1:] if not _OPTION_WORD.match(w)]
-    if args:
-        canon = _SUB_ALIASES.get((root, args[0].lower()))
-        if canon:
-            args[0] = canon
+    args = _alias_words(root, args)
     sub = args[0].lower() if args else None
     walk = _Walk(args)
     walk.visit(gram, 0, {}, lambda i, b: None)
@@ -1379,13 +1373,12 @@ def _formula_complete(text: str, body: str, mgr, ctx
         if slot is not None and d is None:
             n, cands = _formula_candidates(typed[1], mgr, ctx, slot[1],
                                            slot[2], False)
-            words = _split_words(body) or [""]
-            if n and re.fullmatch(r"\w+", words[-1]):
+            word = re.search(r"(?<=\s)\w+$", typed[1])
+            if n and word and root.lower() != "system":
                 # An option of the command may follow the formula.
+                keys = _FORMULA_END_KEYS.get(root.lower(), "").split("|")
                 cands = by_name(set(cands) | {
-                    c for c in _command_candidates(words[:-1], words[-1],
-                                                   mgr, ctx)
-                    if c.endswith("=") and c.startswith(words[-1])})
+                    k + "=" for k in keys if k.startswith(word.group())})
             if n or cands:
                 return len(text) - n, cands
     if q is not None:

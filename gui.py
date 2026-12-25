@@ -20,7 +20,6 @@
 # render_scene_png).
 from __future__ import annotations
 import os
-import re
 import asyncio
 from typing import Optional, Dict, Any, Tuple, List
 

@@ -10676,7 +10676,8 @@ MAP_RESERVED_NAMES = frozenset({
     "legend", "coords", "pan", "center", "new", "list", "delete", "rename",
     "remove", "del", "drop", "rm",
     "copy", "use", "var", "fog", "unseen", "attach", "detach", "void",
-    "shape", "raycast", "random", "ground"})
+    "shape", "raycast", "random", "ground",
+    "add", "create", "make", "def", "define"})
 
 
 def map_role_for(map_name: str, eid: str) -> str:

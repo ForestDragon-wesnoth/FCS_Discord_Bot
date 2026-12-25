@@ -59,6 +59,7 @@ import asyncio
 import contextlib
 import contextvars
 import json
+import itertools
 import textwrap
 import shlex
 import math
@@ -3820,6 +3821,8 @@ def edit_effects(words: List[str], bundle: Any, what: str, usage: str,
     if not words:
         raise VTTError(f"Usage: `{usage}`.")
     act = words[0].lower()
+    if act in _CREATE_WORDS:
+        act = "add"
     if act not in _EFFECT_ACTIONS or (act == "hide" and not inherits):
         raise VTTError(f"`{words[0]}` isn't an effect action — usage: "
                        f"`{usage}`.")
@@ -4034,38 +4037,11 @@ _CROSS_REFS: Dict[Tuple[str, ...], str] = {
     ("tile", "*"): ("to put a template on a cell: `!tile place <template> "
                     "<x> <y>` (made with `!tile def new <template>`); to set "
                     "one field: `!tile set <x> <y> <path> <value>`"),
-    **{("template", w): ("to save a unit as a template: `!template save "
-                         "<unit> [<name>]`") for w in ("new", "create",
-                                                       "add", "make", "def")},
     ("template", "*"): "to see a template: `!template show <name>`",
-    **{("prefab", w): ("to save a piece of the map: `!prefab save <name> "
-                       "<x1> <y1> <x2> <y2>`") for w in ("new", "create",
-                                                         "add", "make")},
-    **{("status", w): "to define a status: `!status def <name>`"
-       for w in ("new", "create", "make", "define")},
-    ("zone", "create"): "to make a zone: `!zone new <name>`",
+    **{("tile", w): ("to define a kind of tile: `!tile def new <name>`; to "
+                     "put one on a cell: `!tile place <template> <x> <y>`")
+       for w in ("new", "create", "make", "add")},
     ("zone", "*"): "to read a zone: `!zone info <name>`",
-    **{(r, w): f"to make one: `!{r} {form}`"
-       for r, form in (("macro", "set <name> <commands>"),
-                       ("func", "def <name> <params> <body>"),
-                       ("alias", "def <name> <expansion>"),
-                       ("table", "def <name> <entries>"),
-                       ("selector", "def <name> <words>"),
-                       ("watch", "add <name> <condition> <effect>"),
-                       ("passive", "add <id> <name> <when> <formula>"),
-                       ("gpassive", "add <name> <when> <formula>"),
-                       ("defpassive", "add <name> <when> <formula>"),
-                       ("clamp", "add <id> <path> [max=<n>] [min=<n>]"),
-                       ("gclamp", "add <path> [max=<n>] [min=<n>]"),
-                       ("defvar", "add <path> <value>"),
-                       ("system", "new <name>"),
-                       ("match", "new <id> <name> <width> <height>"),
-                       ("map", "new <name> <width> <height>"),
-                       ("ent", "add <id> <name> <hp> <x> <y>"))
-       for w in ("new", "create", "make", "add", "def", "define", "set")
-       if w != form.split()[0]
-       and (r, w) not in (("system", "set"), ("ent", "set"),
-                          ("match", "set"), ("map", "set"))},
     **{("ent", w): "to set a unit's var: `!ent set_var <id> <path> <value>`"
        for w in ("set", "var", "vars", "edit", "change", "update")},
     **{("ent", w): "a unit's team is a var: `!ent set_var <id> team <value>`"
@@ -4081,9 +4057,6 @@ _CROSS_REFS: Dict[Tuple[str, ...], str] = {
     **{("turn", w): "to go back: `!undo turn 1`"
        for w in ("back", "prev", "previous", "undo")},
     ("turn", "*"): "to give a unit the turn: `!turn set <id>`",
-    **{(r, "def", w): f"to define one: `!{r} def new <name>`"
-       for r in ("tile", "zone")
-       for w in ("add", "create", "make", "def", "define")},
     ("macro", "*"): "to run a macro: `!macro run <name>`",
     ("passive", "*"): "to list a unit's passives: `!passive list <id>`",
     ("system", "rule"): ("to read a gamerule: `!help rule <rule>`; to set "
@@ -4116,17 +4089,12 @@ _CROSS_REFS: Dict[Tuple[str, ...], str] = {
     ("ent", "teleport"): "to move a unit to a cell: `!ent tp <id> <x> <y>`",
     ("ent", "attack"): "to use an action: `!action <id> <name> [target]`",
     ("ent", "use"): "to use an action: `!action <id> <name> [target]`",
-    ("ent", "new"): "to add a unit: `!ent add <id> <name> <hp> <x> <y>`",
-    ("ent", "create"): "to add a unit: `!ent add <id> <name> <hp> <x> <y>`",
     ("ent", "spawn"): ("to spawn a template: `!template spawn <name> <x> "
                        "<y>`"),
     ("ent", "mount"): "to seat a unit: `!mount <rider> <vehicle> <slot>`",
     ("ent", "dismount"): "to get off a vehicle: `!mount dismount <rider>`",
     ("turn", "end"): "to end the turn: `!turn next`",
     ("turn", "skip"): "to end the turn: `!turn next`",
-    ("map", "add"): "to add a map: `!map new <name> <w> <h>`",
-    ("match", "create"): ("to make a match: `!match new <id> <name> <w> "
-                          "<h>`"),
 }
 
 
@@ -4226,6 +4194,37 @@ _UNSET_ALIAS_MAP = {w: "unset" for w in ("del", "delete", "rm", "remove")}
 _REMOVE_ALIAS_MAP = {w: "remove" for w in ("del", "delete", "drop", "rm")}
 _DEF_DATA_ALIAS_MAP = {"del-data": "unset_data", "del_data": "unset_data",
                        "del-hook": "remove_hook", "del_hook": "remove_hook"}
+# The words for making a thing (user call, as `del` / `delete` / `drop` /
+# `rm` all remove): each is an alias of the command's own creating word,
+# unless it is a subcommand there or means something else in that place.
+_CREATE_WORDS = ("new", "create", "make", "add", "def", "define", "set")
+
+
+def _creating(canon: str, *skip: str) -> Dict[str, str]:
+    return {w: canon for w in _CREATE_WORDS if w != canon and w not in skip}
+
+
+# Root -> its creating word, and the creating words that stay out there.
+_CREATORS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "alias": ("def", ()), "func": ("def", ()), "table": ("def", ()),
+    "selector": ("def", ()),
+    # `!status add ogre burn` means a status for a unit (_CROSS_REFS).
+    "status": ("def", ("add", "set")),
+    "macro": ("set", ()),
+    "clamp": ("add", ()), "gclamp": ("add", ()), "defvar": ("add", ()),
+    "passive": ("add", ()), "gpassive": ("add", ()), "defpassive": ("add", ()),
+    "watch": ("add", ()),
+    # `set` writes data there: `!ent set_var`, `!match var set`, ...
+    "ent": ("add", ("set",)), "part": ("add", ("set",)),
+    "host": ("add", ("set",)), "log": ("add", ("set",)),
+    "map": ("new", ("set",)), "match": ("new", ("set",)),
+    "system": ("new", ("set",)), "zone": ("new", ("add", "set", "def",
+                                                  "define")),
+    "prefab": ("save", ("set",)), "template": ("save", ("set",)),
+    "history": ("save", ("set",)), "store": ("save", ("set",)),
+}
+
+
 # #561: alias words deeper in a command: (root, the words before it, its
 # index in the args) -> alias -> canonical word.
 _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
@@ -4235,9 +4234,6 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
                              "delete": "remove", "rm": "remove"}),
     ("tile", ("def",), 1, _DEF_DATA_ALIAS_MAP),
     ("zone", ("def",), 1, _DEF_DATA_ALIAS_MAP),
-    # `!system status def`, `!system func def`: `def` makes one here too.
-    ("system", ("tile",), 1, {**_DEF_DATA_ALIAS_MAP, "def": "new"}),
-    ("system", ("zone",), 1, {**_DEF_DATA_ALIAS_MAP, "def": "new"}),
     ("status", ("level",), 3, {**_REMOVE_ALIAS_MAP, "del": "unset"}),
     ("system", ("status", "level"), 5, {**_REMOVE_ALIAS_MAP, "del": "unset"}),
     ("template", ("folder",), 1, _REMOVE_ALIAS_MAP),
@@ -4251,7 +4247,45 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
      for _lib in ("alias", "tile", "func", "zone", "status", "watch",
                   "table", "macro", "damage", "healing", "defpassive",
                   "defvar", "clamp", "labels", "tags", "modgroup",
-                  "linekind", "schema")]
+                  "linekind", "schema")] + [
+    ("system", (_lib,), 1, _creating(_canon, *_skip))
+    for _canon, _skip, _libs in (
+        # (`!tile def set wall glyph #` sets a field: `data`.)
+        ("new", ("set",), ("tile", "zone")),
+        ("def", (), ("alias", "func", "status", "table", "selector")),
+        ("set", (), ("macro", "labels", "modgroup", "linekind", "schema")),
+        ("add", (), ("watch", "defpassive", "defvar", "clamp", "tags")),
+        ("add", ("set",), ("damage", "healing")))
+    for _lib in _libs] + [
+    ("tile", ("def",), 1, {**_creating("new"), "set": "data"}),
+    ("zone", ("def",), 1, {**_creating("new"), "set": "data"}),
+    ("system", ("tile",), 1, {"set": "data"}),
+    ("system", ("zone",), 1, {"set": "data"}),
+    ("damage", ("step",), 1, _creating("add", "set")),
+    ("healing", ("step",), 1, _creating("add", "set")),
+    ("team", ("passive",), 1, _creating("add")),
+    ("status", ("passive",), 2, _creating("add")),
+    ("system", ("status", "passive"), 4, _creating("add")),
+    ("defvar", ("map",), 1, _creating("add")),
+    ("defvar", ("match",), 1, _creating("add")),
+    ("system", ("defvar", "map"), 2, _creating("add")),
+    ("system", ("defvar", "match"), 2, _creating("add")),
+    ("zone", ("cell",), 1, _creating("add", "set")),
+    ("zone", ("hook",), 1, _creating("add")),
+    ("tile", ("hook",), 1, _creating("add")),
+    ("template", ("folder",), 1, _creating("new", "set")),
+    ("prefab", ("folder",), 1, _creating("new", "set")),
+    ("template", ("arg",), 2, _creating("add")),
+    ("ent", ("group",), 1, _creating("new", "add", "set")),
+    ("match", ("var",), 1, _creating("set", "add")),
+    ("map", ("var",), 1, _creating("set", "add")),
+]
+
+
+_NESTED_BY_ROOT: Dict[str, List[Tuple[Tuple[str, ...], int,
+                                      Dict[str, str]]]] = {}
+for _root, _before, _idx, _table in _NESTED_ALIASES:
+    _NESTED_BY_ROOT.setdefault(_root, []).append((_before, _idx, _table))
 
 
 def _names_form(name: str, word: str) -> bool:
@@ -4286,6 +4320,36 @@ def _lowered_sub(name: str, args: List[str]) -> List[str]:
     return [low] + list(args[1:])
 
 
+def _alias_words(name: str, args: List[str]) -> List[str]:
+    """`args` with the alias words of _SUB_ALIASES and _NESTED_ALIASES
+    written as the canonical ones, each in its place."""
+    canon = _SUB_ALIASES.get((name, str(args[0]).lower())) if args else None
+    if canon is not None:
+        args = [canon] + list(args[1:])
+    for before, idx, table in _NESTED_BY_ROOT.get(name, ()):
+        if len(args) > idx and [str(a).lower() for a in
+                                args[:len(before)]] == list(before):
+            word = table.get(str(args[idx]).lower())
+            if word is not None:
+                args = list(args)
+                args[idx] = word
+    return args
+
+
+def _canonical_tail(root: str, tail: str) -> str:
+    """The text after a command's root with its alias words replaced as
+    _alias_words does: the readers that keep a tail as typed look for the
+    canonical words (`!func new worst a,b min(a, b)`)."""
+    spans = [mo.span() for mo in itertools.islice(
+        re.finditer(r"\S+", tail), 6)]
+    words = [tail[a:b] for a, b in spans]
+    canon = _alias_words(root, words)
+    for (a, b), old, new in reversed(list(zip(spans, words, canon))):
+        if old != new:
+            tail = tail[:a] + new + tail[b:]
+    return tail
+
+
 def _canonical_sub(name: str, args: List[str]) -> List[str]:
     """`args` with an alias subcommand word replaced by its canonical one
     (_SUB_ALIASES; #561: `!match delete` runs `!match remove`), and the
@@ -4301,21 +4365,15 @@ def _canonical_sub(name: str, args: List[str]) -> List[str]:
         if i is not None and _names_form(name, str(args[i]).lower()):
             args = [args[i]] + list(args[:i]) + list(args[i + 1:])
     args = _lowered_sub(name, args)
-    canon = _SUB_ALIASES.get((name, str(args[0]).lower()))
-    if canon is not None:
-        args = [canon] + list(args[1:])
-    for root, before, idx, table in _NESTED_ALIASES:
-        if (root == name and len(args) > idx
-                and [str(a).lower() for a in args[:len(before)]]
-                == list(before)):
-            word = table.get(str(args[idx]).lower())
-            if word is not None:
-                args = list(args)
-                args[idx] = word
+    args = _alias_words(name, args)
     if name == "status" and len(args) == 3 and str(args[0]).lower() == "def" \
-            and str(args[1]).lower() in ("new", "add", "create"):
+            and str(args[1]).lower() in _CREATE_WORDS:
         # `!status def new burn`, the way tiles and zones are defined.
         args = [args[0], args[2]]
+    if name == "status" and len(args) == 2 and str(args[0]).lower() in (
+            "add", "set"):
+        # `!status add burn` names no unit: it defines one.
+        args = ["def", args[1]]
     if name == "status" and [str(a).lower() for a in args] == ["def",
                                                                "list"]:
         # `!tile def list` and `!zone def list` list; this made a status
@@ -9978,11 +10036,16 @@ _SENTENCES: Dict[str, str] = {
               rf"{_WORD}\s+{_WORD}\s+",
 }
 # Labels and line formats, of one line each.
+_ACTION_TEXTS = (rf"action\s+{_WORD}\s+{_WORD}\s+(?:description|say_format|"
+                 rf"condition_message|target_condition_message)\s+")
 _LABELS: Dict[str, str] = {
-    "zone": rf"(?:def\s+)?legend\s+{_WORD}\s+",
+    "zone": rf"(?:def\s+)?legend\s+{_WORD}\s+|(?:def\s+)?{_ACTION_TEXTS}",
     "tile": rf"def\s+legend\s+{_WORD}\s+",
-    "status": rf"message\s+{_WORD}\s+{_WORD}\s+|team_label\s+{_WORD}\s+",
+    "status": rf"message\s+{_WORD}\s+{_WORD}\s+|team_label\s+{_WORD}\s+"
+              rf"|{_ACTION_TEXTS}",
     "system": rf"(?:zone|tile)\s+legend\s+{_WORD}\s+{_WORD}\s+"
+              rf"|(?:zone|status)\s+action\s+{_WORD}\s+"
+              rf"{_ACTION_TEXTS[len('action') + 3:]}"
               rf"|status\s+(?:message\s+{_WORD}\s+{_WORD}\s+{_WORD}"
               rf"|team_label\s+{_WORD}\s+{_WORD})\s+",
 }
@@ -10084,14 +10147,15 @@ _FORMULA_HEADS: Dict[str, "re.Pattern[str]"] = {
                   rf"|set\s+{_W}(?P<rule>\w+)\s+",
     }.items()}
 # The options a command also takes after its formula.
+_FORMULA_END_KEYS: Dict[str, str] = {
+    "passive": _PASSIVE_KEYS, "gpassive": _PASSIVE_KEYS,
+    "defpassive": _PASSIVE_KEYS, "team": _PASSIVE_KEYS,
+    "status": _PASSIVE_KEYS, "system": f"{_PASSIVE_KEYS}|{_STEP_KEYS}",
+    "damage": _STEP_KEYS, "healing": _STEP_KEYS,
+    "tile": "map", "schedule": _REPEAT_KEYS, "ent": "bypass_clamp"}
 _FORMULA_ENDS: Dict[str, "re.Pattern[str]"] = {
     root: re.compile(rf"(?:\s+(?:{keys})={_OPT_VALUE}(?!\S))+\s*$", re.I)
-    for root, keys in {
-        "passive": _PASSIVE_KEYS, "gpassive": _PASSIVE_KEYS,
-        "defpassive": _PASSIVE_KEYS, "team": _PASSIVE_KEYS,
-        "status": _PASSIVE_KEYS, "system": _PASSIVE_KEYS,
-        "tile": "map", "schedule": _REPEAT_KEYS, "ent": "bypass_clamp",
-    }.items()}
+    for root, keys in _FORMULA_END_KEYS.items()}
 # After a quoted piece, what makes it the start of a formula (`'a' + x`).
 _QUOTED_START = re.compile(
     r"""(?:"(?:[^"\\]|\\.)*"|'[^']*')\s*(.)?(\w*)""", re.S)
@@ -10154,7 +10218,10 @@ def _formula_tail(root: str, tail: str
     death_message_format {name} falls`) is read the same way, its last item
     True."""
     pat = _FORMULA_HEADS.get(root)
-    mo = pat.match(tail) if pat is not None else None
+    if pat is None:
+        return None
+    tail = _canonical_tail(root, tail)
+    mo = pat.match(tail)
     if mo is None:
         return None
     at, prose = mo.end(), False
@@ -10170,6 +10237,11 @@ def _formula_tail(root: str, tail: str
     elif root == "func" or (root == "system" and re.match(
             r"\s*func\s", tail, re.I)):
         at += _func_params_end(tail[at:])
+    if not prose:
+        # A mistyped option stands before the formula as an option does, so
+        # the option check names it.
+        while (stray := _STRAY_OPTION.match(tail, at)) is not None:
+            at = stray.end()
     end, stop = _FORMULA_ENDS.get(root), len(tail)
     after = end.search(tail, at) if end is not None and not prose else None
     while after is not None:
@@ -10181,8 +10253,7 @@ def _formula_tail(root: str, tail: str
     text = tail[at:stop].strip()
     if not text or _starts_quoted(_straight_quotes(text)):
         return None
-    if not prose and (text[0] == "`" or "```" in text
-                      or _STRAY_OPTION.match(text)):
+    if not prose and (text[0] == "`" or "```" in text):
         return None
     return tail[:at], text, tail[stop:], prose
 
@@ -10350,6 +10421,21 @@ def split_command_args(root: str, tail: str) -> List[str]:
     each split like a typed line, and as the command of a `!dry` or a
     `!simulate`."""
     low = root.strip().lower()
+    canon = tail if low in ("dry", "batch", "foreach") \
+        else _canonical_tail(low, tail)
+    out = _split_args(low, canon)
+    if canon != tail:
+        # The readers look for the canonical words (`!func new f x x + 1`);
+        # the words stay as typed.
+        for i, (old, new) in enumerate(zip(tail.split()[:6],
+                                           canon.split()[:6])):
+            if old != new and i < len(out) and out[i] == new:
+                out[i] = old
+    return out
+
+
+def _split_args(low: str, tail: str) -> List[str]:
+    """split_command_args for the root `low`, its alias words canonical."""
     if low in ("dry", "batch", "foreach"):
         tail = _unquoted_line(tail)
     if low == "dry":
@@ -10763,6 +10849,11 @@ def _text_goes_on(line: str) -> Optional[str]:
     around it: `\\n`, a space where the text holds no line breaks (a history
     note) or hasn't begun yet; None when no sentence goes on there."""
     root, tail = _root_and_tail(line)
+    if root == "system":
+        rule = _formula_tail(root, tail.strip() + " zz")
+        if rule is not None and rule[3]:
+            # A text rule's value (a description of several lines).
+            return " " if rule[1] == "zz" else "\\n"
     head = _SENTENCE_HEADS.get(root)
     mo = head.match(tail.strip() + " ") if head is not None else None
     if mo is None:
@@ -10816,11 +10907,18 @@ def _formula_goes_on(line: str, after: Sequence[str]) -> Tuple[int, str]:
         if text is not None and _parses(text) \
                 and not _holds_remark(tail, lines[:n]):
             return n, added(n)
-    if first is not None and _parses(first) and not opens:
-        return 0, ""
-    stop = next((i for i in range(skip, len(lines)) if not lines[i].strip()),
-                len(lines))
+    whole = first is not None and _parses(first) and not opens
+    # Code with a mistake in it belongs to the command, whose refusal names
+    # the mistake; a remark under a finished formula doesn't.
+    stop = next((i for i in range(skip, len(lines)) if not lines[i].strip()
+                 or (whole and not _LIKE_CODE.match(lines[i]))), len(lines))
     return (stop, added(stop)) if stop > skip else (0, "")
+
+
+# A line that is code whether or not it reads as such.
+_LIKE_CODE = re.compile(
+    r"""\s+\S|\w+(?:\[[^\]]*\])?(?:\.\w+)*\s*(?:[-+*/|&:]?=(?!=)|\+\+|--)"""
+    r"""|(?:if|elif|else|for|while)\b.*:\s*$|return\b|[a-z_]+\(.*\)\s*$""")
 
 
 def _holds_remark(above: str, lines: Sequence[str]) -> bool:
@@ -10831,7 +10929,8 @@ def _holds_remark(above: str, lines: Sequence[str]) -> bool:
         words = re.findall(r"\w+", ln)
         if words and re.fullmatch(r"[A-Za-z_\s,.!-]+", ln) \
                 and not said & set(words) and words[0] not in (
-                    "pass", "break", "continue", "return"):
+                    "pass", "break", "continue", "return", "True", "False",
+                    "None", "true", "false", "none"):
             return True
         said |= set(words)
     return False
@@ -10911,7 +11010,7 @@ def _root_and_tail(line: str) -> Tuple[str, str]:
     root = root.strip().lower()
     if root == "dry":
         return _root_and_tail(tail.lstrip().lstrip("!"))
-    return root, tail
+    return root, _canonical_tail(root, tail)
 
 
 _SHAPE_HEAD = re.compile(r"!?\s*map\s+(?:shape\s+\S+|new\s+\S+\s+shape=)(.*)\Z",
@@ -18820,9 +18919,11 @@ async def _system_tile(ctx: ReplyContext, args: List[str],
         reply = f"`{sys_name}` tile template `{name}`.{path} = {value!r}"
         warn = _system_passage_warning(mgr, s, path, value)
     elif action in _TILE_DEF_SHORTS:
-        reply = _tile_def_short(tpl.data, action, args[4:],
-                                f"`{sys_name}` tile template `{name}`",
-                                f"!system tile {action} <system> <name>")
+        reply, tail = _tile_def_short(
+            tpl.data, action, args[4:],
+            f"`{sys_name}` tile template `{name}`",
+            f"!system tile {action} <system> <name>")
+        reply += "." + tail
         warn = _system_passage_warning(mgr, s, action, tpl.data.get(action))
     elif action == "unset_data":
         _template_data_del(name, tpl.data, args[4])
@@ -27026,7 +27127,9 @@ def _typed_text(words: Sequence[Any]) -> str:
         "it), unlogged: from the GM's channel, a fog game's private word "
         "to one side. `{<unit id>}` in the text prints that unit's name "
         "as each channel's view sees it (a disguise's name to a team it "
-        "fools, someone to a view that can't see it)."),
+        "fools, someone to a view that can't see it). In a message of "
+        "several lines the lines after it that don't start with `!` are "
+        "part of the text."),
 )
 async def say_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     m = active_match(mgr, ctx)
@@ -33942,6 +34045,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"**{title}**\n{body}")
     m = active_match(mgr, ctx)
     sub = args[0].lower()
+    if sub not in registry._help["tile"]["subs"]:
+        return await _help_fallback(ctx, ["tile"], args[0])
     if sub != "def":
         # Which map: reads follow the hierarchy, edits must name a map on a
         # match with several (and may name a list or `all`).
@@ -34280,6 +34385,11 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             elif len(args) == 3:
                 args = ["hook", "list"] + list(args[1:])
                 hsub = "list"
+            elif len(args) == 4 and args[3] in TILE_HOOK_NAMES:
+                return await refuse(
+                    ctx, f"❌ `{args[3]}` needs its formula: `!tile hook "
+                         f"{args[1]} {args[2]} {args[3]} <formula>`. `!tile "
+                         f"hook {args[1]} {args[2]}` lists the tile's hooks.")
 
         if hsub == "add":
             # !tile hook add <x> <y> <when> <formula>
@@ -34418,16 +34528,16 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if name not in m.tile_templates:
                 raise NotFound(f"template `{name}` not found.")
             data = m.tile_templates[name].data
-            reply = _tile_def_short(data, dsub, args[3:],
-                                    f"template `{name}`",
-                                    f"!tile def {dsub} <name>")
+            reply, tail = _tile_def_short(data, dsub, args[3:],
+                                          f"template `{name}`",
+                                          f"!tile def {dsub} <name>")
             note = ""
             if any(isinstance(t, dict) and t.get("_template") == name
                    for mp_ in m.maps.values() for t in mp_.tiles.values()):
                 note = (f" (`!tile def reapply {name}` pushes it to the "
                         f"tiles placed already)")
             return await ctx.send(
-                reply.rstrip(".") + note + "."
+                reply + note + "." + tail
                 + (_cell_data_warning(m, "tile", dsub, data[dsub])
                    if dsub in ("block", "opaque") and dsub in data else ""))
 
@@ -36376,6 +36486,11 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             elif len(args) == 2:
                 args = ["hook", "list", args[1]]
                 hsub = "list"
+            elif is_zone_hook(args[2]):
+                return await refuse(
+                    ctx, f"❌ `{args[2]}` needs its formula: `!zone hook "
+                         f"{args[1]} {args[2]} <formula>`. `!zone hook "
+                         f"{args[1]}` lists the zone's hooks.")
 
         if hsub == "add":
             # !zone hook add <name> <when> <formula>
@@ -36666,55 +36781,56 @@ def _variants_text(value: Any) -> str:
 def _passage_edit(data: Dict[str, Any], sub: str, words: List[str],
                   what: str) -> str:
     """`block` / `opaque` of a tile template's or zone definition's data:
-    true, false, a formula, or `-` to clear it. Returns the reply."""
+    true, false, a formula, or `-` to clear it. Returns the reply without
+    its full stop."""
     raw = " ".join(words).strip()
     if raw in _FACING_CLEAR:
         data.pop(sub, None)
-        return f"Cleared {what}'s {sub}."
+        return f"Cleared {what}'s {sub}"
     value = _parse_scalar(normalize_body_source(raw), sub)
     data[sub] = value
     return f"{what} {sub} = {value!r}"
 
 
 def _tile_def_short(data: Dict[str, Any], sub: str, words: List[str],
-                    what: str, usage: str) -> str:
-    """One of _TILE_DEF_SHORTS on a tile template's data; returns the
-    reply."""
+                    what: str, usage: str) -> Tuple[str, str]:
+    """One of _TILE_DEF_SHORTS on a tile template's data; returns the reply
+    without its full stop, and a note after it."""
     usage = f"{usage} {_TILE_DEF_SHORT_USAGE[sub]}"
     if sub in ("block", "opaque"):
-        return _passage_edit(data, sub, words, what)
+        return _passage_edit(data, sub, words, what), ""
     if sub in ("glyph", "sprite"):
         _check_tail(words, 2, (), usage)
         return f"{what}: " + _facing_look_set(
-            data, sub, words[0], words[1] if len(words) > 1 else None)
+            data, sub, words[0], words[1] if len(words) > 1 else None), ""
     if sub == "legend":
         val: Any = " ".join(words).strip()
         if val in ("-", "none", "clear"):
             data.pop(sub, None)
-            return f"Cleared {what}'s legend."
+            return f"Cleared {what}'s legend", ""
         data[sub] = val = False if val.lower() == "false" else val
         return (f"{what} is left out of the legend" if val is False
-                else f"{what} legend = `{val}`")
+                else f"{what} legend = `{val}`"), ""
     if sub == "layer":
         _check_tail(words, 1, (), usage)
         if words[0] in _FACING_CLEAR:
             data.pop("sprite_layer", None)
             return (f"Cleared {what}'s draw layer (its tiles draw at the "
-                    f"sprite_layer_tile rule's)")
+                    f"sprite_layer_tile rule's)"), ""
         data["sprite_layer"] = _draw_layer_arg(words[0])
-        return f"{what} draws at layer {data['sprite_layer']}"
+        return f"{what} draws at layer {data['sprite_layer']}", ""
     words, ascii_c = _ascii_option(words, 1)
     _check_tail(words, 1, (), usage)
     if words[0].lower() in ("-", "none", "clear"):
         data.pop("color", None)
         data.pop("ascii_color", None)
-        return f"Cleared {what}'s color."
+        return f"Cleared {what}'s color", ""
     data["color"] = val = _colour_word(words[0])
     if ascii_c == "-":
         data.pop("ascii_color", None)
     elif ascii_c is not None:
         data["ascii_color"] = ascii_c
-    return f"{what} color = `{val}`" + _colour_note(
+    return f"{what} color = `{val}`", _colour_note(
         val, data.get("ascii_color"), formula_ok=True)
 
 
@@ -37028,7 +37144,7 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
     if sub in ("block", "opaque"):
         data = d.setdefault("data", {})
         reply = _passage_edit(data, sub, args[2:],
-                              f"zone definition `{name}`").rstrip(".")
+                              f"zone definition `{name}`")
         return (reply + " (its zones read it unless their own data sets it)."
                 + (_cell_data_warning(m, "zone", sub, data[sub])
                    if sub in data else ""))
@@ -44186,7 +44302,9 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
           "`<eid>` — checks the entity's passives first, then global "
           "passives. Supports assignments and multi-statement bodies; "
           "if the source ends with an expression, its value is returned. "
-          "Quote the whole formula to preserve spaces. `--trace` (first) "
+          "Quotes around the formula are optional, here and in every "
+          "command that ends in a formula: without them it is taken as "
+          "typed. `--trace` (first) "
           "lists what the formula did, in order: each `entity[x].path` / "
           "`match.path` read with its value, and every var write and "
           "delete the eval caused (old → new), including those made "
@@ -49314,7 +49432,9 @@ async def help_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _check_tail(args, 2, (), "!help tag [<tag>]")
         return await ctx.send(_help_tag(ctx, mgr, args[1] if len(args) > 1
                                         else None))
-    title, body = registry.help_for(args)
+    # `!help ent new` as `!help ent add`: the alias words read alike.
+    title, body = registry.help_for(
+        args[:1] + _alias_words(args[0].lower(), args[1:]) if args else args)
     await ctx.send(f"**{title}**\n{body}")
 
 
@@ -49640,6 +49760,17 @@ for _root, _canon, _aliases in (
         ("status", "blockedby", ("blocked_by",))):
     for _alias in _aliases:
         _SUB_ALIASES[(_root, _alias)] = _canon
+for _root, (_canon, _skip) in _CREATORS.items():
+    _subs = registry._help[_root].get("subs") or {}
+    assert _canon in _subs, f"_CREATORS: `!{_root} {_canon}` is no subcommand"
+    for _alias in _CREATE_WORDS:
+        if _alias not in _subs and _alias not in _skip:
+            _SUB_ALIASES.setdefault((_root, _alias), _canon)
+for _root in ("tile", "zone"):
+    _SUB_ALIASES[(_root, "define")] = "def"
+_loose = ({_a for _r, _a in _SUB_ALIASES if _r == "map"}
+          - MAP_RESERVED_NAMES)
+assert not _loose, f"add {_loose} to logic.MAP_RESERVED_NAMES"
 # Reading one thing is `show` on half the commands and `info` on the other
 # half (`!table show`, `!status info`): each takes both words.
 for _root, _meta in registry._help.items():
