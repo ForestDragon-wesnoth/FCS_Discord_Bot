@@ -45,7 +45,7 @@ from formula_index import (_function_or_none, _status_level_formulas,
                            _system_formula_slots)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, known_systems, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
-from logic import near_rules, checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
+from logic import WATCHERS_KEY, near_rules, checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
 from formula import eval_typed, UNKNOWN_FUNC_RE, function_ref_text, near_functions, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
@@ -3015,6 +3015,26 @@ def _miss_suggestions(ctx: ReplyContext, mgr: MatchManager,
         return None, []
 
 
+def _corpse_note(ctx: ReplyContext, mgr: MatchManager,
+                 e: Exception) -> str:
+    """" 💡 ..." when refusal `e` misses a unit that lies dead where the
+    channel's view sees its corpse, else ""."""
+    if isinstance(e, DidYouMean):
+        return ""
+    token = next((mt.group(1) for rx in _UNIT_MISS_RES
+                  if (mt := rx.search(str(e)))), None)
+    m = mgr.matches.get(mgr.active_by_channel.get(ctx.channel_key) or "")
+    if token is None or m is None or token in m.entities:
+        return ""
+    try:
+        x, y, _corpse, mp = _query_corpse(ctx, m, token)
+    except VTTError:
+        return ""
+    return (f" 💡 `{token}` is dead: its corpse lies at ({x},{y})"
+            f"{_on_map(m, mp)} (`!corpse info {token}`; `!ent revive "
+            f"{token}` brings it back).")
+
+
 async def _refuse_with_suggestions(ctx: ReplyContext, mgr: MatchManager,
                                    name: str, args: List[str],
                                    e: Exception, *, offer: bool) -> None:
@@ -3022,6 +3042,10 @@ async def _refuse_with_suggestions(ctx: ReplyContext, mgr: MatchManager,
     a command typed at top level, on a surface that can ask
     (`offer_suggestions`), offers each corrected command to the person who
     typed it; anywhere else the refusal names them."""
+    dead = _corpse_note(ctx, mgr, e)
+    if dead:
+        await refuse(ctx, f"❌ {e}{dead}")
+        return
     token, names = _miss_suggestions(ctx, mgr, args, e)
     if not names:
         await refuse(ctx, f"❌ {e}")
@@ -3385,7 +3409,8 @@ def _is_option_group(tok: str) -> bool:
     if not tok.startswith("["):
         return "=" in tok
     words = _usage_tokens(tok[1:-1])
-    return bool(words) and "=" in words[0] and all(
+    # (`[spread|spread=<mode>]` is a word too.)
+    return bool(words) and "=" in _split_top(words[0])[0] and all(
         "=" in w or w in ("...", "…", "|") for w in words)
 
 
@@ -4356,6 +4381,9 @@ def _canonical_tail(root: str, tail: str) -> str:
     return tail
 
 
+_ACCESS_WORDS = ("list", "set", "clear")
+
+
 def _canonical_sub(name: str, args: List[str]) -> List[str]:
     """`args` with an alias subcommand word replaced by its canonical one
     (_SUB_ALIASES; #561: `!match delete` runs `!match remove`), and the
@@ -4380,6 +4408,12 @@ def _canonical_sub(name: str, args: List[str]) -> List[str]:
             "add", "set"):
         # `!status add burn` names no unit: it defines one.
         args = ["def", args[1]]
+    if name == "system" and len(args) > 2 and str(args[0]).lower() \
+            == "access" and str(args[1]).lower() in _ACCESS_WORDS \
+            and str(args[2]).lower() not in _ACCESS_WORDS:
+        # `!system access list default`, in the order of the other
+        # `!system <what> <action> <system>` commands.
+        args = [args[0], args[2], args[1]] + list(args[3:])
     if name == "status" and [str(a).lower() for a in args] == ["def",
                                                                "list"]:
         # `!tile def list` and `!zone def list` list; this made a status
@@ -4527,6 +4561,8 @@ def _stray_check(registry: "CommandRegistry", name: str,
                  args: List[str]) -> Tuple[Optional[str], Optional[List[str]]]:
     """_stray_words_error with the reordered args it suggests (#562), or
     None beside it."""
+    if name == "again":
+        return None, None       # `!again 5=8`: it reads each word itself
     meta = registry._help.get(name) or {}
     subs = meta.get("subs") or {}
     sub = args[0].lower() if args else None
@@ -6977,6 +7013,20 @@ def _dict_keys(value: Any) -> Set[str]:
     return set()
 
 
+def _program_field(path: str) -> bool:
+    """Whether a data path holds a program or a stored formula by where it
+    stands (`actions.nap.body`, `passives.p.formula`, `formulas.base`): a
+    typed `1` or `true` there is a formula's text. An action's `cost` isn't
+    one: GMs keep their own numbers under it."""
+    segs = path.split(".")
+    return (len(segs) > 1 and segs[-2] == FORMULAS_KEY
+            or len(segs) > 2 and (
+                segs[-3] == "actions" and segs[-1] in (
+                    "body", "before", "after", "prepare")
+                or segs[-3] == PASSIVES_KEY and segs[-1] == "formula"
+                or segs[-3] == WATCHERS_KEY and segs[-1] == "effect"))
+
+
 def _parse_scalar(token: str, field: str = ""):
     """A typed value as stored: a bool, a number, a whole JSON list or
     object, else the text. `field` is the path it goes to (a formula
@@ -6988,6 +7038,9 @@ def _parse_scalar(token: str, field: str = ""):
     # would collide with variable-name tokens like "True" or "False"
     # used as labels. If you want a string literal "true", quote the
     # token at the command layer: `!ent set_var x t "true"`.
+    if field and token[:1] != "`" and _program_field(field) \
+            and _json_value(token, field) is None:
+        return token
     if token == "true":
         return True
     if token == "false":
@@ -10156,6 +10209,26 @@ _RAW_SYSTEM_MACRO_TAIL = re.compile(
     rf"^\s*(?P<head>macro\s+set\s+{_WORD}\s+{_WORD})\s+(?P<body>\S.*?)"
     rf"\s*$", re.I | re.S)
 
+def _alias_args_note(expansion: str) -> str:
+    """The line after an alias whose expansion holds a macro's `$1`."""
+    if not re.search(r"\$(?:\d|\{\d|@|#)", expansion) \
+            or re.match(r"!?macro\s+set\b", expansion):
+        return ""
+    return ("\nℹ️ An alias fills in no `$1`: the words typed after it go at "
+            "its end. `!macro set` makes a command that takes arguments.")
+
+
+# `!alias def <name> <expansion>`: command text too.
+_RAW_ALIAS_TAIL = re.compile(
+    rf"^\s*(?P<head>def\s+{_WORD})\s+(?P<body>\S.*?)\s*$", re.I | re.S)
+_RAW_SYSTEM_ALIAS_TAIL = re.compile(
+    rf"^\s*(?P<head>alias\s+def\s+{_WORD}\s+{_WORD})\s+(?P<body>\S.*?)"
+    rf"\s*$", re.I | re.S)
+_RAW_COMMAND_TAILS = {"macro": (_RAW_MACRO_TAIL,), "alias": (_RAW_ALIAS_TAIL,),
+                      "system": (_RAW_SYSTEM_MACRO_TAIL,
+                                 _RAW_SYSTEM_ALIAS_TAIL)}
+
+
 # Commands whose line ends in free text, by root: what stands before the
 # text. A quote or an apostrophe in it is part of the text (`!log add the
 # king's "guest"`), unless the whole text is one quoted piece.
@@ -10473,6 +10546,11 @@ _STEP_WORDS = re.compile(
     rf"(?P<word>\w+)(?P<gap>\s+)", re.I)
 
 
+# A word for making a thing before a schedule's kind.
+_SCHEDULE_ADD = re.compile(
+    rf"^\s*(?:{'|'.join(_CREATE_WORDS)})\s+(?=(?:rounds?|turns?)\s)", re.I)
+
+
 # A value set with a `=` between the path and it (`!ent set_var hero mana =
 # 5`, `!system set default hp_var = health`).
 _SPACED_EQUALS = {root: re.compile(rf"(\s*{head})\s+=\s+(?=\S)", re.I)
@@ -10490,6 +10568,11 @@ def _typed_form(root: str, tail: str) -> str:
     if spaced is not None:
         tail = spaced.sub(r"\1 ", tail, count=1) if spaced.match(tail) \
             else tail
+    if root == "schedule":  # `!schedule add round 2 ...`
+        return _SCHEDULE_ADD.sub("", tail, count=1)
+    if root == "map":       # `!map random free rect 1 1 4 4`
+        return re.sub(r"^(\s*random\s+(?:free\s+)?)rect\s+(?=\d)", r"\1",
+                      tail, flags=re.I)
     if root in ("damage", "healing", "system"):
         mo = _STEP_WORDS.match(tail)
         if mo is not None:
@@ -10749,9 +10832,9 @@ def _split_args(low: str, tail: str) -> List[str]:
             elif len(raw) >= 2 and raw[0] == raw[-1] == "'":
                 raw = raw[1:-1]
             return [m.group(1), m.group(2).strip("'\""), raw]
-    if low in ("macro", "system"):
-        m = (_RAW_MACRO_TAIL if low == "macro"
-             else _RAW_SYSTEM_MACRO_TAIL).match(tail)
+    if low in _RAW_COMMAND_TAILS:
+        m = next(filter(None, (pat.match(tail)
+                               for pat in _RAW_COMMAND_TAILS[low])), None)
         if m:
             # One quoted text or ``` block is the body; anything else is
             # command text, kept as typed (an open quote still refused).
@@ -15672,12 +15755,13 @@ async def again_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 def _again_swapped(name: str, cargs: List[str],
                    swaps: List[Tuple[str, str]]) -> List[str]:
     """`cargs` with each swap applied (#499): an argument equal to the word,
-    or the value side of a `key=<word>` argument. Refuses a swap that
-    matches nothing."""
+    or the value side of a `key=<word>` argument, all read from the command
+    as it was typed (`hero=orc orc=hero` trades the two). Refuses a swap
+    that matches nothing."""
     out = list(cargs)
     for old_w, new_w in swaps:
         hit = False
-        for i, a in enumerate(out):
+        for i, a in enumerate(cargs):
             a = str(a)
             if a == old_w:
                 out[i] = new_w
@@ -18429,6 +18513,7 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 )
             return await ctx.send(
                 f"Defined alias `!{aname}` → `!{expansion}` on `{sys_name}`."
+                + _alias_args_note(expansion)
             )
 
         if action in ("del", "delete", "remove", "rm"):
@@ -21156,7 +21241,7 @@ async def _ent_group_subcmd(ctx, args, mgr, m):
             parts.append(f"removed {', '.join(f'`{e}`' for e in removed)}")
         if not_in:
             parts.append(f"not members: {', '.join(f'`{e}`' for e in not_in)}")
-        return await ctx.send(" ".join(parts))
+        return await ctx.send(f"{parts[0]} {'; '.join(parts[1:])}")
 
     if action == "delete":
         if await return_help_if_not_enough_args(ctx, args, 3, "ent", "group"):
@@ -25350,12 +25435,14 @@ def _preview_rgb(value: str) -> List[int]:
 
 
 def _preview_point(ctx, m, toks: List[str], i: int, what: str,
-                   mp: "Map") -> Tuple[int, int, int]:
+                   mp: "Map", cmd: str = "!map preview",
+                   usage: str = "") -> Tuple[int, int, int]:
     """Read a point at toks[i]: two integers `x y`, or an entity id (its
     area-effect origin — footprint centre or anchor, per aoe_origin_mode).
     An entity the channel can't see reads as missing. Returns (x, y, next i)."""
     if i >= len(toks):
-        raise VTTError(f"`!map preview`: missing {what}. Usage: {_PREVIEW_USAGE}")
+        raise VTTError(f"`{cmd}`: missing {what}. Usage: "
+                       f"{usage or _PREVIEW_USAGE}")
     try:
         x = int(toks[i])
     except ValueError:
@@ -25371,11 +25458,11 @@ def _preview_point(ctx, m, toks: List[str], i: int, what: str,
             ox, oy = m.body_center(e)
         return ox, oy, i + 1
     if i + 1 >= len(toks):
-        raise VTTError(f"`!map preview`: {what} needs both x and y.")
+        raise VTTError(f"`{cmd}`: {what} needs both x and y.")
     try:
         return x, int(toks[i + 1]), i + 2
     except ValueError:
-        raise VTTError(f"`!map preview`: {what} y must be an integer, got "
+        raise VTTError(f"`{cmd}`: {what} y must be an integer, got "
                        f"`{toks[i + 1]}`.")
 
 
@@ -26263,7 +26350,7 @@ def _map_raycast(ctx: ReplyContext, m: "Match", mgr: Any, args: List[str],
                  mp: "Map") -> str:
     """`!map raycast <x1> <y1> <x2> <y2> [for=<eid>]` (W18): where a beam
     from the first cell toward the second lands (raycast), and what stops
-    it (first_opaque)."""
+    it (first_opaque). A point may be a unit, as in `!map preview`."""
     viewer = None
     words = []
     for t in args:
@@ -26273,13 +26360,14 @@ def _map_raycast(ctx: ReplyContext, m: "Match", mgr: Any, args: List[str],
                 raise NotFound(f"Entity '{t[4:]}' not found.")
         else:
             words.append(t)
-    if len(words) != 4:
-        raise VTTError("Usage: `!map raycast <x1> <y1> <x2> <y2> "
-                       "[for=<eid>] [map=<map>]`.")
-    try:
-        x1, y1, x2, y2 = (int(w) for w in words)
-    except ValueError:
-        raise VTTError("Coordinates are whole numbers.")
+    usage = ("`!map raycast <x1> <y1> <x2> <y2> [for=<eid>] [map=<map>]`, "
+             "or two units: `!map raycast <eid> <other_eid>`")
+    x1, y1, i = _preview_point(ctx, m, words, 0, "the start cell", mp,
+                               "!map raycast", usage)
+    x2, y2, i = _preview_point(ctx, m, words, i, "the cell to aim at", mp,
+                               "!map raycast", usage)
+    if i != len(words):
+        raise VTTError(f"Usage: {usage}.")
     eng = FormulaEngine(m)
     ectx = EvalCtx(this=m.current_entity_id(), target=None)
     kw = f", viewer={viewer!r}" if viewer else ""
@@ -26354,7 +26442,7 @@ def _map_random(ctx: ReplyContext, m: "Match", mgr: Any, args: List[str],
 
 
 for _sub, _usage in (
-        ("raycast", "!map raycast <x1> <y1> <x2> <y2> [for=<eid>] [map=<map>]"),
+        ("raycast", "!map raycast <x1> <y1> <x2> <y2> [for=<eid>] [map=<map>] | !map raycast <<eid> <other_eid> | <eid> <x2> <y2> | <x1> <y1> <other_eid>> [for=<eid>] [map=<map>]"),
         ("random", "!map random [free] [<x1> <y1> <x2> <y2>] [zone=<name>] [for=<eid>] [fit=<mode>] [map=<map>]"),
         ("colors", "!map colors"),
         ("cell", "!map cell <x> <y> [full] [for=<eid>] [dir=<dir>] [as=<team>] [map=<map>]"),
@@ -26746,8 +26834,11 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     unit = None
     named = (args[1:2] if sub in ("center", "ent_sight")
              else args[2:3] if sub == "preview"
+             else [a for a in args[1:] if "=" not in a] if sub == "raycast"
              else [a[4:] for a in args[3:] if a.lower().startswith("for=")]
              if sub == "cell" else [])
+    if sub in ("preview", "raycast"):   # a number there is a coordinate
+        named = [t for t in named if not re.fullmatch(r"-?\d+", t)]
     for tok in named:
         ce = m.entities.get(_resolve_eid(m, tok, view=False))
         if ce is not None and not _pov_hides(m, _query_pov(ctx, m), ce.id):
@@ -29747,10 +29838,13 @@ _ODDS_OPS = {">=": "≥", "<=": "≤", "==": "=", "!=": "≠", "=": "=",
 _ODDS_TABLE_MAX = 40   # distribution rows shown when no comparison is given
 
 
-def _fmt_pct(p: float) -> str:
+def _fmt_pct(p: Any) -> str:
     # Chances summed in floats (a merged odds row of six 1/6s) land a few
-    # units in the last place off 0 or 1: read those as exact.
-    if abs(p - 1) < 1e-9:
+    # units in the last place off 0 or 1: read those as exact. A Fraction
+    # is exact as it stands.
+    if isinstance(p, Fraction):
+        pass
+    elif abs(p - 1) < 1e-9:
         p = 1.0
     elif abs(p) < 1e-12:
         p = 0.0
@@ -29758,7 +29852,7 @@ def _fmt_pct(p: float) -> str:
         return "<0.01%"
     if 0.99995 < p < 1:
         return ">99.99%"
-    return f"{p * 100:.2f}%"
+    return f"{float(p) * 100:.2f}%"
 
 
 async def _roll_odds(ctx: ReplyContext, words: List[str]):
@@ -29801,7 +29895,8 @@ async def _roll_odds(ctx: ReplyContext, words: List[str]):
             ratio = f" ({fr.numerator}/{fr.denominator})" if 0 < fr < 1 else ""
         return await ctx.send(
             f"🎲 P(`{spec}` {_ODDS_OPS[op]} {target}) = "
-            f"**{approx}{_fmt_pct(hit / total)}**{ratio}{note}")
+            f"**{approx}{_fmt_pct(fr if exact else hit / total)}**{ratio}"
+            f"{note}")
     lo, hi = min(dist), max(dist)
     mean = sum(v * w for v, w in dist.items()) / total
     lines = [f"🎲 `{spec}`: {lo}–{hi}, average {approx}{mean:.2f}{note}"]
@@ -29811,7 +29906,8 @@ async def _roll_odds(ctx: ReplyContext, words: List[str]):
         for v in range(lo, hi + 1):
             w = dist.get(v, 0)
             bar = "█" * int(round(20 * w / peak)) if peak else ""
-            rows.append(f"{v:>5}  {_fmt_pct(w / total):>7}  {bar}")
+            chance = Fraction(w, total) if exact else w / total
+            rows.append(f"{v:>5}  {_fmt_pct(chance):>7}  {bar}")
         lines.append("```\n" + "\n".join(rows) + "\n```")
     else:
         # Count totals that can occur: an exploding die skips some (a d6!
@@ -30927,7 +31023,8 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                          sum(1 for x in m.history.turn_saves if x.sequence > snap.sequence) + \
                          sum(1 for x in m.history.command_saves if x.sequence > snap.sequence)
                 return await ctx.send(_confirm_message(
-                    "Jump to round start", distance, "rounds back",
+                    "Jump to round start", distance,
+                    f"round{'' if distance == 1 else 's'} back",
                     f"to round {target_round}", erased,
                 ))
             bmode = await _resolve_bindings_mode(ctx, m, snap, args)
@@ -31185,7 +31282,7 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # export/import (manual:<name>, round:<N>, turn:<seq>, command:<seq>,
     # latest:<kind>).
     if sub == "diff":
-        if await return_help_if_not_enough_args(ctx, args, 3, "history", "diff"):
+        if await return_help_if_not_enough_args(ctx, args, 2, "history", "diff"):
             return
         # A diff reports every unit's changes, hidden ones included, so under
         # a team POV with anything to hide it is host-only (pov_filters_queries).
@@ -31197,13 +31294,19 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 "❌ `!history diff` is host-only while this channel's view is "
                 "fogged, filtered or holds private vars — it would report hidden units' changes "
                 "(pov_filters_queries).")
-        snap_a = _resolve_snapshot_selector(m, args[1])
-        snap_b = _resolve_snapshot_selector(m, args[2])
+        from types import SimpleNamespace
+        words = [args[1], args[2] if len(args) > 2 else "now"]
+        snaps: List[Any] = [
+            SimpleNamespace(state=m.to_dict(include_history=False),
+                            sequence=None)
+            if w.lower() in ("now", "current")
+            else _resolve_snapshot_selector(m, w) for w in words]
         lines = _format_snapshot_diff(
-            snap_a, snap_b, args[1], args[2],
-            _diff_rule_text(ctx, m))
-        lines[1:1] = _authors_line(m, min(snap_a.sequence, snap_b.sequence),
-                                   max(snap_a.sequence, snap_b.sequence))
+            snaps[0], snaps[1], words[0], words[1], _diff_rule_text(ctx, m))
+        seqs = [x.sequence for x in snaps if x.sequence is not None]
+        if seqs:
+            lines[1:1] = _authors_line(
+                m, min(seqs), max(seqs) if len(seqs) == 2 else None)
         return await ctx.send("\n".join(lines))
 
     # Fallback to help
@@ -31329,8 +31432,13 @@ async def _undo_preview(ctx, m: Match, snap: Snapshot, what: str):
 def _resolve_snapshot_selector(m: Match, selector: str) -> Snapshot:
     """Map a selector string to a specific Snapshot, or raise."""
     if ":" not in selector:
+        if selector in m.history.manual_saves:
+            return m.history.get_manual(selector)
+        if selector.lower() in ("round", "turn", "command"):
+            return _resolve_snapshot_selector(m, f"latest:{selector}")
         raise VTTError(
-            f"Selector '{selector}' must be like manual:<name>, round:<N>, "
+            f"Selector '{selector}' must be the name of a manual save, or "
+            f"like manual:<name>, round:<N>, "
             f"turn:<seq>, command:<seq>, or latest:<kind>."
         )
     kind, _, value = selector.partition(":")
@@ -31835,11 +31943,14 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "history", "diff",
-    usage="!history diff <selector_a> <selector_b>",
+    usage="!history diff <selector_a> [<selector_b>]",
     desc=(
-        "Compare two snapshots and report entity-level changes. "
+        "Compare two snapshots, or a snapshot with the board as it stands "
+        "(`now`, also what a left-out second one means), and report "
+        "entity-level changes. "
         "Selectors use the same syntax as `!history export`: "
-        "manual:<name>, round:<N>, turn:<seq>, command:<seq>, "
+        "manual:<name> (or the name alone), round:<N>, turn:<seq>, "
+        "command:<seq>, "
         "latest:<kind>. The diff is direction-aware (`a -> b`) so "
         "swapping the arguments inverts adds and removes."
     ),
@@ -34061,7 +34172,13 @@ async def _log_format_sub(ctx, fmt_args, mgr, m):
             lines.append(f"{star}`{t}`: {ov if ov else EVENT_LOG_DEFAULT_FORMATS[t]}")
         return await ctx.send("\n".join(lines))
     etype = fmt_args[0]
-    if len(fmt_args) == 1:
+    if len(fmt_args) == 1 and etype not in overrides \
+            and etype not in EVENT_LOG_DEFAULT_FORMATS:
+        return await refuse(ctx,
+            f"❌ `{etype}` isn't an event type; `!log format` lists the "
+            f"templates.")
+    if len(fmt_args) == 1 or fmt_args[1:] in (["-"], ["reset"], ["default"],
+                                              ["clear"]):
         # Reset this type to its built-in default.
         if etype in overrides:
             del overrides[etype]
@@ -37007,9 +37124,18 @@ def _looks_text(value: Any) -> str:
 
 def _variants_arg(words: List[str]) -> Any:
     """`sprite_variants` from typed words (#288): `a b c` (a list) or
-    `a:3 b:1` (weights)."""
-    keys = [w for w in " ".join(words).replace(",", " ").split() if w]
-    if any(":" in k for k in keys):
+    `a:3 b:1` (weights), or either as JSON."""
+    text = " ".join(words).strip()
+    keys = [w for w in text.replace(",", " ").split() if w]
+    typed = None
+    if text[:1] in ("{", "["):
+        try:
+            typed = json.loads(text)
+        except ValueError:
+            pass
+    if isinstance(typed, (dict, list)):
+        value: Any = typed
+    elif any(":" in k for k in keys):
         out: Dict[str, Any] = {}
         for k in keys:
             name, _, w = k.partition(":")
@@ -37018,7 +37144,7 @@ def _variants_arg(words: List[str]) -> Any:
             except ValueError:
                 raise VTTError(f"`{k}`: a weighted variant is "
                                f"<sprite>:<weight>.")
-        value: Any = out
+        value = out
     else:
         value = keys
     problem = sprite_variants_problem(value)
@@ -37385,8 +37511,9 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
                       f"[<facing>]")
         what = _facing_look_set(d, sub, args[2],
                                 args[3] if len(args) > 3 else None)
-        return (f"zone definition `{name}`: {what} (zones of it without "
-                f"their own show it).")
+        return (f"zone definition `{name}`: {what}"
+                + ("." if what.startswith("cleared") else
+                   " (zones of it without their own show it)."))
     if sub == "data":
         path, value = args[2], _parse_scalar(args[3], args[2])
         _check_tail(args, 4, (), prefix.format(sub="data")
@@ -37474,7 +37601,10 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
     tail = ""
     if sub == "color":
         tail = _colour_note(val, d.get("ascii_color"), formula_ok=True)
-    shown = "left out of the legend" if val is False else f"`{val}`"
+    if val is False:
+        return (f"zone definition `{name}`: its zones without a legend of "
+                f"their own are left out of the legend.")
+    shown = f"`{val}`"
     return (f"zone definition `{name}` {sub} = {shown} (zones of it without "
             f"their own {sub} show it)." + tail)
 
@@ -39585,6 +39715,18 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         fid = _resolve_eid(m, args[1])
         tid = _resolve_eid(m, args[2])
         name = args[3]
+        src = m.entities.get(fid)
+        if src is not None and fid == tid:
+            raise VTTError(f"`{fid}` can't hand `{name}` to itself.")
+        if src is not None and name not in src.status:
+            raise NotFound(f"`{fid}` doesn't hold `{name}`.")
+        why = (m.status_apply_block_reason(
+            tid, name, src.status[name].get("level"),
+            src.status[name].get("duration"))
+            if src is not None and tid in m.entities
+            and isinstance(src.status[name], dict) else None)
+        held = jcopy(m.entities[tid].status.get(name)) \
+            if tid in m.entities else None
         try:
             with _quiet_status_lines(m, (fid, name), (tid, name)):
                 landed, event_log = m.transfer_status(fid, tid, name)
@@ -39593,9 +39735,14 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         tail = ("\n" + "\n".join(event_log)) if event_log else ""
         if landed:
             msg = f"Transferred `{name}` from `{fid}` to `{tid}`."
+            now = m.entities[tid].status.get(name)
+            if held is not None and same_value(held, now):
+                msg = (f"`{name}` left `{fid}`; `{tid}` already holds it and "
+                       f"took nothing more (stack mode "
+                       f"`{m.status_stack_mode(name)}`).")
         else:
-            msg = (f"`{name}` left `{fid}` but did not stick on `{tid}` "
-                   f"(absent / resisted / immune).")
+            msg = (f"`{name}` left `{fid}` but did not stick on `{tid}`"
+                   + (f": {why}." if why else "."))
         return await ctx.send(f"{msg}{tail}")
 
     if sub == "list":
@@ -41082,7 +41229,8 @@ async def alias_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 f"  was: `!{name}` → `!{entry_body(prior)}`\n"
                 f"  now: `!{name}` → `!{expansion}`"
             )
-        return await ctx.send(f"Defined alias `!{name}` → `!{expansion}`.")
+        return await ctx.send(f"Defined alias `!{name}` → `!{expansion}`."
+                              + _alias_args_note(expansion))
 
     # ---- del <name> ----
     if sub == "remove":
@@ -41138,7 +41286,7 @@ async def alias_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 registry.annotate_sub(
     "alias", "def",
-    usage="!alias def <name> <expansion>",
+    usage="!alias def <name> <expansion ...>",
     desc=(
         "Define (or overwrite) an alias on the active match. `<name>` is "
         "the new command word; `<expansion>` is the command line it "
@@ -41859,6 +42007,7 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
     pre_ids = set(pre)
     pre = {k: v for k, v in pre.items() if v is not _SIM_HIDDEN}
     pre_outcome = m.outcome
+    unread: Dict[str, str] = {}     # tally -> why its first miss couldn't
 
     snap = _snapshot_all_matches(mgr)
     rngs = {k: (x._rng.getstate() if x._rng is not None else None,
@@ -41926,7 +42075,15 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
                             hit = FormulaEngine(cur).eval_expression(
                                 until, EvalCtx(this=cur.current_entity_id()))
                     except FormulaError as ex:
-                        failed = f"❌ `until={until}` couldn't be read: {ex}"
+                        gone = next((c for _p, _x, _y, c, _c
+                                     in cur.every_corpse()
+                                     if f"'{c}' not found" in str(ex)), None)
+                        failed = (
+                            f"❌ `until={until}` couldn't be read in run "
+                            f"{run + 1}: {str(ex).rstrip('.')}."
+                            + (f" 💡 `{gone}` was dead by then: `not "
+                               f"is_alive('{gone}') or ...` reads that first."
+                               if gone else ""))
                         break
                     if hit:
                         rec["met"] = True
@@ -41956,8 +42113,10 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
                                 src, EvalCtx(this=cur.current_entity_id()))
                         rec["tally"].append(_sim_value_text(got))
                     except FormulaError as ex:
-                        failed = f"❌ `tally={src}` couldn't be read: {ex}"
-                        break
+                        # A run whose unit died or left can't read it: one
+                        # more outcome of the tally.
+                        rec["tally"].append(_SIM_UNREAD)
+                        unread.setdefault(src, str(ex))
             elif cur is None:
                 rec["deleted"] = True
             # A run that ended with a reaction window waiting for answers:
@@ -41975,8 +42134,7 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
             # below puts every match back once at the end.
             _restore_all_matches(mgr, snap, only=touched)
             if failed is not None:
-                return await refuse(ctx, failed + f" (run {run + 1}); nothing "
-                                      f"was kept.")
+                return await refuse(ctx, f"{failed} Nothing was kept.")
             runs.append(rec)
             # Other servers' commands get a turn between runs.
             await asyncio.sleep(0)
@@ -41999,16 +42157,22 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
                 x._rng = CountingRandom(gen_seed)
                 x._rng.setstate(state)
                 x._rng_seed = gen_seed
+    for k, src in enumerate(opts["tally"]):
+        if src in unread and all(r["tally"][k] == _SIM_UNREAD for r in runs
+                                 if len(r.get("tally", [])) > k):
+            return await refuse(ctx, f"❌ `tally={src}` couldn't be read: "
+                                     f"{unread[src].rstrip('.')}. Nothing "
+                                     f"was kept.")
     return await ctx.send(_sim_report(
         name, rest, runs, n, seed, steps, until, opts["tally"], pre,
-        units, var_filter, errors, error_runs, stopped, limit))
+        units, var_filter, errors, error_runs, stopped, limit, unread))
 
 
 def _sim_report(name: str, rest: List[str], runs: List[Dict[str, Any]],
                 n: int, seed: str, steps: int, until: Optional[str],
                 tallies: List[str], pre: Dict[str, Any], units: List[str],
                 var_filter: List[str], errors: List[str], error_runs: int,
-                stopped: bool, limit: int) -> str:
+                stopped: bool, limit: int, unread: Dict[str, str]) -> str:
     done = len(runs)
     cmd = " ".join([name] + rest)
     lines = [f"🎲 Simulated `!{cmd}` {done} time(s) (seed `{seed}`; "
@@ -42043,7 +42207,9 @@ def _sim_report(name: str, rest: List[str], runs: List[Dict[str, Any]],
             [w if w is not None else "(none)" for w in winners], done))
     for k, src in enumerate(tallies):
         vals = [r["tally"][k] for r in live if len(r.get("tally", [])) > k]
-        lines.append(f"`{src}`: " + _sim_dist(vals, done) + _sim_mean(vals))
+        lines.append(f"`{src}`: " + _sim_dist(vals, done) + _sim_mean(vals)
+                     + (f". {_SIM_UNREAD}: {unread[src]}"
+                        if src in unread else ""))
     body: List[str] = []
     keep = [u for u in pre if not units or u in units]
 
@@ -42160,9 +42326,13 @@ def _sim_report(name: str, rest: List[str], runs: List[Dict[str, Any]],
 _SIM_GONE = object()
 
 
+# What a run's tally reads when its formula failed there.
+_SIM_UNREAD = "(can't be read)"
+
+
 def _sim_mean(vals: List[str]) -> str:
     try:
-        nums = [float(v) for v in vals]
+        nums = [float(v) for v in vals if v != _SIM_UNREAD]
     except (TypeError, ValueError):
         return ""
     if not nums or any(v in ("True", "False") for v in vals):
@@ -44298,7 +44468,7 @@ async def emit_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 for _subs, _usage in (
         (('set',), '!team set <team> <path> <value>'),
         (('add',), '!team add <team> <path> <delta>'),
-        (('get',), '!team get <team> <path>'),
+        (('get',), '!team get <team> [<path>]'),
         (('list',), '!team list [team]'),
         (('clear',), '!team clear <team> [path]'),
         (('passive',), '!team passive <add <team> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] <formula ...> | remove <team> <pid> | list <team> | priority <team> <pid> <n> | extra_turns <team> <pid> <on|off|default> | joiners <team> <pid> <on|off|default> | group_turns <team> <pid> <on|off|default> | condition <team> <pid> [<expr ...> | -] | data <team> <pid> [<path> [<value ...> | -]] | enable <team> <pid|all> | disable <team> <pid|all> | effect <team> <pid> <add <name> <effect> [<field>=<value> ...] | remove <name> | list | clear>>')):
@@ -44351,6 +44521,8 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await _refuse_ex(ctx, ex)
         return await ctx.send(f"team `{team}`.{path} = {new!r}")
 
+    if sub == "get" and len(args) == 2:
+        sub = "list"            # the whole of one team's data
     if sub == "get":
         if await return_help_if_not_enough_args(ctx, args, 3, "team", "get"):
             return
@@ -46018,6 +46190,25 @@ def _reaction_hold_refusal(ctx: ReplyContext, mgr: MatchManager,
             "window with `!react skip` first.")
 
 
+def _seat_actions_seen(m: Match, actor: Entity, pov: Optional[str],
+                       disguised: bool) -> Dict[str, List[Any]]:
+    """The actions `actor`'s seat gives it that the view may see, by name
+    (none for a disguised unit: its decoys ride nothing)."""
+    from action import discover_mount_actions
+    out: Dict[str, List[Any]] = {}
+    if not actor.is_mounted or disguised:
+        return out
+    veh = m.entities.get(actor.mounted_on or "")
+    for name, acts in discover_mount_actions(actor, m, m.rules).items():
+        keep = [a for a in acts
+                if m.action_visible(actor, a.full_path, pov, veh)
+                and not (_effects_hidden(m)
+                         and _path_private(m, veh, a.full_path))]
+        if keep:
+            out[name] = keep
+    return out
+
+
 async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
     """!action list <eid>: enumerate every discovered action on the
     entity. One line per action, showing name, target type, container
@@ -46025,7 +46216,6 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
     appears in multiple containers), and the GM's description if any.
     Empty entries hint at the available subcommands so a confused
     user sees a way forward."""
-    from action import discover_mount_actions
     actor = m.entities[actor_id]
     pov = _query_pov(ctx, m)
     # A team view sees what entity_description_action_visibility lets it
@@ -46038,16 +46228,7 @@ async def _action_list(ctx: ReplyContext, m: Match, actor_id: str) -> None:
         and str(m.rules.get("entity_description_action_visibility",
                             "all")) != "all")
     actions = _visible_actions(m, actor, pov, private_too=True)
-    mount_actions: Dict[str, List[Any]] = {}
-    if actor.is_mounted and not disguised:
-        veh = m.entities.get(actor.mounted_on or "")
-        for name, acts in discover_mount_actions(actor, m, m.rules).items():
-            keep = [a for a in acts
-                    if m.action_visible(actor, a.full_path, pov, veh)
-                    and not (_effects_hidden(m)
-                             and _path_private(m, veh, a.full_path))]
-            if keep:
-                mount_actions[name] = keep
+    mount_actions = _seat_actions_seen(m, actor, pov, disguised)
     bad = [] if limited else _textless_bodies(actor.vars)
     notes = [f"⚠️ `{p}` isn't an action: its body is "
              f"{type(v).__name__}, not formula text."
@@ -47013,22 +47194,28 @@ async def _action_info(
     """!action info <eid> <name>: full detail for one action,
     including the body source. Accepts either a bare name (with
     disambiguation menu on collision) or a full vars path."""
-    from action import lookup_action
+    from action import action_by_path, action_menu_path, lookup_action
     actor = m.entities[actor_id]
     pov = _query_pov(ctx, m)
     disguised = (pov is not None
                  and m._effective_disguise(actor, pov) is not None)
-    # Only what the view may see (entity_description_action_visibility).
-    actions = _visible_actions(m, actor, pov)
+    # Only what the view may see (entity_description_action_visibility),
+    # its seat's included.
+    actions = {n: list(acts)
+               for n, acts in _visible_actions(m, actor, pov).items()}
+    vehicle = m.entities.get(actor.mounted_on or "")
+    seat: Set[int] = set()
+    for n, acts in _seat_actions_seen(m, actor, pov, disguised).items():
+        # A private one answers as a missing action (#648).
+        acts = [a for a in acts if not _path_private(m, vehicle, a.full_path)]
+        if acts:
+            actions.setdefault(n, []).extend(acts)
+            seat |= {id(a) for a in acts}
     # Full-path first (matches the !action invocation precedence).
-    matches: List[Any] = []
-    for act_list in actions.values():
-        for act in act_list:
-            if act.full_path == requested:
-                matches = [act]
-                break
-        if matches:
-            break
+    pairs = [(a, actor.mounted_on if id(a) in seat else None)
+             for acts in actions.values() for a in acts]
+    by_path = action_by_path(pairs, requested)
+    matches: List[Any] = [by_path[0]] if by_path else []
     if not matches:
         matches = lookup_action(actions, requested, m.rules)
     if not matches:
@@ -47042,9 +47229,12 @@ async def _action_info(
             f"`{actor_id}`. Use the full path with `!action info`:"
         ]
         for i, act in enumerate(matches, start=1):
-            lines.append(f"  {i}. `{act.full_path}`")
+            path = action_menu_path(
+                act, actor.mounted_on if id(act) in seat else None, pairs)
+            lines.append(f"  {i}. `{path}`")
         return await refuse(ctx, "❌ " + "\n".join(lines))
     act = matches[0]
+    via = actor.mounted_on if id(act) in seat else None
     container = act.container_path or "(entity root)"
     desc = act.description or "(no description)"
     dvars = None
@@ -47054,10 +47244,13 @@ async def _action_info(
             dis.get("vars"), dict) else {}
     # A private container's action shows what it does, without where it
     # lives or its body (private_container_effects show).
-    private = _path_private(m, actor, act.full_path, dvars)
+    private = _path_private(m, vehicle if via else actor, act.full_path,
+                            dvars)
     shown_path = _private_text(m) if private else act.full_path
     if private:
         container = _private_text(m)
+    if via:
+        container += f"` of `{via}`, slot `{actor.mount_slot}"
     lines = [
         f"**`{act.name}`** on `{actor_id}`",
         f"Path:        `{shown_path}`",
@@ -47100,9 +47293,10 @@ async def _action_info(
             if act.condition_message:
                 lines.append(f"Refusal:     {act.condition_message}")
         else:
-            ok, err = _condition_in_view(m, act, actor_id)
+            eff, eff_act, extra = _action_eval_actor(m, actor_id, act, via)
+            ok, err = _condition_in_view(m, eff_act, eff, extra)
             lines.append("Refusal:     "
-                         + action_condition_text(act, actor_id, m))
+                         + action_condition_text(eff_act, eff, m))
             lines.append("Met now:     " + (
                 "yes" if ok else "no" if not err
                 else "unknown to this view" if _condition_unknown(m)
@@ -47112,14 +47306,14 @@ async def _action_info(
     if act.target_condition_message:
         lines.append(f"Target refusal: {act.target_condition_message}")
     if not disguised and _action_note_shown(m, actor, pov):
-        note = _action_list_note(m, actor_id, act)
+        note = _action_list_note(m, actor_id, act, via)
         if note:
             lines.append(f"Now:         {note}")
     lines += [f"⚠️ {p}" for p in act.tag_problems]
-    forbid = "" if disguised else _action_forbid_note(m, actor_id, act)
+    forbid = "" if disguised else _action_forbid_note(m, actor_id, act, via)
     if forbid:
         lines.append(f"Forbidden:   {forbid}")
-    aim = "" if disguised else _action_source_note(m, actor_id, act)
+    aim = "" if disguised else _action_source_note(m, actor_id, act, via)
     if aim:
         lines.append(f"Targets:     {aim}")
     for key, label in (("prepare", "Prepare:"), ("cost", "Cost:")):
@@ -47224,28 +47418,30 @@ async def _run_action_dispatch_impl(
     parsing, runner invocation, and the reply for the !command
     (success ✓ vs ❌ <msg>)."""
     from action import (
-        discover_actions, discover_mount_actions, lookup_action,
-        parse_target, parse_args_tokens, run_action,
+        action_by_path, action_menu_path, discover_actions,
+        discover_mount_actions, lookup_action, parse_target,
+        parse_args_tokens, run_action,
     )
     actor = m.entities[actor_id]
     actions = discover_actions(actor, m.rules)
     # Mounts: a rider can also invoke its slot's actions and the vehicle's
     # `allowed_slots` actions. Merge them in and remember which arrived via
     # the mount (full_path -> vehicle id) so we route the actor correctly.
-    mount_paths: Dict[str, str] = {}
+    # (By identity: a rider's own action may stand at the same path.)
+    seat: Set[int] = set()
     if actor.is_mounted:
         for name, acts in discover_mount_actions(actor, m, m.rules).items():
             for act in acts:
                 actions.setdefault(name, []).append(act)
-                mount_paths[act.full_path] = actor.mounted_on
+                seat.add(id(act))
     # A player can't name an action whose path it may not read (#648): it
     # answers as a missing one, as `!action info` and Tab do.
     reader = VAR_READER.get()
     if reader is not None and not reader.host:
         for name in list(actions):
             keep = [a for a in actions[name] if not _path_private(
-                m, m.entities.get(mount_paths.get(a.full_path, actor_id))
-                or actor, a.full_path)]
+                m, (m.entities.get(actor.mounted_on or "")
+                    if id(a) in seat else None) or actor, a.full_path)]
             if keep:
                 actions[name] = keep
             else:
@@ -47255,14 +47451,10 @@ async def _run_action_dispatch_impl(
     # so we resolve that BEFORE falling through to the bare-name
     # lookup — otherwise the full path would still hit the multi-
     # match menu (or miss entirely when the bare name is shared).
-    action = None
-    for act_list in actions.values():
-        for act in act_list:
-            if act.full_path == requested_name:
-                action = act
-                break
-        if action is not None:
-            break
+    pairs = [(a, actor.mounted_on if id(a) in seat else None)
+             for acts in actions.values() for a in acts]
+    by_path = action_by_path(pairs, requested_name)
+    action = by_path[0] if by_path else None
     if action is None:
         # Bare-name lookup. Apply the case-sensitivity rule via
         # lookup_action so a `slice` named action matches the user's
@@ -47292,8 +47484,7 @@ async def _run_action_dispatch_impl(
             avail = by_name(set(_visible_actions(m, actor,
                                                 _query_pov(ctx, m)))
                            | {n for n, acts in actions.items()
-                              if any(a.full_path in mount_paths
-                                     for a in acts)})
+                              if any(id(a) in seat for a in acts)})
             if avail:
                 hint = " Available: " + ", ".join(f"`{n}`" for n in avail) + "."
             else:
@@ -47316,9 +47507,9 @@ async def _run_action_dispatch_impl(
             ]
             for i, act in enumerate(matches, start=1):
                 desc = f" — {act.description}" if act.description else ""
-                lines.append(
-                    f"  {i}. `{act.full_path}`{desc}"
-                )
+                path = action_menu_path(
+                    act, actor.mounted_on if id(act) in seat else None, pairs)
+                lines.append(f"  {i}. `{path}`{desc}")
             lines.append(
                 f"Re-issue as: "
                 f"`!action {actor_id} <full_path>`"
@@ -47397,8 +47588,9 @@ async def _run_action_dispatch_impl(
     # var_get.
     eff_actor_id = actor_id
     extra_ctx: Optional[Dict[str, Any]] = None
-    if action.full_path in mount_paths:
-        vid = mount_paths[action.full_path]
+    via = actor.mounted_on if id(action) in seat else None
+    if via:
+        vid = via
         veh = m.entities.get(vid)
         mode = (veh.vars.get("mount_action_actor") if veh is not None else None) \
             or m.rules.get("mount_action_actor", "rider")
@@ -47422,9 +47614,8 @@ async def _run_action_dispatch_impl(
                 ctx, mgr, m, action, actor_id=actor_id,
                 eff_actor_id=eff_actor_id, target=target_value,
                 args=args_dict, answers=answers, extra_ctx=extra_ctx,
-                via=mount_paths.get(action.full_path),
-                rider_mode=(action.full_path in mount_paths
-                            and eff_actor_id == actor_id))
+                via=via,
+                rider_mode=(bool(via) and eff_actor_id == actor_id))
         except FormulaError as fe:
             if not FORMULA_TEXT_HIDDEN.get():
                 return await refuse(ctx, f"❌ action `{action.name}`: {fe}")

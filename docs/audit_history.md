@@ -3682,3 +3682,49 @@ hand; `run_commands.py` 200 boards.
 - Saved for the user: `!eval` and other formula slots typed without quotes,
   sentences over several Discord lines, `!tile def glyph`, the draw layer of
   a map's default ground, one word for creating, ids sorted as numbers.
+
+## Pass 73 (what the texts promise, what the suite never enters; scenarios 1720-1734)
+
+- Ran: every gamerule's description read as a promise and played; every
+  command, rule and function name inside the help texts checked against the
+  code; the suite's line coverage taken with `sys.monitoring` (Python 3.13)
+  and the uncovered branches of formula.py, vtt_commands.py, logic.py,
+  action.py, reactions.py, damage.py and prefab.py read, most of them played by
+  hand; every scenario command again with its options moved in front of the
+  first needed word; every formula function on a match with two maps; the
+  suite under Python 3.13; run_commands, run_disk and run_discord on new
+  seeds; the replay differential; the regression in its three modes.
+- Found and fixed:
+  - **A rider's own action ran as its vehicle's** (1731) when both stood at the
+    same path (`actions.dodge`): the runner kept the vehicle's actions by path.
+    Reactions were mixed up the same way, and the menu printed one path twice.
+  - **Options before the words a command needs** (1722): `!gclamp add max=100
+    mana` made a clamp on a var called `max=100`, `!table def x=1 a` a table
+    named `x=1`; most others were refused as "Unexpected".
+  - **`private_vars ["a.b"]`** (1723) was stored as typed and hid nothing; the
+    description printed a held passive's formula to players; a corpse showed
+    players the tags its private containers grant.
+  - **create_zone, zone_add_cell and zone_fill** (1725) asked for `map=` on a
+    match with several maps and refused it, in a tile's own hook too.
+  - **A formula typed as `1` or `true`** (1730) was stored as a number or a
+    yes / no: `actions.wait.body 1` was no action. `reacts_to true` was never
+    offered. `status_immune.burn true` and a `passives` entry at the top of a
+    unit's vars did nothing and said nothing.
+  - **`!status transfer`** (1728) said "did not stick" without a reason, and
+    "Transferred" when the destination held the status already and refused
+    this one.
+  - **`!simulate ... tally=`** (1729) refused the whole simulation when one run
+    killed the unit it reads; a chance of one in 46656 printed as 0.00%.
+  - **Boarding the seat a unit sits in** (1724) ran on_mounted again.
+  - **Forms people type** (1720, 1721, 1724, 1727, 1732-1734): `!func def
+    dbl(x) x * 2`, `where:` without quotes, `mana = 5`, `!again a=b b=a`,
+    `!history diff <save>` against the board as it stands, `use_action(self,
+    'axe.actions.hit')`, `!alias def` without quotes, `!map raycast` between
+    units, `!schedule add round 1`, `!help rule fog los`.
+  - **A dead unit's id** (1726) was answered "not found"; the refusal says
+    where the corpse lies when the view sees it.
+  - Some thirty rule descriptions and function docstrings that no longer
+    matched the code.
+- Saved for the user: whether a group extra turn's lone unit takes a plain
+  extra turn; where "behind" lies when an even body shares a row with the
+  target (cell_behind against side_hit).

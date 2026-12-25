@@ -27812,7 +27812,7 @@ SCENARIO 877 — The summons take the map after the coordinates, an id prefix on
 ?? = `False`
 !zone new zz map=main
 !eval --as hero "zone_add_cell('zz', [2, 2, 'deck'])"
-?? the cell is on map `deck`, and zone_add_cell works on map `main`
+?? lies on `main`, not on `deck`
 !eval --as hero "can_see('mate', [3, 3, 'deck'], map='main')"
 ?? the cell is on map `deck` and map= names `main`
 !eval --as hero "distance([1, 1, 'deck'], [4, 5, 'main'])"
@@ -31090,7 +31090,7 @@ SCENARIO 936 — Cells on two maps have no relation; the area builders take coor
 !eval --as hero "first_opaque(entity_center(self), entity_center('mate'))"
 ?? the cells name different maps
 !eval --as hero "zone_add_cell('zz', entity_center('mate'))"
-?? the cell is on map `deck`, and zone_add_cell works on map `main`
+?? lies on `main`, not on `deck`
 !eval --as hero "len(cells_in_burst(entity_center('mate'), 1))"
 ?? = `9`
 !eval "cells_in_rect([1, 1, 'deck'], [2, 2, 'deck'])"
@@ -31458,7 +31458,7 @@ SCENARIO 945 — Smaller items: locals before assignment, rolls, priorities, rul
 ?? a CSS colour name (orange, teal, ...), #rrggbb / #rgb or [r, g, b], not `notacolor`
 !system set default name_text_color #ff8800
 ?? '#ff8800'
-!ent set_var a actions.hit.body 1
+!eval "var_set('a', 'actions.hit.body', 1)"
 !action list a
 ?? `actions.hit` isn't an action: its body is int
 !eval --as b --trace "entity[self].hp"
@@ -50742,7 +50742,7 @@ SCENARIO 1340 — `me` and `!ent focus`, `!again` with swaps (#400, #499)
 !again gob9=gob2
 ?? `gob9` isn't one of the arguments of the command `!again` repeats (`!action gob1 stab me`)
 !again gob1
-?? Unexpected `gob1`
+?? `gob1` isn't a swap
 !again gob1=gob2 me=hero
 ?? 🔁 `!action gob2 stab hero`
 !assert "entity[big].hp == 44 and entity[hero].hp == 28"
@@ -68219,7 +68219,7 @@ SCENARIO 1703 — A cell given by keyword keeps its map: a write or a test on th
 !ent add ogre Ogre 20 3 3 4 map=main footprint_w=2 footprint_h=2
 !zone new spill map=main
 !eval "zone_add_cell(name='spill', x=[2, 2, 'deck'])"
-?? on map `deck`, and zone_add_cell works on map `main`
+?? lies on `main`, not on `deck`
 !eval "zone_add_cell('spill', x=[2, 2, 'main'])"
 !assert "zone_size('spill') == 1"
 !assert "occupies(eid='ogre', x=[4, 4, 'main'])"
@@ -69160,3 +69160,289 @@ Expected: `mana = 5` sets mana, `!help rule fog los` finds fog_los, and
 in is refused; it ran the on_mounted passives again. A summon given `hp`
 beside its name says where the value goes.
 
+SCENARIO 1725 — Formulas that make zones on a match with several maps: map=, the hook's own map, a zone of another map
+--------------------------------------------------
+!match new t1725 T 10 8
+!match use t1725
+!map new deck 6 6
+!ent add hero Hero 10 2 2 map=main
+!ent add ogre Ogre 20 4 4 map=deck footprint_w=2 footprint_h=2
+!eval "zone_fill('smoke', 1, 1, 2, 2)"
+?? map=
+!eval "zone_fill('smoke', 1, 1, 2, 2, map='deck')"
+!eval "create_zone('mist', map='deck')"
+!eval "zone_add_cell('mist', 5, 5, map='@ogre')"
+!assert "in_zone('ogre', 'mist')"
+!zone list map=deck
+?? smoke
+!eval "zone_add_cell('smoke', 3, 3)"
+!assert "zone_size('smoke') == 5"
+!eval "zone_add_cell('smoke', 3, 3, map='main')"
+?? lies on `deck`, not on `main`
+!tile hook 3 2 on_enter "zone_fill('trap', tile_x, tile_y, tile_x + 1, tile_y)" map=main
+!ent move hero 1 right
+!assert "zone_size('trap') == 2 and in_zone('hero', 'trap')"
+
+Expected: zone_fill, zone_add_cell and create_zone work on the map `map=`
+names, and in a hook on the hook's own map. Both used to ask for `map=` and
+then refuse it. An existing zone is found on its map without it.
+
+SCENARIO 1726 — A command that names a dead unit says where its corpse lies, unless the view can't see it
+--------------------------------------------------
+!match new t1726 T 14 8
+!match use t1726
+!ent add hero Hero 10 2 2 team=red fog_vision_radius=3
+!ent add imp Imp 5 4 2 team=blue
+!ent add ogre Ogre 20 11 5 team=blue footprint_w=2 footprint_h=2
+!ent kill imp
+!ent kill ogre
+!ent hp imp -3
+?? its corpse lies at (4,2)
+!ent move ogre 1 left
+?? its corpse lies at (11,5)
+!match fog on
+!match bind pov=red
+!action list imp
+?? (4,2)
+!action list ogre
+?! corpse lies
+?? permission to view
+
+Expected: `imp` is dead, and the refusal says so. Under red's view the ogre's
+corpse lies in the fog: its id answers as one nobody holds.
+
+SCENARIO 1727 — !again with numbers and trades, !history diff against the board as it stands, !log format reset
+--------------------------------------------------
+!match new t1727 T 12 8
+!match use t1727
+!ent add a A 20 2 2
+!ent add b B 20 4 2
+!dist a b
+!ent tp a 7 3
+!again 7=9
+!assert "entity[a].x == 9"
+!history save before
+!eval "var_move('a', 'hp_x', 'b', 'hp_x')"
+!ent swap a b
+!again a=b b=a
+!ent set_var a mana 3
+!history diff before
+?? mana
+!history diff before now
+?? mana
+!log format hp_change "{target} {delta}"
+!log format hp_change -
+?? built-in
+!log format hp_chnge "x"
+?? ❌
+!history diff nosuch
+?? ❌
+
+Expected: `7=9` swaps a number and `a=b b=a` trades the two units (the first
+swap no longer feeds the second). `!history diff before` compares the save
+with the board as it stands.
+
+SCENARIO 1728 — !status transfer says why a status didn't arrive
+--------------------------------------------------
+!match new t1728 T 10 8
+!match use t1728
+!status def burn
+!status stack burn none
+!ent add a A 20 2 2
+!ent add b B 20 4 2 status_immune=burn
+!ent add c C 20 5 5 footprint_w=2 footprint_h=2
+!status transfer a b burn
+?? ❌
+!status apply a burn 2
+!status transfer a a burn
+?? ❌
+!status transfer a b burn
+?? immune
+!assert "not status_has('a', 'burn') and not status_has('b', 'burn')"
+!status apply a burn 3
+!status apply c burn 1
+!status transfer a c burn
+?? already holds it
+!assert "status_level('c', 'burn') == 1"
+!status apply a burn 3
+!ent status c remove burn
+!eval "status_transfer('a', 'c', 'burn')"
+!assert "status_level('c', 'burn') == 3"
+
+Expected: a unit without the status and a transfer onto itself are refused.
+A move onto an immune unit uses the status up, as the rules say, and the
+reply names the immunity.
+
+SCENARIO 1729 — !simulate with a value a run can't give, and odds too small for two decimals
+--------------------------------------------------
+!match new t1729 T 10 8
+!match use t1729
+!ent add hero Hero 20 2 2
+!ent add imp Imp 6 3 2
+!simulate 20 seed=5 tally="entity[imp].hp" ent hp imp -$(roll('1d10'))
+?? can't be read
+!assert "entity[imp].hp == 6"
+!simulate 5 tally="entity[nobody].hp" ent hp imp -1
+?? ❌
+!roll odds 6d6 >= 36
+?? <0.01%
+!roll odds 1d6 >= 2
+?? 83.33%
+
+Expected: the runs in which the imp dies have no `hp` to tally: they are
+their own outcome, and the others keep their numbers. It refused the whole
+simulation. A chance of one in 46656 reads `<0.01%`; it read 0.00%.
+
+SCENARIO 1730 — A program typed as a bare number or word is a program: body 1, formulas.yes true, reacts_to true
+--------------------------------------------------
+!match new t1730 T 10 8
+!match use t1730
+!ent add hero Hero 20 2 2 9
+!ent add imp Imp 10 4 2 5
+!ent set_var hero actions.wait.body 1
+!ent set_var hero formulas.yes true
+!ent set_var hero sword.actions.hit.cost 2
+!action hero wait
+?? used action `wait`
+!assert "entity[hero].sword.actions.hit.cost + 1 == 3"
+!eval "eval_at('hero', 'yes')"
+?? True
+!ent set_var hero equipped.ring.passives.p.when on_turn_start
+!ent set_var hero equipped.ring.passives.p.formula 1
+!passive list hero
+?? `p`
+!ent set_var hero passives.q.formula 1
+?? `!passive add`
+!ent set_var imp status_immune.burn true
+?? list of status names
+!ent set_var imp actions.bite.target entity
+!ent set_var imp actions.bite.body "deal_damage(target, 3)"
+!ent set_var hero actions.parry.before "incoming.damage = 0"
+!ent set_var hero actions.parry.reacts_to true
+!action imp bite hero
+?? parry
+!react hero parry
+!assert "entity[hero].hp == 17"
+
+Expected: `body 1` and `formulas.yes true` are formulas a GM typed, kept as
+their text. A `cost` under an item's action stays the number it is.
+`reacts_to true` answers every action. A `passives` entry at the top of a
+unit's vars never runs, and `status_immune.burn` isn't how immunity is
+written: both say so.
+
+SCENARIO 1731 — A rider's own action and its vehicle's action at the same path
+--------------------------------------------------
+!match new t1731 T 12 10
+!match use t1731
+!ent add ogre Ogre 40 4 4 5 footprint_w=2 footprint_h=2
+!ent set_var ogre slots.neck.capacity 1
+!ent set_var ogre slots.neck.region center
+!ent add hero Hero 20 9 9 9
+!ent add imp Imp 10 9 2 3
+!mount hero ogre neck
+!ent set_var ogre actions.dodge.body "entity[self].by = 'vehicle'"
+!ent set_var ogre actions.dodge.allowed_slots neck
+!ent set_var hero actions.dodge.body "entity[self].by = 'own'"
+!action hero dodge
+?? `actions.dodge` >> `ogre:actions.dodge`
+!action hero actions.dodge
+!assert "entity[hero].by == 'own' and not var_has('ogre', 'by')"
+!system set default mount_action_actor vehicle
+!action hero ogre:actions.dodge
+!assert "entity[ogre].by == 'vehicle' and entity[hero].by == 'own'"
+!action info hero ogre:actions.dodge
+?? ogre
+!ent set_var ogre slots.neck.actions.stomp.body "say('stomp')"
+!ent set_var ogre slots.neck.actions.stomp.description "Shakes the ground"
+!action info hero stomp
+?? Shakes the ground
+!ent unset_var ogre actions.dodge.body
+!ent unset_var hero actions.dodge.body
+!ent set_var ogre actions.dodge.before "say('vehicle half')"
+!ent set_var ogre actions.dodge.reacts_to true
+!ent set_var hero actions.dodge.before "say('own half')"
+!ent set_var hero actions.dodge.reacts_to true
+!ent set_var imp actions.hit.target entity
+!ent set_var imp actions.hit.body "say('hit')"
+!system set default reactions_per_window 1
+!action imp hit hero
+?? `!react hero ogre:actions.dodge`
+?tab "!react hero og"
+?? !react hero ogre:actions.dodge
+!react hero ogre:actions.dodge
+?? vehicle half
+?! own half
+
+Expected: the two share the path `actions.dodge`. The bare path is the
+hero's own, `ogre:` before it names the vehicle's. The hero's own used to run
+as the ogre's. `!action info` describes a seat's action too.
+
+SCENARIO 1732 — use_action by an action's full path
+--------------------------------------------------
+!match new t1732 T 10 8
+!match use t1732
+!ent add hero Hero 20 2 2 9 footprint_w=2 footprint_h=2
+!ent set_var hero sword.actions.hit.body "say('sword')"
+!ent set_var hero axe.actions.hit.body "say('axe')"
+!ent set_var hero actions.combo.body "use_action(self, 'axe.actions.hit')"
+!action hero combo
+?? axe
+?! sword
+!ent set_var hero actions.combo.body "use_action(self, 'hit')"
+!action hero combo
+?? name one by its full path
+
+Expected: use_action takes the full path of an action two items share the
+name of, as action_tags_of and action_get do.
+
+SCENARIO 1733 — Smaller forms: !damage options in any order, !team get alone, !schedule add, !map raycast between units, !system access list <system>
+--------------------------------------------------
+!match new t1733 T 12 8
+!match use t1733
+!ent add ogre Ogre 40 4 4 5 team=red footprint_w=2 footprint_h=2
+!ent add imp Imp 10 9 4 3 team=blue
+!part add ogre arm Arm 10 10
+!ent damage ogre 6 spread quiet
+!team set red gold 12
+!team get red
+?? gold
+!schedule add round 1 say('dawn')
+!schedule list
+?? round 2
+!tile set 7 4 opaque true
+!map raycast ogre imp
+?? stopped by (7,4)
+!map raycast ogre 9 6
+?? lands at
+!map raycast ogre ghost
+?? ❌
+!system access list default
+?! ❌
+!map random free rect 1 1 2 2
+?? (
+
+Expected: each of these forms used to be refused, or read as something else:
+`spread quiet` read `quiet` as the spread's mode.
+
+SCENARIO 1734 — An alias typed without quotes around its command
+--------------------------------------------------
+!match new t1734 T 10 8
+!match use t1734
+!ent add ogre Ogre 40 4 4 5 footprint_w=2 footprint_h=2
+!alias def bruise ent hp ogre -3
+!bruise
+!assert "entity[ogre].hp == 37"
+!alias new note ent set_var ogre note "big 'dog"
+!note
+!assert "entity[ogre].note == \"big 'dog\""
+!system alias def default tag2 ent set_var ogre title "The Big One"
+!system alias list default
+?? "The Big One"
+!alias def hit ent hp $1 -3
+?? `!macro set`
+!alias def bad entt hp ogre
+?? ❌
+
+Expected: the rest of the line is the command, its quotes kept, as in
+`!macro set`. It was refused with "quote a value that contains spaces". An
+alias with a macro's `$1` says that a macro is what takes arguments.

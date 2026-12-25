@@ -567,6 +567,9 @@ def _parse_reaction(raw: Dict[str, Any], full_path: str,
     spec.before = _formula_field(raw, "before", full_path, problems)
     spec.after = _formula_field(raw, "after", full_path, problems)
     rt = raw.get("reacts_to")
+    if rt is True or isinstance(rt, str) and rt.strip().lower() in (
+            "true", "all"):
+        rt = None               # every action, as the source fields read it
     if rt is not None and not tag_filter_empty(rt):
         try:
             spec.reacts_to = check_tag_filter(rt)
@@ -1477,6 +1480,28 @@ def lookup_action(
         if name.lower() == target:
             matches.extend(acts)
     return matches
+
+
+def action_by_path(pairs: List[Tuple[Action, Optional[str]]],
+                   requested: str
+                   ) -> Optional[Tuple[Action, Optional[str]]]:
+    """The (action, vehicle it comes through or None) of `pairs` a typed
+    full path names: the unit's own first, then its seat's. A rider's own
+    action and its vehicle's may stand at the same path, so
+    `<vehicle>:<path>` names the vehicle's alone."""
+    for a, via in pairs:
+        if via and requested == f"{via}:{a.full_path}":
+            return a, via
+    found = [p for p in pairs if p[0].full_path == requested]
+    return min(found, key=lambda p: p[1] is not None) if found else None
+
+
+def action_menu_path(act: Action, via: Optional[str],
+                     pairs: List[Tuple[Action, Optional[str]]]) -> str:
+    """The path a menu names `act` by, so that action_by_path finds it."""
+    clash = via and any(v is None and a.full_path == act.full_path
+                        for a, v in pairs)
+    return f"{via}:{act.full_path}" if clash else act.full_path
 
 
 # ----------------------------------------------------------------------

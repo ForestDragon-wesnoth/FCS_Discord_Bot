@@ -669,7 +669,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-72 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-73 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -1759,7 +1759,15 @@ descriptions (pass numbers point at `docs/audit_history.md`):
   system and template as it was, the state survives a JSON round trip,
   `!undo command 1` gives back the state before. Its first 150,000
   commands found a dozen bugs that pools of loose words had missed.
-- **What no scenario runs** (63): the code blocks the suite never enters
+- **Rule texts as promises** (73): every gamerule's description and allowed
+  values read, each claim played.
+- **Options first** (73): every scenario command with its options moved in
+  front of the first needed word, replies compared (625 differences at first,
+  30 after the fix, each a clean refusal).
+- **Two maps, every function** (73): on a match with several maps, a
+  function that asks for `map=` must take it.
+- **What no scenario runs** (63; 73 with Python 3.12's `sys.monitoring`,
+  which costs little): the code blocks the suite never enters
   (`sys.settrace` per line, grouped by function), read and then driven with
   real commands.
 - `pyflakes` after edits to error paths (catches NameErrors in except clauses).
@@ -1984,6 +1992,12 @@ hardcodes**.
   doesn't exist or can't run) behind the commands' own warnings
   (`_cell_data_warning`, whatever the rule says) and, under the rule, a
   formula's tile_set / zone_set (`surface_cell_data`, a private line).
+  `status_immune` written as a value per status, `status_resist` as a plain
+  value and a `passives` entry at the top of a unit's vars (never run) are
+  named too (73, 1730). A typed `1` / `true` in a program field (an action's
+  body / before / after / prepare, a held passive's or watcher's formula, a
+  `formulas` entry) is kept as its text (`vtt_commands._program_field`); an
+  action's `cost` isn't one, GMs keep numbers under it.
 - **New vars are held to write_var's checks** (71, 1704): a var given
   before its unit is in play goes through `logic.checked_new_var` (reserved
   paths, partial markers, nesting under a vital / team / size number, the
@@ -3360,7 +3374,9 @@ hardcodes**.
   undispellable guard, user call); `status_transfer(from, to, name)` removes
   from the source unconditionally and re-applies on the destination through
   apply_status — resistible, consumed on rejection, and the moved instance
-  keeps its custom data (`seed_data`) (528-529, 683).
+  keeps its custom data (`seed_data`) (528-529, 683). It answers whether the
+  destination took an application; `!status transfer` names why it didn't
+  stick and refuses a status the source lacks or a move onto itself (1728).
 - **Action restrictions** (#234, `logic.ACTION_RESTRICTION_FIELDS`):
   `forbids_actions_with_tag` / `forbids_actions_with_name` (the bearer
   can't use such actions) and `immune_to_actions_with_tag` /
@@ -3888,7 +3904,13 @@ hardcodes**.
 - **Rider actions:** a rider gets its slot's actions, those of containers
   inside the slot (`slots.gunner.turret.actions.fire`, 1631), plus the
   vehicle's actions whose `allowed_slots` list its slot; `mount_action_actor` decides
-  who is `source`; `vehicle` / `rider` / `slot` are always bound.
+  who is `source`; `vehicle` / `rider` / `slot` are always bound. A rider's
+  own action and the vehicle's can stand at one path (`actions.dodge`): they
+  are told apart by identity, never by path; the bare path is the rider's
+  own and `<vehicle>:<path>` names the vehicle's (`action.action_by_path`,
+  `action_menu_path`; `!action`, `!action info`, `!react`, Tab; 1731).
+  use_action takes a full path when two items share a name
+  (`formula._one_action`, 1732).
 - **Status actions** (#412, 1301-1302): `discover_actions` adds each
   held status's `actions` (`status_field`, level entries included) with
   container `status:<name>` and path `status:<name>.actions.<a>`
@@ -4244,6 +4266,18 @@ hardcodes**.
   bare name / cell lists them); `!mount <rider> <vehicle>` takes a
   vehicle's only seat; `!prefab save <name>` without a rectangle saves the
   whole map.
+- **Forms typed another way** (73): `_typed_form` rewrites a line's text
+  before anything splits it: `!func def dbl(x) x * 2` (`_plain_signature`),
+  a `where:` formula without quotes (`_quoted_where`: the longest text that
+  parses), spaces around a data write's `=`, a damage step's side or `before
+  x` as plain words, `!schedule add round ...` (1720-1721, 1724, 1733).
+  Options typed before the words a command needs go behind them
+  (`_options_behind`, before `_typed_cells`; `!gclamp add max=100 mana`
+  clamped a var called `max=100`), and a word with an `=` can't name a new
+  table, macro, alias, status, watcher, passive, clamp or tile template
+  (`_option_as_name`, `_NEW_NAME_AT`; 1722). A rule holding a comma list takes
+  a JSON list (`logic._listed_words`). `!alias def` keeps the rest of the line
+  as typed, as `!macro set` does (`_RAW_COMMAND_TAILS`, 1734).
 - **Command twins of formula functions** (W18, user picks, 1272-1274):
   `!ent clear_var` (var_clear), `!say [to=<team>] <text>` (say / say_to:
   posted here and, through the R5 post queue `mgr._window_posts`, to every
@@ -4252,7 +4286,7 @@ hardcodes**.
   (log()), `!ent spawn_from_var` (summon_from), `!ent damage ...
   spread[=<mode>] [fragments=] [origin=<x,y> radius=]` (damage_spread),
   `!ent hit_location` (side_hit + hit_location), `!dist <a> <b> side
-  [flank=<c>]`, `!map raycast` and `!map random [free] [rect|zone=]
+  [flank=<c>]`, `!map raycast` (cells or units) and `!map random [free] [rect|zone=]
   [for=] [fit=]` (host-elevated, reserved map names), `!find` / `!foreach`
   `chain:<eid>:<count>[:<jump>]` (chain_targets in chain order;
   `formula.QUERY_HIDDEN` keeps the bounce off units the query view hides).
@@ -4270,7 +4304,8 @@ hardcodes**.
   Orc` for `orc_3`, `_ids_shown_as`) come first, and a pick also replaces
   the word inside `near:<id>:<r>` or `for=<id>` (`_swapped_word`; 1701). A
   handler that catches a VTTError refuses with `_refuse_ex(ctx, ex)`, which
-  passes a missing unit on to the offer. A typed
+  passes a missing unit on to the offer. A missing unit whose corpse the
+  view sees is answered with where it lies (`_corpse_note`, 1726). A typed
   top-level command on a surface with `offer_suggestions` asks the typer
   (Discord `_SuggestView` buttons + No, only the typer; the CLI / GUI
   prompt queues the pick, `ctx.queued`; the harness `?pick <name>|no`);
@@ -4337,7 +4372,8 @@ hardcodes**.
   corpses the query view hides are left out (a run ending with a unit out
   of sight shows only that), vars through the reader (private ones out,
   a disguise's decoys), and `until=` / `tally=` run in the reader's
-  `private_view`.
+  `private_view`. A run in which `tally=` can't be read (its unit died) is an
+  outcome of its own; it is refused only when no run could read it (1729).
 - **`!again`** reruns the caller's last top-level command in the channel
   (runtime-only `mgr._last_commands`; never records `again` / `as` / clicks;
   refused inside dispatch_no_snapshot; always player-available) (639, 646).
@@ -4345,7 +4381,8 @@ hardcodes**.
   word, or the value of a `key=<word>` argument (`_again_swapped`; a swap
   matching nothing is refused), and the remembered command stays the one
   typed (user call), so `!again gob1=gob2`, `!again gob1=gob3` work from
-  one attack.
+  one attack. Every swap is read from the command as typed, so `a=b b=a`
+  trades two units, and `7=9` swaps a number (1727).
 - **Aliases** (`!alias`, per match; system aliases via `!system alias`)
   resolve BEFORE the access gate; an alias can't take a command's name
   (refused at def / promote, ignored if saved). Command roots, aliases and
@@ -5485,7 +5522,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   field, `looks` and `sprite_effects` included, saved through
   `logic.zone_draw_fields`: a new one goes there, 1554), `zone_shift`,
   `zone_*` prims, `zone_distance`; `create_zone` / `delete_zone` in
-  formulas. entities_in_zone / cell_in_zone / in_zone / zone_has /
+  formulas. create_zone, zone_add_cell and zone_fill make a zone on the map
+  `map=` names, else the formula's (a hook's own), and refuse a `map=` that
+  isn't an existing zone's (`_new_zone_map`, 1725). entities_in_zone / cell_in_zone / in_zone / zone_has /
   zone_size answer empty for a missing zone with a ⚠️ once per command
   (`_known_zone`, user call); zone_exists is the silent test (946).
 - **Ground and objects** (user design, `docs/terrain_design.md`): a tile
@@ -6632,7 +6671,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   rules from the system, drops command snapshots past it, carries pending
   requests / held commands / `paused`, and handles channel bindings per
   `undo_channel_bindings_mode` (keep / revert / confirm, `bindings=`
-  override). The diff (`_format_snapshot_diff`) reports positions, vars,
+  override). `!history diff <a> [<b>]` compares a snapshot with another, or with the
+  board as it stands (`now`, the default; a manual save by its bare name;
+  1727). The diff (`_format_snapshot_diff`) reports positions, vars,
   statuses, names, links, tiles, zones, groups, match vars, team data, the
   turn and "other changes" (a secret rule's value is `(hidden)` to
   non-hosts, `_diff_rule_text`). The RNG's seed and position are saved with
@@ -7787,7 +7828,7 @@ lists what isn't built; 1093-1122).
   reaction's container, through `mount_routing`, as the halves do;
   `eval_expression(attr_bindings=)`, Y7). `reacts_on: any` without a
   condition and an unparseable `reacts_to` are never offered (named in
-  `!action info`). A reaction without a body can't be used by `!action`
+  `!action info`); `reacts_to: true` or `all` means every action (1730). A reaction without a body can't be used by `!action`
   or use_action; it is refused before an exchange takes a number
   (`reactions._body_less`), so the refusal changes nothing (L54).
   `UnitFlags.REACTIONS` indexes the units whose vars hold one; a rider is

@@ -63,7 +63,7 @@ _FREE_SLOTS = {
 _ENTITY_SLOTS = {
     "attacker", "defender", "giver", "receiver",
     "eid", "id", "unit", "entity_id", "part_id", "rider", "vehicle", "parent",
-    "a", "b", "id1", "id2", "src_id", "dest_id", "head", "seg_id", "target",
+    "other_eid", "a", "b", "id1", "id2", "src_id", "dest_id", "head", "seg_id", "target",
     "from", "to", "part",
 }
 # Slots that name something NEW: the existing names would only be in the way.
@@ -495,8 +495,9 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
                 or ent not in _entity_ids(mgr, ctx):
             return []
         import reactions
-        return by_name({a.name for a, _v in reactions.available(
-            m, ex, ent, ex.get("phase", "before"))} | {"pass"})
+        opts = reactions.available(m, ex, ent, ex.get("phase", "before"))
+        return by_name({reactions._pick_word(a, v, opts)
+                        for a, v in opts} | {"pass"})
     if slot in ("path", "var.path", "key", "stash_path", "dest_path",
                 "template_ref"):
         if root == "template" and slot == "path" and "name" in binds:

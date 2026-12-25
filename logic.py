@@ -37448,6 +37448,20 @@ class Match:
             if prob is None and len(segs) == 3 and segs[0] in shield_roots \
                     and field in ("amount", "priority") and not num(v):
                 prob = f"a shield's {field} is a number"
+            if prob is None and "status_immune" in segs[:-1]:
+                prob = ("immunities are a list of status names and `tag:` "
+                        "words (`status_immune burn,tag:poison`)")
+            if prob is None and field == "status_resist" and v is not None:
+                prob = ("resistances are set per status "
+                        "(`status_resist.burn 2`)")
+            if prob is None and segs[0] == PASSIVES_KEY and len(segs) == 3 \
+                    and field in ("when", "formula") \
+                    and warn_once(("ownpassive", self.id, e.id, segs[1])):
+                out.append(f"⚠️ `{e.id}`.{where}: a `passives` entry runs in "
+                           f"a status or in a container under the "
+                           f"passive_sources roots (`equipped`); a unit's "
+                           f"own are made with `!passive add` "
+                           f"(data_warnings).")
             if prob is None and len(segs) == 1 and field in sides:
                 try:
                     ok = float(v) >= 1 and float(v) == int(float(v))
@@ -38181,11 +38195,15 @@ class Match:
         # the stacking applies (that instance keeps its own data).
         seed = {k: v for k, v in inst.items()
                 if k not in (STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY)}
+        refused: List[str] = []
         for lv, du in moves:
             if to_eid not in self.entities:
                 break
-            log += self.apply_status(to_eid, name, lv, du, seed_data=seed)
-        landed = (to_eid in self.entities
+            log += self.apply_status(to_eid, name, lv, du, seed_data=seed,
+                                     refused=refused)
+        # A destination holding the status already and refusing this one
+        # took nothing.
+        landed = (to_eid in self.entities and len(refused) < len(moves)
                   and name in self.entities[to_eid].status)
         return landed, log
 

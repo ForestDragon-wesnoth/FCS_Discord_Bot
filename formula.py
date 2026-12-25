@@ -6004,6 +6004,7 @@ _MAP_ARG_FUNCS: "frozenset[str]" = _MAP_CELL_RESULT_FUNCS | frozenset({
     "team_sees_cell", "team_sees_cell_rangeonly", "team_sees_cell_losonly",
     "can_see", "can_see_rangeonly", "can_see_losonly", "has_los",
     "is_void", "void_add", "void_remove", "zone_place",
+    "create_zone", "zone_add_cell", "zone_fill",
     "entities_in_cells", "corpses_within", "fits_at",
     "reveal_cells", "reveal_clear",
 })
@@ -11700,37 +11701,48 @@ class FormulaEngine:
             actions = discover_actions(e, match.rules)
             return list(actions.keys())
 
+        def _one_action(eid_t: Any, name: Any, fname: str):
+            """The (eid, Action) `name` (a bare name or a full vars path)
+            names on `eid`; a name two containers share is refused."""
+            if not isinstance(name, str) or not name:
+                raise FormulaError(f"{fname}(eid, name): name must be a "
+                                   f"non-empty string.")
+            eid, e = _resolve_entity(eid_t, fname)
+            from action import discover_actions, lookup_action
+            actions = discover_actions(e, match.rules)
+            for acts in actions.values():
+                for act in acts:
+                    if act.full_path == name:
+                        return eid, act
+            found = lookup_action(actions, name, match.rules)
+            if not found:
+                raise FormulaError(f"{fname}: entity `{eid}` has no action "
+                                   f"`{name}`.")
+            if len(found) > 1:
+                paths = ", ".join(f"`{a.full_path}`" for a in found)
+                raise FormulaError(f"{fname}: entity `{eid}` has several "
+                                   f"`{name}` actions ({paths}); name one "
+                                   f"by its full path.")
+            return eid, found[0]
+
         def _use_action(eid_t: Any, name: Any,
                         target_arg: Any = None,
                         args_arg: Any = None) -> Any:
             """use_action(eid, name, target=None, args=None): invoke an
             action on `eid` from inside another formula or action body.
-            Returns True on a clean successful run, False if the action
-            cleanly fail()ed or was cancelled, None when it waits on a
-            reaction window (a formula outside any action: a passive, a
-            watcher, a hook). Inside an action it is a react point: the
-            action's windows open and the step runs again once they
-            close. Unexpected errors propagate as FormulaError. Counts
-            toward the action_recursion_limit."""
+            `name` is a bare name, or the action's full vars path when two
+            containers share the name. Returns True on a clean successful
+            run, False if the action cleanly fail()ed or was cancelled, None
+            when it waits on a reaction window (a formula outside any
+            action: a passive, a watcher, a hook). Inside an action it is a
+            react point: the action's windows open and the step runs again
+            once they close. Unexpected errors propagate as FormulaError.
+            Counts toward the action_recursion_limit."""
             if not isinstance(name, str) or not name:
                 raise FormulaError("use_action(eid, name): name must be a non-empty string.")
-            eid, e = _resolve_entity(eid_t, "use_action")
-            from action import discover_actions, lookup_action, ActionFail
-            actions = discover_actions(e, match.rules)
-            matches = lookup_action(actions, name, match.rules)
-            if not matches:
-                raise FormulaError(
-                    f"use_action: entity `{eid}` has no action `{name}`."
-                )
-            if len(matches) > 1:
-                paths = ", ".join(f"`{a.full_path}`" for a in matches)
-                raise FormulaError(
-                    f"use_action: entity `{eid}` has multiple `{name}` "
-                    f"actions ({paths}); use_action() doesn't disambiguate. "
-                    f"Use the !action command for the menu, or make the "
-                    f"action names unique."
-                )
-            action = matches[0]
+            from action import ActionFail
+            eid, action = _one_action(eid_t, name, "use_action")
+            e = match.entities[eid]
             args_dict = {}
             if isinstance(args_arg, dict):
                 args_dict = dict(args_arg)
@@ -11783,30 +11795,6 @@ class FormulaEngine:
                 match.surface_log([f"↳ use_action `{name}`: {why[1]}"])
             # None: the action waits on a reaction window (#36).
             return ok
-
-        def _one_action(eid_t: Any, name: Any, fname: str):
-            """The (eid, Action) `name` (a bare name or a full vars path)
-            names on `eid`; a name two containers share is refused."""
-            if not isinstance(name, str) or not name:
-                raise FormulaError(f"{fname}(eid, name): name must be a "
-                                   f"non-empty string.")
-            eid, e = _resolve_entity(eid_t, fname)
-            from action import discover_actions, lookup_action
-            actions = discover_actions(e, match.rules)
-            for acts in actions.values():
-                for act in acts:
-                    if act.full_path == name:
-                        return eid, act
-            found = lookup_action(actions, name, match.rules)
-            if not found:
-                raise FormulaError(f"{fname}: entity `{eid}` has no action "
-                                   f"`{name}`.")
-            if len(found) > 1:
-                paths = ", ".join(f"`{a.full_path}`" for a in found)
-                raise FormulaError(f"{fname}: entity `{eid}` has several "
-                                   f"`{name}` actions ({paths}); name one "
-                                   f"by its full path.")
-            return eid, found[0]
 
         def _action_tags_of(eid_t: Any, name: Any) -> list:
             """action_tags_of(eid, name): the action's final tags: its own
@@ -13634,13 +13622,28 @@ class FormulaEngine:
                 raise FormulaError(str(ex))
             return True
 
+        def _new_zone_map(zn: str, fname: str) -> Any:
+            """The map a call that may make zone `zn` works on: the zone's
+            own, else the formula's (map= or the hook's). A map= naming
+            another map than an existing zone's is refused."""
+            own = match.zone_map(zn)
+            if own is None:
+                return _cur_map()
+            if _map_stack and _map_stack[-1] is not own:
+                raise FormulaError(f"{fname}: zone `{zn}` lies on "
+                                   f"`{own.name}`, not on "
+                                   f"`{_map_stack[-1].name}`.")
+            return own
+
         def _create_zone(name: Any) -> bool:
-            """create_zone(name): make an empty zone. Returns True if
-            created, False if it already existed."""
+            """create_zone(name, map=None): make an empty zone on the map
+            `map=` names, else the formula's map. Returns True if created,
+            False if it already existed."""
             zn = _zone_name(name, "create_zone")
+            mp = _new_zone_map(zn, "create_zone")
             if match.has_zone(zn):
                 return False
-            match.create_zone(zn)
+            match.create_zone(zn, mp)
             return True
 
         def _aura_zone(zn: str, verb: str) -> str:
@@ -13671,11 +13674,14 @@ class FormulaEngine:
             return True
 
         def _zone_add_cell(name: Any, x: Any, y: Any) -> bool:
-            """zone_add_cell(name, x, y): add a cell (creating the zone if
-            needed). Returns True iff newly added. Off-grid raises."""
+            """zone_add_cell(name, x, y, map=None): add a cell (creating the
+            zone if needed, on the map `map=` names, else the formula's).
+            Returns True iff newly added. Off-grid raises."""
             xi, yi = _zone_xy(x, y, "zone_add_cell")
             try:
-                return match.zone_add_cell(_plain_zone(_zone_name(name, "zone_add_cell")), xi, yi)
+                zn = _plain_zone(_zone_name(name, "zone_add_cell"))
+                return match.zone_add_cell(
+                    zn, xi, yi, mp=_new_zone_map(zn, "zone_add_cell"))
             except VTTError as ex:
                 raise FormulaError(str(ex))
 
@@ -13689,13 +13695,16 @@ class FormulaEngine:
                 raise FormulaError(str(ex))
 
         def _zone_fill(name: Any, x1: Any, y1: Any, x2: Any, y2: Any) -> int:
-            """zone_fill(name, x1, y1, x2, y2): add every in-bounds cell of
-            the rectangle (creating the zone if needed). Returns the count
-            newly added."""
+            """zone_fill(name, x1, y1, x2, y2, map=None): add every in-bounds
+            cell of the rectangle (creating the zone if needed, on the map
+            `map=` names, else the formula's). Returns the count newly
+            added."""
             ax, ay = _zone_xy(x1, y1, "zone_fill")
             bx, by = _zone_xy(x2, y2, "zone_fill")
             try:
-                return match.zone_fill_rect(_plain_zone(_zone_name(name, "zone_fill")), ax, ay, bx, by)
+                zn = _plain_zone(_zone_name(name, "zone_fill"))
+                return match.zone_fill_rect(
+                    zn, ax, ay, bx, by, mp=_new_zone_map(zn, "zone_fill"))
             except VTTError as ex:
                 raise FormulaError(str(ex))
 

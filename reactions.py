@@ -663,7 +663,7 @@ def available(m: Any, ex: Dict[str, Any], uid: str, phase: str,
     e = m.entities.get(uid)
     if e is None or not e.is_alive:
         return []
-    picked = {p["path"] for p in ex.get("picks") or []
+    picked = {(p["path"], p.get("via")) for p in ex.get("picks") or []
               if p["unit"] == uid and p.get("phase") == phase}
     notes = notes if notes is not None else []
     stored = ((ex.get("units") or {}).get(uid) or {}).get("options")
@@ -674,11 +674,11 @@ def available(m: Any, ex: Dict[str, Any], uid: str, phase: str,
         out = []
         for path, via in stored:
             a = _find_action(m, uid, path, via)
-            if a is not None and a.full_path not in picked:
+            if a is not None and (a.full_path, via) not in picked:
                 out.append((a, via))
         return out
     return [(a, via) for a, via in unit_reactions(m, e)
-            if a.full_path not in picked
+            if (a.full_path, via) not in picked
             and _reaction_open(m, ex, uid, a, phase, notes, via)]
 
 
@@ -808,9 +808,19 @@ def open_window(m: Any, ex: Dict[str, Any], phase: str,
     return lines
 
 
+def _pick_word(act: Any, via: Optional[str],
+               opts: List[Tuple[Any, Optional[str]]]) -> str:
+    """What `!react` names one of a unit's options by: its name, or its path
+    when another option has the same name."""
+    if sum(a.name == act.name for a, _v in opts) < 2:
+        return act.name
+    from action import action_menu_path
+    return action_menu_path(act, via, opts)
+
+
 def _option_line(m: Any, ex: Dict[str, Any], uid: str,
                  opts: List[Tuple[Any, Optional[str]]]) -> str:
-    def cmd(act: Any) -> str:
+    def cmd(act: Any, via: Optional[str]) -> str:
         tail = {"none": "", "entity": " <unit>", "entity_list":
                 " <unit ...>", "location": " <x> <y>", "location_list":
                 " <x> <y> ...", "corpse": " <corpse>", "corpse_list":
@@ -818,8 +828,8 @@ def _option_line(m: Any, ex: Dict[str, Any], uid: str,
                 " <zone ...>"}.get(act.target_type, "")
         if act.direction_target:
             tail = " <x> <y>|<direction> [n]"
-        return f"`!react {uid} {act.name}{tail}`"
-    names = ", ".join(cmd(a) for a, _v in opts)
+        return f"`!react {uid} {_pick_word(act, via, opts)}{tail}`"
+    names = ", ".join(cmd(a, v) for a, v in opts)
     return (m.unit_tag(uid) + f"- {_name(m, uid)} can react: {names} — or "
             f"`!react {uid} pass`.")
 
@@ -2365,7 +2375,7 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
                      tail: List[str], *, missing=None, missing_corpse=None,
                      map_of=None, select=None, missing_zone=None) -> None:
     from action import (lookup_action, parse_target, parse_args_tokens,
-                        dedupe_targets)
+                        dedupe_targets, action_by_path, action_menu_path)
     ex = m.reaction_exchange
     st = (ex.get("units") or {}).get(uid)
     if st is None:
@@ -2375,11 +2385,9 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
     phase = ex["phase"]
     opts = available(m, ex, uid, phase)
     by_name: Dict[str, List[Any]] = {}
-    match = None
+    match = action_by_path(opts, requested)
     for a, via in opts:
         by_name.setdefault(a.name, []).append((a, via))
-        if a.full_path == requested:
-            match = (a, via)
     if match is None:
         found = lookup_action({k: [a for a, _v in v]
                                for k, v in by_name.items()},
@@ -2396,7 +2404,9 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
         if len(found) > 1:
             raise VTTError(f"`{uid}` has {len(found)} reactions named "
                            f"`{requested}`: name one by its path ("
-                           + ", ".join(f"`{a.full_path}`" for a in found)
+                           + ", ".join(
+                               f"`{action_menu_path(a, v, opts)}`"
+                               for a, v in opts if any(a is f for f in found))
                            + ").")
         match = next((a, v) for a, v in opts if a is found[0])
     act, via = match
@@ -2430,7 +2440,7 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
     if not st.get("done"):
         more = available(m, ex, uid, phase)
         lines.append(m.unit_tag(uid) + "It can add: " + ", ".join(
-            f"`!react {uid} {a.name}`" for a, _v in more)
+            f"`!react {uid} {_pick_word(a, v, more)}`" for a, v in more)
             + f" — or `!react {uid} pass`.")
     await ctx.send("\n".join(lines))
     await maybe_close(ctx, mgr, m)
