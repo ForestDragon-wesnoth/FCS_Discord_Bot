@@ -97,7 +97,7 @@ def prefab_read_names(ws: Any) -> List[str]:
     if rep is not None and "names" in rep:
         names = list(rep["names"])
     else:
-        names = sorted(getattr(ws, "prefabs", None) or {})
+        names = by_name(getattr(ws, "prefabs", None) or {})
     reads = PREFAB_READS.get()
     if reads is not None:
         if "names" not in reads:
@@ -2669,7 +2669,7 @@ class SchemaSet:
 
     def __init__(self, lib: Dict[str, Dict[str, Any]]) -> None:
         self.items: List[Tuple[str, Any, Dict[str, Any], List[str]]] = []
-        for path in sorted(lib):
+        for path in by_name(lib):
             spec = lib[path]
             if not isinstance(spec, dict):
                 continue
@@ -4146,7 +4146,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "How to resolve ties when two entities have the same "
             "turnorder_var (or two teams have the same group score). "
             "'name' (default): alphabetical by display name, then id. "
-            "'id': by entity id only. 'insertion_order': order entities "
+            "'id': by entity id only. Numbers in a name or an id count as "
+            "numbers: goblin, goblin2, goblin10. 'insertion_order': order entities "
             "were added to the match (oldest first). 'random_stable': "
             "seeded by (the match's RNG seed, round_number) so the order is stable "
             "within a round but reshuffles between rounds — useful for "
@@ -7539,13 +7540,26 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Defaults: zone 25 < tile 50 < corpse 75 < entity 100 < rider 110."
         ),
     },
+    "sprite_layer_ground": {
+        "default": 10,
+        "schema": {"type": "int"},
+        "desc": (
+            "Draw order of a map's default ground (!map ground <template>) "
+            "in text maps and images. Higher = on top. The default 10 is "
+            "under zones (sprite_layer_zone 25), so a trap or a door on the "
+            "ground shows. The template's own `sprite_layer` data wins, and "
+            "a cell with a look of its own (glyph, color, sprite) draws at "
+            "sprite_layer_tile."
+        ),
+    },
     "sprite_layer_tile": {
         "default": 50,
         "schema": {"type": "int"},
         "desc": (
-            "Z-layer (draw order) for special-tile sprites in the graphics "
-            "surface. Higher = on top. Per-tile override: the tile's "
-            "`sprite_layer` data field."
+            "Z-layer (draw order) for special tiles in text maps and "
+            "images. Higher = on top. Per-tile override: the tile's "
+            "`sprite_layer` data field. A map's default ground draws at "
+            "sprite_layer_ground."
         ),
     },
     "sprite_layer_corpse": {
@@ -13478,6 +13492,38 @@ def numbered_id(base: str, n: int) -> str:
     return f"{base}{n}"
 
 
+@functools.lru_cache(maxsize=65536)
+def _name_key_text(name: str) -> Tuple:
+    out: List[Any] = []
+    for i, part in enumerate(re.split(r"([0-9]+)", name)):
+        if i % 2:
+            digits = part.lstrip("0")
+            out.append((len(digits), digits))
+        else:
+            out.append(part)
+    return (tuple(out), name)
+
+
+def name_key(name: Any) -> Any:
+    """The sort key of a name whose numbers count as numbers: goblin,
+    goblin2, goblin10 (user call). A tuple's items are read the same way;
+    anything else is its own key."""
+    if isinstance(name, str):
+        return _name_key_text(name)
+    if isinstance(name, tuple):
+        return tuple(name_key(x) for x in name)
+    return name
+
+
+def by_name(items: Iterable[Any], key: Any = None) -> List[Any]:
+    """`items` (names, or the (name, value) pairs of a dict's items()) in
+    name order, as name_key reads them; `key` gives an item's name."""
+    if key is None:
+        return sorted(items, key=lambda it: name_key(
+            it[0] if isinstance(it, tuple) else it))
+    return sorted(items, key=lambda it: name_key(key(it)))
+
+
 def _digitless(name: str) -> str:
     """`name` without its digits, a minted id's counter (`_2` of
     `herot2_2`, numbered_id) going with them."""
@@ -18395,7 +18441,7 @@ class Map:
     def corpse_ids_at(self, x: int, y: int) -> List[str]:
         """The ids of the corpses whose anchor lies on (x, y), sorted."""
         held = self._corpse_index().cells.get((x, y))
-        return sorted(held) if held else []
+        return by_name(held) if held else []
 
     def corpse_holds_part(self, pid: str) -> bool:
         """Whether a corpse on this map holds a body part with id `pid`
@@ -20388,7 +20434,7 @@ class Match:
 
     def zone_names(self) -> List[str]:
         """Every zone name on any map, sorted."""
-        return sorted({n for mp in self.maps.values() for n in mp.zones})
+        return by_name({n for mp in self.maps.values() for n in mp.zones})
 
     def find_zone(self, name: str) -> Optional[Dict[str, Any]]:
         """The zone named `name` (on whichever map holds it), or None."""
@@ -20752,7 +20798,7 @@ class Match:
     def _turn_ordered(self, ids: Any) -> List[str]:
         ids = set(ids)
         first = [i for i in self.turn_order if i in ids]
-        return first + sorted(ids - set(first))
+        return first + by_name(ids - set(first))
 
     def _zone_unit_hook(self, name: str, eid: str, when: str,
                         cell: Tuple[int, int], mp: "Map",
@@ -21351,7 +21397,7 @@ class Match:
 
     def zones_using_def(self, definition: str) -> List[str]:
         """The zones (any map, sorted) naming zone definition `definition`."""
-        return sorted(n for mp in self.maps.values()
+        return by_name(n for mp in self.maps.values()
                       for n, z in mp.zones.items()
                       if isinstance(z, dict) and z.get("def") == definition)
 
@@ -21544,7 +21590,7 @@ class Match:
                     if self.tile_grant_setting(mp, c[0], c[1],
                                                "grant_bodies") == "all":
                         hits.setdefault(e.id, set()).add(c)
-            for eid in sorted(hits):
+            for eid in by_name(hits):
                 if scope is not None and eid not in scope:
                     continue
                 for (x, y) in sorted(hits[eid], key=lambda c: (c[1], c[0])):
@@ -21655,7 +21701,7 @@ class Match:
                     seen.add(p.id)
                 if p.id in hit:
                     hit.add(e.id)
-        return sorted(hit)
+        return by_name(hit)
 
     def _grant_condition_holds(self, cond: str, eid: str, zname: str,
                                mp: "Map", errors: Dict[str, Any],
@@ -21691,7 +21737,7 @@ class Match:
         units in `scope` (None = all)."""
         want: Dict[str, Dict[str, List[str]]] = {}
         for mp in self.maps.values():
-            for zname in sorted(mp.zones):
+            for zname in by_name(mp.zones):
                 z = mp.zones.get(zname)
                 grants = self.zone_grants_of(z)
                 if not grants or not z.get("cells"):
@@ -21712,7 +21758,7 @@ class Match:
         self._desired_tile_grants(want, errors, scope)
         # What the units' items and class hold (W21): alive units, hidden
         # riders included (the item travels with its unit).
-        for eid in sorted(self._uflags.holders_of(self,
+        for eid in by_name(self._uflags.holders_of(self,
                                                   UnitFlags.HELD_GRANTS)):
             if scope is not None and eid not in scope:
                 continue
@@ -21775,7 +21821,7 @@ class Match:
                          f"rider hidden in its vehicle).")
         # Zones, on every map.
         for mp in self.maps.values():
-            for zname in sorted(mp.zones):
+            for zname in by_name(mp.zones):
                 z = mp.zones.get(zname)
                 g = self.zone_grants_of(z).get(sname) if isinstance(
                     z, dict) else None
@@ -21986,7 +22032,7 @@ class Match:
             sink = FORMULA_LOG_SINK.get()
             if self._grant_warned[0] is not sink or sink is None:
                 self._grant_warned = (sink, set())
-            for zname, (first, units) in sorted(
+            for zname, (first, units) in by_name(
                     (k, v) for k, v in errors.items() if k is not None):
                 # Hidden formula text leaves the error out (V15).
                 why = ("" if FORMULA_TEXT_HIDDEN.get()
@@ -21995,7 +22041,7 @@ class Match:
                         if str(zname).startswith(TILE_GRANT_PREFIX)
                         else f"zone `{zname}`")
                 line = (f"⚠️ {what}: its grant_condition failed for "
-                        + ", ".join(f"`{u}`" for u in sorted(units))
+                        + ", ".join(f"`{u}`" for u in by_name(units))
                         + f"{why}; no grant.")
                 if line not in self._grant_warned[1]:
                     self._grant_warned[1].add(line)
@@ -22050,7 +22096,7 @@ class Match:
                    and any(isinstance(i, dict) and ZONE_GRANT_KEY in i
                            for i in e.status.values())}
         log: List[str] = []
-        for eid in sorted(holders | set(want)):
+        for eid in by_name(holders | set(want)):
             e = self.entities.get(eid)
             if e is None:
                 continue
@@ -22073,7 +22119,7 @@ class Match:
         per = want.get(eid, {})
         # What a zone holds and none covers any more: removed, or left
         # lingering for the linger of the zone it held it from.
-        for sname in sorted(e.status):
+        for sname in by_name(e.status):
             if eid not in self.entities:
                 break
             inst = e.status.get(sname)
@@ -22136,7 +22182,7 @@ class Match:
                 log += self._emit_status_diff(
                     eid, sname, before, None, removed_by=why)
         # What a covering zone grants and the unit lacks.
-        for sname in sorted(per):
+        for sname in by_name(per):
             e = self.entities.get(eid)
             # (The zones' targets are eligible units, the items' alive
             # ones: a hidden rider keeps what its gear holds.)
@@ -23026,7 +23072,7 @@ class Match:
         log: List[str] = []
         # Sorted: a reloaded match holds its units in id order (files are
         # written with sorted keys), so dict order would differ in a replay.
-        roots = sorted(e.id for e in self.units_on_map(name) if not e.part_of)
+        roots = by_name(e.id for e in self.units_on_map(name) if not e.part_of)
         if roots:
             if str(self.rules.get("map_delete_mode", "refuse")) != "kill":
                 ids = self.units_named_text(roots)
@@ -23039,7 +23085,7 @@ class Match:
                     f"Deleting map `{name}` would leave the match with no "
                     f"map: every other map is carried by a unit on it and "
                     f"would be destroyed with it ("
-                    + ", ".join(f"`{n}`" for n in sorted(lost - {name}))
+                    + ", ".join(f"`{n}`" for n in by_name(lost - {name}))
                     + "). Detach one first (`!map detach`).")
         before = set(self.maps)
         self._deleting_maps.add(name)
@@ -23077,7 +23123,7 @@ class Match:
                 corpse["maps"] = [k for k in kept if k != name]
                 _mp.corpse_changed(_cid)
         # Tagged with the gone map: only an unfiltered view reads it.
-        for n in sorted(before - set(self.maps) - {name}):
+        for n in by_name(before - set(self.maps) - {name}):
             log.append(f"{UNIT_LINE_TAG}{self.id}||0|0|{n}{UNIT_LINE_TAG}"
                        f"Destroyed with it: map `{n}`.")
         return log
@@ -23554,7 +23600,7 @@ class Match:
         unsized = (frozenset(info["unsized"]) if info["mode"] == "sum"
                    else frozenset())
         if warn and unsized - warned.get(root.id, frozenset()):
-            names = sorted(unsized)
+            names = by_name(unsized)
             shown = ", ".join(f"`{u}`" for u in names[:SIZE_WARN_NAMES])
             if len(names) > SIZE_WARN_NAMES:
                 shown += f" and {len(names) - SIZE_WARN_NAMES} more"
@@ -23855,7 +23901,8 @@ class Match:
     def _turn_sorted(self, units: List["Entity"]) -> List["Entity"]:
         """`units` in turn order, then the rest by id."""
         pos = {eid: i for i, eid in enumerate(self.turn_order)}
-        return sorted(units, key=lambda u: (pos.get(u.id, len(pos)), u.id))
+        return sorted(units, key=lambda u: (pos.get(u.id, len(pos)),
+                                            name_key(u.id)))
 
     def _eject_spot(self, u: "Entity", outer: "Map",
                     box: Tuple[int, int, int, int],
@@ -24092,7 +24139,7 @@ class Match:
         a replay."""
         log: List[str] = []
         handled: Set[str] = set()
-        roots = sorted(e.id for e in self.units_on_map(name) if not e.part_of)
+        roots = by_name(e.id for e in self.units_on_map(name) if not e.part_of)
         while roots:
             for eid in roots:
                 e = self.entities.get(eid)
@@ -24104,7 +24151,7 @@ class Match:
                 handled.add(eid)
                 _, klog = self.kill_entity(eid)
                 log.extend(klog)
-            roots = sorted(e.id for e in self.units_on_map(name)
+            roots = by_name(e.id for e in self.units_on_map(name)
                            if not e.part_of)
         return log
 
@@ -24194,7 +24241,7 @@ class Match:
         # Entities whose post-shift footprint would fall (even partly) off
         # the new grid — a large entity is "cut" if ANY covered cell lands
         # off-grid.
-        cut = sorted(e.id for e in self.entities.values()
+        cut = by_name(e.id for e in self.entities.values()
                      if e.map == mp.name
                      and not all(in_new(cx + ox, cy + oy)
                                  for cx, cy in self.standing_cells(e)))
@@ -24237,7 +24284,7 @@ class Match:
                     _, klog = self.kill_entity(eid)
                     log.extend(klog)
                     killed.append(eid)
-                cut = sorted(e.id for e in self.entities.values()
+                cut = by_name(e.id for e in self.entities.values()
                              if e.map == mp.name
                              and not all(in_new(cx + ox, cy + oy)
                                          for cx, cy in self.standing_cells(e)))
@@ -24370,13 +24417,13 @@ class Match:
                 f"cell must exist.")
 
         def cut_ids() -> List[str]:
-            return sorted(e.id for e in self.entities.values()
+            return by_name(e.id for e in self.entities.values()
                           if e.map == mp.name
                           and any(c in added for c in self.standing_cells(e)))
 
         cut = cut_ids()
         mode = str(self.rules.get("map_void_occupied_mode", "refuse"))
-        roots = sorted({self.body_root(self.entities[i]).id for i in cut})
+        roots = by_name({self.body_root(self.entities[i]).id for i in cut})
         if cut and mode != "kill":
             raise VTTError(
                 f"Units stand on cells that would become void: "
@@ -24384,9 +24431,9 @@ class Match:
                 + ". Move them first, or set map_void_occupied_mode=kill "
                   "to kill them instead.")
         lost_tiles = sorted(c for c in added if mp.tiles.get(c))
-        lost_corpses = sorted(str(cid) for c in added
+        lost_corpses = by_name(str(cid) for c in added
                               for cid in mp.corpse_ids_at(*c))
-        lost_zones = sorted(name for name, z in mp.zones.items()
+        lost_zones = by_name(name for name, z in mp.zones.items()
                             if not z.get("anchor")
                             and any(c in added for c in z.get("cells", ())))
         unseen = self.unseen_names(roots + cut, lost_corpses, lost_zones)
@@ -24428,7 +24475,7 @@ class Match:
                 log.extend(klog)
                 killed.append(eid)
             cut = cut_ids()
-        dropped_corpses = sorted(str(cid) for c in added
+        dropped_corpses = by_name(str(cid) for c in added
                                  for cid in mp.corpse_ids_at(*c))
         gone_corpses = {cid: mp.take_corpse(cid) for cid in dropped_corpses}
         dropped_tiles = 0
@@ -24642,7 +24689,7 @@ class Match:
         in order and names sorted."""
         out = []
         for mp in self.maps.values():
-            for name in sorted(mp.zones):
+            for name in by_name(mp.zones):
                 z = mp.zones[name]
                 if isinstance(z, dict) and z.get("anchor") \
                         and z.get("anchor_los") not in (None, False, ""):
@@ -24729,7 +24776,7 @@ class Match:
     def restamp_all_anchors(self, mp: "Map") -> None:
         """Every anchored zone on map `mp` re-stamps around its anchor (a
         map that grew back gives a clipped ring its cells again, L88)."""
-        anchors = sorted({str(z.get("anchor")) for z in mp.zones.values()
+        anchors = by_name({str(z.get("anchor")) for z in mp.zones.values()
                           if isinstance(z, dict) and z.get("anchor")})
         for a in anchors:
             if a in self.entities:
@@ -25888,7 +25935,7 @@ class Match:
                            f"maps.")
         sd = self.slot_def(vid, slot)
         if sd is None:
-            names = ", ".join(sorted(self.vehicle_slots(vid))) or "(none)"
+            names = ", ".join(by_name(self.vehicle_slots(vid))) or "(none)"
             return False, f"vehicle '{vid}' has no slot '{slot}'. Slots: {names}."
         # Cycle guard: walk vid's own mount chain; it must not lead back to
         # the rider (you can't put the cart inside the horse that's on it).
@@ -27177,7 +27224,8 @@ class Match:
         out = [u for u in out if u.team == team and u.is_alive
                and u._match is self]
         order = {eid: n for n, eid in enumerate(self.turn_order)}
-        return sorted(out, key=lambda u: (order.get(u.id, len(order)), u.id))
+        return sorted(out, key=lambda u: (order.get(u.id, len(order)),
+                                          name_key(u.id)))
 
     def _status_modifier_records(self, e: "Entity"
                                  ) -> List[Tuple[dict, str]]:
@@ -28651,7 +28699,7 @@ class Match:
     def owned_zones(self, eid: str) -> List[Tuple["Map", str]]:
         """The zones naming `eid` as their owner, maps in order."""
         return [(mp, n) for mp in self.maps.values()
-                for n, z in sorted(mp.zones.items())
+                for n, z in by_name(mp.zones.items())
                 if isinstance(z, dict) and z.get(ZONE_OWNER_KEY) == eid]
 
     def _release_owned_zones(self, eid: str, corpse_kept: bool) -> None:
@@ -29416,7 +29464,7 @@ class Match:
                     if tag_filter_matches(self.tile_tags(x, y, mp), val):
                         return True
                 return any(tag_filter_matches(self.zone_tags(zn), val)
-                           for zn in sorted(mp.zones_at(x, y)))
+                           for zn in by_name(mp.zones_at(x, y)))
         else:
             from formula import FormulaEngine, EvalCtx, FormulaError
             engine = FormulaEngine(self)
@@ -31626,7 +31674,7 @@ class Match:
 
         def tie_key(e: "Entity") -> Tuple:
             if tiebreaker == "id":
-                return (e.id,)
+                return (name_key(e.id),)
             if tiebreaker == "insertion_order":
                 return (insertion_index.get(e.id, 1_000_000),)
             if tiebreaker == "random_stable":
@@ -31640,7 +31688,7 @@ class Match:
                 seed = f"{self._tie_salt()}:{rn}:{e.id}"
                 return (hashlib.sha256(seed.encode()).hexdigest(),)
             # default 'name'
-            return (e.name.lower(), e.id)
+            return (name_key(e.name.lower()), name_key(e.id))
 
         tb_var = str(self.rules.get("turnorder_tiebreak_var", "") or "")
         tb_dir = -1 if self.rules.get("turnorder_tiebreak_direction",
@@ -31703,18 +31751,18 @@ class Match:
                 # we fall back to team_name as the secondary key since
                 # those tiebreakers are entity-specific.
                 if tiebreaker == "id":
-                    return (team_name,)
+                    return (name_key(team_name),)
                 if tiebreaker == "insertion_order":
                     earliest = min(
                         insertion_index.get(m.id, 1_000_000) for m in members
                     )
-                    return (earliest, team_name)
+                    return (earliest, name_key(team_name))
                 if tiebreaker == "random_stable":
                     import hashlib
                     seed = (f"{self._tie_salt()}:{rn}:"
                             f"team:{team_name}")
                     return (hashlib.sha256(seed.encode()).hexdigest(),)
-                return (team_name.lower(), team_name)
+                return (name_key(team_name.lower()), name_key(team_name))
 
             def sort_group(members):
                 return sorted(members, key=member_key)
@@ -32169,7 +32217,7 @@ class Match:
             held = [self._skipping_statuses(self.entities[u]) for u in units
                     if u in self.entities]
             if held and all(held):
-                ent["skip"] = sorted({n for names in held for n in names})
+                ent["skip"] = by_name({n for names in held for n in names})
                 ent["skip_units"] = [u for u in units if u in self.entities]
 
     def _atb_forecast(self, n: int, notes: List[str]
@@ -32214,7 +32262,7 @@ class Match:
             for _ in range(n):
                 pick = min(bars.items(), key=lambda kv: (
                     max(0.0, (thr - kv[1][0]) / kv[1][1]), -kv[1][1],
-                    kv[0]))
+                    name_key(kv[0])))
                 t = max(0.0, (thr - pick[1][0]) / pick[1][1])
                 for v in bars.values():
                     v[0] += v[1] * t
@@ -32566,7 +32614,7 @@ class Match:
             e = self.entities.get(u)
             if e is None:
                 continue
-            matched = ", ".join(sorted(self._skipping_statuses(e)))
+            matched = ", ".join(by_name(self._skipping_statuses(e)))
             note = self.skip_note(u)
             log.append(self.unit_line(u, f"⏭️ `{u}`'s turn skipped{note}."))
             log.extend(self.fire_hook("on_turn_skipped", target_ids=[u],
@@ -33202,7 +33250,7 @@ class Match:
                 continue
             if u not in self.side_skipped:
                 self.side_skipped.append(u)
-            matched = ", ".join(sorted(self._skipping_statuses(e)))
+            matched = ", ".join(by_name(self._skipping_statuses(e)))
             note = self.skip_note(u)
             self.surface_log([self.unit_line(
                 u, f"⏭️ `{u}`'s turn skipped{note}.")])
@@ -33703,12 +33751,12 @@ class Match:
                         if self.rules.get("extra_turn_skippable", True)
                         else [])
             if skipping:
-                matched = ", ".join(sorted(skipping))
+                matched = ", ".join(by_name(skipping))
                 note = self.skip_note(eid)
                 log.append(self.unit_line(
                     eid, f"⏭️ `{eid}`'s extra turn skipped{note}."))
                 self._count_own_turn(eid, False)
-                stale = [n for n in sorted(skipping)
+                stale = [n for n in by_name(skipping)
                          if self._has_turn_tick(e, n)
                          and not self._ticks_on_extra_turn(e.status.get(n), n)]
                 if stale and self.rules.get("extra_turn_skip_warning", True):
@@ -34243,7 +34291,7 @@ class Match:
                            "no one can act.")
                 return None
             # Soonest fills; ties broken by higher rate, then id (stable).
-            entries.sort(key=lambda t: (t[0], -t[2], t[1]))
+            entries.sort(key=lambda t: (t[0], -t[2], name_key(t[1])))
             min_time = entries[0][0]
             if min_time > 0:
                 for (_t, eid, rate) in entries:
@@ -34419,7 +34467,7 @@ class Match:
                 if new_cur in self.entities else set()
             self._atb_last_skipped = bool(skipping)
             if skipping:
-                matched = ", ".join(sorted(skipping))
+                matched = ", ".join(by_name(skipping))
                 note = self.skip_note(new_cur)
                 log.append(self.unit_line(
                     new_cur, f"⏭️ `{new_cur}`'s turn skipped{note}."))
@@ -34772,7 +34820,7 @@ class Match:
     def skips_seen(self, e: "Entity", pov: Optional[str]) -> List[str]:
         """The statuses skipping `e`'s turns that the view of team `pov`
         sees (None = all of them)."""
-        return sorted(n for n in self._skipping_statuses(e)
+        return by_name(n for n in self._skipping_statuses(e)
                       if self.status_visible_to(n, e.status.get(n), pov,
                                                 eid=e.id))
 
@@ -34785,7 +34833,7 @@ class Match:
 
         def text(names: List[str]) -> str:
             return f" ({', '.join(names)})" if names else ""
-        full = sorted(self._skipping_statuses(e))
+        full = by_name(self._skipping_statuses(e))
         by: Dict[Tuple[str, ...], List[str]] = {}
         for t in self._line_teams():
             by.setdefault(tuple(self.skips_seen(e, t)), []).append(t)
@@ -34855,7 +34903,7 @@ class Match:
             # is skipped again (T9: the pass ended on it as if everyone
             # were skippable, and the round rested on the stunned unit).
             seen.add(cur)
-            matched = ", ".join(sorted(skipping))
+            matched = ", ".join(by_name(skipping))
             note = self.skip_note(cur)
             # A skipped turn is this round's turn.
             self._mark_acted(cur)
@@ -35405,7 +35453,7 @@ class Match:
         for (cx, cy) in old_cells:
             if (cx, cy) in nc:
                 continue
-            for name in sorted(set(mp.zones_at(cx, cy))):
+            for name in by_name(set(mp.zones_at(cx, cy))):
                 if name in leaving and stays():
                     log.extend(self.fire_zone_hook("on_exit", name, eid, cx, cy, mp))
                     leaving.discard(name)
@@ -35431,7 +35479,7 @@ class Match:
         for (cx, cy) in new_cells:
             if (cx, cy) in oc:
                 continue
-            for name in sorted(set(mp.zones_at(cx, cy))):
+            for name in by_name(set(mp.zones_at(cx, cy))):
                 if name in entering and stays():
                     log.extend(self.fire_zone_hook("on_enter", name, eid, cx, cy, mp))
                     entering.discard(name)
@@ -35453,7 +35501,7 @@ class Match:
         log: List[str] = []
         stopped: set = set()
         for (cx, cy) in cells:
-            for name in sorted(set(mp.zones_at(cx, cy))):
+            for name in by_name(set(mp.zones_at(cx, cy))):
                 if name not in stopped and stays():
                     log.extend(self.fire_zone_hook("on_stop", name, eid, cx, cy, mp))
                     stopped.add(name)
@@ -35496,7 +35544,7 @@ class Match:
                     raise SpatialCheckError(
                         f"map `{mp.name}`: zones {sorted(want - names)} hold "
                         f"`{when}` but the hook index missed them")
-            for name in sorted(names):
+            for name in by_name(names):
                 if name not in mp.zones:
                     continue
                 # tile_x/tile_y default to None for time hooks (no single
@@ -35579,7 +35627,7 @@ class Match:
             mp = self.maps.get(mname)
             if mp is None:
                 continue
-            for name in sorted(mp.zones):
+            for name in by_name(mp.zones):
                 z = mp.zones.get(name)
                 data = z.get("data") if isinstance(z, dict) else None
                 if _lifetime_number(data) is not None and _counts(
@@ -35917,7 +35965,7 @@ class Match:
         check_status_name(new)
         if new in self.status_definitions:
             raise DuplicateId(f"Status definition '{new}' already exists.")
-        clash = sorted(e.id for e in self.entities.values()
+        clash = by_name(e.id for e in self.entities.values()
                        if old in e.status and new in e.status)
         if clash:
             raise VTTError(f"{', '.join(f'`{c}`' for c in clash)} already "
@@ -36707,7 +36755,7 @@ class Match:
                     break
             if ok:
                 _walk(node, root)
-        for sname in sorted(e.status):
+        for sname in by_name(e.status):
             inst = e.status.get(sname)
             if status_suppressed(inst):
                 continue        # #340: a suppressed status gives nothing
@@ -38713,7 +38761,7 @@ class Match:
                   and meta.get("pov") != "omniscient"}
         teams.discard(None)
         teams.discard("")
-        return sorted(str(t) for t in teams)
+        return by_name(str(t) for t in teams)
 
     def status_blocked(self, eid: str, name: str, reason: str,
                        level: Any, duration: Any, source: Optional[str],
@@ -42036,7 +42084,7 @@ class Match:
             return []
         schemas = SchemaSet(lib)
         out: List[str] = []
-        for eid in sorted(self.entities):
+        for eid in by_name(self.entities):
             e = self.entities[eid]
             _v, probs = schema_check(schemas, "", copy.deepcopy(e.vars),
                                      e.vars, self._schema_unit_known,
@@ -43316,7 +43364,7 @@ class Match:
         # cell of where the vehicle stands now (the zones' hooks where that
         # is another cell), or off it when it left for another map or the
         # seat is gone.
-        for vid in sorted(i for i in back if i in self.entities):
+        for vid in by_name(i for i in back if i in self.entities):
             for r in self._turn_sorted(self.vehicle_riders(vid)):
                 if vid not in self.entities:
                     break
@@ -44912,7 +44960,7 @@ class Match:
                     continue
             return out
         old, new = norm(old_specs), norm(new_specs)
-        ids = sorted(set(old) | set(new))
+        ids = by_name(set(old) | set(new))
 
         def bare(d: Any) -> Any:
             """A passive's dict without its data (#10): a counter it keeps
@@ -46448,7 +46496,7 @@ class Match:
             body = self.entities[body.part_of]
             seen.add(body.id)
         own = self.body_team(e)
-        return sorted(t for t in teams
+        return by_name(t for t in teams
                       if t == own or self.entity_visible_to(body.id, t))
 
     # ---- private vars (#70) ----------------------------------------------
@@ -47478,7 +47526,7 @@ class Match:
         default_layer = self._layer_rule("sprite_layer_overlay", 150)
         statuses = self.visible_statuses(active_statuses(e.status),
                                          pov_team, e.id)
-        for sname in sorted(statuses):
+        for sname in by_name(statuses):
             inst = statuses.get(sname)
             inst = inst if isinstance(inst, dict) else {}
             sdef = self.status_def_view(sname, self.status_level(inst))
@@ -48005,9 +48053,9 @@ class Match:
                     colors[zy][zx] = zc
                     c_layer[(zx, zy)] = lay
 
-        # A ground cell (#472) draws at the sprite_layer_tile rule's layer;
+        # A ground cell (#472) draws at the sprite_layer_ground rule's layer;
         # its look is read once when no cell can differ (tile_render_look).
-        ground_layer = self.tile_draw_layer(None)
+        ground_layer = self.tile_draw_layer(None, mp)
         ground_label: Any = _MISSING
         all_tiles_seen = self._all_tiles_visible(pov_team, mp)
         for (tx, ty), data in (self._tile_render_items(mp, viewport)
@@ -48020,13 +48068,18 @@ class Match:
             has_glyph = glyph is not None
             if not has_glyph and tc is None:
                 continue
-            lay = ground_layer if data is None else self.tile_draw_layer(data)
+            lay = ground_layer if data is None \
+                else self.tile_draw_layer(data, mp)
             if has_glyph:
                 if lay < g_layer.get((tx, ty), -math.inf):
                     continue
                 grid[ty][tx] = glyph
-                colors[ty][tx] = tc            # tile owns the cell (tc may be None)
-                g_layer[(tx, ty)] = c_layer[(tx, ty)] = lay
+                g_layer[(tx, ty)] = lay
+                if lay >= c_layer.get((tx, ty), -math.inf):
+                    # The tile's colour (tc may be None), unless a zone
+                    # drawn over it tints the cell.
+                    colors[ty][tx] = tc
+                    c_layer[(tx, ty)] = lay
                 if meanings is not None:
                     if data is None and self._ground_share(mp, True):
                         if ground_label is _MISSING:
@@ -48361,12 +48414,26 @@ class Match:
         return self._coerce_layer(self.zone_look(z, "sprite_layer"),
                                   self._layer_rule("sprite_layer_zone", 25))
 
-    def tile_draw_layer(self, data: Any) -> int:
+    # The tile data fields that give a cell a look of its own: it no longer
+    # draws as its map's ground.
+    _OWN_LOOK_KEYS = ("glyph", "glyphs", "sprite", "sprites",
+                      "sprite_variants", "color", LOOKS_KEY)
+
+    def tile_draw_layer(self, data: Any, mp: Optional["Map"] = None) -> int:
         """The layer tile data `data` draws at in both renderers: its
-        `sprite_layer` field, else sprite_layer_tile."""
-        return self._coerce_layer(
-            data.get("sprite_layer") if isinstance(data, dict) else None,
-            self._layer_rule("sprite_layer_tile", 50))
+        `sprite_layer` field, else sprite_layer_tile. A cell that shows map
+        `mp`'s default ground (#472; None = one without data) draws at the
+        ground template's `sprite_layer`, else sprite_layer_ground (user
+        call: under zones)."""
+        own = data.get("sprite_layer") if isinstance(data, dict) else None
+        tpl = self.ground_template(mp) if self.from_ground(mp, data) else None
+        if tpl is not None and not any(k in (data or ())
+                                       for k in self._OWN_LOOK_KEYS):
+            return self._coerce_layer(
+                tpl.data.get("sprite_layer") if own is None else own,
+                self._layer_rule("sprite_layer_ground", 10))
+        return self._coerce_layer(own,
+                                  self._layer_rule("sprite_layer_tile", 50))
 
     _LEGEND_LOOK = ("kind", "sprite", "glyph", "tint", "opacity",
                     "glyph_tint", "glyph_opacity", "flip_h", "flip_v",
@@ -48585,7 +48652,7 @@ class Match:
                 placements.append(pl)
 
         # Tile layer (20).
-        ground_layer = self.tile_draw_layer(None)
+        ground_layer = self.tile_draw_layer(None, mp)
         gshare = self._ground_share(mp, False)
         # A shared ground colour converts once; a ground without sprite
         # effects reads none on any cell.
@@ -48611,7 +48678,7 @@ class Match:
                 continue
             # Per-tile override: a `sprite_layer` data field wins over the rule.
             t_layer = ground_layer if data is None \
-                else self.tile_draw_layer(data)
+                else self.tile_draw_layer(data, mp)
             placements.append({
                 "kind": "tile", "ref": f"{tx},{ty}", "x": tx, "y": ty,
                 "w": 1, "h": 1, "mode": "single", "sprite": spr,
@@ -49402,7 +49469,7 @@ class Match:
                 f"Group '{group_name}' teleport refused: its members stand on "
                 f"{len(by_map)} maps ("
                 + "; ".join(f"`{mn}`: " + ", ".join(f"`{i}`" for i in ids)
-                            for mn, ids in sorted(by_map.items()))
+                            for mn, ids in by_name(by_map.items()))
                 + "), so the formation has no one shape.")
         src = self.get_map(next(iter(maps)))
         dest = src if map_name is None else self.get_map(map_name)
@@ -51499,7 +51566,7 @@ def template_refs_of(tpl: Dict[str, Any]) -> List[str]:
     """The partial names a stored template references (entity: its vars and
     its parts' vars; partial: its data)."""
     if tpl.get("kind") == "partial":
-        return sorted(set(file_refs(tpl.get("data"))))
+        return by_name(set(file_refs(tpl.get("data"))))
     names = file_refs(tpl.get("vars"))
     parts = tpl.get("parts")
     for p in (parts.values() if isinstance(parts, dict) else parts or []):
@@ -51515,7 +51582,7 @@ def template_refs_of(tpl: Dict[str, Any]) -> List[str]:
                 if isinstance(u, dict):
                     names += file_refs(u.get("vars"))
             todo += [r for r in rec.get("maps") or [] if isinstance(r, dict)]
-    return sorted(set(names))
+    return by_name(set(names))
 
 
 def _rel_get(d: Any, path: str) -> Tuple[bool, Any]:
@@ -52259,7 +52326,7 @@ class MatchManager:
 
     # ----- game systems -----
     def list_systems(self) -> List[str]:
-        return sorted(self.systems.keys())
+        return by_name(self.systems.keys())
 
     def get_system(self, name: str) -> GameSystem:
         if name not in self.systems:
@@ -52302,7 +52369,7 @@ class MatchManager:
         return out
 
     def system_children(self, name: str) -> List[str]:
-        return sorted(n for n, x in self.systems.items() if x.parent == name)
+        return by_name(n for n, x in self.systems.items() if x.parent == name)
 
     def system_descendants(self, name: str) -> List[str]:
         """Every system inheriting from `name`, directly or not."""
@@ -52397,7 +52464,7 @@ class MatchManager:
         inherited one) becomes its own `new`, unless it already holds an
         own `new`: then both stay. Returns a line per system changed."""
         notes: List[str] = []
-        for x in sorted(self.systems.values(), key=lambda g: g.name):
+        for x in by_name(self.systems.values(), key=lambda g: g.name):
             if x is s or s not in self.system_chain(x)[:-1]:
                 continue
             gone = list(x.removed.get(kind) or ())
@@ -52459,7 +52526,7 @@ class MatchManager:
         out: List[str] = []
         moved: Dict[str, Dict[str, str]] = {}
         touched: List[str] = []
-        for x in sorted(self.systems.values(), key=lambda g: g.name):
+        for x in by_name(self.systems.values(), key=lambda g: g.name):
             if x is not s and s not in self.system_chain(x)[:-1]:
                 continue
             bits: List[str] = []
@@ -52475,7 +52542,7 @@ class MatchManager:
                 else:
                     setattr(x, lib, entries)
                 bits.append(f"{words[lib]} "
-                            + ", ".join(f"`{n}`" for n in sorted(hit)))
+                            + ", ".join(f"`{n}`" for n in by_name(hit)))
             rules = False
             for rule, noun in ((("default_entity_vars", "default unit vars"),
                                 ("segment_split_head_template",
@@ -52589,7 +52656,7 @@ class MatchManager:
         owner's system_chain_depth bounds new links only: lowering it keeps
         existing chains working."""
         notes: List[str] = []
-        for name in sorted(self.systems):
+        for name in by_name(self.systems):
             s = self.systems[name]
             if not s.parent:
                 continue
@@ -52645,7 +52712,7 @@ class MatchManager:
                 f"(`!system parent <name> <other|none>`) first.")
         bound = [mid for mid, m in self.matches.items() if m.system_name == name]
         if bound:
-            shown = ", ".join(sorted(bound)[:5])
+            shown = ", ".join(by_name(bound)[:5])
             more = "" if len(bound) <= 5 else f" (+{len(bound) - 5} more)"
             raise VTTError(
                 f"GameSystem '{name}' is still used by {len(bound)} "
@@ -53304,7 +53371,7 @@ class MatchManager:
             if default_name not in systems:
                 raise VTTError(
                     f"its default system '{default_name}' isn't among its "
-                    f"systems ({', '.join(sorted(systems)) or 'none'})")
+                    f"systems ({', '.join(by_name(systems)) or 'none'})")
             per_channel = dict(data.get("default_system_per_channel", {}))
             # Re-snapshot each match's rules dict from its bound system so
             # mid-write rule edits since the save took effect when reloaded.

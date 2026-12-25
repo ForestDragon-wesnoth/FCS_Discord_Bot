@@ -24,9 +24,11 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import logic
 import formula
+from logic import by_name
 from vtt_commands import (registry, _usage_tokens, _split_top, _usage_tails,
                           _is_option_group, _is_variadic, _OPTION_WORD,
                           _SUB_ALIASES, _FLAG_WORDS, _query_pov,
+                          _formula_tail,
                           _TEMPLATE_EDIT_FIELDS, _pov_hides, _MAP_LAYERS,
                           _ENT_CORPSE_SUBS, _apostrophe, escaped_apostrophes,
                           _view_pov)
@@ -276,7 +278,7 @@ def _entity_ids(mgr, ctx) -> List[str]:
     except Exception:
         pov = None
     with m.vision_pass():
-        return sorted(e for e in m.entities if not _pov_hides(m, pov, e))
+        return by_name(e for e in m.entities if not _pov_hides(m, pov, e))
 
 
 def _corpse_ids(mgr, ctx) -> List[str]:
@@ -287,7 +289,7 @@ def _corpse_ids(mgr, ctx) -> List[str]:
         return []
     try:
         pov = _query_pov(ctx, m)
-        return sorted({eid for mp, x, y, eid, c in m.every_corpse()
+        return by_name({eid for mp, x, y, eid, c in m.every_corpse()
                        if pov is None or m.corpse_visible_to(
                            eid, c, x, y, pov, mp)})
     except Exception:
@@ -326,7 +328,7 @@ def _teams(mgr, ctx) -> List[str]:
         out |= {str(t) for t in m.team_data} | {str(t) for t in m.team_colors}
     else:
         out.add(str(pov))
-    return sorted(out)
+    return by_name(out)
 
 
 def _var_paths(tree: Any, prefix: str) -> List[str]:
@@ -347,7 +349,7 @@ def _var_paths(tree: Any, prefix: str) -> List[str]:
             continue
         full = f"{head}.{k}" if head else k
         out.append(full + "." if isinstance(v, dict) and v else full)
-    return sorted(out)
+    return by_name(out)
 
 
 def _template_tree(mgr, name: Optional[str]) -> Any:
@@ -395,7 +397,7 @@ def _general_pool(mgr, ctx) -> List[str]:
             | set(m.macros) | set(m.tables)
         if _view(m, ctx) is None:
             out |= set(m.groups)      # group reads are a host's
-    return sorted(str(x) for x in out)
+    return by_name(str(x) for x in out)
 
 
 def _declared_tags(mgr, ctx) -> List[str]:
@@ -406,7 +408,7 @@ def _declared_tags(mgr, ctx) -> List[str]:
                else mgr.effective_system_name(getattr(ctx, "channel_key", "")))
     s = mgr.systems.get(sysname)
     vocab = mgr.system_library(s, "tag_vocabulary") if s is not None else {}
-    return sorted(set(vocab) | set(logic.ENGINE_TAGS))
+    return by_name(set(vocab) | set(logic.ENGINE_TAGS))
 
 
 # The slots naming a file of the server's saves folder to read.
@@ -431,7 +433,7 @@ def _save_files(mgr: Any, ctx: Any) -> List[str]:
                 break
     except (OSError, logic.VTTError):
         return []
-    return sorted(out)[:_SAVE_FILES_MAX]
+    return by_name(out)[:_SAVE_FILES_MAX]
 
 
 def _readable_template_names(mgr: Any, ctx: Any) -> List[str]:
@@ -440,7 +442,7 @@ def _readable_template_names(mgr: Any, ctx: Any) -> List[str]:
     `!template list`)."""
     from vtt_commands import _template_viewer
     viewer = _template_viewer(ctx, mgr)
-    return sorted(n for n, t in mgr.templates.items()
+    return by_name(n for n, t in mgr.templates.items()
                   if not logic.template_hidden(t, viewer))
 
 
@@ -457,7 +459,7 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return [str(r.get("id")) for r in (m.reminders if m else [])
                 if host or not r.get("secret")]
     if (root in ("approve", "deny") and slot == "id") or slot == "request id":
-        return sorted(m.pending_requests) if m is not None else []
+        return by_name(m.pending_requests) if m is not None else []
     if slot == "capability":
         return list(logic.CAPABILITIES)
     if root == "turn" and sub in ("set", "grant") and slot == "id" \
@@ -468,13 +470,13 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         if sub == "grant" and word.startswith("team:"):
             return ["team:" + t for t in teams]
         units = _entity_ids(mgr, ctx)
-        return sorted(set(units) | set(teams if sub == "set" else
+        return by_name(set(units) | set(teams if sub == "set" else
                                         ["team:" + t for t in teams]))
     if (root, sub, slot) in _FILE_SLOTS or (root, slot) == ("run", "path"):
         return _save_files(mgr, ctx)
     if root == "help" and slot == "sub":
         meta = registry._help.get((binds.get("command") or "").lower()) or {}
-        return sorted(meta.get("subs") or {})
+        return by_name(meta.get("subs") or {})
     ent = binds.get("eid") or binds.get("id") or binds.get("unit") \
         or binds.get("entity_id")
     named = _named_slot(slot, root, sub, binds, mgr, ctx, m)
@@ -483,7 +485,7 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     if slot in ("name", "step") and root in ("damage", "healing") \
             and m is not None:
         # A step of the match's damage / healing steps (#25).
-        return sorted(m.damage_steps if root == "damage"
+        return by_name(m.damage_steps if root == "damage"
                       else m.healing_steps)
     if slot == "reaction":
         # `!react <eid> <reaction>`: what the unit may pick in the open
@@ -493,7 +495,7 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
                 or ent not in _entity_ids(mgr, ctx):
             return []
         import reactions
-        return sorted({a.name for a, _v in reactions.available(
+        return by_name({a.name for a, _v in reactions.available(
             m, ex, ent, ex.get("phase", "before"))} | {"pass"})
     if slot in ("path", "var.path", "key", "stash_path", "dest_path",
                 "template_ref"):
@@ -542,7 +544,7 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
                                  m.zone_data_team(zname))
             return _var_paths(data, word)
         if root == "system" and slot == "key":
-            return sorted(logic.RULES_REGISTRY)
+            return by_name(logic.RULES_REGISTRY)
         if slot == "dest_path":
             ent = binds.get("dest_id")
         if (root == "corpse" or root == "ent" and sub in _ENT_CORPSE_SUBS) \
@@ -563,29 +565,29 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return _map_names(m, ctx)
     if root == "system" and slot in ("parent", "other"):
         # `!system parent <name> <parent|none>` names a system, not a unit.
-        return sorted(mgr.systems)
+        return by_name(mgr.systems)
     if slot in _ENTITY_SLOTS and not (root == "match" and slot == "id"):
         if root == "template" and slot == "part":
             t = mgr.templates.get(binds.get("name", ""))
             parts = t.get("parts") if isinstance(t, dict) else None
             if isinstance(parts, dict):
-                return sorted(str(p) for p in parts)
-            return sorted(str(p.get("id", "")).replace(logic.TEMPLATE_ROOT + "_", "")
+                return by_name(str(p) for p in parts)
+            return by_name(str(p.get("id", "")).replace(logic.TEMPLATE_ROOT + "_", "")
                           for p in parts or [] if isinstance(p, dict))
         if root == "corpse" and slot != "dest_id":
             # `!corpse` names corpses only (W18).
             return _corpse_ids(mgr, ctx)
         if root == "ent" and sub in _ENT_CORPSE_SUBS or root == "corpse":
             # These take a corpse's id too (L56).
-            return sorted(set(_entity_ids(mgr, ctx))
+            return by_name(set(_entity_ids(mgr, ctx))
                           | set(_corpse_ids(mgr, ctx)))
         return _entity_ids(mgr, ctx)
     if slot == "corpse_id":
         return _corpse_ids(mgr, ctx)
     if slot == "prefix" and root == "prefab":
-        return sorted(getattr(mgr, "prefabs", {}) or {})
+        return by_name(getattr(mgr, "prefabs", {}) or {})
     if slot == "template" and root == "tile":
-        return sorted(m.tile_templates) if m is not None else []
+        return by_name(m.tile_templates) if m is not None else []
     if slot in ("template", "template_ref") or (
             root == "template" and slot in ("other", "prefix")):
         return _readable_template_names(mgr, ctx)
@@ -607,14 +609,14 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return [n for n in _readable_template_names(mgr, ctx)
                 if mgr.templates[n].get("kind") == "partial"]
     if slot in ("system", "dest_match") or (root == "match" and slot == "id"):
-        return sorted(mgr.systems if slot == "system" else mgr.matches)
+        return by_name(mgr.systems if slot == "system" else mgr.matches)
     if slot == "rule":
-        return sorted(logic.RULES_REGISTRY)
+        return by_name(logic.RULES_REGISTRY)
     if slot == "var_path" and root == "system" and sub == "schema":
         if binds.get(_LAST_LIT) == "set":
             return []
         s = mgr.systems.get(binds.get("system", ""))
-        return sorted(mgr.system_library(s, "var_schemas")) if s else []
+        return by_name(mgr.system_library(s, "var_schemas")) if s else []
     if slot == "type" and root == "system" and sub == "schema":
         return list(logic.VAR_SCHEMA_TYPES)
     if slot == "var_path" and root == "system" and sub == "labels":
@@ -622,19 +624,19 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         if binds.get(_LAST_LIT) == "set":
             return []
         s = mgr.systems.get(binds.get("system", ""))
-        return sorted(mgr.system_library(s, "var_labels")) if s else []
+        return by_name(mgr.system_library(s, "var_labels")) if s else []
     if slot in ("tag", "filter"):
         if root == "system" and sub == "tags":
             # `add` names a new tag; the others one the system declares.
             if binds.get(_LAST_LIT) == "add":
                 return []
             s = mgr.systems.get(binds.get("system", ""))
-            return sorted(mgr.system_library(s, "tag_vocabulary")) if s else []
+            return by_name(mgr.system_library(s, "tag_vocabulary")) if s else []
         return _declared_tags(mgr, ctx)
     if slot == "function":
         from formula import function_reference
         own = (set(m.formula_functions) if m is not None else set())
-        return sorted(set(function_reference()) | own)
+        return by_name(set(function_reference()) | own)
     if slot == "team":
         return _teams(mgr, ctx)
     if slot in ("when", "hook_name"):
@@ -660,12 +662,12 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     if slot in ("cmd", "command", "subcommand"):
         return sorted(registry._handlers)
     if slot == "token":
-        return sorted(m.status_definitions) if m is not None else []
+        return by_name(m.status_definitions) if m is not None else []
     if slot == "definition" and root == "zone":
         # Zone definitions are a host's (`!zone def` is host-gated).
         if m is None or _view(m, ctx) is not None:
             return []
-        return sorted(m.zone_definitions)
+        return by_name(m.zone_definitions)
     if slot == "slot" and m is not None:
         seen = set(_entity_ids(mgr, ctx))
         holder = binds.get("vehicle")
@@ -673,20 +675,20 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             holder = m.entities[binds["rider"]].mounted_on
         e = m.entities.get(holder or "") if holder in seen else None
         slots = e.vars.get("slots") if e is not None else None
-        return sorted(str(s) for s in slots) if isinstance(slots, dict) else []
+        return by_name(str(s) for s in slots) if isinstance(slots, dict) else []
     if slot == "folder" and root in ("template", "prefab"):
         lib = "templates" if root == "template" else "prefabs"
         readable = (set(_readable_template_names(mgr, ctx))
                     if lib == "templates" else set(mgr.prefabs))
         out = ["/"]
-        for f in sorted(mgr.lib_dirs(lib)):
+        for f in by_name(mgr.lib_dirs(lib)):
             inside = [n for n in mgr.lib_entries(lib)
                       if logic.folder_within(mgr.lib_folder(lib, n), f)]
             if not inside or any(n in readable for n in inside):
                 out.append(f)
         return out
     if slot == "prefab" or (slot == "name" and root == "prefab"):
-        return sorted(getattr(mgr, "prefabs", {}) or {})
+        return by_name(getattr(mgr, "prefabs", {}) or {})
     if slot == "name":
         if root == "template":
             # Only the kind the subcommand takes.
@@ -700,16 +702,16 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             # channel's match's for `promote`.
             kind = _SYSTEM_LIBS[sub]
             if binds.get(_LAST_LIT) == "promote":
-                return sorted(getattr(m, kind)) if m is not None else []
+                return by_name(getattr(m, kind)) if m is not None else []
             s = mgr.systems.get(binds.get("system", ""))
-            return sorted(mgr.system_library(s, kind)) if s else []
+            return by_name(mgr.system_library(s, kind)) if s else []
         if root == "system" and sub == "linekind":
             # A line kind (#107) of the system: `set` names any kind.
             if binds.get(_LAST_LIT) == "set":
                 return []
             s = mgr.systems.get(binds.get("system", ""))
             kinds = mgr.system_value(s, "line_kinds") if s else None
-            return sorted(kinds) if isinstance(kinds, dict) else []
+            return by_name(kinds) if isinstance(kinds, dict) else []
         if root == "system" and sub == "modgroup":
             # A stack group (#640) of the system: `set` names any group.
             if binds.get(_LAST_LIT) == "set":
@@ -717,9 +719,9 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             s = mgr.systems.get(binds.get("system", ""))
             groups = mgr.system_value(s, "modifier_stack_groups") if s \
                 else None
-            return sorted(groups) if isinstance(groups, dict) else []
+            return by_name(groups) if isinstance(groups, dict) else []
         if root == "system":
-            return sorted(mgr.systems)
+            return by_name(mgr.systems)
         if m is None:
             return []
         seen = set(_entity_ids(mgr, ctx))
@@ -731,11 +733,11 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
                     pov = _query_pov(ctx, m)
                 except Exception:
                     pov = None
-                return sorted(_visible_actions(m, m.entities[ent], pov))
+                return by_name(_visible_actions(m, m.entities[ent], pov))
             return []
         if root == "ent" and sub == "status":
             own = set(m.entities[ent].status) if ent in seen else set()
-            return sorted(own | set(m.status_definitions))
+            return by_name(own | set(m.status_definitions))
         by_root = {
             "macro": m.macros, "table": m.tables, "alias": m.aliases,
             "selector": m.selectors,
@@ -744,18 +746,18 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             "history": m.history.manual_saves,
         }
         if root == "ent" and sub == "group":
-            return sorted(m.groups) if _view(m, ctx) is None else []
+            return by_name(m.groups) if _view(m, ctx) is None else []
         if root == "zone" and sub == "def":
-            return (sorted(m.zone_definitions) if _view(m, ctx) is None
+            return (by_name(m.zone_definitions) if _view(m, ctx) is None
                     else [])
         if root == "match" and sub == "templates":
-            return sorted(m.template_pins)
+            return by_name(m.template_pins)
         if root == "match" and sub == "sync":
             s = mgr.systems.get(m.system_name)
             kind = _SYNC_LIBS.get(binds.get(_LAST_LIT, ""))
-            return sorted(mgr.system_library(s, kind)) if s and kind else []
+            return by_name(mgr.system_library(s, kind)) if s and kind else []
         if root in by_root:
-            return sorted(str(x) for x in by_root[root])
+            return by_name(str(x) for x in by_root[root])
     if slot in _FREE_SLOTS:
         return []
     return _general_pool(mgr, ctx)
@@ -768,11 +770,11 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
     if slot == "status":
         if root == "system":
             s = mgr.systems.get(binds.get("system", ""))
-            return sorted(mgr.system_library(s, "status_definitions")) \
+            return by_name(mgr.system_library(s, "status_definitions")) \
                 if s else []
-        return sorted(m.status_definitions) if m is not None else []
+        return by_name(m.status_definitions) if m is not None else []
     if slot == "zone_def":
-        return sorted(m.zone_definitions) if m is not None else []
+        return by_name(m.zone_definitions) if m is not None else []
     if slot == "shape":
         # #594: the shape words; a shape's own numbers are free
         return ["burst", "cells:", "cone", "line", "rect"]
@@ -781,7 +783,7 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
     if slot == "action" and root == "status" and m is not None:
         d = m.status_definitions.get(binds.get("name", ""))
         acts = d.get("actions") if isinstance(d, dict) else None
-        return sorted(acts) if isinstance(acts, dict) else []
+        return by_name(acts) if isinstance(acts, dict) else []
     if slot == "action" and root in ("zone", "system"):
         return []                      # a new or a held action's name
     if slot != "name":
@@ -794,7 +796,7 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
     if m is None:
         return None
     if root == "schedule":
-        return sorted(str(sc.get("name")) for sc in m.scheduled
+        return by_name(str(sc.get("name")) for sc in m.scheduled
                       if isinstance(sc, dict) and sc.get("name"))
     if root == "emit":
         # The events some passive or zone answers (`event:<name>`).
@@ -807,9 +809,9 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
                 for h in getattr(p, "hooks", None) or [p.when]:
                     if str(h).startswith("event:"):
                         found.add(str(h)[6:])
-        return sorted(found)
+        return by_name(found)
     if root == "map" and sub == "layer":
-        return sorted(_MAP_LAYERS)
+        return by_name(_MAP_LAYERS)
     return None
 
 
@@ -878,7 +880,7 @@ def _slot_drift() -> List[str]:
     known = _FREE_SLOTS | _ENTITY_SLOTS | _KIND_SLOTS | _CASE_SLOTS
     # `=n`, `+n`, `key>=<value`, `sort:<var>`: values, not names
     # (_slot_names answers nothing for a placeholder that isn't a word).
-    return sorted(n for n in names if n not in known
+    return by_name(n for n in names if n not in known
                   and re.fullmatch(r"[A-Za-z_][\w.,: -]*", n)) + bare
 
 
@@ -911,7 +913,7 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
     if not words:
         m = _match(mgr, ctx)
         names = set(registry._handlers) | (set(m.aliases) if m else set())
-        return sorted(names)
+        return by_name(names)
     root = words[0].lower()
     m = _match(mgr, ctx)
     if root not in registry._handlers and m is not None and root in m.aliases:
@@ -1002,7 +1004,7 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
         key = word.split("=", 1)[0].lower()
         if key in walk.keys:
             out |= {f"{key}={v}" for v in _option_words(root, key)}
-    return sorted(out)
+    return by_name(out)
 
 
 def _option_words(root: str, key: str) -> List[str]:
@@ -1017,7 +1019,7 @@ def _option_words(root: str, key: str) -> List[str]:
             vals = mt.group(1).split("|")
             if len(vals) > 1:
                 found |= {v for v in vals if v}
-    return sorted(found)
+    return by_name(found)
 
 
 def complete(text: str, mgr, ctx) -> Tuple[int, List[str]]:
@@ -1214,6 +1216,56 @@ def _formula_slot(before: str, mgr, ctx) -> Optional[Tuple[str, Set[str],
     return None
 
 
+def _formula_head_drift() -> List[str]:
+    """The usage forms ending in a formula that vtt_commands._FORMULA_HEADS
+    doesn't find: there a formula typed without quotes around it would lose
+    its own. Empty when every one is found."""
+    def forms(node: tuple) -> List[List[Tuple[str, str]]]:
+        kind = node[0]
+        if kind in ("lit", "slot"):
+            return [[(kind, node[1])]]
+        if kind == "alt":
+            return [f for n in node[1] for f in forms(n)]
+        if kind == "opt":
+            return [[]] + forms(node[1])
+        if kind == "star":
+            return forms(node[1])
+        if kind == "seq":
+            out: List[List[Tuple[str, str]]] = [[]]
+            for n in node[1]:
+                out = [a + b for a in out for b in forms(n)][:4000]
+            return out
+        return [[]]                                       # option keys
+    bad: List[str] = []
+    for root in registry._help:
+        # A macro's body is command text, `!watch add` takes two formulas,
+        # `!assert` has a reader of its own, `!zone color` takes a colour.
+        if root in ("macro", "watch", "assert", "simulate"):
+            continue
+        gram = _grammar(root)
+        for form in forms(gram) if gram else ():
+            if not form or form[-1][0] != "slot" \
+                    or form[-1][1] not in _FORMULA_SLOTS - {"effect"} \
+                    or [w for _k, w in form[:2]] in (
+                        ["macro", "set"], ["watch", "add"],
+                        ["color", "name"]):
+                continue
+            head = "".join(("zz" if k == "slot" and w[:2] != "--" else w)
+                           + " " for k, w in form[:-1])
+            got = _formula_tail(root, head + "a + 'b c'")
+            if got is None or got[1] != "a + 'b c'":
+                bad.append(f"!{root} {head}<{form[-1][1]}>")
+    return by_name(set(bad))
+
+
+_HEAD_DRIFT = _formula_head_drift()
+if _HEAD_DRIFT:
+    raise RuntimeError(
+        "vtt_commands._FORMULA_HEADS misses the formula of "
+        + ", ".join(f"`{f}`" for f in _HEAD_DRIFT)
+        + ": add what stands before it.")
+
+
 def _innermost_call(code: str) -> Optional[str]:
     """The function whose parentheses `code` (strings blanked) ends
     inside, or None."""
@@ -1242,7 +1294,7 @@ def _call_keywords(fname: str) -> List[str]:
     names |= set((formula.DOC_KEYWORDS or {}).get(fname, {}))
     # The code's own spelling of a documented name (`eid_t`) stays out.
     names -= set((formula.DOC_KEYWORDS or {}).get(fname, {}).values())
-    return sorted(n for n in names if not n.startswith("_")
+    return by_name(n for n in names if not n.startswith("_")
                   and n not in ("cover_default", "body", "body_rect"))
 
 
@@ -1297,7 +1349,7 @@ def _formula_candidates(ftext: str, mgr, ctx, hooks: Set[str],
     call = _innermost_call(code[:len(code) - len(frag)])
     if call and re.search(r"[(,]\s*$", code[:len(code) - len(frag)]):
         names |= {f"{k}=" for k in _call_keywords(call)}
-    return len(frag), sorted(n for n in names if n.startswith(frag))
+    return len(frag), by_name(n for n in names if n.startswith(frag))
 
 
 def _formula_complete(text: str, body: str, mgr, ctx
@@ -1313,12 +1365,31 @@ def _formula_complete(text: str, body: str, mgr, ctx
                                            True)
             return len(text) - n, cands
         slot = _formula_slot(body[:q - 1], mgr, ctx)
-        if slot is None:
-            return None
-        mode, hooks, params = slot
-        n, cands = _formula_candidates(inside, mgr, ctx, hooks, params,
-                                       False)
-        return len(text) - n, cands
+        if slot is not None:
+            mode, hooks, params = slot
+            n, cands = _formula_candidates(inside, mgr, ctx, hooks, params,
+                                           False)
+            return len(text) - n, cands
+    # A formula typed without quotes around it.
+    root, _sp, tail = body.partition(" ")
+    typed = None if body[-1:].isspace() else _formula_tail(root.lower(), tail)
+    if typed is not None and not typed[2]:
+        slot = _formula_slot(f"{root} {typed[0]}", mgr, ctx)
+        d = _dollar_open(typed[1])
+        if slot is not None and d is None:
+            n, cands = _formula_candidates(typed[1], mgr, ctx, slot[1],
+                                           slot[2], False)
+            words = _split_words(body) or [""]
+            if n and re.fullmatch(r"\w+", words[-1]):
+                # An option of the command may follow the formula.
+                cands = by_name(set(cands) | {
+                    c for c in _command_candidates(words[:-1], words[-1],
+                                                   mgr, ctx)
+                    if c.endswith("=") and c.startswith(words[-1])})
+            if n or cands:
+                return len(text) - n, cands
+    if q is not None:
+        return None
     words = _split_words(body)
     if not words or body[-1:].isspace():
         return None

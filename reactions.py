@@ -40,7 +40,7 @@ import dataclasses
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from logic import (DataProxy, refuse, Refusal, Lines, soft_breaks, COMMAND_USER, APPROVED_BY, VTTError, UnitFlags, jcopy, _own_value,
+from logic import (DataProxy, name_key, refuse, Refusal, Lines, soft_breaks, COMMAND_USER, APPROVED_BY, VTTError, UnitFlags, jcopy, _own_value,
                    tag_filter_matches, ACTION_IMMUNE_FIELDS,
                    ACTION_FORBID_FIELDS, FORMULA_TEXT_HIDDEN,
                    JOURNAL_AS_STATE, same_value)
@@ -317,7 +317,8 @@ def _candidates(m: Any) -> List[str]:
                 out.append(e.id)
     alive = [eid for eid in out if m.entities[eid].is_alive]
     order = {eid: i for i, eid in enumerate(m.turn_order)}
-    return sorted(alive, key=lambda eid: (order.get(eid, len(order)), eid))
+    return sorted(alive, key=lambda eid: (order.get(eid, len(order)),
+                                          name_key(eid)))
 
 
 def unit_reactions(m: Any, e: Any) -> List[Tuple[Any, Optional[str]]]:

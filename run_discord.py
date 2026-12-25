@@ -498,7 +498,7 @@ class Table:
                     await self._answer(line.split(" ", 1)[1].strip())
                 elif re.match(r"!as\b", line):
                     await self._play_as(line.split()[1:])
-                elif line.startswith("!"):
+                elif line.startswith(("!", "?message ")):
                     await self._type(line)
                     await self._maybe_click()
                     if self.rnd.random() < MORE_BOARDS:
@@ -526,7 +526,9 @@ class Table:
                            "!system set default map_render_mode image")
 
     async def _type(self, line: str) -> None:
-        text = run_scenarios.chat_text(line)
+        text = (run_scenarios.message_text(line)
+                if line.startswith("?message ")
+                else run_scenarios.chat_text(line))
         names = "|".join(map(re.escape, self.player_ids))
         text = re.sub(rf"(\buser=|^!host \w+ )({names})\b",
                       lambda m: f"{m.group(1)}<@{self.player_ids[m.group(2)]}>",

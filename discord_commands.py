@@ -39,48 +39,6 @@ BATCH_MAX_LINES = 200
 # state boards pack their text with them, and the harness reads those.
 from vtt_commands import MESSAGE_LIMIT, split_message
 
-def _is_comment_or_blank(line: str) -> bool:
-    s = (line or "").strip()
-    return not s or s.startswith("#")
-
-def _command_lines(content: str, prefix: str) -> List[str]:
-    """The commands of a message, one per line (blank and `#` lines
-    dropped), except that the lines after a `template import` line that
-    don't start with the prefix continue it (its JSON spans lines), and so
-    do those after a line with a quote or a ``` block still open (a
-    multi-line body), as in the GUI."""
-    out: List[str] = []
-    every = content.splitlines()
-    for at, ln in enumerate(every):
-        if out and vtt_commands.in_fence(_strip_prefix(out[-1], prefix),
-                                         every[at:]):
-            out[-1] += "\n" + ln.rstrip()      # a ``` block, as typed
-            continue
-        if (out and vtt_commands.shape_command(
-                _strip_prefix(out[-1].split("\n", 1)[0], prefix))
-                and not (prefix and ln.strip().startswith(prefix))):
-            # A shape mask's rows: indentation kept (a space is a void
-            # cell), blank rows too.
-            out[-1] += "\n" + ln.rstrip()
-            continue
-        if _is_comment_or_blank(ln):
-            continue
-        s = ln.strip()
-        if (out and not (prefix and s.startswith(prefix))
-                and re.match(r"(template|prefab)\s+import\s",
-                             _strip_prefix(out[-1].split("\n", 1)[0], prefix),
-                             re.IGNORECASE)):
-            out[-1] += "\n" + s
-        elif (out and not (prefix and s.startswith(prefix))
-                and vtt_commands.quote_unclosed(out[-1])):
-            # A quoted body typed over several lines: one command, its line
-            # breaks the `\n` a body reads (indentation kept).
-            out[-1] += "\\n" + ln.rstrip()
-        else:
-            out.append(ln)
-    return out
-
-
 def _strip_prefix(line: str, prefix: str) -> str:
     s = line.lstrip()
     if prefix and s.startswith(prefix):
@@ -2189,8 +2147,9 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
             return await _notice(ctx, None, DM_REFUSAL)
         content = ctx.message.content or ""
         # --- BATCH MODE: multiple non-empty lines pasted in one message ---
-        # (a `!template import`'s JSON lines stay with it: _command_lines)
-        lines = _command_lines(content, getattr(ctx, "prefix", "") or "")
+        # (a `!template import`'s JSON lines stay with it: message_commands)
+        lines = vtt_commands.message_commands(
+            content, getattr(ctx, "prefix", "") or "")
         if len(lines) == 1:
             content = lines[0]
         s = content.lstrip()

@@ -66979,8 +66979,7 @@ SCENARIO 1669 — Refusals that name the command meant
 ?? To define `wall`: `!tile def new wall`
 !tile def new wall
 !tile def glyph wall #
-?? `!tile def data <name> glyph <value>`
-!tile def data wall glyph "#"
+?? glyph `#`
 !zone def door
 ?? To define `door`: `!zone def new door`
 !zone new z

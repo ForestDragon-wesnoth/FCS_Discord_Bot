@@ -405,6 +405,7 @@ from logic import segment_pieces as _segment_pieces
 from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
 from logic import near_whole, whole_number, DataProxy, near_names
+from logic import by_name as _by_name, name_key
 from logic import HOOK_SPENT, run_in_hook_chain
 from logic import (FORMULAS_KEY, FormulaFunction, check_formula_args,
                    stored_formula)
@@ -9312,7 +9313,7 @@ class FormulaEngine:
                 d = _ent_dist(ref_e, oe, mode)
                 if d <= n:
                     scored.append((d, oid))
-            scored.sort(key=lambda t: (t[0], t[1]))
+            scored.sort(key=lambda t: (t[0], name_key(t[1])))
             return [oid for _, oid in scored]
 
         def _nearest_entity(eid_token: Any, relation: Any = "",
@@ -9339,7 +9340,8 @@ class FormulaEngine:
                     continue
                 d = _ent_dist(ref_e, oe, mode)
                 # Tie-break by id so the result is deterministic.
-                if best_d is None or d < best_d or (d == best_d and oid < best_id):
+                if best_d is None or d < best_d or (
+                        d == best_d and name_key(oid) < name_key(best_id)):
                     best_d = d
                     best_id = oid
             return best_id
@@ -9378,7 +9380,7 @@ class FormulaEngine:
                     best_id, best_v = oid, num
                 elif (num < best_v) if which == "lowest" else (num > best_v):
                     best_id, best_v = oid, num
-                elif num == best_v and oid < best_id:
+                elif num == best_v and name_key(oid) < name_key(best_id):
                     best_id = oid     # deterministic tie-break, like nearest_entity
             return best_id
 
@@ -9455,7 +9457,8 @@ class FormulaEngine:
                     d = _ent_dist(cur_e, oe, mode or "square_radius")
                     if cap is not None and d > cap:
                         continue
-                    if best_d is None or d < best_d or (d == best_d and oid < best_id):
+                    if best_d is None or d < best_d or (
+                        d == best_d and name_key(oid) < name_key(best_id)):
                         best_d = d
                         best_id = oid
                 if not best_id:
@@ -10366,7 +10369,7 @@ class FormulaEngine:
             e = match.entities.get(eid)
             if e is None:
                 raise FormulaError(f"unknown entity id '{eid}'.")
-            return sorted(s for s in e.status
+            return _by_name(s for s in e.status
                           if tag_filter_matches(match.status_def_tags(s), f))
 
         def _status_resist_of(eid_t: Any, name: Any) -> int:
@@ -12486,7 +12489,7 @@ class FormulaEngine:
         def _template_names() -> List[str]:
             """template_names(): the server's saved template names, sorted.
             Loopable."""
-            return sorted(_readable_templates())
+            return _by_name(_readable_templates())
 
         def _give_template(eid_t: Any, path: Any, name: Any,
                            args: Any = None, add: Any = False) -> bool:
@@ -13294,7 +13297,7 @@ class FormulaEngine:
             keeps the zones carrying that tag, definition= those of that
             zone definition, owner= those the unit owns (#358)."""
             xi, yi = _zone_xy(x, y, "zones_at")
-            return _zone_filter(sorted(_cur_map().zones_at(xi, yi)), tag,
+            return _zone_filter(_by_name(_cur_map().zones_at(xi, yi)), tag,
                                 definition, "zones_at", owner)
 
         def _cell_in_zone(x: Any, y: Any, name: Any) -> bool:
@@ -13317,7 +13320,7 @@ class FormulaEngine:
             """entity_zones(eid, tag=None, definition=None, owner=None):
             zone names the entity currently stands in (sorted; loopable);
             tag= / definition= / owner= filter as in zones_at."""
-            return _zone_filter(sorted(match.entity_zones(_eid(eid_t))), tag,
+            return _zone_filter(_by_name(match.entity_zones(_eid(eid_t))), tag,
                                 definition, "entity_zones", owner)
 
         def _entities_in_zone(name: Any) -> list:
@@ -13339,7 +13342,7 @@ class FormulaEngine:
             map= names; tag= / definition= / owner= filter as in
             zones_at."""
             names = (match.zone_names() if map is None
-                     else sorted(_map_arg(map, "zone_names").zones))
+                     else _by_name(_map_arg(map, "zone_names").zones))
             return _zone_filter(names, tag, definition, "zone_names", owner)
 
         def _zone_tags(name: Any) -> list:
@@ -13361,7 +13364,7 @@ class FormulaEngine:
             on the map `map=` names; owner= keeps the zones the unit owns."""
             tag = _tag_filter_arg(tag, "zones_with_tag")
             names = (match.zone_names() if map is None
-                     else sorted(_map_arg(map, "zones_with_tag").zones))
+                     else _by_name(_map_arg(map, "zones_with_tag").zones))
             return match.zones_matching(
                 names, tag, None,
                 _eid(owner) if owner is not None else None)
@@ -15475,7 +15478,7 @@ class FormulaEngine:
                         continue
                     out.append((root, name, pool, _pool_priority(pool), amt))
             # Highest priority absorbs first; ties by name (deterministic).
-            out.sort(key=lambda t: (-t[3], t[1]))
+            out.sort(key=lambda t: (-t[3], name_key(t[1])))
             return out
 
         def _clean_num(x: float):
@@ -15698,7 +15701,7 @@ class FormulaEngine:
                 if thr is None and f <= 1e-9:
                     continue
                 scored.append((key(e), eid, f))
-            scored.sort(key=lambda t: (t[0], t[1]))
+            scored.sort(key=lambda t: (t[0], name_key(t[1])))
             if unit is None:
                 return [eid for _k, eid, _f in scored]
             return [[eid, _cover_value(f, unit)] for _k, eid, f in scored]
@@ -15770,7 +15773,7 @@ class FormulaEngine:
                 scored = [(d, eid) for d, eid in scored
                           if any(c in reach for c in match.entity_cells(
                               match.entities[eid]))]
-            scored.sort(key=lambda t: (t[0], t[1]))
+            scored.sort(key=lambda t: (t[0], name_key(t[1])))
             return [eid for _, eid in scored]
         ns["entities_in_area"] = _entities_in_area
 
@@ -15813,7 +15816,7 @@ class FormulaEngine:
                     raise FormulaError(
                         f"entities_in_cells(...): this match has no map "
                         f"named `{mname}`.")
-                for eid in sorted(match._spatial.at(match, mname, k[0],
+                for eid in _by_name(match._spatial.at(match, mname, k[0],
                                                     k[1])):
                     e = match.entities.get(eid)
                     if eid in seen or e is None or not _on_board(e):
@@ -15845,7 +15848,7 @@ class FormulaEngine:
                         for fx, fy in match.corpse_cells(cx, cy, corpse, mp))
                 if d <= n:
                     scored.append((d, cid))
-            scored.sort(key=lambda t: (t[0], t[1]))
+            scored.sort(key=lambda t: (t[0], name_key(t[1])))
             return [cid for _, cid in scored]
         ns["corpses_within"] = _corpses_within
 
@@ -15947,7 +15950,7 @@ class FormulaEngine:
             seen: set = set()
             for cell in _search_cells("entities_in_line_ignorelos", cx1, cy1,
                                       cx2, cy2, width, lmp):
-                for eid in sorted(here.get(cell, ())):
+                for eid in _by_name(here.get(cell, ())):
                     if eid not in seen:
                         seen.add(eid)
                         out.append(eid)
@@ -15996,7 +15999,7 @@ class FormulaEngine:
                 if not match.has_los(vid, cx1, cy1, cell[0], cell[1], lmp,
                                      test):
                     continue
-                for eid in sorted(ids):
+                for eid in _by_name(ids):
                     if eid not in seen:
                         seen.add(eid)
                         out.append(eid)
@@ -16103,7 +16106,7 @@ class FormulaEngine:
                      for fx, fy in match.entity_cells(match.entities[eid])), eid)
                 for (_ex, _ey, eid) in _alive_at(cells)
             ]
-            scored.sort(key=lambda t: (t[0], t[1]))
+            scored.sort(key=lambda t: (t[0], name_key(t[1])))
             return [eid for _, eid in scored]
 
         def _entities_in_rect(x1: Any, y1: Any, x2: Any, y2: Any,
@@ -16178,7 +16181,7 @@ class FormulaEngine:
                     if width is None:
                         break
                     continue
-                for eid in sorted(here.get(cell, ())):
+                for eid in _by_name(here.get(cell, ())):
                     if eid not in seen:
                         seen.add(eid)
                         out.append(eid)
@@ -16503,7 +16506,7 @@ class FormulaEngine:
                 if e.is_alive and not e.is_part and e.team == team:
                     out.append(e.id)
             seen = set(out)
-            for eid, e in sorted(match.entities.items()):
+            for eid, e in _by_name(match.entities.items()):
                 if eid not in seen and e.is_alive and not e.is_part \
                         and e.team == team:
                     out.append(eid)
@@ -16650,7 +16653,7 @@ class FormulaEngine:
             out: list = []
             units = list(match.entities_in_turn_order())
             ids = {e.id for e in units}
-            units += [e for _i, e in sorted(match.entities.items())
+            units += [e for _i, e in _by_name(match.entities.items())
                       if _i not in ids]
             for e in units:
                 if not e.is_alive:
@@ -16672,13 +16675,13 @@ class FormulaEngine:
                 if t not in (None, ""):
                     rest.add(str(t))
             rest.update(str(t) for t in match.team_data if t)
-            out.extend(sorted(rest - set(out)))
+            out.extend(_by_name(rest - set(out)))
             return out
 
         def _group_names() -> list:
             """group_names(): the names of the match's unit groups (`!ent
             group`), sorted. Loopable."""
-            return sorted(match.groups)
+            return _by_name(match.groups)
 
         ns["fits_at"] = _fits_at
         ns["free_cells_near"] = _free_cells_near
@@ -16870,7 +16873,7 @@ class FormulaEngine:
             for oid, oe, _ref in _candidates(eid, relation):
                 if match.unit_sees_unit(viewer, oe, budget):
                     scored.append((match.entity_gap_distance(viewer, oe), oid))
-            scored.sort()
+            scored.sort(key=lambda t: (t[0], name_key(t[1])))
             return [oid for _, oid in scored]
 
         def _area_cells(fname: str, args: tuple) -> set:
