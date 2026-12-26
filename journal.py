@@ -152,6 +152,34 @@ class Journal:
         self.segments[-1]["entries"].append(entry)
         return entry
 
+    def mark(self) -> Tuple[int, int, int]:
+        """Where the journal stands: its newest segment, the entries that
+        holds and the next number (rewind)."""
+        if not self.segments:
+            return 0, 0, self.next_n
+        seg = self.segments[-1]
+        return seg["no"], len(seg["entries"]), self.next_n
+
+    def rewind(self, mark: Tuple[int, int, int]) -> bool:
+        """Drop the commands and states recorded since `mark`: the match was
+        put back to where it stood then. What the server keeps (a template
+        written, a system edited) stays recorded. False when a new segment
+        began meanwhile, whose start is a state that is gone."""
+        no, count, next_n = mark
+        if self.next_n == next_n:
+            return True
+        if not self.segments or self.segments[-1]["no"] != no:
+            return False
+        entries = self.segments[-1]["entries"]
+        kept = [e for e in entries[count:]
+                if e.get("kind") not in ("cmd", "state")]
+        self.next_n = next_n
+        del entries[count:]
+        self._last = None
+        for e in kept:
+            self.add(e)
+        return True
+
     def last_state_hash(self) -> Optional[str]:
         """The state hash the journal last recorded: its newest entry that
         carries one, else its newest segment's starting state."""

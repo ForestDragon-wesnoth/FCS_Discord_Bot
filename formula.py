@@ -598,8 +598,8 @@ _DISALLOWED_RE = re.compile(r"Disallowed syntax: (\w+)")
 _LIST_BUILD_HINT = ("Build it with `map_with(items, lambda x: ...)`, "
                     "`filter_with(items, lambda x: ...)` or a `for` loop.")
 _DISALLOWED_HINTS = {
-    "Is": "Compare with `==`: `x == None`.",
-    "IsNot": "Compare with `!=`: `x != None`.",
+    "Is": "Compare with `==`: `x == 3`.",
+    "IsNot": "Compare with `!=`: `x != 3`.",
     "While": "Loop with `for i in range(n):`; `break` ends it.",
     "ListComp": _LIST_BUILD_HINT, "SetComp": _LIST_BUILD_HINT,
     "DictComp": _LIST_BUILD_HINT, "GeneratorExp": _LIST_BUILD_HINT,
@@ -957,6 +957,12 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
                 r"^\s*if\b[^\n]*:[^\n]*\S[^\n]*\b(?:else|elif)\b", code, re.M):
             out.append("`else` starts a line of its own (`if a:\\n    "
                        "...\\nelse:\\n    ...`), or write `b if a else c`.")
+        elif re.search(r";\s*(?:for|if)\b[^\n]*:", code):
+            out.append("A `for` or an `if` starts a line of its own: a line "
+                       "break (`\\n`) in place of the `;` before it.")
+        elif re.search(r"^\s*for\b[^\n:]*$", code, re.M):
+            out.append("A `for` ends with `:`, what it does goes on the "
+                       "next line: `for i in range(3):\\n  say(i)`.")
         signs = [(c, w) for c, w in _TYPED_SIGNS.items() if c in code]
         if signs and "invalid character" in msg:
             out.append("Write " + ", ".join(
@@ -1031,6 +1037,9 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
         if meth in _ALLOWED_FUNCS or meth in _MATCH_FUNC_NAMES:
             out.append(f"`{meth}` is a function: `{meth}(x, ...)` for "
                        f"`x.{meth}(...)`.")
+            return out
+        if meth in _FUNC_REFS:      # random.choice(xs)
+            out.append(function_ref_text(meth))
             return out
     if msg.startswith("Attribute access is only allowed"):
         if re.search(r"\.length\b", code):
@@ -1148,9 +1157,30 @@ def _hinted(err: "FormulaError", src: str, mode: str = "exec",
     read = getattr(err, "_read_of", None)
     if read is not None and not hints:
         hints = _missing_var_hint(read[0], read[1], msg, match)
+    if not hints:
+        hints = _dead_unit_hint(msg, match)
     if hints:
         err.args = (msg + " 💡 " + " ".join(hints),) + tuple(err.args[1:])
     return err
+
+
+_MISSING_UNIT_RE = re.compile(
+    r"(?:Entity|unknown entity id) '([^']+)'(?: not found)?")
+
+
+def _dead_unit_hint(msg: str, match: Any) -> List[str]:
+    """The fix for a formula that goes on with a unit it (or what it set
+    off) killed: a killing blow followed by `entity[target].stress += 10`
+    failed, and the whole action was taken back with the kill."""
+    mo = _MISSING_UNIT_RE.search(msg)
+    if mo is None or match is None or mo.group(1) in match.entities:
+        return []
+    eid = mo.group(1)
+    if match.find_corpse(eid) is None and eid not in match._gone_units:
+        return []
+    return [f"`{eid}` is dead or gone by then: a formula that may kill a "
+            f"unit tests it (`if is_alive(target):`) before it reads or "
+            f"changes it again."]
 
 
 def _noted(err: "FormulaError", note: str) -> "FormulaError":
@@ -1179,7 +1209,7 @@ _NO_UNIT_RE = re.compile(r"Entity '' not found|unknown entity id ''"
                          r"|index must be an entity id string, got NoneType")
 
 
-_BAD_ARG_RE = re.compile(r"(\w+)\(\.\.\.\): (?:\w+ |expected ).*"
+_BAD_ARG_RE = re.compile(r"(\w+)\(\.\.\.\): (?:\w+=? |expected ).*"
                          r"(?:must |takes |expected )", re.S)
 
 
@@ -3240,6 +3270,8 @@ def _runtime_msg(e: BaseException) -> str:
 
 # A function between cells called with units: the one that takes them.
 _UNITS_FORM = {
+    "direction_to": " It takes two cells; from a unit's to another's: "
+                    "`direction_to(entity_center(a), entity_center(b))`.",
     "distance": " It measures two cells; between units (or a unit and a "
                 "cell) it is `entity_distance(a, b)`.",
     "can_see": " Whether a unit sees another: `b in visible_entities(a)`.",
@@ -7244,6 +7276,21 @@ class _SugarTransformer(ast.NodeTransformer):
         return ast.copy_location(
             ast.Assign(targets=[store], value=ast.copy_location(value, node)),
             node)
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:
+        """`x is None`, `x is not True`: the comparison with `==` / `!=`
+        (`is` between two values stays refused: a var read is a copy)."""
+        self.generic_visit(node)
+        if any(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops):
+            sides = [node.left] + list(node.comparators)
+            node.ops = [
+                (ast.Eq() if isinstance(op, ast.Is) else ast.NotEq())
+                if isinstance(op, (ast.Is, ast.IsNot)) and any(
+                    isinstance(x, ast.Constant)
+                    and (x.value is None or isinstance(x.value, bool))
+                    for x in sides[i:i + 2]) else op
+                for i, op in enumerate(node.ops)]
+        return node
 
     def visit_Return(self, node: ast.Return) -> ast.AST:
         # #324: `return value` ends the program with that value

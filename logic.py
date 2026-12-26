@@ -678,16 +678,21 @@ def status_suppressed(inst: Any) -> bool:
     return isinstance(inst, dict) and inst.get(STATUS_SUPPRESSED_KEY) is True
 
 
+# The words that mean every action where a filter of action tags stands
+# (`reacts_to`, must_target_source, cannot_target_source).
+EVERY_ACTION_WORDS = ("true", "all", "any", "*")
+
+
 def action_source_covers(raw: Any, action_tags: List[str]) -> bool:
     """Whether a #497 field's value covers an action with `action_tags`:
-    true (or the words true / all) covers every action, a tag filter the
+    true (or a word of EVERY_ACTION_WORDS) covers every action, a tag filter the
     actions whose tags match it; anything else, or a filter that doesn't
     parse, none."""
     if raw is True:
         return True
     if raw is None or raw is False or raw == "" or raw == []:
         return False
-    if isinstance(raw, str) and raw.strip().lower() in ("true", "all"):
+    if isinstance(raw, str) and raw.strip().lower() in EVERY_ACTION_WORDS:
         return True
     try:
         return bool(tag_filter_matches(list(action_tags), raw))

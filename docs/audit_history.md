@@ -3749,3 +3749,46 @@ hand; `run_commands.py` 200 boards.
     outlived the command's undo, so `!turn set b`, `!undo command 1`, `!undo
     turn 1` went forward to b's turn (1744). A command that crashed after
     passing a turn left the same behind.
+
+## Pass 74 (what the next command does, pairs, games played by hand; scenarios 1749-1758)
+
+- Ran: mypy and ruff over every module; after each command of the suite, and of run_commands' random boards, a forked child that either runs
+  a command changing nothing (everything else must stay) or undoes the
+  command (the state before; later undos never go forward); four games ported
+  from memory (a Wesnoth-like skirmish, a Blood Bowl-like match, a dungeon
+  crawl, artillery against destructible walls), a session with players in a fogged channel and a
+  host in another, reactions under team turns with undos, prefabs turned and
+  stamped twice, reruns; about 120 formulas as a newcomer types them, their
+  answers read; run_commands, run_disk and run_discord on new seeds; the
+  journal in step after every command of the suite; the replay differential;
+  the regression in its modes.
+- Static analysis found only variable names used twice. The no-op check found
+  nothing (3,378 commands on random boards and a quarter of the suite's).
+- Found and fixed:
+  - **`!tile def data wood defense=60 cost=2`** (1750) stored the text
+    `cost=2` under a key called `defense=60`; so did every command taking a
+    path and a value (`!tile set`, `!zone set`, `!team set`, `!match var set`,
+    ...). Pairs write each value, all or nothing.
+  - **A failed strict batch left the command it had approved in the match's
+    journal** (1758): a replay ran it, and again when it was approved for
+    real. Found by run_disk as a journal out of step.
+  - **An approved bare `!undo`** (1754) asked its question to nobody and used
+    the request up; an approved `!undo command 1` took back whatever ran
+    since it was asked.
+  - **`!match bind`** (1749) was an undo step though an undo keeps bindings,
+    so `!undo` claimed to have undone something; `!list` handing out a due
+    secret reminder was one too.
+  - **A macro or a batch typed over the lines of a message** (1751) lost its
+    body.
+  - **`reacts_to: any`** (1757) was read as a tag called `any`: the reaction
+    was never offered.
+  - An action on cooldown looked usable in `!action list` (1752).
+  - A formula that reads its target after killing it said only "not found"
+    (1753); `x is None` was refused; `random.choice(...)` and `for` / `if`
+    written on one line got no hint.
+  - Refused as typed, accepted now: `!ent clone orc`, `!ent pull gob hero`,
+    `!ent revert orc` (1756), `!status apply orc burn level 2 duration 3`
+    (1757).
+  - `!whoami` told a player nothing of the commands a host had opened or
+    closed to them (1755).
+

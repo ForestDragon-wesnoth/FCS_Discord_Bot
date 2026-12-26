@@ -669,7 +669,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-73 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-74 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -1123,6 +1123,8 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
   evaluation only, collected like a local (`_collect_action_locals`, for
   expressions too in `_prepare`), so it can't take a function's or a
   binding's name and a `$()` stays read-only.
+- `x is None`, `x is not None`, `is True` / `is False` read as `==` / `!=`
+  (1753); any other `is` is refused with the `==` to write.
 - Type tests `is_number` (True isn't one), `is_text`, `is_list`,
   `is_dict` (#353, pure).
 - **Line numbers** (#354): a runtime error of a multi-line program or
@@ -1788,6 +1790,12 @@ descriptions (pass numbers point at `docs/audit_history.md`):
   reach for; each found refusals no scenario showed.
 - **Two maps, every function** (73): on a match with several maps, a
   function that asks for `map=` must take it.
+- **A look into the next command** (74): after each command a forked child
+  runs a command that changes nothing (all but that must stay as it was), or
+  `!undo command 1` (the state before, and later undos never go forward);
+  over the suite and over `run_commands.py`'s random boards.
+- **Journal in step, whole suite** (61, 74): it is what found the approved
+  command a failed strict batch left recorded.
 - **What no scenario runs** (63; 73 with Python 3.12's `sys.monitoring`,
   which costs little): the code blocks the suite never enters
   (`sys.settrace` per line, grouped by function), read and then driven with
@@ -3708,6 +3716,8 @@ hardcodes**.
   ordinary tag a status can forbid. The two formula rules lint as
   expressions with their names (`vtt_commands._ATTR_EXPRESSION_RULES`,
   `formula.RULE_ATTR_ROOTS`).
+  `!action list` shows the turns left (` ⏳ 2 more turns`), `!action info` a
+  `Cooldown:` line (`_action_cooldown_note`, 1752).
 - **Facing the target** (#516, user call: on by default, a list in
   order; 1356): `action_faces_target` (default on) or an action's
   `faces_target` (wins). `run_action` turns the actor at the start of
@@ -4059,6 +4069,10 @@ hardcodes**.
   that read as one formula with it; lines that are code with a mistake
   (`_LIKE_CODE`) belong to it, so the refusal names the mistake; a remark
   (`gg, nice`, `_holds_remark`) stays out). Any other line stands alone.
+  The lines under a bare `!macro set <name>`, a bare `!batch` and a batch or
+  sweep ending in `;` are its lines (`_script_goes_on`); under a macro whose
+  body began on the first line only those that read as macro lines
+  (`_macro_line`, 1751).
 - **`!find` words as typed** (72, 1711): `_find_tokens` turns the words of
   `!find`, `!foreach`, `!selector def`, `!turn roll` and `find:"..."` into
   one word per predicate before they are parsed: `hp > 5` joined, a comma or
@@ -4305,7 +4319,15 @@ hardcodes**.
   / `!tile hook <x> <y> <when> <formula>` set a hook without `add` (the
   bare name / cell lists them); `!mount <rider> <vehicle>` takes a
   vehicle's only seat; `!prefab save <name>` without a rectangle saves the
-  whole map.
+  whole map. **`path=value` pairs** (74, 1750): where a usage form ends in
+  `<path|key|field> <value>`, pairs write each value, all or nothing
+  (`_pair_writes` reads them off the usage string, `_run_pairs` runs them
+  under one reply; `$()` per value; what a server-wide write stored before a
+  refusal stays and is said); a new command with such a form takes them by
+  itself. `!ent clone <id>` mints the copy's id, `!ent pull <id> <unit>`
+  pulls toward the nearest cell of that unit's body, `!ent revert <id>` takes
+  the one form stored (`_form_stashes`; 1756), `!status apply <unit> <status>
+  level 2 duration 3` reads the keys as words (`_canonical_sub`, 1757).
 - **Forms typed another way** (73): `_typed_form` rewrites a line's text
   before anything splits it: `!func def dbl(x) x * 2` (`_plain_signature`),
   a `where:` formula without quotes (`_quoted_where`: the longest text that
@@ -6008,7 +6030,13 @@ and carried maps' handling; L71). Message and log conditionals nest
   names the approver as `approved_by` on the event-log entries, the
   journal entry and a deferred exchange, and in the undo step's `by`,
   `attribution_text`: "ana (approved by cli)"; a replay sets it from the
-  entry, 1250). A request records the `turns_elapsed` it was
+  entry, 1250). A bare `!undo` is queued as `!undo command 1`, naming the
+  command it takes back (`req["note"]`; the question it asks went to nobody
+  once approved), and an undo that counts back from now is refused when the
+  newest command / turn / round is another than when it was asked
+  (`_undo_scope`, `_undo_stamp`, `req["counts_from"]`; 1754). `!whoami` lists
+  what the access overrides open to the caller and close (`_opened_lines`,
+  1755). A request records the `turns_elapsed` it was
   asked on, and a `!turn next` approved on a later turn is refused (it
   would end that turn; L57, 1245). A request whose command an open reaction
   window holds stays queued (`approval_waits`: `!approve`, `!approve
@@ -6742,7 +6770,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   jumped forward (1744). A crash's rollback rewinds the history too. An
   action that was refused leaves its line in the event log and is no step
   (`_changed_for_undo`), nor does it spend a `once` access override
-  (1684).
+  (1684). Nor is a step: a channel binding while an undo keeps bindings, or a
+  read that only handed out held reminders and private lines (1749).
   Storage (#197): a manual save and a chain's first autosave hold the
   full state; every other autosave a diff against the autosave before it
   by sequence (`state_diff`: top-level fields whole, units by id, maps by
@@ -6889,7 +6918,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   command is recorded as the command that ran, not the wrapper, via
   `_JOURNALED_IN`; interactive choice answers become `answer=` tokens; the
   author's admin / owner flags as `auth`, and a replay runs the entry with
-  the lower of those and the replayer's; the prefab library reads it
+  the lower of those and the replayer's; a failed strict batch takes the
+  entries its undone lines wrote out again (`Journal.mark` / `rewind`, what
+  the server keeps stays recorded, 1758); the prefab library reads it
   made as `prefabs`: `logic.prefab_read` / `prefab_read_names` record
   into `PREFAB_READS`, which `_run` keeps set through the watcher poll,
   each prefab and the name list stored once per segment and then by
@@ -7886,7 +7917,9 @@ lists what isn't built; 1093-1122).
   reaction's container, through `mount_routing`, as the halves do;
   `eval_expression(attr_bindings=)`, Y7). `reacts_on: any` without a
   condition and an unparseable `reacts_to` are never offered (named in
-  `!action info`); `reacts_to: true` or `all` means every action (1730). A reaction without a body can't be used by `!action`
+  `!action info`); `reacts_to: true`, `all`, `any` or `*`
+  (`EVERY_ACTION_WORDS`, which must_target_source / cannot_target_source take
+  too) means every action (1730, 1757). A reaction without a body can't be used by `!action`
   or use_action; it is refused before an exchange takes a number
   (`reactions._body_less`), so the refusal changes nothing (L54).
   `UnitFlags.REACTIONS` indexes the units whose vars hold one; a rider is

@@ -65035,8 +65035,8 @@ SCENARIO 1624 — Formulas that can't run are named where they are stored
 !ent add a Ann 9 1 1 5
 !ent add b Bob 9 3 3 4
 !ent set_var a sword.actions.hit.target entity
-!ent set_var a sword.actions.hit.body "if entity[target].hp is None: fail('gone')"
-?? `a`.sword.actions.hit.body: wouldn't compile: Disallowed syntax: Is 💡 Compare with `==`: `x == None`
+!ent set_var a sword.actions.hit.body "if entity[target].hp is 0: fail('gone')"
+?? `a`.sword.actions.hit.body: wouldn't compile: Disallowed syntax: Is 💡 Compare with `==`: `x == 3`
 !ent set_var a sword.actions.hit.body "if entity[target].hp == None: fail('gone')\nsay(self, 'hits', target)"
 ?! ⚠️
 !ent set_var a sword.actions.hit.condition "hp = 3"
@@ -65073,7 +65073,7 @@ SCENARIO 1624 — Formulas that can't run are named where they are stored
 ?? 💡 `upper` is a function: `upper(x, ...)` for `x.upper(...)`
 
 Expected:
-An action body with a mistake (`x is None`, a `while`) was stored without a
+An action body with a mistake (`x is 0`, a `while`) was stored without a
 word and failed at its first use; it is named when it is written, imported or
 given (data_warnings), with what to write in its place. A line break inside a
 text of a formula (`'one\ntwo'`, a body handed to schedule()) was refused as
@@ -69942,3 +69942,276 @@ off only new units get a default, and switching it on again fills nothing by
 itself. `!var rename ... system` renames the default for every match of the
 system and moves the vars of its own match only: the ogre of the other match
 keeps `mana` and isn't given a second var.
+
+SCENARIO 1749 — What is no undo step: binding a channel, a read that hands out a reminder
+----------------------------------------------------------------------------------------
+!match new t1749 T 8 8
+!match use t1749
+!ent add ogre Ogre 30 1 1 9 footprint_w=2 footprint_h=2
+!ent add gob Gob 10 5 5 5
+!turn next
+!ent hp ogre 20
+!remind secret 1 look behind the door
+!as channel party
+!match use t1749
+!match bind pov=red label=party
+!turn next
+?! look behind the door
+!as channel CLI
+!list
+?? look behind the door
+!match bind pov=red label=red
+!undo command 1 confirm
+?? Reverted past `!turn next`
+!undo command 2 confirm
+?? Reverted past `!ent hp ogre 20`
+!assert "entity[ogre].hp == 30"
+
+Expected: `!match bind` changes what the channel shows and an undo keeps
+bindings (undo_channel_bindings_mode keep), so it is no step: it was one, and
+undoing it claimed to have undone something while nothing changed. `!list`
+ending with a due secret reminder was a step too.
+
+SCENARIO 1750 — `path=value` pairs wherever a command writes a path and its value
+--------------------------------------------------------------------------------
+!match new t1750 T 10 8
+!match use t1750
+!tile def new wood
+!tile def data wood defense=60 cost=$(1+1) name="Dark wood"
+!tile place wood 3 3
+!assert "tile_get(3, 3, 'defense') == 60 and tile_get(3, 3, 'cost') == 2"
+!assert "tile_get(3, 3, 'name') == 'Dark wood' and not tile_has(3, 3, 'defense=60')"
+!tile set 4 4 loot.gold=5 loot.gems=2
+!assert "tile_get(4, 4, 'loot.gold') == 5 and tile_get(4, 4, 'loot.gems') == 2"
+!tile fill wood rect 5 2 6 3 depth=3
+!assert "tile_get(6, 3, 'depth') == 3 and tile_template_of(6, 3) == 'wood'"
+!team set red gold=5 wood=7
+!assert "team_get('red', 'gold') == 5 and team_get('red', 'wood') == 7"
+!ent add ogre Ogre 30 1 5 9 footprint_w=2 footprint_h=2
+!ent set_var ogre rage=3 stats.str=18
+!assert "entity[ogre].rage == 3 and entity[ogre].stats.str == 18"
+!ent set_var ogre mood=grim name=Bob
+?? ❌
+!assert "not var_has('ogre', 'mood')"
+!tile def data wood a=1 foo
+?? a path holds no `=`
+!undo command 1 confirm
+!assert "not var_has('ogre', 'rage') and not var_has('ogre', 'stats.str')"
+
+Expected: `!tile def data wood defense=60 cost=2` stored the value `cost=2`
+under a key called `defense=60`. Pairs write each value in one undo step, all
+or none: `name` is reserved, so the mood before it isn't kept either.
+
+SCENARIO 1751 — A macro and a batch typed over the lines of one message
+----------------------------------------------------------------------
+!match new t1751 T 10 8
+!match use t1751
+!ent add ogre Ogre 30 1 5 9 footprint_w=2 footprint_h=2
+?message !macro set maul⏎ent hp $1 -5⏎if entity[$1].hp < 20⏎status apply $1 dazed⏎end
+!macro show maul
+?? if entity[$1].hp < 20
+!macro run maul ogre
+!assert "entity[ogre].hp == 25 and not status_has('ogre', 'dazed')"
+?message !batch⏎ent hp ogre -6⏎ent tp ogre 7 5
+!assert "entity[ogre].hp == 19 and entity[ogre].x == 7"
+!undo command 1 confirm
+!assert "entity[ogre].hp == 25 and entity[ogre].x == 1"
+?message !macro set hurt ent hp $1 -1⏎nice one!
+!macro show hurt
+?! nice one
+
+Expected: the lines under a bare `!macro set <name>` or `!batch` are its
+lines; they were dropped as chat and the macro refused for having no body. A
+remark after a macro whose body stands on its first line stays chat.
+
+SCENARIO 1752 — Cooldowns in the action list and in an action's info
+-------------------------------------------------------------------
+!match new t1752 T 10 8
+!match use t1752
+!ent add ogre Ogre 30 1 5 9 footprint_w=2 footprint_h=2
+!ent add gob Gob 10 6 5 4
+!ent set_var ogre actions.stomp {"target":"entity","body":"deal_damage(target, 1)","cooldown":2}
+!action list ogre
+?! ⏳
+!turn next
+!action ogre stomp gob
+!action list ogre
+?? ⏳
+?? more turn
+!action info ogre stomp
+?? Cooldown:
+!turn next
+!turn next
+!turn next
+!turn next
+!turn next
+!turn next
+!action list ogre
+?! ⏳
+
+Expected: an action on cooldown says so in the list, with the turns left; it
+looked usable until it was tried.
+
+SCENARIO 1753 — Formula answers: a unit that died halfway, `is None`, Python's random
+------------------------------------------------------------------------------------
+!match new t1753 T 10 8
+!match use t1753
+!ent add ogre Ogre 30 1 5 9 footprint_w=2 footprint_h=2
+!ent add rat Rat 1 6 5 4
+!system set default death_result delete
+!ent set_var ogre actions.bite {"target":"entity","body":"deal_damage(target, 3)\nentity[target].poisoned = 1"}
+!action ogre bite rat
+?? is dead or gone by then
+?? if is_alive(target):
+!assert "exists('rat')"
+!eval "1 if var_get('ogre', 'armor', None) is None else 2"
+?? 1
+!eval "2 if entity[ogre].hp is not None else 3"
+?? 2
+!eval "entity[ogre].hp is 30"
+?? Compare with `==`
+!eval "random.choice(['a', 'b'])"
+?? pick(list)
+!eval "random.randint(1, 6)"
+?? random_int(lo, hi)
+
+Expected: the action is rolled back and names what went wrong. `x is None`
+and `x is not None` read as `==` and `!=`; any other `is` is refused.
+
+SCENARIO 1754 — A player's undo waits for the host as what it would undo
+-----------------------------------------------------------------------
+!match new t1754 T 10 8
+!match use t1754
+!ent add ogre Ogre 30 1 5 9 footprint_w=2 footprint_h=2
+!turn next
+!ent hp ogre 25
+!as player pat
+!undo
+?? `!undo command 1` (takes back `!ent hp ogre 25`) needs host approval
+!undo turn 1
+!as host
+!ent hp ogre 20
+!pending
+?? takes back `!ent hp ogre 25`
+!approve r1
+?? it counts back from the newest
+!assert "entity[ogre].hp == 20"
+!approve r2
+!assert "entity[ogre].hp == 30"
+!ent hp ogre 11
+!as player pat
+!undo
+!as host
+!approve r3
+!assert "entity[ogre].hp == 30"
+
+Expected: approving a player's bare `!undo` asked "undo the last command?" to
+nobody and used the request up. It is queued as `!undo command 1`, naming the
+command. An undo asked before another command ran would have taken back the
+host's newer one, so it is refused; one to the start of the turn still means
+the same turn.
+
+SCENARIO 1755 — `!whoami` names what the host opened and closed for you
+----------------------------------------------------------------------
+!match new t1755 T 10 8
+!match use t1755
+!ent add ogre Ogre 30 1 5 9
+!as player pat
+!whoami
+?! Open to you
+!as host
+!host access set action all
+!host access set ent all user=pat
+!host access set "ent hp" host_only
+!as player pat
+!whoami
+?? **Open to you too:** `action`, `ent`
+?? **Limited:** `ent hp` (hosts only)
+!as player quin
+!whoami
+?? **Open to you too:** `action`
+?! `ent`,
+!as host
+!whoami
+?! Open to you
+
+SCENARIO 1756 — Cloning without an id, pulling toward a unit, reverting to the one stored form
+---------------------------------------------------------------------------------------------
+!match new t1756 T 14 8
+!match use t1756
+!ent add ogre Ogre 30 3 3 5 footprint_w=2 footprint_h=2
+!ent add a1 Ana 12 10 4 6
+!ent clone ogre
+?? `ogre2`
+!ent clone a1
+?? `a2`
+!ent clone a1 count=2
+!assert "exists('a3') and exists('a4')"
+!ent clone a1 12 7
+!assert "cell_entity(12, 7) == 'a5'"
+!ent clone a1 at=6,3
+?? takes no such option
+!ent add far Far 5 14 1 1
+!ent pull far ogre 3
+?? toward `ogre` at
+!assert "entity[far].x == 11"
+!ent revert far
+?? keeps no form to go back to
+!ent transform far a1 old.form
+!ent revert far
+!assert "entity[far].name == 'Far' and entity[far].hp == 5"
+
+Expected: a clone without a new id gets the next free number (the bare `a`
+is never taken from `a1`). `!ent pull` takes a unit where it took a cell only,
+pulling toward the nearest cell of its body.
+
+SCENARIO 1757 — `level 2 duration 3` as words, and "any" for every action
+------------------------------------------------------------------------
+!match new t1757 T 10 8
+!match use t1757
+!ent add ogre Ogre 30 1 5 9 footprint_w=2 footprint_h=2
+!ent add ana Ana 20 6 5 4
+!status def burn
+!status apply ogre burn level 2 duration 3
+!assert "status_level('ogre', 'burn') == 2 and status_duration('ogre', 'burn') == 3"
+!status apply ana burn duration 5
+!assert "status_level('ana', 'burn') == 1 and status_duration('ana', 'burn') == 5"
+!ent set_var ana actions.hit {"target":"entity","prepare":"dmg = 6","body":"deal_damage(target, incoming.dmg)"}
+!ent set_var ogre actions.parry {"reacts_to":"any","before":"incoming.dmg = 1"}
+!action ana hit ogre
+?? !react ogre parry
+!react ogre parry
+!assert "entity[ogre].hp == 29"
+!status def fear
+!status cannot_target_source fear any
+!status apply ana fear source=ogre
+!action ana hit ogre
+?? keeps it from targeting
+
+Expected: `reacts_to: any` was read as a tag called `any`, so the reaction was
+never offered and nothing said why.
+
+SCENARIO 1758 — A failed strict batch leaves no command in the journal
+---------------------------------------------------------------------
+!match new t1758 T 10 8
+!match use t1758
+!ent add ogre Ogre 30 1 5 9 footprint_w=2 footprint_h=2
+!as player bob
+!ent hp ogre -4
+!as host
+!batch strict approve r1 ; ent hp nobody 1
+?? it failed
+!assert "entity[ogre].hp == 30"
+!match journal
+?! ent hp ogre -4
+!approve r1
+!assert "entity[ogre].hp == 26"
+!match journal export t1758log
+!match replay t1758log as=t1758b
+?! diverge
+!match use t1758b
+!assert "entity[ogre].hp == 26"
+
+HARNESS-ALLOWS-ERRORS: the batch's last line names no unit.
+Expected: the undone approval had recorded its command in the match's
+journal, so a replay took the 4 hp twice.

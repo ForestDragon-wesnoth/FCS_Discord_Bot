@@ -569,7 +569,8 @@ class DiscordCtxWrapper:
         command is queued (see CommandRegistry.run)."""
         cmd = _shown_cmd(req["name"], req["args"])
         text = (
-            f"🕓 **{req['user_name']}** requests `{cmd}` "
+            f"🕓 **{req['user_name']}** requests `{cmd}`"
+            f"{req.get('note') or ''} "
             f"(id `{req['id']}`). A host can approve or deny."
         )
         m = self._mgr.matches.get(req.get("match_id")) if self._mgr else None

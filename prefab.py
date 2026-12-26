@@ -1273,7 +1273,7 @@ def _check_status_definition(entry: Dict[str, Any], name: str,
             v = entry.get(k)
             if v not in (None, True, False) and not (
                     isinstance(v, str) and v.strip().lower()
-                    in ("true", "all")):
+                    in logic.EVERY_ACTION_WORDS):
                 logic.check_tag_filter(v)
     except VTTError as ex:
         raise VTTError(f"{who}: {ex}")

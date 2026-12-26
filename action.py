@@ -54,7 +54,7 @@ import re
 import contextvars
 from typing import Callable, Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from logic import (DataProxy, Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
+from logic import (EVERY_ACTION_WORDS, DataProxy, Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
                    ACTIONS_USED_MAX,
                    check_tag_filter, tag_filter_matches, tag_filter_empty,
                    RULES_REGISTRY)
@@ -570,8 +570,8 @@ def _parse_reaction(raw: Dict[str, Any], full_path: str,
     spec.before = _formula_field(raw, "before", full_path, problems)
     spec.after = _formula_field(raw, "after", full_path, problems)
     rt = raw.get("reacts_to")
-    if rt is True or isinstance(rt, str) and rt.strip().lower() in (
-            "true", "all"):
+    if rt is True or isinstance(rt, str) and rt.strip().lower() \
+            in EVERY_ACTION_WORDS:
         rt = None               # every action, as the source fields read it
     if rt is not None and not tag_filter_empty(rt):
         try:
