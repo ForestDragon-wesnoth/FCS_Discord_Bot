@@ -54,7 +54,7 @@ import re
 import contextvars
 from typing import Callable, Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from logic import (EVERY_ACTION_WORDS, DataProxy, Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
+from logic import (typed_data, EVERY_ACTION_WORDS, DataProxy, Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
                    ACTIONS_USED_MAX,
                    check_tag_filter, tag_filter_matches, tag_filter_empty,
                    RULES_REGISTRY)
@@ -2835,16 +2835,12 @@ def coerce_args_token(value: str) -> Any:
     text = value.strip()
     if text[:1] + text[-1:] in ("{}", "[]"):
         try:
-            data = json.loads(text, parse_constant=_not_json, strict=False)
+            data = typed_data(text)
         except (ValueError, RecursionError):
             return value
         if isinstance(data, (dict, list)):
             return data
     return value
-
-
-def _not_json(word: str) -> Any:
-    raise ValueError(f"{word} isn't a JSON value")
 
 
 def parse_args_tokens(tokens: List[str],

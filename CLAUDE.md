@@ -669,7 +669,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-74 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-75 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -2074,8 +2074,12 @@ hardcodes**.
   spawn vars, team / match / map / zone / tile / status data, default vars,
   template edits), with or without quotes around the JSON (`_json_span` keeps
   an unquoted one as one word); a formula field (`FIELD_MODES`) keeps its
-  text, and a word that looks like a JSON object and isn't one is stored as
-  text with a ⚠️ naming why.
+  text, and a word that looks like a JSON object or list and isn't one is
+  stored as text with a ⚠️ naming why and the list to type. A list or a dict
+  typed the way replies print it (`['sword', 3]`, `{'open': True}`) is data
+  too (`logic.typed_data`, every typed JSON value goes through it; 1763);
+  under a `formulas` key only a record of params / body / description is
+  data, anything else the formula's text.
   `!ent get <id> <path>` (a player read) prints one var or subtree (a dict
   as JSON) through the channel's view and the reader (§7.22): a private
   var reads as missing, and for a non-host `__` keys read as missing and
@@ -2100,7 +2104,10 @@ hardcodes**.
   `_end_delete`; a corpse is the third kind). Store writes fire no var
   hooks; a missing zone or map is refused, a team store is made on its
   first write. `vtt_commands._ent_store_end` checks the view (a zone the
-  view can't see, a team's data under team_data_visibility).
+  view can't see, a team's data under team_data_visibility). `!ent
+  store_entity_into_var` takes a store too (a bench of creatures in team
+  data), and Tab completes store names and their paths
+  (`completion._STORE_SLOTS`, 1764).
 - **Store clamps** (#364, 1405): each store keeps its own clamps:
   `__clamps` (`STORE_CLAMPS_KEY`, `store_clamp_key_error`: no other write
   may touch it) in team data and map vars, a `clamps` field on a zone
@@ -2554,7 +2561,9 @@ hardcodes**.
   (passives, tile / zone hooks, status ticks, schedules, death effects)
   takes a mark (`_surface_mark`) before the run and returns its lines with
   what was surfaced since (`Match.said_with`; a failure comes after what was
-  said before it). The engine's own lines (a death, a revive, a packet, a
+  said before it). A ⚠️ line standing right after itself in a reply (one per
+  step of a walk) prints once with `(×N)` (`_folded_warnings`, 1765). The
+  engine's own lines (a death, a revive, a packet, a
   unit put down) are in the returned log too, where they happened: a
   death's line before its on_death hooks, a packet's before what its writes
   set off. A NEW fire site does the same, and a new engine line goes into
@@ -2567,6 +2576,13 @@ hardcodes**.
   Python's print (user call, 1570: they were dropped). A field without an argument reads
   the formula's own name: a local, what its action or hook binds
   (`{target}`, `{killer}`), a `!func`'s parameter (`_formula_scope`, 1735).
+  A field may hold a formula when the text is written out in the call
+  (`say('{self} reaches level {entity[self].lvl}!')`, fmt() too; 1762):
+  `formula.parse_formula` turns it into a named argument of the call before
+  any check runs, so the `$()` test, compile checks, lint, `!search` and
+  the renames read it as a formula. Every parse of a formula that looks at
+  its calls or names goes through `parse_formula`, never a bare
+  `ast.parse`: a mutator in a text's braces would slip past the check.
   A value that is a unit
   or corpse id becomes a name marker (`Match.say_name`, `logic.SAY_NAME_RE`;
   `Match.names_unit` says which texts are ids: a unit, a corpse, a body
@@ -2840,7 +2856,11 @@ hardcodes**.
   `turn_vacated`, so the next `!turn next` starts the successor without
   skipping it; a unit that dies to its own turn-start effects passes the turn
   on at once (bounded by the order size). Every path that can empty the
-  order returns cleanly.
+  order returns cleanly. Until then every read (`!turn`, `!list`,
+  current_id(), turn_index(), the bold unit of a map) points at the unit
+  that goes next (`Match.pointed_index`, 1761): once the last unit of the
+  order left, `active_index` itself waits at the top, on a unit that may
+  have had its turn.
 - **A destroyed body part** with its own initiative leaves the turn order
   and loses its queued extra turns (`Match._leave_turns`, shared with
   `Entity.remove`); a heal above 0 rebuilds the order with it (T10, 1144).
@@ -3558,7 +3578,10 @@ hardcodes**.
   priority first too; the default op offsets run add 500 … max 0, so the
   default order stays add, inc%, more%, set, min, max, 407, 883),
   `modifier_op_order` breaks ties; `modifier_stat_caps` clamps the result.
-  An unknown op folds as add and `!mod show` flags it.
+  An unknown op folds as add; `!mod show` names it, and so does every
+  command that stores one (`logic.modifier_op_problem`, with the op meant:
+  `more` -> `more%`; on units through data_write_warnings, elsewhere
+  `vtt_commands._modifier_lines`, 1764).
 - **Team records** (W21 part 3, 1284): a record a unit holds (its
   statuses', its `modifiers` var's, its modifier_sources containers')
   with `applies_to: team` reaches every living unit of its team
@@ -4072,7 +4095,10 @@ hardcodes**.
   The lines under a bare `!macro set <name>`, a bare `!batch` and a batch or
   sweep ending in `;` are its lines (`_script_goes_on`); under a macro whose
   body began on the first line only those that read as macro lines
-  (`_macro_line`, 1751).
+  (`_macro_line`, 1751). When the first line under a bare `!macro set` /
+  `!batch` starts with `!`, every line up to a blank one is its line, the
+  `!` taken off (`_bare_script`, 1760). `!if` / `!repeat` / `!let` alone are
+  answered as macro lines (`_CROSS_REFS`).
 - **`!find` words as typed** (72, 1711): `_find_tokens` turns the words of
   `!find`, `!foreach`, `!selector def`, `!turn roll` and `find:"..."` into
   one word per predicate before they are parsed: `hp > 5` joined, a comma or
@@ -4324,7 +4350,12 @@ hardcodes**.
   (`_pair_writes` reads them off the usage string, `_run_pairs` runs them
   under one reply; `$()` per value; what a server-wide write stored before a
   refusal stays and is said); a new command with such a form takes them by
-  itself. `!ent clone <id>` mints the copy's id, `!ent pull <id> <unit>`
+  itself. Spaces around each `=` are read too, a quoted value keeps its own
+  `=`, and `mana += 5` is answered with the `!ent var_add` that adds
+  (`_add_to_path`, 1760). `!zone new [<name>] <x> <y> | <shape>` makes the
+  zone on those cells; `!tile fill <template> <cells>` and `!tile place
+  <template>` with two corners run as `place_area` (1759). `!ent damage |
+  heal` read `attacker=` / `giver=` as `from=` (1765). `!ent clone <id>` mints the copy's id, `!ent pull <id> <unit>`
   pulls toward the nearest cell of that unit's body, `!ent revert <id>` takes
   the one form stored (`_form_stashes`; 1756), `!status apply <unit> <status>
   level 2 duration 3` reads the keys as words (`_canonical_sub`, 1757).
@@ -4332,7 +4363,8 @@ hardcodes**.
   before anything splits it: `!func def dbl(x) x * 2` (`_plain_signature`),
   a `where:` formula without quotes (`_quoted_where`: the longest text that
   parses), spaces around a data write's `=`, a damage step's side or `before
-  x` as plain words, `!schedule add round ...` (1720-1721, 1724, 1733).
+  x` as plain words, `!schedule add round ...` (1720-1721, 1724, 1733),
+  `!func def play u, card <body>` (`_spaced_params`, 1763).
   Options typed before the words a command needs go behind them
   (`_options_behind`, before `_typed_cells`; `!gclamp add max=100 mana`
   clamped a var called `max=100`), and a word with an `=` can't name a new
@@ -4943,8 +4975,9 @@ hardcodes**.
   `min_cover=`, `metric=`, `end=`, `origin=`. Read by `!map preview`,
   `!zone fill / add / cell remove`, `!tile place_area / fill / clear`,
   `!reveal_fog` (`at` / `around` stay as spellings) and `!map void
-  add|remove`; bare numbers stay the old shorthand (four a rectangle
-  where the command took one, two a cell). `_preview_cells` builds the
+  add|remove`; two bare numbers are a cell and four a rectangle's corners in
+  every one of them, `shape_cells` and `!zone new` included (1759).
+  `_preview_cells` builds the
   geometry (its `info` out-dict gives `_shape_los` the origin, caster and
   a line's order). `shape_cells(text, map=)` (ARG_SAFE, loopable,
   `vtt_commands.shape_cells_text` through `_FormulaQueryCtx`: no view).
@@ -8507,8 +8540,9 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   (after the formula-use refusal, before the `force` one).
 - **Descriptions** (#273, 1502-1503): `describe <name> [<text ...> | -]`
   on `!macro`, `!alias`, `!table`, `!func`, `!watch`, `!tile def`,
-  `!zone def` and the `!system alias|table|macro|func|watch|tile|zone`
-  forms (`_describe_field`, `_describe_entry`); at most
+  `!zone def`, `!status` (1765) and the `!system
+  alias|table|macro|func|watch|tile|zone|status` forms (`_describe_field`,
+  `_describe_entry`); at most
   `logic.DESCRIPTION_MAX` (500) characters (`checked_description`);
   lists show the first line (`_description_tail`), `show` / `info` /
   `!help function` all of it. A macro, alias or table entry is its text,
@@ -8517,8 +8551,9 @@ rename`, `!var rename`, the lints, `!template usedby` / `refs all` /
   every reader of the text goes through `entry_body`, the table
   functions through `entry_bodies`); `FormulaFunction.description`;
   a watcher's `description` key (`watcher_definition`, `add_watcher`
-  keeps the replaced one's); a tile template's and a zone definition's
-  is their data's `description`. Redefining keeps it; promote, sync,
+  keeps the replaced one's); a tile template's, a zone definition's and a
+  status's is their data's `description` (a bearer described after it got
+  the status shows it too). Redefining keeps it; promote, sync,
   new matches, export / import (checked as the editors check it),
   prefabs and the journal carry it with the entry.
 

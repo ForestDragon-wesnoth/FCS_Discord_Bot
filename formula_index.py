@@ -1847,11 +1847,11 @@ class _Analyzer:
 
     def run(self) -> Analysis:
         try:
-            tree = ast.parse(self.t.norm, mode=self.mode)
+            tree = _formula.parse_formula(self.t.norm, self.mode)
         except SyntaxError as ex:
             if self.mode == "eval":
                 try:
-                    tree = ast.parse(self.t.norm, mode="exec")
+                    tree = _formula.parse_formula(self.t.norm)
                 except SyntaxError:
                     return _EMPTY._replace(error=str(ex.msg))
             else:
@@ -2273,7 +2273,7 @@ def formula_free_names(text: str) -> frozenset:
     and nothing binds: what its callers have to pass. A name only used as
     `entity[name]` reads as a unit's id, as in any formula."""
     try:
-        tree = ast.parse(normalize_body_source(text), mode="exec")
+        tree = _formula.parse_formula(normalize_body_source(text))
     except SyntaxError:
         return frozenset()
     called = {n.func.id for n in ast.walk(tree)
@@ -2855,7 +2855,7 @@ def selfless_note(kinds: Any, src: str) -> Optional[str]:
             or "self" not in src:
         return None
     try:
-        tree = ast.parse(normalize_body_source(src), mode="exec")
+        tree = _formula.parse_formula(normalize_body_source(src))
     except SyntaxError:
         return None
     if not any(isinstance(n, ast.Name) and n.id == "self"
@@ -3281,7 +3281,7 @@ def compile_problem(text: str, sl: Slot) -> Optional[str]:
         return None
     src = normalize_body_source(text)
     try:
-        tree = ast.parse(src, mode=sl.mode)
+        tree = _formula.parse_formula(src, sl.mode)
     except SyntaxError as ex:
         lines, n = src.split("\n"), ex.lineno
         hint = _formula.keyword_hint(

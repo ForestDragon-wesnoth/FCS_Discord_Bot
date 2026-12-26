@@ -66,6 +66,16 @@ _ENTITY_SLOTS = {
     "other_eid", "a", "b", "id1", "id2", "src_id", "dest_id", "head", "seg_id", "target",
     "from", "to", "part",
 }
+# The unit slots that take a store too (`team:red`, `zone:pit`, `map:main`,
+# `match`): (root, subcommand) -> the slots.
+_STORE_SLOTS: Dict[Tuple[str, str], Tuple[str, ...]] = {
+    ("ent", "var_add"): ("id",), ("ent", "clear_var"): ("id",),
+    ("ent", "var_move"): ("id", "dest_id"),
+    ("ent", "var_copy"): ("id", "dest_id"),
+    ("ent", "store_entity_into_var"): ("dest_id",),
+    ("clamp", "add"): ("eid",), ("clamp", "remove"): ("eid",),
+    ("clamp", "list"): ("eid",),
+}
 # Slots that name something NEW: the existing names would only be in the way.
 _NEW_NAME = {("ent", "add", "id"), ("match", "new", "id"),
              ("part", "add", "part_id"), ("part", "segment", "seg_id"),
@@ -388,6 +398,40 @@ def _zones(m, ctx) -> List[str]:
             if pov is None or m.zone_visible_to(z, pov)]
 
 
+def _store_names(mgr, m, ctx) -> List[str]:
+    """The stores this channel's view may name (#436)."""
+    if m is None:
+        return []
+    return ([f"team:{t}" for t in _teams(mgr, ctx)]
+            + [f"zone:{z}" for z in _zones(m, ctx)]
+            + [f"map:{n}" for n in _map_names(m, ctx)] + ["match"])
+
+
+def _store_paths(m, ctx, ref: Tuple[str, str], reader: Any,
+                 word: str) -> List[str]:
+    """The data paths of a store this caller may read."""
+    kind, name = ref
+    if kind == "team":
+        pov = _view(m, ctx)
+        vis = str(m.rules.get("team_data_visibility", "own"))
+        if pov is not None and (vis == "host" or (
+                vis == "own" and name != str(pov))):
+            return []
+        return _var_paths(m.team_data.get(name), word)
+    if kind == "zone":
+        if name not in _zones(m, ctx):
+            return []
+        return _var_paths(m.reader_data(
+            "zone", (m.find_zone(name) or {}).get("data"), reader,
+            m.zone_data_team(name)), word)
+    if _view(m, ctx) is not None or reader is not None:
+        return []                       # a host's reads
+    if kind == "map":
+        mp = m.maps.get(name)
+        return _var_paths(mp.vars if mp is not None else None, word)
+    return _var_paths(m.vars, word)
+
+
 def _general_pool(mgr, ctx) -> List[str]:
     m = _match(mgr, ctx)
     out = set(_entity_ids(mgr, ctx)) | set(mgr.templates) | set(mgr.matches) \
@@ -514,12 +558,8 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         # read), the data of zones it can see.
         pov = _view(m, ctx)
         if root == "team" and m is not None:
-            team = binds.get("team", "")
-            vis = str(m.rules.get("team_data_visibility", "own"))
-            if pov is not None and (vis == "host" or (
-                    vis == "own" and team != str(pov))):
-                return []
-            return _var_paths(m.team_data.get(team), word)
+            return _store_paths(m, ctx, ("team", binds.get("team", "")),
+                                None, word)
         from vtt_commands import _var_reader
         reader = (_var_reader(ctx, mgr, mgr.active_by_channel.get(
             ctx.channel_key)) if m is not None else None)
@@ -548,6 +588,10 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             return by_name(logic.RULES_REGISTRY)
         if slot == "dest_path":
             ent = binds.get("dest_id")
+        if m is not None and (root, sub) in _STORE_SLOTS:
+            ref = logic.parse_store_ref(ent)
+            if ref is not None:
+                return _store_paths(m, ctx, ref, reader, word)
         if (root == "corpse" or root == "ent" and sub in _ENT_CORPSE_SUBS) \
                 and m is not None and ent not in _entity_ids(mgr, ctx):
             cv = _corpse_vars(mgr, ctx, ent)
@@ -567,6 +611,13 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     if root == "system" and slot in ("parent", "other"):
         # `!system parent <name> <parent|none>` names a system, not a unit.
         return by_name(mgr.systems)
+    if word and slot in _STORE_SLOTS.get((root, sub), ()):
+        # Once a letter is typed, so a bare Tab lists the units alone.
+        stores = [s for s in _store_names(mgr, m, ctx)
+                  if s.lower().startswith(word.lower())]
+        if stores:
+            return stores + [u for u in _entity_ids(mgr, ctx)
+                             if u.lower().startswith(word.lower())]
     if slot in _ENTITY_SLOTS and not (root == "match" and slot == "id"):
         if root == "template" and slot == "part":
             t = mgr.templates.get(binds.get("name", ""))

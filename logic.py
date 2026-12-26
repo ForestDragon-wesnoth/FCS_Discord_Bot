@@ -7,7 +7,9 @@ import dataclasses
 from typing import Literal, Any, Callable, Dict, Iterable, List, Optional, Tuple, Set
 import os
 import uuid
+import ast
 import json
+import warnings
 import copy
 import contextlib
 import functools
@@ -5601,15 +5603,17 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "entity_description_status_format": {
         "default": (
-            "- {name}{?level?} (level {level}){/?}{?duration?}, {duration} "
-            "{turns_word} left{/?}{?description?}: {description}{/?}"
+            "- {name}{?stacked?} (level {stacked}){/?}{?duration?}, "
+            "{duration} {turns_word} left{/?}{?description?}: "
+            "{description}{/?}"
         ),
         "schema": {"type": "str"},
         "desc": (
             "One status in the description. Placeholders: `{name}` and the "
             "instance's fields (level, duration, its data; the definition's "
             "level entries at its level fill fields the instance lacks), so "
-            "a `description` in the definition's data shows here, and "
+            "a `description` in the definition's data (`!status describe`) "
+            "shows here, `{stacked}` (the level when above 1), and "
             "`{turns_word}` (`turn` for a duration of 1, else `turns`). A "
             "permanent status has no duration."
         ),
@@ -10834,6 +10838,49 @@ STORE_SIZE_LIMIT = 1_000_000
 STORE_INT_DIGITS = 4300
 
 
+def typed_data(text: str) -> Any:
+    """What a typed JSON text holds. The way replies and formulas print a
+    list or a dict is read too: `['sword', 3]`, `{'open': True, 'key':
+    None}`. A text that is neither raises the JSON error (a ValueError)."""
+
+    def no_const(word: str) -> Any:
+        raise ValueError(f"{word} isn't a JSON value")
+    try:
+        # (strict=False: a real line break inside a JSON text is one.)
+        return json.loads(text, parse_constant=no_const, strict=False)
+    except ValueError as ex:
+        if not re.search(r"'|\b(?:True|False|None)\b", text):
+            raise
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                got = ast.literal_eval(text.strip())
+        except (ValueError, SyntaxError, TypeError, MemoryError,
+                RecursionError):
+            raise ex from None
+        if not isinstance(got, (dict, list)) or not _plain_data(got):
+            raise ex from None
+        return got
+
+
+def _plain_data(v: Any) -> bool:
+    """Whether a Python literal holds only what a var can hold."""
+    todo = [v]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, dict):
+            if not all(isinstance(k, (str, int, float)) for k in x):
+                return False
+            todo += x.values()
+        elif isinstance(x, (list, tuple)):
+            todo += x
+        elif isinstance(x, float) and not math.isfinite(x):
+            return False
+        elif x is not None and not isinstance(x, (str, int, float)):
+            return False
+    return True
+
+
 def _own_value(value: Any, _budget: Optional[List[int]] = None,
                _depth: int = 0) -> Any:
     """`value` ready to store: a dict or list is deep-copied so the store owns
@@ -11515,6 +11562,53 @@ RESIST_TOTAL_MAX = 1e15
 # this set still folds as a lenient add, but `!mod show` flags it as a likely
 # typo via Match.unknown_modifier_ops.
 MODIFIER_OPS: Tuple[str, ...] = ("add", "inc%", "more%", "set", "min", "max")
+
+# What people write for an op, and the op that does it.
+_MODIFIER_OP_WORDS: Dict[str, str] = {
+    **{w: "`add`" for w in ("+", "plus", "flat", "bonus")},
+    **{w: "`add` with a negative value" for w in (
+        "-", "sub", "subtract", "minus", "penalty")},
+    **{w: "`inc%` (percents that add up)" for w in (
+        "inc", "increase", "increased", "%", "percent", "pct", "%inc")},
+    **{w: "`more%` (each multiplies: 50 is x1.5, -25 is x0.75)" for w in (
+        "more", "mul", "mult", "multiply", "multiplier", "*", "x", "%more",
+        "times", "scale")},
+    **{w: "`set`" for w in ("=", "override", "replace", "base")},
+    **{w: "`min` (never below it)" for w in ("floor", "at_least")},
+    **{w: "`max` (never above it)" for w in ("cap", "ceiling", "at_most")},
+}
+
+
+def modifier_op_problem(op: Any) -> Optional[str]:
+    """What's wrong with a modifier record's `op`, naming the one meant;
+    None for an op the fold knows."""
+    if op in MODIFIER_OPS:
+        return None
+    meant = _MODIFIER_OP_WORDS.get(str(op).strip().lower())
+    return (f"`{op}` isn't a modifier op ({', '.join(MODIFIER_OPS)}); it "
+            f"folds as add" + (f"; {meant} may be meant" if meant else ""))
+
+
+def modifier_op_problems(path: str, value: Any) -> List[Tuple[str, str]]:
+    """(path, problem) of every modifier record with an unknown op in
+    `value`, stored at `path`: the records lie under a `modifiers` key, as
+    a list, by name, or one alone."""
+    out: List[Tuple[str, str]] = []
+    todo: List[Tuple[List[str], Any]] = [(path.split("."), value)]
+    seen = 0
+    while todo and seen < 2000:
+        segs, v = todo.pop()
+        seen += 1
+        if isinstance(v, dict):
+            todo += [(segs + [str(k)], x) for k, x in v.items()]
+        elif isinstance(v, list):
+            todo += [(segs + [str(i)], x) for i, x in enumerate(v)
+                     if isinstance(x, dict)]
+        elif segs[-1] == "op" and "modifiers" in segs[:-1]:
+            bad = modifier_op_problem(v)
+            if bad:
+                out.append((".".join(segs), bad))
+    return sorted(out)
 
 
 # -------------------------
@@ -32548,7 +32642,22 @@ class Match:
             return self.extra_turn or None
         if not self.turn_order or self._team_turns() or self.extra_group:
             return None
-        return self.turn_order[self.active_index]
+        return self.turn_order[self.pointed_index()]
+
+    def pointed_index(self) -> int:
+        """The place in the turn order the reads point at: the acting
+        unit's, or, once that one left in the middle of its turn, the one
+        whose turn `!turn next` starts. (After the last unit in the order
+        left, the pointer itself waits at the top, on a unit that may have
+        had its turn while others are still to act.)"""
+        at = self.active_index
+        if not self.turn_vacated or not self._one_turn_a_round():
+            return at
+        if self.turn_vacated == "same" and self._turn_policy() != "live" \
+                and self.turn_order[at] not in self.round_acted:
+            return at
+        due = self._next_due_index()
+        return at if due is None else due
 
     # ---- Team turns (turn_mode team, docs/team_turns_design.md) ----------
     # A side is a team (its units by their body root's team); each teamless
@@ -34897,7 +35006,9 @@ class Match:
             team = self._team_turns()
             out.append(f"`{eid}` is turn slot {i + 1} of "
                        f"{len(shown)}"
-                       + (" (its turn now)" if cur == eid else "") + ".")
+                       + ("" if cur != eid else " (its turn is next)"
+                          if self.turn_vacated and not self.extra_turn
+                          else " (its turn now)") + ".")
             if not atb and not team and self.round_started and cur != eid:
                 out.append("It has had its turn this round."
                            if eid in self.round_acted else
@@ -37521,10 +37632,8 @@ class Match:
                 bad = watched_path_problem(v)
                 if bad:
                     prob = f"a passive's target {bad.rstrip('.')}"
-            if prob is None and "modifiers" in segs and field == "op" \
-                    and v not in MODIFIER_OPS:
-                prob = (f"`{v}` isn't a modifier op "
-                        f"({', '.join(MODIFIER_OPS)}); it folds as add")
+            if prob is None and "modifiers" in segs and field == "op":
+                prob = modifier_op_problem(v)
             if prob is None and len(segs) == 3 and segs[0] == "slots" \
                     and field == "capacity" and not num(v):
                 prob = "a seat's capacity is a number"
@@ -45417,8 +45526,9 @@ class Match:
         nothing binds there (the unit whose turn begins is `current`; a
         unit the body needs rides in `args`)."""
         import ast as _ast
+        from formula import parse_formula
         try:
-            tree = _ast.parse(src, mode="exec")
+            tree = parse_formula(src)
         except SyntaxError:
             return None
         if any(isinstance(n, _ast.Name) and n.id == "self"
@@ -50809,9 +50919,10 @@ def _check_template_code(d: Dict[str, Any], key: str, where: str) -> None:
             # can't see (a system's, a match's) is allowed; constructs the
             # language bans are refused.
             import ast as _ast
+            from formula import parse_formula
             try:
                 called = frozenset(
-                    n.func.id for n in _ast.walk(_ast.parse(src))
+                    n.func.id for n in _ast.walk(parse_formula(src))
                     if isinstance(n, _ast.Call)
                     and isinstance(n.func, _ast.Name))
             except SyntaxError:

@@ -45870,7 +45870,7 @@ SCENARIO 1245 — A queued `!turn next` doesn't outlive its turn; a status says 
 ?? It is now **C**'s turn
 !status apply a burn 1 1
 !ent info a
-?? burn (level 1), 1 turn left
+?? burn, 1 turn left
 ?! 1 turns left
 !status apply b burn 1 3
 !ent info b
@@ -61416,8 +61416,8 @@ SCENARIO 1538 — Shapes (#594): one grammar for `!map preview`, `!zone fill / a
 ?? +4 cell(s), 13 total
 !zone cell remove gas line 2 8 4 8
 ?? Removed 3 cell(s)
-!zone add gas 1 2 3 4
-?? Here two numbers name a cell
+!zone add gas 1 2 3
+?? Two numbers name a cell and four a rectangle
 !tile def new lava
 !tile place_area lava cone 9 8 up 2 burn=2
 ?? Placed template `lava` at
@@ -65620,7 +65620,7 @@ SCENARIO 1638 — A JSON value is stored as data
 A formula keeps its text, a word that only looks like JSON is named:
 !ent set_var horse actions.kick.affects "[target]"
 !assert "is_text(entity[horse].actions.kick.affects)"
-!ent set_var horse note "{'back': 2}"
+!ent set_var horse note "{back: 2}"
 ?? isn't valid JSON
 !assert "is_text(entity[horse].note)"
 
@@ -70215,3 +70215,319 @@ SCENARIO 1758 — A failed strict batch leaves no command in the journal
 HARNESS-ALLOWS-ERRORS: the batch's last line names no unit.
 Expected: the undone approval had recorded its command in the match's
 journal, so a replay took the 4 hp twice.
+
+SCENARIO 1759 — A zone made on its cells; two numbers a cell, four a rectangle in every area command
+------------------------------------------------------------------------------------------------------
+
+HARNESS-ALLOWS-ERRORS
+
+!match new z75 Areas 10 6
+!match use z75
+!zone new gate 10 3
+?? Created zone `gate` on (10,3) (1 cell).
+!zone new gate2 (9,3)
+!assert "cell_in_zone(9, 3, 'gate2')"
+!zone def new fire
+!zone def data fire dmg 3
+!zone new def=fire 4 4 5 5
+?? Created zone `fire` of definition `fire` on the rect (4,4) to (5,5) (4 cells) (1 data key(s) copied).
+!ent add ogre Ogre 20 5 5 5 footprint_w=2 footprint_h=2
+!assert "in_zone('ogre', 'fire') and zone_size('fire') == 4"
+!zone new burstzone burst from=ogre 1
+!assert "zone_size('burstzone') == 12"
+!zone new off 30 30
+?? outside 10x6
+!assert "not zone_exists('off')"
+!zone new z mpa=main
+?? (did you mean `map=`?)
+
+The numbers alone, in the other area commands:
+!zone fill gate 1 1
+!zone add gate 1 1 3 1
+!assert "zone_size('gate') == 4"
+!zone cell remove gate 1 1 2 1
+!assert "zone_size('gate') == 2"
+!tile def new wood
+!tile fill wood (1,1)
+!tile fill wood 1 2 3 2
+!assert "len(tiles_with_tag('x')) == 0 and tile_template_of(3, 2) == 'wood' and tile_template_of(1, 1) == 'wood'"
+!tile place wood 5 1 6 1
+!assert "tile_template_of(6, 1) == 'wood'"
+!tile fill 8 1 cost 5
+!assert "tile_get(8, 1, 'cost') == 5"
+!tile fill rect 8 2 9 2 note "a=b"
+!assert "tile_get(9, 2, 'note') == 'a=b'"
+!tile fill 3 3 4 4
+?? What to put there is missing
+!tile clear 1 1 3 2
+!assert "tile_template_of(3, 2) == None"
+!map void add 10 6
+!assert "is_void(10, 6)"
+!zone fill gate 1 2 3
+?? Two numbers name a cell and four a rectangle
+
+Expected: `!zone new gate 10 3` makes the zone with that cell (it was
+refused, pointing at two more commands), a shape works the same way, with or
+without a definition and a name; a shape off the map makes no zone. Two bare
+numbers are one cell and four a rectangle's corners wherever a command takes
+an area; three are neither.
+
+
+SCENARIO 1760 — Values with spaces around the `=`, `+=`, and script bodies typed with their `!`
+-------------------------------------------------------------------------------------------------
+
+HARNESS-ALLOWS-ERRORS
+
+!match new eq75 Equals 8 6
+!match use eq75
+!ent add bob Bob 9 1 1 4
+!ent set_var bob mana = 5
+!ent set_var bob rage = 3 cold = 4
+!assert "entity[bob].mana == 5 and entity[bob].rage == 3 and entity[bob].cold == 4"
+!ent set_var bob note="x = 1"
+!assert "entity[bob].note == 'x = 1'"
+!ent set_var bob mana += 5
+?? !ent var_add bob mana 5
+!assert "entity[bob].mana == 5"
+!team set red gold 3
+!team set red gold += 2
+?? !ent var_add team:red gold 2
+!tile def new wood
+!tile def data wood cost = 2 name = "Dark wood"
+!tile place wood 2 2
+!assert "tile_get(2, 2, 'cost') == 2 and tile_get(2, 2, 'name') == 'Dark wood'"
+
+A macro and a batch typed over several lines, each line with its `!`:
+?message !macro set go⏎!ent set_var bob mana 9⏎!turn next
+?? Saved macro `go` (2 line(s))
+!assert "entity[bob].mana == 5"
+!macro run go
+!assert "entity[bob].mana == 9 and current_id() == 'bob'"
+?message !batch⏎!ent set_var bob a1 1⏎!ent set_var bob a2 2⏎⏎!ent set_var bob a3 3
+!assert "entity[bob].a1 + entity[bob].a2 + entity[bob].a3 == 6"
+!if entity[bob].hp > 3
+?? It is a line of a macro
+!repeat 3
+?? It is a line of a macro
+!end
+?? To end the turn
+
+Expected: spaces around an `=` are read, one pair or several, and a quoted
+value keeps its own; `+=` names the command that adds. The lines under a
+bare `!macro set go` are its body with or without their `!` (the turn moved
+and no macro was saved before); a blank line ends them.
+
+
+SCENARIO 1761 — The turn arrow after the acting unit left points at the unit that goes next
+--------------------------------------------------------------------------------------------
+
+!match new arrow75 Arrow 8 5
+!match use arrow75
+!ent add a A 5 1 1 9
+!ent add b B 5 2 1 5
+!ent add big Big 5 4 2 3 footprint_w=2 footprint_h=2
+!turn next
+!turn next
+!turn next
+?? It is now **Big**'s turn
+!ent add late Late 5 7 1 8
+!ent remove big
+!turn
+?? ➡️ `late` **Late** (initiative 8) — next: the unit whose turn it was is gone
+?! ➡️ `a`
+!list
+?? → Late (late)
+!turn why late
+?? (its turn is next)
+!assert "current_id() == 'late' and turn_index() == 1"
+!turn next
+?? It is now **Late**'s turn
+!turn
+?! is gone
+!turn next
+?? — Round 2 —
+
+Expected: Big held the last place of the order. Once it is removed, the arrow
+pointed at A, which had had its turn, while Late, added meanwhile, goes next.
+
+
+SCENARIO 1762 — A formula in the braces of a say() text
+----------------------------------------------------------
+
+HARNESS-ALLOWS-ERRORS
+
+!match new say75 Say 10 6
+!match use say75
+!ent add marth Marth 18 2 2 5 team=blue lvl=1 exp=80 gold=7
+!ent add wyvern Wyvern 9 4 2 3 team=red footprint_w=2 footprint_h=2
+!match var set wave 3
+!ent set_var marth actions.fight {"target":"entity","body":"deal_damage(target, 9)\nentity[self].exp += 80\nif entity[self].exp >= 100:\n    entity[self].exp -= 100\n    entity[self].lvl += 1\n    say('{self} reaches level {entity[self].lvl}!')"}
+!action marth fight wyvern
+?? Marth reaches level 2!
+!eval --as marth say('wave {match.wave}, {match.wave * 2:>4}|{0}|{{x}}', 5)
+?? wave 3,    6|5|{x}
+!eval --as marth "n = 4\nsay('{n + 1} {n}')"
+?? 5 4
+!roll $(fmt('{entity[marth].lvl}d1'))
+?? **2**
+
+Every check reads the formula in the braces, and a rename follows into it:
+!roll $(fmt('{remove_entity(self)}'))
+?? changes game state
+!func def purse u "say('{u} has {entity[u].gold} gold')"
+!search var:gold
+?? function `purse` line 1
+!var rename gold coins
+!eval purse('marth')
+?? Marth has 7 gold
+!eval say('{nope(1)}')
+?? No function 'nope'
+!eval --as marth say('{coins} gold')
+?? `say('... {coins}', coins=entity[self].coins)`
+!eval "foe = none\nsay('foe: {foe}')"
+?? foe: None
+!func def swing a "fail('no actions left')"
+?? A function gives back a value its action tests
+
+Expected: `say('{self} reaches level {entity[self].lvl}!')` failed, and only
+on the day someone reached a level. A formula stands in the braces of a text
+written out in say(), print(), say_to() and fmt(), as in an f'...' text; a
+`$()` refuses one that changes the match, a search finds it and a rename
+rewrites it. A field naming a local that holds None prints it.
+
+
+SCENARIO 1763 — Lists and dicts typed the way replies print them; parameters with spaces
+------------------------------------------------------------------------------------------
+
+HARNESS-ALLOWS-ERRORS
+
+!match new lst75 Lists 9 7
+!match use lst75
+!ent add brute Brute 10 2 3 5 hand=['trample', 'eye'] bag={'sword': {'n': 1, 'ok': True, 'x': None}}
+!assert "entity[brute].hand == ['trample', 'eye'] and entity[brute].bag.sword.ok == True and entity[brute].bag.sword.x == None"
+!ent set_var brute hand ['x', 'y', 3, -2.5]
+?? vars.hand = ['x', 'y', 3, -2.5]
+!match var set cards {'trample': {'init': 72, 'top': "don't move"}}
+!assert "match.cards.trample.top == \"don't move\""
+!ent set_var brute hand [trample, big axe, 3]
+?? The texts of a list stand in quotes: `["trample", "big axe", 3]`
+!ent set_var brute deck [ace,king]
+?? is stored as text
+?? The list is `["ace", "king"]`
+!ent add ogre Ogre 5 6 3 hand=[a, b]
+?? The texts of a list stand in quotes
+
+A stored formula that is a list keeps its text:
+!ent set_var brute formulas.pair ['a', self]
+!ent set_var brute formulas.lit ['a', 'b']
+!eval eval_at('brute', 'pair')
+?? ['a', 'brute']
+!assert "is_text(entity[brute].formulas.lit)"
+!func def play u, card, n = 2 "f'{u} {card} {n}'"
+!eval play('a', 'b')
+?? 'a b 2'
+!func def area w, h w * h
+!eval area(3, 4)
+?? `12`
+
+Expected: a reply shows a list as `['x', 3]`; typed back it was refused or
+stored as the text `[x,3]`. Words without quotes are answered with the list
+to type. `!func def play u, card "..."` took `u,` as the parameters.
+
+
+SCENARIO 1764 — A creature kept on its team's bench; what an action or a modifier got wrong is named
+------------------------------------------------------------------------------------------------------
+
+HARNESS-ALLOWS-ERRORS
+
+!match new bench75 Bench 8 5
+!match use bench75
+!ent add fl Flameling 39 2 3 9 team=ash atk=52
+!ent add rex Rex 80 5 2 4 team=gary footprint_w=2 footprint_h=2
+!ent set_var fl actions.ember {"target":"entity","power":12,"pp":1,"condition":"source.pp > 0","body":"deal_damage(target, this_action.power)\nthis_action.pp -= 1"}
+!action fl ember rex
+?? `pp` is in the action itself: `this_action.pp`
+!ent set_var fl actions.ember.condition "this_action.pp > 0"
+!action fl ember rex
+!assert "entity[rex].hp == 68 and entity[fl].actions.ember.pp == 0"
+!ent store_entity_into_var rex team:gary bench.rex
+?? Stored a template of `rex` in team `gary` at `bench.rex`
+!ent remove rex
+!eval summon(var_get('team:gary', 'bench.rex'), 5, 2)
+!assert "entity[rex].hp == 68 and cell_entity(6, 3) == 'rex'"
+!eval entity_snapshot('fl').name
+?? A dict an expression gives is read with `['name']` after it
+!ent store_entity_into_var fl zone:pit x
+?? Zone 'pit' not found.
+?tab "!ent store_entity_into_var fl te"
+?? candidates: team:ash  team:gary
+?tab "!ent var_add team:gary be"
+?? '!ent var_add team:gary bench.'
+
+!status def weak
+!status data weak modifiers [{"stat":"atk","op":"more","value":-25}]
+?? `more%` (each multiplies: 50 is x1.5, -25 is x0.75) may be meant
+!status data weak modifiers [{"stat":"atk","op":"more%","value":-25}]
+?! isn't a modifier op
+!status apply fl weak
+!assert "apply_mods('fl', 'atk', 52) == 39"
+!team set ash modifiers.banner {"stat":"atk","op":"mult","value":10}
+?? `mult` isn't a modifier op
+!template import axe {"kind":"partial","data":{"modifiers":{"m":{"stat":"atk","op":"plus","value":1}}}}
+?? `data.modifiers.m.op`: `plus` isn't a modifier op
+
+Expected: a number kept in the action's own dict is read through
+`this_action`, which the refusal names. A unit is stored in team data as in
+another unit's vars and comes back with its hp and its 2x2 body. A modifier
+op the fold doesn't know is named where a GM stores it, outside a unit's vars
+too (it was only named on units, and in `!mod show`).
+
+
+SCENARIO 1765 — `!status describe`, `attacker=`, no wildcards in selectors, one line for a repeated warning
+-------------------------------------------------------------------------------------------------------------
+
+HARNESS-ALLOWS-ERRORS
+
+!match new desc75 Describe 10 6
+!match use desc75
+!ent add gob1 Goblin 9 1 1 5 team=red
+!ent add gob2 "Goblin Chief" 9 3 1 4 team=red
+!ent add ox Ox 30 5 3 3 team=blue footprint_w=2 footprint_h=2
+!status def burn
+!status apply ox burn
+!status describe burn Takes fire damage, "every" turn; ow
+!status list
+?? — Takes fire damage, "every" turn; ow
+!ent info ox
+?? - burn: Takes fire damage, "every" turn; ow
+!status apply ox burn 3
+!ent info ox
+?? - burn (level 3): Takes fire damage
+!status describe burn -
+!ent info ox
+?! fire damage
+!ent damage ox 3 attacker=gob1
+?? from Goblin
+!assert "last_damage('ox')['attacker'] == 'gob1'"
+!ent heal ox 2 giver=gob2
+!assert "last_healing('ox')['healing_giver'] == 'gob2'"
+
+!find name=Gob*
+?? `*` stands for itself in `name=Gob*`
+!find where:"'gob' in lower(entity[self].name)"
+?? **2 matches:**
+!foreach team=* ; ent hp $id 1
+?? `where:"var_has(self, 'team')"`
+!foreach team=RED ; ent hp $id 1
+?? Capitals count: units have `team` `red`
+!assert "entity[gob1].hp == 9"
+
+!passive add ox p on_entity_step "entity[self].nope"
+!ent move ox 2 right
+?? (×2)
+
+Expected: a status is described like a tile template or a zone definition,
+and every bearer's description shows it, one that got it before too; a level
+of 1 isn't printed. `attacker=` (deal_damage's word) is read as `from=`. A
+selector has no wildcards, and an empty answer says what does the job. A
+warning said once per step of a walk prints once, with how often.

@@ -3792,3 +3792,41 @@ hand; `run_commands.py` 200 boards.
   - `!whoami` told a player nothing of the commands a host had opened or
     closed to them (1755).
 
+## Pass 75 (the last build against this one, help examples, seven more games; scenarios 1759-1765)
+
+- Ran: main's last build and this branch over every scenario, each differing
+  reply read (35, all meant by pass 74); 3,000 data writes typed as `path
+  value`, `path=value` and `path = value`, the stored data compared; every
+  example command in the help texts, rules and docs typed on a crowded board
+  (626); seven games written from memory and played as a GM types them (an
+  XCOM-like squad, a creature battler with a type chart and a bench, a tower
+  defense driven by a macro, a mech game with heat and structure, a card-driven
+  dungeon, a Fire Emblem-like duel, a Pathfinder-like fight); the kept
+  harnesses on new seeds.
+- Found and fixed:
+  - **`say('{self} reaches level {entity[self].lvl}!')`** (1762) was stored
+    without a word and failed the day a unit reached a level. A formula
+    stands in the braces of a text now, in the open for every check: the
+    `$()` test refuses `{kill(boss)}`, a rename rewrites `{entity[u].gold}`.
+    Three of the seven games had written it.
+  - **`!macro set go` with its lines typed with their `!`** (1760) ran the
+    lines (the turn moved) and saved no macro.
+  - **`!ent set_var bob note="x = 1"`** (1760) stored `x 1`: reading spaces
+    around a write's `=` took the one inside the quotes.
+  - **The arrow of `!turn`** (1761), current_id() and turn_index() pointed at
+    a unit that had had its turn once the acting unit, last in the order, was
+    removed, though the next turn went to another.
+  - **A list typed back the way a reply prints it** (1763), `['x', 3]`, was
+    refused or stored as the text `[x,3]`; a list of bare words was stored as
+    text without a word.
+  - **`!func def play u, card "..."`** (1763) took `u,` as its parameters and
+    named an unterminated string.
+  - **A modifier's unknown op** (1764) was named on units only: `more` in a
+    status definition took 25 off where a quarter was meant.
+  - `!tile fill rect 1 1 2 2 note "a=b"` was refused (a pass 74 slip, found by
+    the write comparison).
+  - A zone made with its cells, two numbers as a cell and four as a rectangle
+    in every area command (1759); a unit stored on its team, Tab for stores
+    (1764); `!status describe`, `attacker=` on `!ent damage` (1765); hints for
+    `source.pp` that lies in the action, a key read off a function's result,
+    `team=*`, `fail()` in a `!func`, macro words typed as commands.

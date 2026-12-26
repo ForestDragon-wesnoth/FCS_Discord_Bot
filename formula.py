@@ -1090,9 +1090,13 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
                            f"`get({w}, '<key>')`); a unit's var, "
                            f"`entity[{w}].<var>`.")
                 break
-        if not out and re.search(r"[)\]]\.[A-Za-z_]", code):
-            out.append("A unit another expression gives stands in the "
-                       "brackets: `entity[nearest_entity(self)].hp`.")
+        given = re.search(r"[)\]]\.([A-Za-z_]\w*)", code)
+        if not out and given:
+            out.append(f"A dict an expression gives is read with "
+                       f"`['{given.group(1)}']` after it "
+                       f"(`last_damage(self)['attacker']`); a unit it gives "
+                       f"stands in the brackets: "
+                       f"`entity[nearest_entity(self)].hp`.")
     return out
 
 
@@ -4939,8 +4943,29 @@ def _attr_miss(v: Any, where: str, name: str, match: Any,
     return AttributeError(f"`{where}` is {kind}, so it has no `{name}`.")
 
 
+def _other_home(ex: AttributeError, where: str, name: str,
+                 ns: Dict[str, Any]) -> AttributeError:
+    """`ex`, a read of `source.<name>` or `this_action.<name>` that found
+    nothing, naming the other of the two when that one holds the name: an
+    action's own numbers (`pp`, `power`) are read `this_action.pp`, those of
+    the item or unit it lies on `source.pp`."""
+    other = {"source": "this_action", "this_action": "source"}.get(where)
+    held = ns.get(other) if other else None
+    if held is None or FORMULA_TEXT_HIDDEN.get():
+        return ex
+    miss = object()
+    try:
+        if held.proxy_get(name, miss) is miss:
+            return ex
+    except Exception:
+        return ex
+    what = ("in the action itself" if other == "this_action"
+            else "on what holds the action")
+    return AttributeError(f"{ex} 💡 `{name}` is {what}: `{other}.{name}`.")
+
+
 def _attr_read(v: Any, where: str, names: Tuple[str, ...],
-               match: Any) -> Any:
+               match: Any, ns: Optional[Dict[str, Any]] = None) -> Any:
     """`source.stats.range`, `args.at`, `target.x`: a binding's or a
     local's value read by attribute. The binding answers for itself
     (source reads its container live); a dict on the way gives its key."""
@@ -4957,7 +4982,7 @@ def _attr_read(v: Any, where: str, names: Tuple[str, ...],
             except AttributeError as ex:
                 if "object has no attribute" in str(ex):
                     raise _attr_miss(v, where, name, match)
-                raise
+                raise _other_home(ex, where, name, ns or {})
         where = f"{where}.{name}"
     return v
 
@@ -5203,7 +5228,8 @@ def _fmt(template: Any, *args: Any, _limit: int = _DEFAULT_SIZE_LIMIT,
     """fmt(template, a, b, ..., name=value, ...): the template with each
     {0}, {1}, ... replaced by the matching argument and each {name} by the
     keyword argument. A field may carry a short format spec ({0:.1f},
-    {1:>4}). {{ and }} write a literal brace."""
+    {1:>4}); in a text written out in the call it may hold a formula
+    ({entity[self].hp}). {{ and }} write a literal brace."""
     t = _text_arg(template, "fmt", "template")
     out: List[str] = []
     pos = 0
@@ -6130,7 +6156,7 @@ def note_write_problem(src: Any) -> str:
     if not text:
         return ""
     try:
-        tree = ast.parse(text, mode="eval")
+        tree = parse_formula(text, "eval")
     except SyntaxError as e:
         return f"doesn't parse: {e.msg}."
     bad = sorted({n.func.id for n in ast.walk(tree)
@@ -6241,7 +6267,7 @@ def validate_arg_safe(src: str) -> None:
     syntax error, a statement/assignment, or a call to a state-changing /
     unknown function. This is the strict gate that makes inline args safe."""
     try:
-        tree = ast.parse(src, mode="eval")
+        tree = parse_formula(src, "eval")
     except SyntaxError as ex:
         if _RETURN_WORD.search(src):
             raise FormulaError(_RETURN_IN_EXPRESSION)
@@ -6282,7 +6308,7 @@ def program_is_read_only(src: str) -> bool:
     why). `!eval`
     takes its rollback state only for a program that may write (X13)."""
     try:
-        tree = ast.parse(normalize_body_source(src), mode="exec")
+        tree = parse_formula(normalize_body_source(src))
     except SyntaxError:
         return True     # it can't run, so it changes nothing
     for node in ast.walk(tree):
@@ -7097,6 +7123,110 @@ def _branch_results(node: ast.If) -> None:
                 value=last.value), last)
         elif isinstance(last, ast.If):
             _branch_results(last)
+
+
+# The functions whose text argument has {name} fields, with its place.
+_TEXT_FIELD_FUNCS: Dict[str, Tuple[int, str]] = {
+    "say": (0, "text"), "print": (0, "text"), "say_to": (1, "text"),
+    "fmt": (0, "template")}
+
+
+def _field_formula(inner: str) -> Optional[Tuple[ast.expr, str, int]]:
+    """A `{...}` field that is a formula (`entity[self].hp`, `n + 1`,
+    `match.gold:>4`): (its expression, its format spec, where the
+    expression starts in it). None for a plain name or number, which the
+    text's own fields are, and for what is neither."""
+    if _FMT_NAME.match(inner) or re.match(r"\s*\d+(?:\[|\.[A-Za-z_])", inner):
+        return None             # ({0[key]}, {0.attr}: Python's own format)
+    head, colon, spec = inner.rpartition(":")
+    for src, sp in ((inner, ""), (head, spec if colon else "")):
+        text = src.strip()
+        if not text or (sp and not _FMT_SPEC.match(sp)):
+            continue
+        try:
+            return (ast.parse(text, mode="eval").body, sp,
+                    len(src) - len(src.lstrip()))
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            continue
+    return None
+
+
+def _expand_text_fields(tree: ast.AST, src: str) -> None:
+    """Formulas in the braces of a literal say() / print() / say_to() /
+    fmt() text (`say('{self} is down to {entity[self].hp}')`) become named
+    arguments of the call, in place, so every check and every reader of the
+    tree sees them as the formulas they are. Their positions are those in
+    `src`, or the text's own when it holds escapes before them."""
+    starts = [0] + [i + 1 for i, c in enumerate(src) if c == "\n"]
+
+    def at(line: int, col: int) -> int:
+        if line > len(starts):
+            return len(src)
+        end = starts[line] - 1 if line < len(starts) else len(src)
+        row = src[starts[line - 1]:end]
+        return starts[line - 1] + len(
+            row.encode("utf-8")[:col].decode("utf-8", "ignore"))
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in _TEXT_FIELD_FUNCS):
+            continue
+        i, name = _TEXT_FIELD_FUNCS[node.func.id]
+        arg = node.args[i] if len(node.args) > i else next(
+            (k.value for k in node.keywords if k.arg == name), None)
+        todo, texts = [arg], []
+        while todo:
+            x = todo.pop()
+            if isinstance(x, ast.BinOp) and isinstance(x.op, ast.Add):
+                todo += [x.right, x.left]
+            elif isinstance(x, ast.Constant) and isinstance(x.value, str):
+                texts.append(x)
+        n = 0
+        for c in texts:
+            out, pos = [], 0
+            cursor = at(c.lineno, c.col_offset)
+            stop = at(c.end_lineno, c.end_col_offset)
+            for mo in _FMT_FIELD.finditer(c.value):
+                got = _field_formula(mo.group(1)) \
+                    if mo.group(1) is not None else None
+                if got is None:
+                    continue
+                expr, spec, lead = got
+                key = f"__f{n}"
+                n += 1
+                out += [c.value[pos:mo.start()], "{", key,
+                        f":{spec}" if spec else "", "}"]
+                pos = mo.end()
+                p = src.find(mo.group(0), cursor, stop)
+                if p >= 0:
+                    cursor = p + len(mo.group(0))
+                    p += 1 + lead
+                    line = src.count("\n", 0, p) + 1
+                    col = len(src[starts[line - 1]:p].encode("utf-8"))
+                for x in ast.walk(expr):
+                    if not hasattr(x, "lineno"):
+                        continue
+                    if p >= 0:
+                        x.col_offset += col if x.lineno == 1 else 0
+                        x.end_col_offset += col if x.end_lineno == 1 else 0
+                        x.lineno += line - 1
+                        x.end_lineno += line - 1
+                    else:
+                        ast.copy_location(x, c)
+                node.keywords.append(ast.copy_location(
+                    ast.keyword(arg=key, value=expr), expr))
+            if out:
+                c.value = "".join(out) + c.value[pos:]
+
+
+def parse_formula(src: str, mode: str = "exec") -> Any:
+    """`ast.parse` for formula text, with the formulas in the braces of its
+    literal texts read (_expand_text_fields). Every parse of a formula that
+    looks at its calls or names goes through here: what only the running
+    formula saw could slip past a check."""
+    tree = ast.parse(src, mode=mode)
+    if "{" in src:
+        _expand_text_fields(tree, src)
+    return tree
 
 
 def _refuse_engine_names(tree: ast.AST) -> None:
@@ -7948,7 +8078,14 @@ def _validate_tree(
                         | set(known_funcs) | set(extra_calls))
                 if fname in _ACTION_BUILTINS:
                     raise FormulaError(
-                        f"'{fname}' works in an action's own programs only.")
+                        f"'{fname}' works in an action's own programs only."
+                        + (" 💡 A function gives back a value its action "
+                           "tests: `return False` here, `if not hit(self, "
+                           "target): fail('no actions left')` in the "
+                           "action's body." if fname == "fail" else
+                           " 💡 Ask in the action's body and hand the answer "
+                           "to the function as an argument."
+                           if fname in ("choose", "choose_number") else ""))
                 ref = function_ref_text(fname)
                 hits = [] if ref else near_functions(fname, pool)
                 raise FormulaError(
@@ -8706,7 +8843,7 @@ class FormulaEngine:
             "__loop_tick": _loop_tick,
             "__index": _index,
             "__attr": lambda v, where, *names: _attr_read(
-                v, where, names, match),
+                v, where, names, match, ns),
             "__set_attr": lambda value, v, where, path: _attr_write(
                 v, where, path, value, match, _charge_put),
             "__return": _raise_return,
@@ -9387,7 +9524,9 @@ class FormulaEngine:
             if canon in _DIAGONAL_DIRECTIONS and not allow_diag:
                 raise FormulaError(
                     f"move_step: diagonal direction '{direction}' "
-                    f"requires allow_diagonal_movement=True."
+                    f"requires allow_diagonal_movement=True. "
+                    f"`direction_to(..., allow_diagonals=False)` gives a "
+                    f"straight one."
                 )
             # A one-cell WALK, the same as `!ent move <id> 1 <dir>`: it turns
             # the walker to face the step, checks the block_walk rule, fires
@@ -13560,10 +13699,11 @@ class FormulaEngine:
                 kw["self"] = _say_value(ctx.target)
             for k in _text_fields(t) - set(kw):
                 # A name of the formula itself: a local, what its action or
-                # hook binds, a !func's parameter (as say_format reads).
-                v = _formula_scope().get(k)
-                if v is not None and not callable(v):
-                    kw[k] = _say_value(v)
+                # hook binds, a !func's parameter (as say_format reads). One
+                # that holds None prints as `foe=foe` would.
+                scope = _formula_scope()
+                if k in scope and not callable(scope[k]):
+                    kw[k] = _say_value(scope[k])
             pos = tuple(_say_value(a) for a in args)
             try:
                 out = _fmt(t, *pos, _limit=size_limit, **kw)
@@ -13580,7 +13720,18 @@ class FormulaEngine:
                             f"fmt(...): the text is longer than "
                             f"formula_size_limit ({size_limit}).")
             except FormulaError as ex:
-                raise FormulaError(str(ex).replace("fmt(...)", f"{fname}(...)"))
+                msg = str(ex).replace("fmt(...)", f"{fname}(...)")
+                lacks = re.search(r"no (\w+)= argument for", msg)
+                if lacks and not FORMULA_TEXT_HIDDEN.get():
+                    k = lacks.group(1)
+                    e = match.entities.get(ctx.target or "")
+                    where = (f"entity[self].{k}" if e is not None
+                             and k in e.vars and not match.var_hidden(e, k)
+                             else f"match.{k}" if k in match.vars else "")
+                    if where:
+                        msg += (f" 💡 A var is handed over: "
+                                f"`{fname}('... {{{k}}}', {k}={where})`.")
+                raise FormulaError(msg)
             return out
 
         def _say(text: Any, *args: Any, private: Any = False,
@@ -13596,7 +13747,9 @@ class FormulaEngine:
             sees it (a disguise's name to a view it fools), a list of ids
             each name. {self} is the formula's unit, and a field without an
             argument reads the formula's own name: a local, or what its
-            action or hook binds ({target}, {killer}). The line is about
+            action or hook binds ({target}, {killer}). A field may hold a
+            formula: say('{self} has {entity[self].hp} hp'), {match.gold},
+            {n * 2}. The line is about
             `self` (a channel whose view can't see that unit drops it, as it
             drops death lines); about=<unit> names another, about=None shows
             it to every view. private=True shows it to hosts only: in this
@@ -15668,7 +15821,7 @@ class FormulaEngine:
                 raise FormulaError(
                     "turn_index() is unavailable under turn_mode team: a "
                     "whole side acts. Read current_team() and side_units().")
-            return int(match.active_index)
+            return int(match.pointed_index()) if match.turn_order else 0
         ns["turn_index"] = _turn_index
 
         def _atb_threshold() -> Any:
@@ -18366,7 +18519,7 @@ class FormulaEngine:
         `syntax` leads a syntax error's message."""
         known_funcs = self._known_funcs()
         try:
-            full = ast.parse(normalize_body_source(src), mode="exec")
+            full = parse_formula(normalize_body_source(src))
         except SyntaxError as e:
             raise FormulaError(f"{syntax}{e.msg}")
         _refuse_engine_names(full)
@@ -18437,7 +18590,7 @@ class FormulaEngine:
         # line breaks as they were typed in chat (two characters).
         src = normalize_body_source(src)
         try:
-            tree = ast.parse(src, mode=mode)
+            tree = parse_formula(src, mode)
         except SyntaxError as e:
             if mode == "eval" and _RETURN_WORD.search(src):
                 raise FormulaError(_RETURN_IN_EXPRESSION)
@@ -18588,7 +18741,7 @@ class FormulaEngine:
         src = normalize_body_source(src)
         prog = "action" if action_mode else "exec"      # for the hints
         try:
-            full = ast.parse(src, mode="exec")
+            full = parse_formula(src)
         except SyntaxError as e:
             raise _hinted(FormulaError(_syntax_error_text(e, src)), src,
                           "exec", self._match)
@@ -19012,7 +19165,7 @@ def program_locals(src: str) -> "frozenset[str]":
     """The bare-name locals program `src` binds (empty when it doesn't
     parse): an action's `prepare` locals, which its body starts with."""
     try:
-        tree = ast.parse(src or "", mode="exec")
+        tree = parse_formula(src or "")
     except SyntaxError:
         return frozenset()
     return frozenset(_collect_action_locals(tree))
@@ -19068,7 +19221,7 @@ def unknown_calls(src: Any, known_funcs: Any = ()) -> List[str]:
     if not isinstance(src, str) or not src.strip():
         return []
     try:
-        tree = ast.parse(normalize_body_source(src), mode="exec")
+        tree = parse_formula(normalize_body_source(src))
     except SyntaxError:
         return []
     builtin = (set(_MATCH_FUNC_NAMES) | set(_ALLOWED_FUNCS)

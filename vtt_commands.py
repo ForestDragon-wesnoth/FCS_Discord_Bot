@@ -11,7 +11,7 @@ from logic import held_arrivals as logic_held_arrivals, ID_RE
 from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
 from logic import _rel_get, _rel_set, _rel_del, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
 from logic import Refusal, refuse, is_refusal, Lines, REFUSAL_PREFIXES
-from logic import by_name, name_key, PASSIVE_ERRORS_KEY
+from logic import by_name, name_key, PASSIVE_ERRORS_KEY, modifier_op_problems, typed_data, _FORMULA_RECORD_KEYS
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
@@ -2334,6 +2334,18 @@ def _keyword_lines(mgr: MatchManager, scope: Tuple[Any, ...],
     return out
 
 
+def _modifier_lines(m: Optional[Match], path: str, value: Any) -> str:
+    """The ⚠️ lines (each after a line break) for modifier records with an
+    unknown op in what a GM stored at `path` outside a unit's vars (a
+    status, team, map or match data, a template); a unit's are named by
+    data_write_warnings."""
+    rules = getattr(m, "rules", None) or {}
+    if not rules.get("data_warnings", True):
+        return ""
+    return "".join(f"\n⚠️ `{where}`: {why}."
+                   for where, why in modifier_op_problems(path, value)[:3])
+
+
 def _unit_keyword_lines(mgr: MatchManager, m: Match, eid: str, path: str,
                         value: Any) -> List[str]:
     """`_keyword_lines` for a typed unit write: quiet inside an action's
@@ -3751,6 +3763,16 @@ ZONE_ACTION_USAGE = ("list | remove <action> | reach <n|-> | tags "
                      "<<tag ...> | -> | <action> <field> <value ...>")
 
 
+def _json_list_hint(raw: str) -> str:
+    """For a list of bare or single-quoted words, the list to type."""
+    if raw[:1] != "[" or re.search(r"[\[{\"]", raw[1:]):
+        return ""
+    items = [x.strip().strip("'") for x in raw[1:-1].split(",")]
+    shown = json.dumps([_parse_scalar(x) if x else x for x in items],
+                       ensure_ascii=False)
+    return f" The list is `{shown}`."
+
+
 def _json_quotes_hint(raw: str) -> str:
     """For a JSON word without a `"`: the command line took its quotes."""
     if '"' in raw or not re.search(r"[A-Za-z]", raw):
@@ -3846,7 +3868,7 @@ def _zone_action_edit(holder: Dict[str, Any], words: List[str], what: str,
         value: Any = normalize_body_source(raw)
     elif raw[:1] in ("[", "{"):
         try:
-            value = json.loads(raw)
+            value = typed_data(raw)
         except ValueError as ex:
             raise VTTError(f"`{field}`: not valid JSON ({ex})."
                            + _json_quotes_hint(raw))
@@ -4075,7 +4097,12 @@ _CROSS_REFS: Dict[Tuple[str, ...], str] = {
     ("cast",): "to use an action: `!action <id> <name> [target]`",
     ("actions",): "to list a unit's actions: `!action list <id>`",
     ("teleport",): "to move a unit to a cell: `!ent tp <id> <x> <y>`",
-    ("end",): "to end the turn: `!turn next`",
+    ("end",): ("to end the turn: `!turn next`; the `end` of an `if` or a "
+               "`repeat` is a line of a macro (`!macro set <name>`, its lines "
+               "under it)"),
+    **{(w,): ("it is a line of a macro: `!macro set <name>`, then its lines "
+              "under it without their `!`, or on one line with `;` between")
+       for w in ("if", "elif", "else", "repeat", "let", "fail", "cue")},
     ("skip",): "to end the turn: `!turn next`",
     ("rule",): "a gamerule is set with `!system set <system> <rule> <value>`",
     ("rules",): "the gamerules: `!system rules`",
@@ -4183,8 +4210,8 @@ _CROSS_REFS: Dict[Tuple[str, ...], str] = {
     ("turn", "start"): "to begin play: `!turn next`",
     ("turn", "begin"): "to begin play: `!turn next`",
     ("map", "size"): "to resize the map: `!map resize <w> <h>`",
-    ("zone", "new"): ("to give a zone cells: `!zone add <name> <x> <y>` or "
-                      "`!zone fill <name> <shape ...>`; one cell of a "
+    ("zone", "new"): ("to give a zone more cells: `!zone add <name> <x> "
+                      "<y>` or `!zone fill <name> <shape ...>`; one cell of a "
                       "definition: `!zone place <def> <x> <y>`"),
     ("ent", "status"): ("to give a status with a level or a duration: "
                         "`!status apply <eid> <name> [level] [duration]`"),
@@ -4502,6 +4529,20 @@ def _canonical_sub(name: str, args: List[str]) -> List[str]:
         # `!tile def list` and `!zone def list` list; this made a status
         # named `list`.
         args = ["list"]
+    if name == "ent" and len(args) > 3 and str(args[0]).lower() in (
+            "damage", "heal"):
+        # `attacker=orc`, deal_damage()'s and heal()'s word for `from=`.
+        args = list(args[:3]) + [
+            re.sub(r"(?i)\A(?:attacker|giver|dealer|by)=", "from=", str(a))
+            for a in args[3:]]
+    if name == "tile" and len(args) > 2 and str(args[0]).lower() == "fill" \
+            and re.match(r"[A-Za-z_][\w-]*\Z", str(args[1])) \
+            and str(args[1]).lower() not in SHAPE_KINDS:
+        # `!tile fill wood 1 1 3 3` lays a template, as place_area.
+        args = ["place_area"] + list(args[1:])
+    if name == "tile" and len(args) > 5 and str(args[0]).lower() == "place" \
+            and all(_is_number_word(str(a)) for a in args[2:6]):
+        args = ["place_area"] + list(args[1:])      # two corners
     if name == "status" and len(args) > 4 \
             and str(args[0]).lower() in ("apply", "force"):
         # `!status apply orc burn level 2 duration 3`, the keys as words.
@@ -4817,6 +4858,36 @@ _STATUS_SETTERS = frozenset({
     "visibility", "on_death", "team_while"})
 
 
+def _loose_list_tip(args: List[str]) -> str:
+    """For a list or a dict typed with spaces and without the quotes its
+    texts need (`[trample, big axe]`), split into words by them: how it is
+    typed. "" when no such words stand there."""
+    for i, a in enumerate(args):
+        start = re.match(r"(?:[\w.]+=)?([\[{])", str(a))
+        if start is None:
+            continue
+        text, close = "", {"[": "]", "{": "}"}[start.group(1)]
+        for a2 in args[i:]:
+            text += (" " if text else "") + str(a2)
+            if text.count(start.group(1)) <= text.count(close):
+                break
+        text = text[start.start(1):]
+        if text.count(start.group(1)) > text.count(close) and any(
+                str(x).count(close) > str(x).count(start.group(1))
+                for x in args[:i]):
+            # The option went behind the words that followed it.
+            text = '[a, "b c"]' if close == "]" else "{ }"
+        if " " not in text or text[-1] != close:
+            return ""
+        if close == "}":
+            return ("a dict is typed with its keys and texts in quotes: "
+                    "`{\"key\": \"some text\", \"n\": 2}`")
+        shown = _json_list_hint(text) or ' The list is `["sword", 3]`.'
+        return ("the texts of a list stand in quotes:"
+                + shown.replace(" The list is", "").rstrip("."))
+    return ""
+
+
 def _stray_refusal_parts(name: str, tails: List[str], words: List[str],
                          args: List[str], extra: List[str], subs: Any,
                          from_root: bool
@@ -4850,6 +4921,9 @@ def _stray_refusal_parts(name: str, tails: List[str], words: List[str],
     # another command (`!status remove hero burn`) points there too.
     xref = (_CROSS_REFS.get((name, args[0].lower()))
             if args and (not from_root or hint) else None)
+    loose = _loose_list_tip(args)
+    if loose:
+        reorder, did, xref = None, "", loose
     tip = f"\n💡 {xref[0].upper()}{xref[1:]}." if xref and not reorder else ""
     return (Refusal(f"❌ Unexpected `{' '.join(extra)}` — usage: {forms}{hint}."
             f"{did} Quote a value that contains spaces.{tip}"), reorder)
@@ -5182,9 +5256,17 @@ def _pair_writes(registry: "CommandRegistry", name: str, args: List[str]
     and its value (`!tile def data wood defense=60 cost=2`, which stored a
     value under the path `defense=60`): (the args of each pair's write, a
     refusal). (None, None) for any other command line."""
+    if "=" in args[1:-1]:       # `cost = 2 name = "Dark wood"`
+        out: List[str] = []
+        for a in args:
+            if len(out) > 1 and out[-1] == "=" and "=" not in out[-2]:
+                out[-2:] = [f"{out[-2]}={a}"]
+            else:
+                out.append(a)
+        args = out
     first = next((i for i, a in enumerate(args) if _PAIR_WORD.match(a)), None)
     if not first:
-        return None, None
+        return None, _add_to_path(name, args)
     for form in _write_forms(registry, name):
         head, keys = form[:-1], form[-1]
         shape = any(_is_variadic(t) for t in head)
@@ -5201,10 +5283,15 @@ def _pair_writes(registry: "CommandRegistry", name: str, args: List[str]
         if shape:
             # (`!tile fill water rect ...` places a template, whose data
             # its `key=value` words are.)
-            if len(lead) <= len(head) or \
-                    lead[0].lower() != head[0].lower() or not re.match(
-                        r"(?:rect|burst|cone|line)$|cells:", lead[1], re.I):
+            if len(lead) == 2 and re.fullmatch(r"[(\[].*[)\]]", lead[1]):
+                lead = _typed_cells(registry, name, lead + ["a", "1"])[:-2]
+            if len(lead) <= len(head) - (lead[-1][:6].lower() == "cells:") \
+                    or lead[0].lower() != head[0].lower() or not re.match(
+                        r"(?:rect|burst|cone|line|-?\d+)$|cells:", lead[1],
+                        re.I):
                 continue
+            if at == len(args) - 1 and _past_shape(lead[1:], args[:at]):
+                return None, None       # `rect 1 1 2 2 note "a=b"`
         elif len(lead) != len(head) or not all(
                 t[0] == "<" and ("|" not in t or w.lower()
                                  in t.strip("<>").lower().split("|"))
@@ -5229,6 +5316,48 @@ def _pair_writes(registry: "CommandRegistry", name: str, args: List[str]
         return [lead + opts + [k, v] if shape else lead + [k, v] + opts
                 for k, v in pairs], None
     return None, None
+
+
+def _past_shape(words: List[str], args: List[str]) -> List[str]:
+    """The words after a shape that belong to none (`note` of `rect 1 1 2 2
+    note`): no number, metric or shape option."""
+    kind, i = words[0].lower(), 1
+    if kind.startswith("cells:"):
+        i = next((n for n, w in enumerate(words) if ":" not in w), len(words))
+    elif kind in SHAPE_KINDS:
+        points = 2 if kind in ("rect", "line") else int(not any(
+            a.lower().startswith("from=") for a in args))
+        for _ in range(points):
+            i += 2 if i < len(words) and _is_number_word(words[i]) else 1
+        i += {"burst": 1, "cone": 2}.get(kind, 0)
+    return [w for w in words[i:] if not _is_number_word(w)
+            and w.lower() not in (*_DIST_METRICS, "los", "cover")]
+
+
+def _add_to_path(name: str, args: List[str]) -> Optional[str]:
+    """`!ent set_var bob mana += 5`: the refusal naming `!ent var_add`,
+    which adds to a var of a unit or of a store."""
+    at = next((i for i, a in enumerate(args) if a in ("+=", "-=")), 0)
+    words = [str(a).lower() for a in args[:2]]
+    owner = None
+    if at == 3 and at + 1 < len(args):
+        if words[0] == "set_var" and name in ("ent", "corpse"):
+            owner = args[1]
+        elif words[0] == "set" and name in ("team", "zone"):
+            owner = f"{name}:{args[1]}"
+        elif words == ["var", "set"] and name == "match":
+            owner = "match"
+        elif words == ["var", "set"] and name == "map":
+            owner = "map:" + next((a[4:] for a in args if a.lower().startswith(
+                "map=")), "<map>")
+    if owner is None:
+        return None
+    n = args[at + 1]
+    if args[at] == "-=":
+        n = n[1:] if n.startswith("-") else f"-{n}"
+    return Refusal(
+        f"❌ `{args[at]}` is written in formulas. `!ent var_add {owner} "
+        f"{args[at - 1]} {n}` changes a number a unit or a store holds.")
 
 
 def _pair_shown(pair: str, after: str) -> Tuple[str, str]:
@@ -6353,6 +6482,13 @@ def _description_statuses(m: Match, status: Dict[str, Any]) -> List[str]:
                                sctx)
         sctx = _hide_formula_fields(sctx)
         sctx["name"] = name
+        level = sctx.get("level")
+        sctx.setdefault("stacked", level if isinstance(level, (int, float))
+                        and level > 1 else "")
+        if sctx.get("description") is None:
+            # Described after the unit got it.
+            sctx["description"] = ((m.status_definitions.get(name) or {}).get(
+                "data") or {}).get("description")
         for key in ("duration", "description"):
             if sctx.get(key) is None:
                 sctx[key] = ""
@@ -7202,12 +7338,17 @@ def _json_value(token: str, field: str) -> Any:
     last = str(field or "").rsplit(".", 1)[-1]
     if last in formula_index.FIELD_MODES:
         return None             # the text of a formula: `[target]`
-
-    def no_const(word: str) -> Any:
-        raise ValueError(f"{word} isn't a JSON value")
+    if field and _program_field(field):
+        # A stored formula (#656): a record of its params and body is data,
+        # anything else (`['a', self]`) the formula's text.
+        try:
+            value = typed_data(text)
+        except (ValueError, RecursionError):
+            return None
+        return value if isinstance(value, dict) and value \
+            and set(value) <= _FORMULA_RECORD_KEYS else None
     try:
-        # (strict=False: a real line break inside a JSON text is one.)
-        value = json.loads(text, parse_constant=no_const, strict=False)
+        value = typed_data(text)
         return value if isinstance(value, (dict, list)) else None
     except RecursionError:
         raise VTTError(f"That JSON nests too deep; a stored value holds at "
@@ -7220,7 +7361,9 @@ def _json_value(token: str, field: str) -> Any:
                 sink.append(
                     "⚠️ " + (f"`{field}`" if field else "That value")
                     + f" is stored as text: it isn't valid JSON ({ex})."
-                    + (_json_quotes_hint(text) if '"' not in text
+                    + _json_list_hint(text)
+                    + ("" if text[0] == "[" else
+                       _json_quotes_hint(text) if '"' not in text
                        and "'" not in text else
                        " JSON puts double quotes around keys and texts: "
                        "wrap it in single quotes, "
@@ -7228,9 +7371,10 @@ def _json_value(token: str, field: str) -> Any:
         return None
 
 
-# What a JSON object typed without its quotes, or with single ones, starts
-# as: `{key: ...}`, `{'key': ...}`.
-_JSON_LIKE_RE = re.compile(r"""\{\s*(["']?)[\w.\- ]+\1\s*:""")
+# What a JSON object or list typed without its quotes, or with single ones,
+# starts as: `{key: ...}`, `{'key': ...}`, `[sword, shield]`, `['a', 'b']`.
+_JSON_LIKE_RE = re.compile(
+    r"""(?:\{\s*(["']?)[\w.\- ]+\1\s*:|\[\s*(["']?)[\w.\- ]+\2\s*,)""")
 
 
 def _dict_keys(value: Any) -> Set[str]:
@@ -7438,7 +7582,7 @@ def _passive_field_edit(sub: str, p: Any, words: List[str], label: str,
         return True, f"Deleted {label} data `{path}`."
     if raw[:1] in ("[", "{"):
         try:
-            value = json.loads(raw)
+            value = typed_data(raw)
         except ValueError as ex:
             raise VTTError(f"`{raw}` isn't JSON: {ex}."
                            + _json_quotes_hint(raw))
@@ -8586,7 +8730,8 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             path = args[2]
             value = _parse_scalar(args[3], path)
             value = m.match_var_write(path, value)
-            return await ctx.send(f"match var `{path}` = {value!r}")
+            return await ctx.send(f"match var `{path}` = {value!r}"
+                                  + _modifier_lines(m, path, value))
         if vsub == "get":
             if await return_help_if_not_enough_args(ctx, args, 3, "match", "var"):
                 return
@@ -10509,7 +10654,7 @@ _SENTENCES: Dict[str, str] = {
     "deny": rf"{_WORD}\s+",
     "history": r"note\s+",
     **dict.fromkeys(("macro", "alias", "table", "func", "watch", "selector",
-                     "tile", "zone"), _DESCRIBE_HEAD),
+                     "tile", "zone", "status"), _DESCRIBE_HEAD),
     "template": rf"notes\s+{_WORD}\s+",
     "system": rf"describe\s+{_WORD}\s+|(?!describe\b)\w+\s+describe\s+"
               rf"{_WORD}\s+{_WORD}\s+",
@@ -10820,21 +10965,26 @@ _SCHEDULE_ADD = re.compile(
 
 # A value set with a `=` between the path and it (`!ent set_var hero mana =
 # 5`, `!system set default hp_var = health`).
-_SPACED_EQUALS = {root: re.compile(rf"(\s*{head})\s+=\s+(?=\S)", re.I)
+# The path holds no quote and no `=` itself (`note="x = 1"`).
+_SPACED_EQUALS = {root: re.compile(
+    rf"""(\s*{head})[^\s"'=]+\s+(=)\s+(?=\S)""", re.I)
                   for root, head in {
-    "ent": r"set_var\s+\S+\s+\S+",
-    "match": r"var\s+set\s+\S+", "map": r"var\s+set\s+\S+",
-    "team": r"set\s+\S+\s+\S+", "zone": r"set\s+\S+\s+\S+",
-    "system": r"set\s+\S+\s+\S+", "defvar": r"add\s+\S+"}.items()}
+    "ent": r"set_var\s+\S+\s+",
+    "match": r"var\s+set\s+", "map": r"var\s+set\s+",
+    "team": r"set\s+\S+\s+", "zone": r"set\s+\S+\s+",
+    "system": r"set\s+\S+\s+", "defvar": r"add\s+"}.items()}
+# More than one of them (`mana = 5 rage = 3`): _pair_writes reads the words.
+_SPACED_PAIRS = re.compile(
+    rf"""(?:[^\s"'=]+\s+=\s+{_OPT_VALUE}(?!\S)\s*){{2,}}\Z""", re.S)
 
 
 def _typed_form(root: str, tail: str) -> str:
     """The text after a command's root with a form people type written as the
     command takes it (_plain_signature, _STEP_WORDS, _SPACED_EQUALS)."""
     spaced = _SPACED_EQUALS.get(root)
-    if spaced is not None:
-        tail = spaced.sub(r"\1 ", tail, count=1) if spaced.match(tail) \
-            else tail
+    mo = spaced.match(tail) if spaced is not None else None
+    if mo is not None and not _SPACED_PAIRS.match(tail, mo.end(1)):
+        tail = tail[:mo.start(2)] + tail[mo.end(2):].lstrip()
     if root == "schedule":  # `!schedule add round 2 ...`
         return _SCHEDULE_ADD.sub("", tail, count=1)
     if root == "map":       # `!map random free rect 1 1 4 4`
@@ -10848,7 +10998,7 @@ def _typed_form(root: str, tail: str) -> str:
             return (mo.group("head") + (f"{word}=" if move
                                         else f"side={word} ")
                     + tail[mo.end():])
-    return _plain_signature(root, tail)
+    return _plain_signature(root, _spaced_params(root, tail))
 
 
 def _plain_signature(root: str, tail: str) -> str:
@@ -10887,6 +11037,36 @@ def _plain_signature(root: str, tail: str) -> str:
         word = f'"{word}"' if '"' not in word else f"'{word}'"
     rest = re.sub(r"^\s*(?::|=(?!=))", " ", tail[at:])
     return f"{tail[:mo.end() - 1]} {word} {rest.lstrip()}".rstrip()
+
+
+# `!func def play u, card <body>`: a parameter list with spaces around its
+# commas (`(?<=...)` a name before it).
+_PARAM = r"[A-Za-z_]\w*(?:\s*=\s*(?:'[^']*'|\"[^\"]*\"|[^\s,'\"]+))?"
+_SPACED_PARAMS = re.compile(
+    rf"(\s*(?P<sys>func\s+)?(?:{'|'.join(_CREATE_WORDS)})\s+"
+    rf"(?(sys)\S+\s+)[A-Za-z_]\w*\s+)"
+    rf"(?P<params>{_PARAM}(?:\s*,\s*{_PARAM})+)(?=\s)", re.I)
+
+
+def _spaced_params(root: str, tail: str) -> str:
+    """A `!func def` whose parameters stand with spaces after the commas
+    (`!func def play u, card "..."`), with the one word the command takes
+    (`u,card`). A body that is itself a list (`a, b + 1`) stays."""
+    if root not in ("func", "system"):
+        return tail
+    mo = _SPACED_PARAMS.match(tail)
+    if mo is None or bool(mo.group("sys")) != (root == "system") \
+            or not re.search(r"\s", mo.group("params")):
+        return tail
+    body = tail[mo.end():].strip()
+    text = _straight_quotes(body)
+    if not body or _parses(tail[mo.start("params"):].strip()) \
+            or not (_starts_quoted(text) or text[0] == "`" or _parses(body)):
+        return tail
+    word = re.sub(r"\s*([,=])\s*", r"\1", mo.group("params"))
+    if re.search(r"\s", word):
+        return tail                 # a default text with a space: its own quotes
+    return f"{tail[:mo.start('params')]}{word} {body}"
 
 
 def _func_params_end(rest: str) -> int:
@@ -11222,34 +11402,33 @@ def _code_span(text: str, i: int) -> Optional[Tuple[int, str]]:
 def _json_span(text: str, i: int) -> Optional[int]:
     """Where the JSON object or list typed without quotes around it from
     `text[i]` on ends (a word of its own, or the value of a `key=`), or
-    None when what stands there is no JSON: its double quotes and spaces
-    are part of it (`slots {"back": {"capacity": 2}}`)."""
+    None when what stands there is no JSON: its quotes and spaces are part
+    of it (`slots {"back": {"capacity": 2}}`, and `['a', 3]`, the way a
+    reply prints a list)."""
     if i and not (text[i - 1].isspace() or text[i - 1] == "="):
         return None
-    depth, in_str, j, n = 0, False, i, len(text)
+    depth, in_str, j, n = 0, "", i, len(text)
     while j < n:
         ch = text[j]
         if in_str:
             if ch == "\\":
                 j += 1
-            elif ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
+            elif ch == in_str:
+                in_str = ""
+        elif ch in "\"'":
+            in_str = ch
         elif ch in "{[":
             depth += 1
         elif ch in "}]":
             depth -= 1
             if depth == 0:
                 break
-        elif ch == "'":
-            return None
         j += 1
     j += 1
     if j > n or (j < n and not text[j].isspace()):
         return None
     try:
-        json.loads(text[i:j], strict=False)
+        typed_data(text[i:j])
     except (ValueError, RecursionError):
         return None
     return j
@@ -11567,6 +11746,15 @@ def _script_goes_on(line: str) -> Optional[Tuple[str, bool]]:
     return "\\n", not body
 
 
+def _bare_script(line: str) -> bool:
+    """Whether `line` (without its `!`) is the head of a script and nothing
+    more: `batch`, `macro set go`."""
+    if line.strip().lower() in ("batch", "batch strict"):
+        return True
+    got = _script_goes_on(line)
+    return got is not None and got[0] == "\\n" and got[1]
+
+
 def _macro_line(text: str) -> bool:
     """Whether a chat line reads as a line of a macro: a command, a control
     word, a `$name`."""
@@ -11586,6 +11774,7 @@ def message_commands(content: str, prefix: str = "!") -> List[str]:
     every = content.splitlines()
     at, gap = 0, 0
     script: Optional[Tuple[str, bool]] = None
+    banged = False      # the script's lines are typed with their prefix
 
     def bare(line: str) -> str:
         s = line.lstrip()
@@ -11600,6 +11789,17 @@ def message_commands(content: str, prefix: str = "!") -> List[str]:
         if out and in_fence(bare(out[-1]), every[at - 1:]):
             out[-1] += "\n" + ln.rstrip()      # a ``` block, as typed
             continue
+        if out and script is not None and script[1]:
+            # The first line under a bare `!macro set go` or `!batch` typed
+            # with its prefix: so are the others, up to a blank line or the
+            # next script (`!turn next` ran and no macro was saved).
+            last = bare(out[-1])
+            if not s:
+                script, banged = (None, False) if banged else (script, False)
+            elif own and not (_script_goes_on(bare(s)) or ("", False))[1] \
+                    and (banged or _bare_script(last)):
+                banged, own = True, False
+                ln = s = bare(s)
         if out and not own:
             last = bare(out[-1])
             head = last.split("\n", 1)[0]
@@ -11630,8 +11830,8 @@ def message_commands(content: str, prefix: str = "!") -> List[str]:
                         out[-1] += "\\n" + ln.rstrip()
                         continue
                 else:
-                    first = last.strip().lower() in ("batch", "batch strict")
-                    out[-1] += (" " if first else script[0]) + s
+                    out[-1] += (" " if _bare_script(last)
+                                else script[0]) + s
                     if script[0] == " ":        # `... ;` and one more line
                         script = _script_goes_on(bare(out[-1]))
                     continue
@@ -11656,7 +11856,7 @@ def message_commands(content: str, prefix: str = "!") -> List[str]:
         if not s or s.startswith("#"):
             continue
         out.append(ln)
-        gap = 0
+        gap, banged = 0, False
         script = _script_goes_on(bare(ln)) if own else None
     return out
 
@@ -13414,11 +13614,18 @@ def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
         on = bool(mgr.system_value(s_, "data_warnings")
                   if s_ is not None else True)
     scope = ("template", name)
+
+    def ops(at: str, held: Any) -> List[str]:
+        return [f"⚠️ `{where}`: {why}." for where, why in
+                (modifier_op_problems(at, held) if on else [])]
     if one is not None:
-        return _keyword_lines(mgr, scope, None, one[0], one[1], on=on)
+        return (_keyword_lines(mgr, scope, None, one[0], one[1], on=on)
+                + ops(one[0], one[1]))
     if not isinstance(data, dict):
         return []
-    out: List[str] = []
+    out: List[str] = [
+        ln for field in ("data", "vars", "status", "parts")
+        for ln in ops(field, data.get(field))]
     if data.get("kind") == "partial":
         out += _keyword_lines(mgr, scope, None, "", data.get("data"), on=on)
     else:
@@ -20038,7 +20245,9 @@ async def _system_status(ctx: ReplyContext, args: List[str],
             if not (isinstance(d.get("tick"), str) and d["tick"].strip()):
                 bits.append("no tick")
             src = "" if name in s.status_definitions else " (inherited)"
-            lines.append(f"- `{name}` ({', '.join(bits)}){src}")
+            lines.append(f"- `{name}` ({', '.join(bits)}){src}"
+                         + _description_tail(text=(d.get("data") or {}
+                                                   ).get("description")))
         return await ctx.send("\n".join(lines + _system_hidden_line(s, kind)))
     name = args[3]
     if action == "promote":
@@ -20979,6 +21188,7 @@ registry.annotate_sub(
         "stack <system> <name> <layered|layered_sum|refresh|add_level|extend|replace|none> | "
         "maxlevel <system> <name> <n> | maxduration <system> <name> <n|-> | "
         "data <system> <name> <path> <value> | "
+        "describe <system> <name> [<text ...> | -] | "
         "tick_priority <system> <name> <n|-> | "
         "resist_affects <system> <name> <level|duration|both|-> | "
         "resist_rounding <system> <name> <floor|ceil|round|-> | "
@@ -21966,8 +22176,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # The second unit a subcommand names (a transform's form is a var
         # path on the unit when one holds a dict there, else a unit).
         if len(args) >= 3 and (
-                sub in ("swap", "diff", "store_entity_into_var",
-                        "store_entity")
+                sub in ("swap", "diff")
+                or (sub in ("store_entity_into_var", "store_entity")
+                    and not parse_store_ref(args[2]))
                 or (sub in ("transform", "replace") and not isinstance(
                     _var_at(m.entities[_resolve_eid(m, args[1])].vars,
                             args[2]), dict))):
@@ -22026,7 +22237,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             node[segs[-1]] = checked_new_var(
                 key, _parse_scalar(raw, segs[-1]), m.rules.get,
                 f"`{key}=`", known_funcs=m.formula_functions.keys())
-        args = positional
+        typed, args = args, positional
         if await return_help_if_not_enough_args(ctx, args, 6, "ent", "add"):
             return
         _check_tail(args, 7, ("map",), "!ent add <id> <name> <hp> <x> <y> [init] "
@@ -22039,7 +22250,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             init = int(args[6]) if len(args) >= 7 else None
         except ValueError:
             return await refuse(ctx, _not_whole(
-                "hp, x, y (and init)", "ent", args, 3, 7))
+                "hp, x, y (and init)", "ent", args, 3, 7, typed))
         # Populate vars using the match's game-system variable names
         hp_var = m.rules.get("hp_var", "hp")
         max_hp_var = m.rules.get("max_hp_var", "max_hp")
@@ -23495,10 +23706,22 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         src_id = _resolve_eid(m, args[1])
         if src_id not in m.entities:
             raise NotFound(f"Source entity '{src_id}' not found.")
+        dest_path = args[3]
+        sref = _ent_store_end(ctx, m, args[2])
+        if sref is not None:
+            # A store (#436): a bench of creatures in a team's data, the
+            # monster a trap zone holds.
+            m.store_write(*sref, dest_path,
+                          m.capture_statblock(m.entities[src_id]))
+            label = m.store_label(*sref)
+            owner = ":".join(x for x in sref if x)
+            return await ctx.send(
+                f"Stored a template of `{src_id}` in {label} at "
+                f"`{dest_path}` (id/position stripped — ready to "
+                f"`summon(var_get('{owner}', '{dest_path}'), x, y)`).")
         dest_id = _resolve_eid(m, args[2])
         if dest_id not in m.entities:
             raise NotFound(f"Destination entity '{dest_id}' not found.")
-        dest_path = args[3]
         template = m.capture_statblock(m.entities[src_id])
         hook_log = m.entities[dest_id].write_var(dest_path, template) or []
         return await ctx.send("\n".join(
@@ -24020,11 +24243,12 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "ent", "store_entity_into_var",
-    usage="!ent store_entity_into_var <src_id> <dest_id> <dest_path>",
+    usage="!ent store_entity_into_var <src_id> <dest_id|store> <dest_path>",
     desc=(
         "Snapshot `<src_id>` into a summon-ready template dict (id and "
         "position stripped) and store it at `<dest_id>`'s "
-        "vars.<dest_path>. The ergonomic way to build a summon "
+        "vars.<dest_path> (or in a store: `team:red`, `zone:pit`, "
+        "`map:main`, `match`). The ergonomic way to build a summon "
         "blueprint: configure a real entity, then capture it into the "
         "summoner's vars (or a tile via formulas). Afterwards a "
         "formula can instantiate copies with "
@@ -24239,13 +24463,18 @@ async def turn_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # Like !list, the order leaves out units this channel's POV can't
         # see and shows a disguise's decoy name (pov_filters_queries).
         pov = _query_pov(ctx, m)
+        at = m.pointed_index() if m.turn_order else 0
+        waits = (" — next: the unit whose turn it was is gone"
+                 if m.turn_vacated and m.extra_turn is None
+                 and not m.extra_group else "")
         for idx, eid in enumerate(m.turn_order):
-            mark = "➡️" if idx == m.active_index else "  "
+            mark = "➡️" if idx == at else "  "
             e = m.entities.get(eid)
             if e and not _pov_hides(m, pov, eid):
                 order_lines.append(
                     f"{mark} `{eid}` **{m.entity_display_name(e, pov)}** "
-                    f"({init_label} {e.initiative})")
+                    f"({init_label} {e.initiative})"
+                    + (waits if idx == at else ""))
         out = "Turn order:\n" + ("\n".join(order_lines) or "(empty)")
         extra = _extra_turn_lines(m, pov)
         if extra:
@@ -25184,7 +25413,20 @@ def _filter_unit_lines_now(text: str, ctx: ReplyContext,
                             int(mo.group(3)), int(mo.group(4)),
                             mo.group(5)):
             out.append(UNIT_LINE_RE.sub("", line))
-    return "\n".join(out).replace(SOFT_BREAK, "\n")
+    return "\n".join(_folded_warnings(out)).replace(SOFT_BREAK, "\n")
+
+
+def _folded_warnings(lines: List[str]) -> List[str]:
+    """`lines` with a warning repeated right after itself printed once and
+    counted: a broken on_entity_step passive says the same at every step."""
+    out: List[str] = []
+    for line, same in itertools.groupby(lines):
+        n = sum(1 for _ in same)
+        if n > 1 and line.lstrip().startswith("⚠️"):
+            out.append(f"{line} (×{n})")
+        else:
+            out += [line] * n
+    return out
 
 
 class _UnitLineCtx:
@@ -26124,6 +26366,15 @@ SHAPE_HELP = (
     "area_cover_unit), `metric=`, `end=` / `origin=` (a cone).")
 
 
+def _shape_stray(word: str) -> str:
+    """The start of the refusal of an option a shape command doesn't take."""
+    near = difflib.get_close_matches(
+        word.split("=", 1)[0].lower(), [*SHAPE_OPTIONS, "map"], n=1,
+        cutoff=0.6)
+    return f"Unexpected `{word}`" + (
+        f" (did you mean `{near[0]}=`?)" if near else "")
+
+
 def _shape_split(args: List[str]) -> Tuple[List[str], Dict[str, Any],
                                            List[str]]:
     """(the shape's words, its options, the other key=value words) of a
@@ -26153,7 +26404,7 @@ def _shape_split(args: List[str]) -> Tuple[List[str], Dict[str, Any],
 
 
 def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
-                 shorthand: Tuple[str, ...] = (), keep_voids: bool = False,
+                 keep_voids: bool = False,
                  pov: Optional[str] = None, usage: str = "",
                  shares: Optional[Dict[Tuple[int, int], float]] = None,
                  fog_view: bool = False
@@ -26161,8 +26412,8 @@ def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
     """#594: (description, cells by row) of a shape (SHAPE_HELP) on map
     `mp`, the one grammar `!map preview`, `!zone fill / add / cell remove`,
     `!tile place_area / fill / clear`, `!reveal_fog` and `!map void` read.
-    `shorthand` names what bare numbers mean there: `cell` (two), `rect`
-    (four). `keep_voids` keeps void cells (the void editors); `pov` limits
+    Bare numbers name a cell (two) or a rectangle (four) in each of them.
+    `keep_voids` keeps void cells (the void editors); `pov` limits
     `cells:` words to what that view sees."""
     from formula import _cover_keep
     tail = f" {usage}" if usage else ""
@@ -26191,7 +26442,7 @@ def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
             unit = m.rules.get("area_cover_unit", "percent")
             thr = val / (100.0 if unit == "percent" else 1.0)
     head = toks[0].lower()
-    if _is_number_word(toks[0]) and shorthand:
+    if _is_number_word(toks[0]):
         extra = [k for k in kv if kv[k] is not None]
         if extra:
             raise VTTError(f"`{extra[0]}` shapes a named shape (burst, "
@@ -26201,21 +26452,17 @@ def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
             nums = [int(t) for t in toks]
         except ValueError:
             raise VTTError("Coordinates must be whole numbers.")
-        if len(nums) == 2 and "cell" in shorthand:
+        if len(nums) == 2:
             x, y = nums
             ok = mp.in_rect(x, y) if keep_voids else mp.in_bounds(x, y)
             if not ok:
                 raise OutOfBounds(f"({x},{y}) {mp.off_text(x, y)}")
             return f"({x},{y})", [(x, y)]
-        if len(nums) == 4 and "rect" in shorthand:
-            toks = ["rect"] + toks
-            head = "rect"
-        else:
-            means = " and ".join(
-                {"cell": "two numbers name a cell",
-                 "rect": "four numbers name a rectangle"}[k]
-                for k in shorthand)
-            raise VTTError(f"Here {means}. {SHAPE_HELP}{tail}")
+        if len(nums) != 4:
+            raise VTTError(f"Two numbers name a cell and four a rectangle. "
+                           f"{SHAPE_HELP}{tail}")
+        toks = ["rect"] + toks
+        head = "rect"
     if _is_cells_word(toks[0]):
         bad = [t for t in toks if not _is_cells_word(t)]
         if bad:
@@ -26359,8 +26606,8 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
     toks = [t for i, t in enumerate(toks) if i == 0 or t.lower() != "cover"]
     rgb, opacity = _mark_style(m, kv)
     shares: Optional[Dict[Tuple[int, int], float]] = {} if covering else None
-    if toks and (_is_number_word(toks[0]) or toks[0].lower() not in
-                 SHAPE_KINDS and not _is_cells_word(toks[0])):
+    if toks and toks[0].lower() not in SHAPE_KINDS \
+            and not _is_cells_word(toks[0]) and not _is_number_word(toks[0]):
         raise VTTError(f"Unknown preview shape `{toks[0]}`. Usage: "
                        f"{_PREVIEW_USAGE}")
     if covering and toks and _is_cells_word(toks[0]):
@@ -26733,8 +26980,7 @@ async def _map_void(ctx: ReplyContext, m: "Match", args: List[str],
                 raise VTTError("Coordinates must be whole numbers.")
             if not mp.in_rect(x, y):
                 raise OutOfBounds(f"({x},{y}) outside {mp.size_text()}")
-        what, got = _shape_cells(ctx, m, toks, skv, mp, shorthand=("cell",),
-                                 keep_voids=True,
+        what, got = _shape_cells(ctx, m, toks, skv, mp, keep_voids=True,
                                  usage=f"Usage: `{_VOID_USAGE}`.")
         cells = set(got)
         if not cells:
@@ -27190,7 +27436,8 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
             note_stored_tags(m.system_name, mp.vars.get(args[2]), value,
                              "tags")
         value = m.map_var_write(mp, args[2], value)
-        return await ctx.send(f"{where} var `{args[2]}` = {value!r}")
+        return await ctx.send(f"{where} var `{args[2]}` = {value!r}"
+                              + _modifier_lines(m, args[2], value))
     if vsub == "get":
         _check_tail(args, 3, (), "!map var get <path>")
         if len(args) < 3:
@@ -29262,10 +29509,21 @@ def _selector_notes(m: Match, selectors, pov: Optional[str] = None
 def _case_notes(m: Match, selectors, pov: Optional[str] = None
                 ) -> List[str]:
     """For a query that matched nothing: each `name=goblin` whose value the
-    units it sees hold in other capitals only."""
+    units it sees hold in other capitals only, and each `name=gob*`."""
     notes: List[str] = []
     for neg, alts in selectors:
         for kind, key, val in alts:
+            if kind == "=" and isinstance(val, str) and "*" in val:
+                part = val.strip("*")
+                notes.append(
+                    f"💡 `*` stands for itself in `{key}={val}`. "
+                    + (f"Units holding a var: `where:\"var_has(self, "
+                       f"'{key}')\"`." if not part else
+                       f"Part of a text: `where:\"'{part.lower()}' in lower("
+                       + ("self" if key == "id" else f"var_get(self, '{key}', '')"
+                          if key != "name" else "entity[self].name")
+                       + ")\"`."))
+                continue
             if neg or kind != "=" or not isinstance(val, str) or not val:
                 continue
             held = []
@@ -30595,7 +30853,8 @@ async def reveal_fog_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 f"❌ `turns=` must be at least 1, got {duration} (leave it "
                 f"out for a permanent reveal).")
     rest = toks[1:]
-    shaped = form in SHAPE_KINDS or _is_cells_word(args[1])
+    shaped = form in SHAPE_KINDS or _is_cells_word(args[1]) \
+        or _is_number_word(args[1])
     if not shaped and skv:
         k0 = next(iter(skv))
         return await refuse(ctx,
@@ -30859,8 +31118,9 @@ async def _foreach_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if notes:
         await ctx.send("\n".join(notes))
     if not targets:
-        return await ctx.send(("No corpses match" if scope == "dead"
-                               else "No entities match") + "; nothing to do.")
+        return await ctx.send("\n".join(
+            [("No corpses match" if scope == "dead" else "No entities match")
+             + "; nothing to do."] + _case_notes(m, predicates, pov)))
     total = len(targets)
     noun = "entity" if total == 1 else "entities"
     ncmd = f"{len(commands)} command(s) each" if len(commands) > 1 else "1 command"
@@ -34804,9 +35064,10 @@ registry.annotate_sub(
 # in follow-up PRs — this one ships the storage primitive plus the
 # formula-side tile_get / tile_has accessors.
 def _not_whole(what: str, root: str, args: List[str], start: int,
-               end: int) -> str:
+               end: int, typed: Optional[List[str]] = None) -> str:
     """The refusal of `!<root> <args>` when words start..end aren't the
-    whole numbers `what` names: what stood there and the closest form."""
+    whole numbers `what` names: what stood there and the closest form.
+    `typed`: the words with the options among them."""
     sub = args[0].lower() if args else ""
     usage = (((registry._help.get(root) or {}).get("subs") or {})
              .get(sub) or {}).get("usage")
@@ -34815,7 +35076,9 @@ def _not_whole(what: str, root: str, args: List[str], start: int,
     return (what + " are whole numbers" + (f", got `{got}`" if got else "")
             + (" — usage: " + _forms_text(
                 root, tails, [w for w in args if not _OPTION_WORD.match(w)],
-                len(tails), f"{root} {sub}") if tails else "") + ".")
+                len(tails), f"{root} {sub}") if tails else "") + "."
+            + (f"\n💡 {tip[0].upper()}{tip[1:]}."
+               if (tip := _loose_list_tip(typed or args)) else ""))
 
 
 def _parse_xy(args: List[str], offset: int = 1,
@@ -35160,10 +35423,10 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await ctx.send(f"Cleared {n} tile(s){_on_map(m, mp)}.")
         toks, skv, other = _shape_split(rest)
         if other:
-            raise VTTError(f"Unexpected `{other[0]}` — usage: {usage}.")
+            raise VTTError(f"{_shape_stray(other[0])} — usage: {usage}.")
         # #594: any shape; two numbers are one cell
         _desc, cells = _shape_cells(ctx, m, toks, skv, mp,
-                                    shorthand=("cell",), keep_voids=True,
+                                    keep_voids=True,
                                     usage=f"Usage: {usage}.")
         gone = [c for c in cells if c in mp.tiles]
         for c in gone:
@@ -35692,7 +35955,7 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                         f"{mp.grid_width}x{mp.grid_height} grid."
                     )
         desc, area = _shape_cells(
-            ctx, m, toks, skv, mp, shorthand=("rect",),
+            ctx, m, toks, skv, mp,
             usage="Usage: `!tile place_area <template> <shape ...> "
                   "[key=value ...]`.")
         placed = 0
@@ -35712,7 +35975,8 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 )
         rect_desc = (f"({xa},{ya})..({xb},{yb})" if bare and len(toks) == 4
                      else f"({desc})")
-        msg = f"Placed template `{name}` at {placed} cells {rect_desc}."
+        msg = f"Placed template `{name}` at {placed} "\
+              f"cell{'' if placed == 1 else 's'} {rect_desc}."
         if overrides:
             override_str = ", ".join(f"{k}={v!r}" for k, v in overrides.items())
             msg = msg + f" Overrides: {override_str}." + "".join(
@@ -35933,13 +36197,22 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             len(args) == 7 and all(_is_number_word(a) for a in args[1:5])):
         # #594: `!tile fill <shape ...> <path> <value>`
         path = args[-2]
+        if _is_number_word(path):
+            # `!tile fill 3 3 4 4` wrote a key called `4` on (3,3).
+            if len(args) not in (3, 5):
+                raise VTTError(f"Two numbers name a cell and four a "
+                               f"rectangle. {SHAPE_HELP}")
+            return await refuse(ctx, (
+                f"❌ What to put there is missing: `!tile fill "
+                f"{' '.join(args[1:])} <path> <value>`, or `!tile fill "
+                f"<template> {' '.join(args[1:])}`."))
         value = m.tile_data_value(path, _parse_scalar(args[-1], path))
         toks, skv, other = _shape_split(args[1:-2])
         if other:
-            raise VTTError(f"Unexpected `{other[0]}` — usage: `!tile fill "
+            raise VTTError(f"{_shape_stray(other[0])} — usage: `!tile fill "
                            f"<shape ...> <path> <value>`. {SHAPE_HELP}")
         desc, cells = _shape_cells(
-            ctx, m, toks, skv, mp, shorthand=("rect",),
+            ctx, m, toks, skv, mp,
             usage="Usage: `!tile fill <shape ...> <path> <value>`.")
         for c in cells:
             m.tile_write(mp, c[0], c[1], path, value)
@@ -36236,7 +36509,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "tile", "place_area",
-    usage="!tile place_area <template> <<x1> <y1> <x2> <y2> | <shape ...>> [key=value ...] [map=<map>]",
+    usage="!tile place_area <template> <<x> <y> | <x1> <y1> <x2> <y2> | <shape ...>> [key=value ...] [map=<map>]",
     desc=(
         "Bulk-fill the inclusive rectangle between (x1,y1) and (x2,y2) "
         "with placements of <template>, or a shape's cells (#594; `!help "
@@ -36396,25 +36669,53 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         words = [a for a in args[1:] if not a.lower().startswith("def=")]
         defs = [a.split("=", 1)[1] for a in args[1:]
                 if a.lower().startswith("def=")]
-        if len(words) > 1 or len(defs) > 1 or (not words and not defs) \
+        # A shape after the name gives the zone its cells: `!zone new gate
+        # 10 3`, `!zone new def=fire rect 1 1 3 3`.
+        unnamed = bool(defs) and len(words) > 1 and (
+            _is_number_word(words[0]) or words[0].lower() in SHAPE_KINDS
+            or words[0].lower().startswith("cells:"))
+        shape = words if unnamed else words[1:]
+        words = [] if unnamed else words[:1]
+        if len(defs) > 1 or (not words and not defs) \
                 or (defs and not defs[0]):
             raise VTTError("Usage: `!zone new [<name>] [def=<definition>] "
-                           "[map=<map>]` (a name, a definition or both).")
+                           "[map=<map>] [<shape>]` (a name, a definition or "
+                           "both).")
         zmp = _one_map(ctx, m, mapspec, strict=True)
+        cells: List[Tuple[int, int]] = []
+        if shape:
+            toks, skv, other = _shape_split(shape)
+            if other:
+                raise VTTError(f"{_shape_stray(other[0])} — usage: `!zone new "
+                               f"<name> <shape>`. {SHAPE_HELP}")
+            desc, cells = _shape_cells(
+                ctx, m, toks, skv, zmp,
+                usage="Usage: `!zone new <name> <shape>`.")
+            if not cells:
+                return await refuse(ctx, f"❌ The {desc} holds no cell of "
+                                         f"the map; no zone was made.")
+        empty = "" if cells else "empty "
+        nd = 0
         if defs:
             name = m.create_zone_from_def(words[0] if words else None,
                                           defs[0], zmp)
             nd = len(m.find_zone(name).get("data") or {})
-            return await ctx.send(
-                f"Created empty zone `{name}` of definition `{defs[0]}`"
-                f"{_on_map(m, zmp)}"
-                + (f" ({nd} data key(s) copied)." if nd else "."))
-        name = words[0]
-        try:
-            m.create_zone(name, zmp)
-        except (VTTError, DuplicateId) as ex:
-            return await _refuse_ex(ctx, ex)
-        return await ctx.send(f"Created empty zone `{name}`{_on_map(m, zmp)}.")
+        else:
+            name = words[0]
+            try:
+                m.create_zone(name, zmp)
+            except (VTTError, DuplicateId) as ex:
+                return await _refuse_ex(ctx, ex)
+        if cells:
+            m.zone_add_cells(name, cells, mp=zmp)
+        return await ctx.send(
+            f"Created {empty}zone `{name}`"
+            + (f" of definition `{defs[0]}`" if defs else "")
+            + (f" on {'' if desc[0] == '(' else 'the '}{desc} "
+               f"({len(cells)} cell{'' if len(cells) == 1 else 's'})"
+               if cells else "")
+            + _on_map(m, zmp)
+            + (f" ({nd} data key(s) copied)." if nd else "."))
 
     # ---- setdef <name> <definition|-> ----
     if sub == "setdef":
@@ -36592,12 +36893,11 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         _refuse_anchored_edit(m, name)
         toks, skv, other = _shape_split(args[2:])
         if other:
-            raise VTTError(f"Unexpected `{other[0]}` — usage: "
+            raise VTTError(f"{_shape_stray(other[0])} — usage: "
                            f"`!zone {sub} <name> <shape>`. {SHAPE_HELP}")
         tmp = _new_zone_map(name)
         desc, cells = _shape_cells(
             ctx, m, toks, skv, tmp,
-            shorthand=("cell",) if sub == "add" else ("rect",),
             usage=f"Usage: `!zone {sub} <name> <shape>`.")
         if sub == "add" and len(cells) == 1 and _is_number_word(toks[0]):
             x, y = cells[0]
@@ -36615,7 +36915,8 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                      f"map; `{name}` is unchanged.")
         added = m.zone_add_cells(name, cells, mp=tmp)
         return await ctx.send(
-            f"Filled `{name}` with the {desc}: +{added} cell(s), "
+            f"Filled `{name}` with {'' if desc[0] == '(' else 'the '}{desc}: "
+            f"+{added} cell(s), "
             f"{m.zone_size(name)} total.")
 
     # ---- cell remove <name> <shape> ----  (drop cells; #594)
@@ -36629,10 +36930,10 @@ async def _zone_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await refuse(ctx, f"❌ Zone '{name}' not found.")
         toks, skv, other = _shape_split(args[2:])
         if other:
-            raise VTTError(f"Unexpected `{other[0]}` — usage: `!zone cell "
+            raise VTTError(f"{_shape_stray(other[0])} — usage: `!zone cell "
                            f"remove <name> <shape>`. {SHAPE_HELP}")
         desc, cells = _shape_cells(
-            ctx, m, toks, skv, zmp, shorthand=("cell",),
+            ctx, m, toks, skv, zmp,
             usage="Usage: `!zone cell remove <name> <shape>`.")
         removed = m.zone_remove_cells(name, cells)
         if len(cells) == 1 and _is_number_word(toks[0]):
@@ -37579,7 +37880,7 @@ def _variants_arg(words: List[str]) -> Any:
     typed = None
     if text[:1] in ("{", "["):
         try:
-            typed = json.loads(text)
+            typed = typed_data(text)
         except ValueError:
             pass
     if isinstance(typed, (dict, list)):
@@ -37871,7 +38172,7 @@ async def _zone_def_body(ctx: ReplyContext, args: List[str], m: Match,
         value: Any = raw
         if raw.startswith("["):
             try:
-                value = json.loads(raw)
+                value = typed_data(raw)
             except ValueError as ex:
                 raise VTTError(f"The shape isn't valid JSON: {ex}."
                                + _json_quotes_hint(raw))
@@ -38299,6 +38600,14 @@ registry.annotate_sub(
           "later at 0. An instance key or a level entry sets it too."),
 )
 registry.annotate_sub(
+    "status", "describe",
+    usage="!status describe <name> [<text ...> | -]",
+    desc=("What a status does, in your words, read by players in the "
+          "description of every unit holding it (`!ent info`), in `!status "
+          "list` (the first line) and `!status info`. No text shows it, `-` "
+          "clears it. It is the definition's data `description`."),
+)
+registry.annotate_sub(
     "status", "team_label",
     usage="!status team_label <name> <<text ...> | ->",
     desc=("#344: what the team line calls the effect while the status "
@@ -38607,7 +38916,7 @@ _STATUS_DEF_SUBS = {"def": 2, "rename": 3, "copy": 3, "remove": 2, "tick": 3,
                     "suppressed_countdown": 3,
                     TEAM_WHILE_FIELD: 3, TEAM_PRIORITY_FIELD: 3,
                     TEAM_LABEL_FIELD: 3, TEAM_WRITE_FIELD: 3,
-                    STATUS_DEATH_FIELD: 3}
+                    STATUS_DEATH_FIELD: 3, "describe": 2}
 
 # `!status level` (#259): a level entry's field -> the `!status`
 # subcommand that edits that field of a definition (run on a scratch
@@ -38794,7 +39103,7 @@ async def _status_level_edit(ctx: ReplyContext, args: List[str], m: Any,
     levels[spec] = entry
     return (f"`{name}` at level `{spec}`: {field} = {value!r} (read live by "
             f"every instance at that level that doesn't hold its own "
-            f"`{root}`).")
+            f"`{root}`)." + _modifier_lines(m, field, value))
 
 
 def _match_program_check(m: Match):
@@ -39165,7 +39474,7 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
             value: Any = normalize_body_source(raw)
         elif raw[:1] in ("[", "{"):
             try:
-                value = json.loads(raw)
+                value = typed_data(raw)
             except ValueError as ex:
                 raise VTTError(f"`{field}`: not valid JSON ({ex})."
                                + _json_quotes_hint(raw))
@@ -39596,7 +39905,23 @@ async def _status_def_body(ctx: ReplyContext, args: List[str], m: Match,
             _set_path(d, path, value)
         except (VTTError, KeyError, TypeError) as ex:
             return Refusal(f"❌ {ex}")
-        return (f"`{name}` default data.{path} = {value!r}")
+        return (f"`{name}` default data.{path} = {value!r}"
+                + _modifier_lines(m, path, value))
+
+    if sub == "describe":
+        # #273: the definition's data `description`, as a tile template's
+        # and a zone definition's; the bearers' descriptions show it.
+        if await return_help_if_not_enough_args(ctx, args, 2, "status",
+                                                "describe"):
+            return ""
+        name = args[1]
+        sdef = m.status_definitions.get(name)
+        if sdef is None:
+            return Refusal(f"❌ No status definition `{name}`.")
+        return _describe_field(
+            (sdef.get("data") or {}).get("description"), args[2:],
+            f"status `{name}`",
+            lambda text: _data_description(sdef.setdefault("data", {}), text))
 
     if sub in ("tags", "removes", "blockedby"):
         if await return_help_if_not_enough_args(ctx, args, 2, "status", sub):
@@ -40214,7 +40539,8 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 bits.append("levels " + ", ".join(sorted(
                     lv, key=lambda sp: (not sp.endswith("+"),
                                         int(sp.rstrip("+"))))))
-            lines.append(f"- `{name}` ({', '.join(bits)})")
+            lines.append(f"- `{name}` ({', '.join(bits)})" + _description_tail(
+                text=(d.get("data") or {}).get("description")))
         return await ctx.send("\n".join(lines))
 
     if sub == "info":
@@ -40973,8 +41299,14 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 registry.annotate_sub(
     "zone", "new",
-    usage="!zone new [<name>] [def=<definition>] [map=<map>]",
-    desc=("Create an empty zone (no cells). Errors if the name is taken. "
+    usage="!zone new [<name>] [def=<definition>] [map=<map>] | "
+          "!zone new [<name>] <x> <y> [def=<definition>] [map=<map>] | "
+          "!zone new [<name>] <x1> <y1> <x2> <y2> [def=<definition>] "
+          "[map=<map>] | "
+          "!zone new [<name>] <shape ...> [def=<definition>] [map=<map>]",
+    desc=("Create a zone: empty, or on the cells named after it (a cell, two "
+          "corners, or a shape as `!zone fill` takes: `rect`, `burst`, `cone`, "
+          "`line`, `cells:`). Errors if the name is taken. "
           "`def=<definition>` makes it a zone of that zone definition (`!zone "
           "def`): the definition's data is copied in, and its hooks, glyph, "
           "colour, sprite, legend and tags apply live wherever the zone "
@@ -41151,7 +41483,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "add",
-    usage="!zone add <name> <<x> <y> | <shape ...>> [map=<map>]",
+    usage="!zone add <name> <<x> <y> | <x1> <y1> <x2> <y2> | <shape ...>> [map=<map>]",
     desc=(
         "Add a single cell to a zone, creating the zone if it doesn't "
         "exist yet. Off-grid coordinates are rejected. No-op (reported) "
@@ -41161,7 +41493,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "cell",
-    usage="!zone cell <add <name> <x> <y> [map=<map>] | remove <name> <x> <y> | remove <name> <shape ...>>",
+    usage="!zone cell <add <name> <x> <y> [map=<map>] | add <name> <shape ...> [map=<map>] | remove <name> <x> <y> | remove <name> <shape ...>>",
     desc=(
         "Add one cell to a zone (`!zone add` is the short form; it makes "
         "the zone when it doesn't exist) or remove one, or a shape's "
@@ -41173,7 +41505,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "zone", "fill",
-    usage="!zone fill <name> <<x1> <y1> <x2> <y2> | <shape ...>> [map=<map>]",
+    usage="!zone fill <name> <<x> <y> | <x1> <y1> <x2> <y2> | <shape ...>> [map=<map>]",
     desc=(
         "Add every in-bounds cell of the rectangle spanned by the two "
         "corners (in any order) to a zone, creating it if needed, or a "
@@ -44244,8 +44576,7 @@ def shape_cells_text(m: Match, text: str, mp: "Map") -> List[Tuple[int, int]]:
     if other:
         raise VTTError(f"`{other[0]}` is no shape option ("
                        f"{', '.join(SHAPE_OPTIONS)}).")
-    _desc, cells = _shape_cells(_FormulaQueryCtx(), m, toks, skv, mp,
-                                shorthand=("cell", "rect"))
+    _desc, cells = _shape_cells(_FormulaQueryCtx(), m, toks, skv, mp)
     return sorted(cells, key=lambda c: (c[1], c[0]))
 
 
@@ -45007,7 +45338,8 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         team, path, value = args[1], args[2], _parse_scalar(args[3], args[2])
         m.team_set(team, path, value)
         value = m.team_get(team, path, value)
-        return await ctx.send(f"team `{team}`.{path} = {value!r}")
+        return await ctx.send(f"team `{team}`.{path} = {value!r}"
+                              + _modifier_lines(m, path, value))
 
     if sub == "add":
         if await return_help_if_not_enough_args(ctx, args, 4, "team", "add"):
@@ -50691,7 +51023,7 @@ for _root, _sub, _usage in (
         ("match", "win", "!match win <clear | <winner> [reason ...]>"),
         ("match", "outcome", "!match outcome"),
         ("tile", "line", "!tile line <x1> <y1> <x2> <y2> <path> <value> [map=<map>]"),
-        ("tile", "fill", "!tile fill <<x1> <y1> <x2> <y2> | <shape ...>> <path> <value> [map=<map>]"),
+        ("tile", "fill", "!tile fill <<x> <y> | <x1> <y1> <x2> <y2> | <shape ...>> <path> <value> [map=<map>]"),
         ("zone", "anchor", "!zone anchor <name> <eid> [radius] [metric] "
          + _AURA_OPTIONS_USAGE),
         ("zone", "unanchor", "!zone unanchor <name>"),
