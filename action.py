@@ -461,7 +461,10 @@ def detects_cancel(src: str) -> bool:
         if not isinstance(node, ast.Assign):
             continue
         for t in node.targets:
-            if not (isinstance(t, ast.Attribute) and t.attr == "cancel"):
+            if not (isinstance(t, ast.Attribute) and t.attr == "cancel"
+                    or isinstance(t, ast.Subscript)
+                    and isinstance(t.slice, ast.Constant)
+                    and t.slice.value == "cancel"):
                 continue
             v = t.value
             if isinstance(v, ast.Name) and v.id == "incoming":

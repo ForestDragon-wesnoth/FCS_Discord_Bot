@@ -153,13 +153,17 @@ entities_in_area/line/cone/rect, clip_cells, and the introspection
 helpers — see _LOOPABLE_FUNCS). The target may be a single name
 (entity id / scalar) or a tuple of names (for coord unpacking). Total iterations across all loops in
 one evaluation are bounded by the formula_loop_limit rule
-(default 10000). No `else:`, no break/continue. Loop variables are
-in scope for the body (including as `entity[<var>]` indices).
+(default 10000). `break` / `continue` work in the body; no `else:`. Loop
+variables are in scope for the body (including as `entity[<var>]` indices).
 
-Everything else is rejected: list comprehensions, lambdas, augmented
-assignment (`+=`), subscripting (other than `entity[X]`), attribute access on
-non-entity values, imports, function definitions, decorators, exception
-handling, while-loops, with-blocks, etc.
+Conveniences (_SugarTransformer): `T += v`, `x[i]` / `d['key']` read and
+written (`entity[u].bag[0].n = 5`, `xs[-1] += 1`), f"...", `return`,
+`a, b = value`, `name := value`; a lambda as the function of map_with /
+filter_with / sort_by.
+
+Everything else is rejected: list comprehensions, other lambdas, slices,
+attribute access on non-entity values, imports, function definitions,
+decorators, exception handling, while-loops, with-blocks, etc.
 
 ================================================================================
 CONDITIONAL FLOW
@@ -4747,6 +4751,132 @@ def _index(container: Any, key: Any) -> Any:
         f"`x[...]` reads a list, a dict or text, got {_kind_word(container)}.")
 
 
+class _IndexWrite:
+    """What `T[i].n = v` writes: `steps`, the indexes and keys below the
+    place T that is assigned, and the value. The writers (`__write`,
+    `__write_match`, `__set_attr`) turn it into a plain path and value
+    (_place_write)."""
+    __slots__ = ("steps", "value")
+
+    def __init__(self, steps: List[Any], value: Any):
+        self.steps, self.value = list(steps), value
+
+
+def _list_index(key: Any, n: int) -> int:
+    """`key` as the place of one of a list's `n` items (_index's rules)."""
+    if isinstance(key, bool) or not isinstance(key, int):
+        raise FormulaError(
+            f"a list index is a whole number, got {_kind_word(key)}.")
+    if not -n <= key < n:
+        raise FormulaError(
+            f"index {key} is past the end of {n} item{'' if n == 1 else 's'} "
+            f"(the first is 0, the last -1); a new item is added with "
+            f"`xs = xs + [value]` or insert_at(xs, i, value).")
+    return key + n if key < 0 else key
+
+
+def _write_key(d: Dict[Any, Any], key: Any) -> str:
+    """The key `d[key] = v` writes: stored data has text keys, a number is
+    its text."""
+    if isinstance(key, bool) or not isinstance(key, (str, int)):
+        raise FormulaError(f"a dict key is a text or a whole number, got "
+                           f"{_kind_word(key)}.")
+    return key if key in d or isinstance(key, str) else str(key)
+
+
+def _no_index_write(v: Any, key: Any) -> FormulaError:
+    from action import Coord as _Coord
+    if isinstance(v, _Coord):
+        return FormulaError("a cell only reads; build a new one: `[x, y]`.")
+    if isinstance(v, str):
+        return FormulaError(
+            f"`x[{key!r}] = ...` writes into a list or a dict, got a text; "
+            f"replace(text, old, new) gives a changed text.")
+    return FormulaError(f"`x[{key!r}] = ...` writes into a list or a dict, "
+                        f"got {_kind_word(v)}.")
+
+
+def _index_put(v: Any, steps: List[Any], value: Any,
+               charge: Callable[[int], None], match: Any) -> Any:
+    """`v` with the value below `steps` replaced: new lists and dicts on
+    the way down, `v` itself unchanged. An engine binding on the way (a
+    damage component) takes the write itself."""
+    key, rest = steps[0], steps[1:]
+    if isinstance(v, DataProxy):
+        _bind_put(v, "it", steps, value, match)
+        return v
+    if isinstance(v, dict):
+        key = _write_key(v, key)
+        charge(len(v))
+        out: Any = dict(v)
+        if not rest:
+            out[key] = value
+        elif key in v or isinstance(rest[0], str):
+            out[key] = _index_put(v.get(key, {}), rest, value, charge, match)
+        else:
+            _index(v, key)      # refuses, naming the keys
+        return out
+    if isinstance(v, (list, tuple)):
+        i = _list_index(key, len(v))
+        charge(len(v))
+        out = list(v)
+        out[i] = (_index_put(v[i], rest, value, charge, match) if rest
+                  else value)
+        return out
+    raise _no_index_write(v, key)
+
+
+def _bind_put(v: Any, where: str, steps: List[Any], value: Any,
+              match: Any) -> None:
+    """`this_action['charges'] = 2`, `components[0].amount = 5`: a write
+    into what a binding holds, as by attribute."""
+    if isinstance(v, (list, tuple)) and len(steps) > 1:
+        v = v[_list_index(steps[0], len(v))]
+        where, steps = f"{where}[{steps[0]!r}]", steps[1:]
+    if not isinstance(v, DataProxy):
+        raise FormulaError(
+            f"`{where}` can't be written into: it is what this formula was "
+            f"given. A copy in a local can: `mine = {where}`, then "
+            f"`mine[...] = ...`.")
+    key = steps[0]
+    if not isinstance(key, str) or not key or "." in key:
+        raise FormulaError(f"`{where}[...]` takes a key, a text without "
+                           f"dots, got {key!r}.")
+    if key.startswith("_") and not key.startswith("__"):
+        raise FormulaError(f"`{key}`: a name with one leading underscore is "
+                           f"the engine's own.")
+    _attr_write(v, where, key,
+                _IndexWrite(steps[1:], value) if steps[1:] else value, match)
+
+
+def _place_write(read: Callable[[str], Any], path: str, w: _IndexWrite,
+                 charge: Callable[[int], None], match: Any
+                 ) -> Tuple[str, Any]:
+    """The path and the value an indexed write stores: a dict's key goes
+    onto the path (`match.cards[c].cost = 3` writes `cards.<c>.cost`, so
+    var hooks, clamps and template tracking see that path); from a list
+    down, the list with its item replaced."""
+    cur, steps = read(path), w.steps
+    for i, key in enumerate(steps):
+        if not isinstance(cur, dict):
+            break
+        key = _write_key(cur, key)
+        if not key or "." in key:
+            break       # no path names it: the dict is written whole
+        rest = steps[i + 1:]
+        if key not in cur and not all(isinstance(k, str) for k in rest):
+            _index(cur, key)    # refuses, naming the keys
+        path = f"{path}.{key}"
+        if not rest:
+            return path, w.value
+        cur = cur.get(key, {})
+        if i + 1 == len(steps):
+            break
+    else:
+        return path, w.value
+    return path, _index_put(cur, steps[i:], w.value, charge, match)
+
+
 # Values whose Python attributes are methods, never a game value.
 _PLAIN_VALUES = (str, int, float, bool, list, tuple, dict, type(None))
 
@@ -4761,9 +4891,8 @@ def _attr_miss(v: Any, where: str, name: str, match: Any,
                               f"that may be missing)."
                               if not write else
                               f"`{full}` can't be assigned: `{where}` is a "
-                              f"dict held in a local. A changed copy is "
-                              f"`{where} = with_key({where}, '{name}', "
-                              f"value)`.")
+                              f"dict held in a local, written by key: "
+                              f"`{where}['{name}'] = value`.")
     if type(v) is str and not FORMULA_TEXT_HIDDEN.get() \
             and _known_unit(v, match):
         return AttributeError(f"`{where}` is a unit's id (`{v}`): its var "
@@ -4802,11 +4931,16 @@ def _attr_read(v: Any, where: str, names: Tuple[str, ...],
 
 
 def _attr_write(v: Any, where: str, path: str, value: Any,
-                match: Any) -> None:
+                match: Any,
+                charge: Optional[Callable[[int], None]] = None) -> None:
     """`source.stats.range = 3`: a write through the binding the chain
     starts at, which takes a dotted path."""
     if type(v) in _PLAIN_VALUES:
         raise _attr_miss(v, where, path, match, write=True)
+    if type(value) is _IndexWrite:
+        path, value = _place_write(
+            lambda p: _attr_read(v, where, tuple(p.split(".")), match),
+            path, value, charge or (lambda n: None), match)
     try:
         setattr(v, path, value)
     except AttributeError as ex:
@@ -6885,13 +7019,14 @@ def _collect_action_locals(tree: ast.AST) -> "frozenset[str]":
                          [e for e in tgt.elts if isinstance(e, ast.Name)]
                          if isinstance(tgt, (ast.Tuple, ast.List)) else [])
                 for nm in names:
-                    if nm.id == _AUG_TMP:
+                    if nm.id == _AUG_TMP or nm.id in _AUG_TMPS:
                         continue
                     _check_binding_name(nm.id, "a local")
                     locals_set.add(nm.id)
         elif (isinstance(node, ast.NamedExpr)
               and isinstance(node.target, ast.Name)
-              and node.target.id != _AUG_TMP):
+              and node.target.id != _AUG_TMP
+              and node.target.id not in _AUG_TMPS):
             # `name := value` (#431) binds a local too.
             _check_binding_name(node.target.id, "a local")
             locals_set.add(node.target.id)
@@ -6951,7 +7086,9 @@ def _refuse_engine_names(tree: ast.AST) -> None:
     # And the language's sugar (#349 / #351 / #352): `-=`, read
     # subscripts and f-strings become forms the transformer and the
     # validator already know.
-    _SugarTransformer().visit(tree)
+    _SugarTransformer(frozenset(
+        n.id for n in ast.walk(tree) if isinstance(n, ast.Name)
+        and isinstance(n.ctx, ast.Store))).visit(tree)
     # A keyword a built-in's documentation names becomes the code's own
     # parameter (#528; the table is built once at import).
     if DOC_KEYWORDS:
@@ -6963,7 +7100,10 @@ def _refuse_engine_names(tree: ast.AST) -> None:
 # source can't name them, _refuse_engine_names): the validator lets them
 # through.
 _AUG_TMP = "__aug"
+# The same for the indexes of `T[i][j] += v`, one each.
+_AUG_TMPS = tuple(f"__aug{i}" for i in range(1, 9))
 _ENGINE_HELPER_NAMES = frozenset({
+    "__at", "__put", "__bind_put", *_AUG_TMPS,
     "__read", "__write", "__read_match", "__write_match", "__loop_tick",
     "__index", "__fstr", "__fval", "__return", "__attr", "__set_attr",
     _AUG_TMP})
@@ -6984,19 +7124,97 @@ class _SugarTransformer(ast.NodeTransformer):
       evaluated once (bound to an engine temp by `:=`), so
       `entity[pick(units)].hp -= 5` hits one unit. The read refuses a var
       the unit lacks, as any read does.
-    - `x[i]` (#351) into `__index(x, i)`: a read only (a subscript can't be
-      assigned), a miss refused; `entity[...]` keeps its meaning.
+    - `x[i]` (#351) into `__index(x, i)`, a miss refused; `entity[...]`
+      keeps its meaning.
+    - `T[i].n = v` (user call) into a write of T, the place before the
+      first index: `T = __at([i, 'n'], v)` for a var, a match var or a
+      binding's data (the writer finds the path, _place_write), `xs =
+      __put(xs, [i], v)` for a local, `__bind_put` for a binding.
     - f"..." (#352) into `__fstr(...)` with each field `__fval(value,
       spec)`, the spec limited as fmt()'s."""
+
+    def __init__(self, bound: "frozenset[str]" = frozenset()):
+        # The names the formula assigns whole: locals, whatever binding
+        # has the name elsewhere (`args` in a passive).
+        self.bound = bound
+
+    def _index_write(self, node: ast.stmt, target: ast.AST,
+                     value: ast.AST) -> ast.AST:
+        """`target = value` where the target has an index below its root
+        (_indexed_target); `value` is visited already."""
+        base, steps = _indexed_target(target)
+        steps = [self.visit(x) for x in steps]
+        if isinstance(base, ast.Name):
+            if (base.id in HOOK_CONTEXT_NAMES
+                    or base.id in _ACTION_BINDING_NAMES
+                    or base.id in _ANY_MODE_ATTR_ROOTS) \
+                    and base.id not in self.bound:
+                return ast.copy_location(ast.Expr(value=ast.Call(
+                    func=ast.Name(id="__bind_put", ctx=ast.Load()),
+                    args=[ast.Name(id=base.id, ctx=ast.Load()),
+                          ast.Constant(value=base.id),
+                          ast.List(elts=steps, ctx=ast.Load()), value],
+                    keywords=[])), node)
+            new = ast.Call(
+                func=ast.Name(id="__put", ctx=ast.Load()),
+                args=[ast.Name(id=base.id, ctx=ast.Load()),
+                      ast.List(elts=steps, ctx=ast.Load()), value],
+                keywords=[])
+            store: ast.AST = ast.Name(id=base.id, ctx=ast.Store())
+        elif isinstance(base, ast.Attribute):
+            base.ctx = ast.Store()
+            store = self.visit(base)
+            new = ast.Call(func=ast.Name(id="__at", ctx=ast.Load()),
+                           args=[ast.List(elts=steps, ctx=ast.Load()), value],
+                           keywords=[])
+        elif _entity_subscript(base):
+            raise FormulaError(_BARE_ENTITY_TEXT)
+        else:
+            raise FormulaError(
+                "`x[i] = value` writes into a local, a var "
+                "(`entity[u].bag[0].n`, `match.cards[c]`) or what a binding "
+                "holds, never into a function's result: put that in a local "
+                "first.")
+        return ast.copy_location(ast.Assign(
+            targets=[store], value=ast.copy_location(new, node)), node)
+
+    def visit_Assign(self, node: ast.Assign) -> ast.AST:
+        if len(node.targets) == 1 and _indexed_target(node.targets[0]):
+            return self._index_write(node, node.targets[0],
+                                     self.visit(node.value))
+        self.generic_visit(node)
+        return node
 
     def visit_AugAssign(self, node: ast.AugAssign) -> ast.AST:
         node.value = self.visit(node.value)
         t = node.target
-        if isinstance(t, ast.Subscript) and not _entity_subscript(t):
-            raise FormulaError(
-                "A subscript only reads (`cells[0]`, `d['key']`); it can't "
-                "be assigned. Build a new value (with_key, insert_at) or "
-                "write entity[x].path.")
+        if _indexed_target(t):
+            # Each index that isn't a name or a constant is worked out once
+            # (the load reads the temp the store's list binds).
+            load = copy.deepcopy(t)
+            temps = iter(_AUG_TMPS)
+            cs, cl = t, load
+            while isinstance(cs, (ast.Attribute, ast.Subscript)):
+                if isinstance(cs, ast.Subscript) \
+                        and not isinstance(cs.slice, ast.Slice) \
+                        and not _simple_who(cs.slice):
+                    tmp = next(temps, None)
+                    if tmp is None:
+                        raise FormulaError(
+                            f"Too many worked-out indexes in one target "
+                            f"(at most {len(_AUG_TMPS)}); put them in "
+                            f"locals first.")
+                    cs.slice = ast.NamedExpr(
+                        target=ast.Name(id=tmp, ctx=ast.Store()),
+                        value=cs.slice)
+                    cl.slice = ast.Name(id=tmp, ctx=ast.Load())
+                cs, cl = cs.value, cl.value
+            for n in ast.walk(load):
+                if hasattr(n, "ctx"):
+                    n.ctx = ast.Load()
+            value = ast.copy_location(ast.BinOp(
+                left=self.visit(load), op=node.op, right=node.value), node)
+            return self._index_write(node, t, value)
         if isinstance(t, ast.Name):
             store, load = t, ast.Name(id=t.id, ctx=ast.Load())
         elif isinstance(t, ast.Attribute):
@@ -7048,13 +7266,9 @@ class _SugarTransformer(ast.NodeTransformer):
             return node
         if not isinstance(node.ctx, ast.Load):
             raise FormulaError(
-                "A subscript only reads (`cells[0]`, `d['key']`); it can't "
-                "be assigned. Build a new value (with_key, insert_at) or "
-                "write entity[x].path.")
-        if isinstance(node.slice, ast.Slice):
-            raise FormulaError(
-                "A subscript takes one index or key; for a part of a list "
-                "use slice(items, start, end) (or take / drop).")
+                "`x[i] = value` is a line of its own: one target, `=` or "
+                "`+=`.")
+        _one_index(node)
         return ast.copy_location(ast.Call(
             func=ast.Name(id="__index", ctx=ast.Load()),
             args=[self.visit(node.value), self.visit(node.slice)],
@@ -7062,7 +7276,7 @@ class _SugarTransformer(ast.NodeTransformer):
 
     def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
         # `match.cards[c].cost`: a key of what an index gave, read as
-        # `[...]['cost']` is.
+        # `[...]['cost']` is (a write: _index_write).
         node.value = self.visit(node.value)
         v = node.value
         if not (isinstance(v, ast.Call) and isinstance(v.func, ast.Name)
@@ -7070,11 +7284,8 @@ class _SugarTransformer(ast.NodeTransformer):
             return node
         if not isinstance(node.ctx, ast.Load):
             raise FormulaError(
-                f"A key after `[...]` only reads; `.{node.attr}` can't be "
-                f"assigned there. In a dict, write it by its path: "
-                f"`var_set(unit, f'bag.{{key}}.{node.attr}', value)`; a "
-                f"list takes a new item: `insert_at(remove_at(xs, i), i, "
-                f"with_key(xs[i], '{node.attr}', value))`.")
+                "`x[i].key = value` is a line of its own: one target, `=` "
+                "or `+=`.")
         return ast.copy_location(ast.Call(
             func=ast.Name(id="__index", ctx=ast.Load()),
             args=[v, ast.Constant(value=node.attr)], keywords=[]), node)
@@ -7113,6 +7324,35 @@ class _SugarTransformer(ast.NodeTransformer):
         return ast.copy_location(ast.Call(
             func=ast.Name(id="__fstr", ctx=ast.Load()), args=parts,
             keywords=[]), node)
+
+
+def _one_index(node: ast.Subscript) -> None:
+    if isinstance(node.slice, ast.Slice):
+        raise FormulaError(
+            "A subscript takes one index or key; for a part of a list "
+            "use slice(items, start, end) (or take / drop).")
+
+
+def _indexed_target(t: ast.AST) -> Optional[Tuple[ast.AST, List[ast.AST]]]:
+    """An assignment's target holding an index below its root: the place
+    before the first index and the indexes / keys after it. None for any
+    other target (a name, `entity[x].a.b`, `match.a`)."""
+    steps: List[ast.AST] = []
+    base, cut, cur = None, 0, t
+    while isinstance(cur, (ast.Attribute, ast.Subscript)):
+        if isinstance(cur, ast.Subscript):
+            if _entity_subscript(cur):
+                break
+            _one_index(cur)
+            steps.append(cur.slice)
+            base, cut = cur.value, len(steps)
+        else:
+            steps.append(ast.copy_location(ast.Constant(value=cur.attr),
+                                           cur))
+        cur = cur.value
+    if base is None:
+        return None
+    return base, list(reversed(steps[:cut]))
 
 
 def _entity_subscript(node: ast.AST) -> bool:
@@ -7187,9 +7427,9 @@ class _EntityAccessTransformer(ast.NodeTransformer):
         if isinstance(slice_node, ast.Index):  # py<=3.8 wrapper, defensive
             slice_node = slice_node.value
         if isinstance(slice_node, ast.Name):
-            if slice_node.id == _AUG_TMP:
+            if slice_node.id == _AUG_TMP or slice_node.id in _AUG_TMPS:
                 # The index an augmented assignment bound once (#349).
-                return ast.Name(id=_AUG_TMP, ctx=ast.Load())
+                return ast.Name(id=slice_node.id, ctx=ast.Load())
             if slice_node.id in _ENTITY_TOKEN_NAMES:
                 # Special token (self/this/current/parent) — pass the token
                 # string; resolve_who maps it to a concrete entity id.
@@ -8382,18 +8622,46 @@ class FormulaEngine:
                         f"list values (10 x formula_size_limit).")
             return r
 
+        def _charge_put(n: int) -> None:
+            # A list or dict written at an index is copied: charged as a
+            # `+` charges the values it keeps.
+            built[0] += 1 + n // 100
+            _work(1 + n // 100)
+            if built[0] > value_cap:
+                raise FormulaError(
+                    f"x[i] = ...: this formula built more than {value_cap} "
+                    f"list values (10 x formula_size_limit).")
+
+        def _write_var(who: Any, path: str, value: Any) -> Any:
+            if type(value) is _IndexWrite:
+                path, value = _place_write(
+                    lambda p: self._read(who, p, ctx), path, value,
+                    _charge_put, match)
+            return self._write(who, path, value, ctx)
+
+        def _write_match_var(path: str, value: Any) -> Any:
+            if type(value) is _IndexWrite:
+                path, value = _place_write(self._read_match, path, value,
+                                           _charge_put, match)
+            return self._write_match(path, value)
+
         ns: Dict[str, Any] = {
             "__builtins__": {},
             "__read":  lambda who, path:        self._read(who, path, ctx),
-            "__write": lambda who, path, value: self._write(who, path, value, ctx),
+            "__write": _write_var,
             "__read_match":  lambda path:        self._read_match(path),
-            "__write_match": lambda path, value: self._write_match(path, value),
+            "__write_match": _write_match_var,
+            "__at": _IndexWrite,
+            "__put": lambda v, steps, value: _index_put(
+                v, steps, value, _charge_put, match),
+            "__bind_put": lambda v, where, steps, value: _bind_put(
+                v, where, steps, value, match),
             "__loop_tick": _loop_tick,
             "__index": _index,
             "__attr": lambda v, where, *names: _attr_read(
                 v, where, names, match),
             "__set_attr": lambda value, v, where, path: _attr_write(
-                v, where, path, value, match),
+                v, where, path, value, match, _charge_put),
             "__return": _raise_return,
             "__fval": lambda v, spec: _fval(v, spec, size_limit),
             "__fstr": lambda *p: _fstr(*p, limit=size_limit),
@@ -9662,13 +9930,15 @@ class FormulaEngine:
 
         def _cell_behind(target_t: Any, origin: Any) -> Any:
             """cell_behind(target, origin): the cell just past the target's
-            body, seen from `origin` (a unit, read at its body's centre, or a
+            body, seen from `origin` (a unit, read as its whole body, or a
             cell [x, y]): where a knockback lands or a backstabber stands.
-            Seen from a cell level with a side of the body it is the cell
-            straight across, level with `origin`; seen from past a corner, the
-            cell past the opposite corner. None when it is off the map or a
-            void, when `origin` is on another map, or when `origin` is inside
-            the body."""
+            Seen from a cell level with a side of the body, or from a unit
+            whose body shares a row or a column with it, it is the cell
+            straight across, level with `origin` (the shared row or column
+            nearest the unit's middle); seen from past a corner, the cell
+            past the opposite corner. None when it is off the map or a void,
+            when `origin` is on another map, or when `origin` is inside the
+            body."""
             e = match.unglued_body(_require_e(target_t, "cell_behind"))
             mp = match.map_of(e)
             if isinstance(origin, (list, tuple)):
@@ -9679,6 +9949,8 @@ class FormulaEngine:
                 if len(origin) == 3 and origin[2] != mp.name:
                     return None
                 ox, oy = float(origin[0]), float(origin[1])
+                ox0 = ox1 = ox
+                oy0 = oy1 = oy
             else:
                 o = match.unglued_body(_require_e(origin, "cell_behind"))
                 if o.map != e.map:
@@ -9689,24 +9961,34 @@ class FormulaEngine:
                 else:   # exact: an even body's middle lies on a grid line
                     w, h = match.entity_footprint(o)
                     ox, oy = o.x + (w - 1) / 2, o.y + (h - 1) / 2
+                ocells = match.entity_cells(o)
+                ox0, ox1 = (min(c[0] for c in ocells),
+                            max(c[0] for c in ocells))
+                oy0, oy1 = (min(c[1] for c in ocells),
+                            max(c[1] for c in ocells))
             cells = match.entity_cells(e)
             xs = [c[0] for c in cells]
             ys = [c[1] for c in cells]
             x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-            # Past the body along each axis `from` lies outside of; level
-            # with `from` along an axis it shares with the body.
-            dx = 1 if ox < x0 else -1 if ox > x1 else 0
-            dy = 1 if oy < y0 else -1 if oy > y1 else 0
+            # Past the body along each axis `origin` lies outside of; level
+            # with `origin` along an axis it shares with the body (a unit's
+            # whole body counts: an even one's middle lies on a grid line, so
+            # a 2x2 ogre beside a hero stood past its corner; user call).
+            dx = 1 if ox1 < x0 else -1 if ox0 > x1 else 0
+            dy = 1 if oy1 < y0 else -1 if oy0 > y1 else 0
             if dx == 0 and dy == 0:
                 return None
 
-            def along(d: int, o: float, lo: int, hi: int) -> int:
+            def along(d: int, o: float, o0: float, o1: float,
+                      lo: int, hi: int) -> int:
                 if d > 0:
                     return hi + 1
                 if d < 0:
                     return lo - 1
-                return int(min(max(math.floor(o), lo), hi))
-            bx, by = along(dx, ox, x0, x1), along(dy, oy, y0, y1)
+                return int(min(max(math.floor(o), lo, math.ceil(o0)),
+                               hi, math.floor(o1)))
+            bx = along(dx, ox, ox0, ox1, x0, x1)
+            by = along(dy, oy, oy0, oy1, y0, y1)
             if not mp.in_bounds(bx, by):
                 return None
             return _unit_cells(e, [bx, by])

@@ -31470,8 +31470,11 @@ SCENARIO 945 — Smaller items: locals before assignment, rolls, priorities, rul
 !ent hp a -3
 !turn next
 !undo command
-?? Reverted past `!ent hp a -3`
-?? also takes back the 1 turn advance(s)
+?? Reverted past `!turn next`. The turn goes back to a.
+!assert "current_id() == 'a' and entity[a].hp == 8"
+!undo command
+?? Reverted past `!ent hp a -3`.
+?! turn goes back
 !zone new "bad name"
 ?? A zone name can use letters, digits
 !eval "zone_spawn('x', [[1, 1]], name='a;b')"
@@ -31485,7 +31488,8 @@ reply fits one message (L16). A priority too big to print whole stays
 take var roots, name_text_color a colour (W27: a CSS name too)
 (L19). An action whose body isn't text is named in `!action list`.
 `--trace` works after `--as <eid>` (L18). `!undo command` right after
-`!turn next` says it takes the turn back too (L20). Zone names take id
+`!turn next` takes back the turn change alone and says whose turn it is
+then (L20). Zone names take id
 characters (L18).
 
 
@@ -36228,7 +36232,7 @@ SCENARIO 1039 — The round's memory survives a restart and an undo; a saved pol
 ?? It is now **C**'s turn
 !turn next
 ?? Round 2
-?? It is now **A**'s turn
+?? It is now **B**'s turn
 !system set default turnorder_change_policy deferred
 ?file replace systems.json "\"deferred\"" "\"immediate\""
 !as restart
@@ -36238,8 +36242,8 @@ SCENARIO 1039 — The round's memory survives a restart and an undo; a saved pol
 Expected: the round's memory (`round_acted`) is saved with the match:
 after a restart A, dropped to initiative 0 after its turn, still counts
 as having acted, so C follows B. `!undo command` takes back the turn
-advance and its memory (A and B have acted): the next turn is C's
-again, and round 2 opens with A. A systems.json holding a policy this
+change and its memory (A and B have acted): the next turn is C's
+again, and round 2 opens with B, A being last now. A systems.json holding a policy this
 build doesn't know (`immediate`, from an older build) loads with the
 rule dropped (a console note names it), so the system reads the
 default `live`.
@@ -46312,8 +46316,8 @@ SCENARIO 1252 — Augmented assignment: -= / += on locals, unit vars, match vars
 !eval "entity[hero].mana -= 1"
 ?? Variable 'mana' is not defined
 !assert "not var_has('hero', 'mana')"
-!eval "b = [1, 2]\nb[0] += 1"
-?? A subscript only reads
+!eval "b = [1, 2]\nb[0] += 1\nb"
+?? = `[2, 2]`
 !ent set_var hero inv.actions.drink.body "source.potions -= 1\nentity[self].hp += 10"
 !action hero drink
 !assert "entity[hero].inv.potions == 1 and entity[hero].hp == 30"
@@ -46330,7 +46334,7 @@ form, so the clamp still holds hp at 32 and a footprint write still
 checks the body fits (the 2×2 orc grows to 3 wide). An entity[...] index
 that isn't a name or a constant is evaluated once: `entity[nxt()].hp -=
 4` calls nxt() a single time. A var the unit lacks is refused, naming
-it, and changes nothing (user call); a subscript can't be assigned.
+it, and changes nothing (user call); an item of a local list is written in place.
 
 
 SCENARIO 1253 — Destructuring and the walrus: unpacking locals, := in conditions, `$()` and programs (#350, #431)
@@ -46401,8 +46405,12 @@ SCENARIO 1254 — Read subscripts and type tests (#351, #353)
 ?? = `0`
 !eval "[1, 2, 3][0:2]"
 ?? use slice(items, start, end)
-!eval "x = [1]\nx[0] = 5"
-?? A subscript only reads
+!eval "x = [1]\nx[0] = 5\nx"
+?? = `[5]`
+!eval "x = [1]\nx[1] = 5"
+?? index 1 is past the end of 1 item
+!eval "x = 'ab'\nx[0] = 'c'"
+?? writes into a list or a dict, got a text
 !eval "5[0]"
 ?? reads a list, a dict or text, got a number
 !eval "[is_number(3), is_number(True), is_text('a'), is_list([1]), is_dict({}), is_list(nearest_cell('hero', 'hero'))]"
@@ -46417,8 +46425,8 @@ HARNESS-ALLOWS-ERRORS
 Expected: `x[i]` and `d['key']` read (#351): a list index (negative
 counts from the end), a dict key, a character of text, a unit var's
 dict. A miss is refused naming the index or key (user call); get() with
-a default stays the soft read. A slice points at slice(), an assignment
-to a subscript is refused, and a value that can't be indexed names its
+a default stays the soft read. A slice points at slice(), `x[0] =
+5` writes an item that is there (1745-1746), and a value that can't be indexed names its
 kind. is_number / is_text / is_list / is_dict (#353, True isn't a
 number, a coordinate is a list) let a `!func` take several shapes.
 
@@ -50695,7 +50703,7 @@ SCENARIO 1339 — Access overrides that run out: turns=, until=round_end, once (
 !host access list
 ?! ent tp
 ?! ent face
-!undo command 3
+!undo command 6
 !host access list
 ?? `ent hp` → all (for `bob` only) [one use]
 ?? `ent face` → all [until the end of round 1]
@@ -50706,7 +50714,7 @@ SCENARIO 1339 — Access overrides that run out: turns=, until=round_end, once (
 !host access clear "ent hp" turns=2
 ?? turns=, until= and once go with `!host access set`.
 
-Expected: Each limit shows beside its override. A refused command under a one-use override (a stray word) leaves it, and bob's off-map `!ent tp` passes the gate (no approval) and is refused on its own, spending nothing. bob's first `!ent hp` spends the one-use override (named as used up) and the next queues. `until=round_end` lets anyone face units through round 1; once the round wraps (three turn changes with two units) it's gone, as is the `turns=2` override after two more turn changes (the list counted 1 left after the first). Undoing the three command steps back past bob's `!ent hp` brings the one-use override back with the board, since overrides are part of what an undo restores. HARNESS-ALLOWS-ERRORS (the stray word). Under ATB `until=round_end` is refused; the limit words only go with `set`.
+Expected: Each limit shows beside its override. A refused command under a one-use override (a stray word) leaves it, and bob's off-map `!ent tp` passes the gate (no approval) and is refused on its own, spending nothing. bob's first `!ent hp` spends the one-use override (named as used up) and the next queues. `until=round_end` lets anyone face units through round 1; once the round wraps (three turn changes with two units) it's gone, as is the `turns=2` override after two more turn changes (the list counted 1 left after the first). Undoing the six steps (three of them turn changes) back past bob's `!ent hp` brings the one-use override back with the board, since overrides are part of what an undo restores. HARNESS-ALLOWS-ERRORS (the stray word). Under ATB `until=round_end` is refused; the limit words only go with `set`.
 
 SCENARIO 1340 — `me` and `!ent focus`, `!again` with swaps (#400, #499)
 ------------------------------------------------------------------------------
@@ -54731,7 +54739,7 @@ SCENARIO 1417 — suspended_while: a field that suppresses what stands in it, th
 !turn next
 !turn next
 !assert "status_duration('hero', 'blessed') == 3 and status_duration('hero', 'ward') == 4"
-!undo command 1
+!undo command 3
 !assert "status_duration('hero', 'ward') == 5 and not status_active('hero', 'ward')"
 !as restart
 !match use sw
@@ -54754,7 +54762,8 @@ hero teleported with one column inside). Turns pass: blessed's automatic
 duration keeps counting (suppressed_countdown counts, the rule default)
 while ward's tick is paused and, under pauses, its duration stays at 5;
 switched to counts, the engine takes 1 off ward where its tick would
-have run. An undo puts the duration and the suppression back, a restart
+have run. Undoing the two turn changes and the switch puts the duration and
+the suppression back, a restart
 keeps the suppression. Leaving the zone resumes both; clearing blessed's
 trigger resumes it inside the zone. A suspended_while that fails reads
 as false, with a warning naming it. status_active reads in `$()`.
@@ -56955,6 +56964,11 @@ SCENARIO 1457 — Group extra turns in unit mode: `!turn grant red1,blue1,red2` 
 !assert "extra_turn_queue() == ['units:red1,red2', 'units:red1,red2']"
 !turn grant clear red2
 !assert "extra_turn_queue() == ['units:red1', 'units:red1']"
+!turn grant list
+?! together
+!turn next
+?? It is now **Red1**'s extra turn
+!assert "current_id() == 'red1' and extra_turn"
 !turn grant clear
 !system unset default actions_need_own_turn
 HARNESS-ALLOWS-ERRORS
@@ -56966,7 +56980,7 @@ current_id() refuses and blue1 can't; on_turn_start fires for each red
 unit. Then blue1's extra turn, then the order goes on (blue1's regular
 turn, then red2's). A teamless unit and a lone red unit each get a unit's
 extra turn; `n` repeats the group turn; clearing a unit takes it out of
-the group entries.
+the group entries, and a unit left alone in one takes a plain extra turn.
 
 SCENARIO 1458 — Group extra turns in team mode: a group grant interrupts the side under way, on_side_start fires for it only where a passive's `group_turns` or group_turn_side_hooks says so, done marks and side_auto_end end it, the side resumes; `group:<name>` leaves out a dead member and passes with none left (#653, user design)
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -57005,12 +57019,12 @@ SCENARIO 1458 — Group extra turns in team mode: a group grant interrupts the s
 !turn next
 !assert "current_team() == 'blue' and not extra_turn and side_units() == ['b1', 'b2']"
 !system set default group_turn_side_hooks true
-!ent group add trio r1 r2 b1
+!ent group add trio r1 r2 b1 b2
 !ent kill r2
 !turn grant group:trio
-!assert "side_units() == ['r1'] and extra_turn and match.side_starts == 3"
+!assert "current_id() == 'r1' and extra_turn and match.side_starts == 2"
 !turn next
-!assert "side_units() == ['b1'] and extra_turn"
+!assert "side_units() == ['b1', 'b2'] and extra_turn and match.side_starts == 3"
 !turn grant group:nobody
 ?? not found
 !system unset default group_turn_side_hooks
@@ -57025,8 +57039,9 @@ on_side_start counter only where the passive opts in (`mk`,
 group_turns=on), not `ss`. Both red units marked done end the group turn
 under side_auto_end; b2's own extra turn follows, then blue's side
 resumes. With group_turn_side_hooks on, a grant of the named group `trio`
-(r1, r2 dead, b1) runs r1's group turn (r2 left out) with on_side_start
-firing, then b1's. An unknown group is refused.
+(r1, r2 dead, b1, b2) runs r1's own extra turn (r2 left out, and a unit
+alone takes a plain one: current_id() names it, no side hooks fire), then
+b1 and b2's group turn with on_side_start firing. An unknown group is refused.
 
 SCENARIO 1459 — Group extra turns under ATB and their edges: no charge bar moves for a group turn, a member removed mid-turn leaves it and the last one leaving ends it, a group whose units all died by its start passes with a line, `!turn set` ends one, and a team's lone unit takes a plain extra turn (#653, user design)
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -63279,13 +63294,13 @@ SCENARIO 1578 — The forecast knows stunned sides, split groups and jumped side
 !turn next
 ?? `gob`'s turn skipped.
 ?! (stun)
-!undo command 1 confirm
+!undo command 2 confirm
 !as view red
 !status apply gob stun
 !turn next
 ?? `gob`'s turn skipped (stun).
 !as view full
-!undo command 1 confirm
+!undo command 2 confirm
 !turn set green
 !eval "next_turns(2)"
 ?? ['gold', 'blue']
@@ -63374,16 +63389,16 @@ SCENARIO 1581 — A save cut short between an undo step's file and the index
 !ent hp a -2
 !ent hp a -3
 ?file copy matches/pm/history/index.json old/index.json
-?file copy matches/pm/history/5.json old/5.json
+?file copy matches/pm/history/6.json old/6.json
 !ent hp a -4
 !as restart
-?file delete matches/pm/history/7.json
-?file move old/5.json matches/pm/history/5.json
+?file delete matches/pm/history/8.json
+?file move old/6.json matches/pm/history/6.json
 ?file move old/index.json matches/pm/history/index.json
 !as restart
 !match use pm
 !turn next
-!undo command 1 confirm
+!undo command 2 confirm
 !log 3
 ?? spawned at (1,1)
 !assert "entity[a].hp == 17"
@@ -63459,7 +63474,7 @@ Expected:
   match yet) gets the file with its next save. The bot took it for written,
   and the start after the first match locked the server.
 
-SCENARIO 1583 — Pulling a big body: the drag goes by the body's nearest side (a 3x3 ogre hooked from straight ahead comes straight), stops once the body covers the point, and cell_behind reads an even-sized origin at its true middle
+SCENARIO 1583 — Pulling a big body: the drag goes by the body's nearest side (a 3x3 ogre hooked from straight ahead comes straight), stops once the body covers the point, and cell_behind reads a unit as its whole body
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 !match new pb Pull 14 10
 !match use pb
@@ -63479,7 +63494,7 @@ SCENARIO 1583 — Pulling a big body: the drag goes by the body's nearest side (
 !assert "[entity[ogre].x, entity[ogre].y] == [10, 6]"
 !ent add cart Cart 10 5 1 2 footprint_w=2
 !ent add wall Wall 10 3 3 1 footprint_w=3
-!assert "cell_behind('wall', 'cart') == [2, 4]"
+!assert "cell_behind('wall', 'cart') == [5, 4]"
 !assert "cell_behind('wall', [5, 1]) == [5, 4] and cell_behind('wall', [6, 1]) == [2, 4]"
 
 Expected: the hook stands level with the ogre's middle row, so each step of
@@ -63488,10 +63503,10 @@ the hook, where the hook's own cell stops it. (Measured from the ogre's
 top-left cell, it was a row off, and the ogre drifted down on the way.) A
 point ahead of the ogre stops the drag once its body covers it, so a pull
 toward a cell it already covers moves it 0 cells; a point past its corner
-pulls it diagonally. The cart covers (5,1) and (6,1): its middle lies on the
-line between them, right of the wall's last cell, so the cell behind the wall
-is past its lower left corner. (Its middle was rounded down to (5,1), level
-with the wall, and the answer was straight below.)
+pulls it diagonally. The cart covers (5,1) and (6,1) and shares column 5 with
+the wall, so the cell behind the wall is straight below that column (a unit is
+read as its whole body); seen from the cell (6,1) alone, past the wall's last
+column, it is past the lower left corner.
 
 SCENARIO 1584 — Regions and seats on thin bodies: the front of a body one cell deep is its whole front edge, and riders keep their places when the vehicle turns
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -66223,7 +66238,7 @@ In a fresh match, which has none of them:
 !turn next
 !turn next
 !assert "entity[hero].hp == 26"
-!undo command 3 confirm
+!undo command 6 confirm
 !status list
 ?? No status definitions
 
@@ -67142,7 +67157,7 @@ SCENARIO 1673 — Dotted names under `source`, `this_action`, `args` and a local
 ?? entity[target].hp
 !ent set_var hero gun.actions.bad2 {"target":"none","body":"s = {'a': 1}\ns.a = 2"}
 !action hero bad2
-?? with_key
+?? `s['a'] = value`
 
 Expected: HARNESS-ALLOWS-ERRORS. A dotted name reads and writes inside a
 dict the item, the action or the arguments hold (`source.stats.range`,
@@ -67494,11 +67509,11 @@ SCENARIO 1684 — A refused action is no undo step and leaves a one-use permissi
 ?? [condition] `hero` can't use `hit` now.
 !log 1
 ?? failed `hit`
-!undo command 1
-?? Reverted past `!action hero hit ogre`. That also takes back the 1 turn advance(s) made since it
+!undo command 2
+?? Reverted past `!action hero hit ogre`. The match goes back to before a turn was under way.
 !assert "entity[ogre].hp == 20 and entity[hero].ap == 1"
 
-Expected: Ana's one-use permission survives an action that is refused and goes with the one that works. A refused action writes its line in the event log and makes no undo step, so `!undo command 1` takes back the hit before it.
+Expected: Ana's one-use permission survives an action that is refused and goes with the one that works. A refused action writes its line in the event log and makes no undo step, so `!undo command 2` takes back the turn change and the hit before it.
 
 SCENARIO 1685 — What an expired zone granted ends with it: before the next turn begins, on every unit it covered
 ----------------------------------------------------------------------------------------------------------------
@@ -68589,7 +68604,7 @@ SCENARIO 1713 — Commands typed the wrong way point to the right one
 !ent set ann hp 5
 ?? `!ent set_var <id> <path> <value>`
 !turn back
-?? `!undo turn 1`
+?? `!undo command 1`
 !turn ann
 ?? `!turn set <id>`
 !map set cave 5 5
@@ -69499,14 +69514,15 @@ SCENARIO 1736 — A key after an index: match.cards[card].cost
 ?? costs 1
 !action ann play bash
 ?? no key 'bash'
-!eval "entity[ann].bag[1].n = 5"
-?? only reads
+!eval "entity[ann].bag[1].n = 5\nentity[ann].bag"
+?? {'name': 'lamp', 'n': 5}]
 !eval entity[ann].bag[1].upper()
 ?? `upper` is a function
 !eval "x = [1, 2]\nx[0].real"
 ?? ❌
 
-Expected: a key after `[...]` reads the dict the index gave. The refusal of
+Expected: a key after `[...]` reads the dict the index gave, and `=` after it
+writes there (1745). The refusal of
 `match.cards[args.card].cost` in an action used to say that `args` is known in
 an action's own programs only.
 
@@ -69592,12 +69608,337 @@ SCENARIO 1740 — !undo after a turn, a shape filled with a template, fields giv
 ?! turn advance
 !turn next
 !undo
-?? That also takes back the 1 turn advance(s) made since it.
+?? Undo the last command, `!turn next`? The match goes back to before a turn was under way.
 !ent set_var ogre actions.nap.body 1
 !ent set_var ogre actions.nap.cooldown 0
 !action list ogre
 ?! cooldown
 
-Expected: a turn advance is no command step, so the question says that
-undoing the last command takes it back too. A cooldown of 0 is no cooldown and
+Expected: a turn change is a step of its own, and the question says where
+undoing it puts the turn. A cooldown of 0 is no cooldown and
 gives no tag.
+
+SCENARIO 1741 — A unit alone in a group extra turn takes a plain one
+--------------------------------------------------------------------
+!match new t1741 T 12 8
+!match use t1741
+!ent add ogre Ogre 30 1 1 9 team=red footprint_w=2 footprint_h=2 starts=0
+!ent add gob Gob 10 5 1 8 team=blue starts=0
+!ent add rat Rat 5 7 1 7 team=blue starts=0
+!passive add ogre s on_turn_start "entity[self].starts += 1"
+!gpassive add side on_side_start group_turns=on "say('a side starts')"
+!ent group add band ogre
+!ent group add pair ogre gob rat
+!turn next
+!turn grant group:band
+!turn forecast 1
+?? (extra)
+!turn next
+?? It is now **Ogre**'s extra turn
+?! a side starts
+!assert "current_id() == 'ogre' and extra_turn and entity[ogre].starts == 2"
+!turn grant group:pair
+!turn next
+?? It is now **Ogre**'s extra turn
+!turn next
+?? a side starts
+?? An extra turn for Gob, Rat, together
+!assert "side_units() == ['gob', 'rat']"
+!turn grant gob,rat
+!ent kill rat
+!turn next
+?? It is now **Gob**'s extra turn
+!assert "current_id() == 'gob'"
+
+Expected: `group:band` holds the ogre alone and `group:pair` one red unit: the
+ogre's turn is a plain extra turn both times, so `this` and current_id() name
+it and no side hook fires, as in `!turn grant ogre,gob`. The blue pair acts
+together; once the rat is dead, their queued turn is the goblin's own.
+
+SCENARIO 1742 — cell_behind from a body two cells wide: straight behind while the bodies share a row
+----------------------------------------------------------------------------------------------------
+!match new t1742 T 12 10
+!match use t1742
+!ent add ogre Ogre 30 6 3 5 footprint_w=2 footprint_h=2
+!ent add hero Hero 20 5 3 9
+!assert "cell_behind('hero', 'ogre') == [4, 3] and side_hit('hero', 6, 3) != ''"
+!ent tp ogre 6 2
+!assert "cell_behind('hero', 'ogre') == [4, 3]"
+!ent tp ogre 6 4
+!assert "cell_behind('hero', 'ogre') == [4, 2]"
+!ent tp ogre 5 4
+!assert "cell_behind('hero', 'ogre') == [5, 2]"
+!ent add wyrm Wyrm 60 8 2 3 footprint_w=3 footprint_h=5
+!ent tp ogre 5 5
+!assert "cell_behind('ogre', 'wyrm') == [4, 5]"
+!ent face ogre up
+!part add ogre horn Horn 5 5
+!part region horn right
+!assert "cell_behind('hero', 'horn') == [4, 2] and cell_behind('hero', [6, 3]) == [4, 3]"
+!ent set_var ogre actions.bash {"target":"entity","body":"dest = cell_behind(target, self)\nmove_entity(target, dest)"}
+!ent tp ogre 5 1
+!action ogre bash hero
+!assert "[entity[hero].x, entity[hero].y] == [5, 4]"
+
+Expected: the 2x2 ogre at (6,3)-(7,4) stands beside the hero at (5,3) and
+shares row 3, so the cell behind the hero is (4,3); one row higher it still
+shares row 3. (Its middle lies between two rows, which used to read as past a
+corner.) Below the hero's row it is past a corner: (4,2). From straight below,
+sharing column 5, behind is straight above. Two big bodies: the shared row
+nearest the wyrm's middle. The ogre's bash drives the hero straight down.
+
+SCENARIO 1743 — !turn next is an undo step of its own
+-----------------------------------------------------
+!match new t1743 T 10 8
+!match use t1743
+!ent add ogre Ogre 30 1 1 9 footprint_w=2 footprint_h=2 fury=0
+!ent add gob Gob 10 5 5 5
+!passive add gob warm on_turn_start "entity[ogre].fury += 1"
+!turn next
+!ent hp ogre -4
+!turn next
+!assert "current_id() == 'gob' and entity[ogre].fury == 1"
+!undo
+?? Undo the last command, `!turn next`? The turn goes back to ogre.
+!undo command 1
+?? Reverted past `!turn next`. The turn goes back to ogre.
+!assert "current_id() == 'ogre' and entity[ogre].hp == 26 and entity[ogre].fury == 0"
+!undo turn 1
+?? Now at start of ogre's turn (round 1).
+!assert "entity[ogre].hp == 30"
+!turn next
+!ent hp gob 3
+!undo turn 1
+?? Now at start of gob's turn
+!undo command 1
+?? Reverted past `!turn next`. The turn goes back to ogre.
+!turn next
+!turn next
+?? Round 2
+!undo command 2
+?? The turn goes back to ogre (2 turns back).
+!assert "round_number() == 1 and entity[ogre].fury == 0"
+!as restart
+!match use t1743
+!undo command 1
+?? The match goes back to before a turn was under way.
+!turn
+!turn back
+?? `!undo command 1`
+
+Expected: `!undo command 1` (and a bare `!undo`) after a mistyped `!turn next`
+gives the turn back and leaves the ogre's wound as it was; the goblin's
+turn-start passive is undone with it. The turn autosave of the undone turn goes
+too, so `!undo turn 1` then lands on the ogre's turn; and an undo to a turn's
+start keeps the step of the `!turn next` before it. The steps are kept across
+a restart.
+
+SCENARIO 1744 — Undoing a batch, `!turn set` or an action that passed turns takes the turns' autosaves along
+------------------------------------------------------------------------------------------------------------
+!match new t1744 T 10 8
+!match use t1744
+!ent add ogre Ogre 30 1 1 9 footprint_w=2 footprint_h=2
+!ent add gob Gob 10 5 5 5
+!ent add rat Rat 5 7 7 3
+!turn next
+!ent hp ogre -1
+!turn set rat
+!undo command 1
+?? Reverted past `!turn set rat`. The turn goes back to ogre.
+!undo turn 1
+?? Now at start of ogre's turn (round 1).
+!batch ent hp gob 8 ; turn next ; ent hp gob 7 ; turn next
+!assert "current_id() == 'rat'"
+!undo command 1
+?? The turn goes back to ogre (2 turns back).
+!history list turns
+?? (ogre's turn)
+?! gob's turn
+!ent set_var ogre actions.wait.body "end_turn()"
+!action ogre wait
+?? It is now **Gob**'s turn
+!undo command 1
+?? Reverted past `!action ogre wait`. The turn goes back to ogre.
+!undo turn 1
+?? Now at start of ogre's turn (round 1).
+!batch strict turn next ; ent hp nobody 3
+?? ❌
+!history list turns
+?! gob's turn
+!history list commands
+?! batch strict
+!system set default turn_mode team
+!ent set_var ogre team red
+!ent set_var gob team blue
+!turn next
+!turn next
+!undo command 1
+?? The turn goes back to side blue.
+!system unset default turn_mode
+
+Expected: HARNESS-ALLOWS-ERRORS. The autosaves of the turns a command passed
+go with the command: `!undo turn 1` after it used to jump forward to a turn
+that had been undone. A strict batch that fails leaves no step and no turn
+autosave. Under team turns the reply names the side.
+
+SCENARIO 1745 — Writing at an index in a unit's and the match's vars
+--------------------------------------------------------------------
+!match new t1745 T 12 8
+!match use t1745
+!ent add ann Ann 20 2 2 9 footprint_w=2 footprint_h=2 max_mana=4
+!ent set_var ann bag [{"name":"rope","n":2},{"name":"lamp","n":1}]
+!ent set_var ann slots {"one":{"left":3},"two":{"left":1}}
+!match var set cards {"fire":{"cost":3},"ice":{"cost":1}}
+!passive add ann spent on_var_changed target=slots.one.left "say('{changed_key}: {old_value} to {new_value}')"
+!ent set_var ann actions.cast {"target":"none","default_arg":"slot","body":"entity[self].slots[args.slot].left -= 1\nentity[self].bag[-1].n += 1"}
+!action ann cast one
+?? slots.one.left: 3 to 2
+!assert "entity[ann].slots.one.left == 2 and entity[ann].bag[1].n == 2 and entity[ann].bag[0].n == 2"
+!clamp add ann slots.one.left min=0 max=max_mana
+!eval "k = 'one'\nentity[ann].slots[k].left += 50"
+!assert "entity[ann].slots.one.left == 4"
+!eval "for c in keys(match.cards):\n    match.cards[c].cost += 1\nmatch.cards['ice']['tag'] = 'cold'\nmatch.cards"
+?? {'fire': {'cost': 4}, 'ice': {'cost': 2, 'tag': 'cold'}}
+!eval "entity[ann].bag[0] = {'name': 'net', 'n': 1}\nentity[ann].bag[2].n = 1"
+?? index 2 is past the end of 2 items
+!assert "entity[ann].bag[0].name == 'rope'"
+!eval "entity[ann].bga[0] = 1"
+?? it has `bag`
+!eval "entity[ann].hp[0] = 1"
+?? writes into a list or a dict, got a number
+!eval "keys(match.cards)[0] = 1"
+?? put that in a local first
+!template import blade {"kind":"partial","data":{"damage":5,"runes":["fire","ice"],"stats":{"w":1}}}
+!template give blade ann equipped.blade
+!eval "entity[ann].equipped['blade'].runes[0] = 'acid'\nentity[ann].equipped['blade'].stats['w'] = 2"
+!template refs ann
+?? changed `runes`, `stats.w`
+!assert "match.cards[$(1) + 1 - 2] == 0 or True"
+?? ❌
+
+Expected: HARNESS-ALLOWS-ERRORS. HARNESS-ALLOWS-ASSERT-FAIL. A key goes onto
+the var's path, so the hook on `slots.one.left`, the clamp there and the
+partial template's list of changes see the write as if the path had been typed;
+an item of a list replaces the list with that item changed. An index past the
+end, a var that isn't there and a plain number are refused and nothing changes.
+
+SCENARIO 1746 — Writing at an index in a local and in what a binding holds
+--------------------------------------------------------------------------
+!match new t1746 T 12 8
+!match use t1746
+!ent add ann Ann 20 2 2 9 footprint_w=2 footprint_h=2
+!ent add gob Gob 30 6 2 5
+!eval "g = [[0, 0, 0], [0, 0, 0]]\ng[1][2] = 'x'\ng[0][-1] = 'o'\ng"
+?? [[0, 0, 'o'], [0, 0, 'x']]
+!eval "a = [1, 2]\nb = a\nb[0] += 9\n[a, b]"
+?? [[1, 2], [10, 2]]
+!eval "d = {}\nfor w in each(['a', 'b', 'a']):\n    d[w] = get(d, w, 0) + 1\nd"
+?? {'a': 2, 'b': 1}
+!eval "xs = [0, 0, 0]\nfor i in range(20):\n    xs[roll('1d3') - 1] += 1\nsum(xs)"
+?? = `20`
+!func def set_first(xs, v) xs[0] = v\nreturn xs
+!eval "set_first([1, 2], 7)"
+?? = `[7, 2]`
+!ent set_var ann gun {"shots":[3, 3],"actions":{"fire":{"target":"entity","heat":0,"body":"source['shots'][0] -= 1\nthis_action['heat'] += 1\ndeal_damage(target, 4)"}}}
+!damage step add bite attacker "components[0].amount += 1"
+!action ann fire gob
+?? takes 5 damage
+!assert "entity[ann].gun.shots == [2, 3] and entity[ann].gun.actions.fire.heat == 1"
+!passive add ann count on_turn_start "this_passive['turns'] = get(this_passive, 'turns', 0) + 1"
+!turn next
+!assert "passive_get('ann', 'count', 'turns') == 1"
+!ent set_var gob actions.dodge {"target":"none","reacts_to":"all","before":"incoming['cancel'] = True"}
+!action info gob dodge
+?? Cancels:     yes
+!action ann fire gob
+!react gob dodge
+?? is cancelled by
+!eval "target[0] = 5"
+?? A copy in a local can
+!eval "xs = [1, 2]\nxs[0:1] = 3"
+?? one index or key
+!eval "xs = [1]\na, xs[0] = [1, 2]"
+?? a line of its own
+!roll $(zip([1], [2])[0][0])d1
+?? **1**
+
+Expected: HARNESS-ALLOWS-ERRORS. A local's list or dict is written by index or
+key, and another name for the old one keeps it (`a` stays `[1, 2]`). An index
+worked out in place (`xs[roll(...) - 1] += 1`) is worked out once. A key written
+on `source`, `this_action`, `this_passive`, `incoming` or a damage component is
+the same write as by attribute.
+
+SCENARIO 1747 — !defvar add reaches the units in play
+-----------------------------------------------------
+!match new t1747 T 12 8
+!match use t1747
+!ent add ogre Ogre 30 1 1 9 footprint_w=2 footprint_h=2 mana=0
+!part add ogre horn Horn 5 5
+!part region horn front
+!ent add gob Gob 10 5 5 5
+!ent add rat Rat 5 7 7 3
+!ent kill rat
+!gpassive add w on_var_written "say('wrote {changed_key}')"
+!defvar add mana 7
+?? default var `mana` put on 3 unit(s) and corpse(s) already here
+?! wrote mana
+!assert "entity[ogre].mana == 0 and entity[gob].mana == 7 and corpse_var('rat', 'mana') == 7"
+!assert "var_get(get(parts('ogre'), 0), 'mana') == 7"
+!defvar add mana 9
+?! put on
+!assert "entity[gob].mana == 7"
+!ent add imp Imp 5 9 2 2
+!assert "entity[imp].mana == 9"
+!ent add wall Wall 10 6 5 1
+!defvar add footprint_w 2
+?? left off `gob`
+?? is taken by `wall`
+!assert "footprint_width('gob') == 1 and footprint_width('imp') == 2"
+!defvar remove footprint_w
+!assert "footprint_width('imp') == 2"
+!system schema set default grit int min=1
+!defvar add grit 0
+?? left off `ogre` (and
+!defvar remove grit
+!undo command 1
+!as restart
+!match use t1747
+!assert "entity[gob].mana == 7 and entity[imp].mana == 9"
+
+Expected: a new default fills every unit, body part and corpse that lacks the
+var, with no var hooks, and leaves the ogre's 0 mana alone. Another value for
+the default changes no unit that holds one. A default a unit can't take (a body
+with no room, a var schema) is left off it, with the reason.
+
+SCENARIO 1748 — default_vars_existing_units off, a child system and a renamed default
+--------------------------------------------------------------------------------------
+!system new base
+!system new house parent=base
+!match new t1748 T 8 8 system=house
+!match use t1748
+!ent add ogre Ogre 30 1 1 9 footprint_w=2 footprint_h=2
+!match new other T 8 8 system=base
+!match use other
+!ent add gob Gob 10 5 5 5
+!system defvar add base mana 7
+?? `t1748`: default var `mana` put on 1 unit(s)
+?? `other`: default var `mana` put on 1 unit(s)
+!system set base default_vars_existing_units false
+!system defvar add base rage 1
+?? from now on (default_vars_existing_units is off)
+!assert "not var_has('gob', 'rage')"
+!system set base default_vars_existing_units true
+!assert "not var_has('gob', 'rage')"
+!var rename mana mp system
+!match use t1748
+!assert "entity[ogre].mana == 7 and not var_has('ogre', 'mp')"
+!ent add rat Rat 5 5 5 1
+!assert "entity[rat].mp == 7"
+!system undo 3
+!assert "not var_has('ogre', 'mp')"
+
+Expected: a parent's default reaches the matches of its children. With the rule
+off only new units get a default, and switching it on again fills nothing by
+itself. `!var rename ... system` renames the default for every match of the
+system and moves the vars of its own match only: the ogre of the other match
+keeps `mana` and isn't given a second var.

@@ -1893,6 +1893,16 @@ class _Analyzer:
                 self.locals[name] = None
             else:
                 self.locals[name] = cur + lits
+
+        def note_index(target: ast.AST) -> None:
+            # `xs[i] = v` puts a value into a local that is there already.
+            try:
+                ix = _formula._indexed_target(target)
+            except _formula.FormulaError:
+                return      # a slice: the formula can't run
+            if ix and isinstance(ix[0], ast.Name) \
+                    and ix[0].id not in _bindings():
+                note(ix[0].id, None)
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
                 for tg in node.targets:
@@ -1902,9 +1912,13 @@ class _Analyzer:
                         for el in tg.elts:
                             if isinstance(el, ast.Name):
                                 note(el.id, None)
-            elif isinstance(node, ast.AugAssign) and isinstance(node.target,
-                                                                ast.Name):
-                note(node.target.id, None)
+                    else:
+                        note_index(tg)
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.target, ast.Name):
+                    note(node.target.id, None)
+                else:
+                    note_index(node.target)
             elif isinstance(node, ast.NamedExpr):
                 note(node.target.id, node.value)
             elif isinstance(node, ast.For):

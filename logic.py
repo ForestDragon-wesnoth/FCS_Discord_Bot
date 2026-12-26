@@ -1701,7 +1701,7 @@ def _outside_derivation():
     place a unit on its vehicle's cell, S17)."""
     if not (SIZE_DERIVING.get() or TEMPLATE_TRACK_OFF.get()
             or PLACEMENT_IGNORE.get() or TEMPLATE_ROUTE.get() is not None
-            or TEAM_DERIVING.get()):
+            or TEAM_DERIVING.get() or VAR_HOOKS_SILENT.get()):
         yield
         return
     t1 = SIZE_DERIVING.set(False)
@@ -1711,9 +1711,12 @@ def _outside_derivation():
     t4 = TEMPLATE_ROUTE.set(None)
     # A hook's team write is a direct one (#344).
     t5 = TEAM_DERIVING.set(False)
+    # And its var writes fire var hooks as any do.
+    t6 = VAR_HOOKS_SILENT.set(False)
     try:
         yield
     finally:
+        VAR_HOOKS_SILENT.reset(t6)
         TEAM_DERIVING.reset(t5)
         TEMPLATE_ROUTE.reset(t4)
         PLACEMENT_IGNORE.reset(t3)
@@ -1821,6 +1824,11 @@ def check_role_perms(raw: Any) -> Dict[str, List[str]]:
 PARTIAL_CACHE: "contextvars.ContextVar[Optional[Dict[Any, Any]]]" = (
     contextvars.ContextVar("vtt_partial_cache", default=None))
 
+
+# Var writes that fire no var hooks (a default var reaching the units in
+# play arrives as silently as one at a spawn).
+VAR_HOOKS_SILENT: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_var_hooks_silent", default=False)
 
 # Set while the engine rebuilds a container (resync), so its own writes
 # aren't recorded as deviations.
@@ -9035,15 +9043,31 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "afterwards only."
         ),
     },
+    "default_vars_existing_units": {
+        "default": True,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Whether a change of default_entity_vars (`!defvar add`, "
+            "`!system import`, `!system undo`, a parent's edit) also reaches "
+            "the units and corpses already in the system's matches. On "
+            "(default): a new default, or one given another value, fills "
+            "every unit that lacks the var; a value a unit holds stays, the "
+            "old default's too (0 mana may be mana spent), and removing a "
+            "default takes no var away. No var hooks fire. Off: a change "
+            "reaches units created afterwards only."
+        ),
+    },
     "default_entity_vars": {
         "default": {},
         "schema": {"type": "dict"},
         "desc": (
             "Map of var-path -> default value applied to every entity at "
             "creation (add / summon / revive — all route through "
-            "Entity.spawn), filling ONLY vars the entity doesn't already "
-            "have. Applied at the START of spawn, before vital-var "
-            "validation, so a default can even satisfy a required var "
+            "Entity.spawn), and to the units already in play while "
+            "default_vars_existing_units is on, filling ONLY vars the "
+            "entity doesn't already have. Applied at the START of spawn, "
+            "before vital-var validation, so a default can even satisfy a "
+            "required var "
             "(e.g. hp). Values are typed (coerced like !ent set_var: "
             "true/false -> bool, ints, floats, else string); dotted paths "
             "create nested dicts. Fill-only — an entity that already has "
@@ -16918,7 +16942,8 @@ class Entity:
             if bad:
                 raise VTTError(f"Writing '{path}' on `{self.id}`: {bad}")
             # #483 / #484: engine-shaped data the engine can't use.
-            if self._match.rules.get("data_warnings", True):
+            if self._match.rules.get("data_warnings", True) \
+                    and not VAR_HOOKS_SILENT.get():
                 self._match.surface_log(
                     self._match.data_write_warnings(self, path, value))
         if self._match is not None:
@@ -16979,7 +17004,8 @@ class Entity:
         # The attempt log is collected and merged with the post-write event
         # log in the final return.
         attempt_log: List[str] = []
-        if self._match is not None:
+        silent = VAR_HOOKS_SILENT.get()
+        if self._match is not None and not silent:
             with _outside_derivation():
                 attempt_log = self._match._fire_var_attempt(
                     self.id, path, old, value, intended_value, was_clamped
@@ -17067,7 +17093,8 @@ class Entity:
         # Combine the attempt log (fired first) with the event log so the
         # caller sees everything in chronological order.
         with _outside_derivation():
-            event_log = self._fire_var_events(ancestor_events + leaf_events)
+            event_log = ([] if silent else self._fire_var_events(
+                ancestor_events + leaf_events))
             if self._match is not None and path.split(".", 1)[0] == "slots":
                 event_log += self._match._seats_gone(self, path,
                                                      old_post_attempt)
@@ -32272,7 +32299,7 @@ class Match:
                      if u in self.entities and self.entities[u].is_alive]
             if x.startswith(GROUP_NAME_PREFIX):
                 units = [u for u in units if not self.extra_turn_problem(u)]
-            out.extend(self._group_pieces(units, single_plain=False))
+            out.extend(self._group_pieces(units))
         return out
 
     def _mark_forecast_skips(self, out: List[Dict[str, Any]]) -> None:
@@ -33638,12 +33665,12 @@ class Match:
         self.extra_turns.extend(add)
         return add
 
-    def _group_pieces(self, units: List[str],
-                      single_plain: bool = True) -> List[str]:
+    def _group_pieces(self, units: List[str]) -> List[str]:
         """Group extra turns (#653): `units` split by team (a group turn
         holds one team, user call), the teams in the order of their first
-        unit; a teamless unit is its own entry at its place, and (with
-        `single_plain`) so is a team's only unit."""
+        unit; a unit alone (teamless, or its team's only one here) is its
+        own entry at its place and takes a plain extra turn, however the
+        group came down to it (user call)."""
         order: List[str] = []
         by: Dict[str, List[str]] = {}
         for u in units:
@@ -33660,7 +33687,7 @@ class Match:
         out: List[str] = []
         for key in order:
             us = by[key]
-            if key.startswith("u:") or (single_plain and len(us) == 1):
+            if key.startswith("u:") or len(us) == 1:
                 out.extend(us)
             else:
                 out.append(GROUP_TURN_PREFIX + ",".join(us))
@@ -33777,8 +33804,7 @@ class Match:
                     log.append(f"⏭ group `{name}`'s extra turn passes: "
                                f"none of its units can take it.")
                     continue
-                self.extra_turns[0:0] = self._group_pieces(
-                    members, single_plain=False)
+                self.extra_turns[0:0] = self._group_pieces(members)
                 continue
             if eid.startswith(GROUP_TURN_PREFIX):
                 # A group extra turn (#653): the listed units still alive
@@ -33790,12 +33816,12 @@ class Match:
                     log.append("⏭ A group extra turn passes: none of its "
                                "units is left.")
                     continue
-                pieces = self._group_pieces(units, single_plain=False)
+                pieces = self._group_pieces(units)
                 if len(pieces) > 1:
                     self.extra_turns[0:0] = pieces
                     continue
                 if not pieces[0].startswith(GROUP_TURN_PREFIX):
-                    # A teamless unit left alone: a unit's extra turn.
+                    # A unit left alone: its own extra turn.
                     self.extra_turns.insert(0, pieces[0])
                     continue
                 key = self.side_of(units[0]) or ("u:" + units[0])
@@ -45143,6 +45169,80 @@ class Match:
                 self.surface_log([f"⚠️ default passive `{pid}` couldn't be "
                                   f"put on `{entity.id}`: {ex}"])
 
+    def sync_default_vars(self, old: Any, new: Any) -> List[str]:
+        """Carry a change of the system's default_entity_vars to the units
+        and corpses already in the match (rule default_vars_existing_units):
+        a new default, or one with a new value, fills the units lacking the
+        var. A value a unit holds stays, the old default's included (0 mana
+        may be mana spent), and so does every var whose default is taken
+        away. No var hooks fire, as at a spawn. A path that takes over a
+        removed one's value is a rename (`!var rename ... system`), which
+        moves no unit of another match. Returns notes, one per default."""
+        old = old if isinstance(old, dict) else {}
+        new = new if isinstance(new, dict) else {}
+        gone = [v for k, v in old.items() if k not in new]
+        fill = {k: v for k, v in new.items()
+                if isinstance(k, str) and k
+                and (k not in old and not any(same_value(v, g) for g in gone)
+                     or k in old and not same_value(old[k], v))}
+        if not fill:
+            return []
+        put = {k: 0 for k in fill}
+        refused: Dict[str, List[Tuple[str, str]]] = {}
+        team_var = str(self.rules.get("team_var", "team"))
+        hooks = VAR_HOOKS_SILENT.set(True)
+        track = TEMPLATE_TRACK_OFF.set(True)
+        try:
+            for eid in list(self.entities):
+                for path, value in fill.items():
+                    e = self.entities.get(eid)
+                    if e is None:
+                        break
+                    if _path_resolve(e.vars, path) is not _MISSING \
+                            or path == team_var and e.is_part:
+                        continue    # a part's team is its body's
+                    try:
+                        self.surface_log(e.write_var(path, jcopy(value),
+                                                     bypass_clamp=True))
+                        put[path] += 1
+                    except VTTError as ex:
+                        refused.setdefault(path, []).append((eid, str(ex)))
+        finally:
+            TEMPLATE_TRACK_OFF.reset(track)
+            VAR_HOOKS_SILENT.reset(hooks)
+        for mp, x, y, cid, corpse in self.every_corpse():
+            hit = False
+            for body in [corpse.get("entity")] + list(
+                    corpse.get("parts") or []):
+                vs = body.get("vars") if isinstance(body, dict) else None
+                if not isinstance(vs, dict):
+                    continue
+                for path, value in fill.items():
+                    if _path_resolve(vs, path) is not _MISSING \
+                            or path == team_var and body.get("part_of"):
+                        continue
+                    try:
+                        check_no_value_ancestor(vs, path, f"`{cid}`")
+                    except VTTError:
+                        continue
+                    vs = jcopy(vs)
+                    cur = vs
+                    for seg in path.split(".")[:-1]:
+                        cur = cur.setdefault(seg, {})
+                    cur[path.split(".")[-1]] = jcopy(value)
+                    body["vars"] = vs
+                    put[path] += 1
+                    hit = True
+            if hit:
+                mp.corpse_changed(cid)
+        notes = [f"default var `{k}` put on {n} unit(s) and corpse(s) "
+                 f"already here" for k, n in put.items() if n]
+        for k, bad in refused.items():
+            more = f" (and {len(bad) - 1} more)" if len(bad) > 1 else ""
+            notes.append(f"⚠️ default var `{k}` left off `{bad[0][0]}`"
+                         f"{more}: {bad[0][1]}")
+        return notes
+
     def sync_default_passives(self, old_specs: Any, new_specs: Any
                               ) -> List[str]:
         """Carry a change of the system's default_entity_passives to the
@@ -53336,6 +53436,10 @@ class MatchManager:
             notes += [f"`{m.id}`: {n}" for n in m.sync_default_passives(
                 old.get("default_entity_passives"),
                 m.rules.get("default_entity_passives"))]
+        fill_vars = (sync_defaults and old and m.rules.get(
+            "default_vars_existing_units", True) and not same_value(
+                old.get("default_entity_vars") or {},
+                m.rules.get("default_entity_vars") or {}))
         # A changed turn-order rule re-sorts the order (as a changed
         # initiative does, under turnorder_change_policy); a match built
         # from a state without rules (a load, an undo restore: files leave
@@ -53408,6 +53512,11 @@ class MatchManager:
         if old and any(not same_value(old.get(k), m.rules.get(k))
                        for k in SIZE_RULES):
             m.surface_log(m.sync_all_sizes(warn=True))
+        # Last: a default var is written under the rules as they stand now.
+        if fill_vars:
+            notes += [f"`{m.id}`: {n}" for n in m.sync_default_vars(
+                old.get("default_entity_vars"),
+                m.rules.get("default_entity_vars"))]
         return notes
 
     def refresh_match_rules(self, system_name: str,

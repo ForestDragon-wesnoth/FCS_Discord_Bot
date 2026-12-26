@@ -3741,7 +3741,11 @@ hand; `run_commands.py` 200 boards.
     (1740).
   - Some thirty rule descriptions and function docstrings that no longer
     matched the code.
-- Saved for the user: whether a group extra turn's lone unit takes a plain
-  extra turn; where "behind" lies when an even body shares a row with the
-  target (cell_behind against side_hit); `!turn next` as an undo step of its
-  own; writing at an index; default vars reaching units in play.
+- Asked, answered and built (1741-1748): a unit alone in a group extra turn
+  takes a plain one; cell_behind reads a unit as its whole body; `!turn next`
+  is an undo step of its own; `entity[u].bag[1].n = 5` and `xs[0] += 1` write;
+  `!defvar add` reaches the units in play (default_vars_existing_units).
+  - Found while building the undo step: the turn autosave a command made
+    outlived the command's undo, so `!turn set b`, `!undo command 1`, `!undo
+    turn 1` went forward to b's turn (1744). A command that crashed after
+    passing a turn left the same behind.

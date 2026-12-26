@@ -1072,7 +1072,7 @@ body; Lambda only as the function argument of `map_with` / `filter_with` /
 `sort_by` (`_HOF_FUNCS`: one plain parameter, an expression body validated
 like any formula, never assignable or storable). **Banned:** Lambda
 anywhere else, While, comprehensions, Import, Try, With, class/function
-defs, chained Assign (`a = b = 1`), assigning a subscript, slices. A
+defs, chained Assign (`a = b = 1`), slices. A
 Call's function must be a bare Name.
 
 **Sugar** (bundle A, user design; `formula._SugarTransformer`, run at the
@@ -1086,9 +1086,20 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
 - `x[i]` / `d['key']` (#351) becomes `__index(x, i)`: a list index
   (negative from the end), a dict key, a character, a `Coord`'s x / y; a
   miss is refused naming it (user call; `get(x, k, default)` is the soft
-  read); a slice or an assigned subscript is refused. A key after it reads
-  the dict the index gave (`match.cards[card].cost`,
-  `entity[self].bag[0].name`; read only, 1736).
+  read); a slice is refused. A key after it reads the dict the index gave
+  (`match.cards[card].cost`, `entity[self].bag[0].name`; 1736).
+- `T[i].n = v`, `T[i] += v` (user call, 1745-1746) write there
+  (`_indexed_target`: the place before the first index, and the steps
+  after it). Into a var, a match var or a binding's data, `T = __at([i,
+  'n'], v)`: the writer (`_place_write`) puts dict keys onto the path
+  (`match.cards[c].cost = 3` writes `cards.<c>.cost`, so var hooks, clamps
+  and template tracking see that path) and writes a list whole with its
+  item replaced. Into a local, `xs = __put(xs, [i], v)`: a changed copy,
+  so another name for the list keeps the old one. On a binding
+  (`this_action['charges'] -= 1`, `components[0].amount = 5`),
+  `__bind_put`: the write by attribute. An index past the end is refused;
+  one worked out in place (`xs[roll('1d3')] += 1`) is worked out once
+  (`_AUG_TMPS`).
 - f"..." (#352) becomes `__fstr(...)` with `__fval(value, spec)` per
   field: the spec is fmt()'s `_FMT_SPEC` (alignment, sign, width up to 3
   digits, precision up to 2, a type; user call: number and alignment
@@ -1929,7 +1940,18 @@ hardcodes**.
   template spawns, parts), `!ent clone` with several copies, prefab
   stamps, zone names (1553).
 - **`default_entity_vars`** (`!defvar`) fills MISSING vars at spawn, before
-  vital validation; `!ent add` / template values win.
+  vital validation; `!ent add` / template values win. With
+  `default_vars_existing_units` on (default; user call, 1747-1748) a new
+  default, or one given another value, also fills the units, parts and
+  corpses in play that lack the var (`Match.sync_default_vars`, last in
+  `apply_system_rules(sync_defaults=True)`, as default passives, §7.2):
+  through write_var with var hooks silent (`VAR_HOOKS_SILENT`), clamps and
+  template tracking off, a unit that can't take it (no room for a
+  footprint, a var schema) named in the reply. A value a unit holds stays,
+  the old default's too, and removing a default takes no var away: a var's
+  value is play state (0 mana may be mana spent). A path taking over a
+  removed path's value in one edit is a rename (`!var rename ... system`)
+  and fills nothing.
 - **Var schemas** (#192, 1518-1520): the system library `var_schemas`
   (`!system schema list|set|remove <system> <var_path> <type>
   [choices=] [min=] [max=]`; read live, never copied into a match, like
@@ -2958,8 +2980,9 @@ hardcodes**.
   (`GROUP_NAME_PREFIX`, its members when it starts). A group turn holds
   one team (user call: no mixing): `_group_pieces` splits a grant per
   team in the order of each team's first unit (`red1,blue1,red2` ->
-  red1 + red2, then blue1); a teamless unit, or a team's only unit at
-  grant, takes a plain extra turn; separate grants stay separate
+  red1 + red2, then blue1); a unit alone (teamless, its team's only one
+  in the grant, or the last one left of a group when its turn starts)
+  takes a plain extra turn (user call, 1741); separate grants stay separate
   entries. At its start the units still alive are split again (a team
   changed meanwhile); a unit removed or killed leaves its entries
   (`_queue_without`, also `clear_extra_turns(eid)`), and an entry left
@@ -4265,7 +4288,7 @@ hardcodes**.
   `foreach` piece on); a bare `!ent status <id>` lists; a bare `!undo`
   asks yes / no for `!undo command 1` (`offer_confirm` with a `("command",
   seq)` stamp, `undo_offer_stale`; else `prompt_choice`; elsewhere it names
-  the command; it says when turn advances made since go with it, 1740).
+  the command; `_undo_turns_back` says where the turn goes, 1740).
   `!tile fill <template> <shape>` runs as `place_area`; an option given to a
   command that only makes a thing (`!tile def new water glyph=~`) is answered
   with the command that sets it (`_set_after_text`). `_slot_keywords`: an optional single-word slot of the one
@@ -4979,9 +5002,11 @@ hardcodes**.
   (each cell once, first met first), `cells_minus(a, *others)`,
   `cells_intersect(a, *others)` (a cell naming its map is its own cell);
   `cell_toward(x, y, dir, n=1)` (pure); `cell_behind(target, origin)`
-  (origin the exact middle of a unit's body or a cell; the cell past the
-  target's body on the far side, measured by the body's ranges, None off the map or from
-  inside the body). `!map preview burst from=<eid> <r>` measures from
+  (origin a unit, read as its whole body, or a cell; the cell past the
+  target's body on the far side, straight across while the two share a row
+  or a column (the shared one nearest the unit's middle; user call, 1742),
+  past the opposite corner otherwise, None off the map or from inside the
+  body). `!map preview burst from=<eid> <r>` measures from
   every cell of the body (`_body_burst_cells`). `!dist` and `!map preview
   <burst|cone|line|rect>` show the same geometry. Block conditions also
   see the step (`move_dir`, §7.12 "Facing").
@@ -6706,7 +6731,15 @@ and carried maps' handling; L71). Message and log conditionals nest
   position. A rollback (`!dry`, `!batch strict`, a failed action) rewinds
   the history to a mark taken before it (`MatchHistory.mark` / `rewind`):
   autosaves of turns that never happened go, autosaves pruned meanwhile
-  come back (816). `!alias`, `!table` and `!turn set` are undo steps. An
+  come back (816). `!alias`, `!table`, `!turn next` (user call, 1743) and
+  `!turn set` are undo steps. A command's snapshot stands before the turn
+  and round autosaves the command itself makes (`begin_command` in
+  `_run_body`; `record_turn` records it first, `settle_command` drops it
+  when nothing changed, `_note_other_match` does the same for the other
+  matches of a batch), so undoing the command takes them along and undoing
+  to a turn's start keeps the `!turn next` before it; recorded last, an undo
+  of `!turn set` kept the undone turn's autosave and the next `!undo turn 1`
+  jumped forward (1744). A crash's rollback rewinds the history too. An
   action that was refused leaves its line in the event log and is no step
   (`_changed_for_undo`), nor does it spend a `once` access override
   (1684).

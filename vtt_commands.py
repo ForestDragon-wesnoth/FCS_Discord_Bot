@@ -449,13 +449,37 @@ _OTHER_MATCH_PRE: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = (
     contextvars.ContextVar("vtt_other_match_pre", default=None))
 
 
+class _OtherPre(dict):
+    """_OTHER_MATCH_PRE's value: match id -> its state before the command's
+    first line on it; `steps` the running command's _STEPS_UNDER_WAY."""
+    steps: Optional[List[Any]] = None
+
+
+# The undo steps under way of the command running (MatchHistory.
+# begin_command): (history, what stood there before) for each match whose
+# state before the command is kept, put back once it is over.
+_STEPS_UNDER_WAY: "contextvars.ContextVar[Optional[List[Any]]]" = \
+    contextvars.ContextVar("vtt_steps_under_way", default=None)
+
+
+def _command_author() -> str:
+    """Who an undo step of the command running credits."""
+    return attribution_text(COMMAND_USER.get(), APPROVED_BY.get())
+
+
 def _note_other_match(mgr: "MatchManager", mid: Optional[str]) -> None:
     """A line is about to run on match `mid`: keep its pre-state when it is
     not the command's own match and has none yet."""
     pre = _OTHER_MATCH_PRE.get()
     if pre is None or mid is None or mid in pre or mid not in mgr.matches:
         return
-    pre[mid] = mgr.matches[mid].to_dict(include_history=False)
+    m = mgr.matches[mid]
+    pre[mid] = m.to_dict(include_history=False)
+    steps = getattr(pre, "steps", None)
+    if steps is not None and int(m.rules.get(
+            "autosave_command_retention_turns", 10)) != 0:
+        steps.append((m.history, m.history.begin_command(
+            pre[mid], "", _command_author())))
     touched = getattr(mgr, "_journal_touched", None)
     if touched is not None:
         touched.add(mid)
@@ -1435,9 +1459,14 @@ class CommandRegistry:
         # Whose `me` (#400): the requester of an approved command, else the
         # caller (a held command's and a replayed entry's ctx is theirs).
         me_token = ME_USER.set(getattr(ctx, "me_user", None) or ctx_user(ctx))
+        steps: List[Any] = []
+        steps_token = _STEPS_UNDER_WAY.set(steps)
         try:
             return await self._run_body(name, args, ctx, mgr)
         finally:
+            _STEPS_UNDER_WAY.reset(steps_token)
+            for hist, before in reversed(steps):
+                hist.end_command(before)
             ME_USER.reset(me_token)
             SAY_HOST_VIEW.reset(token)
 
@@ -1605,12 +1634,19 @@ class CommandRegistry:
             if (int(m_pre.rules.get("autosave_command_retention_turns", 10)) != 0
                     and getattr(m_pre, "_action_depth", 0) == 0):
                 pre_state = m_pre.to_dict(include_history=False)
+                steps = _STEPS_UNDER_WAY.get()
+                if steps is not None:
+                    steps.append((m_pre.history, m_pre.history.begin_command(
+                        pre_state, _command_label(name, args),
+                        _command_author())))
         # The command journal (journal.py): the channel's match before the
         # command, to tell after it (and its watchers) whether it changed.
         jm = mgr.matches.get(pre_active_mid) if pre_active_mid else None
         # The approval queue before the command: a crash that undoes an
         # approved request's effect puts the request back (W9).
         pre_pending = dict(jm.pending_requests) if jm is not None else None
+        pre_mark = ((jm.history, jm.history.mark())
+                    if jm is not None else None)
         jpre = None
         # A read-only command (_JOURNAL_READS) skips the two whole-match
         # serializations: a change it does make (a watcher firing after it)
@@ -1708,7 +1744,8 @@ class CommandRegistry:
         # The other matches this command reaches, for a crash's note (W9).
         touched_token = (MATCHES_TOUCHED.set(set())
                          if MATCHES_TOUCHED.get() is None else None)
-        other_pre: Dict[str, Any] = {}
+        other_pre = _OtherPre()
+        other_pre.steps = _STEPS_UNDER_WAY.get()
         if pre_active_mid is not None:
             other_pre[pre_active_mid] = None
         other_token = (_OTHER_MATCH_PRE.set(other_pre)
@@ -1739,7 +1776,7 @@ class CommandRegistry:
             ref = crash_ref(f"command `{name}`", e)
             note = _crash_rollback(mgr, pre_active_mid,
                                    pre_state if pre_state is not None
-                                   else jpre, pre_pending)
+                                   else jpre, pre_pending, pre_mark)
             note += _crash_left_note(mgr, pre_active_mid,
                                      MATCHES_TOUCHED.get() or set())
             # An OSError names the host's file it failed on (the error log
@@ -1778,12 +1815,14 @@ class CommandRegistry:
             # team view hides, and players read this channel.
             vm = mgr.matches.get(pre_active_mid)
             pov = _query_pov(ctx, vm) if vm is not None else None
-            await ctx.send(
-                f"⚠️ This channel shows team `{pov}`'s view, and this command "
-                f"named " + ", ".join(f"`{e}`" for e in revealed)
-                + ", hidden from it: the reply above may reveal "
-                + ("it" if len(revealed) == 1 else "them")
-                + " to the players here (host_reveal_warning).")
+            # (None: a replay named them in a channel of its own.)
+            if pov is not None:
+                await ctx.send(
+                    f"⚠️ This channel shows team `{pov}`'s view, and this command "
+                    f"named " + ", ".join(f"`{e}`" for e in revealed)
+                    + ", hidden from it: the reply above may reveal "
+                    + ("it" if len(revealed) == 1 else "them")
+                    + " to the players here (host_reveal_warning).")
         if withheld:
             await _private_reminder(ctx, mgr, pre_active_mid)
         # Secret `!remind` reminders that came due wait for a host: they end
@@ -1845,12 +1884,13 @@ class CommandRegistry:
                     label += _TRANSFER_OUT_MARK
                     if hidden_label:
                         hidden_label += _TRANSFER_OUT_MARK
-                snap_ = m_post.history.record_command(
-                    m_post, label, pre_state=pre_state,
-                    by=attribution_text(COMMAND_USER.get(),
-                                        APPROVED_BY.get()))
+                snap_ = m_post.history.settle_command(
+                    m_post, label, pre_state, by=_command_author())
                 if hidden_label and hidden_label != label:
                     snap_.hidden_label = hidden_label
+            else:
+                m_post.history.settle_command(m_post, "", pre_state,
+                                              changed=False)
 
         if once is not None:
             om = mgr.matches.get(once[0])
@@ -1937,12 +1977,12 @@ class CommandRegistry:
                 om = mgr.matches.get(omid)
                 if opre is None or om is None:
                     continue
-                if _changed_for_undo(
-                        opre, om.to_dict(include_history=False)):
-                    om.history.record_command(
-                        om, _command_label(name, args), pre_state=opre,
-                        by=attribution_text(COMMAND_USER.get(),
-                                            APPROVED_BY.get()))
+                changed = _changed_for_undo(
+                    opre, om.to_dict(include_history=False))
+                om.history.settle_command(
+                    om, _command_label(name, args), opre,
+                    by=_command_author(), changed=changed)
+                if changed:
                     if om.has_watchers():
                         hide_tok = FORMULA_TEXT_HIDDEN.set(text_hidden)
                         try:
@@ -2538,7 +2578,8 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
 
 # Subcommands of a command registered without undo snapshots that change
 # the match and take a command snapshot of their own.
-_SNAPSHOT_SUBS = frozenset({("turn", "set"), ("turn", "grant"),
+_SNAPSHOT_SUBS = frozenset({("turn", "next"), ("turn", "set"),
+                            ("turn", "grant"),
                             ("turn", "roll"), ("turn", "done"),
                             ("turn", "reset")})
 
@@ -4085,7 +4126,8 @@ _CROSS_REFS: Dict[Tuple[str, ...], str] = {
     **{("map", w): ("to look at another part: `!map center <id | x y>`, "
                     "`!map pan <direction> [n]`")
        for w in ("zoom", "move", "scroll", "look", "show", "go")},
-    **{("turn", w): "to go back: `!undo turn 1`"
+    **{("turn", w): ("to take the last `!turn next` back: `!undo command 1`; "
+                    "to go to the start of a turn: `!undo turn [N]`")
        for w in ("back", "prev", "previous", "undo")},
     ("turn", "*"): "to give a unit the turn: `!turn set <id>`",
     ("macro", "*"): "to run a macro: `!macro run <name>`",
@@ -12576,7 +12618,8 @@ async def _in_vision_pass(ctx: ReplyContext, mgr: MatchManager, fn: Any,
 
 def _crash_rollback(mgr: MatchManager, mid: Optional[str],
                     pre: Optional[Dict[str, Any]],
-                    pre_pending: Optional[Dict[str, Any]] = None) -> str:
+                    pre_pending: Optional[Dict[str, Any]] = None,
+                    pre_mark: Any = None) -> str:
     """After a command crashed: put the channel's match back to `pre`, its
     state before the command, so a half-done change (a transform without
     its old parts, a half-revived unit) isn't kept and saved (W8), and the
@@ -12600,6 +12643,9 @@ def _crash_rollback(mgr: MatchManager, mid: Optional[str],
             return ""
         from action import _rollback_match
         _rollback_match(m, mgr, pre)
+        if pre_mark is not None and pre_mark[0] is m.history:
+            # The autosaves of turns that are undone now go too.
+            m.history.rewind(pre_mark[1])
         # Its rules come from its system as it is now (W9: a system edit
         # earlier in the command stays, and the match must follow it).
         if m.system_name in mgr.systems:
@@ -24306,7 +24352,9 @@ registry.annotate_sub(
           "and fires on_round_end / on_round_start hooks. Under "
           "turn_mode team it passes to the next side: the side turn under "
           "way ends (its units' turn-end effects, on_side_end) and the next "
-          "side's starts (on_side_start, its units' turn-start effects).")
+          "side's starts (on_side_start, its units' turn-start effects). "
+          "An undo step of its own: `!undo command 1` right after it gives "
+          "the turn back.")
 )
 registry.annotate_sub(
     "turn", "why",
@@ -31199,15 +31247,8 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                      if _whole_board_read_blocked(ctx, m)
                      or _host_private_read_refusal(ctx, m, "x")
                      else f"`{snap.shown_label()}`")
-            # A turn advance takes no command snapshot, so a command undo
-            # after `!turn next` takes the turn back too: say so.
-            te_before = int(getattr(m, "turns_elapsed", 0) or 0)
+            back = _undo_turns_back(ctx, m, snap)
             _restore_snapshot(mgr, mid, snap, bmode, notes)
-            m_now = mgr.matches.get(mid)
-            turns = te_before - int(getattr(m_now, "turns_elapsed", 0) or 0)
-            back = (f" That also takes back the {turns} turn advance(s) "
-                    f"made since it (`!undo turn` undoes turns)."
-                    if turns > 0 else "")
             return await ctx.send(
                 f"Undid {n} command(s). Reverted past {label}.{back}"
                 + _bindings_suffix(notes)
@@ -31679,6 +31720,21 @@ def _snap_turn_name(snap: Snapshot, ctx: ReplyContext, m: Match) -> str:
     return "no-active"
 
 
+def _undo_turns_back(ctx: ReplyContext, m: Match, snap: Snapshot) -> str:
+    """Where undoing commands back to `snap` puts the turn, for the reply
+    and the question before it: nothing when no turn passed since."""
+    st = snap.state
+    turns = int(m.turns_elapsed) - int(st.get("turns_elapsed", 0) or 0)
+    if turns <= 0:
+        return ""
+    who = _snap_turn_name(snap, ctx, m)
+    back = f" ({turns} turns back)" if turns > 1 else ""
+    if who == "no-active" or not st.get("turns_elapsed") or not (
+            st.get("round_started") or m.rules.get("turn_mode") == "atb"):
+        return f" The match goes back to before a turn was under way{back}."
+    return f" The turn goes back to {who}{back}."
+
+
 def _active_id(state: Dict[str, Any]) -> Optional[str]:
     xt = state.get("extra_turn")
     if isinstance(xt, str):
@@ -32050,11 +32106,8 @@ async def undo_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                  if _whole_board_read_blocked(ctx, m)
                  or _host_private_read_refusal(ctx, m, "x")
                  else f"`{snap.shown_label()}`")
-        turns = int(m.turns_elapsed) - int(
-            snap.state.get("turns_elapsed", 0) or 0)
         question = (f"Undo the last command, {label}?"
-                    + (f" That also takes back the {turns} turn advance(s) "
-                       f"made since it." if turns > 0 else ""))
+                    + _undo_turns_back(ctx, m, snap))
         offer = getattr(ctx, "offer_confirm", None)
         if offer is not None:
             await offer(m, question, "undo", ["command", "1", "confirm"],
@@ -33403,11 +33456,7 @@ async def _defpassive_on(ctx: ReplyContext, mgr: MatchManager,
         if not mgr.system_value(sysobj, "default_passives_existing_units"):
             return (" Reaches entities created from now on "
                     "(default_passives_existing_units is off).")
-        shown = sync_notes
-        return ("" if not shown else
-                "\n" + "\n".join(f"- {n}" for n in shown[:10])
-                + (f"\n- ... and {len(shown) - 10} more"
-                   if len(shown) > 10 else ""))
+        return "".join("\n" + ln for ln in _capped_notes(sync_notes))
 
     if sub == "hooks":
         return await ctx.send(
@@ -33790,6 +33839,13 @@ async def defvar_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     return await _defvar_on(ctx, mgr, args, m.system_name)
 
 
+def _capped_notes(notes: List[str], limit: int = 10) -> List[str]:
+    """Notes as list lines, the ones past `limit` counted."""
+    return ([f"- {n}" for n in notes[:limit]]
+            + ([f"- ... and {len(notes) - limit} more"]
+               if len(notes) > limit else []))
+
+
 async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
                      sys_name: str):
     """`!defvar` / `!system defvar` on system `sys_name`."""
@@ -33823,9 +33879,11 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
             formula_index.walk_data("default var", node), "default var",
             f"`{path}`")
 
+    sync_notes: List[str] = []
+
     def _write_vars(new_map: Dict[str, Any]) -> int:
         mgr.system_rule_write(sysobj, rule, new_map)
-        return mgr.refresh_match_rules(sys_name)
+        return mgr.refresh_match_rules(sys_name, sync_notes)
 
     if sub == "add":
         # !defvar add <path> <value>  (quote a value with spaces)
@@ -33871,12 +33929,14 @@ async def _defvar_on(ctx: ReplyContext, mgr: MatchManager, args: List[str],
             mgr, ("defvar", sys_name), None, path, value,
             on=bool(mgr.system_value(sysobj, "data_warnings"))) + broken_of(
             path, value)
+        here = mgr.system_value(sysobj, "default_vars_existing_units")
         return await ctx.send("\n".join([
             f"Default var `{path}` = {value!r} on system `{sys_name}` "
             f"[refreshed {refreshed} live "
-            f"match{'es' if refreshed != 1 else ''}]. Applies to entities "
-            f"created from now on (fills only when the var is missing)."]
-            + kw))
+            f"match{'es' if refreshed != 1 else ''}]. Fills units that lack "
+            + ("it, those already here too." if here else
+               "it from now on (default_vars_existing_units is off).")]
+            + _capped_notes(sync_notes) + kw))
 
     if sub in ("remove", "del", "rm"):
         if await return_help_if_not_enough_args(ctx, args, 2, "defvar", "remove"):
@@ -33938,7 +33998,9 @@ registry.annotate_sub(
     desc=(
         "Set a default var on the game system: copied onto every entity "
         "at creation (add / summon / revive) that lacks it, before "
-        "vital-var validation. Value coerces like !ent set_var "
+        "vital-var validation, and onto the units and corpses already here "
+        "that lack it (default_vars_existing_units, on by default; no var "
+        "hooks fire). Value coerces like !ent set_var "
         "(true/false -> bool, int, float, else string; quote for spaces). "
         "Dotted <path> nests (e.g. inventory.gold). Re-adding overwrites "
         "the default."
@@ -33948,8 +34010,9 @@ registry.annotate_sub(
     "defvar", "remove",
     usage="!defvar remove <path>",
     desc=(
-        "Remove a default var from the game system (stops filling it into "
-        "NEW entities; already-spawned entities keep their value). "
+        "Remove a default var from the game system (stops filling it in; "
+        "units that hold the var keep it, `!foreach all ; ent unset_var $id "
+        "<path>` takes it off them). "
         "Aliases: del, rm."
     ),
 )

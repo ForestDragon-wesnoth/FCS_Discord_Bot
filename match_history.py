@@ -660,6 +660,12 @@ class MatchHistory:
     _tail: Optional[Tuple[int, Dict[str, Any]]] = field(
         default=None, repr=False, compare=False)
 
+    # The command under way (begin_command): {"pre": the state before it,
+    # "label", "by", "seq": its snapshot's sequence once recorded}.
+    # Runtime-only.
+    _command: Optional[Dict[str, Any]] = field(
+        default=None, repr=False, compare=False)
+
     def _next_seq(self) -> int:
         self._seq += 1
         return self._seq
@@ -867,6 +873,7 @@ class MatchHistory:
         moment is taken first (its sequence before the turn's, so undoing
         to this turn keeps it)."""
         self._turn_index += 1
+        self._record_command_under_way(match)
         if with_round:
             r = self._make_snapshot(match, "round")
             self.round_saves.append(r)
@@ -892,6 +899,61 @@ class MatchHistory:
         self.command_saves.append(s)
         self._prune_commands(match)
         return s
+
+    # A command's snapshot is the state before it, so it stands before the
+    # turn and round autosaves the command itself makes (`!turn next`, a
+    # batch passing the turn): recorded after them, an undo of the command
+    # kept them, and the next `!undo turn` went forward to a turn that had
+    # been undone; an undo of the turn dropped the command's own step.
+
+    def begin_command(self, pre_state: Dict[str, Any], label: str,
+                      by: str = "") -> Optional[Dict[str, Any]]:
+        """A command that may change the match starts: its snapshot is
+        recorded ahead of the first turn autosave it makes, else by
+        settle_command. Returns what stood there before, for
+        end_command."""
+        before = self._command
+        self._command = {"pre": pre_state, "label": label, "by": by,
+                         "seq": None}
+        return before
+
+    def end_command(self, before: Optional[Dict[str, Any]]) -> None:
+        self._command = before
+
+    def _command_snapshot(self) -> Optional[Snapshot]:
+        """The snapshot of the command under way, once recorded (a
+        rollback inside the command may have taken it back)."""
+        seq = (self._command or {}).get("seq")
+        return next((x for x in reversed(self.command_saves)
+                     if x.sequence == seq), None) if seq else None
+
+    def _record_command_under_way(self, match: "Match") -> None:
+        cmd = self._command
+        if cmd is None or self._command_snapshot() is not None:
+            return
+        s = self._make_snapshot(match, "command", label=cmd["label"],
+                                state=cmd["pre"])
+        s.by = cmd["by"]
+        self.command_saves.append(s)
+        cmd["seq"] = s.sequence
+
+    def settle_command(self, match: "Match", cmd_label: str,
+                       pre_state: Dict[str, Any], by: str = "",
+                       changed: bool = True) -> Optional[Snapshot]:
+        """The command under way is over: its snapshot (recorded now when
+        no turn began in it), or None when it changed nothing."""
+        cmd = self._command
+        snap = (self._command_snapshot()
+                if cmd is not None and cmd["pre"] is pre_state else None)
+        if not changed:
+            if snap is not None:
+                self.drop_sequences([snap.sequence])
+            return None
+        if snap is None:
+            return self.record_command(match, cmd_label,
+                                       pre_state=pre_state, by=by)
+        snap.label, snap.by = cmd_label, by
+        return snap
 
     def save_manual(self, match: "Match", name: str) -> Snapshot:
         """Create or overwrite a named manual save. Overwriting is
