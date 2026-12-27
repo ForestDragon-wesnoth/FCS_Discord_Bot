@@ -2799,6 +2799,7 @@ def _arity_problem(fname: str, nargs: int, keywords: Tuple[str, ...],
                    spec: Arity, takes_map: bool) -> Optional[str]:
     """Why calling `fname` with `nargs` positional arguments and these
     keywords fails, or None."""
+    keywords = tuple(k for k in keywords if not k.startswith("__"))
     room = len(spec.positional) + (1 if takes_map else 0)
     if not spec.varargs and nargs > room:
         return (f"`{fname}` takes at most {room} argument"
@@ -2808,6 +2809,15 @@ def _arity_problem(fname: str, nargs: int, keywords: Tuple[str, ...],
         if unknown:
             return (f"`{fname}` takes no keyword "
                     + ", ".join(f"`{k}=`" for k in unknown))
+    if spec.pairs and not keywords and not spec.varargs:
+        # One [x, y] fills an x / y pair, so the fewest arguments are the
+        # required ones with every pair given so.
+        xs = [i for i in _formula._coord_x_slots(list(spec.positional))
+              if i + 1 < spec.required]
+        if nargs < spec.required - len(xs):
+            form = _formula._call_form(fname)
+            return (f"`{fname}` needs more arguments than the {nargs} given"
+                    + (f" (`{form}`)" if form else ""))
     if not spec.pairs:
         given = set(spec.positional[:nargs]) | set(keywords)
         missing = [p for p in spec.positional[:spec.required]
@@ -2919,6 +2929,69 @@ def lint_slot(sl: Slot, funcs: Dict[str, Tuple[Tuple[str, ...],
         nobody = selfless_note(sl.hooks, sl.text)
         if nobody:
             out.append((1, nobody.rstrip(".")))
+    return out
+
+
+def _never_started(text: str, params: Any) -> List[Tuple[int, str]]:
+    """Locals a program only ever adds to (`n += 1`, `counts[u] = 2`) with
+    nothing giving them a first value: such a line always fails."""
+    try:
+        tree = _formula.parse_formula(_formula.normalize_body_source(text))
+    except (SyntaxError, _formula.FormulaError):
+        return []
+    begun: Set[str] = set(params) | {"match", "entity"}
+    added: Dict[str, Tuple[int, bool]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            begun.add(node.id)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AugAssign) and isinstance(node.target,
+                                                          ast.Name):
+            # (An augmented name is a Store too: it counts below.)
+            plain = any(
+                isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                and n.id == node.target.id and n is not node.target
+                and not any(isinstance(a, ast.AugAssign) and a.target is n
+                            for a in ast.walk(tree))
+                for n in ast.walk(tree))
+            if not plain and node.target.id not in params:
+                added.setdefault(node.target.id, (node.lineno, False))
+        elif isinstance(node, (ast.Assign, ast.AugAssign)):
+            for t in (node.targets if isinstance(node, ast.Assign)
+                      else [node.target]):
+                root, sub = t, False
+                while isinstance(root, (ast.Subscript, ast.Attribute)):
+                    sub = sub or isinstance(root, ast.Subscript)
+                    root = root.value
+                if sub and isinstance(root, ast.Name) \
+                        and root.id not in begun:
+                    added.setdefault(root.id, (node.lineno, True))
+    return [(line, f"`{name}` is added to with nothing giving it a first "
+                   f"value: start with `{name} = {'{}' if sub else '0'}`")
+            for name, (line, sub) in sorted(added.items(),
+                                            key=lambda kv: kv[1][0])
+            if name not in _formula.HOOK_CONTEXT_NAMES
+            and name not in _formula._ANY_MODE_WRITE_ROOTS]
+
+
+def stored_notes(items: Iterable[Tuple[str, str, Any, Any]],
+                 funcs: Dict[str, Tuple[Tuple[str, ...], Dict[str, Any]]],
+                 ) -> List[str]:
+    """What will fail in formulas a command stored (formula.note_stored's
+    records) although they compile: a call with arguments the function
+    doesn't take, a local that never gets a first value. One text each."""
+    out: List[str] = []
+    for src, mode, action_mode, params in dict.fromkeys(items):
+        found = lint_slot(Slot("", src, mode, params=frozenset(params),
+                               action_mode=action_mode), funcs)
+        if mode == "exec" and action_mode is not True:
+            # (An action's body starts with its prepare's locals.)
+            found += _never_started(src, params)
+        many = "\n" in _formula.normalize_body_source(src)
+        for line, why in found:
+            text = (f"line {line}: " if many else "") + why
+            if text not in out:
+                out.append(text)
     return out
 
 

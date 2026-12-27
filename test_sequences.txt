@@ -43328,7 +43328,7 @@ SCENARIO 1192 — `!ent add` with starting vars; why there is no turn order (#43
 !gpassive add watch on_var_written target=speed "match_var_set('hooked', 1)"
 !ent add hero Hero 30 2 2 team=blue speed=2 stats.str=3 note="old soldier"
 ?? Added `Hero` with id `hero` at (2,2). Vars: team='blue', speed=2, stats={'str': 3}, note='old soldier'.
-?? ℹ️ `hero` has no `initiative`, so it stands outside the turn order: `!ent init hero <n>` or `!turn roll hero` puts it in.
+?? ℹ️ `hero` has no `initiative`, so it stands outside the turn order: `!ent init hero <n>` puts it in.
 !assert "entity[hero].team == 'blue' and entity[hero].speed == 2 and entity[hero].stats.str == 3 and entity[hero].note == 'old soldier'"
 !assert "not match_var_has('hooked')"
 !ent set_var hero speed 3
@@ -64230,7 +64230,7 @@ HARNESS-ALLOWS-ERRORS (a usage refusal on purpose)
 ?? always: glyph "a"
 !passive add hero p on_turn_start "None"
 !passive data hero p a "{x: 1}"
-?? wrap the JSON in single quotes
+?? it is typed as it is: `{"x": 1}`
 !passive data hero p a {"x": 1}
 !assert "passive_get('hero', 'p', 'a') == {'x': 1}"
 !ent set_var hero actions.stab.target none
@@ -64788,8 +64788,8 @@ SCENARIO 1618 — A mistyped option is refused, in every command that names its 
 !match new g G 10 6
 !match use g
 !ent add a Ann 10 1 1 5
-!tile def new grass glyph=,
-?? ❌ Unknown option `glyph=` for `!tile def` — usage: `!tile def new <name>`
+!tile def new grass glpyh=,
+?? ❌ Unknown option `glpyh=`: did you mean `glyph=`?
 !tile def list
 ?! grass
 !log 5 typ=damage
@@ -66712,8 +66712,7 @@ SCENARIO 1663 — what never fires is refused, and a stored unit reads as its na
 !ent unset_var hero equipped
 !template save bear bruin
 !ent transform hero bruin st
-?? `bruin` is one of the server's templates
-!eval "transform('hero', template_data('bruin'), 'st')"
+?? `hero` transformed into **Bear**
 !ent info hero
 ?? **Bear** (`hero`)
 ?! Hero
@@ -66731,7 +66730,7 @@ written, so one with a `*` is refused, naming what to write (a held
 passive's record gets a data warning). A player's description used to
 print a transform's whole stored form, or a unit kept in a var, line by
 line; the stash is left out and a kept unit reads as its name. `!ent
-transform` with a template's name says how to use a template.
+transform` takes one of the server's templates by its name.
 
 SCENARIO 1664 — a list from $() is data; renamed templates and prefabs name what still uses them; a partial's paths
 ----------------------------------------------------------------------
@@ -69592,16 +69591,14 @@ SCENARIO 1740 — !undo after a turn, a shape filled with a template, fields giv
 !match new t1740 T 9 5
 !match use t1740
 !tile def new water glyph=~
-?? `!tile def data water glyph ~`
-!tile def new water
-!tile def glyph water ~
+?? template `water`: glyph `~`
 !tile fill water rect 1 5 9 5
 !assert "tile_template_of(4, 5) == 'water'"
 !tile fill water burst 5 2 1 depth=3
 !assert "tile_get(5, 2, 'depth') == 3"
 !tile fill rect 2 2 2 4 glyph #
 !status def burn stack=add_level
-?? `!status stack burn add_level`
+?? `burn` stack mode = add_level
 !ent add ogre Ogre 20 2 2 9 footprint_w=2 footprint_h=2
 !ent hp ogre 15
 !undo
@@ -70383,7 +70380,7 @@ Every check reads the formula in the braces, and a rename follows into it:
 !eval say('{nope(1)}')
 ?? No function 'nope'
 !eval --as marth say('{coins} gold')
-?? `say('... {coins}', coins=entity[self].coins)`
+?? `say('... {entity[self].coins}')`
 !eval "foe = none\nsay('foe: {foe}')"
 ?? foe: None
 !func def swing a "fail('no actions left')"
@@ -70531,3 +70528,307 @@ and every bearer's description shows it, one that got it before too; a level
 of 1 isn't printed. `attacker=` (deal_damage's word) is read as `from=`. A
 selector has no wildcards, and an empty answer says what does the job. A
 warning said once per step of a walk prints once, with how often.
+
+SCENARIO 1766 — fields in fail(), log(), choose() and declare_winner() texts, and in either half of a conditional text
+------------------------------------------------------------------------------------------------------------------
+!match new t1766 T 12 8
+!match use t1766
+!ent add hero Hero 20 2 2 9 team=red mana=2 lvl=3
+!ent add ogre Ogre 30 6 4 5 team=blue footprint_w=2 footprint_h=2
+!ent set_var hero actions.bolt.target entity
+!ent set_var hero actions.bolt.body "if entity[self].mana < 3: fail('{self} has {entity[self].mana} mana, {target} laughs')\ndeal_damage(target, 5)\nlog('bolt hits {target} at {entity[target].hp} hp')"
+!action hero bolt ogre
+?? ❌ action `bolt`: Hero has 2 mana, Ogre laughs
+!ent set_var hero mana 9
+!action hero bolt ogre
+!log 5
+?? bolt hits Ogre at 25 hp
+!ent set_var hero actions.pick.body "c = choose('{self}, level {entity[self].lvl}: which?', ['a', 'b'])\nsay('took {c}')"
+!action hero pick
+?? Hero, level 3: which?
+!action hero pick answer=b
+?? took b
+!eval "for u in each(['hero', 'ogre']): say('{u} is hurt: {entity[u].hp}' if entity[u].hp < entity[u].max_hp else '{u} is fine')"
+?? Hero is fine
+?? Ogre is hurt: 25
+!eval "say('{self.hp} hp left')"
+!eval --as hero "say('{self.hp} hp left')"
+?? 20 hp left
+!ent set_var hero actions.nod.body "None"
+!ent set_var hero actions.nod.say_format "{self} nods at level {entity[self].lvl}."
+!action hero nod
+?? Hero nods at level 3.
+!eval "fail('no {such} field')"
+!eval "log('a {b} c')"
+!log 1
+?? a {b} c
+!eval "declare_winner('red', '{ogre} fell to {entity[ogre].hp}')"
+!state
+?? Ogre fell to 25
+
+Expected: say() filled `{self}` and a formula in braces, and fail(), log(),
+choose() and declare_winner() printed the braces as they stood. They fill the
+same fields; a word in braces that names nothing stays as typed. A text chosen
+by a condition (`'...' if x else '...'`) fills the half it prints, and
+`{self.hp}` reads the unit's var. An action's say_format reads
+`{entity[self].lvl}` too.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1767 — `facing=` turns a unit as it is added or spawned
+----------------------------------------------------------------
+!match new t1767 T 14 10
+!match use t1767
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2 facing=left
+?? Added `Ogre` with id `ogre` at (2,2), facing left.
+!assert "facing_of('ogre') == 'left' and not var_has('ogre', 'facing')"
+!ent add x X 5 9 9 facing=sideways
+?? ❌ Unknown direction 'sideways'
+!assert "not exists('x')"
+!part add ogre head Head 9
+?? (9/9 hp)
+!part region head front
+!part add ogre arm Arm 4 9 reach=2
+!assert "entity[arm].hp == 4 and entity[arm].max_hp == 9 and entity[arm].reach == 2 and entity[head].max_hp == 9"
+!template save ogre brute
+!template spawn brute 8 2 set.facing=down set.team=blue
+!assert "facing_of('brute') == 'down' and facing_of('brute_head') == 'down' and entity[brute].team == 'blue' and not var_has('brute', 'facing')"
+!template spawn brute 8 6 set.facing=north
+!eval "summon_template('brute', 11, 6, set={'facing': 'right'})"
+!assert "facing_of('brute2') == 'right' or facing_of('brute3') == 'right'"
+!template spawn brute 8 6 team=red
+?? 💡 `set.team=` writes a var of the spawned unit
+!ent set_var ogre facing right
+?? the unit still faces left: `!ent face ogre right` turns it
+!ent unset_var ogre facing
+!eval entity[ogre].facing
+?? A unit's facing is read with `facing_of('ogre')`
+!ent rotate ogre cw
+?? `!ent face <id> <dir|cw|ccw>`
+
+Expected: `facing=left` on `!ent add` (and `set.facing=` on a spawn) was stored
+as a var no part of the engine reads, and the unit faced the map's centre. It
+turns the unit now, its glued and region parts with it; a word that is no
+direction is refused before anything is made. A `facing` var written later
+gets a warning naming `!ent face`. A part's hp alone is its maximum too.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1768 — a script's lines keep their `!`: an open `if`, a sweep and a dry run take them
+----------------------------------------------------------------------------------------------
+!match new t1768 T 12 8
+!match use t1768
+!ent add hero Hero 20 2 2 9 team=red
+!ent add h2 Hilda 20 3 2 8 team=red
+!ent add ogre Ogre 30 6 4 5 team=blue footprint_w=2 footprint_h=2
+?message !macro set go⏎if entity[hero].hp > 5⏎!ent hp hero -1⏎else⏎!ent hp hero 9⏎end⏎⏎!list
+?? Saved macro `go` (5 line(s)).
+!assert "entity[hero].hp == 20"
+!macro run go
+!assert "entity[hero].hp == 19"
+?message !foreach team=red⏎!ent hp $id -1⏎!ent hp $id -2⏎⏎!turn
+!assert "entity[hero].hp == 16 and entity[h2].hp == 17"
+?message !dry⏎!ent hp ogre -5⏎!ent hp hero -5
+?? Damaged `ogre` by 5.
+?? none of this is kept
+!assert "entity[hero].hp == 16 and entity[ogre].hp == 30"
+?message !simulate 3 seed=a⏎!ent hp ogre -5⏎!ent hp hero -5⏎⏎!list
+?? Simulated
+!assert "entity[hero].hp == 16 and entity[ogre].hp == 30"
+?message !macro set go2 if 1⏎!ent hp ogre 29⏎end⏎⏎!list
+!assert "entity[ogre].hp == 30"
+!macro run go2
+!assert "entity[ogre].hp == 29"
+!ent hp ogre 30
+?message !foreach team=red⏎⏎!list
+?? foreach needs a `;`
+!batch ent hp hero 9 ; "foreach team=red ; ent hp $id -1 ; ent hp $id -1" ; ent hp ogre 7
+!assert "entity[hero].hp == 7 and entity[h2].hp == 15 and entity[ogre].hp == 7"
+?message !batch⏎!ent hp hero 20⏎!foreach team=red ; ent hp $id 11⏎!ent hp ogre 8
+!assert "entity[hero].hp == 11 and entity[h2].hp == 11 and entity[ogre].hp == 8"
+!foreach team=red ; "foreach near:$id:1 ; ent hp $id -1"
+!assert "entity[hero].hp == 9 and entity[h2].hp == 9"
+!undo command 1
+!assert "entity[hero].hp == 11 and entity[h2].hp == 11"
+
+Expected: a macro whose `if` is still open took no line starting with `!`:
+the command ran at once and the macro was saved in two halves. The lines up to
+its `end` are the macro's. A sweep typed without its command, and a bare
+`!dry`, take the `!` lines right under them (the `!dry` ones ran for real). A
+sweep in quotes inside a batch or another sweep stays one line, its own `$id`
+the inner sweep's.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1769 — a formula that can only fail is named when it is stored
+------------------------------------------------------------------------
+!match new t1769 T 12 8
+!match use t1769
+!ent add ogre Ogre 30 2 2 5 footprint_w=2 footprint_h=2
+!func def near a,b distance(a)
+?? ⚠️ Stored, but it fails when it runs: `distance` needs more arguments than the 1 given
+!passive add ogre p on_turn_start "near(1)"
+?? `near` is missing `b`
+!func def tally units "for u in units: counts[u] = 1\ncounts"
+!func def tally2 units "for u in each(units): counts[u] = get(counts, u, 0) + 1\ncounts"
+?? start with `counts = {}`
+!func def tally3 units "counts = {}\nfor u in each(units): counts[u] = get(counts, u, 0) + 1\ncounts"
+?! ⚠️
+!eval tally3(['a', 'b', 'a'])
+?? {'a': 2, 'b': 1}
+!ent set_var ogre actions.hit.body "deal_damage(target)"
+?? `deal_damage` is missing `damage`
+!ent set_var ogre actions.hit.body "deal_damage(target, 2)"
+?! ⚠️
+!tile hook 5 5 on_enter "heal(self)"
+?? `heal` is missing `healing`
+!status def burn
+!status tick burn "status_counter_add(self)"
+?? `status_counter_add` is missing `name`, `delta`
+!batch func def bad a distance(a) ; ent set_var nobody x 1
+?? ⚠️ Stored, but it fails when it runs: `distance`
+!func def later a not_there(a) + distance(a)
+?! Stored, but
+!match var set votes {}
+!eval match.votes['ann'] = 2
+!eval match.tally['ann'] = 2
+?? The match has no var `tally`: `!match var set tally <value>` makes it
+
+Expected: a call with arguments the function doesn't take, and a local that
+is only ever added to, compiled and failed at their first use, often turns
+later. The command that stores them says so, whatever stores the formula. A
+refused line stored nothing and says nothing.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1770 — `!ent transform` and transform() take a server template by its name
+------------------------------------------------------------------------------------
+!match new t1770 T 12 8
+!match use t1770
+!ent add hero Hero 20 5 3 9 team=red dex=4
+!template import wolf {"name": "Wolf", "vars": {"hp": 8, "max_hp": 8, "footprint_w": 2, "bite": 3}}
+!template import claw {"kind": "partial", "data": {"dmg": 3}}
+!ent transform hero wolf was
+?? `hero` transformed into **Wolf** (original stashed at vars.was
+!assert "entity[hero].name == 'Wolf' and entity[hero].bite == 3 and occupies('hero', 6, 3) and entity[hero].team == 'red'"
+!ent revert hero was
+!assert "entity[hero].name == 'Hero' and entity[hero].dex == 4 and not occupies('hero', 6, 3)"
+!eval "transform('hero', 'wolf', 'was')"
+!assert "entity[hero].name == 'Wolf'"
+!eval "revert('hero', 'was')"
+!ent transform hero claw
+?? `claw` is a partial template, no whole unit: `!template give claw hero`
+!eval "replace_form('hero', 'claw')"
+?? `claw` is a partial template
+!ent transform hero nothing
+?? no live entity id and no template of this server
+!template private wolf creator
+!as player ana
+!eval "transform('hero', 'wolf', 'was')"
+!as host
+!assert "entity[hero].name == 'Hero'"
+
+Expected: a form was a var's path or a living unit; a template's name was
+answered with the formula to type. It works as typed now, for a template the
+caller may read.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1771 — a definition made with its fields, JSON holding apostrophes, pairs under one path
+---------------------------------------------------------------------------------------------------
+!match new t1771 T 12 8
+!match use t1771
+!ent add ogre Ogre 30 7 2 5 footprint_w=2 footprint_h=2
+!tile def new wall glyph=# block=true opaque=true cost=3 color=#ff8800 ascii=yellow
+!tile place wall 5 5
+!assert "tile_get(5, 5, 'cost') == 3 and cell_blocked('ogre', 5, 5) and first_opaque(4, 5, 8, 5) == [5, 5]"
+!tile def new bad glyph=XX
+?? ❌ A glyph is exactly one character
+!tile def list
+?! bad
+!undo command 2
+!tile def list
+?! wall
+!zone def new door glyph=+ block=true tags=wood,big facing=left
+!zone place door 3 3
+!assert "zone_tags('door') == ['wood', 'big'] and zone_facing('door') == 'left' and cell_blocked('ogre', 3, 3)"
+!status def burn duration_mode=auto tick="deal_damage(self, 1)" tags=fire dot=2
+!status apply ogre burn duration=1
+!turn next
+!turn next
+!assert "entity[ogre].hp == 29 and not status_has('ogre', 'burn')"
+!system tile new default moss glyph=, color=green
+!system tile list default
+?? moss
+!ent set_var ogre actions.open '{"target": "zone", "target_condition": "zone_def_of(target) == 'door'", "body": "delete_zone(target)\nsay('{self} opens it; it creaks')"}'
+!action ogre open door
+?? Ogre opens it; it creaks
+!assert "not zone_exists('door')"
+!ent set_var ogre actions.slam target=entity body="deal_damage(target, 3)"
+!assert "entity[ogre].actions.slam.target == 'entity'"
+!ent set_var ogre axe {name:"Axe",n:2}
+?? it is typed as it is: `{"name": "Axe", "n": 2}`
+
+Expected: `!tile def new wall glyph=#` was refused with the two commands to
+type; the fields given go on right after the definition is made, all or
+nothing on a match. JSON in single quotes whose texts hold a `'` was cut at
+it. Two or more pairs behind a path are written under it.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1772 — small words read as meant: views, moves, rolls, tables, a macro's `let`
+-----------------------------------------------------------------------------------------
+!match new t1772 T 12 8
+!match use t1772
+!ent add hero Hero 20 5 5 9 team=red dex=4
+!ent add ogre Ogre 30 8 2 5 team=blue footprint_w=2 footprint_h=2
+!match bind pov=red
+!match bind pov=off
+!match channels
+?? [POV: omniscient]
+!as view gm
+?? POV is now omniscient
+!map as=none
+?? Preview: everything
+!ent add gm Gm 5 1 1 1 team=gm
+!as view gm
+?? POV is now team `gm`
+!as view clear
+!ent move hero up 1 right 2
+!assert "entity[hero].x == 7 and entity[hero].y == 4"
+!roll d1, d1+2
+?? 🎲 `d1` → **1**
+?? 🎲 `d1+2` → **3**
+!roll adv d20+5
+?? `!roll 2d20kh1`
+!roll hero.dex d10
+?? `!roll d20+$(entity[hero].dex)`
+!roll d100 under 45
+?? `!roll d100<=45`
+!table def mood "1-3:rage, 4-6:flee"
+?? `rage:3, flee:3`
+!ent set_var hero mana: 9
+!assert "entity[hero].mana == 9"
+!ent set_var hero mana 5 + 3
+?? `!ent set_var hero mana $(5 + 3)`
+?message !macro set loot⏎let got = 'gold'⏎let n = 2 + 1⏎if got == 'gold'⏎ent var_add $1 gold $n⏎end⏎repeat n⏎ent var_add $1 rolls 1⏎end⏎if $got == 'gold'⏎say never⏎end
+!macro run loot hero
+?? `$got` pastes its text, so `gold` reads as a name: write `'$got'` or `got`
+!assert "entity[hero].gold == 3 and entity[hero].rolls == 3"
+!zone new pit 1 8
+!eval nearest_cell('hero', 'pit')
+?? `pit` is a zone: `zone_distance(self, 'pit')`
+
+Expected: the words for the view that sees everything are one list for
+`!match bind pov=`, `!as view` and `as=` (a team of that name wins); a list of
+dice rolls each; a `let` value is read by its bare name in `if`, `repeat` and
+`let` formulas, where `$got` pastes the text.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1773 — a hook failing at every step says so once
+----------------------------------------------------------
+!match new t1773 T 12 8
+!match use t1773
+!ent add ogre Ogre 30 1 2 5 footprint_w=2 footprint_h=2 steps=0
+!gpassive add count on_entity_step "entity[self].steps += 1"
+!gpassive add broken on_entity_step "entity[self].nothing += 1"
+!ent move ogre 4 right
+?? (×4)
+!assert "entity[ogre].steps == 4 and entity[ogre].x == 5"
+
+Expected: the failing passive's ⚠️ line stood between the other passive's
+lines at every step; one line with a count says it.

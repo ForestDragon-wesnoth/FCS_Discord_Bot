@@ -54,7 +54,7 @@ import re
 import contextvars
 from typing import Callable, Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from logic import (typed_data, EVERY_ACTION_WORDS, DataProxy, Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
+from logic import (typed_data, say_plain_text, EVERY_ACTION_WORDS, DataProxy, Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
                    ACTIONS_USED_MAX,
                    check_tag_filter, tag_filter_matches, tag_filter_empty,
                    RULES_REGISTRY)
@@ -3517,7 +3517,8 @@ async def _run_action_impl(
             raise ActionFail(f"cmd(): `{line}` failed its assertion.",
                              reason="assert")
 
-    def _fail(*fail_args: Any, refund: Any = False) -> None:
+    def _fail(*fail_args: Any, refund: Any = False, reason: Any = None,
+              message: Any = None) -> None:
         """fail(message) | fail(reason, message): abort the action
         body cleanly. The runner catches ActionFail, rolls back to
         pre-state, fires on_action_failed (when reachable), and
@@ -3534,6 +3535,12 @@ async def _run_action_impl(
         refund_flag = bool(refund) or any(type(a) is _RefundWord
                                           for a in fail_args)
         fail_args = tuple(a for a in fail_args if type(a) is not _RefundWord)
+        if reason is not None:
+            fail_args = (reason, message if message is not None
+                         else fail_args[0] if fail_args
+                         else "the action failed.")
+        elif message is not None:
+            fail_args += (message,)
         if not fail_args:
             raise ActionFail("the action failed.", reason="",
                              refund=refund_flag)
@@ -3699,13 +3706,13 @@ async def _run_action_impl(
             target=target,
             args=dict(args),
             fail_reason=af.reason,
-            fail_message=af.message))
+            fail_message=say_plain_text(af.message)))
         match.log_event(
             "action_failed", actor=actor_id,
             actor_name=match._entity_name(actor_id),
             action=action.name, action_path=action.full_path,
             target=_log_target_str(target),
-            reason=af.reason, message=af.message,
+            reason=af.reason, message=say_plain_text(af.message),
         )
         return False, (af.reason, af.message)
 
@@ -4168,6 +4175,17 @@ async def _run_action_impl(
 _SAY_FIELD_RE = re.compile(r"\{([A-Za-z_]\w*(?:\.[\w]+)*)\}")
 
 
+_FORMULA_FIELD_RE = re.compile(
+    r"\{entity\[\s*([A-Za-z_]\w*|'[^'{}]+'|\"[^\"{}]+\")\s*\]\.([\w.]+)\}")
+
+
+def _unit_fields(fmt: str) -> str:
+    """An action's own format with `{entity[self].hp}`, as a formula writes
+    it, spelled `{self.hp}`, the field these formats have."""
+    return _FORMULA_FIELD_RE.sub(
+        lambda mo: "{%s.%s}" % (mo.group(1).strip("'\""), mo.group(2)), fmt)
+
+
 def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
                     args: Dict[str, Any], body_locals: Dict[str, Any],
                     source: Optional[Callable[[str], Any]] = None,
@@ -4175,7 +4193,8 @@ def say_format_text(match: "Match", fmt: str, actor_id: str, target: Any,
     """An action's say_format with its placeholders filled (#215)."""
     value = _format_values(match, actor_id, target, args, body_locals,
                            source, seat)
-    return _SAY_FIELD_RE.sub(lambda mo: value(mo.group(1)), fmt)
+    return _SAY_FIELD_RE.sub(lambda mo: value(mo.group(1)),
+                             _unit_fields(fmt))
 
 
 def _format_values(match: "Match", actor_id: str, target: Any,
@@ -4265,6 +4284,10 @@ def _format_values(match: "Match", actor_id: str, target: Any,
             base = body_locals[head]
         elif head in ("vehicle", "rider", "slot", "source_zone"):
             base = (seat or {}).get(head)
+        elif head == "match" and rest:
+            base = match.vars
+        elif rest and head in match.entities:
+            base = head
         else:
             return ""
         if not rest:
@@ -4622,6 +4645,7 @@ def action_condition_text(action: Action, actor_id: str, match: "Match",
     fmt = action.condition_message or str(
         match.rules.get("action_condition_message_format") or "") \
         or RULES_REGISTRY["action_condition_message_format"]["default"]
+    fmt = _unit_fields(fmt)
     actor = match.entities.get(actor_id)
     if actor is None:
         text = fmt
@@ -4670,7 +4694,7 @@ def target_condition_text(action: Action, actor_id: str, match: "Match",
     a formula that failed is named after either (`failed` words it, else
     "its formula failed: <err>")."""
     from logic import formula_text
-    fmt = action.target_condition_message
+    fmt = _unit_fields(action.target_condition_message or "")
     actor = match.entities.get(actor_id)
     if fmt and actor is not None:
         text = match.render_unit_message(
@@ -4682,7 +4706,8 @@ def target_condition_text(action: Action, actor_id: str, match: "Match",
         text = (f"{shown or f'`{tid}`'} doesn't meet `{action.name}`'s "
                 f"target condition")
     if err:
-        text += f" ({failed or 'its formula failed: ' + formula_text(err)})"
+        text += (f" ({failed or 'its formula failed: ' + formula_text(err).rstrip('.')})"
+                 )
     return text
 
 

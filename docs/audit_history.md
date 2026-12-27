@@ -3830,3 +3830,48 @@ hand; `run_commands.py` 200 boards.
     (1764); `!status describe`, `attacker=` on `!ent damage` (1765); hints for
     `source.pp` that lies in the action, a key read off a function's result,
     `team=*`, `fail()` in a `!func`, macro words typed as commands.
+
+## Pass 76 (texts with braces, scripts typed in chat, formulas that can only fail; scenarios 1766-1773)
+
+Ten more games played by hand from memory (a football brawl, a stealth
+heist, an economy, hidden roles, chess under team turns, dice pools, ships
+with turrets, a dungeon crawl, a roguelike), with what a GM types first, and
+three new detectors over the suite.
+
+**Detectors.** (1) Every `!command` a reply names in backticks, typed in a
+fork at once: `!ent add` named `!turn roll <id>` while no
+initiative_roll_formula is set, and a referenced partial's removal named
+`force` where `force confirm` works. (2) Every setter typed twice: clean.
+(3) Every neighbouring pair of a definition command and another, in both
+orders: the differences are all what a placement copies.
+
+**Texts.** fail(), log(), choose(), choose_number() and declare_winner()
+printed `{target}` and `{entity[self].hp}` as they stood while say() filled
+them; so did a text chosen by a condition. All read the same fields now
+(only the half picked is worked out), `{self.hp}` reads as
+`{entity[self].hp}`, a unit's id in braces is its name in say() as in
+`!say`, and an action's say_format and refusal messages take
+`{entity[self].x}` and `{match.x}`.
+
+**Scripts in chat.** A macro whose `if` was open took no line with a `!`: the
+command ran at once and the macro was saved in halves. The `!` lines under a
+sweep without its command and a bare `!dry` ran for real. A sweep in quotes
+inside a batch lost its quotes and fell apart at its `;`, so sweeps couldn't
+nest. A `let` value was readable only as `$name`, which pastes the bare word:
+`if $got == 'gold'` compared a name.
+
+**Formulas that can only fail.** `distance(a)`, `heal(self)` or `counts[u] =
+1` with no `counts = {}` compiled, were stored without a word and failed
+turns later. The command that stores one says so; over the suite it speaks
+in the four places that store such a call on purpose.
+
+**Words that did nothing.** `facing=left` on `!ent add` and `set.facing=` on a
+spawn were stored as a var; `!as view none` showed the view of a team called
+none; `!ent set_var hero mana: 9` made a var `mana:`; `!roll d10,d10` picked
+the text `d10`; `!tile def new wall glyph=#` was refused with the two
+commands to type; JSON in single quotes ended at the first `'` in a text; a
+template's name was no form for `!ent transform`. Each does what it says.
+
+**Kept as it is:** a stop between systems.json and a match file leaves a var
+rename for the next start, which finishes it and says so; `run_disk.py`
+counted that line as a finding.

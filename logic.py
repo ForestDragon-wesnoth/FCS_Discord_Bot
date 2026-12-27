@@ -2390,6 +2390,12 @@ def parse_move_words(text: str) -> List[Tuple[str, int]]:
     checks allow_diagonal_movement)."""
     tokens = str(text).replace(",", " , ").split()
     moves: List[Tuple[str, int]] = []
+    if "," not in tokens and len(tokens) > 2 and len(tokens) % 2 == 0 \
+            and all(normalize_direction(t) is not None if i % 2 == 0
+                    else t.isdecimal() and int(t) > 0
+                    for i, t in enumerate(tokens)):
+        # `up 1 right 2`: each count after its direction.
+        return [(d, int(n)) for d, n in zip(tokens[::2], tokens[1::2])]
     # Whether the last move is a bare direction a count after it may still
     # take (#584: `right 2` as well as `2 right`).
     open_last = False
@@ -15978,7 +15984,7 @@ class Entity:
                 # A part that turns with its body starts out facing its way.
                 body = (match.entities.get(self.part_of)
                         if self.part_of else None)
-                self.facing = (
+                self.facing = self.__dict__.pop("_arrive_facing", None) or (
                     body.facing
                     if body is not None and match.part_turns_with_body(self)
                     else match._spawn_facing(self.x, self.y, mp))
@@ -37599,6 +37605,13 @@ class Match:
             note = self._team_case_note(e.id, value)
             if note:
                 out.append(note)
+        if path == "facing" and isinstance(value, str) \
+                and normalize_direction(value) is not None \
+                and warn_once(("facing", self.id, e.id)):
+            out.append(f"⚠️ `{e.id}`: `facing` is a var of its own here, and "
+                       f"the unit still faces {e.facing}: `!ent face {e.id} "
+                       f"{value}` turns it (set_facing() in a formula; "
+                       f"data_warnings).")
         ov = e.vars.get("__temp_hp_sources")
         raw = ov if (isinstance(ov, str) and ov.strip()) \
             else self.rules.get("temp_hp_sources", "shields")
@@ -37670,6 +37683,11 @@ class Match:
                     and segs[-3:-2] == ["actions"]):
                 # A call to a function the match lacks, as a unit arriving
                 # with one is named (#371): it failed at its first use.
+                from formula import note_stored
+                mode, act = (("exec", False) if FORMULAS_KEY in segs else
+                             ACTION_FIELD_MODES[field])
+                # (A stored formula takes arguments no one names here.)
+                note_stored(v, mode, act or FORMULAS_KEY in segs)
                 lacks = unknown_calls(v, self.formula_functions)
                 if lacks and warn_once(("lacks", self.id, e.id,
                                         tuple(lacks))):
@@ -39744,6 +39762,11 @@ class Match:
             plan, idmap, inner = [], {}, 0
         self.check_unit_room(self._body_count(template) + inner,
                              f"`{name}`")
+        face = template.get("facing")
+        if overrides and "facing" in overrides:
+            # `set.facing=left` is the unit's facing, as `set.name` its name.
+            overrides = dict(overrides)
+            face = self.checked_facing(overrides.pop("facing"))
         pre = self.to_dict(include_history=False)
         # The carried maps' units keep their planned ids (L132).
         planning = self.planned_ids(
@@ -39765,12 +39788,11 @@ class Match:
             finally:
                 SPAWN_BODY_PARTS.reset(body_tok)
             e = self.entities.get(new_id)
-            if e is not None and template.get("facing") \
-                    and template.get("facing") != e.facing:
+            if e is not None and face and face != e.facing:
                 # A spawn faces the spawn_face_toward_center way; the
                 # template keeps the facing it was saved with.
                 try:
-                    self.set_entity_facing(e, template["facing"])
+                    self.set_entity_facing(e, face)
                 except VTTError as ex:
                     log.append(f"⚠️ `{new_id}` keeps facing {e.facing}: {ex}")
             if e is not None:
@@ -50168,6 +50190,25 @@ class Match:
         said = WARNED_ONCE.get()
         return said is not None and ("gone", self.id, v) in said
 
+    def names_for_view(self, text: str, pov: Optional[str]) -> str:
+        """`text` with its say_name markers read as team view `pov` sees the
+        units (None = an omniscient view): a prompt's words, which reach
+        their reader past the reply filter."""
+        if pov is None:
+            return text
+
+        def shown(mo: Any) -> str:
+            e = self.entities.get(mo.group(2))
+            if e is None:
+                return mo.group(3)
+            if not (self.own_team_unit(e, pov)
+                    or self.entity_visible_to(e.id, pov)):
+                return str(self.rules.get("say_hidden_unit_name", "someone"))
+            dis = self._effective_disguise(e, pov)
+            name = dis.get("name") if isinstance(dis, dict) else None
+            return name if isinstance(name, str) else e.name
+        return SAY_NAME_RE.sub(shown, text)
+
     def say_name(self, eid: str) -> str:
         """`eid`'s name inside a say() line: a marker the reply filter prints
         as the channel's view sees the unit (vtt_commands._filter_unit_lines);
@@ -50959,7 +51000,10 @@ def template_give_args(t: Dict[str, Any], given: Dict[str, Any], name: str,
         takes = (", ".join(f"`{k}=`" for k in decl) if decl
                  else "no args")
         raise VTTError(f"{where} takes {takes}; "
-                       f"{', '.join(f'`{k}`' for k in unknown)} isn't one.")
+                       f"{', '.join(f'`{k}`' for k in unknown)} isn't one."
+                       + ("" if t.get("kind") == "partial" else
+                          f" 💡 `set.{unknown[0]}=` writes a var of the "
+                          f"spawned unit."))
     out: Dict[str, Any] = {}
     for k, spec in decl.items():
         if k in given:

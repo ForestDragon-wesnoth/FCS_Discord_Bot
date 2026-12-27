@@ -669,7 +669,7 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-75 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-76 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
@@ -1796,6 +1796,12 @@ descriptions (pass numbers point at `docs/audit_history.md`):
   over the suite and over `run_commands.py`'s random boards.
 - **Journal in step, whole suite** (61, 74): it is what found the approved
   command a failed strict batch left recorded.
+- **Suggestions typed back** (76): every `!command` a reply names in
+  backticks, typed in a fork right then: a suggestion that is refused is the
+  bug (`!turn roll <id>` with no roll formula set).
+- **Twice, and in the other order** (76): each setter typed a second time
+  (nothing may change), and each neighbouring pair of a definition command
+  and another swapped: differences left are what is copied when it is placed.
 - **What no scenario runs** (63; 73 with Python 3.12's `sys.monitoring`,
   which costs little): the code blocks the suite never enters
   (`sys.settrace` per line, grouped by function), read and then driven with
@@ -2023,7 +2029,8 @@ hardcodes**.
   default var holding it is stored (`formula_index.stored_problem` /
   `broken_slots`, `ACTION_FIELD_MODES`; 1624); an action or stored formula
   written on a unit that calls a function the match lacks is named too
-  (1690). Each is tagged as a line about the unit, so a
+  (1690). A direction written to a `facing` var is answered with `!ent
+  face`. Each is tagged as a line about the unit, so a
   team view that can't see it drops it, and said once per command
   (`logic.WARNED_ONCE` / `warn_once(key)`, a set `_run_top` gives each
   outer command). A footprint side that isn't a whole number of 1 or more is
@@ -2055,7 +2062,8 @@ hardcodes**.
   player-facing description, `!ent info <id> short` the card (§7.22).
   `!ent add ... [key=value ...]` gives the unit starting vars (a dotted
   key nests), set before it spawns like a template's values (no var
-  hooks; a vital given in its place and as `key=` refused); a unit added
+  hooks; a vital given in its place and as `key=` refused; `facing=left`
+  turns the unit, 1767); a unit added
   without an initiative is named in the reply as outside the turn order,
   and `!turn next` on an empty order names the units outside it and the
   ways in (`_no_turn_order_text`; #434, #538, 1192).
@@ -2561,8 +2569,9 @@ hardcodes**.
   (passives, tile / zone hooks, status ticks, schedules, death effects)
   takes a mark (`_surface_mark`) before the run and returns its lines with
   what was surfaced since (`Match.said_with`; a failure comes after what was
-  said before it). A ⚠️ line standing right after itself in a reply (one per
-  step of a walk) prints once with `(×N)` (`_folded_warnings`, 1765). The
+  said before it). A ⚠️ line a reply holds several times (one per step of a
+  walk) prints once, where it first stood, with `(×N)` (`_folded_warnings`,
+  1765, 1773). The
   engine's own lines (a death, a revive, a packet, a
   unit put down) are in the returned log too, where they happened: a
   death's line before its on_death hooks, a packet's before what its writes
@@ -2575,9 +2584,15 @@ hardcodes**.
   {0}-style field the positional values follow it, spaces between, as
   Python's print (user call, 1570: they were dropped). A field without an argument reads
   the formula's own name: a local, what its action or hook binds
-  (`{target}`, `{killer}`), a `!func`'s parameter (`_formula_scope`, 1735).
+  (`{target}`, `{killer}`), a `!func`'s parameter (`_formula_scope`, 1735),
+  else a unit's id (`{ogre}`, as `!say` reads it).
   A field may hold a formula when the text is written out in the call
-  (`say('{self} reaches level {entity[self].lvl}!')`, fmt() too; 1762):
+  (`say('{self} reaches level {entity[self].lvl}!')`, fmt() too, `{self.hp}`
+  for `{entity[self].hp}`; 1762), or in either half of a conditional text
+  (`say('...' if x else '...')`: `_lazy_fields` works out only the half
+  picked). fail(), log(), choose(), choose_number() and declare_winner() fill
+  the same fields (`_FILLED_TEXT_FUNCS`, `_fill_text`; a word in braces that
+  names nothing stays as typed there; 1766).
   `formula.parse_formula` turns it into a named argument of the call before
   any check runs, so the `$()` test, compile checks, lint, `!search` and
   the renames read it as a formula. Every parse of a formula that looks at
@@ -2606,7 +2621,8 @@ hardcodes**.
   about the actor; `!action info` shows it under `Says:`) fills the body's
   locals (`eval_program(locals_out=)`), `{self}` / `{target}` (lists
   joined with commas, a location as its cell), `{<unit>.name}` /
-  `.<var path>` (through the command's VAR_READER; a disguise's decoys
+  `.<var path>` (`{entity[self].lvl}` too, `action._unit_fields`; through
+  the command's VAR_READER; a disguise's decoys
   aren't read, only the name is per view; a corpse's vars through its
   reader; `.x` / `.y` / `.map` of a unit, corpse or cell) and
   `{args.<key>}`; cells print `(x,y)`, unknown placeholders nothing (1631). The rule `hook_output_lines` (all /
@@ -4068,6 +4084,19 @@ hardcodes**.
   quote open goes on over the next ones to where it closes
   (`_quoted_over_lines`, 1706), and `\n` in a sentence is a line break
   (`_typed_text`: say, log add, remind, the pause / deny / win reasons, 1707).
+- **Formulas that can only fail** (76, 1769): a command that stored a formula
+  which compiles and will still fail ends with a ⚠️ (`_stored_formula_notes`):
+  a call with arguments its function doesn't take, a local only ever added
+  to (`counts[u] = 1` with no `counts = {}`; not in action programs, which
+  start with their prepare's locals). The validators every store runs
+  through record what they checked (`formula.note_stored`,
+  STORED_FORMULAS: since the last reply, and before it, so a refused line's
+  are dropped), and `formula_index.stored_notes` judges them with the lint's
+  rules when the command ends (nothing is said where formula text is hidden
+  from the caller). A store that validates another way calls
+  note_stored itself.
+- **JSON in single quotes** may hold a `'` in its texts (`_quoted_json`,
+  1771): the quote ends where the JSON does.
 - **Formulas typed without quotes** (user call, 1714): a command whose last
   slot is a formula takes it as typed, its own quotes included, as one
   argument (`_formula_tail` over `_FORMULA_HEADS`, what stands before the
@@ -4097,7 +4126,13 @@ hardcodes**.
   body began on the first line only those that read as macro lines
   (`_macro_line`, 1751). When the first line under a bare `!macro set` /
   `!batch` starts with `!`, every line up to a blank one is its line, the
-  `!` taken off (`_bare_script`, 1760). `!if` / `!repeat` / `!let` alone are
+  `!` taken off (`_bare_script`, 1760); so are the `!` lines right under a
+  sweep that names no command and a bare `!dry` or `!simulate <n>`
+  (`_TRIAL_HEAD`; they ran for real), and
+  the ones inside a macro's `if` / `repeat` up to its `end` (`_open_block`;
+  1768). A quoted line with a `;` of its own (a sweep inside a batch or
+  another sweep) stays one line (`_nested_line`; `$id` behind its `;` is the
+  inner sweep's, `_sweep_line`). `!if` / `!repeat` / `!let` alone are
   answered as macro lines (`_CROSS_REFS`).
 - **`!find` words as typed** (72, 1711): `_find_tokens` turns the words of
   `!find`, `!foreach`, `!selector def`, `!turn roll` and `find:"..."` into
@@ -4159,7 +4194,10 @@ hardcodes**.
   string literal staying text, `_strip_dollar`, 1552) is read once where it stands
   and pasted as text into later lines as `$name` / `${name}` (`_let_text`:
   text as is, lists and dicts one word, formula literals), shadowing a
-  named arg, unseen by a nested macro run; `stop [text]` ends the macro,
+  named arg, unseen by a nested macro run; an `if`, `repeat` or `let`
+  formula also reads it by its bare name (`if got == 'gold'`, where `$got`
+  pastes the word gold; `_let_value`, a function's or a binding's name
+  excepted; 1772); `stop [text]` ends the macro,
   `fail [text]` ends it as a refusal naming its line. A line that is a
   command may start with `!` (`!stop` runs an alias of that name).
   **Stepped macros** (#500, 1508-1509): `!macro step <name> [args] | status
@@ -4352,7 +4390,12 @@ hardcodes**.
   refusal stays and is said); a new command with such a form takes them by
   itself. Spaces around each `=` are read too, a quoted value keeps its own
   `=`, and `mana += 5` is answered with the `!ent var_add` that adds
-  (`_add_to_path`, 1760). `!zone new [<name>] <x> <y> | <shape>` makes the
+  (`_add_to_path`, 1760). Two or more pairs behind a path are written under
+  it (`!ent set_var ogre actions.hit target=entity body="..."`), and `!tile
+  def new wall glyph=# block=true` (zone definitions, statuses, a system's
+  too) makes the thing, then sets each field through its own subcommand, any
+  other key as data (`_new_with_fields`; a key a letter away from a field's
+  is refused; 1771). `!zone new [<name>] <x> <y> | <shape>` makes the
   zone on those cells; `!tile fill <template> <cells>` and `!tile place
   <template>` with two corners run as `place_area` (1759). `!ent damage |
   heal` read `attacker=` / `giver=` as `from=` (1765). `!ent clone <id>` mints the copy's id, `!ent pull <id> <unit>`
@@ -5458,7 +5501,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   ...` (several, one undo step), `clear [map=]` (every corpse the view sees
   on the map). A living unit's id is refused; Tab offers corpses.
 - **Transform** (`!ent transform <id> <ref> [stash]`, `transform` /
-  `revert`; `!ent replace`, `replace_form`): swaps name, vars, passives,
+  `revert`; `!ent replace`, `replace_form`; the form is a var path, a living
+  unit or a server template's name the caller may read, 1770): swaps name, vars, passives,
   clamps and the part subtree; keeps id, position, facing, team, turn slot
   (having none included: a unit of no team or no initiative takes neither
   from the form, 1686) and the unit's own segment linkage; hp per `transform_hp_mode` (percent
@@ -6120,7 +6164,9 @@ and carried maps' handling; L71). Message and log conditionals nest
   (`Match.team_slip`), and a unit put on `Red` beside a `red` gets a data
   warning; a bind without `pov=` keeps the view it had and says so.
 - **POV:** a channel's view is its binding's `pov` (`!match bind pov=<team>`;
-  absent = omniscient), or a CLI `!as view` preview, or a host's one-off
+  absent = omniscient; the words for it, `omniscient`, `all`, `full`, and
+  `none`, `off`, `gm`, ... unless a unit is on a team so named, are
+  `_open_view`'s for `pov=`, `!as view` and `as=`, 1772), or a CLI `!as view` preview, or a host's one-off
   `as=<team>` (`_view_pov`). `full` forces omniscient (host).
   `pov_filters_queries` (default on): under a team view `_query_eid` makes a
   hidden unit read exactly like a missing one (two-sided wording: "Could
@@ -7262,7 +7308,8 @@ and carried maps' handling; L71). Message and log conditionals nest
   match's var names) and before the placement search (a footprint
   override is placed as such), so no var hook fires and
   on_entity_spawned, the death check, turn order and spawn facing read
-  the overridden values; `set.name` is the display name. Each path gets
+  the overridden values; `set.name` is the display name, `set.facing` the
+  unit's facing (1767). Each path gets
   write_var's path checks (reserved paths, partial markers, nesting
   under a vital / team / size number, the derived size vars, tags,
   glyphs, sprite effects, held passives), the whole vars the spawn's own

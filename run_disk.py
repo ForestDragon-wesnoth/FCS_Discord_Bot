@@ -369,10 +369,13 @@ class Play:
                                 f"{os.path.relpath(base, self.root)}/{f}")
         # Clearing away a file the stop cut short is part of a start, and a
         # unit keeping its old var names (var_name_collision refuse) is said
-        # at every start of such a match.
+        # at every start of such a match. A stop between systems.json and a
+        # match leaves a var rename for the next start to finish, which says
+        # so (what it loads is compared either way).
         return fresh, "\n".join(
             ln for ln in said.getvalue().splitlines()
-            if "half-written" not in ln and "keeps its old var names" not in ln)
+            if "half-written" not in ln and "keeps its old var names" not in ln
+            and not re.search(r"` moved to `\w+` \(\w+_var\)", ln))
 
     async def type(self, line: str, ctx=None) -> List[str]:
         """A command, as typed; its replies."""

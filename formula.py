@@ -409,6 +409,7 @@ from logic import segment_pieces as _segment_pieces
 from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
 from logic import near_whole, whole_number, DataProxy, near_names
+from logic import say_plain_text
 from logic import by_name as _by_name, name_key
 from logic import HOOK_SPENT, run_in_hook_chain
 from logic import (FORMULAS_KEY, FormulaFunction, check_formula_args,
@@ -716,6 +717,12 @@ _func_refs("message echo announce notify tell print_line printf println "
            "send output write chat send_message", "say(text)")
 _func_refs("log_event add_log", "log(message)")
 _func_refs("get_team team team_of", "entity[eid].team")
+_func_refs("name_of unit_name entity_name get_name display_name name "
+           "get_unit_name", "entity[eid].name")
+_func_refs("zones_with_def zones_with_definition zones_of zones_of_def "
+           "zones_by_def zones_named", "zone_names(definition='mine')")
+_func_refs("is_part is_body_part", "part_of(eid) != ''")
+_func_refs("is_multi_tile", "footprint_width(eid) * footprint_height(eid) > 1")
 _func_refs("set_team change_team", "entity[eid].team = 'red'")
 _func_refs("same_team", "is_same_team(a, b)")
 _func_refs("is_enemy is_foe is_hostile_to hostile", "is_hostile(a, b)")
@@ -1118,6 +1125,9 @@ def _missing_var_hint(eid: str, path: str, msg: str, match: Any
     if path == "id":
         return ["A unit's id is no var: it is what stands in the brackets "
                 "(`self`, `this`, a loop's `u`)."]
+    if path == "facing":
+        return [f"A unit's facing is read with `facing_of('{eid}')` and "
+                f"turned with `set_facing('{eid}', 'left')`."]
     if seg[0] in ("status", "statuses"):
         name = seg[1] if len(seg) > 1 else "burn"
         return [f"A status is read with `status_has('{eid}', '{name}')` and "
@@ -1158,6 +1168,14 @@ def _hinted(err: "FormulaError", src: str, mode: str = "exec",
     if not isinstance(msg, str):
         return err
     hints = mistake_hints(src, msg, mode, match)
+    if not hints and "{" in src:
+        # The mistake may stand in the braces of a text, which the hints
+        # above read as text.
+        for mo in _FMT_FIELD.finditer(src):
+            if mo.group(1) and _field_formula(mo.group(1)):
+                hints = mistake_hints(mo.group(1), msg, "eval", match)
+                if hints:
+                    break
     read = getattr(err, "_read_of", None)
     if read is not None and not hints:
         hints = _missing_var_hint(read[0], read[1], msg, match)
@@ -1181,6 +1199,10 @@ def _dead_unit_hint(msg: str, match: Any) -> List[str]:
         return []
     eid = mo.group(1)
     if match.find_corpse(eid) is None and eid not in match._gone_units:
+        if match.zone_map(eid) is not None:
+            return [f"`{eid}` is a zone: `zone_distance(self, '{eid}')`, "
+                    f"`in_zone(self, '{eid}')` and "
+                    f"`entities_in_zone('{eid}')` take one."]
         return []
     return [f"`{eid}` is dead or gone by then: a formula that may kill a "
             f"unit tests it (`if is_alive(target):`) before it reads or "
@@ -1914,6 +1936,25 @@ def _roll_mean(spec: Any) -> float:
     return sum(v * w for v, w in dist.items()) / total
 
 
+def _range_table_hint(spec: Any) -> str:
+    """What to write for a table typed with its rolls first, as rulebooks
+    print them (`1-3:rage, 4-6:flee`), or ""."""
+    if not isinstance(spec, str):
+        return ""
+    out = []
+    for part in spec.split(","):
+        mo = re.fullmatch(r"\s*(\d+)(?:\s*[-–]\s*(\d+))?\s*:\s*(\S.*?)\s*",
+                          part)
+        if mo is None:
+            return ""
+        lo, hi = int(mo[1]), int(mo[2] or mo[1])
+        if hi < lo:
+            return ""
+        out.append(f"{mo[3]}:{hi - lo + 1}")
+    return (f" A table names each entry, then how often it comes up: "
+            f"`{', '.join(out)}`.")
+
+
 def _table_pairs(spec: Any) -> list:
     """The (key, weight) entries of a table spec, in the order written: a
     `key:weight,...` CSV (weight optional, default 1) or a dict {key:
@@ -1925,7 +1966,8 @@ def _table_pairs(spec: Any) -> list:
                 x = float(str(x).strip())
             except (TypeError, ValueError):
                 raise FormulaError(
-                    f"roll_table(...): weight for '{key}' must be a number.")
+                    f"roll_table(...): weight for '{key}' must be a number."
+                    + _range_table_hint(spec))
         w = float(x)
         if not math.isfinite(w):
             raise FormulaError(
@@ -3229,7 +3271,7 @@ def _runtime_msg(e: BaseException) -> str:
     wrong-arity call reports `slot_capacity() missing 2 required positional
     arguments`, not the private `FormulaEngine._namespace.<locals>.
     _slot_capacity()` it is implemented as."""
-    msg = _IMPL_NAME_RE.sub(r"\1()", str(e))
+    msg = _IMPL_NAME_RE.sub(r"\1()", re.sub(r"[\w.]*<locals>\.", "", str(e)))
     msg = _IMPL_LAMBDA_RE.sub("the function", msg)
     if re.search(r"cannot convert float (infinity|NaN) to integer", msg):
         # 1e309 or float('nan') where a cell, a radius or a count goes.
@@ -5249,7 +5291,8 @@ def _fmt(template: Any, *args: Any, _limit: int = _DEFAULT_SIZE_LIMIT,
             raise FormulaError(
                 f"fmt(...): {{{m.group(1)}}} isn't a field — use {{0}}, {{1}}, "
                 f"... or {{name}}."
-                + (f" A formula stands in the braces of an f'...' text: "
+                + (f" A formula is read in the braces of a text written out "
+                   f"in the call or of an f'...' text: "
                    f"`f'... {{{m.group(1)}}}'`."
                    if re.search(r"[\[(.]", m.group(1)) else ""))
         key, spec = f.group(1), f.group(2) or ""
@@ -7083,8 +7126,7 @@ def _collect_action_locals(tree: ast.AST) -> "frozenset[str]":
                     locals_set.add(nm.id)
         elif (isinstance(node, ast.NamedExpr)
               and isinstance(node.target, ast.Name)
-              and node.target.id != _AUG_TMP
-              and node.target.id not in _AUG_TMPS):
+              and node.target.id not in _ENGINE_HELPER_NAMES):
             # `name := value` (#431) binds a local too.
             _check_binding_name(node.target.id, "a local")
             locals_set.add(node.target.id)
@@ -7129,6 +7171,19 @@ def _branch_results(node: ast.If) -> None:
 _TEXT_FIELD_FUNCS: Dict[str, Tuple[int, str]] = {
     "say": (0, "text"), "print": (0, "text"), "say_to": (1, "text"),
     "fmt": (0, "template")}
+# Those whose text is shown too, but takes no values beside it: a field in a
+# text written out in the call is filled as say() fills it, one nothing
+# answers to stays as typed (`fail('{self} has no ammo')` printed the
+# braces). `fail`'s text is its last argument (fail(reason, message)).
+_FILLED_TEXT_FUNCS: Dict[str, Tuple[int, str]] = {
+    "fail": (-1, "message"), "log": (0, "message"),
+    "choose": (0, "prompt"), "choose_number": (0, "prompt"),
+    "declare_winner": (1, "reason")}
+_FILL_MARK = "__text"
+
+# A unit's own words before a dot in a field: `{self.hp}` is
+# `{entity[self].hp}`, as say_format and the message formats read it.
+_FIELD_UNIT_WORDS = frozenset({"self", "this", "current", "parent"})
 
 
 def _field_formula(inner: str) -> Optional[Tuple[ast.expr, str, int]]:
@@ -7144,11 +7199,82 @@ def _field_formula(inner: str) -> Optional[Tuple[ast.expr, str, int]]:
         if not text or (sp and not _FMT_SPEC.match(sp)):
             continue
         try:
-            return (ast.parse(text, mode="eval").body, sp,
-                    len(src) - len(src.lstrip()))
+            expr = ast.parse(text, mode="eval").body
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             continue
+        for node in ast.walk(expr):
+            root = getattr(node, "value", None)
+            if isinstance(node, ast.Attribute) and isinstance(root, ast.Name) \
+                    and root.id in _FIELD_UNIT_WORDS:
+                node.value = ast.copy_location(ast.Subscript(
+                    value=ast.copy_location(
+                        ast.Name(id="entity", ctx=ast.Load()), root),
+                    slice=root, ctx=ast.Load()), root)
+        return expr, sp, len(src) - len(src.lstrip())
     return None
+
+
+def _with_fields(name: str, fn: Any, fill: Any) -> Any:
+    """`fn`, a function of _FILLED_TEXT_FUNCS, filling the fields of a text
+    written out in its call first (`fill`: _fill_text)."""
+    i, param = _FILLED_TEXT_FUNCS[name]
+
+    @functools.wraps(fn)
+    def filled(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.pop(_FILL_MARK, False):
+            fields = {k: kwargs.pop(k) for k in list(kwargs)
+                      if k.startswith("__f")}
+            if param in kwargs:
+                kwargs[param] = fill(name, kwargs[param], fields)
+            else:
+                at = (i if i >= 0 else max(
+                    (j for j, a in enumerate(args) if type(a) is str),
+                    default=len(args)))
+                args = tuple(fill(name, a, fields) if j == at else a
+                             for j, a in enumerate(args))
+        return fn(*args, **kwargs)
+    return filled
+
+
+# The engine's names for the tests of `A if test else B` texts, one each
+# (_lazy_fields).
+_TEXT_TMPS = tuple(f"__when{i}" for i in range(100))
+
+
+def _lazy_fields(tree: ast.AST) -> None:
+    """The fields of `say('{entity[u].hp} left' if u else 'nobody')` are
+    worked out only when their text is the one picked: the test is kept in
+    an engine name, and a field's formula reads it first."""
+    tmps = iter(_TEXT_TMPS)
+    named: Dict[int, str] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        for kw in node.keywords:
+            tests = kw.__dict__.pop("_when", None)
+            if not tests:
+                continue
+            parts: List[ast.expr] = []
+            for pick, yes in tests:
+                name = named.get(id(pick))
+                if name is None:
+                    name = next(tmps, None)
+                    if name is None:
+                        raise FormulaError(
+                            f"more than {len(_TEXT_TMPS)} texts picked by "
+                            f"`a if test else b` with formulas in their "
+                            f"braces in one formula.")
+                    named[id(pick)] = name
+                    pick.test = ast.NamedExpr(
+                        target=ast.Name(id=name, ctx=ast.Store()),
+                        value=pick.test)
+                ref: ast.expr = ast.Name(id=name, ctx=ast.Load())
+                parts.append(ref if yes
+                             else ast.UnaryOp(op=ast.Not(), operand=ref))
+            kw.value = ast.IfExp(
+                test=(parts[0] if len(parts) == 1
+                      else ast.BoolOp(op=ast.And(), values=parts)),
+                body=kw.value, orelse=ast.Constant(value=""))
 
 
 def _expand_text_fields(tree: ast.AST, src: str) -> None:
@@ -7156,7 +7282,9 @@ def _expand_text_fields(tree: ast.AST, src: str) -> None:
     fmt() text (`say('{self} is down to {entity[self].hp}')`) become named
     arguments of the call, in place, so every check and every reader of the
     tree sees them as the formulas they are. Their positions are those in
-    `src`, or the text's own when it holds escapes before them."""
+    `src`, or the text's own when it holds escapes before them. A text that
+    has fields and goes to a function of _FILLED_TEXT_FUNCS marks its call
+    (_FILL_MARK), whose wrapper fills them."""
     starts = [0] + [i + 1 for i, c in enumerate(src) if c == "\n"]
 
     def at(line: int, col: int) -> int:
@@ -7167,21 +7295,34 @@ def _expand_text_fields(tree: ast.AST, src: str) -> None:
         return starts[line - 1] + len(
             row.encode("utf-8")[:col].decode("utf-8", "ignore"))
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id in _TEXT_FIELD_FUNCS):
+        if not (isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)):
             continue
-        i, name = _TEXT_FIELD_FUNCS[node.func.id]
-        arg = node.args[i] if len(node.args) > i else next(
+        fills = node.func.id in _FILLED_TEXT_FUNCS
+        if not fills and node.func.id not in _TEXT_FIELD_FUNCS:
+            continue
+        i, name = (_FILLED_TEXT_FUNCS if fills
+                   else _TEXT_FIELD_FUNCS)[node.func.id]
+        args = ([a for a in node.args
+                 if not (isinstance(a, ast.Name) and a.id == "refund")]
+                if i < 0 else node.args)
+        arg = args[i] if len(args) > i and args else next(
             (k.value for k in node.keywords if k.arg == name), None)
-        todo, texts = [arg], []
+        todo: List[Any] = [(arg, ())]
+        texts: List[Tuple[ast.Constant, Tuple[Any, ...]]] = []
         while todo:
-            x = todo.pop()
+            x, when = todo.pop()
             if isinstance(x, ast.BinOp) and isinstance(x.op, ast.Add):
-                todo += [x.right, x.left]
+                todo += [(x.right, when), (x.left, when)]
+            elif isinstance(x, ast.IfExp):
+                todo += [(x.orelse, when + ((x, False),)),
+                         (x.body, when + ((x, True),))]
             elif isinstance(x, ast.Constant) and isinstance(x.value, str):
-                texts.append(x)
+                texts.append((x, when))
         n = 0
-        for c in texts:
+        named = False
+        for c, when in texts:
+            named = named or bool(_text_fields(c.value))
             out, pos = [], 0
             cursor = at(c.lineno, c.col_offset)
             stop = at(c.end_lineno, c.end_col_offset)
@@ -7212,10 +7353,16 @@ def _expand_text_fields(tree: ast.AST, src: str) -> None:
                         x.end_lineno += line - 1
                     else:
                         ast.copy_location(x, c)
-                node.keywords.append(ast.copy_location(
-                    ast.keyword(arg=key, value=expr), expr))
+                kw = ast.copy_location(ast.keyword(arg=key, value=expr), expr)
+                if when:
+                    setattr(kw, "_when", when)
+                node.keywords.append(kw)
             if out:
                 c.value = "".join(out) + c.value[pos:]
+        if fills and (n or named):
+            node.keywords.append(ast.copy_location(ast.keyword(
+                arg=_FILL_MARK, value=ast.copy_location(
+                    ast.Constant(value=True), node)), node))
 
 
 def parse_formula(src: str, mode: str = "exec") -> Any:
@@ -7242,6 +7389,7 @@ def _refuse_engine_names(tree: ast.AST) -> None:
             raise FormulaError(f"`{node.id}` isn't a name a formula can use "
                                f"(names starting with `__` are the "
                                f"engine's).")
+    _lazy_fields(tree)
     # Every parse path passes here first, so the constants' lowercase
     # spellings are rewritten here too (in place: the root is never a Name).
     _LowercaseConstants().visit(tree)
@@ -7268,7 +7416,7 @@ _ENGINE_HELPER_NAMES = frozenset({
     "__at", "__put", "__bind_put", *_AUG_TMPS,
     "__read", "__write", "__read_match", "__write_match", "__loop_tick",
     "__index", "__fstr", "__fval", "__return", "__attr", "__set_attr",
-    _AUG_TMP})
+    _AUG_TMP, *_TEXT_TMPS})
 
 
 def _simple_who(node: ast.AST) -> bool:
@@ -7552,7 +7700,8 @@ def _check_binding_name(name: str, what: str) -> None:
 
 _BARE_ENTITY_TEXT = (
     "entity[X] needs the var after it: `entity[X].hp`. With a default for a "
-    "unit that lacks it: `var_get(X, 'hp', 0)`; the unit itself is `X`.")
+    "unit that lacks it: `var_get(X, 'hp', 0)`; with its name held in a "
+    "local (`entity[X][stat]`): `var_get(X, stat)`; the unit itself is `X`.")
 
 
 class _EntityAccessTransformer(ast.NodeTransformer):
@@ -8189,6 +8338,23 @@ RULE_ATTR_ROOTS: Dict[str, "frozenset[str]"] = {
 }
 
 
+# The formulas the running command checked to store them, as (text, mode,
+# action_mode, known parameters), in two lists: those since its last reply
+# and those before it. vtt_commands reads them when the command ends
+# (formula_index.stored_notes).
+STORED_FORMULAS: "contextvars.ContextVar[Optional[list]]" = \
+    contextvars.ContextVar("fcs_stored_formulas", default=None)
+
+
+def note_stored(src: Any, mode: str, action_mode: Any = False,
+                params: Any = frozenset()) -> None:
+    """Remember that the running command checked `src` to store it."""
+    got = STORED_FORMULAS.get()
+    if got is not None and isinstance(src, str) \
+            and len(got[0]) + len(got[1]) < 500:
+        got[0].append((src, mode, action_mode, frozenset(params)))
+
+
 def validate_formula(
     src: str, *, mode: str = "exec",
     known_funcs: "frozenset[str]" = frozenset(),
@@ -8211,6 +8377,8 @@ def validate_formula(
     FormulaEngine._prepare(src, mode, known_funcs=known_funcs,
                            known_params=known_params | attr_roots,
                            attr_roots=attr_roots)
+    note_stored(src, mode, "attr" if attr_roots else False,
+                known_params | attr_roots)
 
 
 # --- engine ------------------------------------------------------------------
@@ -8350,7 +8518,15 @@ class FormulaEngine:
         check with match_var_has)."""
         if self._match is None:
             raise FormulaError("match vars are unavailable in this context.")
-        value = _get_path(self._match.vars, path)
+        try:
+            value = _get_path(self._match.vars, path)
+        except FormulaError:
+            if path.split(".")[0] in self._match.vars:
+                raise
+            raise FormulaError(
+                f"The match has no var `{path.split('.')[0]}`: `!match var "
+                f"set {path.split('.')[0]} <value>` makes it, and "
+                f"`match_var_get('{path}', 0)` reads 0 while it is missing.")
         if self.trace_reads and VAR_TRACE.get() is not None:
             record_trace("read", "match", path, new=value,
                          depth=self._match._var_event_depth)
@@ -11113,7 +11289,8 @@ class FormulaEngine:
         def _declare_winner(winner: Any, reason: Any = "") -> str:
             """declare_winner(winner[, reason]): record the match outcome
             (the composable 'win' call — invoke it from a watcher effect, an
-            action, or an on_death passive). Returns the winner string."""
+            action, or an on_death passive); the reason's {fields} read as
+            in say(). Returns the winner string."""
             if not isinstance(winner, str) or not winner:
                 raise FormulaError("declare_winner(winner[, reason]): winner must be a non-empty string.")
             out: List[str] = []
@@ -13293,7 +13470,8 @@ class FormulaEngine:
 
         def _transform(eid_t: Any, template: Any, stash_path: Any = None) -> str:
             """transform(eid, template, stash_path=None): swap eid's statblock
-            (name/vars/passives/clamps/parts) for `template`, KEEPING its
+            (name/vars/passives/clamps/parts) for `template` (a server
+            template's name, or a statblock dict), KEEPING its
             id/position/facing/team/turn-order slot and its statuses beside
             the form's (`!ent transform`; replace_form keeps only the
             form's). HP carries per the transform_hp_mode rule. If
@@ -13315,6 +13493,17 @@ class FormulaEngine:
                           statuses: str) -> str:
             eid = str(_eid(eid_t))
             sp = None if stash_path is None else str(stash_path)
+            if isinstance(template, str):
+                # A server template by its name; anything else is refused
+                # by transform_entity with what a form is.
+                key = template.strip().lower()
+                saved = _readable_templates().get(key)
+                if saved is not None:
+                    if saved.get("kind") == "partial":
+                        raise FormulaError(
+                            f"`{template}` is a partial template, no whole "
+                            f"unit: give_template() puts one on a unit.")
+                    template = _template_data(key)
             try:
                 match.surface_log(match.transform_entity(
                     eid, template, sp, statuses=statuses))
@@ -13663,7 +13852,8 @@ class FormulaEngine:
 
         def _log(message: Any) -> bool:
             """log(message): append a custom entry to the match's event
-            log (the combat log). The message is stringified. Always
+            log (the combat log). The message is stringified, the {fields}
+            of a text written out here filled as in say(). Always
             recorded when event_log_enabled (the `custom` type is not
             gated by the event_log_events list). Returns True if it was
             recorded, False if logging is disabled. View with !log; the
@@ -13704,6 +13894,9 @@ class FormulaEngine:
                 scope = _formula_scope()
                 if k in scope and not callable(scope[k]):
                     kw[k] = _say_value(scope[k])
+                elif match.names_unit(k):
+                    # A unit's id, as `!say {ogre} roars` reads it.
+                    kw[k] = _say_value(k)
             pos = tuple(_say_value(a) for a in args)
             try:
                 out = _fmt(t, *pos, _limit=size_limit, **kw)
@@ -13729,10 +13922,50 @@ class FormulaEngine:
                              and k in e.vars and not match.var_hidden(e, k)
                              else f"match.{k}" if k in match.vars else "")
                     if where:
-                        msg += (f" 💡 A var is handed over: "
-                                f"`{fname}('... {{{k}}}', {k}={where})`.")
+                        msg += (f" 💡 Write the var out: `{fname}('... "
+                                f"{{{where}}}')`.")
                 raise FormulaError(msg)
             return out
+
+        def _fill_text(fname: str, text: Any, fields: Dict[str, Any]) -> Any:
+            """The fields of a fail() / log() / choose() text filled as say()
+            fills them; one no name of the formula answers to stays as it
+            was typed. A name in a refusal reads as each channel's view sees
+            the unit; a prompt is worded for the command's view, the event
+            log and the outcome keep names as they are."""
+            if not isinstance(text, str):
+                return text
+            scope = _formula_scope()
+            if ctx.target:
+                scope.setdefault("self", ctx.target)
+            out, pos = [], 0
+            for mo in _FMT_FIELD.finditer(text):
+                out.append(text[pos:mo.start()])
+                pos = mo.end()
+                f = _FMT_NAME.match(mo.group(1) or "")
+                k = f.group(1) if f else ""
+                if mo.group(0) in ("{{", "}}"):
+                    out.append(mo.group(0)[0])
+                elif k in fields or (k in scope and not k.startswith("__")
+                                     and not callable(scope[k])):
+                    out.append(_fmt(mo.group(0), _limit=size_limit, **{
+                        k: _say_value(fields[k] if k in fields
+                                      else scope[k])}))
+                elif k and match.names_unit(k):
+                    out.append(_fmt(mo.group(0), _limit=size_limit,
+                                    **{k: _say_value(k)}))
+                else:
+                    out.append(mo.group(0))
+            done = "".join(out) + text[pos:]
+            if fname == "fail":
+                return done
+            if fname in ("choose", "choose_number"):
+                done = match.names_for_view(done, match.command_pov())
+            return say_plain_text(done)
+
+        ns["__fill_text"] = _fill_text
+        for k in ("log", "declare_winner"):
+            ns[k] = _with_fields(k, ns[k], _fill_text)
 
         def _say(text: Any, *args: Any, private: Any = False,
                  about: Any = _SAY_UNSET, **kwargs: Any) -> None:
@@ -13747,7 +13980,8 @@ class FormulaEngine:
             sees it (a disguise's name to a view it fools), a list of ids
             each name. {self} is the formula's unit, and a field without an
             argument reads the formula's own name: a local, or what its
-            action or hook binds ({target}, {killer}). A field may hold a
+            action or hook binds ({target}, {killer}), else a unit's id
+            ({ogre}). A field may hold a
             formula: say('{self} has {entity[self].hp} hp'), {match.gold},
             {n * 2}. The line is about
             `self` (a channel whose view can't see that unit drops it, as it
@@ -18784,6 +19018,9 @@ class FormulaEngine:
         ns = self._namespace(ctx)
         if action_bindings:
             ns.update(action_bindings)
+            for k in ("fail", "choose", "choose_number"):
+                if k in action_bindings:
+                    ns[k] = _with_fields(k, ns[k], ns["__fill_text"])
         for k, v in preset.items():
             if k not in ns or k in full_locals:
                 ns[k] = v
@@ -18797,7 +19034,8 @@ class FormulaEngine:
                 returned, ret_value = True, r.value
             if locals_out is not None:
                 locals_out.clear()
-                locals_out.update({k: ns[k] for k in full_locals if k in ns})
+                locals_out.update({k: ns[k] for k in full_locals
+                                   if k in ns and k not in _TEXT_TMPS})
             if returned:
                 return self._returned(ret_value, action_mode)
             if trailing_expr is None:
@@ -19159,6 +19397,8 @@ def validate_program(
         src, "exec", known_funcs=known_funcs, action_mode=action_mode,
         known_params=known_params | attr_roots, attr_roots=attr_roots,
     )
+    note_stored(src, "exec", action_mode or ("attr" if attr_roots else False),
+                known_params | attr_roots)
 
 
 def program_locals(src: str) -> "frozenset[str]":
@@ -19589,12 +19829,15 @@ _ACTION_BUILTIN_DOCS: Dict[str, str] = {
            "names the commands an action may run.",
     "fail": "fail() / fail(message) / fail(reason, message): end the action "
             "as failed: the message is shown and everything it changed is "
-            "taken back. `reason` is a word of yours that on_action_failed "
+            "taken back. The {name} and {formula} fields of a message "
+            "written out here are filled as say() fills them "
+            "(fail('{self} needs {cost} gold')). `reason` is a word of yours that on_action_failed "
             "passives read as `fail_reason`. `return fail` does the same "
             "without a message. In a body that ran after reactions, the word "
             "`refund` among the arguments takes the reactions back too.",
     "choose": "choose(prompt, options): ask the player to pick one of the "
-              "list `options`; gives the pick. Typed ahead with "
+              "list `options`; gives the pick. The prompt's {fields} read as "
+              "in say(). Typed ahead with "
               "`answer=<pick>`.",
     "choose_number": "choose_number(prompt, lo, hi): ask the player for a "
                      "whole number from `lo` to `hi`; gives it. Typed ahead "
