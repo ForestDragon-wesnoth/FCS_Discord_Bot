@@ -3833,7 +3833,7 @@ hand; `run_commands.py` 200 boards.
 
 ## Pass 76 (texts with braces, scripts typed in chat, formulas that can only fail; scenarios 1766-1773)
 
-Ten more games played by hand from memory (a football brawl, a stealth
+Nine more games played by hand from memory (a football brawl, a stealth
 heist, an economy, hidden roles, chess under team turns, dice pools, ships
 with turrets, a dungeon crawl, a roguelike), with what a GM types first, and
 three new detectors over the suite.
