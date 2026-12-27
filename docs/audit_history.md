@@ -1,9 +1,8 @@
 # Audit history
 
-The narratives of the hands-on audit passes (1-36), moved out of CLAUDE.md
-verbatim when it became a subsystem reference. The lasting rules these passes
-produced live in CLAUDE.md (each subsystem's invariants, the audit toolkit in
-§5); this file keeps the detail: what was swept, what was verified clean, the
+The narratives of the hands-on audit passes. The lasting rules these passes
+produced live in CLAUDE.md (process, bug classes) and `docs/reference/` (each
+subsystem's invariants, the audit toolkit); this file keeps the detail: what was swept, what was verified clean, the
 measurements, and the harness mistakes made along the way. Scenario numbers are
 as of the pass. Read it when auditing an area, to see what was already covered.
 Pass 1 predates this file and left no entry.
