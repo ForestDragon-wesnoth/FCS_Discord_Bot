@@ -398,6 +398,7 @@ import itertools
 import json
 import re
 import sys
+import unicodedata
 import contextvars
 import contextlib
 from dataclasses import dataclass
@@ -5242,6 +5243,109 @@ def _ordinal(n: Any) -> str:
     return f"{k}{suf}"
 
 
+_ALIGN_WORDS = {"left": "l", "right": "r", "center": "c", "centre": "c",
+                "l": "l", "r": "r", "c": "c"}
+
+
+def _text_width(t: str) -> int:
+    """The columns `t` takes in a monospaced block: an emoji or a CJK
+    character two, a combining mark or a joiner none."""
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else
+               0 if unicodedata.combining(c) or unicodedata.category(c) in
+               ("Mn", "Me", "Cf") else 1 for c in t)
+
+
+def _columns(rows: Any, headers: Any = None, align: Any = None, *,
+             _limit: int = _DEFAULT_SIZE_LIMIT) -> str:
+    """columns(rows, headers=None, align=None): a table in a code block,
+    its columns lined up, for say(), a macro or a description. Rows are
+    lists (columns([['Bob', 12], ['Al', 3]], ['Name', 'HP'])) or dicts:
+    then `headers` lists the keys to show, or gives each its title
+    ({'hp': 'HP'}); without it every key is a column. `align` gives each
+    column 'l', 'r' or 'c' ('lrc', or a list of 'left' / 'right' /
+    'center'); by default numbers stand right and texts left. None is an
+    empty cell."""
+    rows = _list_arg(rows, "columns")
+    titles: Optional[List[Any]] = None
+    if rows and all(isinstance(r, dict) for r in rows):
+        if isinstance(headers, dict):
+            keys, titles = list(headers), list(headers.values())
+        elif headers is None:
+            keys = list(dict.fromkeys(k for r in rows for k in r))
+            titles = list(keys)
+        else:
+            keys = [k if isinstance(k, str) else _text_of(k, _limit, "columns")
+                    for k in _list_arg(headers, "columns")]
+            titles = list(keys)
+            unknown = [k for k in keys if not any(k in r for r in rows)]
+            if unknown:
+                raise FormulaError(
+                    f"columns(rows, headers): no row has a "
+                    f"`{unknown[0]}`; with rows that are dicts, headers "
+                    f"names their keys (or {{'<key>': '<title>'}}).")
+        table = [[r.get(k) for k in keys] for r in rows]
+    else:
+        table = []
+        for i, r in enumerate(rows, 1):
+            if not isinstance(r, (list, tuple)):
+                raise FormulaError(
+                    f"columns(rows): each row is a list of cells (or every "
+                    f"row is a dict); row {i} is "
+                    f"{'None' if r is None else type(r).__name__}.")
+            table.append(list(r))
+        if isinstance(headers, dict):
+            raise FormulaError("columns(rows, headers): headers is a dict "
+                               "only when the rows are dicts.")
+        if headers is not None:
+            titles = _list_arg(headers, "columns")
+    n = max([len(r) for r in table] + [len(titles or ())], default=0)
+    if not n:
+        return ""
+
+    def cell(v: Any) -> str:
+        t = "" if v is None else _text_of(v, _limit, "columns")
+        return " ".join(t.replace("```", "\'\'\'").split("\n"))
+    if align is None:
+        sides = ["r" if any(len(r) > c and r[c] is not None for r in table)
+                 and all(_is_num(r[c]) for r in table
+                         if len(r) > c and r[c] is not None) else "l"
+                 for c in range(n)]
+    else:
+        given = list(align) if isinstance(align, str) and align \
+            not in ("left", "right", "center", "centre") else (
+            [align] * n if isinstance(align, str)
+            else _list_arg(align, "columns"))
+        bad = [a for a in given if not isinstance(a, str)
+               or a not in _ALIGN_WORDS]
+        if bad or len(given) > n:
+            raise FormulaError(
+                "columns(align=...): one of l, r, c (left, right, center) "
+                "per column, as 'lrr' or a list"
+                + (f"; {len(given)} given for {n} column(s)."
+                   if not bad else f"; got {bad[0]!r}."))
+        sides = [_ALIGN_WORDS[a] for a in given]
+        sides += ["l"] * (n - len(sides))
+    cells = [[cell(v) for v in r] + [""] * (n - len(r))
+             for r in ([list(titles)] if titles is not None else []) + table]
+    wide = [max(_text_width(r[c]) for r in cells) for c in range(n)]
+    if (sum(wide) + 2 * n) * (len(cells) + 1) > _limit:
+        raise FormulaError(
+            f"columns(...): the table is longer than formula_size_limit "
+            f"({_limit}).")
+
+    def line(r: List[str]) -> str:
+        out = []
+        for t, w, side in zip(r, wide, sides):
+            gap = w - _text_width(t)
+            left = {"l": 0, "r": gap, "c": gap // 2}[side]
+            out.append(" " * left + t + " " * (gap - left))
+        return "  ".join(out).rstrip()
+    lines = [line(r) for r in cells]
+    if titles is not None:
+        lines.insert(1, "  ".join("-" * w for w in wide))
+    return "```\n" + "\n".join(lines) + "\n```"
+
+
 def _list_text(items: Any, word: Any = "and") -> str:
     """list_text(items, word='and'): a list as English text: 'a', 'a and
     b', 'a, b and c' ('or' as the second argument gives 'a, b or c'); an
@@ -5456,6 +5560,7 @@ _ALLOWED_FUNCS: Dict[str, Any] = {
     "plural": _plural,
     "ordinal": _ordinal,
     "list_text": _list_text,
+    "columns": _columns,
 }
 
 # Match-bound function names. These functions are bound at namespace build
@@ -8456,6 +8561,9 @@ class FormulaEngine:
         # `!eval --trace` records this engine's own entity[x] / match reads
         # (the engine-side checks other engines run aren't the formula's).
         self.trace_reads = False
+        # `!eval show` (#695): a working.Working noting the values the last
+        # statement computes.
+        self.working: Any = None
 
     def _note_affected(self, eid: str) -> None:
         if eid not in self._affected_set:
@@ -9093,6 +9201,7 @@ class FormulaEngine:
             "str": lambda *a: (_text_of(a[0], size_limit) if len(a) == 1
                                else str(*a)),
             "fmt": lambda *a, **k: _fmt(*a, _limit=size_limit, **k),
+            "columns": lambda *a, **k: _columns(*a, _limit=size_limit, **k),
         }
         # Per-name default: was_clamped is boolean-flavored (default False);
         # args defaults to an empty dict (so attribute access via
@@ -13945,9 +14054,13 @@ class FormulaEngine:
                     # No {0}-style field asks for them, so the values
                     # follow the text as print's do (user call: they were
                     # dropped without a word).
-                    out = " ".join(
-                        [out] * bool(out) + [_text_of(v, size_limit, "fmt")
-                                             for v in pos])
+                    said = [out] * bool(out) + [
+                        _text_of(v, size_limit, "fmt") for v in pos]
+                    out = "".join(
+                        # A table (columns()) stands on lines of its own.
+                        ("" if not i else "\n" if t[:3] == "```"
+                         or said[i - 1][-4:] == "\n```" else " ") + t
+                        for i, t in enumerate(said))
                     if len(out) > size_limit:
                         raise FormulaError(
                             f"fmt(...): the text is longer than "
@@ -19076,6 +19189,12 @@ class FormulaEngine:
                 "alone ends it, `return fail` fails it)."])
         return value
 
+    def _ready(self, tree: ast.AST, ns: Dict[str, Any]) -> ast.AST:
+        """A validated program's tree, ready to compile (`!eval show` notes
+        the values its last statement computes, #695)."""
+        tree = _guard_arith(tree)
+        return tree if self.working is None else self.working.wrap(tree, ns)
+
     def eval_program(self, src: str, ctx: EvalCtx,
                      *, action_mode: bool = False, **kw: Any) -> Any:
         """eval_program_impl with ACTION_PROGRAM set to whether the program
@@ -19178,7 +19297,8 @@ class FormulaEngine:
         try:
             try:
                 if full.body:
-                    exec(compile(_guard_arith(full), "<formula>", "exec"), ns)
+                    exec(compile(self._ready(full, ns), "<formula>", "exec"),
+                         ns)
             except _ReturnSignal as r:
                 # `return value` (#324) ends the program with that value.
                 returned, ret_value = True, r.value
@@ -19202,7 +19322,7 @@ class FormulaEngine:
                 action_mode=action_mode,
             )
             try:
-                return eval(compile(_guard_arith(expr_tree), "<formula>",
+                return eval(compile(self._ready(expr_tree, ns), "<formula>",
                                     "eval"), ns)
             except _ReturnSignal as r:
                 return self._returned(r.value, action_mode)

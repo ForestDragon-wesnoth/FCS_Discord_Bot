@@ -10822,7 +10822,8 @@ _ACTION_EDIT = rf"action\s+{_W}{_W}(?:{_ACTION_FIELD_WORDS})\s+"
 _ACTION_EDIT_S = rf"action\s+{_W}{_W}{_W}(?:{_ACTION_FIELD_WORDS})\s+"
 _FORMULA_HEADS: Dict[str, "re.Pattern[str]"] = {
     root: re.compile(r"\s*(?:" + head + ")", re.I) for root, head in {
-        "eval": rf"(?:{_DASHES}trace\s+|{_DASHES}as\s+{_W})*(?!{_DASHES}\w)",
+        "eval": rf"(?:{_DASHES}trace\s+|{_DASHES}as\s+{_W}|(?:{_DASHES})?show"
+                rf"\s+)*(?!{_DASHES}\w)",
         "damage": rf"step\s+(?:add|edit)\s+{_W}{_STOPT}",
         "healing": rf"step\s+(?:add|edit)\s+{_W}{_STOPT}",
         "passive": rf"add\s+{_W}{_W}{_W}{_POPT}|condition\s+{_W}{_W}",
@@ -45961,7 +45962,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 @registry.command(
     "eval",
     raw_args=True,
-    usage='!eval [--trace] [--as <eid>] "<formula>" | !eval [--trace] --as-passive <eid> <pid>',
+    usage='!eval [--trace] [--as <eid>] "<formula>" | !eval show [--as <eid>] "<formula>" | !eval [--trace] --as-passive <eid> <pid>',
     desc=("Evaluate a formula against the active match (for testing). "
           "`this` = current-turn entity. By default `self` is unbound; "
           "pass `--as <eid>` as the first two args to bind `self` (and "
@@ -45977,7 +45978,10 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
           "lists what the formula did, in order: each `entity[x].path` / "
           "`match.path` read with its value, and every var write and "
           "delete the eval caused (old → new), including those made "
-          "through functions and by the passives they set off (marked ↳)."),
+          "through functions and by the passives they set off (marked ↳). "
+          "`!eval show \"<formula>\"` works it out step by step: "
+          "`roll('1d20') + str + 2`, `14 + 3 + 2`, `19`; of a program, its "
+          "last line and its locals."),
 )
 async def eval_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if not args:
@@ -45995,6 +45999,15 @@ async def eval_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         args = args[1:]
         if not args:
             raise VTTError('Usage: `!eval --trace [--as <eid>] "<formula>"`.')
+    # `show`, as `--show` or after the `--as` prefix too.
+    show = False
+    at = {"--as": 2}.get(args[0], 0)
+    if args[at:] in (["show"], ["--show"]):
+        raise VTTError('Usage: `!eval show [--as <eid>] "<formula>"`.')
+    if len(args) > at + 1 and args[at] in ("show", "--show"):
+        show, args = True, args[:at] + args[at + 1:]
+        if trace is not None or args[0] == "--as-passive":
+            raise VTTError('Usage: `!eval show [--as <eid>] "<formula>"`.')
     # Optional `--as <eid>` prefix binds `self` for the evaluation, so a
     # GM can test a passive body (which references entity[self]) without
     # actually attaching it to an entity and advancing a turn.
@@ -46038,6 +46051,8 @@ async def eval_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     src = normalize_body_source(src)
     eval_ctx = EvalCtx(this=m.current_entity_id(), target=self_id)
     engine = FormulaEngine(m)
+    if show:
+        return await _eval_show(ctx, m, mgr, engine, src, eval_ctx)
     if trace is not None:
         engine.trace_reads = True
         token = VAR_TRACE.set(trace)
@@ -46057,7 +46072,46 @@ async def eval_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if val is None and engine.affected_entities:
         ids = ", ".join(f"`{eid}`" for eid in engine.affected_entities)
         return await ctx.send(f"Affected {len(engine.affected_entities)} entit{'y' if len(engine.affected_entities) == 1 else 'ies'}: {ids}")
+    if isinstance(val, str) and val[:4] == "```\n" and val[-4:] == "\n```":
+        return await ctx.send(val)              # a table (columns())
     return await ctx.send(f"= `{val!r}`")
+
+
+async def _eval_show(ctx: ReplyContext, m: Match, mgr: MatchManager,
+                     engine: Any, src: str, eval_ctx: Any) -> None:
+    """`!eval show`: the formula's last statement worked out step by step,
+    then the locals a program made and the units it changed."""
+    from working import Working, short
+    work = engine.working = Working(src)
+    names: Dict[str, Any] = {}
+    try:
+        val = _eval_all_or_nothing(m, mgr, engine, src, eval_ctx,
+                                   locals_out=names)
+    except FormulaError as ex:
+        done = work.steps()
+        return await refuse(ctx, f"❌ {ex}" + (
+            "\nWorked out so far:\n" + _working_text(done)
+            if len(done) > 1 else ""))
+    lines = work.steps()
+    if lines:
+        text = _working_text(lines)
+        if lines[-1] != short(val) and val is not None:
+            text += f"\n→ `{short(val)}`"
+    else:
+        text = "" if val is None else f"= `{val!r}`"
+    out = [text] if text else []
+    if names:
+        out.append("Locals: " + ", ".join(
+            f"`{k}` = `{short(v)}`" for k, v in names.items()))
+    if engine.affected_entities:
+        out.append("Affected: " + ", ".join(
+            f"`{e}`" for e in engine.affected_entities))
+    return await ctx.send("\n".join(out) or "= `None`")
+
+
+def _working_text(lines: List[str]) -> str:
+    return "\n".join(("→ " if i else "") + f"`{ln}`"
+                     for i, ln in enumerate(lines))
 
 
 def _call_function(m: Match, mgr: MatchManager, fname: str,
@@ -46075,7 +46129,7 @@ def _call_function(m: Match, mgr: MatchManager, fname: str,
 
 
 def _eval_all_or_nothing(m: Match, mgr: MatchManager, engine: Any,
-                         src: str, eval_ctx: Any) -> Any:
+                         src: str, eval_ctx: Any, **kw: Any) -> Any:
     """Run `!eval`'s formula all or nothing, as an action body runs (user
     call, L35): a formula refused part-way (a limit, a refused write)
     puts the match back as it was, the other matches too when it sent a
@@ -46089,7 +46143,7 @@ def _eval_all_or_nothing(m: Match, mgr: MatchManager, engine: Any,
         # serialization of the match, and its refusal changed nothing. It
         # reads the vars as its caller may (#70: private vars).
         with m.private_view(VAR_READER.get()):
-            return engine.eval_program(src, eval_ctx)
+            return engine.eval_program(src, eval_ctx, **kw)
     pre = m.to_dict(include_history=False)
     mark = m.history.mark()
     cross: Dict[str, Any] = {"snap": None}
@@ -46107,7 +46161,7 @@ def _eval_all_or_nothing(m: Match, mgr: MatchManager, engine: Any,
     prev_view = getattr(m, "_view_templates", None)
     m._view_templates = TEMPLATE_VIEWER.get()
     try:
-        return engine.eval_program(src, eval_ctx)
+        return engine.eval_program(src, eval_ctx, **kw)
     except FormulaError as ex:
         live = mgr.matches.get(m.id, m)
         _rollback_match(live, mgr, pre)
