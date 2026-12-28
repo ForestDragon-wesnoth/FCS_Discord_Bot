@@ -157,6 +157,13 @@ class _Ctx:
         team's channel), printed in the transcript with its channel."""
         self.out.append(f"📨 to `{channel_key}`:\n{text}")
 
+    async def post_alert(self, channel_key: str, text: str, earlier=None):
+        """#699: a crash line posted where nobody typed, or the line of an
+        earlier one edited."""
+        self.out.append(f"{'📨 to' if earlier is None else '📝 edited in'} "
+                        f"`{channel_key}`:\n{text}")
+        return True
+
     def in_channel(self, channel_key: str):
         """This identity answering in another channel (#708)."""
         return _OtherChannel(self, channel_key)
@@ -507,6 +514,7 @@ async def _run_cmds(cmds: List[str], workspaces) -> List[Tuple[str, List[str]]]:
     from storage import reload_workspaces
     ctx = _Ctx()
     ctx.restart_workspaces = lambda: reload_workspaces(workspaces)
+    workspaces.alert_poster = ctx.post_alert
     transcript: List[Tuple[str, List[str]]] = []
     previous: List[str] = []
     for line in cmds:
@@ -816,6 +824,12 @@ async def main_async(args: argparse.Namespace) -> int:
     )
     if _bindings_check():
         total_fail += 1
+    from tools.make_reference import stale_pages
+    stale = stale_pages()
+    if stale:
+        total_fail += 1
+        print(f"❌ Out of date: {', '.join(stale)} (#700). Run python "
+              f"tools/make_reference.py.")
     return 1 if total_fail else 0
 
 

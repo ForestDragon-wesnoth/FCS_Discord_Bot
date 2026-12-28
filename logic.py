@@ -15672,6 +15672,11 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
                 "a passive or hook that CRASHED) the bot keeps in its error log for `!owner "
                 "errors` / `!server errors` (0 = no log).",
     },
+    "crash_alert_repeat_minutes": {
+        "default": 60, "min": 0, "max": 10080,
+        "desc": "How long the line `!owner alerts` posted for a crash counts "
+                "the same crash again (an edit) before a new line is posted; "
+                "0 = every crash a line of its own"},
     "error_log_server_entries": {
         "default": 50, "min": 0, "max": 2000,
         "desc": "How many of the error log's entries one server may hold "
@@ -55071,12 +55076,20 @@ class CrashLog:
     owner (`!owner errors`) or the server's admins (`!server errors`, their
     server only) can read the traceback. Ref numbers run bot-wide and keep
     counting after old entries are cut (owner limit `error_log_entries`).
-    `save` (set by storage) writes the log after each new entry."""
+    `save` (set by storage) writes the log after each new entry.
+
+    `!owner alerts here` (#699) names a channel each crash is posted to as
+    it happens: `unposted` holds the ones since the last post (with the key
+    that says two are the same crash), `alert_lines` the lines posted, which
+    count a repeat for a while (vtt_commands.post_crash_alerts)."""
 
     def __init__(self):
         self.entries: List[Dict[str, Any]] = []
         self.next_ref = 1
         self.save: Any = None
+        self.alert_channel: Optional[str] = None
+        self.unposted: List[Tuple[str, Dict[str, Any]]] = []
+        self.alert_lines: Dict[str, Dict[str, Any]] = {}
 
     def to_dict(self) -> Dict[str, Any]:
         return {"next_ref": self.next_ref,
@@ -55117,10 +55130,15 @@ class CrashLog:
             return None
         c = CRASH_CONTEXT.get() or {}
         srv = c.get("server") or server
+        # The same crash: the same line of code failing the same way there.
+        at = traceback.extract_tb(exc.__traceback__)[-1:]
+        same = "|".join([str(srv), type(exc).__name__, *(
+            f"{os.path.basename(f.filename)}:{f.lineno}" for f in at)])
         old = self.find(repeat_of) if repeat_of is not None else None
         if old is not None and old.get("server") == srv:
             old["repeats"] = int(old.get("repeats") or 0) + 1
             old["last_at"] = _utc_now()
+            self._alert(same, old)
             self._save()
             return repeat_of
         trace = "".join(traceback.format_exception(
@@ -55145,6 +55163,7 @@ class CrashLog:
                 f"{type(exc).__name__}: {exc}")[:_CRASH_TEXT_MAX],
             "trace": trace,
         })
+        self._alert(same, self.entries[-1])
         # One server's stream of crashes can't push the others' out.
         per = owner_limit("error_log_server_entries")
         mine = [e for e in self.entries if e.get("server") == srv]
@@ -55154,6 +55173,10 @@ class CrashLog:
         del self.entries[:-limit]
         self._save()
         return ref
+
+    def _alert(self, same: str, entry: Dict[str, Any]) -> None:
+        if self.alert_channel:
+            self.unposted.append((same, entry))
 
     def _save(self) -> None:
         if self.save is not None:
@@ -55192,6 +55215,11 @@ class Workspaces:
         self.storage: Any = None
         # Every server's crashes (`!owner errors`, `!server errors`).
         self.crashes = CrashLog()
+        # Posts a crash line (#699), set by a surface that can post where
+        # nobody typed: `await alert_poster(channel_key, text, earlier)`
+        # posts it, or edits the message an earlier call returned, and
+        # returns the message (None when the channel takes no post).
+        self.alert_poster: Any = None
         # Callables a surface adds: guard(mgr) returns why that server
         # stays loaded, or None (Discord: a live auto-update board holds
         # its manager; the GUI holds the local one for its session).

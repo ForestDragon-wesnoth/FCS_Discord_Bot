@@ -72661,3 +72661,58 @@ Expected: without a GM channel the host's own reply holds the private
 line and the error; with one they go there, under the command that caused
 them. A `!dry` and an undo post nothing. The approved move answers in the
 channel it was asked in, and the hosts read the reply too.
+
+SCENARIO 1817 — crash alerts: !owner alerts here (#699)
+-------------------------------------------------------
+!owner alerts
+?? Crash alerts are off
+!as crash before
+?! 📨
+!as channel ops
+!owner alerts here
+?? Each new crash of any server is posted in this channel
+!owner alerts
+?? Crashes are posted in this channel.
+!as channel CLI
+!owner alerts
+?? Crashes are posted in `ops`.
+!match new k K 6 4
+!match use k
+!as crash the bridge broke
+?? (ref 2) >> 📨 to `ops`: >> **ref 2** >> by cli: `!as crash the bridge broke` → RuntimeError: the bridge broke (match `k`)
+!as crash again
+?? (ref 3) >> 📝 edited in `ops`: >> **ref 3** >> ×2, the newest shown
+!as server other
+!as crash elsewhere
+?? 📨 to `ops`: >> **ref 4** >> `other`
+?! ×
+!as server local
+!as wait 3700
+!as crash later
+?? 📨 to `ops`: >> **ref 5**
+?! ×
+!owner ceiling crash_alert_repeat_minutes 0
+!as crash each one
+?? 📨 to `ops`: >> **ref 6**
+!owner ceiling crash_alert_repeat_minutes reset
+!as restart
+!as crash after a restart
+?? 📨 to `ops`: >> **ref 7**
+!as player ana
+!owner alerts off
+?? Only the bot's owner
+!as host
+!owner alerts everywhere
+?? neither `here` nor `off`
+!owner alerts off
+?? Crash alerts are off.
+!as crash quiet
+?! 📨
+!owner errors 1
+?? **ref 8**
+Expected: after `!owner alerts here` every crash is posted in that channel
+as it happens, whichever server it is on: its ref, server, user, command,
+error and match. The same crash on the same server within the hour (the
+owner limit crash_alert_repeat_minutes) edits its line with a count; later,
+or under 0, it gets a line of its own. The setting outlives a restart and
+is the bot owner's alone. HARNESS-ALLOWS-ERRORS

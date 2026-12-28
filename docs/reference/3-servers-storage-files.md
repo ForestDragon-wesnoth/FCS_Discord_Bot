@@ -81,7 +81,8 @@ switch workspaces with `!as server <key>` (scenarios 698-700).
   (`bot.application_info()`: the application's owner, or its team's members);
   `ctx_is_bot_owner` (Discord sets `is_bot_owner`; CLI/GUI = always; default-
   deny elsewhere). Owner-only commands live under `!owner` (`!owner servers`
-  lists every workspace, `!owner errors` the crash log, §7.16); `!whoami`
+  lists every workspace, `!owner errors` the crash log and `!owner alerts`
+  where crashes are posted, §7.16); `!whoami`
   shows the badge. Owner is NOT admin of
   every server: server-wide commands still need that server's Administrator.
 - **System rules on load:** a system saved by an older build may name a
@@ -125,7 +126,8 @@ systems.json, workspace.json, system_history.json and audit.json, written
 by each commit that changes one, `<stem>.<unix ms>.json`; kept for the
 owner limits `server_backup_days` (7) and `server_backup_count` (200 per
 file), pruned after each copy and hourly), `corrupt/`;
-plus `data/bot_settings.json` (owner limits + rule ceilings), `data/errors.json`
+plus `data/bot_settings.json` (owner limits, rule ceilings, the crash alerts'
+channel), `data/errors.json`
 (the crash log, §7.16) and
 `data/.trash/` (wiped data, 24 h). Mechanics:
 - **Commit after every top-level command** (`vtt_commands.persist_workspace`,

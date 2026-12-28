@@ -81,6 +81,7 @@ LATE_CLICKS = 0.05            # of the clicks
 SLASHED = 0.15                # of the commands: typed into /vtt
 DOUBLE_CLICKS = 0.1           # of the clicks
 MORE_BOARDS = 0.05            # of the commands: a board where they are typed
+ALERTS_CHANNEL = 900
 TIMEOUTS = 0.02               # of the commands: some buttons run out
 CHUNK = 12                    # scenarios handed to a worker at a time
 
@@ -329,6 +330,10 @@ class FakeBot:
         return types.SimpleNamespace(
             team=None, owner=types.SimpleNamespace(id=HOST_ID))
 
+    def get_channel(self, cid: int):
+        return next((c for g in self.guilds
+                     for c in [g.channels.get(cid)] if c), None)
+
     def get_command(self, name: str):
         return self.typed.get(name)
 
@@ -471,6 +476,7 @@ class Table:
         self.heard: List[Any] = []          # the adapter's on_message
         # board_repost_after on the default system (#688), 0 = off.
         self.repost = self.rnd.choice([0, 0, 1, 4])
+        self.alerts = self.rnd.random() < 0.3       # !owner alerts (#699)
         self.guild = self._guild(LOCAL_WORKSPACE)
         self.channel_name = "CLI"
         # A name `!as player` uses reads as a mention of that member in the
@@ -614,9 +620,21 @@ class Table:
                 else self.workspaces.crashes.entries
             for entry in log:
                 self.at = str(entry.get("command") or "")
-                self.report(f"error log: {str(entry.get('error'))[:200]}")
+                if not self.at.startswith("!as crash"):
+                    self.report(f"error log: {str(entry.get('error'))[:200]}")
+            self._check_alerts()
         finally:
             shutil.rmtree(self.root, ignore_errors=True)
+
+    def _check_alerts(self) -> None:
+        """The newest crash stands in the channel `!owner alerts` named."""
+        crashes = self.workspaces.crashes
+        if not (self.alerts and crashes.entries and crashes.alert_channel):
+            return
+        ref, cid = crashes.entries[-1]["ref"], ALERTS_CHANNEL
+        shown = [m.content for m in self.bot.get_channel(cid).messages]
+        if not any(f"**ref {ref}**" in text for text in shown):
+            self.report(f"crash {ref} isn't in the alerts channel")
 
     async def _ready(self) -> None:
         self.at = "(startup)"
@@ -626,6 +644,9 @@ class Table:
         if self.images:
             await self.say(self.channel, self.host,
                            "!system set default map_render_mode image")
+        if self.alerts and not self.workspaces.crashes.alert_channel:
+            await self.say(self.guild.channel(ALERTS_CHANNEL), self.host,
+                           "!owner alerts here")
         if self.repost:
             await self.say(self.channel, self.host, "!system set default "
                            f"board_repost_after {self.repost}")
@@ -738,7 +759,7 @@ class Table:
                         msg.view = None
             self.boarded.clear()
             await self._ready()
-        elif what in ("idle", "wait"):
+        elif what in ("idle", "wait", "crash"):
             ctx = run_scenarios._Ctx()
             ctx.guild_key = str(self.guild.id)
             await vtt_commands.registry.run("as", words, ctx, self.mgr)

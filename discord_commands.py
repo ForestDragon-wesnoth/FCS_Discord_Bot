@@ -2631,6 +2631,22 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
         mgr.guild_name = str(getattr(guild, "name", "") or guild.id)
         return mgr
 
+    async def _post_alert(channel_key: str, text: str, earlier=None):
+        """Workspaces.alert_poster: a crash line (#699) in a channel of any
+        server, or the message an earlier one was posted as, edited."""
+        if earlier is not None:
+            try:
+                await earlier.edit(content=text)
+                return earlier
+            except discord.HTTPException:
+                pass            # deleted meanwhile: a new line
+        channel = bot.get_channel(int(channel_key.rpartition(":")[2]))
+        if channel is None:
+            raise LookupError("the bot sees no such channel")
+        return await channel.send(text)
+
+    workspaces.alert_poster = _post_alert
+
     async def _load_owners():
         # The bot owner: the Discord application's owner, or every member of
         # the team that owns it.

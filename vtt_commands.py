@@ -1411,18 +1411,22 @@ class CommandRegistry:
         # what recovers it.
         if getattr(mgr, "recovery", None) and not _runs_while_locked(name,
                                                                       args):
-            return await ctx.send(_locked_text(mgr))
+            await ctx.send(_locked_text(mgr))
+            return await post_crash_alerts(mgr)
         if _HOLDS_COMMAND_LOCK.get():
             return await self._run_top(name, args, ctx, mgr)
-        async with _command_lock(mgr):
-            token = _HOLDS_COMMAND_LOCK.set(True)
-            try:
-                return await self._run_top(name, args, ctx, mgr)
-            finally:
+        try:
+            async with _command_lock(mgr):
+                token = _HOLDS_COMMAND_LOCK.set(True)
                 try:
-                    await persist_workspace(mgr, ctx)
+                    return await self._run_top(name, args, ctx, mgr)
                 finally:
-                    _HOLDS_COMMAND_LOCK.reset(token)
+                    try:
+                        await persist_workspace(mgr, ctx)
+                    finally:
+                        _HOLDS_COMMAND_LOCK.reset(token)
+        finally:
+            await post_crash_alerts(mgr)
 
     async def _run_top(self, name: str, args: List[str], ctx: ReplyContext,
                        mgr: MatchManager):
@@ -9727,7 +9731,8 @@ async def as_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Now typing in channel `{args[1]}`.")
     if role == "wait":
         # A test hook (#135): every pending approval request of this server
-        # was queued <seconds> earlier, as if that much time had passed.
+        # was queued <seconds> earlier, as if that much time had passed; the
+        # crash alerts' lines age too (#699).
         _check_tail(args, 2, (), "!as wait <seconds>")
         if len(args) < 2:
             raise VTTError("Usage: `!as wait <seconds>`.")
@@ -9739,6 +9744,9 @@ async def as_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             raise VTTError("The seconds are a number 0 or above.")
         n = 0
         w = 0
+        log = getattr(getattr(mgr, "workspaces", None), "crashes", None)
+        for line in (log.alert_lines.values() if log is not None else ()):
+            line["at"] -= secs
         for m in mgr.matches.values():
             for req in m.pending_requests.values():
                 if isinstance(req.get("queued_at"), (int, float)):
@@ -10039,6 +10047,8 @@ async def owner_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await _owner_ceiling(ctx, args[1:], mgr)
     if sub == "errors":
         return await _errors_cmd(ctx, args, mgr, "owner")
+    if sub == "alerts":
+        return await _owner_alerts(ctx, args[1:], mgr)
     return await _help_fallback(ctx, ["owner"], args[0])
 
 
@@ -10069,6 +10079,94 @@ def _crash_line(e: Dict[str, Any], owner: bool) -> str:
              if e.get("repeats") else "")
     return (f"- **ref {e['ref']}** {e.get('at', '?')}{where}{who}: `{cmd}` "
             f"→ {err}{again}")
+
+
+async def _owner_alerts(ctx, args: List[str], mgr: MatchManager):
+    """`!owner alerts [here|off]` (#699): the channel each crash is posted
+    to as it happens."""
+    _check_tail(args, 1, (), "!owner alerts [here|off]")
+    log = _crash_log(mgr)
+    ws = mgr.workspaces
+    was = log.alert_channel
+    if not args:
+        if was is None:
+            return await ctx.send("Crash alerts are off: crashes wait in "
+                                  "`!owner errors`. `!owner alerts here` "
+                                  "posts each one in this channel.")
+        return await ctx.send(
+            f"Crashes are posted in "
+            + ("this channel." if was == ctx.channel_key else f"`{was}`.")
+            + " `!owner alerts off` stops it.")
+    word = args[0].lower()
+    if word not in ("here", "off"):
+        raise VTTError(f"`{args[0]}` is neither `here` nor `off`.")
+    if word == "here" and getattr(ws, "alert_poster", None) is None:
+        raise VTTError("Crash alerts need a surface that posts to a channel "
+                       "nobody typed in (Discord). Here a crash shows as it "
+                       "happens; `!owner errors` lists them.")
+    log.alert_channel = ctx.channel_key if word == "here" else None
+    log.unposted.clear()
+    log.alert_lines.clear()
+    st = storage_of(mgr)
+    if st is not None:
+        if log.alert_channel is None:
+            st.settings.pop("crash_alerts", None)
+        else:
+            st.settings["crash_alerts"] = log.alert_channel
+        st.save_settings()
+    if word == "off":
+        return await ctx.send("Crash alerts are off." if was is not None
+                              else "Crash alerts were off already.")
+    return await ctx.send(
+        "Each new crash of any server is posted in this channel from now on"
+        + (f" (until now: `{was}`)" if was not in (None, ctx.channel_key)
+           else "")
+        + ". The same crash again within `crash_alert_repeat_minutes` ("
+          f"{owner_limit('crash_alert_repeat_minutes')}) counts up on its "
+          f"line."
+        + (" ⚠️ `error_log_entries` is 0, so no crash is recorded or posted."
+           if owner_limit("error_log_entries") <= 0 else ""))
+
+
+async def post_crash_alerts(mgr: MatchManager) -> None:
+    """Post the crashes recorded since the last call to the channel
+    `!owner alerts here` named: one line a crash, and the same crash (the
+    same line of code failing the same way on the same server) again within
+    the owner limit crash_alert_repeat_minutes counts up on its line. Runs
+    after a command, once its lock is released."""
+    ws = getattr(mgr, "workspaces", None)
+    log = getattr(ws, "crashes", None)
+    poster = getattr(ws, "alert_poster", None)
+    if log is None or not log.unposted:
+        return
+    new, log.unposted = log.unposted, []
+    if poster is None or not log.alert_channel:
+        return
+    now = time.time()
+    keep = owner_limit("crash_alert_repeat_minutes") * 60
+    lines = log.alert_lines = {k: ln for k, ln in log.alert_lines.items()
+                               if now - ln["at"] < keep}
+    due: Dict[str, Dict[str, Any]] = {}
+    for same, entry in new:
+        line = lines.setdefault(same, {"at": now, "count": 0, "message": None,
+                                       "lock": asyncio.Lock()})
+        line["count"] += 1
+        line["entry"] = entry
+        due[same] = line
+    for line in due.values():
+        e = line["entry"]
+        text = ("💥 " + _crash_line({**e, "repeats": 0}, True)[2:]
+                + (f" (match `{e['match']}`)" if e.get("match") else "")
+                + (f" — ×{line['count']}, the newest shown"
+                   if line["count"] > 1 else ""))
+        # One at a time: a repeat waits for its line's message.
+        async with line["lock"]:
+            try:
+                line["message"] = await poster(log.alert_channel, text,
+                                               line["message"])
+            except Exception as ex:  # noqa: BLE001 - an alert can't crash
+                print(f"⚠️ A crash alert couldn't be posted in "
+                      f"{log.alert_channel} ({ex}).")
 
 
 async def _errors_cmd(ctx, args: List[str], mgr: MatchManager, scope: str):
@@ -10302,6 +10400,15 @@ registry.annotate_sub("owner", "errors",
                            "passive or hook that CRASHED is logged too. The "
                            "log keeps error_log_entries crashes (`!owner "
                            "ceiling`).")
+registry.annotate_sub("owner", "alerts", usage="!owner alerts [here|off]",
+                      desc="Post each new crash of any server in this channel "
+                           "as it happens (`here`), one line with its ref, "
+                           "server, match and command; the same crash again "
+                           "within the owner limit "
+                           "`crash_alert_repeat_minutes` (60) counts up on "
+                           "its line. `off` stops it; alone, says where they "
+                           "go. Failed disk saves count as crashes, as in "
+                           "`!owner errors`.")
 registry.annotate_sub("owner", "servers", usage="!owner servers",
                       desc="List every server workspace with its match and "
                            "system counts.")
@@ -51423,6 +51530,37 @@ def _help_custom_rule(ctx: ReplyContext, mgr: MatchManager, s: Any,
     return "\n".join(lines + ([clash] if clash else []))
 
 
+def rule_allowed(name: str) -> str:
+    """The values a gamerule takes, for `!help rule` and the reference
+    pages (tools/make_reference.py)."""
+    schema = RULES_REGISTRY[name].get("schema") or {}
+    t = schema.get("type")
+    allowed = t or "?"
+    if t == "enum":
+        allowed += ": " + ", ".join(sorted(schema.get("choices", [])))
+    elif t == "int" and ("min" in schema or "max" in schema):
+        lo, hi = schema.get("min"), rule_max(name)
+        allowed += f", {lo}" + (f"-{hi}" if hi is not None else " or more")
+        if schema.get("unlimited"):
+            allowed += " (-1 = unlimited)"
+    if schema.get("formula"):
+        allowed += f", a formula {schema['formula']}"
+    if schema.get("ceiling"):
+        allowed += " (capped by the bot owner's ceiling)"
+    return allowed
+
+
+def rule_notes(name: str) -> List[str]:
+    """What setting a rule does beyond the value itself."""
+    notes = []
+    if name in VAR_NAME_RULES:
+        notes.append("Names a unit var: changing it renames that var on "
+                     "every unit of the system's matches.")
+    if name in MERGE_RULES:
+        notes.append("A child system merges its entries over its parent's.")
+    return notes
+
+
 def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str,
                system: Any = None) -> str:
     """`!help rule <rule>`: one gamerule in full, with its value on this
@@ -51440,26 +51578,12 @@ def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str,
         raise NotFound(f"No gamerule `{name}`"
                        + (f" — did you mean {', '.join(f'`{n}`' for n in near)}?"
                           if near else "; `!help find <word>` searches them."))
-    schema = spec.get("schema") or {}
-    t = schema.get("type")
-    allowed = t or "?"
-    if t == "enum":
-        allowed += ": " + ", ".join(sorted(schema.get("choices", [])))
-    elif t == "int" and ("min" in schema or "max" in schema):
-        lo, hi = schema.get("min"), rule_max(name)
-        allowed += f", {lo}" + (f"-{hi}" if hi is not None else " or more")
-        if schema.get("unlimited"):
-            allowed += " (-1 = unlimited)"
-    if schema.get("formula"):
-        allowed += f", a formula {schema['formula']}"
-    if schema.get("ceiling"):
-        allowed += " (capped by the bot owner's ceiling)"
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
     sysobj = mgr.systems.get(m.system_name if m is not None
                              else mgr.effective_system_name(ctx.channel_key))
     lines = [f"**`{name}`** — {spec.get('desc', '')}",
-             f"Allowed: {allowed}",
+             f"Allowed: {rule_allowed(name)}",
              f"Default: `{_clip(repr(DEFAULT_SYSTEM_SETTINGS.get(name)), 80)}`"]
     if m is not None:
         lines.append(f"On match `{m.id}`: "
@@ -51478,12 +51602,7 @@ def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str,
         lines.append(f"Does something only with {mgr.rule_need_text(name)}."
                      if unmet is None else f"⚠️ It does nothing here: it "
                                            f"needs {unmet}.")
-    if name in VAR_NAME_RULES:
-        lines.append("Names a unit var: changing it renames that var on "
-                     "every unit of the system's matches.")
-    if name in MERGE_RULES:
-        lines.append("A child system merges its entries over its parent's.")
-    return "\n".join(lines)
+    return "\n".join(lines + rule_notes(name))
 
 
 def _help_find(ctx: ReplyContext, mgr: MatchManager, words: List[str]) -> str:
@@ -51579,6 +51698,16 @@ def _func_doc_body(ref: Dict[str, Any]) -> str:
     return doc or "(no description)"
 
 
+def function_notes(ref: Dict[str, Any]) -> str:
+    """What a formula function may do and where it works."""
+    notes = [_FUNC_KINDS[ref["kind"]]]
+    if ref["kind"] == "pure" or ref["in_args"]:
+        notes.append("usable in `$()`")
+    if ref["loopable"]:
+        notes.append("loopable (`for x in ...`)")
+    return "; ".join(notes)
+
+
 def _help_function(m: Optional[Match], name: str) -> str:
     """`!help function <name>`: a built-in formula function's signature,
     description and what it may do, or the match's own `!func`."""
@@ -51595,12 +51724,7 @@ def _help_function(m: Optional[Match], name: str) -> str:
                 " Did you mean " + ", ".join(f"`{n}`" for n in near) + "?"
                 if near else " `!help functions` lists them.")
         return Refusal(f"❌ No formula function `{name}`.{hint}")
-    notes = [_FUNC_KINDS[ref["kind"]]]
-    if ref["kind"] == "pure" or ref["in_args"]:
-        notes.append("usable in `$()`")
-    if ref["loopable"]:
-        notes.append("loopable (`for x in ...`)")
-    return (f"**`{ref['signature']}`** — {'; '.join(notes)}.\n"
+    return (f"**`{ref['signature']}`** — {function_notes(ref)}.\n"
             f"{_func_doc_body(ref)}")
 
 

@@ -1,0 +1,3 @@
+# Python 3.10 or newer. cli.py and the test suite need nothing from here.
+discord.py>=2.4,<3    # bot.py (the Discord bot)
+Pillow>=10.1          # map images on Discord, gui.py

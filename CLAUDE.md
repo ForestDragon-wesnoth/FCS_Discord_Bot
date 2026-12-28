@@ -341,6 +341,16 @@ new command by itself through its usage string; a new part of the board goes
 into its `BOARD`, a name the engine reserves into `FREE_KEYS` (the keys it
 tries in a `[key=value ...]` slot).
 
+**The help pages** (`docs/help/`: commands, gamerules, functions; #700) are
+written from the `!help` texts. After a change to a usage, a description, a
+rule's `desc` or a formula function's docstring, run
+
+```bash
+python tools/make_reference.py
+```
+
+and commit the pages; `run_scenarios.py` fails while one is out of date.
+
 ### Don't trust your own scenario expected-text
 
 You'll write Expected prose from your mental model and sometimes be wrong (the
@@ -691,6 +701,11 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
+- **`README.md`**, **`requirements.txt`**: what a newcomer and a host read.
+  A change to how the bot is started, invited, configured or stored goes
+  there too.
+- **`docs/help/`**: the reference pages `tools/make_reference.py` writes
+  (§2); never edited by hand.
 - **`docs/reference/`**: how each subsystem works, one file per section (§7).
 - **`docs/audit_history.md`**: the narratives of audit passes 2-76 — what was
   swept, verified clean, measured. Read the relevant passes before auditing

@@ -781,6 +781,7 @@ class Storage:
         log = workspaces.crashes
         if not self.persist:
             return
+        log.alert_channel = self.settings.get("crash_alerts")
         path = os.path.join(self.root, ERRORS_FILE)
         if os.path.exists(path):
             try:
@@ -813,6 +814,8 @@ class Storage:
                   f"default limits.")
             return
         self.settings["limits"] = dict(data.get("limits") or {})
+        if isinstance(data.get("crash_alerts"), str):
+            self.settings["crash_alerts"] = data["crash_alerts"]
         self.settings["ceilings"] = {
             str(k): int(v) for k, v in (data.get("ceilings") or {}).items()
             if isinstance(v, (int, float))}
