@@ -40,7 +40,7 @@ import dataclasses
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from logic import (refuse, Refusal, Lines, soft_breaks, COMMAND_USER, APPROVED_BY, VTTError, UnitFlags, jcopy, _own_value,
+from logic import (DataProxy, name_key, refuse, Refusal, Lines, soft_breaks, COMMAND_USER, APPROVED_BY, VTTError, UnitFlags, jcopy, _own_value,
                    tag_filter_matches, ACTION_IMMUNE_FIELDS,
                    ACTION_FORBID_FIELDS, FORMULA_TEXT_HIDDEN,
                    JOURNAL_AS_STATE, same_value)
@@ -81,7 +81,7 @@ def _attr_view(v: Any) -> Any:
     return v
 
 
-class IncomingProxy:
+class IncomingProxy(DataProxy):
     """`incoming` / `incoming_of(eid)`: one unit's copy of the incoming
     action's locals in exchange `seq`, read through the match each time (a
     reaction half that fails rolls the match back, exchange included). A
@@ -128,9 +128,13 @@ class IncomingProxy:
             raise AttributeError(
                 "`incoming` is read-only here: an after half and a "
                 "condition read it, the body has already used it.")
-        if name in READ_ONLY_KEYS:
+        *way, last = name.split(".")
+        if (way or [last])[0] in READ_ONLY_KEYS:
             raise AttributeError(f"`incoming.{name}` is the engine's to "
-                                 f"set: read it, don't write it.")
+                                 f"set: read it, don't write it."
+                                 + (" A before half cancels the action with "
+                                    "`incoming.cancel = true`."
+                                    if last == "cancelled" else ""))
         if name.startswith("_"):
             raise AttributeError(f"`incoming.{name}`: a key can't start "
                                  f"with `_`.")
@@ -138,12 +142,31 @@ class IncomingProxy:
         if isinstance(value, Coord):
             value = value.store_value()
         try:
-            self._copy()[name] = _own_value(value)
+            owned = _own_value(value)
         except VTTError as ex:
             raise AttributeError(f"`incoming.{name}`: {ex}")
+        # `incoming.damage_taken.hp = 0` writes inside the dict (it went to
+        # a copy and was lost).
+        cur = self._copy()
+        for seg in way:
+            nxt = cur.get(seg)
+            if nxt is None:
+                nxt = cur[seg] = {}
+            if not isinstance(nxt, dict):
+                raise AttributeError(f"`incoming.{name}`: `{seg}` isn't a "
+                                     f"dict.")
+            cur = nxt
+        cur[last] = owned
 
-    def __repr__(self) -> str:
-        return f"incoming({self._uid or self._key or 'action'})"
+    def whole(self) -> Dict[str, Any]:
+        return jcopy(self._copy())
+
+    def proxy_get(self, key: Any, default: Any = None) -> Any:
+        """get(incoming, key, default); the engine's own two keys too."""
+        if key in ("cancelled", "cancelled_by"):
+            v = getattr(self, key)
+            return default if v is None else v
+        return _attr_view(super().proxy_get(key, default))
 
 
 def _ex(m: Any, seq: Any) -> Optional[Dict[str, Any]]:
@@ -301,7 +324,8 @@ def _candidates(m: Any) -> List[str]:
                 out.append(e.id)
     alive = [eid for eid in out if m.entities[eid].is_alive]
     order = {eid: i for i, eid in enumerate(m.turn_order)}
-    return sorted(alive, key=lambda eid: (order.get(eid, len(order)), eid))
+    return sorted(alive, key=lambda eid: (order.get(eid, len(order)),
+                                          name_key(eid)))
 
 
 def unit_reactions(m: Any, e: Any) -> List[Tuple[Any, Optional[str]]]:
@@ -415,6 +439,7 @@ def _eval_ctx(m: Any, ex: Dict[str, Any], uid: str, writable: bool,
         "affected": list(ex.get("affected") or []),
         "incoming": IncomingProxy(m, ex["seq"], writable=writable, uid=uid),
         "action_name": ex["name"],
+        "action_path": ex.get("path"),
         "action_tags": list(ex.get("tags") or []),
         "args": dict(ex.get("args") or {}),
     }
@@ -423,17 +448,23 @@ def _eval_ctx(m: Any, ex: Dict[str, Any], uid: str, writable: bool,
     return EvalCtx(this=m.current_entity_id(), target=uid, extras=extras)
 
 
-def _condition_bindings(m: Any, uid: str, act: Any,
+def _condition_bindings(m: Any, ex: Dict[str, Any], uid: str, act: Any,
                         via: Optional[str]) -> Dict[str, Any]:
-    """`source` for a reaction's condition and auto_when: its container,
-    read-only (an expression can't assign), as its halves bind it (Y7: a
-    condition reading `source.<path>` failed on the attribute rule)."""
-    from action import make_source, ActionDataProxy
+    """What a reaction's condition and auto_when read by attribute, as its
+    halves do (Y7: a condition reading `source.<path>` failed on the
+    attribute rule): `source` (its container; an expression can't assign)
+    and the incoming action's `args` and `target` (a cell's `.x`)."""
+    from action import (ArgsProxy, make_source, ActionDataProxy,
+                        zone_of_action, zone_targets)
     eff, _extra, ract = mount_routing(m, uid, act, via)
     e = m.entities.get(eff)
     if e is None:
         return {}
-    return {"source": make_source(e, ract.container_path),
+    return {"args": ArgsProxy(dict(ex.get("args") or {})),
+            "target": zone_targets(ex["target_type"], target_from_json(
+                ex["target_type"], jcopy(ex.get("target"))), m),
+            "source": make_source(e, ract.container_path),
+            "source_zone": zone_of_action(act),
             "this_action": ActionDataProxy(m, act)}
 
 
@@ -461,8 +492,7 @@ def reaction_target_check(m: Any, ex: Dict[str, Any], uid: str, act: Any,
             _CONDITIONED_TARGETS:
         return target, []
     eff, mextra, _ract = mount_routing(m, uid, act, via)
-    base = _condition_bindings(m, uid, act, via)
-    base["args"] = ArgsProxy(dict(ex.get("args") or {}))
+    base = _condition_bindings(m, ex, uid, act, via)
     base["reaction_args"] = ArgsProxy(dict(args or {}))
 
     def ok(tid: Any) -> Tuple[bool, str]:
@@ -584,7 +614,7 @@ def _reaction_open(m: Any, ex: Dict[str, Any], uid: str, act: Any,
         try:
             ok = FormulaEngine(m).eval_expression(
                 spec.condition, _eval_ctx(m, ex, uid, False),
-                attr_bindings=_condition_bindings(m, uid, act, via))
+                attr_bindings=_condition_bindings(m, ex, uid, act, via))
         except Exception as err:      # noqa: BLE001 - a note, not raised
             notes.append(m.unit_tag(uid) + f"⚠️ `{uid}`'s reaction "
                          f"`{act.name}` isn't offered: its condition "
@@ -640,7 +670,7 @@ def available(m: Any, ex: Dict[str, Any], uid: str, phase: str,
     e = m.entities.get(uid)
     if e is None or not e.is_alive:
         return []
-    picked = {p["path"] for p in ex.get("picks") or []
+    picked = {(p["path"], p.get("via")) for p in ex.get("picks") or []
               if p["unit"] == uid and p.get("phase") == phase}
     notes = notes if notes is not None else []
     stored = ((ex.get("units") or {}).get(uid) or {}).get("options")
@@ -651,11 +681,11 @@ def available(m: Any, ex: Dict[str, Any], uid: str, phase: str,
         out = []
         for path, via in stored:
             a = _find_action(m, uid, path, via)
-            if a is not None and a.full_path not in picked:
+            if a is not None and (a.full_path, via) not in picked:
                 out.append((a, via))
         return out
     return [(a, via) for a, via in unit_reactions(m, e)
-            if a.full_path not in picked
+            if (a.full_path, via) not in picked
             and _reaction_open(m, ex, uid, a, phase, notes, via)]
 
 
@@ -734,7 +764,7 @@ def _auto_picks(m: Any, ex: Dict[str, Any], uid: str, phase: str,
             try:
                 ok = FormulaEngine(m).eval_expression(
                     spec.auto_when, _eval_ctx(m, ex, uid, False),
-                    attr_bindings=_condition_bindings(m, uid, act, via))
+                    attr_bindings=_condition_bindings(m, ex, uid, act, via))
             except Exception as err:      # noqa: BLE001
                 notes.append(m.unit_tag(uid) + f"⚠️ `{uid}`'s reaction "
                              f"`{act.name}`: its auto_when failed "
@@ -785,9 +815,19 @@ def open_window(m: Any, ex: Dict[str, Any], phase: str,
     return lines
 
 
+def _pick_word(act: Any, via: Optional[str],
+               opts: List[Tuple[Any, Optional[str]]]) -> str:
+    """What `!react` names one of a unit's options by: its name, or its path
+    when another option has the same name."""
+    if sum(a.name == act.name for a, _v in opts) < 2:
+        return act.name
+    from action import action_menu_path
+    return action_menu_path(act, via, opts)
+
+
 def _option_line(m: Any, ex: Dict[str, Any], uid: str,
                  opts: List[Tuple[Any, Optional[str]]]) -> str:
-    def cmd(act: Any) -> str:
+    def cmd(act: Any, via: Optional[str]) -> str:
         tail = {"none": "", "entity": " <unit>", "entity_list":
                 " <unit ...>", "location": " <x> <y>", "location_list":
                 " <x> <y> ...", "corpse": " <corpse>", "corpse_list":
@@ -795,8 +835,8 @@ def _option_line(m: Any, ex: Dict[str, Any], uid: str,
                 " <zone ...>"}.get(act.target_type, "")
         if act.direction_target:
             tail = " <x> <y>|<direction> [n]"
-        return f"`!react {uid} {act.name}{tail}`"
-    names = ", ".join(cmd(a) for a, _v in opts)
+        return f"`!react {uid} {_pick_word(act, via, opts)}{tail}`"
+    names = ", ".join(cmd(a, v) for a, v in opts)
     return (m.unit_tag(uid) + f"- {_name(m, uid)} can react: {names} — or "
             f"`!react {uid} pass`.")
 
@@ -1050,7 +1090,8 @@ def _check_cancel(m: Any, ex: Dict[str, Any], pick: Dict[str, Any]) -> None:
 
 
 def _target_valid(m: Any, act: Any, actor: str, tid: str,
-                  extra: Optional[Dict[str, Any]]) -> Optional[str]:
+                  extra: Optional[Dict[str, Any]],
+                  args: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Why target `tid` is no longer valid for the action, or None."""
     from action import _target_tag_lines, target_condition_ok
     e = m.entities.get(tid)
@@ -1067,7 +1108,7 @@ def _target_valid(m: Any, act: Any, actor: str, tid: str,
     lines = _target_tag_lines(act, actor, tid, m, False)
     if lines:
         return lines[0]
-    ok, err = target_condition_ok(act, actor, tid, m)
+    ok, err = target_condition_ok(act, actor, tid, m, args=args, extra=extra)
     if not ok:
         return (f"{_name(m, tid)} no longer meets `{act.name}`'s target "
                 f"condition" + (f" ({err})" if err and not
@@ -1076,7 +1117,8 @@ def _target_valid(m: Any, act: Any, actor: str, tid: str,
 
 
 def _affects(m: Any, act: Any, actor: str, target: Any,
-             args: Dict[str, Any]) -> List[str]:
+             args: Dict[str, Any],
+             extra: Optional[Dict[str, Any]] = None) -> List[str]:
     """The units the action directly affects: its `affects` expression,
     else its unit targets. VTTError when the expression fails."""
     from formula import FormulaEngine, EvalCtx
@@ -1084,26 +1126,22 @@ def _affects(m: Any, act: Any, actor: str, target: Any,
         out = unit_targets(act.target_type, target_to_json(
             act.target_type, target))
         return [u for u in out if u in m.entities]
-    from action import Coord, ArgsProxy
-    # A location target reads as its cell, [x, y] (or [x, y, map]), which
-    # the area functions take whole.
-    if isinstance(target, Coord):
-        target = target.store_value()
-    elif isinstance(target, list):
-        target = [t.store_value() if isinstance(t, Coord) else t
-                  for t in target]
+    from action import expression_bindings, expression_extras
     try:
         val = FormulaEngine(m).eval_expression(
             act.affects, EvalCtx(this=m.current_entity_id(), target=actor,
-                                 extras={"actor": actor, "target": target,
-                                         "args": dict(args),
-                                         "action_name": act.name,
-                                         "action_tags": list(act.tags)}),
-            # `args.at` reads as in the action's programs (#5).
-            attr_bindings={"args": ArgsProxy(dict(args))})
+                                 extras={**expression_extras(
+                                             act, actor, extra, target),
+                                         "args": dict(args)}),
+            # `args.at` and `source.radius` read as in the action's
+            # programs (#5).
+            attr_bindings=expression_bindings(act, actor, m, args, target))
     except Exception as err:      # noqa: BLE001
-        raise VTTError(f"`{act.name}`'s `affects` "
-                       f"{_formula_error(err)}.")
+        why = "" if FORMULA_TEXT_HIDDEN.get() else \
+            ": " + str(err).rstrip(".")
+        raise VTTError(f"`{act.name}`'s `affects` formula failed"
+                       + (why if why.endswith((".", "?", "!", ")"))
+                          else why + "."))
     if val is None:
         return []
     if isinstance(val, str):
@@ -1130,7 +1168,7 @@ def _reread(m: Any, ex: Dict[str, Any], act: Any,
     for t in targets:
         if t in dropped:
             continue
-        why = _target_valid(m, act, actor, t, extra)
+        why = _target_valid(m, act, actor, t, extra, ex.get("args"))
         if why is not None:
             out.append(m.unit_tag(t) + f"⚠️ {_name(m, t)} drops out of "
                        f"`{ex['name']}`: {why.rstrip('.')}.")
@@ -1160,7 +1198,7 @@ def _reread(m: Any, ex: Dict[str, Any], act: Any,
     if act.affects:
         try:
             now = _affects(m, act, actor, target_from_json(
-                ttype, jcopy(ex.get("target"))), ex.get("args") or {})
+                ttype, jcopy(ex.get("target"))), ex.get("args") or {}, extra)
         except VTTError as err:
             out.append(f"⚠️ {err} The units it affected stay as they were.")
             now = list(ex.get("affected") or [])
@@ -1353,6 +1391,7 @@ async def _half(env: _Env, seq: int, n: int, half: str, pays: bool) -> str:
         "affected": list(ex.get("affected") or []),
         "incoming": IncomingProxy(m, seq, writable=writable, uid=uid),
         "action_name": ex["name"],
+        "action_path": ex.get("path"),
         "action_tags": list(ex.get("tags") or []),
     }
     if mextra:
@@ -2000,19 +2039,33 @@ async def _prepare(ctx: Any, mgr: Any, m: Any, action: Any, eff: str,
                    extra_ctx: Optional[Dict[str, Any]]):
     """The action's checks and `prepare`: (ok, why, locals, target,
     answers used)."""
-    from action import run_action, ActionEngineFault
+    from action import run_action, ActionEngineFault, ActionFail
     from damage import PREPARE_FORECAST
     pout: Dict[str, Any] = {}
     tout: Dict[str, Any] = {}
     frame: Dict[str, Any] = {}
     ustate: Dict[str, Any] = {}
     ftoken = PREPARE_FORECAST.set(frame)
+
+    def prepared(locs: Dict[str, Any], tgt: Any) -> None:
+        # Judged inside the prepare's run: a refusal here takes back what
+        # the prepare did (it kept a spent cost under its ❌).
+        bad = [k for k in locs if k in CONTROL_KEYS]
+        if bad:
+            raise ActionFail(f"its `prepare` can't use `{bad[0]}` as a "
+                             f"local: it is a key of `incoming` the "
+                             f"reactions set.")
+        try:
+            tout[_AFFECTED_KEY] = _affects(m, action, eff, tgt, args,
+                                           extra_ctx)
+        except VTTError as err:
+            raise ActionFail(str(err), reason="affects")
     try:
         ok, why = await run_action(
             action, actor_id=eff, target=target, args=args, match=m,
             mgr=mgr, ctx=ctx, answers=answers, extra_ctx=extra_ctx,
             steps=("prepare",), finish=False, prepare_out=pout,
-            target_out=tout, use_state=ustate)
+            target_out=tout, use_state=ustate, prepared=prepared)
     except ActionEngineFault as ef:
         return False, ("", ef.message), {}, target, 0
     finally:
@@ -2024,6 +2077,7 @@ async def _prepare(ctx: Any, mgr: Any, m: Any, action: Any, eff: str,
     if ustate.get("count") is not None:
         # count_use() in the prepare (#307) reaches the body's run.
         pout[_USE_KEY] = bool(ustate["count"])
+    pout[_AFFECTED_KEY] = tout.pop(_AFFECTED_KEY, [])
     return ok, why, pout, tout.get("target", target), \
         int(tout.get("answers_used", 0))
 
@@ -2031,6 +2085,7 @@ async def _prepare(ctx: Any, mgr: Any, m: Any, action: Any, eff: str,
 # Where _prepare hands _new_exchange the forecasts (not a local name).
 _FORECAST_KEY = "\x00forecast"
 _USE_KEY = "\x00count_use"
+_AFFECTED_KEY = "\x00affected"
 
 
 def _new_exchange(m: Any, action: Any, *, actor_id: str, eff: str,
@@ -2038,15 +2093,12 @@ def _new_exchange(m: Any, action: Any, *, actor_id: str, eff: str,
                   extra_ctx: Optional[Dict[str, Any]], via: Optional[str],
                   rider_mode: bool, pout: Dict[str, Any], channel: str,
                   depth: int, notes: List[str]
-                  ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """The exchange of a prepared action, or (None, refusal)."""
+                  ) -> Dict[str, Any]:
+    """The exchange of a prepared action."""
     pout = dict(pout)
     forecast = pout.pop(_FORECAST_KEY, None) or {}
     count_use = pout.pop(_USE_KEY, None)
-    bad = [k for k in pout if k in CONTROL_KEYS]
-    if bad:
-        return None, (f"its `prepare` can't use `{bad[0]}` as a local: it "
-                      f"is a key of `incoming` the reactions set.")
+    affected = pout.pop(_AFFECTED_KEY, None) or []
     base, dropped = _storable_locals(pout)
     if dropped:
         notes.append(f"⚠️ `{action.name}`'s `prepare` holds "
@@ -2054,10 +2106,6 @@ def _new_exchange(m: Any, action: Any, *, actor_id: str, eff: str,
                      + ", which the reaction window can't keep (not a "
                        "value a var could store): the body won't see "
                      + ("it." if len(dropped) == 1 else "them."))
-    try:
-        affected = _affects(m, action, eff, target, args)
-    except VTTError as err:
-        return None, str(err)
     m.reaction_seq += 1
     from action import TYPED_ACTION
     ex: Dict[str, Any] = {
@@ -2094,7 +2142,7 @@ def _new_exchange(m: Any, action: Any, *, actor_id: str, eff: str,
             ex["incoming"][t].update(jcopy(rec))
     if forecast.get("rng") is not None:
         ex["forecast_rng"] = int(forecast["rng"])
-    return ex, None
+    return ex
 
 
 async def begin(ctx: Any, mgr: Any, m: Any, action: Any, *,
@@ -2120,13 +2168,11 @@ async def begin(ctx: Any, mgr: Any, m: Any, action: Any, *,
         return await refuse(ctx, f"❌ action `{action.name}`: {tag}{message}")
     m = mgr.matches.get(m.id, m)
     notes: List[str] = []
-    ex, refusal = _new_exchange(
+    ex = _new_exchange(
         m, action, actor_id=actor_id, eff=eff_actor_id, target=target,
         args=args, answers=answers[used:], extra_ctx=extra_ctx, via=via,
         rider_mode=rider_mode, pout=pout,
         channel=str(getattr(ctx, "channel_key", "")), depth=0, notes=notes)
-    if ex is None:
-        return await refuse(ctx, f"❌ action `{action.name}`: {refusal}")
     m.reaction_stack.append(ex)
     env = _Env(ctx, mgr, m)
     env.out += notes
@@ -2243,13 +2289,11 @@ def _point_use(m: Any, mgr: Any, ctx: Any, action: Any, eid: str,
         return False, why
     parent = _ex(m, step["seq"]) or {}
     notes: List[str] = []
-    ex, refusal = _new_exchange(
+    ex = _new_exchange(
         m, action, actor_id=eid, eff=eid, target=target, args=args,
         answers=[], extra_ctx=None, via=None, rider_mode=False, pout=pout,
         channel=str(getattr(buf, "channel_key", "")), depth=depth,
         notes=notes)
-    if ex is None:
-        return False, ("", refusal)
     ex["point"] = {"parent": step["seq"], "k": k,
                    "by": step.get("by") or parent.get("name", "")}
     m.reaction_stack.append(ex)
@@ -2303,13 +2347,11 @@ def _queue_use(m: Any, mgr: Any, ctx: Any, action: Any, eid: str,
         _fail_line(m, action, why)
         return False, why
     notes: List[str] = []
-    ex, refusal = _new_exchange(
+    ex = _new_exchange(
         m, action, actor_id=eid, eff=eid, target=target, args=args,
         answers=[], extra_ctx=None, via=None, rider_mode=False, pout=pout,
         channel=str(getattr(buf, "channel_key", "")), depth=depth,
         notes=notes)
-    if ex is None:
-        return False, ("", refusal)
     if notes:
         m.surface_log(notes)
     if m.reaction_stack:
@@ -2340,7 +2382,7 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
                      tail: List[str], *, missing=None, missing_corpse=None,
                      map_of=None, select=None, missing_zone=None) -> None:
     from action import (lookup_action, parse_target, parse_args_tokens,
-                        dedupe_targets)
+                        dedupe_targets, action_by_path, action_menu_path)
     ex = m.reaction_exchange
     st = (ex.get("units") or {}).get(uid)
     if st is None:
@@ -2350,11 +2392,9 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
     phase = ex["phase"]
     opts = available(m, ex, uid, phase)
     by_name: Dict[str, List[Any]] = {}
-    match = None
+    match = action_by_path(opts, requested)
     for a, via in opts:
         by_name.setdefault(a.name, []).append((a, via))
-        if a.full_path == requested:
-            match = (a, via)
     if match is None:
         found = lookup_action({k: [a for a, _v in v]
                                for k, v in by_name.items()},
@@ -2371,7 +2411,9 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
         if len(found) > 1:
             raise VTTError(f"`{uid}` has {len(found)} reactions named "
                            f"`{requested}`: name one by its path ("
-                           + ", ".join(f"`{a.full_path}`" for a in found)
+                           + ", ".join(
+                               f"`{action_menu_path(a, v, opts)}`"
+                               for a, v in opts if any(a is f for f in found))
                            + ").")
         match = next((a, v) for a, v in opts if a is found[0])
     act, via = match
@@ -2405,7 +2447,7 @@ async def react_pick(ctx: Any, mgr: Any, m: Any, uid: str, requested: str,
     if not st.get("done"):
         more = available(m, ex, uid, phase)
         lines.append(m.unit_tag(uid) + "It can add: " + ", ".join(
-            f"`!react {uid} {a.name}`" for a, _v in more)
+            f"`!react {uid} {_pick_word(a, v, more)}`" for a, v in more)
             + f" — or `!react {uid} pass`.")
     await ctx.send("\n".join(lines))
     await maybe_close(ctx, mgr, m)

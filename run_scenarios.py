@@ -29,7 +29,8 @@ They run in order with the commands (above the Expected: prose) and a miss
 prints `❌ Expectation failed`, which is always flagged — the way to check
 wording and refusal messages, which `!assert` (formulas only) can't see.
 Surrounding double quotes on <text> are stripped, so `?? "  spaced "` keeps
-its inner spaces.
+its inner spaces. `?? <a> >> <b> >> <c>` checks that the texts stand in the
+reply in that order.
 
 Tab completion: a line `?tab <text>` runs the completer (completion.py, the
 GUI's and the CLI's) on <text> as if Tab were pressed at its end, in the
@@ -88,6 +89,8 @@ _ERROR_MARKERS = ("❌ Runtime error:", "❌ Unexpected error:",
                   "isn't a valid command (unknown subcommand",
                   "is missing arguments (got", "❌ Usage:",
                   "❌ Unexpected `")
+# The same error from an action's programs names the action first.
+_ACTION_ERROR_RE = re.compile(r"❌ action `[^`]*`: Runtime error:")
 _ALLOW_ERRORS_TAG = "harness-allows-errors"
 
 # A failed `!assert` is a scenario checking its own end state and finding it
@@ -197,6 +200,11 @@ def _interpret_escapes(raw: str) -> str:
     return raw.replace("\\n", "\n").replace("\\t", "\t")
 
 
+def message_text(line: str) -> str:
+    """The message a `?message` line stands for."""
+    return line[len(_MESSAGE_PREFIX):].replace("⏎", "\n")
+
+
 def chat_text(raw: str) -> str:
     """A scenario line as the command layer receives it: as typed, or
     with real line breaks under FCS_REAL_LINES=1."""
@@ -229,8 +237,8 @@ def parse_scenarios(path: str) -> List[Tuple[int, str, List[str], "frozenset[str
         for ln in body.splitlines():
             if ln.strip().lower().startswith("expected:"):
                 break
-            if ln.startswith(("!", _TAB_PREFIX, _FILE_PREFIX, _BOARD_PREFIX, "?pick ",
-                              "?choose ")) \
+            if ln.startswith(("!", _TAB_PREFIX, _FILE_PREFIX, _BOARD_PREFIX,
+                              "?pick ", "?choose ", _MESSAGE_PREFIX)) \
                     or ln.startswith(_EXPECT_PREFIXES):
                 cmds.append(ln)
         out.append((num, title, cmds, allows))
@@ -239,6 +247,9 @@ def parse_scenarios(path: str) -> List[Tuple[int, str, List[str], "frozenset[str
 
 _EXPECT_PREFIXES = ("??", "?!")
 _TAB_PREFIX = "?tab "
+# `?message <text>`: a chat message of several lines (`⏎` a line break),
+# cut into its commands as Discord and the GUI cut it.
+_MESSAGE_PREFIX = "?message "
 # `?file corrupt <path>` / `?file delete <path>`: damage a file of the
 # scenario's server folder (a path relative to it), as a crash or a careless
 # operator would, to test what a load does with it (`!as restart`).
@@ -411,7 +422,14 @@ def _check_expectation(line: str, previous: List[str]) -> str:
     reply = "\n".join(previous)
     if not want:
         return f"❌ Expectation failed: `{line}` has no text to look for."
-    present = want in reply
+    # `?? a >> b >> c`: the texts stand in the reply in this order.
+    at, present = 0, True
+    for piece in want.split(" >> "):
+        i = reply.find(piece, at)
+        if i < 0:
+            present = False
+            break
+        at = i + len(piece)
     if line.startswith("??"):
         return ("✅ reply contains the text" if present else
                 f"❌ Expectation failed: the reply doesn't contain {want!r}")
@@ -558,19 +576,26 @@ async def _run_cmds(cmds: List[str], workspaces) -> List[Tuple[str, List[str]]]:
             previous = out
             continue
         ctx.out = []
-        body = chat_text(line.lstrip("!"))
-        try:
-            parts = split_command_line(body)
-        except ValueError as e:
-            transcript.append((line, [f"💥 shlex parse error: {e}"]))
-            continue
-        if not parts:
-            continue
-        try:
-            mgr = workspaces.get(ctx.guild_key)
-            await registry.run(parts[0], parts[1:], ctx, mgr)
-        except Exception as e:  # noqa: BLE001 - surface as a flagged failure
-            ctx.out.append(f"💥 Uncaught: {type(e).__name__}: {e}")
+        if line.startswith(_MESSAGE_PREFIX):
+            import vtt_commands
+            typed = [c.strip().lstrip("!") for c in
+                     vtt_commands.message_commands(message_text(line))
+                     if c.strip().startswith("!")]
+        else:
+            typed = [chat_text(line.lstrip("!"))]
+        for body in typed:
+            try:
+                parts = split_command_line(body)
+            except ValueError as e:
+                ctx.out.append(f"💥 shlex parse error: {e}")
+                continue
+            if not parts:
+                continue
+            try:
+                mgr = workspaces.get(ctx.guild_key)
+                await registry.run(parts[0], parts[1:], ctx, mgr)
+            except Exception as e:  # noqa: BLE001 - a flagged failure
+                ctx.out.append(f"💥 Uncaught: {type(e).__name__}: {e}")
         transcript.append((line, list(ctx.out)))
         previous = list(ctx.out)
     return transcript
@@ -597,7 +622,10 @@ def _flagged(transcript: List[Tuple[str, List[str]]],
         for o in outs:
             if crash_hook and o.startswith("💥 Unexpected error (ref "):
                 continue
-            if any(marker in o for marker in markers) or _CRASH_RE.search(o):
+            if any(marker in o for marker in markers) \
+                    or _CRASH_RE.search(o) or (
+                        "errors" not in allows
+                        and _ACTION_ERROR_RE.search(o)):
                 hits.append((cmd, o))
     return hits
 

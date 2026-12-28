@@ -2400,7 +2400,14 @@ class Storage:
                 _move_if_there(os.path.join(sdir, name),
                                os.path.join(entry, name), moved)
             if scope == "all" and os.path.exists(ws):
-                os.remove(ws)
+                # The role capabilities outlive a wipe: a stop before the
+                # next save writes the new workspace.json keeps them too.
+                if mgr.role_perms:
+                    _write_text(ws, json.dumps({"role_perms": {
+                        c: list(ids) for c, ids in
+                        sorted(mgr.role_perms.items())}}))
+                else:
+                    os.remove(ws)
         except OSError as e:
             if not _move_back(moved):
                 self.forget(key)        # written anew by the next save
