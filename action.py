@@ -54,7 +54,7 @@ import re
 import contextvars
 from typing import Callable, Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from logic import (typed_data, say_plain_text, EVERY_ACTION_WORDS, DataProxy, Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
+from logic import (SHARE_HITS, typed_data, say_plain_text, EVERY_ACTION_WORDS, DataProxy, Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
                    ACTIONS_USED_MAX,
                    check_tag_filter, tag_filter_matches, tag_filter_empty,
                    RULES_REGISTRY)
@@ -4229,6 +4229,8 @@ async def _run_action_impl(
                 import damage as _damage_mod
                 group = _damage_mod.group_begin(match, actor_id, action.name)
                 group_token = _damage_mod.GROUP_FRAME.set(group)
+                # #706: what its hits took from each shared pool.
+                hits_token = SHARE_HITS.set([])
                 # The dice this attempt rolls (#520); a replayed or failed
                 # attempt's go with it.
                 dice_rolls = []
@@ -4277,6 +4279,7 @@ async def _run_action_impl(
                     if death_scope:
                         match._death_hold_all -= 1
                     _damage_mod.GROUP_FRAME.reset(group_token)
+                    SHARE_HITS.reset(hits_token)
                     _damage_mod.group_end(match, group)
                     ACTION_USE_STATE.reset(use_token)
                     DICE_LOG.reset(dice_token)
@@ -5383,6 +5386,7 @@ class Undoable:
         self.kinds = None if self.group is None else {
             k: dict(g, targets=copy.deepcopy(g["targets"]))
             for k, g in self.group["kinds"].items()}
+        self.hits = copy.deepcopy(SHARE_HITS.get())
 
     def _guard(self) -> None:
         levels = [lvl for lvl in _CROSS_LEVELS.get() + (self.cross,)
@@ -5409,6 +5413,8 @@ class Undoable:
         self.m._take_surfaced(self.lines)
         if self.group is not None:
             self.group["kinds"] = self.kinds
+        if self.hits is not None:
+            SHARE_HITS.get()[:] = self.hits
         if self.cross["snap"] is not None:
             _restore_other_matches(self.mgr, self.m, self.cross["snap"])
             self.cross["snap"] = None

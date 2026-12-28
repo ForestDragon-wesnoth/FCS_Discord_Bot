@@ -2,7 +2,7 @@
 # vtt_commands.py
 from __future__ import annotations
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Protocol, Any, Sequence, Set, Tuple
-from logic import STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, UNIT_HISTORY_KEYS, drop_zone_held, zone_draw_fields, zone_action_fields, checked_zone_shape, turn_zone_shape
+from logic import SHARE_HITS, STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, UNIT_HISTORY_KEYS, drop_zone_held, zone_draw_fields, zone_action_fields, checked_zone_shape, turn_zone_shape
 from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    TEAM_LABEL_FIELD, TEAM_LABEL_MAX, TEAM_WRITE_FIELD,
                    TEAM_WRITE_MODES, STATUS_DEATH_FIELD, STATUS_DEATH_MODES,
@@ -354,7 +354,8 @@ _READ_ONLY_HEADS = frozenset({("system", "rule", "list"),
                               ("system", "rule", "show"),
                               ("system", "data", "list"),
                               ("system", "data", "get"),
-                              ("ent", "group", "get")})
+                              ("ent", "group", "get"),
+                              ("ent", "share", "list")})
 # Subcommands whose form with one name after them only reads (`!zone owner
 # <name>`, V30); a longer form writes and stays gated.
 _READ_ONLY_NAME_FORMS = frozenset({("zone", "owner"),
@@ -6893,9 +6894,28 @@ def _entity_description(e: Entity, pov_team: Optional[str] = None) -> str:
             if riding or riders:
                 text = _render_template(fmt(sec), {
                     "riding": riding, "riders": "\n".join(riders)})
+        elif sec == "shares":
+            items = _share_texts(m, e, pov_team) if dis is None else []
+            if items:
+                text = _render_template(fmt(sec), {"items": "; ".join(items)})
         if text.strip():
             out.append(text.rstrip("\n"))
     return "\n".join(out) if out else f"`{e.id}`"
+
+
+def _share_texts(m: Match, e: Entity, pov_team: Optional[str]) -> List[str]:
+    """What `e` shares (#706), one text a var: "`hp` with `b`, `c`", the
+    vars and the sharers the reader may know of."""
+    out = []
+    for r in m.var_shares:
+        if e.id not in r["units"] or m.var_hidden(e, r["path"]):
+            continue
+        mates = [u for u in r["units"] if u != e.id and u in m.entities
+                 and not _pov_hides(m, pov_team, u)]
+        if mates:
+            out.append(f"`{r['path']}` with "
+                       + ", ".join(f"`{u}`" for u in mates))
+    return out
 
 
 def _team_status_text(m: Match, name: str, inst: Any, team: Any,
@@ -23572,6 +23592,80 @@ async def _ent_move_group(ctx, args, mgr, m):
     return await ctx.send(msg)
 
 
+async def _ent_share(ctx, args, m, sub: str):
+    """`!ent share <path[,path]> <eid> <eid ...>`, `!ent share list [<eid>]`
+    and `!ent unshare <path[,path]|all> <eid ...>` (#706)."""
+    if sub == "share" and len(args) >= 2 and args[1].lower() == "list" \
+            and len(args) < 4:
+        pov = _query_pov(ctx, m)
+        if len(args) == 3:
+            e = m.entities[_query_eid(ctx, m, args[2])]
+            items = [] if pov is not None and m._effective_disguise(e, pov) \
+                else _share_texts(m, e, pov)
+            return await ctx.send(
+                f"`{e.id}` shares " + ("; ".join(items) if items
+                                       else "no var") + ".")
+        lines = []
+        for r in m.var_shares:
+            seen = [u for u in r["units"] if u in m.entities
+                    and not _pov_hides(m, pov, u)
+                    and not (pov is not None and m._effective_disguise(
+                        m.entities[u], pov))]
+            if len(seen) < 2 or m.var_hidden(m.entities[seen[0]], r["path"]):
+                continue
+            v = _var_at(m.entities[seen[0]].vars, r["path"])
+            lines.append(f"- `{r['path']}`: "
+                         + ", ".join(f"`{u}`" for u in seen)
+                         + ("" if isinstance(v, (dict, list))
+                            else f", at {v!r}"))
+        return await ctx.send("**Shared vars:**\n" + "\n".join(lines)
+                              if lines else "No units share a var.")
+    if await return_help_if_not_enough_args(ctx, args, 3, "ent", sub):
+        return
+    paths = [p.strip() for p in args[1].split(",") if p.strip()]
+    if not paths:
+        raise VTTError("Name the var to share: `!ent share hp a b`.")
+    ids: List[str] = []
+    for w in args[2:]:
+        ids += [w] if w in m.entities else [
+            x for x in w.split(",") if x]
+    ids = list(dict.fromkeys(_query_eid(ctx, m, w) for w in ids))
+    if sub == "unshare":
+        every = [p.lower() for p in paths] == ["all"]
+        gone = [g for p in ([None] if every else paths)
+                for g in m.unshare_vars(p, ids)]
+        if not gone:
+            raise VTTError(
+                f"{', '.join(f'`{i}`' for i in ids)} "
+                f"share{'s' if len(ids) == 1 else ''} "
+                + ("no var" if every else
+                   "no " + ", ".join(f"`{p}`" for p in paths)) + ".")
+        by: Dict[str, List[str]] = {}
+        for p, i in gone:
+            by.setdefault(p, []).append(i)
+        return await ctx.send("\n".join(
+            f"{', '.join(f'`{i}`' for i in who)} "
+            f"{'keeps its' if len(who) == 1 else 'keep their'} own `{p}` "
+            f"from now on." for p, who in by.items()))
+    if len(ids) < 2 and not any(r["path"] in paths and ids[0] in r["units"]
+                                for r in m.var_shares):
+        raise VTTError(f"Sharing takes two units or more: `!ent share "
+                       f"{args[1]} {ids[0]} <eid ...>`.")
+    lines: List[str] = []
+
+    def run() -> List[str]:
+        log: List[str] = []
+        for p in paths:
+            here, value, more = m.share_vars(p, ids)
+            lines.append(f"{', '.join(f'`{i}`' for i in here)} share `{p}`"
+                         + ("" if isinstance(value, (dict, list))
+                            else f", at {value!r}") + ".")
+            log += more
+        return log
+    log = m._undone_if_refused(run)
+    return await ctx.send("\n".join(lines + log))
+
+
 async def _ent_group_subcmd(ctx, args, mgr, m):
     """Handle !ent group <action> ... — group registry management."""
     # args[0] is "group"; the action lives at args[1].
@@ -23976,9 +24070,11 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # Handled before formula substitution because the leading sub-action
     # ("new"/"add"/"remove"/...) isn't an entity id and shouldn't go through
     # the self-id resolver.
-    if sub in ("group", "focus"):
+    if sub in ("group", "focus", "share", "unshare"):
         # No unit is `self` here: `!ent group add g $(nearest_entity('h'))`.
         args = [resolve_arg_token(a, m, self_id=None) for a in args]
+        if sub in ("share", "unshare"):
+            return await _ent_share(ctx, args, m, sub)
         if sub == "group":
             return await _ent_group_subcmd(ctx, args, mgr, m)
         return await _ent_focus(ctx, args, mgr, m)
@@ -25351,6 +25447,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                         if map_plan and cid in m.entities:
                             logs.extend(m._build_carried_maps(form, map_plan,
                                                               map_ids))
+                        logs.extend(m.restore_shares(
+                            m.shares_among(list(order) + list(map_ids)),
+                            {**map_ids, **idmap}))
         except VTTError as ex:
             _rollback_match(m, mgr, pre_clone)
             # The lines its spawn hooks surfaced go with it (L132).
@@ -26321,6 +26420,36 @@ registry.annotate_sub(
         "dotted keys for nested dicts. **Vital variables** (HP/MaxHP/initiative "
         "equivalents defined by the game system) are protected and cannot be "
         "deleted. To remove without firing events, use !ent unset_var_silent."
+    ),
+)
+registry.annotate_sub(
+    "ent", "share",
+    usage="!ent share <<path[,path]> <eid> <eid ...> | list [<eid>]>",
+    desc=(
+        "Several units hold a var as one: `!ent share hp,max_hp ann bob` "
+        "makes one pool of the twins' hp, `!ent share ammo.shells gun crew` "
+        "one ammo box. A change on any of them (damage, a formula, a "
+        "command) is a change on all, and each one's own hooks run for it. "
+        "The tightest of their clamps holds, each read on its own unit: name "
+        "`max_hp` too when the maximum is one as well. It starts at the "
+        "value of the first unit named that has one. Naming a unit that "
+        "already shares it adds the others to its share. A unit that leaves "
+        "the match leaves the share, the others keep the value; a revive "
+        "joins it again. A blast over several sharers takes from the pool "
+        "for each (rule shared_pool_hits). A clone, template or prefab "
+        "keeps the shares between the units it holds, among the copies. "
+        "What the engine keeps for each unit (its team, body, size, seats) "
+        "isn't shared. `list` shows the shares; formulas: var_share(path, "
+        "ids), var_sharers(eid, path)."
+    ),
+)
+registry.annotate_sub(
+    "ent", "unshare",
+    usage="!ent unshare <path[,path] | all> <eid ...>",
+    desc=(
+        "Take units out of a shared var (`!ent share`), or out of every one "
+        "they share (`all`). Each keeps the value it holds now; the others "
+        "go on sharing. Formula: var_unshare(path, ids)."
     ),
 )
 registry.annotate_sub(
@@ -33524,10 +33653,14 @@ async def _run_container(ctx: ReplyContext, args: List[str],
                 f"macro_step_limit; the rest are skipped.")
     mgr._macro_depth = depth + 1
     token = _GATE_LINES.set(True)
+    # The packets a sweep deals are one attempt on its units (#706).
+    hits = SHARE_HITS.set([]) if label == "foreach" else None
     try:
         return await inner(ctx, args, mgr)
     finally:
         _GATE_LINES.reset(token)
+        if hits is not None:
+            SHARE_HITS.reset(hits)
         mgr._macro_depth = depth
         if owner:
             mgr._nest_budget = None
@@ -34809,7 +34942,7 @@ def _diff_entity(eid: str, ea: Dict[str, Any], eb: Dict[str, Any],
 _DIFF_SKIP_KEYS = frozenset({
     "round_number", "active_index", "turn_order", "rules", "entities",
     "global_passives", "groups", "group_data", "maps", "map_order", "vars",
-    "team_data",
+    "team_data", "var_shares",
     "outcome", "event_log", "turns_elapsed", "turn_vacated", "round_started",
     "rng_seed", "rng_pos", "round_acted", "turn_order_dirty",
     "extra_turns", "extra_turn", "side_key", "side_units", "side_skipped",
@@ -35059,9 +35192,16 @@ def _format_snapshot_diff(snap_a: Snapshot, snap_b: Snapshot,
             group_lines.append(f"  group `{name}`: {ga.get(name)!r} -> {gb.get(name)!r}")
     group_lines += _diff_flat("data", sa.get("group_data") or {},
                               sb.get("group_data") or {}, "  ")
+    sha, shb = ({(r["path"], ", ".join(f"`{u}`" for u in r["units"]))
+                 for r in s.get("var_shares") or []} for s in (sa, sb))
+    share_lines = [f"  {'-' if s in sha else '+'} `{s[0]}`: {s[1]}"
+                   for s in sorted(sha ^ shb)]
     if group_lines:
         lines.append("- Groups:")
         lines.extend(group_lines)
+    if share_lines:
+        lines.append("- Shared vars:")
+        lines.extend(share_lines)
     # Match vars and team data.
     mv = _diff_flat("", sa.get("vars") or {}, sb.get("vars") or {}, "  ")
     if mv:
@@ -53421,6 +53561,9 @@ class _SavedVarsMove:
                 changed = changed or moved != cl
                 holder["clamps"] = moved
             n += changed
+        if n and not _is_partial(work):
+            for r in work.get("shares") or ():
+                r["path"] = _path_moved(r["path"], self.old, self.new)
         return n
 
 
@@ -53598,8 +53741,16 @@ def _var_rename_units(m: Match, old: str, new: str,
                     if isinstance(c, dict) else c for p, c in cl.items()}
             changed = True
         if changed:
+            for r in rec.get("shares") or ():
+                r["path"] = _path_moved(r["path"], old, new)
             mp.corpses[cid] = rec
             done_c.append(f"`{cid}`")
+    # A share (#706) follows the var it is of.
+    went = {e.id for e, _v in plan}
+    for r in m.var_shares:
+        if any(u in went for u in r["units"]):
+            r["path"] = _path_moved(r["path"], old, new)
+    notes += m.share_repair()
     return moved, done_c, notes
 
 

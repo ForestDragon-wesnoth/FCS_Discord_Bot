@@ -1191,6 +1191,17 @@ MOVE_HOOK_FIRED: "contextvars.ContextVar[Optional[List[int]]]" = (
 # other spawn under an id starts a new count.
 REVIVING: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "REVIVING", default=False)
+# #706: the copies a write to a shared var stored on the other sharers,
+# waiting for their units' hooks: {(match id, unit id, path): the value the
+# unit held}. Set for the outermost such write; a hook's write to the same
+# var joins it, so each unit's hooks run once, over the whole change.
+SHARE_PENDING: "contextvars.ContextVar[Optional[Dict[Tuple[str, str, str], Any]]]" = (
+    contextvars.ContextVar("SHARE_PENDING", default=None))
+# #706: what the hits of one attempt (an action's, a formula's, one `!ent
+# damage`) took from each shared pool, for shared_pool_hits highest
+# (damage._shared_hit). None = every hit stands alone.
+SHARE_HITS: "contextvars.ContextVar[Optional[List[Dict[str, Any]]]]" = (
+    contextvars.ContextVar("SHARE_HITS", default=None))
 
 
 def move_hook_limit(rules: Dict[str, Any]) -> int:
@@ -3220,7 +3231,7 @@ def _checked_actions_seen(raw: Any) -> Dict[str, List[str]]:
 # orders them).
 DESCRIPTION_SECTIONS: Tuple[str, ...] = (
     "header", "vitals", "size", "statuses", "tags", "data", "actions",
-    "passives", "parts", "mount")
+    "passives", "parts", "mount", "shares")
 # The sections a corpse's description can hold (#535): a corpse uses no
 # actions or passives and rides nothing.
 CORPSE_DESCRIPTION_SECTIONS: Tuple[str, ...] = (
@@ -3590,6 +3601,20 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "the `heal_to_main_percent` var (number or filter dict as for "
             "damage), which wins over this rule. The share stops at the "
             "parent's max hp through its clamp."
+        ),
+    },
+    "shared_pool_hits": {
+        "default": "each",
+        "schema": {"type": "enum", "choices": ["each", "highest"]},
+        "desc": (
+            "What a pool several units share (`!ent share`) loses or gains "
+            "when one attempt hits several of them: `each` (default) every "
+            "hit in full, so a blast over both twins takes twice; `highest` "
+            "what its hardest-hit sharer took. One attempt is an action's "
+            "(its halves included), one formula's outside an action (a "
+            "passive, a tick, `!eval`), or the `!ent damage` lines of one "
+            "`!foreach`; damage and healing count apart, and the fragments "
+            "of a spread hit always add up."
         ),
     },
     "part_damage_share_mode": {
@@ -5592,7 +5617,7 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     # `!ent dump` (the raw data, host-only).
     "entity_description_sections": {
         "default": ("header, vitals, size, statuses, tags, data, actions, "
-                    "passives, parts, mount"),
+                    "passives, parts, mount, shares"),
         "schema": {"type": "str", "word_list": list(DESCRIPTION_SECTIONS)},
         "desc": (
             "The sections `!ent info <id>` prints, in this order: "
@@ -5886,6 +5911,16 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "schema": {"type": "str"},
         "desc": ("One rider of a vehicle in its description: the RIDER's "
                  "entity_info_format placeholders plus `{slot}`."),
+    },
+    "entity_description_shares_format": {
+        "default": "Shared: {items}",
+        "schema": {"type": "str"},
+        "desc": (
+            "The description's line about the vars the unit holds as one "
+            "with others (`!ent share`): `{items}` names each var the reader "
+            "may read and the sharers the viewer can see (left out without "
+            "any, and under a disguise)."
+        ),
     },
     # ---- private vars (#70) ----
     "private_vars": {
@@ -9940,6 +9975,8 @@ _RULE_NEEDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
         "entity_description_mount_format",
         "entity_description_riding_format",
         "entity_description_rider_format")),
+    ("'shares' in entity_description_sections", (
+        "entity_description_shares_format",)),
     ("'header' in corpse_description_sections", (
         "corpse_description_header_format",)),
 )
@@ -11155,6 +11192,61 @@ def _dict_set_path(d: Dict[str, Any], path: str, value: Any) -> None:
             node = cur[k] = {}
         cur = node
     cur[keys[-1]] = value
+
+
+def _paths_touch(a: str, b: str) -> bool:
+    """Whether var paths `a` and `b` are the same or one holds the other."""
+    return a == b or a.startswith(b + ".") or b.startswith(a + ".")
+
+
+def _renamed_path(path: Any, have: Any, want: Any) -> Any:
+    """Var path `path`, written under the var names `have` ({rule: name}),
+    under the names `want` gives."""
+    for k, o in have.items() if isinstance(have, dict) \
+            and isinstance(path, str) else ():
+        n = want.get(k) if k in VAR_NAME_RULES else None
+        if n and o and n != o and (path + ".").startswith(str(o) + "."):
+            return str(n) + path[len(str(o)):]
+    return path
+
+
+def checked_share_records(raw: Any, who: str,
+                          ids: Optional[Set[str]] = None
+                          ) -> List[Dict[str, Any]]:
+    """The `shares` (#706) of a template or prefab (`who`): a list of
+    {"path": var path, "units": [ids]}, the ids among `ids` when given."""
+    out: List[Dict[str, Any]] = []
+    if not isinstance(raw, list):
+        raise VTTError(f"{who}: `shares` is a list of objects, each with a "
+                       f"`path` and its `units`.")
+    for r in raw:
+        units = r.get("units") if isinstance(r, dict) else None
+        if not isinstance(units, list) or len(set(map(str, units))) < 2 \
+                or not all(isinstance(u, str) and (ids is None or u in ids)
+                           for u in units):
+            raise VTTError(f"{who}: a share names a `path` and two of its "
+                           f"units or more, got {brief_value(r)}.")
+        check_store_path(r.get("path"), f"{who}: a share's `path`")
+        out.append({"path": r["path"], "units": list(dict.fromkeys(units))})
+    return out
+
+
+def _var_shares_from(raw: Any, units: Any) -> List[Dict[str, Any]]:
+    """A match's `var_shares` (#706) as loaded: records naming a path and
+    two units or more of the match (`units`), each path once per unit."""
+    out: List[Dict[str, Any]] = []
+    for r in raw if isinstance(raw, list) else ():
+        if not isinstance(r, dict) or not isinstance(r.get("path"), str):
+            continue
+        ids = [u for u in r.get("units") or () if u in units and not any(
+            u in o["units"] and _paths_touch(o["path"], r["path"])
+            for o in out)]
+        dead = [d for d in r.get("dead") or () if isinstance(d, str)
+                and d not in units]
+        if ids and len(ids) + len(dead) > 1:
+            out.append({"path": r["path"], "units": ids,
+                        **({"dead": dead} if dead else {})})
+    return out
 
 
 def _holder_passives_from(raw: Any) -> Dict[str, Dict[str, "Passive"]]:
@@ -13822,6 +13914,7 @@ def passive_data_write(m: "Match", place: Tuple[str, ...], pid: str,
         path = f"{place[2]}.{PASSIVES_KEY}.{pid}.data.{key}"
         if quiet:
             e._set_path(path, _own_value(value))
+            m.share_store(e, m.shares_at(e.id, path), path)
             return []
         return e.write_var(path, value)
     sname = place[2]
@@ -17114,6 +17207,7 @@ class Entity:
                         ex.get("holder_unit")):
                     ex["actor_gone"] = True
         m._scrub_entity_from_groups(self.id)
+        m._scrub_entity_from_shares(self.id)
         # Drop any entity-attached scheduled effects bound to this entity
         # — a dead/despawned entity's pending turn-delayed effects don't
         # fire and don't dangle to a future same-id entity.
@@ -17513,8 +17607,14 @@ class Entity:
     # for "drop this without cascading effects." Use it sparingly — passives
     # that depend on observing removals will miss the event.
 
-    def write_var(self, path: str, value: Any, *, bypass_clamp: bool = False) -> List[str]:
+    def write_var(self, path: str, value: Any, *, bypass_clamp: bool = False,
+                  _echo: Optional[Tuple[Any]] = None) -> List[str]:
         """Write `value` to vars at the dotted `path`, firing var hooks.
+
+        A var the unit shares (#706, Match.var_shares) is stored on every
+        sharer at once, held to each one's clamp and schemas; the others'
+        own hooks run after this unit's. `_echo` (the value it held) is that
+        second run: the value already stands, the writer checks the deaths.
 
         Returns the list of human-readable log lines from any passives that
         fired. Empty list if no passives matched (the most common case).
@@ -17558,9 +17658,20 @@ class Entity:
         newly-created level along the path, matching the documented "top-down
         for creation" semantics.
         """
+        shares: List[Dict[str, Any]] = []
         if self._match is not None:
             private_scan_forget(self._match, self.id)
             self._match._spatial.touch(self.id)
+            if self._match.var_shares and _echo is None:
+                shares = self._match.shares_at(self.id, path)
+                if shares and SHARE_PENDING.get() is None:
+                    token = SHARE_PENDING.set({})
+                    try:
+                        return self.write_var(path, value,
+                                              bypass_clamp=bypass_clamp)
+                    finally:
+                        SHARE_PENDING.reset(token)
+        share_match = self._match       # (None on the unit once it died)
         check_store_path(path, "Variable path")
         if self._match is not None:
             msg = reserved_var_path_error(path, f"Writing '{path}' on `{self.id}`")
@@ -17666,7 +17777,7 @@ class Entity:
                 raise VTTError(f"Writing '{path}' on `{self.id}`: {bad}")
             # #483 / #484: engine-shaped data the engine can't use.
             if self._match.rules.get("data_warnings", True) \
-                    and not VAR_HOOKS_SILENT.get():
+                    and _echo is None and not VAR_HOOKS_SILENT.get():
                 self._match.surface_log(
                     self._match.data_write_warnings(self, path, value))
         if self._match is not None:
@@ -17719,6 +17830,12 @@ class Entity:
             # clamp holding mana at 0 answers a `min=0` schema first.
             value = self._match.schema_checked(
                 f"`{self.id}`", self.vars, path, value, about=self.id)
+            if shares:
+                # #706: every sharer's clamp and schemas (the tightest
+                # limit wins).
+                held, value = value, self._match.share_value(
+                    self, shares, path, old, value, bypass_clamp)
+                was_clamped = was_clamped or not same_value(held, value)
 
         # Fire on_var_write_attempt BEFORE mutation. This fires for every
         # write call regardless of whether the resulting diff produces
@@ -17728,7 +17845,7 @@ class Entity:
         # log in the final return.
         attempt_log: List[str] = []
         silent = VAR_HOOKS_SILENT.get()
-        if self._match is not None and not silent:
+        if self._match is not None and not silent and _echo is None:
             with _outside_derivation():
                 attempt_log = self._match._fire_var_attempt(
                     self.id, path, old, value, intended_value, was_clamped
@@ -17763,7 +17880,8 @@ class Entity:
             trial = dict(self.vars)
             trial[path] = value
             self._match.check_body_fits(self, trial, f"`{self.id}`.{path}")
-        old_post_attempt = _path_resolve(self.vars, path)
+        old_post_attempt = _path_resolve(self.vars, path) \
+            if _echo is None else _echo[0]
         self._set_path(path, value)
         if VAR_TRACE.get() is not None:
             record_trace("write", self.id, path,
@@ -17788,6 +17906,9 @@ class Entity:
             self.mark_changed()
             self._match._resume_anchored_zones(self.id)
             self._match._rebuild_turn_order()
+        # #706: the other sharers hold it before any hook reads them.
+        echoes = self._match.share_store(self, shares, path) \
+            if shares and self._match is not None else []
         # Diff old vs new at this path and collect the resulting events
         leaf_events = _diff_subtree(path, old_post_attempt, value)
         # Now we can fill in new_value for the ancestor events by re-resolving
@@ -17971,19 +18092,31 @@ class Entity:
         if (self._match is not None and path == self._team_var_name()
                 and self.id in self._match.entities and not self.is_part):
             combined.extend(self._match.sync_part_teams(self))
+        if _echo is not None:
+            return combined     # the writer checks this unit's death
+        if echoes:
+            # The other sharers' own hooks (#706), once per unit.
+            combined.extend(share_match.share_settle(echoes))
         match = self._match     # (None on the unit once it died)
+        if match is None and echoes:
+            match = share_match
         if match is not None:
+            due = [self.id] + [k[1] for k in echoes if k[1] != self.id]
             if not is_top_level_write:
-                match.note_hook_write(self.id)
+                for uid in dict.fromkeys(due):
+                    match.note_hook_write(uid)
             else:
-                if self.id in match.entities:
-                    combined.extend(match.check_death(self.id))
+                for uid in dict.fromkeys(due):
+                    if uid in match.entities:
+                        combined.extend(match.check_death(uid))
                 combined.extend(match.settle_hook_deaths())
         return combined
 
     def remove_var(self, path: str, *, allow_protected: bool = False,
-                   quiet: bool = False) -> List[str]:
+                   quiet: bool = False,
+                   _echo: Optional[Tuple[Any]] = None) -> List[str]:
         """Remove the var at `path`, firing on_var_removed (plus on_var_written).
+        A shared var (#706) goes from every sharer (`_echo`: see write_var).
 
         Returns log lines from any passives that fired. Raises NotFound if
         the path doesn't exist. `quiet` (remove_var_silent) fires no hooks
@@ -18000,9 +18133,21 @@ class Entity:
         If the removed value was a subtree, every level inside it fires its
         own removal event (bottom-up: leaves first, then containers).
         """
+        shares: List[Dict[str, Any]] = []
         if self._match is not None:
             private_scan_forget(self._match, self.id)
             self._match._spatial.touch(self.id)
+            if path and self._match.var_shares and _echo is None:
+                shares = self._match.shares_at(self.id, path)
+                if shares and SHARE_PENDING.get() is None:
+                    token = SHARE_PENDING.set({})
+                    try:
+                        return self.remove_var(
+                            path, allow_protected=allow_protected,
+                            quiet=quiet)
+                    finally:
+                        SHARE_PENDING.reset(token)
+        share_match = self._match
         if not path:
             raise VTTError("Variable path cannot be empty.")
         if (not allow_protected and self._match is not None
@@ -18017,7 +18162,7 @@ class Entity:
             raise VTTError(
                 f"`{TEMPLATE_MARKER}` marks a container built from a partial "
                 f"template; `!template detach {self.id} ...` drops it.")
-        old = _path_resolve(self.vars, path)
+        old = _path_resolve(self.vars, path) if _echo is None else _echo[0]
         if old is _MISSING:
             raise NotFound(f"Variable '{path}' not found on entity '{self.id}'.")
         # #344: deleting the team var is a direct write of no team.
@@ -18038,7 +18183,10 @@ class Entity:
                 raise VTTError(
                     f"`{path}` is derived from `{num_v}`: the "
                     f"engine keeps it on `{self.id}`.")
-        self._del_path(path)
+        if _echo is None:
+            self._del_path(path)
+        echoes = self._match.share_store(self, shares, path) \
+            if shares and self._match is not None else []
         if VAR_TRACE.get() is not None:
             record_trace("delete", self.id, path, old,
                          depth=self._match._var_event_depth
@@ -18101,13 +18249,22 @@ class Entity:
         if (self._match is not None and path == self._team_var_name()
                 and self.id in self._match.entities and not self.is_part):
             log.extend(self._match.sync_part_teams(self))
+        if _echo is not None:
+            return log          # the writer checks this unit's death
+        if echoes:
+            log.extend(share_match.share_settle(echoes, quiet=quiet))
         match = self._match     # (None on the unit once it died)
+        if match is None and echoes:
+            match = share_match
         if match is not None:
+            due = [self.id] + [k[1] for k in echoes if k[1] != self.id]
             if not is_top_level_write:
-                match.note_hook_write(self.id)
+                for uid in dict.fromkeys(due):
+                    match.note_hook_write(uid)
             else:
-                if self.id in match.entities:
-                    log.extend(match.check_death(self.id))
+                for uid in dict.fromkeys(due):
+                    if uid in match.entities:
+                        log.extend(match.check_death(uid))
                 log.extend(match.settle_hook_deaths())
         return log
 
@@ -20972,6 +21129,11 @@ class Match:
     # (delete_group); an emptied group keeps them. Serialized.
     group_data: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     group_passives: Dict[str, Dict[str, "Passive"]] = field(default_factory=dict)
+    # #706: vars several units hold as one: records {"path": var path,
+    # "units": [ids]} (and "dead": those a corpse may bring back). Every
+    # sharer keeps its own equal copy; Entity.write_var / remove_var store a
+    # change on all of them. Serialized.
+    var_shares: List[Dict[str, Any]] = field(default_factory=list)
     # Removals under way, and the groups they emptied (groups_emptied fires
     # the events once they are over). Runtime.
     _removals: int = field(default=0, repr=False)
@@ -40679,6 +40841,16 @@ class Match:
             recs = self.carried_map_records(e, entities_inside, notes)
             if recs:
                 d["maps"] = recs
+                # Shares (#706) reach the units saved aboard.
+                from prefab import map_levels
+                body = {e.id} | {p.id for p in self.entity_part_subtree(e.id)}
+                shared = self.shares_among(body | {
+                    u.get("id") for lv in map_levels(d)[1:]
+                    for u in lv.get("units") or ()})
+                if shared:
+                    d["shares"] = [{"path": r["path"], "units": [
+                        self._form_id(e.id, u, True) if u in body else u
+                        for u in r["units"]]} for r in shared]
             return d
         finally:
             _SAVING_TO_LIBRARY.reset(token)
@@ -40888,6 +41060,7 @@ class Match:
         body_tok = SPAWN_BODY_PARTS.set(
             _located_part_offsets(template.get("parts")))
         added, differs = self.bring_definitions(template)
+        made: Dict[str, str] = {}
         try:
             try:
                 new_id, log = self.summon_entity(
@@ -40909,11 +41082,14 @@ class Match:
                 parts = copy.deepcopy(template.get("parts"))
                 if parts:
                     log += self._apply_statblock_parts(
-                        e, parts, template.get("facing"))
+                        e, parts, template.get("facing"), made)
                     if new_id in self.entities:
                         self._restamp_parts_for(new_id)
             if plan and new_id in self.entities:
                 log += self._build_carried_maps(template, plan, idmap)
+            log += self.restore_shares(template.get("shares"),
+                                       {**idmap, **made},
+                                       template.get("var_names"))
         except Exception:
             _rollback_match(self, None, pre)
             raise
@@ -42491,10 +42667,13 @@ class Match:
                 isinstance(pt, dict) and "part_of" in pt for pt in parts_spec):
             # A captured body (entity_snapshot, a stored form): the whole
             # part subtree, segments included, at its offsets.
+            made: Dict[str, str] = {}
             log += self._apply_statblock_parts(e, parts_spec,
-                                               template.get("facing"))
+                                               template.get("facing"), made)
             if new_id in self.entities:
                 self._restamp_parts_for(new_id)
+            log += self.restore_shares(template.get("shares"), made,
+                                       template.get("var_names"))
             part_items = []
         elif isinstance(parts_spec, dict):
             part_items = list(parts_spec.items())
@@ -43590,7 +43769,12 @@ class Match:
         if spec is not None:
             value, _c = _apply_clamp(spec, _path_resolve(e.vars, path),
                                      value, e.vars)
-        self.schema_checked(f"`{e.id}`", e.vars, path, value, about=e.id)
+        value = self.schema_checked(f"`{e.id}`", e.vars, path, value,
+                                    about=e.id)
+        shares = self.shares_at(e.id, path)
+        if shares:
+            self.share_value(e, shares, path, _path_resolve(e.vars, path),
+                             value, False)
 
     def schema_violations(self) -> List[str]:
         """#192: every unit's, part's and corpse's var that breaks a var
@@ -44273,7 +44457,11 @@ class Match:
             # action that ROLLED BACK the kill.
             if pid not in self.entities or target_id not in self.entities:
                 continue
-            tm, plog = self.damage_part(pid, amt, **packet)
+            hits = SHARE_HITS.set(None)     # fragments add up (#706)
+            try:
+                tm, plog = self.damage_part(pid, amt, **packet)
+            finally:
+                SHARE_HITS.reset(hits)
             to_main += tm
             log += plog
         return to_main, log
@@ -44305,6 +44493,10 @@ class Match:
         member = {k: v for k, v in member.items() if v}
         if member:
             corpse["groups"] = member
+        shared = self._corpse_shares(
+            [e.id] + [u.id for u in self.entity_part_subtree(e.id)])
+        if shared:
+            corpse["shares"] = shared
         # Snapshot the whole attached part SUBTREE (parts, their parts, ...)
         # alongside the parent so a later revive_corpse restores the whole
         # creature — multi-level limbs included (BFS order = parents before
@@ -44822,6 +45014,15 @@ class Match:
                                       + f"⚠️ default_revive_function_effects "
                                         f"for `{e.id}` failed: {ex}"])
             spawn_log += self._take_surfaced(mark)
+            if corpse.get("shares") and self.entities.get(e.id) is e:
+                # What it shares it takes from those still here, after the
+                # revive's own effects: coming back heals nobody else.
+                spawn_log += self._revive_shares(
+                    corpse["shares"], {e.id} | {
+                        str(pd.get("id")) for pd in stored_parts
+                        if str(pd.get("id")) in self.entities
+                        and self.body_root(
+                            self.entities[str(pd.get("id"))]) is e})
         finally:
             self._death_check_suppressed_ids.discard(e.id)
         # on_revive fires with death checks active again — by now the
@@ -44952,12 +45153,28 @@ class Match:
         restoring an older state). A unit that var_name_collision=refuse
         stops keeps its old names, with a note."""
         notes: List[str] = []
+        before = {u: dict(self.entities[u].var_names)
+                  for r in self.var_shares for u in r["units"]
+                  if u in self.entities}
         for e in list(self.entities.values()):
             try:
                 notes += self.sync_var_names(e)
             except VTTError as ex:
                 notes.append(f"{ex} It keeps its old var names.")
+        # A shared var (#706) is shared under its new name.
+        for r in self.var_shares:
+            for u in r["units"]:
+                now = _renamed_path(r["path"], before.get(u),
+                                    self.entities[u].var_names)
+                if now != r["path"]:
+                    r["path"] = now
+                    break
+        notes += self.share_repair()
         for _mp, _x, _y, cid, corpse in self.every_corpse():
+            for r in corpse.get("shares") or ():
+                r["path"] = _renamed_path(
+                    r.get("path"), (corpse.get("entity") or {}).get(
+                        "var_names"), self.rules)
             for d in [corpse.get("entity")] + list(corpse.get("parts") or []):
                 if not isinstance(d, dict):
                     continue
@@ -44988,6 +45205,22 @@ class Match:
                 out.append(str(ex))
         return out
 
+    @staticmethod
+    def _form_id(root: str, i: Any, template_ids: bool) -> Any:
+        """The id `i` of a unit of `root`'s body in its saved form:
+        `dragon_head` of `dragon` -> `@root_head`, rebuilt as `<new
+        id>_head` (_apply_statblock_parts), so a second dragon's head is
+        dragon2_head. Another id (`torso`) stays as it is (minted anew if
+        taken), or for a template (`template_ids`) becomes `@root_torso`,
+        so the library holds no unit id."""
+        if not isinstance(i, str) or not i:
+            return i
+        if i == root:
+            return TEMPLATE_ROOT
+        if i.startswith(root + "_"):
+            return TEMPLATE_ROOT + i[len(root):]
+        return f"{TEMPLATE_ROOT}_{i}" if template_ids else i
+
     def capture_statblock(self, e: "Entity",
                           template_ids: bool = False) -> Dict[str, Any]:
         """Snapshot `e`'s restorable statblock: name, vars, status, passives,
@@ -45006,18 +45239,7 @@ class Match:
         ax, ay = e.x, e.y
 
         def local(i: Any) -> Any:
-            # `dragon_head` of `dragon` -> `@root_head`: rebuilt as `<new
-            # id>_head` (_apply_statblock_parts), so a second dragon's head
-            # is dragon2_head. Another id (`torso`) stays as it is (minted
-            # anew if taken), or for a template (`template_ids`) becomes
-            # `@root_torso`, so the library holds no unit id.
-            if not isinstance(i, str) or not i:
-                return i
-            if i == e.id:
-                return TEMPLATE_ROOT
-            if i.startswith(e.id + "_"):
-                return TEMPLATE_ROOT + i[len(e.id):]
-            return f"{TEMPLATE_ROOT}_{i}" if template_ids else i
+            return self._form_id(e.id, i, template_ids)
         parts = []
         for part in self.entity_part_subtree(e.id):
             # A part stands on its parent's map, wherever that is then, at
@@ -45038,6 +45260,12 @@ class Match:
             parts.append(p)
         if parts:
             d["parts"] = parts
+            shared = self.shares_among(
+                [e.id] + [p.id for p in self.entity_part_subtree(e.id)])
+            if shared:
+                d["shares"] = [{"path": r["path"],
+                                "units": [local(u) for u in r["units"]]}
+                               for r in shared]
         return d
 
     @staticmethod
@@ -45066,7 +45294,9 @@ class Match:
                   f"(max_entities_per_match).")
 
     def _apply_statblock_parts(self, parent: "Entity", parts_spec: Any,
-                               facing: Any = None) -> List[str]:
+                               facing: Any = None,
+                               made: Optional[Dict[str, str]] = None
+                               ) -> List[str]:
         """Spawn `parts_spec` as `parent`'s body parts. Accepts the two shapes
         the rest of the engine uses: a dict {role: part-template} (single level,
         like a summon template) OR a list of full part entity dicts carrying
@@ -45075,7 +45305,8 @@ class Match:
         part-of-a-part re-attaches correctly. `facing` is the way the form's
         unit faces (up when it names none): a part that turns with its body
         keeps its stored facing relative to it, whichever way `parent` faces
-        now. Returns spawn log lines."""
+        now. `made` is filled with the form's ids -> the units'. Returns
+        spawn log lines."""
         if not parts_spec:
             return []
         name_var = self.part_name_var()
@@ -45103,6 +45334,7 @@ class Match:
             return i
         # Relative form -> this parent: ids under the parent's, positions
         # (and snake trails) from offsets to cells.
+        form_ids = [d.get("id") for d in part_list]
         for d in part_list:
             d["part_of"] = (None if d.get("part_of") in (None, TEMPLATE_ROOT)
                             else glob(d.get("part_of")))
@@ -45132,6 +45364,10 @@ class Match:
             if d.get("id"):
                 idmap[d["id"]] = nid
             d["__nid"] = nid
+        if made is not None:
+            made[TEMPLATE_ROOT] = parent.id
+            made.update((i, d["__nid"]) for i, d in zip(form_ids, part_list)
+                        if isinstance(i, str))
         # Segment chains reference the segment ahead via the `__follows` var
         # (an entity id); remap it like part_of so a transplanted snake body
         # keeps its chain. A `__follows` pointing at the head resolves to the
@@ -45565,8 +45801,11 @@ class Match:
             self._rebuild_turn_order()
             self._restamp_anchors_for(e.id)
             with template_route(kind):
+                made: Dict[str, str] = {}
                 log += self._apply_statblock_parts(e, sb.get("parts"),
-                                                   sb.get("facing"))
+                                                   sb.get("facing"), made)
+                log += self.restore_shares(sb.get("shares"), made,
+                                           sb.get("var_names"))
                 seg = sb.get("segments")
                 if seg:
                     log += self._apply_statblock_parts(e, seg,
@@ -45623,6 +45862,13 @@ class Match:
                     "default"])
             if w not in out and all(w.split(".")):
                 out.append(w)
+        # What it shares with units outside its body (#706) isn't its own to
+        # swap; a share inside the body goes with the old parts.
+        body = {p.id for p in self.entity_part_subtree(e.id)}
+        for r in self.var_shares:
+            if e.id in r["units"] and r["path"] not in out and any(
+                    u != e.id and u not in body for u in r["units"]):
+                out.append(r["path"])
         return out
 
     def _part_paths(self, root: "Entity") -> Dict[str, List["Entity"]]:
@@ -47110,6 +47356,9 @@ class Match:
                 g: {pid: p.to_dict() for pid, p in d.items()}
                 for g, d in self.group_passives.items()
             },
+            "var_shares": self.check_shares() or [
+                {k: (list(v) if isinstance(v, list) else v)
+                 for k, v in r.items()} for r in self.var_shares],
             "vars": copy.deepcopy(self.vars),
             "clamps": copy.deepcopy(self.clamps),
             "scheduled": copy.deepcopy(self.scheduled),
@@ -47468,6 +47717,7 @@ class Match:
         m.group_passives = {
             g: ps for g, ps in _holder_passives_from(
                 d.get("group_passives")).items() if g in m.groups}
+        m.var_shares = _var_shares_from(d.get("var_shares"), m.entities)
         raw_vars = d.get("vars", {})
         m.vars = copy.deepcopy(raw_vars) if isinstance(raw_vars, dict) else {}
         m.clamps = _store_clamps_from(d.get("clamps"))
@@ -51021,6 +51271,368 @@ class Match:
                 log += self.emit_event("group_emptied", {"group": name})
         return log
 
+    # ---- vars units share (#706) ----
+    # One hp pool, one ammo box, one rage counter held by several units.
+    # Each sharer keeps its own copy, so every read (an action, a clamp, a
+    # template, `!ent dump`) finds it where a unit's vars are; a write
+    # through any of them reaches all.
+
+    def shares_at(self, eid: str, path: str) -> List[Dict[str, Any]]:
+        """The share records of unit `eid` a write at `path` reaches: of
+        that path, of one above it, of ones inside it."""
+        return [r for r in self.var_shares if eid in r["units"]
+                and _paths_touch(r["path"], path)]
+
+    def share_mates(self, eid: str, path: Optional[str] = None) -> List[str]:
+        """The units sharing the var `path` (None: any var) with `eid`."""
+        out: Dict[str, None] = {}
+        for r in self.var_shares:
+            if eid in r["units"] and (path is None
+                                      or path == r["path"]
+                                      or path.startswith(r["path"] + ".")):
+                out.update((u, None) for u in r["units"]
+                           if u != eid and u in self.entities)
+        return list(out)
+
+    def share_value(self, e: "Entity", shares: List[Dict[str, Any]],
+                    path: str, old: Any, value: Any,
+                    bypass_clamp: bool) -> Any:
+        """`value`, about to be stored at `path` of `e`, held to the clamps
+        and var schemas of the units sharing it (raises where a schema
+        refuses it or a unit can't hold it)."""
+        for r in shares:
+            p = r["path"]
+            inner = path == p or path.startswith(p + ".")
+            for uid in r["units"]:
+                u = self.entities.get(uid)
+                if u is None or u is e:
+                    continue
+                if inner:
+                    check_no_value_ancestor(u.vars, path, f"`{uid}`")
+                    if not bypass_clamp:
+                        spec = self._effective_clamp(u, path)
+                        if spec is not None:
+                            value, _c = _apply_clamp(spec, old, value, u.vars)
+                    value = self.schema_checked(f"`{uid}`", u.vars, path,
+                                                value, about=uid)
+                else:
+                    part = _path_resolve({"v": value}, "v" + p[len(path):])
+                    if part is not _MISSING:
+                        self.schema_checked(f"`{uid}`", u.vars, p, part,
+                                            about=uid)
+        return value
+
+    def share_store(self, e: "Entity", shares: List[Dict[str, Any]],
+                    path: str) -> List[Tuple[str, str, str]]:
+        """After `e` stored (or lost) what `path` holds: the same on every
+        unit sharing it, their hooks not run yet (share_settle, with the
+        keys returned)."""
+        pending = SHARE_PENDING.get()
+        keys: List[Tuple[str, str, str]] = []
+        for r in shares:
+            p = r["path"]
+            at = path if path == p or path.startswith(p + ".") else p
+            now = _path_resolve(e.vars, at)
+            for uid in r["units"]:
+                u = self.entities.get(uid)
+                if u is None or u is e:
+                    continue
+                old = _path_resolve(u.vars, at)
+                if now is _MISSING and old is _MISSING:
+                    continue
+                private_scan_forget(self, uid)
+                if now is _MISSING:
+                    u._del_path(at)
+                else:
+                    u._set_path(at, _own_value(now))
+                key = (self.id, uid, at)
+                keys.append(key)
+                if pending is not None:
+                    pending.setdefault(key, old)
+        return keys
+
+    def share_settle(self, keys: List[Tuple[str, str, str]],
+                     quiet: bool = False) -> List[str]:
+        """The hooks and upkeep of the units share_store wrote: each once,
+        from what it held before to what it holds now (a hook's own write
+        meanwhile is part of that)."""
+        pending = SHARE_PENDING.get()
+        log: List[str] = []
+        for key in keys:
+            if pending is None or key not in pending:
+                continue
+            old = pending.pop(key)
+            u = self.entities.get(key[1])
+            if u is None:
+                continue
+            now = _path_resolve(u.vars, key[2])
+            if now is not _MISSING:
+                log += u.write_var(key[2], now, bypass_clamp=True,
+                                   _echo=(old,))
+            elif old is not _MISSING:
+                log += u.remove_var(key[2], allow_protected=True,
+                                    quiet=quiet, _echo=(old,))
+        return log
+
+    def share_path_problem(self, path: Any) -> Optional[str]:
+        """Why the var `path` can't be shared, None when it can: the engine
+        keeps something of the unit itself in it."""
+        if not isinstance(path, str) or not path.strip():
+            return "a shared var is named by its path (`hp`, `ammo.shells`)."
+        try:
+            check_store_path(path, "A shared var")
+        except VTTError as ex:
+            return str(ex)
+        bad = reserved_var_path_error(path, f"Sharing '{path}'")
+        if bad:
+            return bad
+        root = path.split(".", 1)[0]
+        if any(s.startswith("__") for s in path.split(".")):
+            return f"`{path}` is the engine's own bookkeeping."
+        r = self.rules
+        own = {str(r.get("team_var", "team")): "a unit's team",
+               str(r.get("footprint_width_var", "footprint_w")):
+                   "a unit's body width",
+               str(r.get("footprint_height_var", "footprint_h")):
+                   "a unit's body height",
+               str(r.get("atb_charge_var", "atb_charge")):
+                   "a unit's own turn charge",
+               "slots": "the seats a unit carries"}
+        for n in self.size_names():
+            own[str(n)] = "a unit's size"
+        if root in own:
+            return f"`{root}` is {own[root]}, which each unit keeps for itself."
+        return None
+
+    def share_vars(self, path: str, ids: List[str]
+                   ) -> Tuple[List[str], Any, List[str]]:
+        """Units `ids` share the var `path` from now on, joining the share
+        any of them is in: (everyone in it, the value it starts at, log).
+        The value is the first named unit's that holds one, held to every
+        sharer's clamp."""
+        bad = self.share_path_problem(path)
+        if bad:
+            raise VTTError(bad)
+        ids = list(dict.fromkeys(ids))
+        for i in ids:
+            if i not in self.entities:
+                raise NotFound(f"Entity '{i}' not found.")
+        everyone = list(ids)
+        for r in self.var_shares:
+            if r["path"] == path and any(u in ids for u in r["units"]):
+                everyone += [u for u in r["units"] if u not in everyone]
+        if len(everyone) < 2:
+            raise VTTError(f"sharing `{path}` takes two units or more.")
+        for r in self.var_shares:
+            who = next((u for u in r["units"] if u in everyone), None)
+            if who is not None and r["path"] != path \
+                    and _paths_touch(r["path"], path):
+                raise VTTError(
+                    f"`{who}` already shares `{r['path']}`, which overlaps "
+                    f"`{path}`; `!ent unshare {r['path']} {who}` first.")
+        value: Any = _MISSING
+        for i in everyone:
+            value = _path_resolve(self.entities[i].vars, path)
+            if value is not _MISSING:
+                break
+        if value is _MISSING:
+            raise VTTError(f"none of {', '.join(f'`{i}`' for i in everyone)} "
+                           f"has a var `{path}`: set it on one first.")
+        for i in everyone:
+            u = self.entities[i]
+            check_no_value_ancestor(u.vars, path, f"`{i}`")
+            spec = self._effective_clamp(u, path)
+            if spec is not None:
+                value, _c = _apply_clamp(spec, _MISSING, value, u.vars)
+            value = self.schema_checked(f"`{i}`", u.vars, path, value,
+                                        about=i)
+        log: List[str] = []
+        for i in everyone:
+            u = self.entities.get(i)
+            if u is not None and not same_value(
+                    _path_resolve(u.vars, path), value):
+                log += u.write_var(path, _own_value(value), bypass_clamp=True)
+        dead: List[str] = []
+        for r in [r for r in self.var_shares if r["path"] == path
+                  and any(u in everyone for u in r["units"])]:
+            dead += [d for d in r.get("dead", ()) if d not in dead]
+            self.var_shares.remove(r)
+        here = [i for i in everyone if i in self.entities]
+        if len(here) > 1:
+            self.var_shares.append({"path": path, "units": here,
+                                    **({"dead": dead} if dead else {})})
+            log += self.share_align(self.var_shares[-1])
+        for i in here:
+            u = self.entities.get(i)
+            if u is not None:
+                value = _path_resolve(u.vars, path)
+                break
+        return ([i for i in here if i in self.entities],
+                None if value is _MISSING else value, log)
+
+    def share_align(self, rec: Dict[str, Any],
+                    lead: Optional[str] = None) -> List[str]:
+        """Give every unit of share `rec` the value of unit `lead` (None:
+        the first that is here), their hooks run for the change."""
+        ids = [i for i in rec["units"] if i in self.entities]
+        lead = lead if lead in ids else (ids[0] if ids else None)
+        if lead is None:
+            return []
+        e = self.entities[lead]
+        now = _path_resolve(e.vars, rec["path"])
+        off = [i for i in ids if not same_value(
+            _path_resolve(self.entities[i].vars, rec["path"]), now)]
+        if not off:
+            return []
+        token = SHARE_PENDING.set({})
+        try:
+            keys = self.share_store(e, [{"path": rec["path"], "units": off}],
+                                    rec["path"])
+            log = self.share_settle(keys)
+        finally:
+            SHARE_PENDING.reset(token)
+        for i in off:
+            if self._var_event_depth:
+                self.note_hook_write(i)
+            elif i in self.entities:
+                log += self.check_death(i)
+        return log
+
+    def unshare_vars(self, path: Optional[str], ids: List[str]
+                     ) -> List[Tuple[str, str]]:
+        """Take units `ids` out of the shares of `path` (None: of every
+        var), each keeping the value it holds: the (path, unit) pairs."""
+        out: List[Tuple[str, str]] = []
+        for r in list(self.var_shares):
+            if path is not None and r["path"] != path:
+                continue
+            for i in ids:
+                if i in r["units"]:
+                    r["units"] = [u for u in r["units"] if u != i]
+                    out.append((r["path"], i))
+            self._share_checked(r)
+        return out
+
+    def _share_checked(self, rec: Dict[str, Any]) -> None:
+        """Drop share `rec` once nobody is left to share it with (a corpse
+        that may be revived into it counts)."""
+        rec["dead"] = [d for d in rec.get("dead", ())
+                       if self.find_corpse(d) is not None
+                       or any(mp.corpse_holds_part(d)
+                              for mp in self.maps.values())]
+        if len(rec["units"]) + len(rec["dead"]) < 2 or not rec["units"]:
+            self.var_shares[:] = [r for r in self.var_shares if r is not rec]
+        if not rec["dead"]:
+            del rec["dead"]
+
+    def _scrub_entity_from_shares(self, eid: str) -> None:
+        """Unit `eid` leaves the match: the others go on with the value. One
+        whose corpse stays is remembered, so two sharers killed one after
+        the other still know each other when they are revived."""
+        for r in [r for r in self.var_shares if eid in r["units"]]:
+            r["units"] = [u for u in r["units"] if u != eid]
+            r["dead"] = [d for d in r.get("dead", ()) if d != eid] + [eid]
+            self._share_checked(r)
+
+    def shares_among(self, ids: Iterable[str]) -> List[Dict[str, Any]]:
+        """The shares units `ids` have with each other (what a copy, a
+        template or a prefab of them takes along)."""
+        want = set(ids)
+        out = []
+        for r in self.var_shares:
+            units = [u for u in r["units"] if u in want]
+            if len(units) > 1:
+                out.append({"path": r["path"], "units": units})
+        return out
+
+    def restore_shares(self, recs: Any, idmap: Dict[str, str],
+                       names: Any = None) -> List[str]:
+        """The shares `recs` (shares_among, a saved form's `shares`) between
+        the units just made from it, `idmap` their ids there -> here,
+        `names` the var names (VAR_NAME_RULES) they were saved under."""
+        log: List[str] = []
+        for r in recs if isinstance(recs, list) else ():
+            path = r.get("path") if isinstance(r, dict) else None
+            path = _renamed_path(path, names, self.rules)
+            units = [u for u in dict.fromkeys(
+                idmap.get(i) for i in r.get("units") or ())
+                if u in self.entities] if path else []
+            if len(units) < 2 or self.share_path_problem(path) \
+                    or any(self.shares_at(u, path) for u in units):
+                continue
+            self.var_shares.append({"path": path, "units": units})
+            log += self.share_align(self.var_shares[-1])
+        return log
+
+    def _corpse_shares(self, ids: List[str]) -> List[Dict[str, Any]]:
+        """What the corpse of a body (`ids`: it and its parts) keeps of its
+        shares: every sharer of each, the dead ones with a corpse too."""
+        return [{"path": r["path"], "units": list(dict.fromkeys(
+                    list(r["units"]) + list(r.get("dead", ()))))}
+                for r in self.var_shares if any(i in r["units"] for i in ids)]
+
+    def _revive_shares(self, recs: Any, back: Set[str]) -> List[str]:
+        """The units a revive brought back (`back`) share again with those
+        of their old sharers who are here, taking the value they hold."""
+        log: List[str] = []
+        for r in recs if isinstance(recs, list) else ():
+            if not isinstance(r, dict) or self.share_path_problem(
+                    r.get("path")):
+                continue
+            path = r["path"]
+            mine = [u for u in r.get("units") or () if u in back
+                    and u in self.entities and not self.shares_at(u, path)]
+            others = [u for u in r.get("units") or () if u not in back
+                      and u in self.entities]
+            rec = next((s for u in others for s in self.var_shares
+                        if s["path"] == path and u in s["units"]), None)
+            if rec is None:
+                others = [u for u in others if not self.shares_at(u, path)]
+                if not mine or len(mine) + len(others) < 2:
+                    continue
+                rec = {"path": path, "units": others}
+                self.var_shares.append(rec)
+            if not mine:
+                continue
+            lead = next((u for u in rec["units"] if u in self.entities), None)
+            rec["units"] = rec["units"] + mine
+            if rec.get("dead"):
+                rec["dead"] = [d for d in rec["dead"] if d not in mine]
+                self._share_checked(rec)
+            log += self.share_align(rec, lead)
+        return log
+
+    def share_repair(self) -> List[str]:
+        """After the match's vars moved to other names: a unit that no
+        longer holds what its share does leaves it. Returns notes."""
+        notes: List[str] = []
+        for r in list(self.var_shares):
+            ids = [u for u in r["units"] if u in self.entities]
+            if not ids:
+                continue
+            now = _path_resolve(self.entities[ids[0]].vars, r["path"])
+            off = [i for i in ids if not same_value(_path_resolve(
+                self.entities[i].vars, r["path"]), now)]
+            for i in off:
+                r["units"] = [u for u in r["units"] if u != i]
+                notes.append(f"`{i}` holds another `{r['path']}` now and "
+                             f"left the share.")
+            if off:
+                self._share_checked(r)
+        return notes
+
+    def check_shares(self) -> None:
+        """FCS_SPATIAL_CHECK: every sharer holds the same value."""
+        for r in self.var_shares if SPATIAL_CHECK else ():
+            ids = [u for u in r["units"] if u in self.entities]
+            vals = [_path_resolve(self.entities[u].vars, r["path"])
+                    for u in ids]
+            for u, v in zip(ids, vals):
+                if not same_value(v, vals[0]):
+                    raise SpatialCheckError(
+                        f"`{u}` and `{ids[0]}` share `{r['path']}` but hold "
+                        f"{v!r} and {vals[0]!r}")
+
     # ---- atomic group movement ----
     # Apply the same move sequence to every member of a group at once.
     # The two key properties:
@@ -52166,7 +52778,8 @@ _TEMPLATE_IDENTITY_KEYS = ("id", "x", "y", "map", "part_of", "mounted_on",
 # and the library metadata. Any other key is dropped with a note (Y3: a
 # misspelled `statuses` stored, shown and ignored at spawn).
 _ENTITY_TEMPLATE_KEYS = ("name", "vars", "status", "passives", "clamps",
-                         "facing", "parts", "segments", "var_names", "maps")
+                         "facing", "parts", "segments", "var_names", "maps",
+                         "shares")
 
 
 def check_template_name(name: Any, legacy: bool = False) -> str:
@@ -52951,6 +53564,13 @@ def check_template(data: Any, name: str,
         else:
             raise VTTError(f"Template `{name}`: `parts` must be a list or an "
                            f"object.")
+    if "shares" in d:
+        # Vars its units hold as one (#706), checked for shape: an id that
+        # names none of them is passed over at the spawn.
+        d["shares"] = checked_share_records(d["shares"],
+                                            f"Template `{name}`")
+        if not d["shares"]:
+            del d["shares"]
     if "maps" in d:
         # The maps the unit carries (#509), as a prefab holds them; the
         # vehicle of each outermost map is the unit itself (TEMPLATE_ROOT).
@@ -55003,6 +55623,8 @@ class MatchManager:
             with template_route(TEMPLATE_QUIET if move else "copy"):
                 self._spawn_copies(src, dest, e, order, idmap, tx, ty, log,
                                    dmap)
+                log.extend(dest.restore_shares(src.shares_among(order),
+                                               idmap, e.var_names))
         except Exception:
             _rollback_match(dest, self, pre_dest)
             raise

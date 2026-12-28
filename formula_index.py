@@ -1517,6 +1517,8 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "var_copy": {"src_path": _V, "dest_path": _V},
     "var_move": {"src_path": _V, "dest_path": _V},
     "var_count": {"path": _V}, "var_del": {"path": _V},
+    "var_share": {"path": _V}, "var_unshare": {"path": _V},
+    "var_sharers": {"path": _V},
     "var_get": {"path": _V}, "var_has": {"path": _V},
     "var_has_key": {"path": _V, "key": None}, "var_keys": {"path": _V},
     "var_max_key": {"path": _V}, "var_min_key": {"path": _V},

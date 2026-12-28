@@ -5747,6 +5747,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     #   var_del(eid, "path")          -> bool (True iff existed; routes
     #                                    through remove_var)
     "var_keys", "var_has", "var_get", "var_set", "var_del",
+    # Vars several units hold as one (#706).
+    "var_share", "var_unshare", "var_sharers",
     # Generic container convenience: var_add (create-or-increment a numeric
     # var), var_move (move a var/subtree between entities — loot/give),
     # var_sum_field (sum a nested field across a container's children). Plus
@@ -6149,7 +6151,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "status_layer_set", "status_layer_remove",
     "status_counter_add", "status_counter_set",
     "declare_winner",
-    "var_set", "var_del", "var_clear",
+    "var_set", "var_del", "var_clear", "var_share", "var_unshare",
     "var_add", "var_move", "var_copy", "item_add", "item_consume",
     "match_var_set", "match_var_del",
     "set_facing", "face_toward", "set_name",
@@ -6188,7 +6190,7 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "current_team", "side_units", "unit_done", "usable_actions",
     "sprite_effects_of",
     "actions_used", "actions_used_list", "action_get", "action_var_path",
-    "passive_get",
+    "passive_get", "var_sharers",
     "reactions_used", "reactions_picked", "reactions_picked_list",
     "teams", "group_names", "entities_in_cells", "own_turns", "fits_at",
     "split_units", "format_duration", "parse_duration",
@@ -11687,6 +11689,57 @@ class FormulaEngine:
             engine._note_affected(eid)
             return True
 
+        def _share_paths(path: Any, who: str) -> List[str]:
+            paths = [path] if isinstance(path, str) else path
+            if not isinstance(paths, (list, tuple)) or not paths or not all(
+                    isinstance(p, str) and p for p in paths):
+                raise FormulaError(f"{who}: path is a var path or a list of "
+                                   f"them.")
+            return list(paths)
+
+        def _share_ids(ids: Any, who: str) -> List[str]:
+            if not isinstance(ids, (list, tuple)):
+                ids = [ids]
+            return list(dict.fromkeys(_eid(i) for i in ids))
+
+        def _var_share(path: Any, ids: Any) -> list:
+            """var_share(path, ids): the units `ids` hold the var `path` (a
+            list: several vars) as one from now on (`!ent share`): a change
+            on any of them is a change on all, held to the tightest of their
+            clamps. It starts at the value of the first unit listed that has
+            one; a unit already sharing it brings its sharers along. Returns
+            the ids of everyone sharing it."""
+            out: List[str] = []
+            try:
+                for p in _share_paths(path, "var_share(path, ids)"):
+                    here, _v, log = match.share_vars(
+                        p, _share_ids(ids, "var_share"))
+                    match.surface_log(log)
+                    out += [i for i in here if i not in out]
+            except VTTError as ex:
+                raise FormulaError(f"var_share: {ex}")
+            for i in out:
+                engine._note_affected(i)
+            return out
+
+        def _var_unshare(path: Any, ids: Any) -> int:
+            """var_unshare(path, ids): the units `ids` stop sharing the var
+            `path` (a list: several vars; "all": every var), each keeping the
+            value it holds. Returns how many shares were left."""
+            got = _share_ids(ids, "var_unshare")
+            if path == "all":
+                return len(match.unshare_vars(None, got))
+            return sum(len(match.unshare_vars(p, got)) for p in
+                       _share_paths(path, "var_unshare(path, ids)"))
+
+        def _var_sharers(eid_t: Any, path: Any) -> list:
+            """var_sharers(eid, path): the ids of the other units holding the
+            var `path` as one with this unit (var_share), [] for none."""
+            if not isinstance(path, str) or not path:
+                raise FormulaError("var_sharers(eid, path): path must be a "
+                                   "non-empty string.")
+            return match.share_mates(_eid(eid_t), path)
+
         def _var_add(eid_t: Any, path: Any, delta: Any) -> Any:
             """var_add(eid, path, delta): create-or-increment a NUMERIC var at
             a dotted path — sets it to `delta` if absent, else adds `delta` to
@@ -11968,6 +12021,9 @@ class FormulaEngine:
         ns["var_get"]  = _var_get
         ns["var_set"]  = _var_set
         ns["var_del"]  = _var_del
+        ns["var_share"] = _var_share
+        ns["var_unshare"] = _var_unshare
+        ns["var_sharers"] = _var_sharers
         ns["var_add"]  = _var_add
         ns["var_move"] = _var_move
         ns["var_copy"] = _var_copy
@@ -19527,7 +19583,12 @@ class FormulaEngine:
         makes is judged as the action's (#308), one from a passive or a
         hook the action set off as theirs."""
         from action import ActionEngineFault
+        from logic import SHARE_HITS
         token = ACTION_PROGRAM.set(action_mode)
+        # A formula's hits on a shared pool count together (#706); an
+        # action's programs share their attempt's count.
+        hits = None if action_mode or not self._match.var_shares \
+            else SHARE_HITS.set([])
         try:
             return self._eval_program_impl(src, ctx, action_mode=action_mode,
                                            **kw)
@@ -19540,6 +19601,8 @@ class FormulaEngine:
             raise FormulaError(ef.message)
         finally:
             ACTION_PROGRAM.reset(token)
+            if hits is not None:
+                SHARE_HITS.reset(hits)
 
     def _eval_program_impl(self, src: str, ctx: EvalCtx,
                      *, action_mode: bool = False,

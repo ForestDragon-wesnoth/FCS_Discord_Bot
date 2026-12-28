@@ -21098,7 +21098,7 @@ SCENARIO 738 — Tab completion: commands, subcommands, literal words and option
 ?tab "!undo "
 ?? candidates: command  round  to  turn
 ?tab "!help ent s"
-?? set_var  set_vars  spawn_from_var  status  store_entity_into_var  swap
+?? set_var  set_vars  share  spawn_from_var  status  store_entity_into_var  swap
 ?tab "!batch ent hp hero 5 ; ent tp h"
 ?? candidates: healer  hero
 ?tab ent
@@ -73124,3 +73124,238 @@ Expected: a player under red's view reads the data of a group holding a red
 unit, whoever else is in it; a group of blue units alone reads like a
 missing one, as does an empty group. `all` opens every group's, `host` none.
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1826 — One hp pool for two units: !ent share, the tightest clamp, each unit's own hooks, deaths with credit, revives (#706)
+----------------------------------------------------------------------
+!match new k K 10 8
+!match use k
+!ent add ann Ann 20 1 1 5 team=red rage=2
+!ent add bob Bob 12 3 1 4 team=red
+!ent add ogre Ogre 30 5 5 3 team=blue footprint_w=2 footprint_h=2
+!passive add ann seen on_var_changed target=hp "say('ann saw ' + str(old_value) + ' to ' + str(new_value))"
+!passive add bob seen on_var_changed target=hp "say('bob saw ' + str(old_value) + ' to ' + str(new_value))"
+!ent share hp ann bob
+?? `ann`, `bob` share `hp`, at 12. >> ann saw 20 to 12
+!ent damage bob 5
+?? takes 5 damage. >> bob saw 12 to 7 >> ann saw 12 to 7
+!assert "entity[ann].hp == 7 and entity[bob].hp == 7 and entity[ann].max_hp == 20"
+!ent heal ann 50
+?? recovers 5 hp (45 over). >> ann saw 7 to 12 >> bob saw 7 to 12
+!eval "entity[ann].hp -= 2"
+!assert "entity[bob].hp == 10 and var_sharers('bob', 'hp') == ['ann'] and var_sharers('ogre', 'hp') == []"
+!ent hp bob 9
+!assert "entity[ann].hp == 9"
+!ent info bob
+?? Shared: `hp` with `ann`
+!ent share list
+?? - `hp`: `ann`, `bob`, at 9
+!passive remove ann seen
+!passive add ann ward on_var_changed target=hp condition="new_value < 5" "entity[self].hp = 5"
+!ent damage bob 6
+?? bob saw 9 to 3 >> bob saw 3 to 5
+!assert "entity[ann].hp == 5 and entity[bob].hp == 5"
+!passive remove ann ward
+!ent damage bob 50 from=ogre
+?? **Bob** (`bob`) died (Ogre). >> **Ann** (`ann`) died (Ogre).
+!ent revive ann
+!ent damage ann 4
+!ent revive bob
+!assert "entity[ann].hp == 16 and entity[bob].hp == 16 and var_sharers('ann', 'hp') == ['bob']"
+!ent damage bob 5
+!assert "entity[ann].hp == 11 and entity[bob].hp == 11"
+!ent remove bob
+!ent hp ann -1
+!assert "entity[ann].hp == 10 and var_sharers('ann', 'hp') == []"
+!undo command 2
+!assert "entity[ann].hp == 11 and var_sharers('ann', 'hp') == ['bob']"
+!as restart
+!match use k
+!ent hp ann 3
+!assert "entity[bob].hp == 3"
+Expected: the pool starts at the first named unit's hp under both units'
+clamps (20 held to Bob's 12), a change on one is a change on both, and each
+one's hooks run, the hit one's first (Ann's ward then lifts both back to 5,
+which Bob sees as a change of its own). One hit ends both, one line each, credited
+to the ogre. A revive takes the living twin's value (Bob comes back at Ann's
+16, not at his full 12), a unit that leaves keeps nobody waiting, and the
+share survives an undo and a restart.
+
+SCENARIO 1827 — Shared vars on bodies and copies: a hydra's heads, clones, templates, prefabs, transforms, unshare and renames (#706)
+----------------------------------------------------------------------
+!match new k K 14 10
+!match use k
+!system set default part_damage_to_main_percent_default 50
+!ent add hydra Hydra 40 1 1 5 team=red footprint_w=2 footprint_h=2
+!part add hydra hydra_head Head 40 40
+!part add hydra hydra_tail Tail 40 40
+!ent share hp hydra hydra_head hydra_tail
+!ent damage hydra_head 10
+?? **Head** (`hydra_head`) takes 10 damage.
+?! **Hydra** (`hydra`) takes
+!assert "entity[hydra].hp == 30 and entity[hydra_tail].hp == 30"
+!ent clone hydra hydra2 6 1
+!template save hydra beast
+!template spawn beast 10 1
+!prefab save nest 1 1 2 2
+!prefab stamp nest 1 5
+!assert "len(var_sharers('hydra2', 'hp')) == 2 and var_sharers('beast', 'hp') == ['beast_head', 'beast_tail'] and var_sharers('hydra3', 'hp') == ['hydra3_head', 'hydra3_tail']"
+!ent damage hydra3_tail 5
+!assert "entity[hydra3].hp == 25 and entity[hydra].hp == 30 and entity[beast].hp == 30 and entity[hydra2].hp == 30"
+!ent damage hydra_tail 100
+?? **Tail** (`hydra_tail`) died. >> **Hydra** (`hydra`) died.
+!ent revive hydra
+!assert "entity[hydra_head].hp == 40 and len(var_sharers('hydra', 'hp')) == 2"
+!ent add bear Bear 60 12 8 1 team=blue
+!ent add ann Ann 9 8 8 2 team=red mana=4
+!ent add bob Bob 9 9 8 2 team=red
+!ent share hp,mana ann bob
+?? share `hp`, at 9. >> share `mana`, at 4.
+!ent transform ann bear form
+!assert "entity[ann].hp == 9 and entity[ann].max_hp == 60"
+!ent damage ann 3
+!ent revert ann form
+!assert "entity[ann].hp == 6 and entity[bob].hp == 6 and entity[ann].mana == 4"
+!var rename mana focus
+!eval "entity[bob].focus -= 3"
+!assert "entity[ann].focus == 1"
+!system set default hp_var life
+!ent damage ann 2
+!assert "entity[bob].life == 4"
+!system set default hp_var hp
+!ent unshare hp bob
+?? `bob` keeps its own `hp` from now on.
+!ent damage ann 1
+!assert "entity[bob].hp == 4 and entity[ann].hp == 3 and var_sharers('ann', 'focus') == ['bob']"
+!match clone k2
+!match use k2
+!eval "entity[bob].focus = 7"
+!assert "entity[ann].focus == 7"
+!match use k
+!assert "entity[ann].focus == 1"
+Expected: heads and body lose one pool once (the head's 50% share to its
+body is of a pool the body already lost from), and every copy, a clone, a
+template's unit, a prefab's, a cloned match's, shares among its own units
+only. Killing any of them ends the body, and a revive brings the whole share
+back. A form keeps the shared pool of the unit wearing it. A renamed var,
+the hp var among them, stays shared.
+
+SCENARIO 1828 — shared_pool_hits: a blast over both twins takes twice, or what the hardest-hit one took (#706)
+----------------------------------------------------------------------
+!match new k K 10 8
+!match use k
+!ent add mage Mage 20 1 1 5 team=red
+!ent add ann Ann 30 4 4 4 team=blue footprint_w=2 footprint_h=2
+!ent add bob Bob 30 6 4 3 team=blue
+!ent share hp ann bob
+!ent set_var mage kit.actions.blast.target none
+!ent set_var mage kit.actions.blast.body "for u in entities_in_area(5, 4, 2):\n    deal_damage(u, 8 if u == 'ann' else 5)"
+!action mage blast
+!assert "entity[ann].hp == 17 and entity[bob].hp == 17"
+!ent hp ann 30
+!system set default shared_pool_hits highest
+!action mage blast
+?? **Ann** (`ann`) takes 8 damage >> 0 of the 5 damage counts (shared_pool_hits highest). >> **Bob** (`bob`) takes 0 damage
+!assert "entity[ann].hp == 22 and entity[bob].hp == 22"
+!action mage blast
+!assert "entity[bob].hp == 14"
+!eval "deal_damage('bob', 5)\ndeal_damage('ann', 8)\nheal('bob', 2)"
+!assert "entity[bob].hp == 8"
+!ent damage ann 1
+!ent damage bob 1
+!assert "entity[ann].hp == 6"
+!func def zap u "deal_damage(u, 5)\nmount(u, 'mage', 'saddle')"
+!foreach team=blue ; ent damage $id 3
+!assert "entity[ann].hp == 3"
+!undo command 1
+!eval "attempt('zap', 'ann')\ndeal_damage('bob', 2)"
+!assert "entity[ann].hp == 4"
+!gpassive add burn on_round_start "deal_damage(self, 1) if status_has(self, 'fire') else 0"
+!status apply ann fire
+!status apply bob fire
+!turn next
+!turn next
+!turn next
+!assert "entity[ann].hp == 2"
+Expected: under `each` a blast of 8 on Ann and 5 on Bob takes 13 from their
+pool. Under `highest` it takes 8, Bob's line reading 0 with a note saying
+why; the next blast is an attempt of its own. In one `!eval` the pool loses
+the harder hit (5, then 3 more of the 8) and healing counts apart. Two typed
+hits are two attempts, a `!foreach` sweep one, and a hit an attempt() took
+back doesn't count. Two burns are two passives firing, so both take.
+
+SCENARIO 1829 — What can't be shared, a shared container, schemas and bounds of every sharer, formulas, private vars and the fogged view (#706)
+----------------------------------------------------------------------
+!match new k K 10 8
+!match use k
+!ent add ann Ann 20 1 1 5 team=red ammo.shells=6 ammo.tracer=2
+!ent add bob Bob 20 2 1 4 team=red
+!ent add cat Cat 20 9 8 3 team=blue
+!ent share team ann bob
+?? ❌ `team` is a unit's team, which each unit keeps for itself.
+!ent share footprint_w ann bob
+?? ❌ `footprint_w` is a unit's body width
+!ent share hp ann
+?? ❌ Sharing takes two units or more
+!ent share luck ann bob
+?? ❌ none of `ann`, `bob` has a var `luck`: set it on one first.
+!ent share hp ann nobody
+?? ❌
+!ent share ammo bob ann
+?? `bob`, `ann` share `ammo`.
+!ent share ammo.shells ann cat
+?? ❌ `ann` already shares `ammo`, which overlaps `ammo.shells`; `!ent unshare ammo ann` first.
+!ent set_var bob ammo.slug 1
+!eval "var_add('bob', 'ammo.shells', -1)"
+!ent unset_var ann ammo.tracer
+!assert "entity[ann].ammo.shells == 5 and entity[ann].ammo.slug == 1 and not var_has('bob', 'ammo.tracer')"
+!clamp add bob ammo.shells min=2
+!ent set_var ann ammo.shells 0
+!assert "entity[ann].ammo.shells == 2 and entity[bob].ammo.shells == 2"
+!ent set_var ann ammo 5
+!assert "entity[bob].ammo == 5"
+!eval "var_share('ammo', ['ann', 'cat'])"
+?? ['ann', 'cat', 'bob']
+!assert "entity[cat].ammo == 5"
+!eval "var_unshare('all', ['bob', 'ann'])"
+?? 2
+!assert "var_sharers('ann', 'ammo') == [] and entity[cat].ammo == 5"
+!eval "var_share(['hp', 'max_hp'], ['ann', 'cat'])"
+!ent set_var cat max_hp 40
+!ent heal ann 50
+!assert "entity[ann].max_hp == 40 and entity[cat].max_hp == 40 and entity[cat].hp == 40"
+!ent unset_var ann hp
+?? ❌
+!ent dump ann
+?? "hp": 40
+!ent hp ann $(var_share('hp', ['ann', 'bob']))
+?? ❌
+!ent share hp bob ann
+!assert "var_sharers('cat', 'hp') == ['bob', 'ann']"
+!ent share list
+?? - `hp`: `bob`, `ann`, `cat`
+!system set default fog_enabled_by_default true
+!system set default fog_los off
+!system set default default_entity_vars {"fog_vision_radius": 3}
+!ent set_var ann fog_vision_radius 3
+!ent set_var bob fog_vision_radius 3
+!as view red
+!as player pat
+!ent share list
+?? - `hp`: `bob`, `ann`
+?! cat
+!ent info ann
+?? Shared: `hp` with `bob`
+?! cat
+!ent share hp ann bob
+?! share `hp`, at
+!as host
+!as view omniscient
+!ent share list cat
+?? `cat` shares `max_hp` with `ann`; `hp` with `bob`, `ann`.
+HARNESS-ALLOWS-ERRORS
+Expected: the engine's own per-unit vars, unknown vars and a lone unit are
+refused, and so is a share overlapping another. A shared container is shared
+whole: a key added, changed or removed under it reaches everyone, held to
+Bob's clamp wherever it is written, and replacing it replaces it for all.
+Naming a unit that already shares brings its sharers along. A player under a
+fogged view reads the sharers that view sees, and can't share anything.

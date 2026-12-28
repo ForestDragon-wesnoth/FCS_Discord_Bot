@@ -1,7 +1,7 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Gamerules
 
-474 rules, as `!help rule <rule>` describes them. `!system set <system> <rule> <value>` changes one for a game system.
+476 rules, as `!help rule <rule>` describes them. `!system set <system> <rule> <value>` changes one for a game system.
 
 ### action_actor_gone_message_format
 
@@ -953,9 +953,16 @@ The line naming the vehicle a unit rides: the VEHICLE's entity_info_format place
 ### entity_description_sections
 
 Allowed: str  
-Default: `'header, vitals, size, statuses, tags, data, actions, passives, parts, mount'`
+Default: `'header, vitals, size, statuses, tags, data, actions, passives, parts, mount, shares'`
 
-The sections `!ent info <id>` prints, in this order: header, vitals, size, statuses, tags, data, actions, passives, parts, mount. Each has its own entity_description\_&lt;section>\_format rule; a section with nothing to show (no statuses, sizes off, no readable vars) is left out. Drop a word to drop the section.
+The sections `!ent info <id>` prints, in this order: header, vitals, size, statuses, tags, data, actions, passives, parts, mount, shares. Each has its own entity_description\_&lt;section>\_format rule; a section with nothing to show (no statuses, sizes off, no readable vars) is left out. Drop a word to drop the section.
+
+### entity_description_shares_format
+
+Allowed: str  
+Default: `'Shared: {items}'`
+
+The description's line about the vars the unit holds as one with others (`!ent share`): `{items}` names each var the reader may read and the sharers the viewer can see (left out without any, and under a disguise).
 
 ### entity_description_shown_vars
 
@@ -2375,6 +2382,13 @@ Allowed: dict
 Default: `{}`
 
 Vars merged onto a segment when it is PROMOTED to a head by a `split` sever (dotted paths -> values, like default_entity_vars; applied only to keys missing on the promoted segment), typed as a JSON object: '{"color": "red", "speed": 4}'. The home for the head's actions / passives / AI vars so each severed worm comes up fully functional. Per-snake override: the original head's `__segment_split_head_template` var (an inline dict).
+
+### shared_pool_hits
+
+Allowed: enum: each, highest  
+Default: `'each'`
+
+What a pool several units share (`!ent share`) loses or gains when one attempt hits several of them: `each` (default) every hit in full, so a blast over both twins takes twice; `highest` what its hardest-hit sharer took. One attempt is an action's (its halves included), one formula's outside an action (a passive, a tick, `!eval`), or the `!ent damage` lines of one `!foreach`; damage and healing count apart, and the fragments of a spread hit always add up.
 
 ### show_borders
 

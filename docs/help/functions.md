@@ -1,7 +1,7 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Formula functions
 
-497 functions, as `!help function <name>` describes them.
+500 functions, as `!help function <name>` describes them.
 
 ### abs
 
@@ -3132,6 +3132,20 @@ a randomly-chosen immediate- child key. None if path missing / non-dict / empty.
 *changes the match (not allowed in $() arguments).*  
 runtime-path equivalent of entity[eid].path = value, var hooks included — the same as the static-path form, just with a computed path. Returns the written value. `eid` may be a corpse or a store (`group:sq`, `team:red`, `zone:<name>`, `map:<name>`, `match`), whose writes fire no var hooks.
 
+### var_share
+
+`var_share(path, ids)`
+
+*changes the match (not allowed in $() arguments).*  
+the units `ids` hold the var `path` (a list: several vars) as one from now on (`!ent share`): a change on any of them is a change on all, held to the tightest of their clamps. It starts at the value of the first unit listed that has one; a unit already sharing it brings its sharers along. Returns the ids of everyone sharing it.
+
+### var_sharers
+
+`var_sharers(eid, path)`
+
+*reads the match; usable in $().*  
+the ids of the other units holding the var `path` as one with this unit (var_share), [] for none.
+
 ### var_sum
 
 `var_sum(eid, path="")`
@@ -3145,6 +3159,13 @@ sum of the immediate-child numeric values at the dotted vars path. Non-numeric c
 
 *reads the match; usable in $().*  
 sum a named sub-FIELD across the immediate children of a container var — e.g. var_sum_field(hero, "inventory", "weight") totals each item's .weight. Non-dict children, or children lacking a numeric `field`, are skipped. Read-only (the companion to var_sum, which only sums a path's direct numeric children — not a nested field).
+
+### var_unshare
+
+`var_unshare(path, ids)`
+
+*changes the match (not allowed in $() arguments).*  
+the units `ids` stop sharing the var `path` (a list: several vars; "all": every var), each keeping the value it holds. Returns how many shares were left.
 
 ### visible_entities
 

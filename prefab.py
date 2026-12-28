@@ -16,6 +16,9 @@ The agreed design is docs/zones_prefabs_design.md §5-§9. A prefab holds:
    "group_data": {group: {...}}, "group_passives": {group: {id: passive}},
                                             what those groups hold (#701; only
                                             when one does)
+   "shares": [{"path": var path, "units": [saved id, ...]}],
+                                            the vars its units hold as one
+                                            (#706; only when some do)
    "voids": [[dx, dy], ...],                the rectangle's void cells (only
                                             when it has some)
    "definitions": {library: {name: entry}}, the match-level definitions the
@@ -64,7 +67,7 @@ _FOOTPRINT_RULES = ("footprint_width_var", "footprint_height_var")
 _PREFAB_KEYS = ("kind", "width", "height", "system", "definitions_all",
                 "var_names", "tiles", "corpses", "zones", "units", "groups",
                 "definitions", "saved_by", "saved_by_name", "tags", "voids",
-                "maps", "group_data", "group_passives")
+                "maps", "group_data", "group_passives", "shares")
 
 
 def check_prefab_name(name: Any) -> str:
@@ -191,6 +194,9 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
             if m.group_passives.get(g):
                 data.setdefault("group_passives", {})[g] = {
                     pid: p.to_dict() for pid, p in m.group_passives[g].items()}
+    shared = m.shares_among(saved_ids)          # #706
+    if shared:
+        data["shares"] = shared
     data["definitions"] = collect_definitions(mgr, m, data, definitions_all)
     # One note each: two units built on one lost partial say the same.
     return data, list(dict.fromkeys(notes))
@@ -751,6 +757,10 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
                                                 for i in members):
             raise VTTError(f"{who}: group `{g}` must list units "
                            f"of the prefab.")
+    if "shares" in d:
+        d["shares"] = logic.checked_share_records(d["shares"], who, ids)
+        if not d["shares"]:
+            del d["shares"]
     for key in ("group_data", "group_passives"):
         held = d.get(key, {})
         if not isinstance(held, dict) or not all(
@@ -1725,6 +1735,12 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
                 for oid in members:
                     if idmap.get(oid) in m.entities:
                         m.add_to_group(g, idmap[oid])
+            saved_as = {u.get("id"): u.get("var_names")
+                        for u in pf.get("units") or ()}
+            for r in pf.get("shares") or ():
+                log += m.restore_shares([r], idmap, next(
+                    (saved_as[u] for u in r["units"] if saved_as.get(u)),
+                    None))
             for zn in new_zones:
                 log += m.zone_made(zn, surface=False)
         all_units = [idmap[u["id"]] for lv in [{"units": units}]
