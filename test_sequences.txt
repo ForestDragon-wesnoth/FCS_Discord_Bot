@@ -18518,7 +18518,7 @@ SCENARIO 676 — words past the end of a command's usage are refused
 ?? Unexpected `b`
 !turn next 2
 ?? Unexpected `2`
-!system rules spaceship
+!system rules default spaceship
 ?? Unexpected `spaceship`
 !map layer list x
 ?? usage: `!map layer <list | <name> <on|off>> [map=<map>]`
@@ -18545,7 +18545,7 @@ SCENARIO 676 — words past the end of a command's usage are refused
 
 Expected: HARNESS-ALLOWS-ERRORS. A word past the end of a command's usage used
 to be dropped without a word: `!ent remove a b` removed only a, `!turn next 2`
-advanced one turn, `!system rules spaceship` listed every rule. The
+advanced one turn, `!system rules default spaceship` listed every rule. The
 dispatcher now reads the usage string of the subcommand (or the root's forms)
 and refuses positional words past its end, naming the matching form. A
 mistyped subcommand of a root with a bare form gets a hint. Options
@@ -58873,6 +58873,11 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 !system func def default sysf who "say('mk_system')"
 !search mk_system system
 ?? - system `default` function `sysf` line 1: `say('mk_system')`
+!system rule new default stormy formula default="'mk_rdef'" params=n
+!system set default stormy "'mk_rset' + str(n)"
+!search mk_r system
+?? - system `default` custom rule `stormy` default line 1: `'mk_rdef'`
+?? - system `default` custom rule `stormy` line 1: `'mk_rset' + str(n)`
 !system linekind set default lk "when:'mk_lkind' == ''"
 !search mk_lkind system
 ?? - system `default` line kind `lk` line 1: `'mk_lkind' == ''`
@@ -71579,3 +71584,247 @@ SCENARIO 1794 — functions in any order, quiet evals in scripts, lists of words
 Expected: a function may call one defined later; an eval line that gives nothing
 says nothing inside a macro or a batch.
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1795 — Custom gamerules: a system's own rules, checked like the engine's (#715)
+----------------------------------------------------------------------
+!match new cr cr 8 6
+!match use cr
+!ent add gob Gob 20 5 3 3 team=red
+!system rule new default storm_strength int default=5 min=0 max=20 desc=How hard the storm blows
+?? New custom rule on `default` >> `storm_strength` = `5` (default) — How hard the storm blows >> 0-20
+!system rule new default mood text default=calm choices=calm,wild
+!system rule new default storm_damage formula params=target,bonus=0 default=rule_get('storm_strength') + bonus desc="damage a round"
+!assert "rule_get('storm_strength') == 5 and rule_get('mood') == 'calm'"
+!system set default storm_strength 12
+?? `storm_strength` (custom rule of `default`) on `default` = `12`
+!system set default storm_strength 50
+?? takes a number between 0 and 20
+!system set default mood WILD
+!system set default mood odd
+?? takes one of `calm`, `wild`
+!system set default storm_damage rule_get('storm_strength') * 2 + entity[target].hp + bonus
+!eval [rule_eval('storm_damage', target='gob'), rule_eval('storm_damage', target='gob', bonus=1)]
+?? `[44, 45]`
+!eval rule_eval('storm_damage')
+?? needs `target`
+!passive add gob storm on_turn_start "entity[self].hp -= rule_get('storm_strength')" condition="rule_get('mood') == 'wild'"
+!turn next
+!assert "entity[gob].hp == 8"
+!help rule storm_strength
+?? A custom rule of `default` (the engine itself does nothing with it >> Allowed: a whole number, 0-20 >> `12` (set by this system)
+!help rule hp_var
+?! custom rule
+!system rule new default hp_var int default=1
+?? `hp_var` is an engine rule
+!system rule edit default storm_strength max=4
+?? the default must be
+!system rule edit default storm_strength max=10
+?? sets `storm_strength` to `12`, which the rule wouldn't take any more
+!system rules default
+?? Custom rules of `default` >> `storm_strength` >> The engine's rules
+!system unset default storm_strength
+!assert "rule_get('storm_strength') == 5"
+!system set default nosuchrule 5
+?? Unknown setting
+
+Expected: a declared rule sets, reads, refuses and prints as an engine rule does,
+and every reply says it is a custom one.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1796 — Custom gamerules: inheritance, renames, deletes, undo, files (#715)
+----------------------------------------------------------------------
+!match new cr cr 8 6
+!match use cr
+!system rule new default gale int default=5
+!system rule new default gust formula params=n default=rule_get('gale') * n
+!func def blow "" rule_get('gale') + 1
+!system new kid parent=default
+!system set kid gale 9
+!match new km km 5 5 system=kid
+!system rule list kid
+?? `gale` = `9` (set here) >> from `default` >> `gust`
+!system rule rename kid gale wind
+?? rename it there
+!system rule rename default gale wind
+?? Rewrote 2 stored formula(s) >> `rule_get('wind') + 1` >> `rule_get('wind') * n`
+!eval [blow(), rule_eval('gust', n=3)]
+?? `[6, 15]`
+!match use km
+!eval [rule_get('wind'), rule_eval('gust', n=2)]
+?? `[9, 18]`
+!match use cr
+!system undo 1
+?? Undid 1 server-wide edit(s) >> Rewrote 1 stored formula(s) >> match `cr` function `blow` line 1: `rule_get('gale') + 1`
+!eval blow()
+?? `6`
+!system rule remove default gale
+?? is still used by 3 stored formula(s)
+!system rule remove default gale confirm
+?? Deleted
+!eval blow()
+?? ❌
+!system undo 1
+!eval blow()
+?? `6`
+!system rule remove kid gale confirm
+?? hides the inherited one
+!system rule list kid
+?? Hidden here: `gale`
+!system unset kid custom_rules:gale
+!system set kid gale 7
+!system export kid kidfile chain=flatten
+!system import kidfile as=kid2
+!system rule list kid2
+?? `gale` = `7` (set here)
+!system diff default kid2
+?? `gale` (custom rule): `default` = `5`
+!as restart
+!match use km
+!eval [rule_get('gale'), rule_eval('gust', n=2)]
+?? `[7, 14]`
+
+Expected: a child system reads and overrides its parent's custom rules; a rename
+rewrites the formulas naming the rule.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1797 — A custom rule and a later engine rule of the same name (#715)
+----------------------------------------------------------------------
+!match new cr cr 8 6
+!match use cr
+!system rule new default turn_modes text default=mine
+!system set default turn_modes ours
+!assert "rule_get('turn_modes') == 'ours'"
+?file replace systems.json "turn_modes" "turn_mode"
+!as restart
+!match use cr
+!assert "rule_get('turn_mode') == 'ours'" formulas read the custom rule
+!turn
+?! ours
+!system rule list default
+?? `turn_mode` = `'ours'` >> The engine has a rule `turn_mode` too
+!help rule turn_mode
+?? A custom rule of `default` >> The engine has a rule `turn_mode` too
+!system rule rename default turn_mode my_mode
+!assert "rule_get('turn_mode') == 'unit' and rule_get('my_mode') == 'ours'"
+!system set default turn_mode team
+?? .turn_mode = 'team'
+
+Expected: a save whose custom rule has the name of a rule a newer engine added
+loads with both; formulas read the custom one until it is renamed.
+
+SCENARIO 1798 — Rulebook data: numbers and tables a system keeps (#716)
+----------------------------------------------------------------------
+!match new rd rd 8 6
+!match use rd
+!ent add hero Hero 20 2 2 5 team=blue armor=plate
+!system data set default armor {"plate": {"slash": 3, "stab": 1}, "mail": {"slash": 2}}
+?? (3 entries) >> system_data('armor')
+!system data set default xp [0, 300, 900]
+!assert "system_data('armor.plate.slash') == 3 and system_data('xp')[2] == 900"
+!assert "system_data('armor.' + entity[hero].armor + '.stab') == 1"
+!assert "system_data('armor')['mail'] == {'slash': 2} and system_data('no.such', 7) == 7"
+!system data set default armor.plate.slash 4
+?? it was `3`
+!assert "system_data('armor')['plate'] == {'slash': 4, 'stab': 1}"
+!system data set default armor.plate.slash.deep 3
+?? nothing can stand under it
+!eval "system_data('armor')['plate']['slash'] = 99"
+!assert "system_data('armor.plate.slash') == 4" a formula gets a copy
+!system new kid parent=default
+!system data set kid armor.plate.slash 6
+!system data unset kid armor.mail
+?? hidden here
+!system data list kid
+?? `armor.plate.slash` = `6` >> `armor.plate.stab` = `1` (inherited) >> unset here: `armor.mail.slash`
+!match new km km 5 5 system=kid
+!match use km
+!assert "system_data('armor') == {'plate': {'slash': 6, 'stab': 1}}"
+!match use rd
+!system data unset default armor.plate
+?? Unset 2 entries
+!system undo 1
+!assert "system_data('armor.plate.stab') == 1"
+!as restart
+!match use rd
+!assert "system_data('armor.plate.slash') == 4 and system_data('xp') == [0, 300, 900]"
+!system data get default armor.plat
+?? Did you mean `armor.plate.
+!system data set default armor
+?? ❌
+
+Expected: tables of a ruleset live on the system, one entry at a time, inherited
+entry by entry, read by formulas as copies.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1799 — Rulebook data: private entries stay hidden from players (#716)
+----------------------------------------------------------------------
+!match new rd rd 8 6
+!match use rd
+!system data set default loot {"chest": 5, "boss": {"gold": 500}}
+!system data private default loot.boss
+?? Players don't read `loot.boss`
+!system data list default
+?? `loot.boss.gold` = `500` 🔒
+!as player bob
+!system data list default
+?? `loot.chest` = `5`
+?! boss
+!system data get default loot
+?? "chest": 5
+?! gold
+!system data get default loot.boss.gold
+?? No rulebook data at `loot.boss.gold`
+!roll 1d1+$(system_data('loot.boss.gold', 1))
+?? **2**
+!roll 1d1+$(system_data('loot.chest'))
+?? **6**
+!system data set default loot.chest 9
+?? Only a server administrator
+?tab "!system data get default loot."
+?? loot.chest
+?! boss
+!as host
+!func def rich "" system_data('loot.boss.gold')
+!eval rich()
+?? `500`
+!system data private default loot.boss off
+!as player bob
+!system data get default loot.boss.gold
+?? `500`
+
+Expected: everyone reads a system's rulebook data; entries marked private are
+missing from what players read, while the GM's formulas read them.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1800 — Rules that do nothing here (#717)
+----------------------------------------------------------------------
+!match new nd nd 8 6
+!match use nd
+!system set default atb_threshold 50
+?? does nothing yet: it needs `turn_mode == 'atb'` (on `default`, `turn_mode` is `'unit'`)
+!system set default atb_threshold 100
+?! does nothing
+!system set default fog_glyph #
+?? it needs fog on for a map
+!system lint default
+?? rule `fog_glyph` is set and does nothing
+!match fog on
+!system lint default
+?? all clean
+!help rule fog_glyph
+?? Does something only with fog on for a map
+?! ⚠️
+!help rule atb_threshold
+?? ⚠️ It does nothing here
+!system set default round_scratch_var rs
+?! does nothing
+!system set default turn_mode atb
+!system lint default
+?? rule `round_scratch_var` is set and does nothing >> `turn_mode != 'atb'`
+!system new kid parent=default
+!system set kid turn_mode unit
+!system lint default
+?? all clean
+
+Expected: a rule another rule switches off says so when it is set, in its help and
+in lint; a system inheriting from it that uses the rule counts.

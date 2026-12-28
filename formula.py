@@ -3066,7 +3066,7 @@ def _plain_cells(v: Any) -> Any:
 # Print what they are given: a cell target prints as (3,3) there.
 _TEXT_OUT_FUNCS = frozenset({"say", "print", "say_to", "log", "emit",
                              "map_with", "filter_with", "sort_by",
-                             "eval_at", "use_action"})
+                             "eval_at", "rule_eval", "use_action"})
 
 
 class _lists_out:
@@ -3131,7 +3131,7 @@ class _proxies_in(_lists_out):
 
 
 _proxies_in.__name__ = "function"
-_PROXY_ARG_FUNCS = frozenset({"get", "eval_at"})
+_PROXY_ARG_FUNCS = frozenset({"get", "eval_at", "rule_eval"})
 
 
 def _proxy_dict(v: Any) -> Any:
@@ -5944,8 +5944,9 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     "is_mounted", "mount_of", "slot_of", "is_vehicle",
     "riders", "slot_riders", "slot_capacity", "slot_free", "can_mount",
     # Read a game-system rule value from inside a formula. rule_get(name)
-    # -> the rule's effective value, or None if unknown.
-    "rule_get",
+    # -> the rule's effective value, or None if unknown; rule_eval runs a
+    # custom formula rule (#715), system_data reads the rulebook data (#716).
+    "rule_get", "rule_eval", "system_data",
     # Match-clock primitives (no args). round_number() -> current round
     # (1-based); turn_index() -> 0-based position of the acting entity
     # in the round's turn order. For cadence checks ('every N rounds',
@@ -6151,7 +6152,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "match_var_set", "match_var_del",
     "set_facing", "face_toward", "set_name",
     "emit",
-    "use_action", "eval_at", "attempt",
+    "use_action", "eval_at", "rule_eval", "attempt",
     "summon", "summon_near", "summon_from", "remove_entity",
     "summon_template", "summon_template_near", "summon_template_in",
     "give_template", "take_template", "stamp_prefab",
@@ -6236,6 +6237,7 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     'cell_blocked', 'cell_opaque', 'free_cell_near', 'team_members',
     'zone_distance', 'entities_at',
     'relative_side', 'riders', 'roll_table', 'round_number', 'rule_get',
+    'system_data',
     'self_id', 'shield_total', 'side_hit', 'slot_capacity', 'slot_free',
     'slot_of', 'slot_riders', 'status_get', 'status_level_data',
     'status_resisted',
@@ -6297,7 +6299,7 @@ EXPRESSION_READ = "\x00expression"
 # Mutating only through what they call (a `!func`, a lambda), and those
 # calls are guarded themselves.
 _READ_GUARD_FREE = frozenset({"map_with", "filter_with", "sort_by",
-                              "eval_at", "attempt"})
+                              "eval_at", "rule_eval", "attempt"})
 
 
 class _ReadOnlyAttrs(DataProxy):
@@ -15385,20 +15387,41 @@ class FormulaEngine:
         ns["part_remove"]          = _part_remove
 
         def _rule_get(name: Any) -> Any:
-            """rule_get(name): the effective value of a system rule on
-            this match. Returns None for unknown rules (so formulas can
+            """rule_get(name): the effective value of a rule on this match:
+            one of the system's custom rules (`!system rule new`) or an
+            engine rule. Returns None for unknown rules (so formulas can
             test `rule_get('friendlyfire')` without first checking
             existence)."""
             if not isinstance(name, str):
                 raise FormulaError("rule_get(name): name must be a string.")
-            if _IN_ARG_TOKEN.get() and (name in SECRET_RULES or (
-                    name in FORMULA_RULES | FORMULA_HOLDING_RULES
+            own = match.custom_rule(name)
+            if _IN_ARG_TOKEN.get() and ((name in SECRET_RULES
+                                         and own is None) or (
+                    (own["type"] == "formula" if own is not None else
+                     name in FORMULA_RULES | FORMULA_HOLDING_RULES)
                     and FORMULA_TEXT_HIDDEN.get())):
                 raise FormulaError(
                     f"rule_get('{name}') can't be read in a `$()` argument "
                     f"(its value is for hosts: `!help rule {name}`).")
-            return match.rules.get(name)
+            return match.rule_value(name)
         ns["rule_get"] = _rule_get
+
+        def _system_data(path: Any, default: Any = None) -> Any:
+            """system_data(path, default=None): the rulebook data at a
+            dotted path of this match's system (`!system data set`), as
+            system_data('armor.plate.slash'); a path to a group gives a
+            dict, '' everything. Read live: an edit reaches every match at
+            once. Formulas can't change it."""
+            if not isinstance(path, str):
+                raise FormulaError(
+                    "system_data(path): the path is a text "
+                    "('armor.plate.slash'); a number joins it as "
+                    "'xp.' + str(level).")
+            return match.system_data_get(
+                path.strip("."), default,
+                private_too=not _IN_ARG_TOKEN.get()
+                or _VAR_READER.get() is None)
+        ns["system_data"] = _system_data
 
         def _round_number() -> int:
             """round_number(): the match's current round number (1-based;
@@ -18792,7 +18815,36 @@ class FormulaEngine:
                        f"to `{FORMULAS_KEY}.{name}`."
                        if isinstance(src.proxy_get(name, None), str)
                        else ""))
-            label = f"{where}.{name}"
+            return _run_stored(rec, f"{where}.{name}", name, src, unit, args,
+                               "eval_at")
+        ns["eval_at"] = _eval_at
+
+        def _rule_eval(name, **args):
+            """rule_eval(name, **args): run a custom rule of type `formula`
+            (`!system rule new <system> <name> formula params=...`) and
+            return its value: rule_eval('storm_damage', target='gob').
+            `self` stays the caller's; each named argument is its value
+            inside."""
+            spec = (match.custom_rule(name) if isinstance(name, str)
+                    else None)
+            if spec is None or spec["type"] != "formula":
+                raise FormulaError(
+                    f"rule_eval: `{name}` is no custom formula rule of this "
+                    f"match's system"
+                    + (f" (it is a {spec['type']} rule: read it with "
+                       f"rule_get('{name}'))." if spec is not None else
+                       " (`!system rule new <system> <name> formula "
+                       "default=...` declares one)."))
+            rec = {"body": match.rule_value(name)}
+            if spec.get("params"):
+                rec["params"] = spec["params"]
+            return _run_stored(rec, f"rule {name}", name, None, None, args,
+                               "rule_eval")
+        ns["rule_eval"] = _rule_eval
+
+        def _run_stored(rec, label, name, src, unit, args, func):
+            """Run a stored formula record with `args`: `source` = `src`
+            (left unbound without one), `self` = `unit` when it names one."""
             try:
                 params, defaults, text = stored_formula(rec)
                 if params is None:
@@ -18805,19 +18857,20 @@ class FormulaEngine:
             except FormulaError:
                 raise
             except VTTError as ex:
-                raise FormulaError(f"eval_at: formula `{label}`: {ex}")
+                raise FormulaError(f"{func}: formula `{label}`: {ex}")
             _check_depth(f"formula `{label}`")
             _loop_charge(1, f"runs of formula `{label}`")
             codes = self._compile_stored(text, frozenset(bound), label)
             text = normalize_body_source(text)
             if READ_ONLY_EVAL.get():
                 # A read changes nothing, `source.x = ...` included.
-                src = _ReadOnlyAttrs(src)
+                src = _ReadOnlyAttrs(src) if src is not None else None
                 bound = {k: (_ReadOnlyAttrs(v)
                              if hasattr(v, "proxy_get")
                              and type(v) is not _ReadOnlyAttrs else v)
                          for k, v in bound.items()}
-            bound["source"] = src
+            if src is not None:
+                bound["source"] = src
             was = ctx.target
             if unit is not None:
                 ctx.target = unit
@@ -18825,7 +18878,6 @@ class FormulaEngine:
                 return _run_body(codes, bound, text, label)
             finally:
                 ctx.target = was
-        ns["eval_at"] = _eval_at
 
         # Coordinates are lists in formulas: every built-in function's
         # result has its tuples turned into lists, so a coordinate from

@@ -8,6 +8,11 @@ from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    TEAM_WRITE_MODES, STATUS_DEATH_FIELD, STATUS_DEATH_MODES,
                    HOME_TEAM_KEY, team_text)
 from logic import held_arrivals as logic_held_arrivals, ID_RE, numbered_name
+from logic import (CUSTOM_RULE_PREFIX, CUSTOM_RULE_TYPES, checked_custom_rule,
+                   custom_rule_schema, custom_rule_value, parse_func_params,
+                   _listed_words, system_data_path_problem, data_leaves,
+                   data_under, data_over, data_tree, data_private,
+                   brief_value)
 from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
 from logic import _rel_get, _rel_set, _rel_del, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
 from logic import Refusal, refuse, is_refusal, Lines, REFUSAL_PREFIXES
@@ -341,6 +346,11 @@ READ_ONLY_SUBCOMMANDS: Dict[str, frozenset] = {
 # shows the extra-turn queue through the view, as bare `!turn` does
 # (L52), while `!turn grant <id>` queues a turn.
 _READ_ONLY_FORMS = frozenset({("turn", "grant", "list")})
+# Two words that only read whatever follows them.
+_READ_ONLY_HEADS = frozenset({("system", "rule", "list"),
+                              ("system", "rule", "show"),
+                              ("system", "data", "list"),
+                              ("system", "data", "get")})
 # Subcommands whose form with one name after them only reads (`!zone owner
 # <name>`, V30); a longer form writes and stays gated.
 _READ_ONLY_NAME_FORMS = frozenset({("zone", "owner"),
@@ -598,10 +608,11 @@ def _systems_capability(name: str, sub: str, args: List[str]) -> bool:
             return len(args) < 3 or args[2].lower() != "list"
         if sub in ("alias", "tile", "func", "status", "table", "macro",
                    "zone", "tags", "labels", "defpassive", "defvar",
-                   "clamp", "modgroup", "linekind", "schema"):
+                   "clamp", "modgroup", "linekind", "schema", "rule",
+                   "data"):
             # !system alias <action> <sys> ...
-            return len(args) < 2 or args[1].lower() not in ("list", "info",
-                                                            "show")
+            return len(args) < 2 or args[1].lower() not in (
+                "list", "info", "show") + (("get",) if sub == "data" else ())
         return True
     if name == "log":
         # `!log format <type> ...` sets/resets a template ON THE GAME SYSTEM
@@ -1110,6 +1121,9 @@ class CommandRegistry:
             base = "all"
         elif base == "host" and len(words) == 2 and (
                 name, words[0].lower(), words[1].lower()) in _READ_ONLY_FORMS:
+            base = "all"
+        elif base == "host" and len(words) > 1 and (
+                name, words[0].lower(), words[1].lower()) in _READ_ONLY_HEADS:
             base = "all"
         elif base == "host" and len(words) == 2 and (
                 name, words[0].lower()) in _READ_ONLY_NAME_FORMS:
@@ -3492,6 +3506,9 @@ def _server_state_diff(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
                           ("watchers", "watchers"),
                           ("var_labels", "var labels"),
                           ("var_schemas", "var schemas"),
+                          ("custom_rules", "custom rules"),
+                          ("system_data", "rulebook data"),
+                          ("private_data", "private rulebook paths"),
                           ("damage_steps", "damage steps"),
                           ("healing_steps", "healing steps"),
                           ("selectors", "selectors")):
@@ -4478,13 +4495,15 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
      for _lib in ("alias", "tile", "func", "zone", "status", "watch",
                   "table", "macro", "damage", "healing", "defpassive",
                   "defvar", "clamp", "labels", "tags", "modgroup",
-                  "linekind", "schema")] + [
+                  "linekind", "schema", "rule")] + [
+    ("system", ("data",), 1, _UNSET_ALIAS_MAP)] + [
     ("system", (_lib,), 1, _creating(_canon, *_skip))
     for _canon, _skip, _libs in (
         # (`!tile def set wall glyph #` sets a field: `data`.)
-        ("new", ("set",), ("tile", "zone")),
+        ("new", ("set",), ("tile", "zone", "rule")),
         ("def", (), ("alias", "func", "status", "table", "selector")),
-        ("set", (), ("macro", "labels", "modgroup", "linekind", "schema")),
+        ("set", (), ("macro", "labels", "modgroup", "linekind", "schema",
+                     "data")),
         ("add", (), ("watch", "defpassive", "defvar", "clamp", "tags")),
         ("add", ("set",), ("damage", "healing")))
     for _lib in _libs] + [
@@ -11028,8 +11047,10 @@ def _formula_tail(root: str, tail: str
     at, prose = mo.end(), False
     if root == "system" and mo.group("rule") is not None:
         # A formula rule's value, or a free text's (a line format).
-        schema = (RULES_REGISTRY.get(mo.group("rule").lower())
-                  or {}).get("schema") or {}
+        rule = RULES_REGISTRY.get(mo.group("rule").lower())
+        schema = (rule or {"schema": {"type": "str"}})["schema"]
+        if rule is None and re.match(r"\S+\s*(?:\s#\s.*)?\Z", tail[at:], re.S):
+            return None     # a custom rule's value (#715) of one word
         if not schema.get("formula") and (
                 schema.get("type") != "str" or schema.get("choices")
                 or schema.get("word_list")):
@@ -11155,6 +11176,42 @@ _SPACED_PAIRS = re.compile(
     rf"""(?:[^\s"'=]+\s+=\s+{_OPT_VALUE}(?!\S)\s*){{2,}}\Z""", re.S)
 
 
+# `!system rule new <system> <name> <type> default=... desc=...` (#715).
+_RULE_LINE = re.compile(r"\s*rule\s+\w+\s", re.I)
+_RULE_OPTION = re.compile(
+    r"(?<!\S)(?P<key>type|default|min|max|choices|params|desc|description)=",
+    re.I)
+
+
+def _quoted_rule_options(tail: str) -> str:
+    """A custom rule's `default=` and `desc=` with their value typed without
+    quotes put in quotes: it reaches to the next option or the end."""
+    out, at = [], 0
+    for mo in iter(lambda: _RULE_OPTION.search(tail, at), None):
+        start = mo.end()
+        out.append(tail[at:start])
+        at = start
+        if mo.group("key").lower() not in ("default", "desc", "description") \
+                or _starts_quoted(_straight_quotes(tail[start:start + 1])):
+            continue
+        end, nxt = len(tail), _RULE_OPTION.search(tail, start)
+        while nxt is not None:
+            # `get(d, 'x', default=0)` holds no option of the command.
+            if _closed(tail[start:nxt.start()]):
+                end = nxt.start()
+                break
+            nxt = _RULE_OPTION.search(tail, nxt.end())
+        value = tail[start:end].strip()
+        if re.search(r"[\s'\"\\]", value):
+            out.append((f'"{value}"' if '"' not in value
+                        and "\\" not in value else shlex.quote(value))
+                       + tail[start + len(tail[start:end].rstrip()):end])
+        else:
+            out.append(tail[start:end])
+        at = end
+    return "".join(out) + tail[at:]
+
+
 def _typed_form(root: str, tail: str) -> str:
     """The text after a command's root with a form people type written as the
     command takes it (_plain_signature, _STEP_WORDS, _SPACED_EQUALS)."""
@@ -11167,6 +11224,8 @@ def _typed_form(root: str, tail: str) -> str:
     if root == "map":       # `!map random free rect 1 1 4 4`
         return re.sub(r"^(\s*random\s+(?:free\s+)?)rect\s+(?=\d)", r"\1",
                       tail, flags=re.I)
+    if root == "system" and _RULE_LINE.match(tail):
+        return _quoted_rule_options(tail)
     if root in ("damage", "healing", "system"):
         mo = _STEP_WORDS.match(tail)
         if mo is not None:
@@ -19056,9 +19115,19 @@ async def _system_undo(ctx: ReplyContext, args: List[str], mgr: MatchManager):
              for eid, e in m.entities.items()}
     notes = _switch_systems(mgr, target, after, "undo")
     # The prefabs saved under a system whose rename goes follow it back.
+    # A custom rule's rename (#715) taken back: the matches' formulas it
+    # rewrote read the rule by its old name again.
     for s in reversed(hist[-n:]):
-        for old, new in reversed(s.get("renames") or []):
-            notes += _prefabs_follow_system(mgr, new, old)[1]
+        for old, new, *home in reversed(s.get("renames") or []):
+            if not home:
+                notes += _prefabs_follow_system(mgr, new, old)[1]
+                continue
+            holder = mgr.systems.get(home[0])
+            if holder is not None and old in holder.custom_rules:
+                on = {x.name for x in _custom_holders(mgr, holder, old)}
+                notes += [ln for ln in _fi_server_follow(
+                    ctx, mgr, "custom rule", new, old, only=on,
+                    library=False) if not ln.startswith("No stored formula")]
     del hist[-n:]
     mgr._skip_system_step = True
     lines = [f"↩️ Undid {n} server-wide edit(s):"] + undone
@@ -19130,10 +19199,15 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if groups.get(x.name):
                 parts.append(f"**Rules inherited from `{x.name}`:**\n"
                              + "\n".join(groups[x.name]))
+        block = _custom_rules_block(mgr, s)
+        if block:
+            parts.append("\n".join(block))
         parts.append("**Engine defaults:**\n"
                      + ("\n".join(groups.get(None, [])) or "(none)"))
         libs = []
         for kind in SYSTEM_LIBRARIES:
+            if kind == "custom_rules":
+                continue                # listed in full above
             eff = mgr.system_library(s, kind)
             own = getattr(s, kind)
             hidden = s.removed.get(kind) or []
@@ -19146,7 +19220,10 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send("\n\n".join(parts))
 
     if sub == "rules":
+        _check_tail(args, 2, (), "!system rules [<system>]")
         lines: List[str] = []
+        shown = mgr.get_system(args[1]) if len(args) > 1 else \
+            _channel_system(ctx, mgr)
         for k in sorted(RULES_REGISTRY.keys()):
             spec = RULES_REGISTRY[k]
             schema = spec["schema"]
@@ -19164,7 +19241,10 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             lines.append(
                 f"- `{k}` — {desc} (type: {t}{extra}; default: {default_val!r})"
             )
-        return await ctx.send("**All rules**\n" + ("\n".join(lines) or "(none)"))
+        own = _custom_rules_block(mgr, shown) if shown is not None else []
+        return await ctx.send("\n".join(
+            own + (["**The engine's rules**"] if own else ["**All rules**"])
+            + (lines or ["(none)"])))
     if sub == "new":
         if await return_help_if_not_enough_args(ctx, args, 2, "system", "new"):
             return
@@ -19231,9 +19311,24 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return
         name, spec = args[1], args[2]
         s = mgr.get_system(name)
+        own_key = mgr.rule_key(s, spec)
+        if own_key is not None and own_key.startswith(CUSTOM_RULE_PREFIX):
+            if not mgr.system_unset(s, own_key):
+                raise VTTError(f"`{name}` doesn't set "
+                               f"{_rule_label(mgr, s, own_key)} itself.")
+            refreshed = mgr.refresh_match_rules(name, [])
+            src = mgr.system_value_source(s, own_key)
+            return await ctx.send(
+                f"`{name}`: {_rule_label(mgr, s, own_key)} "
+                + (f"now inherited from `{src}`" if src else
+                   "back to its default")
+                + f" (`{brief_value(mgr.system_value(s, own_key))}`)"
+                + (f" (refreshed {refreshed} live match"
+                   f"{'es' if refreshed != 1 else ''})" if refreshed else "")
+                + ".")
         key, colon, entry = spec.partition(":")
         if key not in RULES_REGISTRY and key not in SYSTEM_LIBRARIES:
-            near = near_rules(key)
+            near = near_rules(key, own=mgr.system_library(s, "custom_rules"))
             raise VTTError(f"`{key}` isn't a gamerule or a library "
                            f"({', '.join(SYSTEM_LIBRARIES)})."
                            + (f" Did you mean {', '.join(f'`{n}`' for n in near)}?"
@@ -19259,6 +19354,8 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if problems:
             _apply_server_state(mgr, pre_server)
             raise VTTError(" ".join(problems))
+        if key == "custom_rules":
+            _drop_custom_values(mgr, s)
         notes = []
         refreshed = mgr.refresh_match_rules(name, notes)
         notes += _size_rule_notes(mgr, size_before)
@@ -19282,6 +19379,9 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 4, "system", "set"):
             return
         name, key, raw_value = args[1], args[2], args[3]
+        own_key = mgr.rule_key(mgr.get_system(name), key)
+        if own_key is not None and own_key.startswith(CUSTOM_RULE_PREFIX):
+            return await _set_custom_rule(ctx, mgr, name, own_key, raw_value)
 
         # Normalize `\n`/`\t` so a formula-body rule (status_tick_formula,
         # default_kill/revive_function_effects, ...) or a multi-line format
@@ -19292,7 +19392,9 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                           code=key in FORMULA_RULES)
         # hard block unknown keys (also guards against keys that exist in DEFAULT_SYSTEM_SETTINGS
         # but we haven't made safe yet)
-        value = _coerce_rule_value(key, raw_value)
+        value = _coerce_rule_value(
+            key, raw_value,
+            own=mgr.system_library(mgr.get_system(name), "custom_rules"))
     
         # optional: ensure the key exists in defaults too, so saves show a stable shape
         if key not in DEFAULT_SYSTEM_SETTINGS:
@@ -19315,9 +19417,13 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         refreshed = mgr.refresh_match_rules(name, notes)
         notes += _size_rule_notes(mgr, size_before)
         suffix = f" (refreshed {refreshed} live match{'es' if refreshed != 1 else ''})" if refreshed else ""
+        need = (mgr.rule_need(s, key)
+                if value != RULES_REGISTRY[key]["default"] else None)
         return await ctx.send("\n".join(
             [f"`{name}`.{key} = {value!r}{suffix}"]
             + ([warn] if warn else []) + ([moved_line] if moved_line else [])
+            + ([f"ℹ️ `{key}` does nothing yet: it needs {need}."]
+               if need else [])
             + [f"⚠️ {n}" for n in notes]))
 
     # ---- system access <system> <set|clear|list> ---------------------
@@ -19480,6 +19586,10 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await _system_labels(ctx, args, mgr)
     if sub == "schema":
         return await _system_schema(ctx, args, mgr)
+    if sub == "rule":
+        return await _system_rule(ctx, args, mgr)
+    if sub == "data":
+        return await _system_data(ctx, args, mgr)
     if sub == "modgroup":
         return await _system_modgroup(ctx, args, mgr)
     if sub == "linekind":
@@ -19728,11 +19838,14 @@ def _system_diff(ctx: ReplyContext, mgr: MatchManager, a: Any,
     if a.name == b.name:
         return f"`{a.name}` is the same system."
     rules = []
-    for k in sorted(RULES_REGISTRY):
+    both = [k for k in mgr.rule_keys(a) if k in set(mgr.rule_keys(b))]
+    for k in both:
         va, vb = mgr.system_value(a, k), mgr.system_value(b, k)
         if not same_value(va, vb):
+            what = (f"`{k[len(CUSTOM_RULE_PREFIX):]}` (custom rule)"
+                    if k.startswith(CUSTOM_RULE_PREFIX) else f"`{k}`")
             rules.append(
-                f"- `{k}`: `{a.name}` = `{_rule_value_text(ctx, mgr, k, va, 40)}` "
+                f"- {what}: `{a.name}` = `{_rule_value_text(ctx, mgr, k, va, 40)}` "
                 f"({_source_label(mgr, a, k)}), `{b.name}` = "
                 f"`{_rule_value_text(ctx, mgr, k, vb, 40)}` "
                 f"({_source_label(mgr, b, k)})")
@@ -19818,7 +19931,8 @@ _MENTION_KINDS = {"map": "map", "tile template": "tile_template",
                   "zone": "zone", "zone definition": "zone_def",
                   "status": "status", "macro": "macro", "table": "table",
                   "function": "function", "template": "template",
-                  "prefab": "prefab", "selector": "selector"}
+                  "prefab": "prefab", "selector": "selector",
+                  "custom rule": "rule"}
 
 
 def _system_lint(mgr: MatchManager, s: Any) -> str:
@@ -19940,6 +20054,15 @@ def _system_lint(mgr: MatchManager, s: Any) -> str:
         warn += [f"⚠️ match `{m.id}`: {t} (`!system schema list {s.name}`)"
                  for t in m.schema_violations()]
     warn += _lint_sizes(matches)
+    # #717: the rules it sets itself that another rule switches off.
+    for key, rule in by_name(s.settings.items()):
+        spec = RULES_REGISTRY.get(key)
+        if spec is None or rule.value == spec["default"]:
+            continue
+        need = mgr.rule_need(s, key)
+        if need is not None:
+            warn.append(f"⚠️ rule `{key}` is set and does nothing: it needs "
+                        f"{need}")
     head = (f"🔍 `{s.name}` and its {len(matches)} match"
             f"{'es' if len(matches) != 1 else ''}: {n} formula slot(s) "
             f"checked")
@@ -21148,6 +21271,533 @@ async def _system_schema(ctx: ReplyContext, args: List[str],
         _system_deleted_line(mgr, s, kind, "var schema", k) for k in gone))
 
 
+# ---- custom gamerules (#715) and rulebook data (#716) ----------------------
+
+_SYSTEM_RULE_USAGE = (
+    "!system rule <new <system> <name> <type> default=<value> [min=<n>] "
+    "[max=<n>] [choices=<a,b>] [params=<params>] [desc=<text>] | "
+    "edit <system> <name> <option=value ...> | "
+    "list <system> | show <system> <name> | "
+    "rename <system> <name> <new_name> [templates=yes] | "
+    + " | ".join(f"{d} <system> <name> [confirm]"
+                 for d in _SYSTEM_LIB_DELETES) + ">")
+_SYSTEM_DATA_USAGE = (
+    "!system data <set <system> <path> <value ...> | unset <system> "
+    "<path ...> | get <system> <path> | list <system> [<path>] | "
+    "private <system> <path> [on|off]>")
+_CUSTOM_TYPE_WORDS = {"integer": "int", "whole": "int", "number": "float",
+                      "decimal": "float", "boolean": "bool", "yesno": "bool",
+                      "str": "text", "string": "text", "program": "formula",
+                      "expression": "formula"}
+_RULE_OPTIONS = ("type", "default", "min", "max", "choices", "params",
+                 "desc", "description")
+
+
+def _custom_home(mgr: MatchManager, s: Any, name: str) -> str:
+    """The system declaring custom rule `name` as `s` reads it."""
+    for x in reversed(mgr.system_chain(s)):
+        if name in x.custom_rules:
+            return x.name
+    return s.name
+
+
+def _rule_label(mgr: MatchManager, s: Any, key: str) -> str:
+    """Rule `key` as replies name it: an engine rule by its name, a custom
+    one (#715) with the system it belongs to."""
+    if not key.startswith(CUSTOM_RULE_PREFIX):
+        return f"`{key}`"
+    name = key[len(CUSTOM_RULE_PREFIX):]
+    return f"`{name}` (custom rule of `{_custom_home(mgr, s, name)}`)"
+
+
+def _custom_clash(mgr: MatchManager, s: Any, name: str) -> str:
+    """The ⚠️ of a custom rule an engine rule shares its name with (user
+    call: both stay, and the custom one is read until it is renamed)."""
+    if name not in RULES_REGISTRY:
+        return ""
+    return (f"⚠️ The engine has a rule `{name}` too. Formulas, `!help rule` "
+            f"and `!system set` read the custom one until it is renamed: "
+            f"`!system rule rename {_custom_home(mgr, s, name)} {name} "
+            f"<new_name>`.")
+
+
+def _allowed_text(schema: Dict[str, Any], hi: Any = None) -> str:
+    """What values a rule's schema takes, for `!help rule` and the lists."""
+    t = schema.get("type")
+    allowed = {"number": "a number", "int": "int", "str": "text"}.get(t, t)\
+        or "?"
+    if t == "enum":
+        allowed += ": " + ", ".join(sorted(schema.get("choices", [])))
+    elif schema.get("choices"):
+        allowed += ": " + ", ".join(schema["choices"])
+    elif t in ("int", "number") and ("min" in schema or "max" in schema):
+        lo = schema.get("min")
+        hi = schema.get("max") if hi is None else hi
+        allowed += (f", {lo}" + (f"-{hi}" if hi is not None else " or more")
+                    if lo is not None else f", at most {hi}")
+        if schema.get("unlimited"):
+            allowed += " (-1 = unlimited)"
+    return allowed
+
+
+def _custom_type_text(spec: Dict[str, Any]) -> str:
+    if spec["type"] == "formula":
+        return ("a formula" + (f" of ({spec['params']})"
+                               if spec.get("params") else ""))
+    text = _allowed_text(custom_rule_schema(spec))
+    return "a whole number" + text[3:] if spec["type"] == "int" else text
+
+
+def _rule_shown(value: Any, spec: Dict[str, Any], width: int = 80) -> str:
+    """A custom rule's value as a reply prints it."""
+    if spec["type"] == "formula" and FORMULA_TEXT_HIDDEN.get():
+        return HIDDEN_FORMULA_TEXT
+    return _clip(repr(value), width)
+
+
+def _custom_rule_line(mgr: MatchManager, s: Any, name: str,
+                      spec: Dict[str, Any]) -> str:
+    key = CUSTOM_RULE_PREFIX + name
+    src = mgr.system_value_source(s, key)
+    home = _custom_home(mgr, s, name)
+    where = ("default" if src is None else "set here" if src == s.name
+             else f"set by `{src}`")
+    return (f"- `{name}` = `{_rule_shown(mgr.system_value(s, key), spec)}` "
+            f"({where})"
+            + (f" — {spec['description']}" if spec.get("description") else "")
+            + f" ({_custom_type_text(spec)}; default "
+              f"`{_rule_shown(spec['default'], spec, 40)}`"
+            + (f"; from `{home}`" if home != s.name else "") + ")"
+            + ("\n  " + _custom_clash(mgr, s, name)
+               if name in RULES_REGISTRY else ""))
+
+
+def _custom_rules_block(mgr: MatchManager, s: Any) -> List[str]:
+    """The custom rules of `s` under a heading of their own, [] for none."""
+    lib = mgr.system_library(s, "custom_rules")
+    hidden = _system_hidden_line(s, "custom_rules")
+    if not lib and not hidden:
+        return []
+    return ([f"**Custom rules of `{s.name}`:**"]
+            + [_custom_rule_line(mgr, s, n, lib[n]) for n in by_name(lib)]
+            + hidden)
+
+
+def _rule_options(words: List[str]) -> Dict[str, str]:
+    """`key=value` words of `!system rule new|edit`; the words behind
+    `desc=` (`default=` too, for a formula or a text) that are no option
+    belong to it."""
+    out: Dict[str, str] = {}
+    last = None
+    for w in words:
+        k, eq, v = w.partition("=")
+        k = k.lower()
+        if eq and k in _RULE_OPTIONS:
+            last = "desc" if k == "description" else k
+            if last in out:
+                raise VTTError(f"`{last}=` is given twice.")
+            out[last] = v
+        elif last in ("desc", "default"):
+            out[last] += " " + w
+        else:
+            raise VTTError(f"`{w}` isn't an option of a rule: "
+                           + ", ".join(f"`{o}=`" for o in _RULE_OPTIONS[:-1])
+                           + ". A value with spaces stands in quotes "
+                             "(`desc=\"how hard it rains\"`).")
+    return out
+
+
+def _custom_spec(name: str, base: Dict[str, Any],
+                 opts: Dict[str, str]) -> Dict[str, Any]:
+    """The record `opts` make of `base` (a new rule: only its type)."""
+    spec = dict(base)
+    if "type" in opts:
+        t = opts["type"].lower()
+        spec["type"] = _CUSTOM_TYPE_WORDS.get(t, t)
+        if spec["type"] not in CUSTOM_RULE_TYPES:
+            raise VTTError(f"A rule's type is one of "
+                           f"{', '.join(CUSTOM_RULE_TYPES)}, got `{t}`.")
+    gone = ("", "-", "none")
+    for k in ("min", "max"):
+        if k in opts:
+            if opts[k].lower() in gone:
+                spec.pop(k, None)
+            else:
+                spec[k] = custom_rule_value(name, {"type": spec["type"]},
+                                            opts[k]) \
+                    if spec["type"] in ("int", "float") else opts[k]
+    if "choices" in opts:
+        spec["choices"] = ([] if opts["choices"].lower() in gone else
+                           [w.strip() for w in _listed_words(
+                               opts["choices"]).split(",") if w.strip()])
+    if "params" in opts:
+        spec["params"] = ("" if opts["params"].lower() in gone
+                          else opts["params"])
+    if "desc" in opts:
+        spec["description"] = ("" if opts["desc"].lower() in gone
+                               else opts["desc"].strip())
+    if "default" in opts:
+        spec["default"] = custom_rule_value(name, spec, opts["default"])
+    return checked_custom_rule(name, spec)
+
+
+def _custom_formula_warning(mgr: MatchManager, s: Any, name: str,
+                            spec: Dict[str, Any], text: Any
+                            ) -> Optional[str]:
+    """A formula rule's text judged as `!system func def` judges a body."""
+    if spec["type"] != "formula":
+        return None
+    params, _d = (parse_func_params(spec["params"]) if spec.get("params")
+                  else ([], {}))
+    return _system_formula_warning(
+        mgr, s, text, "exec", f"`{name}` must be a valid formula",
+        "it fails", known_params=frozenset(params) | {"source"})
+
+
+def _custom_holders(mgr: MatchManager, s: Any, name: str) -> List[Any]:
+    """`s` and the systems below it that read custom rule `name` from the
+    record `s` declares."""
+    spec = mgr.custom_rule(s, name)
+    return [s] + [x for x in (mgr.systems.get(n) for n in
+                              mgr.system_descendants(s.name))
+                  if x is not None and mgr.custom_rule(x, name) is spec]
+
+
+def _drop_custom_values(mgr: MatchManager, s: Any) -> None:
+    """Forget the values `s` and the systems below it set for custom rules
+    nobody declares for them any more."""
+    for x in [s] + [mgr.systems[n] for n in mgr.system_descendants(s.name)
+                    if n in mgr.systems]:
+        for key in list(x.settings):
+            if key.startswith(CUSTOM_RULE_PREFIX) and mgr.custom_rule(
+                    x, key[len(CUSTOM_RULE_PREFIX):]) is None:
+                del x.settings[key]
+
+
+async def _set_custom_rule(ctx: ReplyContext, mgr: MatchManager, name: str,
+                           key: str, raw: str):
+    """`!system set <system> <custom rule> <value>` (#715)."""
+    s = mgr.get_system(name)
+    rname = key[len(CUSTOM_RULE_PREFIX):]
+    spec = mgr.custom_rule(s, rname)
+    if spec["type"] == "formula":
+        raw = _typed_formula(raw)
+    value = custom_rule_value(rname, spec, raw)
+    warn = _custom_formula_warning(mgr, s, rname, spec, value)
+    s.set(key, value)
+    refreshed = mgr.refresh_match_rules(name, [])
+    # A child with a record of its own for the rule reads this value only
+    # while it fits there.
+    odd = [x.name for x in (mgr.systems.get(n) for n in
+                            mgr.system_descendants(name))
+           if x is not None and mgr.custom_rule(x, rname) is not None
+           and not any(key in y.settings for y in mgr.system_chain(x)
+                       if y not in mgr.system_chain(s))
+           and not same_value(mgr.system_value(x, key), value)]
+    clash = _custom_clash(mgr, s, rname)
+    return await ctx.send("\n".join(
+        [f"{_rule_label(mgr, s, key)} on `{name}` = "
+         f"`{brief_value(value, 300)}`"
+         + (f" (refreshed {refreshed} live match"
+            f"{'es' if refreshed != 1 else ''})" if refreshed else "") + "."]
+        + ([warn] if warn else [])
+        + ([f"⚠️ {', '.join(f'`{n}`' for n in odd)} change"
+            f"{'s' if len(odd) == 1 else ''} the rule so that the value "
+            f"doesn't fit there: the default is read."] if odd else [])
+        + ([clash] if clash else [])))
+
+
+async def _system_rule(ctx: ReplyContext, args: List[str],
+                       mgr: MatchManager):
+    """`!system rule <new|edit|rename|remove|list|show> <system> ...`
+    (#715): gamerules the system declares itself, read like an engine
+    rule."""
+    if await return_help_if_not_enough_args(ctx, args, 3, "system", "rule"):
+        return
+    action, sys_name = args[1].lower(), args[2]
+    need = {"new": 5, "edit": 5, "list": 3, "show": 4, "info": 4,
+            "rename": 5, **{d: 4 for d in _SYSTEM_LIB_DELETES}}
+    if action not in need:
+        return await _help_fallback(ctx, ["system", "rule"], args[1])
+    s = mgr.get_system(sys_name)
+    kind = "custom_rules"
+    if action == "list":
+        _check_tail(args, 3, (), "!system rule list <system>")
+        block = _custom_rules_block(mgr, s)
+        return await ctx.send("\n".join(block) if block else
+                              f"System `{sys_name}` declares no rules of its "
+                              f"own (`!system rule new {sys_name} <name> "
+                              f"<int|float|bool|text|formula> default=...`; "
+                              f"the engine's: `!system rules`).")
+    if await return_help_if_not_enough_args(ctx, args, need[action],
+                                            "system", "rule"):
+        return
+    name = args[3].lower()
+    if name.startswith(CUSTOM_RULE_PREFIX):
+        name = name[len(CUSTOM_RULE_PREFIX):]
+    lib = mgr.system_library(s, kind)
+    if action == "new":
+        if name in RULES_REGISTRY:
+            raise VTTError(f"`{name}` is an engine rule (`!help rule {name}`); "
+                           f"a custom rule needs a name of its own. To change "
+                           f"the engine's: `!system set {sys_name} {name} "
+                           f"<value>`.")
+        if name in lib:
+            raise DuplicateId(f"System `{sys_name}` already reads a custom "
+                              f"rule `{name}` (`!system rule edit {sys_name} "
+                              f"{name} ...` changes it).")
+        check_id("rule name", name)
+        opts = _rule_options(args[5:])
+        spec = _custom_spec(name, {}, {"type": args[4], **opts})
+        warn = _custom_formula_warning(mgr, s, name, spec, spec["default"])
+        lib[name] = spec
+        mgr.system_library_write(s, kind, lib)
+        mgr.refresh_match_rules(sys_name)
+        read = (f"rule_eval('{name}'"
+                + (", " + ", ".join(f"{p}=..." for p in
+                                    parse_func_params(spec["params"])[0])
+                   if spec.get("params") else "") + ")"
+                if spec["type"] == "formula" else f"rule_get('{name}')")
+        return await ctx.send("\n".join(
+            [f"📏 New custom rule on `{sys_name}`:",
+             _custom_rule_line(mgr, s, name, spec),
+             f"Set it with `!system set {sys_name} {name} <value>`; formulas "
+             f"read it with `{read}`."] + ([warn] if warn else [])))
+    if name not in lib:
+        near = near_rules(name, own=lib)
+        near = [n for n in near if n in lib]
+        raise NotFound(
+            (f"`{name}` is an engine rule: it can be set (`!system set "
+             f"{sys_name} {name} <value>`), and only a custom rule can be "
+             f"changed, renamed or removed."
+             if name in RULES_REGISTRY else
+             f"System `{sys_name}` has no custom rule `{name}`."
+             + (" Did you mean " + ", ".join(f"`{n}`" for n in near) + "?"
+                if near else f" `!system rule list {sys_name}` lists them.")))
+    spec = lib[name]
+    if action in ("show", "info"):
+        _check_tail(args, 4, (), "!system rule show <system> <name>")
+        return await ctx.send(_help_rule(ctx, mgr, name, s))
+    if action == "edit":
+        opts = _rule_options(args[4:])
+        new = _custom_spec(name, spec, opts)
+        if new == spec:
+            return await ctx.send(f"`{name}` is that already.")
+        warn = _custom_formula_warning(mgr, s, name, new, new["default"])
+        # A value set for it has to fit the rule as it becomes.
+        key = CUSTOM_RULE_PREFIX + name
+        for x in _custom_holders(mgr, s, name):
+            if key in x.settings:
+                try:
+                    custom_rule_value(name, new, x.own(key))
+                except VTTError as ex:
+                    raise VTTError(
+                        f"System `{x.name}` sets `{name}` to "
+                        f"`{brief_value(x.own(key))}`, which the rule "
+                        f"wouldn't take any more: {ex} Set or unset it "
+                        f"there first.")
+        lib[name] = new
+        mgr.system_library_write(s, kind, lib)
+        mgr.refresh_match_rules(sys_name)
+        return await ctx.send("\n".join(
+            [f"📏 Changed custom rule on `{sys_name}`:",
+             _custom_rule_line(mgr, s, name, new)]
+            + ([warn] if warn else [])))
+    if action == "rename":
+        _check_tail(args, 5, ("templates",), "!system rule rename <system> "
+                                             "<name> <new_name> "
+                                             "[templates=yes]")
+        new_name = args[4].lower()
+        if new_name in RULES_REGISTRY:
+            raise VTTError(f"`{new_name}` is an engine rule's name.")
+        checked_custom_rule(new_name, spec)
+        check_id("rule name", new_name)
+        if name not in s.custom_rules:
+            raise VTTError(
+                f"`{name}` is a custom rule of "
+                f"`{_custom_home(mgr, s, name)}`, which `{sys_name}` "
+                f"inherits: rename it there.")
+        holders = _custom_holders(mgr, s, name)
+        on = {x.name for x in holders}
+        lib = _rename_entry(lib, name, new_name, "custom rule")
+        old_key = CUSTOM_RULE_PREFIX + name
+        for x in holders:
+            r = x.settings.pop(old_key, None)
+            if r is not None:
+                x.set(CUSTOM_RULE_PREFIX + new_name, r.value)
+        mgr.system_library_write(s, kind, lib)
+        kids = _child_renames(mgr, s, kind, name, new_name)
+        mgr._system_renames.append([name, new_name, sys_name])
+        mgr.refresh_match_rules(sys_name)
+        lines = _fi_server_follow(ctx, mgr, "custom rule", name, new_name,
+                                  only=on,
+                                  library=_fi_templates_opt(args))
+        return await ctx.send("\n".join(
+            [f"Renamed custom rule `{name}` to `{new_name}` on "
+             f"`{sys_name}`."] + ([kids] if kids else []) + lines))
+    refusal = _fi_system_delete(ctx, mgr, s, args, "rule", "rule", name,
+                                f"custom rule `{name}`")
+    if refusal:
+        return await ctx.send(refusal)
+    del lib[name]
+    mgr.system_library_write(s, kind, lib)
+    _drop_custom_values(mgr, s)
+    mgr.refresh_match_rules(sys_name)
+    return await ctx.send(_system_deleted_line(mgr, s, kind, "custom rule",
+                                               name))
+
+
+def _data_reads_private(ctx: ReplyContext, mgr: MatchManager) -> bool:
+    """Whether the command's reader sees private rulebook data (#716): a
+    host or an administrator outside a team view."""
+    if VAR_READER.get() is not None:
+        return False
+    m = _channel_match_or_none(mgr, ctx)
+    return ctx_can(ctx, "systems") or (m is not None
+                                       and _acts_as_host(ctx, m))
+
+
+_DATA_LIST_CAP = 120
+
+
+def _data_text(v: Any) -> str:
+    return json.dumps(v, ensure_ascii=False)
+
+
+async def _system_data(ctx: ReplyContext, args: List[str],
+                       mgr: MatchManager):
+    """`!system data <set|unset|get|list|private> <system> ...` (#716): the
+    tables of a rulebook, kept on the system and read live by
+    system_data() in every match on it."""
+    if await return_help_if_not_enough_args(ctx, args, 3, "system", "data"):
+        return
+    action, sys_name = args[1].lower(), args[2]
+    need = {"list": 3, "get": 4, "set": 5, "unset": 4, "private": 4}
+    if action not in need:
+        return await _help_fallback(ctx, ["system", "data"], args[1])
+    s = mgr.get_system(sys_name)
+    if await return_help_if_not_enough_args(ctx, args, need[action],
+                                            "system", "data"):
+        return
+    kind = "system_data"
+    lib = mgr.system_library(s, kind)
+    marks = mgr.system_library(s, "private_data")
+    full = _data_reads_private(ctx, mgr)
+    if action in ("list", "get"):
+        _check_tail(args, 4, (), f"!system data {action} <system> "
+                    + ("[<path>]" if action == "list" else "<path>"))
+        path = args[3].strip(".") if len(args) > 3 else ""
+        if not full:
+            hid = [k for k in lib if data_private(marks, k)]
+            if hid and VAR_READER.get() is not None \
+                    and VAR_READER.get().host \
+                    and PRIVATE_WITHHELD.get() is not None:
+                PRIVATE_WITHHELD.get().append(True)
+            lib = {k: v for k, v in lib.items() if k not in hid}
+        rows = data_under(lib, path) if path else list(lib)
+        if not rows:
+            if not path:
+                return await ctx.send(
+                    f"System `{sys_name}` holds no rulebook data (`!system "
+                    f"data set {sys_name} armor.plate.slash 3`).")
+            up = data_over(lib, path)
+            near = _near_names(path, lib, 3)
+            raise NotFound(
+                f"No rulebook data at `{path}` on `{sys_name}`"
+                + (f": `{up}` holds a value, so nothing stands under it."
+                   if up else ". Did you mean "
+                   + ", ".join(f"`{n}`" for n in near) + "?" if near
+                   else f" (`!system data list {sys_name}`)."))
+        if action == "get":
+            v = (lib[path] if path in lib else data_tree(
+                {k[len(path) + 1:]: lib[k] for k in rows if k != path}))
+            return await ctx.send(f"`{path}` on `{sys_name}`: "
+                                  f"`{_data_text(v)}`")
+        lines = [f"**Rulebook data of `{sys_name}`"
+                 + (f" under `{path}`" if path else "")
+                 + f"** ({len(rows)}):"]
+        for k in by_name(rows)[:_DATA_LIST_CAP]:
+            lines.append(f"- `{k}` = `{_clip(_data_text(lib[k]), 200)}`"
+                         + ("" if k in s.system_data else " (inherited)")
+                         + (" 🔒" if data_private(marks, k) else ""))
+        if len(rows) > _DATA_LIST_CAP:
+            lines.append(f"…and {len(rows) - _DATA_LIST_CAP} more: name a "
+                         f"path to list only what stands under it.")
+        if full and not path:
+            lines += [ln.replace("Hidden here", "Inherited, unset here")
+                      for ln in _system_hidden_line(s, kind)]
+            if marks:
+                lines.append("🔒 Players don't read: "
+                             + ", ".join(f"`{p}`" for p in by_name(marks)))
+        return await ctx.send("\n".join(lines))
+    path = args[3].strip(".")
+    if action != "unset":
+        why = system_data_path_problem(path)
+        if why:
+            raise VTTError(f"`{args[3]}` can't name rulebook data: {why}.")
+    if action == "private":
+        _check_tail(args, 5, (), "!system data private <system> <path> "
+                                 "[on|off]")
+        on = _parse_bool(args[4]) if len(args) > 4 else True
+        if on == (path in marks):
+            return await ctx.send(f"`{path}` is " + (
+                "private already." if on else
+                "covered by a private path above it."
+                if data_private(marks, path) else "public already."))
+        if on:
+            marks[path] = True
+        else:
+            del marks[path]
+        mgr.system_library_write(s, "private_data", marks)
+        n = len(data_under(lib, path))
+        over = not on and data_private(marks, path)
+        return await ctx.send(
+            (f"🔒 Players don't read `{path}` on `{sys_name}` any more"
+             if on else f"Players read `{path}` on `{sys_name}` now")
+            + (f" ({n} entr{'y' if n == 1 else 'ies'})." if n else
+               " (nothing stands there yet).")
+            + (" A private path above it still covers it." if over else ""))
+    if action == "set":
+        raw = " ".join(args[4:])
+        value = _own_value(_parse_scalar(raw, path))
+        up = data_over(lib, path)
+        if up is not None:
+            raise VTTError(
+                f"`{up}` holds `{brief_value(lib[up])}`, so nothing can stand "
+                f"under it (`!system data unset {sys_name} {up}` first).")
+        new = data_leaves(path, value)
+        old = data_under(lib, path)
+        was = (lib[path] if path in lib else data_tree(
+            {k[len(path) + 1:]: lib[k] for k in old}) if old else None)
+        for k in old:
+            del lib[k]
+        lib.update(new)
+        mgr.system_library_write(s, kind, lib)
+        return await ctx.send(
+            f"📖 `{path}` on `{sys_name}` = `{_clip(_data_text(value), 300)}`"
+            + (f" ({len(new)} entries)" if len(new) > 1 else "")
+            + (f"; it was `{_clip(_data_text(was), 200)}`" if old else "")
+            + f". Formulas read it with `system_data('{path}')`.")
+    gone: List[str] = []
+    for raw in dict.fromkeys(args[3:]):
+        p = raw.strip(".")
+        hit = data_under(lib, p)
+        if not hit:
+            raise NotFound(f"No rulebook data at `{raw}` on `{sys_name}` "
+                           f"(`!system data list {sys_name}`).")
+        for k in hit:
+            del lib[k]
+        gone += hit
+    mgr.system_library_write(s, kind, lib)
+    left = [k for k in gone if k in (s.removed.get(kind) or [])]
+    return await ctx.send(
+        f"📖 Unset {len(gone)} entr{'y' if len(gone) == 1 else 'ies'} on "
+        f"`{sys_name}`: " + ", ".join(f"`{k}`" for k in gone[:20])
+        + (f", …and {len(gone) - 20} more" if len(gone) > 20 else "") + "."
+        + (f" {len(left)} of them inherited: hidden here (`!system unset "
+           f"{sys_name} {kind}:<path>` brings one back)." if left else ""))
+
+
 _SYSTEM_LINEKIND_USAGE = (
     "!system linekind <list <system> | set <system> <name> <spec ...> | "
     + " | ".join(f"{d} <system> <name ...>" for d in _SYSTEM_LIB_DELETES)
@@ -21471,7 +22121,7 @@ registry.annotate_sub("system", "list", usage="!system list", desc="List existin
 registry.annotate_sub("system", "history", usage="!system history [n]", desc="The server-wide edits `!system undo` can take back (system rules, libraries, defaults, `!defvar` / `!defpassive` / `!gclamp`, log formats, default-system pointers), newest first, with who ran each and when. Administrators only.")
 registry.annotate_sub("system", "undo", usage="!system undo [n] [preview|confirm]", desc="Put every system and the default-system pointers back as they were before the newest n (default 1) server-wide edits, and re-apply the rules to every match (units take the var names those rules give). More than one step asks for `confirm`; `preview` lists the changes. Refused while a match uses a system that didn't exist then. `!store load` and `!server wipe` clear this history. Administrators only; the bot owner sets how many steps a server keeps (system_undo_steps).")
 registry.annotate_sub("system", "info", usage="!system info <name>", desc="Show a GameSystem's settings.")
-registry.annotate_sub("system", "rules", usage="!system rules", desc="List all available rules, their defaults, their types, and descriptions")
+registry.annotate_sub("system", "rules", usage="!system rules [<system>]", desc="List every rule with its default, type and description: the custom rules of the system (else the channel's) under their own heading, then the engine's.")
 registry.annotate_sub("system", "new", usage="!system new <name> [parent=<system>]", desc="Create a GameSystem, optionally inheriting from another: a child holds only its own overrides and reads everything else (rules, structured rules, aliases, tile templates, formula functions, status definitions, tables, macros) live from its parent chain.")
 registry.annotate_sub(
     "system", "parent",
@@ -21981,6 +22631,40 @@ registry.annotate_sub(
         "parent's schemas, and removing an inherited one hides it "
         "(`!system unset <sys> var_schemas:<path>` brings it back). Team, "
         "match, map, zone and tile data aren't covered."),
+)
+registry.annotate_sub(
+    "system", "rule",
+    usage=_SYSTEM_RULE_USAGE,
+    desc=(
+        "Custom gamerules (#715), declared by the system itself: `new <sys> "
+        "<name> <int|float|bool|text|formula> default=<value>` with `min=` / "
+        "`max=` for a number, `choices=a,b` for a text, `params=target,"
+        "bonus=0` for a formula and `desc=`. From then on `!system set <sys> "
+        "<name> <value>`, `!system unset`, `!help rule`, `!help find`, "
+        "`!system rules` / `info` / `diff`, a child system and an export "
+        "treat it like an engine rule, and every reply names it as a custom "
+        "rule of its system. Formulas read it with `rule_get('<name>')`, a "
+        "formula rule runs with `rule_eval('<name>', target=...)`; the "
+        "engine itself does nothing with it. Read live: an edit reaches "
+        "every match on the system at once. `rename` rewrites the formulas "
+        "naming it on the system and its matches; `remove` refuses while "
+        "some still do. An engine rule's name can't be taken. To set or "
+        "read any rule: `!system set`, `!help rule <rule>`."),
+)
+registry.annotate_sub(
+    "system", "data",
+    usage=_SYSTEM_DATA_USAGE,
+    desc=(
+        "Rulebook data (#716): what a rulebook prints as tables (damage type "
+        "against armour, XP thresholds, prices), kept on the system. `set "
+        "<sys> armor.plate.slash 3` stores a value at a dotted path; a JSON "
+        "object (`{\"slash\": 3, \"stab\": 1}`) stores one entry per value, a "
+        "list is one value. Formulas read it with "
+        "`system_data('armor.plate.slash')`, a group as a dict; they can't "
+        "change it. Read live: an edit reaches every match on the system at "
+        "once. A child system inherits it entry by entry. Everyone may read "
+        "it; `private <sys> <path>` hides a path and what stands under it "
+        "from players."),
 )
 registry.annotate_sub("system", "default", usage="!system default <server|channel> <name>", desc="Set the GameSystem new matches use: this server's default, or this channel's own.")
 
@@ -48586,7 +49270,7 @@ def _flat_system_dict(mgr: MatchManager, s: GameSystem) -> Dict[str, Any]:
     """System `s` as a root holding every value it inherits (what `!system
     parent <s> none` would leave), without changing it."""
     flat = GameSystem(s.name, {})
-    for key in RULES_REGISTRY:
+    for key in mgr.rule_keys(s):
         if mgr.system_value_source(s, key) is not None:
             flat.set(key, mgr.system_value(s, key))
     for kind in SYSTEM_LIBRARIES:
@@ -48824,7 +49508,21 @@ def _imported_system(mgr: MatchManager, raw: Any,
     if not isinstance(settings, dict):
         raise VTTError(f"`{raw['name']}`: `settings` isn't an object.")
     kept: Dict[str, Any] = {}
+    own_rules = raw.get("custom_rules")
     for key, rec in settings.items():
+        if key.startswith(CUSTOM_RULE_PREFIX):
+            # A custom rule's value (#715): judged by the file's own record
+            # of the rule; one the parent declares is judged when read.
+            value = rec.get("value") if isinstance(rec, dict) else rec
+            rname = key[len(CUSTOM_RULE_PREFIX):]
+            if isinstance(own_rules, dict) and rname in own_rules:
+                try:
+                    custom_rule_value(rname, checked_custom_rule(
+                        rname, own_rules[rname]), value)
+                except VTTError as ex:
+                    raise VTTError(f"`{raw['name']}`: {ex}")
+            kept[key] = {"value": value}
+            continue
         if key not in RULES_REGISTRY:
             notes.append(f"`{raw['name']}`: dropped the rule `{key}`, which "
                          f"this build doesn't have.")
@@ -48967,6 +49665,16 @@ def _check_imported_libraries(sname: str, d: Dict[str, Any]) -> None:
                 lib(key)[step_name] = _damage.normalize_step(kind, step)
             except VTTError as ex:
                 raise VTTError(f"{own}: {kind} step `{step_name}`: {ex}")
+    for rname, spec in lib("custom_rules").items():
+        try:
+            lib("custom_rules")[rname] = checked_custom_rule(rname, spec)
+        except VTTError as ex:
+            raise VTTError(f"{own}: {ex}")
+    for kind in ("system_data", "private_data"):
+        for path in lib(kind):
+            why = system_data_path_problem(path)
+            if why:
+                raise VTTError(f"{own}: rulebook data `{path}`: {why}.")
     known = frozenset(lib("formula_functions"))
     settings = d.get("settings") or {}
     for where, src, mode, params, action_mode in _system_formula_slots(
@@ -49926,6 +50634,13 @@ def _rule_value_text(ctx: ReplyContext, mgr: MatchManager, name: str,
     (logic.SECRET_RULES) with a value, unless the caller is an administrator
     or a host of the channel's match, and for a formula-valued rule while
     formula_text_visibility hides formulas from the caller."""
+    if name.startswith(CUSTOM_RULE_PREFIX):
+        rname = name[len(CUSTOM_RULE_PREFIX):]
+        if FORMULA_TEXT_HIDDEN.get() and any(
+                (x.custom_rules.get(rname) or {}).get("type") == "formula"
+                for x in mgr.systems.values()):
+            return HIDDEN_FORMULA_TEXT
+        return _clip(repr(value), width)
     if name in FORMULA_RULES and value not in (None, "") \
             and FORMULA_TEXT_HIDDEN.get():
         return HIDDEN_FORMULA_TEXT
@@ -49938,12 +50653,49 @@ def _rule_value_text(ctx: ReplyContext, mgr: MatchManager, name: str,
     return _clip(repr(_hide_rule_fields(name, value)), width)
 
 
-def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str) -> str:
+def _channel_system(ctx: ReplyContext, mgr: MatchManager) -> Any:
+    """The system the channel reads: its match's, else its default."""
+    mid = mgr.active_by_channel.get(ctx.channel_key)
+    m = mgr.matches.get(mid) if mid is not None else None
+    return mgr.systems.get(m.system_name if m is not None
+                           else mgr.effective_system_name(ctx.channel_key))
+
+
+def _help_custom_rule(ctx: ReplyContext, mgr: MatchManager, s: Any,
+                      name: str) -> str:
+    """`!help rule` of a rule the system declares itself (#715)."""
+    spec = mgr.custom_rule(s, name)
+    key = CUSTOM_RULE_PREFIX + name
+    src = mgr.system_value_source(s, key)
+    lines = [f"**`{name}`** — {spec.get('description') or '(no description)'}",
+             f"A custom rule of `{_custom_home(mgr, s, name)}` (the engine "
+             f"itself does nothing with it: formulas read it with "
+             + (f"`rule_eval('{name}', ...)`)." if spec["type"] == "formula"
+                else f"`rule_get('{name}')`)."),
+             f"Allowed: {_custom_type_text(spec)}",
+             f"Default: `{_rule_shown(spec['default'], spec)}`",
+             f"System `{s.name}`: "
+             f"`{_rule_shown(mgr.system_value(s, key), spec, 200)}` ("
+             + ("the default" if src is None else "set by this system"
+                if src == s.name else f"inherited from `{src}`") + ")"]
+    clash = _custom_clash(mgr, s, name)
+    return "\n".join(lines + ([clash] if clash else []))
+
+
+def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str,
+               system: Any = None) -> str:
     """`!help rule <rule>`: one gamerule in full, with its value on this
-    channel's match (else the channel's default system) and its source."""
+    channel's match (else the channel's default system) and its source; a
+    custom rule (#715) of that system, or of `system`, says so."""
+    home = system or _channel_system(ctx, mgr)
+    key = mgr.rule_key(home, name) if home is not None else None
+    if key is not None and key.startswith(CUSTOM_RULE_PREFIX):
+        return _help_custom_rule(ctx, mgr, home,
+                                 key[len(CUSTOM_RULE_PREFIX):])
     spec = RULES_REGISTRY.get(name)
     if spec is None:
-        near = near_rules(name)
+        near = near_rules(name, own=mgr.system_library(home, "custom_rules")
+                          if home is not None else ())
         raise NotFound(f"No gamerule `{name}`"
                        + (f" — did you mean {', '.join(f'`{n}`' for n in near)}?"
                           if near else "; `!help find <word>` searches them."))
@@ -49980,6 +50732,11 @@ def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str) -> str:
             + ("the engine default" if src is None else
                "set by this system" if src == sysobj.name else
                f"inherited from `{src}`") + ")")
+    if spec.get("needs"):
+        unmet = mgr.rule_need(sysobj, name) if sysobj is not None else None
+        lines.append(f"Does something only with {mgr.rule_need_text(name)}."
+                     if unmet is None else f"⚠️ It does nothing here: it "
+                                           f"needs {unmet}.")
     if name in VAR_NAME_RULES:
         lines.append("Names a unit var: changing it renames that var on "
                      "every unit of the system's matches.")
@@ -50032,6 +50789,16 @@ def _help_find(ctx: ReplyContext, mgr: MatchManager, words: List[str]) -> str:
             rules.append((name_hit(name),
                           f"- `{name}` = `{_rule_value_text(ctx, mgr, name, val, 40)}` — "
                           f"{_clip(spec.get('desc'), 110)}"))
+    home = _channel_system(ctx, mgr)
+    for name, spec in (mgr.system_library(home, "custom_rules").items()
+                       if home is not None else ()):
+        if hit(name, spec.get("description") or ""):
+            val = mgr.system_value(home, CUSTOM_RULE_PREFIX + name)
+            rules.append((name_hit(name),
+                          f"- `{name}` = `{_rule_shown(val, spec, 40)}` — "
+                          f"custom rule of `{_custom_home(mgr, home, name)}`"
+                          + (f": {_clip(spec['description'], 110)}"
+                             if spec.get("description") else "")))
     if not cmds and not rules and not funcs:
         return (f"🔎 Nothing matches `{' '.join(words)}`. Try fewer or "
                 f"shorter words.")
@@ -50274,7 +51041,7 @@ _FI_KIND_NOUN = {"function": "function", "status": "status", "table": "table",
                  "zone_def": "zone definition",
                  "tile_template": "tile template", "template": "template",
                  "prefab": "prefab", "zone": "zone", "map": "map",
-                 "selector": "selector"}
+                 "selector": "selector", "rule": "custom rule"}
 _FI_KIND_QUERY = {"function": "call:{n}"}
 
 
@@ -50305,14 +51072,17 @@ def _fi_formulas_opt(ctx: ReplyContext, args: List[str]) -> bool:
 
 
 def _fi_server_follow(ctx: ReplyContext, mgr: MatchManager, noun: str,
-                      old: str, new: str) -> List[str]:
+                      old: str, new: str, only: Optional[Set[str]] = None,
+                      library: bool = True) -> List[str]:
     """After renaming template or prefab (`noun`) `old`: rewrite the stored
     formulas and command texts naming it in every match (an undo step each,
     as `!search ... replace= server`), every system (parents first, so a
     child inherits the rewrite) and the library entries the caller may edit.
     A bare word of that spelling in a macro stays: units are named after
     their template. Returns the reply's lines; what still names it is
-    _fi_renamed_note's to list."""
+    _fi_renamed_note's to list. `only`: the systems (and the matches on
+    them) to follow in, for a custom rule (#715), which each system reads
+    from its own chain; `library` off lists the library entries."""
     kind = _MENTION_KINDS[noun]
     rewrites: List[Any] = []
     left: List[Any] = []
@@ -50328,6 +51098,8 @@ def _fi_server_follow(ctx: ReplyContext, mgr: MatchManager, noun: str,
         return plan
     changed = False
     for mid, mm in by_name(mgr.matches.items()):
+        if only is not None and mm.system_name not in only:
+            continue
         plan = follow(list(_fi_prefixed(f"match `{mid}` ",
                                         formula_index.match_slots(mm))),
                       _fi_funcs(mm, None))
@@ -50335,12 +51107,18 @@ def _fi_server_follow(ctx: ReplyContext, mgr: MatchManager, noun: str,
             continue
         changed = True
         _note_other_match(mgr, mid)
+        if (touched := getattr(mgr, "_journal_touched", None)) is not None:
+            # The command's own match too: with a system edit beside it, its
+            # journal takes the match's new state before the systems.
+            touched.add(mid)
         log += formula_index.apply_plan(plan)
         for fname, param in plan.defaults:
             if fname in mm.formula_functions:
                 mm.formula_functions[fname].defaults[param] = new
     for sy in by_name(mgr.systems.values(),
                      key=lambda x: (len(mgr.system_chain(x)), x.name)):
+        if only is not None and sy.name not in only:
+            continue
         plan = follow(list(_fi_prefixed(
             f"system `{sy.name}` ", formula_index.system_slots(mgr, sy))),
             _fi_funcs(None, mgr.system_library(sy, "formula_functions")))
@@ -50353,7 +51131,7 @@ def _fi_server_follow(ctx: ReplyContext, mgr: MatchManager, noun: str,
             mgr.system_library_write(sy, "formula_functions", lib)
         if plan.rewrites:
             mgr.refresh_match_rules(sy.name)
-    done, listed = _fi_rewrite_library(ctx, mgr, kind, old, new, True,
+    done, listed = _fi_rewrite_library(ctx, mgr, kind, old, new, library,
                                        left=left)
     jstate = _JOURNAL_AS_STATE.get()
     if changed and jstate is not None:
@@ -50367,8 +51145,9 @@ def _fi_server_follow(ctx: ReplyContext, mgr: MatchManager, noun: str,
         [])
     out = [text] if text else [f"No stored formula named {noun} `{old}`."]
     if listed:
-        out.append("⚠️ Server templates / prefabs left as written (saved by "
-                   "someone else):")
+        out.append("⚠️ Server templates / prefabs left as written "
+                   + ("(saved by someone else):" if library else
+                      "(`templates=yes` rewrites those you may edit):"))
         out += _fi_capped(listed, limit)
     return out + log
 
@@ -50973,7 +51752,8 @@ _FI_LIBRARIES = {"function": "formula_functions",
                  "status": "status_definitions",
                  "zone_def": "zone_definitions",
                  "tile_template": "tile_templates", "macro": "macros",
-                 "table": "tables", "selector": "selectors"}
+                 "table": "tables", "selector": "selectors",
+                 "rule": "custom_rules"}
 
 
 def _fi_heirs(mgr: MatchManager, s: Any, kind: str, name: str) -> List[Any]:
@@ -51081,8 +51861,8 @@ def _fi_system_delete(ctx: ReplyContext, mgr: MatchManager, s: Any,
     users = []
     on = {s.name} | {x.name for x in _fi_heirs(mgr, s, kind, name)}
     for mid, mm in by_name(mgr.matches.items()):
-        if mm.system_name not in on:
-            continue
+        if mm.system_name not in on or kind == "rule":
+            continue            # (a custom rule has no copies: read live)
         hits, _unf = _fi_uses(ctx, mgr, mm, kind, name, own)
         if any(h.certain for h in hits):
             users.append(f"`{mid}`")
@@ -51124,7 +51904,7 @@ def _fi_still_used(ctx: ReplyContext, mgr: MatchManager,
     copies until `!match sync`); `tail` is a line added to the
     refusal."""
     hits, unf = _fi_uses(ctx, mgr, m, kind, name, own, system, server_wide,
-                         system_matches=False)
+                         system_matches=kind == "rule")
     loose = [h for h in hits if not h.certain]
     hits = [h for h in hits if h.certain]
     if not hits:

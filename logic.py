@@ -9721,6 +9721,119 @@ DEFAULT_SYSTEM_SETTINGS: Dict[str, Any] = {
 RULE_SCHEMA: Dict[str, Dict[str, Any]] = {
     k: v["schema"] for k, v in RULES_REGISTRY.items()
 }
+# What a rule needs before it does anything (#717): an expression over other
+# rules, `value` (the rule's own) and on_a_map(<setting>) (the setting is on
+# for a map of the system's matches, or by its rule). Only a need nothing on a
+# unit, an item or a call gets round is written here: `mount_on_wreck` has
+# none, since a vehicle's own `__mount_on_vehicle_death` may keep its riders.
+# It stands in the registry as the rule's "needs"; `!help rule` prints it,
+# `!system set` and `!system lint` name a rule that does nothing yet.
+_RULE_NEEDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("turn_mode == 'atb'", (
+        "atb_charge_formula", "atb_charge_var", "atb_reset_formula",
+        "atb_threshold")),
+    ("turn_mode == 'team'", (
+        "team_turn_order", "team_switch_turns", "side_auto_end",
+        "side_joiner_turn_start", "side_start_message_format",
+        "unit_done_condition", "action_done_message_format")),
+    ("turn_mode != 'atb'", (
+        "round_start_message_format", "round_end_message_format",
+        "round_scratch_var", "skip_all_round_limit",
+        "autosave_round_retention", "autosave_round_snapshot_mode")),
+    ("turn_mode != 'atb' or value not in ('round_start', 'round_end')", (
+        "lifetime_when", "status_tick_when")),
+    ("initiative_roll_formula != '' and turn_mode != 'atb'", (
+        "initiative_reroll_each_round",)),
+    ("turnorder_team_grouping != 'none' or turn_mode == 'team'", (
+        "turnorder_teamless_position",)),
+    ("turnorder_tiebreak_var != ''", ("turnorder_tiebreak_direction",)),
+    ("on_a_map('fog')", (
+        "fog_glyph", "fog_opacity", "fog_sprite", "fog_los",
+        "fog_range_mode", "void_under_fog", "hidden_rider_grants_vision")),
+    ("on_a_map('fog') and on_a_map('fog_memory')", ("fog_memory_mode",)),
+    ("on_a_map('borders')", ("border_color", "border_opacity")),
+    ("size_enabled", (
+        "size_categories", "size_default", "size_default_per_extra_tile",
+        "size_total_mode", "size_parts_inherit", "size_name_write",
+        "size_decimals", "size_allow_negative", "private_size_display")),
+    ("damage_line_grouping == 'per_action'", (
+        "damage_group_message_format", "damage_group_target_format",
+        "healing_group_message_format", "healing_group_target_format")),
+    ("action_dice_line != 'off'", (
+        "action_dice_line_format", "action_dice_roll_format")),
+    ("action_container_mode != 'all'", ("action_container_paths",)),
+    ("action_cooldown_when != 'never'", ("action_cooldown_tick_formula",)),
+    ("status_tick_when != 'never'", ("status_tick_formula",)),
+    ("status_change_lines", (
+        "status_gained_message_format", "status_lost_message_format",
+        "status_changed_message_format", "status_blocked_message_format",
+        "status_suppressed_message_format",
+        "status_resumed_message_format")),
+    ("event_log_enabled", (
+        "event_log_events", "event_log_format", "event_log_retention")),
+    ("active_unit_highlight", (
+        "active_unit_line_format", "active_unit_sprite_effects")),
+    ("viewport_mode != 'off'", (
+        "viewport_width", "viewport_height", "viewport_button_step")),
+    ("entity_sprite_fallback == 'name_text'", (
+        "name_text_color", "name_text_background_color",
+        "name_text_per_line_size", "name_text_split_after",
+        "name_text_split_min_length", "name_text_split_scales_with_width")),
+    ("turn_forecast_hidden_units == 'text'", ("turn_forecast_hidden_text",)),
+    ("extra_turn_skippable", ("extra_turn_skip_warning",)),
+    ("private_container_effects == 'show'", ("private_action_name_text",)),
+    ("private_var_host_reminder", ("private_var_reminder_cooldown",)),
+    ("'header' in entity_description_sections", (
+        "entity_description_header_format",)),
+    ("'vitals' in entity_description_sections "
+     "or 'vitals' in corpse_description_sections", (
+        "entity_description_vitals_format",)),
+    ("size_enabled and ('size' in entity_description_sections "
+     "or 'size' in corpse_description_sections)", (
+        "entity_description_size_format",)),
+    ("'statuses' in entity_description_sections "
+     "or 'statuses' in corpse_description_sections", (
+        "entity_description_statuses_format",
+        "entity_description_status_format")),
+    ("'tags' in entity_description_sections "
+     "or 'tags' in corpse_description_sections", (
+        "entity_description_tags_format",)),
+    ("'data' in entity_description_sections "
+     "or 'data' in corpse_description_sections", (
+        "entity_description_data_format", "entity_description_shown_vars",
+        "entity_description_hidden_vars",
+        "entity_description_line_limit")),
+    ("'actions' in entity_description_sections", (
+        "entity_description_actions_format",
+        "entity_description_action_format")),
+    ("'passives' in entity_description_sections", (
+        "entity_description_passives_format",)),
+    ("'parts' in entity_description_sections "
+     "or 'parts' in corpse_description_sections", (
+        "entity_description_parts_format",
+        "entity_description_part_format")),
+    ("'mount' in entity_description_sections", (
+        "entity_description_mount_format",
+        "entity_description_riding_format",
+        "entity_description_rider_format")),
+    ("'header' in corpse_description_sections", (
+        "corpse_description_header_format",)),
+)
+_RULE_NEED_CODE: Dict[str, Any] = {}
+_ON_A_MAP = re.compile(r"on_a_map\('(\w+)'\)")
+for _need, _keys in _RULE_NEEDS:
+    _code = compile(_need, "<needs>", "eval")
+    _unknown = set(_code.co_names) - set(RULES_REGISTRY) - {"value",
+                                                            "on_a_map"}
+    for _rk in _keys:
+        if _unknown or _rk not in RULES_REGISTRY or \
+                "needs" in RULES_REGISTRY[_rk]:
+            raise RuntimeError(f"_RULE_NEEDS: {_need!r} for {_rk!r} names an "
+                               f"unknown rule ({_unknown or _rk}) or gives "
+                               f"it a second need")
+        RULES_REGISTRY[_rk]["needs"] = _need
+    _RULE_NEED_CODE[_need] = _code
+
 # A system that overrides a rule saves the rule's schema with it, so every
 # schema and default must be JSON (a `set` of choices once made every save of
 # the server fail after `!system set ... spawn_default_facing`).
@@ -10387,11 +10500,13 @@ _RULE_WORDS = {"unit": "entity", "entities": "entity", "health": "hp",
                "max": "max", "diag": "diagonal", "init": "initiative"}
 
 
-def near_rules(name: str, most: int = 8) -> List[str]:
+def near_rules(name: str, most: int = 8,
+               own: Iterable[str] = ()) -> List[str]:
     """Gamerules close to the unknown name `name`: the ones holding its
     words (`fog` -> every fog rule, `dice_line` -> `action_dice_line`),
     those starting with them first and the shorter names before the longer,
-    then by spelling. `fog` named one rule and `dice` printed all of them."""
+    then by spelling. `fog` named one rule and `dice` printed all of them.
+    `own`: the names of a system's custom rules (#715), judged with them."""
     import difflib as _difflib
 
     def words(n: str) -> List[str]:
@@ -10406,7 +10521,7 @@ def near_rules(name: str, most: int = 8) -> List[str]:
     mine = words(name)
     flat = "".join(mine)
     scored = []
-    for rule in RULE_SCHEMA:
+    for rule in [*RULE_SCHEMA, *(n for n in own if n not in RULE_SCHEMA)]:
         theirs = words(rule)
         whole = "".join(theirs)
         if not flat:
@@ -10463,11 +10578,278 @@ def _listed_words(raw: str) -> str:
     return ", ".join(str(x) for x in got)
 
 
-def _coerce_rule_value(key: str, raw_value: str):
+# ---- custom gamerules (#715) -------------------------------------------------
+# A rule a system declares (`!system rule new`), kept in its library
+# `custom_rules` (name -> the record checked_custom_rule gives) and read like
+# an engine rule. Its VALUES stand in the settings beside the engine rules',
+# under `custom:<name>`, so a name can never be mistaken for an engine rule's
+# and an engine rule added later under the same name leaves both standing.
+CUSTOM_RULE_PREFIX = "custom:"
+CUSTOM_RULE_TYPES = ("int", "float", "bool", "text", "formula")
+CUSTOM_RULE_FIELDS = ("type", "default", "min", "max", "choices", "params",
+                      "description")
+_CUSTOM_RULE_NAME_RE = re.compile(r"[a-z_][a-z0-9_]*\Z")
+
+
+def custom_rule_schema(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """A custom rule's record as the schema of an engine rule."""
+    t = spec.get("type")
+    out: Dict[str, Any] = {"type": {"float": "number", "text": "str",
+                                    "formula": "str"}.get(t, t)}
+    if t == "formula":
+        out["formula"] = "program"
+    for k in ("min", "max", "choices"):
+        if k in spec:
+            out[k] = spec[k]
+    return out
+
+
+def _custom_value_problem(spec: Dict[str, Any], v: Any) -> Optional[str]:
+    """Why `v` can't be the value of a custom rule of `spec`, or None."""
+    t = spec.get("type")
+    if t == "bool":
+        return None if isinstance(v, bool) else "true or false"
+    if t in ("int", "float"):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not math.isfinite(v) \
+                or (t == "int" and not isinstance(v, int)):
+            return "a whole number" if t == "int" else "a number"
+        lo, hi = spec.get("min"), spec.get("max")
+        if (lo is not None and v < lo) or (hi is not None and v > hi):
+            return ("a number " + (f"between {lo} and {hi}"
+                                   if lo is not None and hi is not None
+                                   else f"of at least {lo}" if hi is None
+                                   else f"of at most {hi}"))
+        return None
+    if not isinstance(v, str):
+        return "text"
+    if t == "formula":
+        return None if v.strip() else "a formula"
+    if spec.get("choices") and v not in spec["choices"]:
+        return "one of " + ", ".join(f"`{c}`" for c in spec["choices"])
+    return None
+
+
+def custom_rule_value(name: str, spec: Dict[str, Any], raw: Any) -> Any:
+    """The value a typed (or stored) `raw` gives custom rule `name`."""
+    t = spec["type"]
+    v: Any = raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if t == "bool":
+            v = _parse_bool(text)
+        elif t in ("int", "float"):
+            try:
+                v = int(text, 10) if t == "int" else float(text)
+            except ValueError:
+                v = text
+            if isinstance(v, float) and math.isfinite(v) and v.is_integer():
+                v = int(v)
+        elif t == "text" and spec.get("choices"):
+            v = next((c for c in spec["choices"]
+                      if c.lower() == text.lower()), text)
+        elif t == "formula":
+            from formula import normalize_body_source
+            v = normalize_body_source(raw)
+    why = _custom_value_problem(spec, v)
+    if why:
+        raise VTTError(f"The custom rule `{name}` takes {why}, got "
+                       f"`{brief_value(raw)}`.")
+    return v
+
+
+def checked_custom_rule(name: Any, spec: Any) -> Dict[str, Any]:
+    """The record of custom rule `name` as stored; VTTError naming what is
+    wrong with the name or the record."""
+    if not isinstance(name, str) or not _CUSTOM_RULE_NAME_RE.match(name) \
+            or name.startswith("__"):
+        raise VTTError(f"`{name}` can't name a rule: lower-case letters, "
+                       f"digits and `_`, no digit first.")
+    if name in SYSTEM_LIBRARIES:
+        raise VTTError(f"`{name}` names a library of a system "
+                       f"(`!system unset`); a rule needs another name.")
+    if not isinstance(spec, dict):
+        raise VTTError(f"custom rule `{name}` isn't an object.")
+    extra = [k for k in spec if k not in CUSTOM_RULE_FIELDS]
+    if extra:
+        raise VTTError(f"custom rule `{name}` holds "
+                       + ", ".join(f"`{k}`" for k in extra)
+                       + ", which a rule doesn't take ("
+                       + ", ".join(CUSTOM_RULE_FIELDS) + ").")
+    t = spec.get("type")
+    if t not in CUSTOM_RULE_TYPES:
+        raise VTTError(f"custom rule `{name}`: the type is one of "
+                       f"{', '.join(CUSTOM_RULE_TYPES)}, got `{t}`.")
+    out: Dict[str, Any] = {"type": t}
+    for k in ("min", "max"):
+        if spec.get(k) is None:
+            continue
+        if t not in ("int", "float"):
+            raise VTTError(f"custom rule `{name}`: `{k}=` bounds a number "
+                           f"(int, float), and this one is {t}.")
+        why = _custom_value_problem({"type": t}, spec[k])
+        if why:
+            raise VTTError(f"custom rule `{name}`: `{k}=` takes {why}, got "
+                           f"`{brief_value(spec[k])}`.")
+        out[k] = spec[k]
+    if "min" in out and "max" in out and out["min"] > out["max"]:
+        raise VTTError(f"custom rule `{name}`: min {out['min']} is above max "
+                       f"{out['max']}.")
+    if spec.get("choices"):
+        if t != "text":
+            raise VTTError(f"custom rule `{name}`: `choices=` belongs to a "
+                           f"text rule, and this one is {t}.")
+        ch = spec["choices"]
+        if not isinstance(ch, list) or not all(
+                isinstance(c, str) and c.strip() for c in ch):
+            raise VTTError(f"custom rule `{name}`: the choices are words "
+                           f"(`choices=low,high`).")
+        out["choices"] = list(dict.fromkeys(ch))
+    if spec.get("params"):
+        if t != "formula":
+            raise VTTError(f"custom rule `{name}`: `params=` belongs to a "
+                           f"formula rule, and this one is {t}.")
+        names, defaults = parse_func_params(str(spec["params"]))
+        check_formula_args(names, defaults)
+        out["params"] = str(spec["params"])
+    if "default" not in spec or spec["default"] is None:
+        raise VTTError(f"custom rule `{name}` needs a default "
+                       f"(`default=<value>`).")
+    why = _custom_value_problem(out, spec["default"])
+    if why:
+        raise VTTError(f"custom rule `{name}`: the default must be {why}, "
+                       f"got `{brief_value(spec['default'])}`.")
+    out["default"] = copy.deepcopy(spec["default"])
+    desc = spec.get("description")
+    if desc:
+        out["description"] = checked_description(desc)
+    return out
+
+
+def _loaded_custom_rules(raw: Any) -> Dict[str, Dict[str, Any]]:
+    """A saved system's custom rules, each checked (a broken one dropped
+    with a console note; one an engine rule now shares its name with stays,
+    #715: `rule_get` reads the custom one until it is renamed)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for name, spec in (raw or {}).items() if isinstance(raw, dict) else ():
+        try:
+            out[str(name)] = checked_custom_rule(name, spec)
+        except VTTError as ex:
+            print(f"⚠️ dropped custom rule `{name}`: {ex}")
+            continue
+        if name in RULES_REGISTRY:
+            print(f"⚠️ custom rule `{name}` has the name of an engine rule: "
+                  f"both stay, and formulas read the custom one until it is "
+                  f"renamed (`!system rule rename`).")
+    return out
+
+
+# ---- rulebook data (#716) ----------------------------------------------------
+# A system's library `system_data`: dotted path -> a value (anything but a
+# filled dict, which is stored as the entries under it), so a child system
+# overrides single entries. `private_data`: the paths players don't read.
+
+def system_data_path_problem(path: Any) -> Optional[str]:
+    """Why `path` can't name rulebook data, or None."""
+    if not isinstance(path, str) or not path:
+        return "it is empty"
+    if any(not s or s != s.strip() or any(c.isspace() for c in s)
+           for s in path.split(".")):
+        return ("it has an empty part or a space in it (`armor.plate.slash`: "
+                "words joined by dots)")
+    if any(s.startswith("__") for s in path.split(".")):
+        return "names starting with `__` are the engine's"
+    return None
+
+
+def data_leaves(path: str, value: Any) -> Dict[str, Any]:
+    """`value` stored at `path` as entries: a filled dict becomes one per
+    value inside it."""
+    if not isinstance(value, dict) or not value:
+        return {path: value}
+    out: Dict[str, Any] = {}
+    for k, v in value.items():
+        sub = f"{path}.{k}" if path else str(k)
+        why = system_data_path_problem(str(k)) if "." not in str(k) \
+            else "a key with a dot in it would read as two parts"
+        if why:
+            raise VTTError(f"`{sub}` can't be stored: {why}.")
+        out.update(data_leaves(sub, v))
+    return out
+
+
+def data_under(lib: Dict[str, Any], path: str) -> List[str]:
+    """The entries of `lib` standing at `path` or under it."""
+    return [k for k in lib if k == path or k.startswith(path + ".")]
+
+
+def data_over(lib: Dict[str, Any], path: str) -> Optional[str]:
+    """The entry of `lib` standing above `path` (a value, so nothing can
+    stand under it), or None."""
+    segs = path.split(".")
+    for i in range(1, len(segs)):
+        up = ".".join(segs[:i])
+        if up in lib and lib[up] != {}:
+            return up
+    return None
+
+
+def data_tree(lib: Dict[str, Any]) -> Dict[str, Any]:
+    """The entries of a rulebook library as one nested dict."""
+    out: Dict[str, Any] = {}
+    for path, v in lib.items():
+        node = out
+        *head, last = path.split(".")
+        for s in head:
+            nxt = node.get(s)
+            if not isinstance(nxt, dict):
+                nxt = node[s] = {}
+            node = nxt
+        if v == {} and isinstance(node.get(last), dict):
+            continue
+        node[last] = jcopy(v)
+    return out
+
+
+def read_system_data(tree: Dict[str, Any], marks: Dict[str, Any],
+                     path: str, default: Any, private_too: bool) -> Any:
+    """What stands at `path` of rulebook data `tree`, a copy; without
+    `private_too` what `marks` cover reads as missing."""
+    node: Any = tree
+    for seg in path.split(".") if path else ():
+        if not isinstance(node, dict) or seg not in node:
+            return default
+        node = node[seg]
+    if private_too or not marks:
+        return jcopy(node)
+    if path and data_private(marks, path):
+        return default
+
+    def seen(v: Any, at: str) -> Any:
+        if not isinstance(v, dict):
+            return jcopy(v)
+        out = {}
+        for k, x in v.items():
+            sub = f"{at}.{k}" if at else k
+            if sub not in marks:
+                out[k] = seen(x, sub)
+        return out
+    return seen(node, path)
+
+
+def data_private(marks: Iterable[str], path: str) -> bool:
+    """Whether a private mark covers `path` (itself or a path above it)."""
+    segs = path.split(".")
+    have = set(marks)
+    return any(".".join(segs[:i]) in have for i in range(1, len(segs) + 1))
+
+
+def _coerce_rule_value(key: str, raw_value: str,
+                       own: Iterable[str] = ()):
     # Unknown key? block (prevents typos or unimplemented settings).
     # The refusal names the close ones; the full list is `!system rules`.
     if key not in RULE_SCHEMA:
-        hits = near_rules(key)
+        hits = near_rules(key, own=own)
         words = " ".join(str(key).split("_"))
         raise VTTError(
             f"Unknown setting '{key}'."
@@ -15134,7 +15516,8 @@ SYSTEM_LIBRARIES: Tuple[str, ...] = ("aliases", "tile_templates",
                                      "tag_vocabulary", "watchers",
                                      "var_labels", "damage_steps",
                                      "healing_steps", "selectors",
-                                     "var_schemas")
+                                     "var_schemas", "custom_rules",
+                                     "system_data", "private_data")
 
 # Bot-owner limits that aren't gamerules (a gamerule belongs to a system, so
 # it can't bound the system chain itself). Set with `!owner ceiling <key>
@@ -15524,6 +15907,14 @@ class GameSystem:
     # field. Copied into a new match like the other libraries.
     damage_steps: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     healing_steps: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Custom gamerules (`!system rule`, #715): name -> checked_custom_rule's
+    # record. Their values stand in `settings` under `custom:<name>`.
+    custom_rules: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Rulebook data (`!system data`, #716): dotted path -> value, and the
+    # paths players don't read (path -> True). Read live from the system
+    # (`system_data()`), never copied into a match.
+    system_data: Dict[str, Any] = field(default_factory=dict)
+    private_data: Dict[str, bool] = field(default_factory=dict)
     # The system this one inherits from (live: MatchManager resolves the
     # chain on every read), or None for a root. `settings` and the
     # libraries above then hold only this system's OWN overrides.
@@ -15544,6 +15935,12 @@ class GameSystem:
     
     def set(self, key: str, value: Any) -> None:
         # Build a Rule object from the registry entry and store/overwrite it
+        if key.startswith(CUSTOM_RULE_PREFIX):
+            # A custom rule's value (#715): its record stands in the
+            # `custom_rules` of this system or of one above it.
+            self.settings[key] = Rule(key=key, value=value, schema={},
+                                      description="")
+            return
         if key not in RULES_REGISTRY:
             raise VTTError(f"Unknown setting '{key}'.")
         reg = RULES_REGISTRY[key]
@@ -15605,6 +16002,9 @@ class GameSystem:
             **({"healing_steps": {n: copy.deepcopy(v) for n, v
                                   in sorted(self.healing_steps.items())}}
                if self.healing_steps else {}),
+            **{kind: jcopy(dict(sorted(getattr(self, kind).items())))
+               for kind in ("custom_rules", "system_data", "private_data")
+               if getattr(self, kind)},
             "parent": self.parent,
             "removed": {k: sorted(set(map(str, v)))
                         for k, v in sorted(self.removed.items()) if v},
@@ -15617,6 +16017,10 @@ class GameSystem:
         settings: Dict[str, Rule] = {}
         dropped: List[str] = []
         for k, v in raw.items():
+            if str(k).startswith(CUSTOM_RULE_PREFIX):
+                settings[k] = Rule(key=k, value=jcopy((v or {}).get("value")),
+                                   schema={}, description="")
+                continue
             # A system saved by an older build may set a gamerule that no
             # longer exists: drop it (noted on the console). Rules missing
             # from the save need nothing: get() / the rules snapshot fall
@@ -15711,6 +16115,12 @@ class GameSystem:
             var_schemas=_loaded_schemas(d.get("var_schemas")),
             damage_steps=_loaded_steps(d.get("damage_steps"), "damage"),
             healing_steps=_loaded_steps(d.get("healing_steps"), "healing"),
+            custom_rules=_loaded_custom_rules(d.get("custom_rules")),
+            system_data={k: jcopy(v) for k, v in
+                         (d.get("system_data") or {}).items()
+                         if system_data_path_problem(k) is None},
+            private_data={k: True for k in (d.get("private_data") or {})
+                          if system_data_path_problem(k) is None},
             parent=parent if isinstance(parent, str) and parent else None,
             removed=removed,
             description=str(d.get("description") or ""),
@@ -42543,6 +42953,41 @@ class Match:
         return self.render_unit_message(fmt, e.id, e.name, e.x, e.y, e.vars,
                                         e.part_of or "", extra=extra)
 
+    def live_system(self) -> Tuple[Any, Optional["GameSystem"]]:
+        """(the workspace, this match's system) of the running command, the
+        way what is read live from the system is reached; (None, None)
+        outside one."""
+        mgr = CURRENT_WORKSPACE.get()
+        systems = getattr(mgr, "systems", None)
+        s = systems.get(self.system_name) if systems else None
+        return (mgr, s) if s is not None else (None, None)
+
+    def custom_rule(self, name: str) -> Optional[Dict[str, Any]]:
+        """The record of the custom rule `name` of this match's system
+        (#715), or None."""
+        mgr, s = self.live_system()
+        return mgr.custom_rule(s, name) if s is not None else None
+
+    def rule_value(self, name: str, default: Any = None) -> Any:
+        """The value of rule `name` as formulas read it: a custom rule's
+        (#715) before an engine rule's of the same name."""
+        key = CUSTOM_RULE_PREFIX + name
+        if key in self.rules:
+            return copy.deepcopy(self.rules[key])
+        return self.rules.get(name, default)
+
+    def system_data_get(self, path: str, default: Any = None,
+                        private_too: bool = True) -> Any:
+        """The rulebook data (#716) at `path` of this match's system (""
+        for all of it), a copy; `default` when nothing stands there, or
+        when it is private and `private_too` is off (a dict without its
+        private parts)."""
+        mgr, s = self.live_system()
+        if s is None:
+            return default
+        tree, marks = mgr.system_data_tree(s)
+        return read_system_data(tree, marks, path, default, private_too)
+
     def var_schema_set(self) -> Optional["SchemaSet"]:
         """#192: this match's system's var schemas (read live through the
         command's workspace), compiled once per state of the system chain;
@@ -42557,8 +43002,10 @@ class Match:
         chain = mgr.system_chain(s)
         if not any(x.var_schemas for x in chain):
             return None
-        fp = tuple((id(x), id(x.var_schemas), len(x.var_schemas),
-                    tuple(x.removed.get("var_schemas", ()))) for x in chain)
+        # The libraries themselves, compared by identity: an id() alone could
+        # belong to a later library once the old one is gone.
+        fp = [(x, x.var_schemas, len(x.var_schemas),
+               tuple(x.removed.get("var_schemas", ()))) for x in chain]
         cache = getattr(mgr, "_schema_cache", None)
         if cache is None:
             cache = {}
@@ -42567,7 +43014,9 @@ class Match:
             except Exception:
                 pass
         hit = cache.get(s.name)
-        if hit is not None and hit[0] == fp:
+        if hit is not None and len(hit[0]) == len(fp) and all(
+                a[0] is b[0] and a[1] is b[1] and a[2:] == b[2:]
+                for a, b in zip(hit[0], fp)):
             return hit[1]
         compiled = SchemaSet(mgr.system_library(s, "var_schemas"))
         cache[s.name] = (fp, compiled)
@@ -52937,6 +53386,8 @@ class MatchManager:
         # the command and when (record_system_step). Saved as
         # system_history.json; kept to the owner's system_undo_steps.
         self.system_history: List[Dict[str, Any]] = []
+        # system_data_tree's trees, per system (runtime only).
+        self._data_cache: Dict[str, Tuple[Any, ...]] = {}
         self._system_renames: List[List[str]] = []   # of this command
         # `!server audit`: who changed what server-wide, oldest first
         # (record_audit). Saved as audit.json; kept to audit_log_entries.
@@ -52970,7 +53421,8 @@ class MatchManager:
         """Keep the server state from before a command that changed it
         (`pre_text`, server_state_text) with the system each match was on
         then, so `!system undo` can follow a system rename back; `renames`:
-        the systems it renamed, [old, new] in order, for the prefabs."""
+        the systems it renamed, [old, new] in order, for the prefabs, and
+        the custom rules, [old, new, system], for the matches' formulas."""
         self.system_history.append({
             "label": label, "by": by, "at": _utc_now(),
             "state": json.loads(pre_text), "matches": dict(matches),
@@ -53048,10 +53500,90 @@ class MatchManager:
         kids = self.system_children(name)
         return 1 + max((self._subtree_depth(k) for k in kids), default=0)
 
+    def custom_rule(self, s: "GameSystem", name: str
+                    ) -> Optional[Dict[str, Any]]:
+        """The record of custom rule `name` (#715) as system `s` reads it:
+        the nearest one up the chain, None when none declares it or one
+        nearer hides it. The live record: change a copy."""
+        for x in reversed(self.system_chain(s)):
+            if name in x.custom_rules:
+                return x.custom_rules[name]
+            if name in x.removed.get("custom_rules", ()):
+                return None
+        return None
+
+    def rule_key(self, s: "GameSystem", name: str) -> Optional[str]:
+        """The key rule `name` has on system `s`: `custom:<name>` for one
+        the system declares (which wins over an engine rule of that name
+        until it is renamed), the engine rule's own name, or None.
+        `custom:<name>` may be typed too."""
+        bare = str(name).lower()
+        typed = bare.startswith(CUSTOM_RULE_PREFIX)
+        if typed:
+            bare = bare[len(CUSTOM_RULE_PREFIX):]
+        if self.custom_rule(s, bare) is not None:
+            return CUSTOM_RULE_PREFIX + bare
+        return name if name in RULES_REGISTRY and not typed else None
+
+    def rule_keys(self, s: "GameSystem") -> List[str]:
+        """Every rule of system `s`: the engine's, then its custom ones
+        (`custom:<name>`)."""
+        return sorted(RULES_REGISTRY) + [
+            CUSTOM_RULE_PREFIX + n
+            for n in by_name(self.system_library(s, "custom_rules"))]
+
+    def rule_info(self, s: "GameSystem", key: str
+                  ) -> Tuple[Dict[str, Any], str, Any]:
+        """(schema, description, default) of the rule at `key` on `s`."""
+        if key.startswith(CUSTOM_RULE_PREFIX):
+            spec = self.custom_rule(s, key[len(CUSTOM_RULE_PREFIX):]) or {}
+            return (custom_rule_schema(spec), spec.get("description", ""),
+                    copy.deepcopy(spec.get("default")))
+        reg = RULES_REGISTRY.get(key) or {}
+        return (reg.get("schema") or {}, reg.get("desc", ""),
+                copy.deepcopy(DEFAULT_SYSTEM_SETTINGS.get(key)))
+
+    def _custom_value(self, s: "GameSystem", key: str
+                      ) -> Tuple[Any, Optional[str]]:
+        """(value, the system setting it or None) of a custom rule on `s`:
+        the nearest value up the chain that fits the rule, else its
+        default."""
+        spec = self.custom_rule(s, key[len(CUSTOM_RULE_PREFIX):])
+        if spec is None:
+            return None, None
+        for x in reversed(self.system_chain(s)):
+            if key in x.settings and _custom_value_problem(
+                    spec, x.own(key)) is None:
+                return copy.deepcopy(x.own(key)), x.name
+        return copy.deepcopy(spec["default"]), None
+
+    def system_data_tree(self, s: "GameSystem"
+                         ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """(`s`'s rulebook data as one nested dict, the private marks),
+        built once per state of the system chain (#716). Shared: a reader
+        copies what it hands out."""
+        chain = self.system_chain(s)
+        fp = [(x, x.system_data, len(x.system_data), x.private_data,
+               len(x.private_data),
+               tuple(x.removed.get("system_data", ())),
+               tuple(x.removed.get("private_data", ()))) for x in chain]
+        hit = self._data_cache.get(s.name)
+        if hit is not None and len(hit[0]) == len(fp) and all(
+                a[0] is b[0] and a[1] is b[1] and a[2] == b[2]
+                and a[3] is b[3] and a[4:] == b[4:]
+                for a, b in zip(hit[0], fp)):
+            return hit[1], hit[2]
+        tree = data_tree(self.system_library(s, "system_data"))
+        marks = self.system_library(s, "private_data")
+        self._data_cache[s.name] = (fp, tree, marks)
+        return tree, marks
+
     def system_value(self, s: "GameSystem", key: str) -> Any:
         """The effective value of rule `key` on system `s`: the nearest own
         value up the chain (a merge rule merges every layer), else the
         registry default. A copy."""
+        if key.startswith(CUSTOM_RULE_PREFIX):
+            return self._custom_value(s, key)[0]
         chain = self.system_chain(s)
         val = copy.deepcopy(DEFAULT_SYSTEM_SETTINGS.get(key))
         for i, x in enumerate(chain):
@@ -53062,9 +53594,64 @@ class MatchManager:
                 val = copy.deepcopy(x.own(key))
         return val
 
+    def _setting_on_a_map(self, s: "GameSystem", setting: str) -> bool:
+        """Whether a map setting (`fog`, ...) is on by system `s`'s rule or
+        on a map of one of its matches."""
+        rule = MAP_VAR_NAME_RULES[MAP_SETTING_RULES[setting]][1]
+        if rule and Match._switch(self.system_value(s, rule)):
+            return True
+        return any(Match._switch(m.map_setting(mp, setting))
+                   for m in self.matches.values() if m.system_name == s.name
+                   for mp in m.maps.values())
+
+    def rule_need(self, s: "GameSystem", key: str) -> Optional[str]:
+        """What rule `key` needs before it does anything (#717), in words,
+        when neither `s` nor a system inheriting from it gives it; None:
+        it does something, or needs nothing."""
+        need = (RULES_REGISTRY.get(key) or {}).get("needs")
+        if need is None:
+            return None
+        for name in [s.name] + self.system_descendants(s.name):
+            x = self.systems[name]
+
+            class Names(dict):
+                def __missing__(_self, k: str) -> Any:
+                    if k == "on_a_map":
+                        return lambda st: self._setting_on_a_map(x, st)
+                    return self.system_value(x, key if k == "value" else k)
+
+            if eval(_RULE_NEED_CODE[need],        # engine text, no player's
+                    {"__builtins__": {}}, Names()):
+                return None
+        return self.rule_need_text(key, s)
+
+    def rule_need_text(self, key: str, s: Optional["GameSystem"] = None
+                       ) -> str:
+        """Rule `key`'s need in words, with what the rules it names are on
+        system `s`."""
+        need = RULES_REGISTRY[key]["needs"]
+        maps = _ON_A_MAP.findall(need)
+        if maps:
+            words = {"fog": "fog", "fog_memory": "fog memory",
+                     "borders": "grid borders"}
+            return " and ".join(
+                f"{words[w]} on for a map (rule "
+                f"`{MAP_VAR_NAME_RULES[MAP_SETTING_RULES[w]][1]}`, or the "
+                f"map's own setting)" for w in maps)
+        text = f"`{need}`"
+        if s is not None:
+            names = [n for n in _RULE_NEED_CODE[need].co_names
+                     if n != "value"]
+            vals = ", ".join(f"`{n}` is `{self.system_value(s, n)!r}`"
+                             for n in dict.fromkeys(names))
+            text += f" (on `{s.name}`, {vals})"
+        return text
+
     def system_value_source(self, s: "GameSystem", key: str) -> Optional[str]:
         """The nearest system in `s`'s chain that sets `key` itself (None:
         the registry default)."""
+        if key.startswith(CUSTOM_RULE_PREFIX):
+            return self._custom_value(s, key)[1]
         for x in reversed(self.system_chain(s)):
             if key in x.settings or x.removed.get(key):
                 return x.name
@@ -53100,7 +53687,16 @@ class MatchManager:
         for x in self.system_chain(s):
             for n in x.removed.get(kind, ()):
                 out.pop(n, None)
-            out.update(copy.deepcopy(getattr(x, kind)))
+            own = copy.deepcopy(getattr(x, kind))
+            if kind == "system_data" and out:
+                # A value replaces what stood above or under its path.
+                for path in own:
+                    for k in data_under(out, path):
+                        del out[k]
+                    up = data_over(out, path)
+                    if up is not None:
+                        del out[up]
+            out.update(own)
         return out
 
     def system_library_write(self, s: "GameSystem", kind: str,
@@ -53291,7 +53887,7 @@ class MatchManager:
             if s.parent is None:
                 return
             flat = GameSystem(name, {})
-            for key in RULES_REGISTRY:
+            for key in self.rule_keys(s):
                 if self.system_value_source(s, key) is not None:
                     flat.set(key, self.system_value(s, key))
             for kind in SYSTEM_LIBRARIES:
@@ -53473,8 +54069,12 @@ class MatchManager:
         rules = dict(DEFAULT_SYSTEM_SETTINGS)
         keys = set()
         for x in self.system_chain(sysobj):
-            keys.update(x.settings)
+            keys.update(k for k in x.settings
+                        if not k.startswith(CUSTOM_RULE_PREFIX))
             keys.update(k for k in x.removed if k in MERGE_RULES)
+            for n in x.custom_rules:
+                if self.custom_rule(sysobj, n) is not None:
+                    keys.add(CUSTOM_RULE_PREFIX + n)
         for k in keys:
             rules[k] = self.system_value(sysobj, k)
         # A value set before the owner lowered a ceiling (or loaded from an

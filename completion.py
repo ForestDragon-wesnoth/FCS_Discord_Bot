@@ -586,8 +586,12 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             data = m.reader_data("zone", data, reader,
                                  m.zone_data_team(zname))
             return _var_paths(data, word)
+        if root == "system" and sub == "data":
+            return _rulebook_paths(mgr, ctx, binds.get("system", ""), word,
+                                   binds.get(_LAST_LIT) == "private")
         if root == "system" and slot == "key":
-            return by_name(logic.RULES_REGISTRY)
+            return _rule_names(mgr, mgr.systems.get(
+                binds.get("system", binds.get("name", ""))))
         if slot == "dest_path":
             ent = binds.get("dest_id")
         if m is not None and (root, sub) in _STORE_SLOTS:
@@ -665,7 +669,8 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     if slot in ("system", "dest_match") or (root == "match" and slot == "id"):
         return by_name(mgr.systems if slot == "system" else mgr.matches)
     if slot == "rule":
-        return by_name(logic.RULES_REGISTRY)
+        from vtt_commands import _channel_system
+        return _rule_names(mgr, _channel_system(ctx, mgr))
     if slot == "var_path" and root == "system" and sub == "schema":
         if binds.get(_LAST_LIT) == "set":
             return []
@@ -755,6 +760,8 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             # A library entry: the system's (inherited ones too), plus the
             # channel's match's for `promote`.
             kind = _SYSTEM_LIBS[sub]
+            if sub == "rule" and binds.get(_LAST_LIT) == "new":
+                return []
             if binds.get(_LAST_LIT) == "promote":
                 return by_name(getattr(m, kind)) if m is not None else []
             s = mgr.systems.get(binds.get("system", ""))
@@ -871,12 +878,33 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
     return None
 
 
+def _rule_names(mgr, s) -> List[str]:
+    """Every rule of system `s`: the engine's and its custom ones (#715)."""
+    own = mgr.system_library(s, "custom_rules") if s is not None else {}
+    return by_name(set(logic.RULES_REGISTRY) | set(own))
+
+
+def _rulebook_paths(mgr, ctx, name: str, word: str,
+                    marks_too: bool = False) -> List[str]:
+    """The paths of system `name`'s rulebook data (#716), one segment at a
+    time; without the private ones for a reader they are hidden from."""
+    from vtt_commands import _data_reads_private
+    s = mgr.systems.get(name)
+    if s is None:
+        return []
+    tree, marks = mgr.system_data_tree(s)
+    full = _data_reads_private(ctx, mgr)
+    got = _var_paths(logic.read_system_data(tree, marks, "", {}, full), word)
+    return by_name(set(got) | (set(marks) if marks_too and full else set()))
+
+
 # `!system <sub>` library editors -> the library their `<name>` names.
 _SYSTEM_LIBS = {"alias": "aliases", "tile": "tile_templates",
                 "func": "formula_functions", "status": "status_definitions",
                 "table": "tables", "macro": "macros",
                 "zone": "zone_definitions", "damage": "damage_steps",
-                "healing": "healing_steps", "selector": "selectors"}
+                "healing": "healing_steps", "selector": "selectors",
+                "rule": "custom_rules"}
 # `!match sync <kind>` -> the library named.
 _SYNC_LIBS = {"aliases": "aliases", "tiles": "tile_templates",
               "funcs": "formula_functions", "statuses": "status_definitions",
@@ -1296,8 +1324,11 @@ def _formula_slot(before: str, mgr, ctx) -> Optional[Tuple[str, Set[str],
         slot = node[1]
         if root == "system" and sub == "set" and slot == "value":
             rule = binds.get("key", binds.get("rule", ""))
-            mode = ((logic.RULES_REGISTRY.get(rule) or {}).get("schema")
-                    or {}).get("formula")
+            home = mgr.systems.get(binds.get("system", binds.get("name",
+                                                                 "")))
+            key = mgr.rule_key(home, rule) if home is not None else rule
+            mode = (mgr.rule_info(home, key)[0].get("formula")
+                    if home is not None and key else None)
             if mode:
                 return ("eval" if mode == "expression" else "exec",
                         set(), [])

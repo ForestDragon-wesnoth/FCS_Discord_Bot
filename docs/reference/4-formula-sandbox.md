@@ -287,6 +287,11 @@ a formula compiles, so a body stored in a unit's data without it runs too
 for a text that is no formula), which `body_text_map` maps for the formula
 index (1639).
 
+**What a system keeps:** `rule_get(name)` reads a gamerule, a custom one
+(#715) before an engine one; `rule_eval(name, **args)` runs a custom formula
+rule; `system_data(path, default=None)` reads rulebook data (#716), a copy
+(§7.16).
+
 **Formulas kept in data** (#656, user design, 1647-1651): texts under a
 container's `formulas` key (`logic.FORMULAS_KEY`), the shape `actions` and
 `passives` have; a text anywhere else never runs. `eval_at(owner, path,

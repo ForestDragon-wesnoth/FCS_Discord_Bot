@@ -34,7 +34,8 @@ from logic import (Match, RULES_REGISTRY, STATUS_UNLESS_FIELDS,
                    TEMPLATE_ON_SPAWN_KEY, STATUS_DEF_HOOKS, binding_kind,
                    near_names, by_name, STATUS_AURA_FIELD, FORMULAS_KEY,
                    TEMPLATE_MARKER, TEMPLATE_LAYERS, is_change, has_changes,
-                   stored_formula as _stored_formula)
+                   stored_formula as _stored_formula, CUSTOM_RULE_PREFIX,
+                   parse_func_params)
 import formula as _formula
 from formula import normalize_body_source
 
@@ -112,6 +113,15 @@ def _passive_slots(where: str, formula: Any, condition: Any):
                "attr")
 
 
+def custom_rule_params(spec: Dict[str, Any]) -> frozenset:
+    """The names the text of a custom formula rule (#715) reads: its
+    parameters."""
+    try:
+        return frozenset(parse_func_params(str(spec.get("params") or ""))[0])
+    except VTTError:
+        return frozenset()
+
+
 def _function_or_none(fdef: Any) -> "Optional[FormulaFunction]":
     """A stored formula function, None when the entry isn't one (a file
     brought `{}` or a number as its params: S8)."""
@@ -156,6 +166,14 @@ def _system_formula_slots(rule_value: Callable[[str], Any],
             yield (f"rule `{k}`", rule_value(k),
                    "exec" if mode != "expression" or k in RULE_ATTR_ROOTS
                    else "eval", frozenset(), k in RULE_ATTR_ROOTS)
+    for rname, spec in by_name(_dict(library("custom_rules")).items()):
+        if _dict(spec).get("type") != "formula":
+            continue
+        params = custom_rule_params(spec)
+        yield (f"custom rule `{rname}` default", spec.get("default"), "exec",
+               params, "attr")
+        yield (f"custom rule `{rname}`",
+               rule_value(CUSTOM_RULE_PREFIX + rname), "exec", params, "attr")
     for spec in rule_value("default_entity_passives") or []:
         if isinstance(spec, dict):
             yield from _passive_slots(f"default passive `{spec.get('id')}`",
@@ -1099,6 +1117,19 @@ def system_slots(mgr: Any, s: Any) -> Iterator[Slot]:
                    RULE_ATTR_ROOTS.get(k, frozenset()) if attr else
                    frozenset(), "attr" if attr else k in RULE_ATTR_ROOTS,
                    write=lambda t, _k=k: mgr.system_rule_write(s, _k, t))
+    # #715: the custom formula rules, their defaults and set values.
+    for rname, spec in by_name(library("custom_rules").items()):
+        if spec.get("type") != "formula":
+            continue
+        params = custom_rule_params(spec)
+        yield Slot(f"custom rule `{rname}` default", spec["default"], "exec",
+                   params, "attr",
+                   write=_w(lib_setter("custom_rules", rname), ("default",)))
+        key = CUSTOM_RULE_PREFIX + rname
+        if mgr.system_value_source(s, key) is not None:
+            yield Slot(f"custom rule `{rname}`", mgr.system_value(s, key),
+                       "exec", params, "attr",
+                       write=lambda t, _k=key: s.set(_k, t))
     # #107: the line kinds holding a formula (`when:<expression>`).
     kinds = mgr.system_value(s, "line_kinds") or {}
     for kname, kspec in by_name((kinds if isinstance(kinds, dict)
@@ -1533,7 +1564,8 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "table_roll": {"name": "table", "path": None},
     "select": {"name": "selector"},
     "shape_cells": {"text": None},
-    "rule_get": {"name": "rule"},
+    "rule_get": {"name": "rule"}, "rule_eval": {"name": "rule"},
+    "system_data": {"path": None},
     "group_add": {"name": "group"}, "group_has": {"name": "group"},
     "group_members": {"name": "group"}, "group_remove": {"name": "group"},
     "group_size": {"name": "group"}, "group_tp": {"group": "group"},
