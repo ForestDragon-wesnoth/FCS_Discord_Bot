@@ -10858,10 +10858,34 @@ STORE_SIZE_LIMIT = 1_000_000
 STORE_INT_DIGITS = 4300
 
 
-def typed_data(text: str) -> Any:
+_BARE_LIST_RE = re.compile(r"\[\s*[\w.\-]+(?:\s*,\s*[\w.\-]+)*\s*\]")
+_BARE_WORDS = {"true": True, "false": False, "none": None, "null": None}
+
+
+def _bare_list(text: str) -> Optional[List[Any]]:
+    """A list typed without quotes whose items are single words or numbers
+    (`[trample, eye, 3]`, user call), or None."""
+    if not _BARE_LIST_RE.fullmatch(text):
+        return None
+
+    def item(word: str) -> Any:
+        if word.lower() in _BARE_WORDS:
+            return _BARE_WORDS[word.lower()]
+        for kind in (int, float):
+            try:
+                n = kind(word)
+            except ValueError:
+                continue
+            return n if math.isfinite(n) else word
+        return word
+    return [item(w.strip()) for w in text[1:-1].split(",")]
+
+
+def typed_data(text: str, bare: bool = True) -> Any:
     """What a typed JSON text holds. The way replies and formulas print a
     list or a dict is read too: `['sword', 3]`, `{'open': True, 'key':
-    None}`. A text that is neither raises the JSON error (a ValueError)."""
+    None}`, and (`bare`) a list of words without quotes. A text that is
+    none of these raises the JSON error (a ValueError)."""
 
     def no_const(word: str) -> Any:
         raise ValueError(f"{word} isn't a JSON value")
@@ -10869,6 +10893,9 @@ def typed_data(text: str) -> Any:
         # (strict=False: a real line break inside a JSON text is one.)
         return json.loads(text, parse_constant=no_const, strict=False)
     except ValueError as ex:
+        got = _bare_list(text.strip()) if bare else None
+        if got is not None:
+            return got
         if not re.search(r"'|\b(?:True|False|None)\b", text):
             raise
         try:

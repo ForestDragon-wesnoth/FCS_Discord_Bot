@@ -7495,6 +7495,11 @@ def _reject_group_token(token: str, subcommand: str) -> None:
 
 
 
+# Var names (their endings) that hold a text people read.
+_TEXT_KEYS = ("format", "message", "label", "legend", "glyph", "description",
+              "title", "name", "note", "text")
+
+
 def _json_value(token: str, field: str) -> Any:
     """`token` as the list or dict it writes in JSON, or None when it is
     text (`field`: the path it is stored under). A word that looks like a
@@ -7516,7 +7521,8 @@ def _json_value(token: str, field: str) -> Any:
         return value if isinstance(value, dict) and value \
             and set(value) <= _FORMULA_RECORD_KEYS else None
     try:
-        value = typed_data(text)
+        # A label or a line of text may be in brackets (`[boss]`).
+        value = typed_data(text, bare=not last.endswith(_TEXT_KEYS))
         return value if isinstance(value, (dict, list)) else None
     except RecursionError:
         raise VTTError(f"That JSON nests too deep; a stored value holds at "
@@ -7575,19 +7581,15 @@ def _parse_scalar(token: str, field: str = ""):
     """A typed value as stored: a bool, a number, a whole JSON list or
     object, else the text. `field` is the path it goes to (a formula
     field keeps its text)."""
-    # bool → int → float → str. Only EXACT "true"/"false" (case-
-    # sensitive) becomes a Python bool — "yes"/"no" are conventionally
-    # used as string values across existing scenarios (see scenario 10's
-    # `entity[hero].resting == "yes"`), and case-insensitive matching
-    # would collide with variable-name tokens like "True" or "False"
-    # used as labels. If you want a string literal "true", quote the
-    # token at the command layer: `!ent set_var x t "true"`.
+    # bool → int → float → str. true / false are read as formulas write
+    # and replies print them too (True / False, user call); "yes" / "no"
+    # stay texts.
     if field and token[:1] != "`" and _program_field(field) \
             and _json_value(token, field) is None:
         return token
-    if token == "true":
+    if token in ("true", "True"):
         return True
-    if token == "false":
+    if token in ("false", "False"):
         return False
     # An empty container: a place for marks a formula fills later (the
     # per-turn scratch vars, #243: `!defvar add this_turn {}`).
@@ -31992,7 +31994,7 @@ async def _foreach_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 t, eid, name, x, y, team, i, total, emap))
             # A refusal names the unit (and the line) it came from (#588).
             where = f"`{eid}`" + (f" line {j}" if len(commands) > 1 else "")
-            if await registry.dispatch_no_snapshot(
+            if await _run_script_line(
                     sub[0], sub[1:], _pos_ctx(ctx, where, sub, many),
                     mgr) == ASSERT_STOP:
                 return await _stop_after_assert(
@@ -32057,7 +32059,7 @@ async def _foreach_cells(ctx: ReplyContext, mgr: MatchManager, m: Match,
                 t, "", "", x, y, "", i, total, mp.name))
             where = f"({x},{y})" + (f" line {j}" if len(commands) > 1
                                     else "")
-            if await registry.dispatch_no_snapshot(
+            if await _run_script_line(
                     sub[0], sub[1:], _pos_ctx(ctx, where, sub, many),
                     mgr) == ASSERT_STOP:
                 return await _stop_after_assert(
@@ -42051,22 +42053,32 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             params, defaults = _func_params(params_token)
         except VTTError as ex:
             return await _refuse_ex(ctx, ex)
-        # Validate the body BEFORE storing — known_funcs is the current
-        # registry plus the name being defined (so a recursive function
-        # validates), and known_params is this function's parameters.
-        from formula import validate_program as _vp, FormulaError as _FE
-        known = frozenset(m.formula_functions.keys()) | {name}
-        try:
-            # Build the body validator with params allowed. validate_program
-            # doesn't take known_params, so use the lower-level path.
-            from formula import FormulaEngine as _FEng
-            _FEng._prepare(
-                body, "exec",
-                known_funcs=known,
-                known_params=frozenset(params),
-            )
-        except _FE as ex:
-            return await refuse(ctx, f"❌ invalid function body: {ex}")
+        # Validate the body BEFORE storing: the known functions are the
+        # match's and the name being defined (a recursive function), the
+        # known names its parameters. A call to a function not defined yet is
+        # stored with a warning, as on a system (user call: two functions
+        # may call each other, and a setup is typed in any order).
+        known = {name, *m.formula_functions}
+        missing: List[str] = []
+        while True:
+            try:
+                FormulaEngine._prepare(
+                    body, "exec", known_funcs=frozenset(known | set(missing)),
+                    known_params=frozenset(params))
+                break
+            except FormulaError as ex:
+                unknown = UNKNOWN_FUNC_RE.match(str(ex))
+                if unknown is None or unknown.group(1) in missing:
+                    return await refuse(ctx,
+                                        f"❌ invalid function body: {ex}")
+                missing.append(unknown.group(1))
+        note = "".join(
+            f"\n⚠️ It calls `{x}`, which isn't built in or defined yet: "
+            f"`{name}` fails until `!func def {x} ...`."
+            + (" Did you mean " + " or ".join(f"`{c}`" for c in near) + "?"
+               if near else "")
+            for x in missing
+            for near in [near_functions(x, known | set(function_reference()))])
         # Capture the prior definition (if any) so an overwrite can show
         # the GM what changed — silently replacing a function is exactly
         # the kind of edit that's easy to do by accident, so we surface
@@ -42085,9 +42097,10 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 f"Redefined formula function `{name}` (overwrote an "
                 f"existing definition).\n"
                 f"  was: `{prior.signature()}` → {prior.body}\n"
-                f"  now: `{fn.signature()}` → {fn.body}"
+                f"  now: `{fn.signature()}` → {fn.body}" + note
             )
-        return await ctx.send(f"Defined formula function `{fn.signature()}`.")
+        return await ctx.send(f"Defined formula function "
+                              f"`{fn.signature()}`." + note)
 
     # ---- rename <name> <new_name> ----
     if sub == "rename":
@@ -43038,6 +43051,22 @@ def _shown_cmd(tokens: Any) -> str:
     if len(text) > _POS_CMD_MAX:
         text = text[:_POS_CMD_MAX - 1] + "…"
     return text.replace("`", "'")
+
+
+# Set while a line of a batch, sweep, macro or `!run` file runs: an `eval`
+# there that gives nothing says nothing (user call; a typed one prints
+# "= `None`").
+_SCRIPT_LINE: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_script_line", default=False)
+
+
+async def _run_script_line(name: str, args: List[str], ctx: ReplyContext,
+                           mgr: MatchManager) -> Any:
+    token = _SCRIPT_LINE.set(True)
+    try:
+        return await registry.dispatch_no_snapshot(name, args, ctx, mgr)
+    finally:
+        _SCRIPT_LINE.reset(token)
 
 
 class _PosCtx:
@@ -44378,7 +44407,7 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         for i, sub in enumerate(parts):
             if not sub:
                 continue
-            if await registry.dispatch_no_snapshot(
+            if await _run_script_line(
                     sub[0], sub[1:], _pos_ctx(ctx, f"line {i + 1}", sub, many),
                     mgr) == ASSERT_STOP:
                 return await _stop_after_assert(
@@ -44392,7 +44421,7 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     for i, sub in enumerate(parts):
         token = _STRICT_BATCH.set(True)
         try:
-            result = await registry.dispatch_no_snapshot(
+            result = await _run_script_line(
                 sub[0], sub[1:], _pos_ctx(watch, f"line {i + 1}", sub, many),
                 mgr)
         except Exception:
@@ -45092,7 +45121,7 @@ async def _exec_macro(nodes, ctx, mgr, sc: "_Script",
                 await refuse(ctx, Refusal(f"parse error in `{line[:50]}`: "
                                           f"{ex}", (sc.where(node[2]),)))
                 continue
-            if toks and await registry.dispatch_no_snapshot(
+            if toks and await _run_script_line(
                     toks[0], toks[1:],
                     _pos_ctx(ctx, sc.where(node[2]), toks, sc.many),
                     mgr) == ASSERT_STOP:
@@ -46860,6 +46889,8 @@ async def eval_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Affected {len(engine.affected_entities)} entit{'y' if len(engine.affected_entities) == 1 else 'ies'}: {ids}")
     if isinstance(val, str) and val[:4] == "```\n" and val[-4:] == "\n```":
         return await ctx.send(val)              # a table (columns())
+    if val is None and _SCRIPT_LINE.get():
+        return
     return await ctx.send(f"= `{val!r}`")
 
 

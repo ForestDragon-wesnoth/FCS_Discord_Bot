@@ -31163,7 +31163,7 @@ SCENARIO 938 — Tag filters nest at most 32 deep and hold at most 256 words
 !action info hero hit
 ?! 💥
 ?? nest over 32 deep
-!ent set_var hero tags "[fire]"
+!ent set_var hero tags "[fire"
 ?? can't be a tag
 
 Expected: HARNESS-ALLOWS-ERRORS. A player's `!find tag:` with 400 nested
@@ -70409,10 +70409,9 @@ HARNESS-ALLOWS-ERRORS
 !ent set_var brute hand [trample, big axe, 3]
 ?? The texts of a list stand in quotes: `["trample", "big axe", 3]`
 !ent set_var brute deck [ace,king]
-?? is stored as text
-?? The list is `["ace", "king"]`
+?? vars.deck = ['ace', 'king']
 !ent add ogre Ogre 5 6 3 hand=[a, b]
-?? The texts of a list stand in quotes
+?? hand=['a', 'b']
 
 A stored formula that is a list keeps its text:
 !ent set_var brute formulas.pair ['a', self]
@@ -70685,7 +70684,7 @@ SCENARIO 1769 — a formula that can only fail is named when it is stored
 !batch func def bad a distance(a) ; ent set_var nobody x 1
 ?? ⚠️ Stored, but it fails when it runs: `distance`
 !func def later a not_there(a) + distance(a)
-?! Stored, but
+?? It calls `not_there` >> Stored, but it fails when it runs: `distance`
 !match var set votes {}
 !eval match.votes['ann'] = 2
 !eval match.tally['ann'] = 2
@@ -71536,3 +71535,47 @@ SCENARIO 1793 — a reason goes with a held command, an approval, a replay and a
 
 Expected: the reason waits with the command and is kept by whatever runs it
 again.
+
+SCENARIO 1794 — functions in any order, quiet evals in scripts, lists of words, True and False
+-----------------------------------------------------------------------------------------------
+!match new t1794 T 10 6
+!match use t1794
+!ent add bob Bob 20 2 2 5
+!func def even n "True if n == 0 else odd(n - 1)"
+?? ⚠️ It calls `odd`, which isn't built in or defined yet
+!eval even(4)
+?? ❌
+!func def odd n "False if n == 0 else even(n - 1)"
+?! ⚠️
+!eval even(4)
+?? `True`
+!func def typo a clmp(a, 0, 5)
+?? It calls `clmp` >> Did you mean `clamp`
+!func def broken a open(a)
+?? ⚠️ It calls `open`
+!eval broken(1)
+?? ❌
+!macro set quiet "eval say('ticked')\neval entity[bob].hp - 1"
+!macro run quiet
+?? ticked >> `19`
+?! `None`
+!eval None
+?? `None`
+!ent set_var bob hand [trample,eye, 3]
+?? ['trample', 'eye', 3]
+!ent set_var bob one [trample]
+!assert "entity[bob].hand == ['trample', 'eye', 3] and entity[bob].one == ['trample']"
+!ent set_var bob title [boss]
+!assert "entity[bob].title == '[boss]'" a text people read keeps its brackets
+!ent set_var bob cards [a, big axe]
+?? The texts of a list stand in quotes
+!ent set_var bob locked False
+!assert "not entity[bob].locked and entity[bob].locked == False"
+!tile set 3 3 smoke True
+!assert "tile_get(3, 3, 'smoke') == True"
+!ent set_var bob formulas.pair [self, target]
+!assert "is_text(entity[bob].formulas.pair)" a stored formula keeps its text
+
+Expected: a function may call one defined later; an eval line that gives nothing
+says nothing inside a macro or a batch.
+HARNESS-ALLOWS-ERRORS

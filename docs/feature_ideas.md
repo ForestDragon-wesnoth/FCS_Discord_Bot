@@ -699,10 +699,12 @@ capabilities `!server perms` and per-role `!host access ... role=`).
   - Today a number is read as yes or no: in a probe one cell with `opaque 0.3` blocked a line completely.
   - Proposed: along a line the shares of the cells between viewer and target add up, and sight stops once they reach 1. With woods at 0.34 a unit is seen up to the third woods cell and hidden from the fourth on. Fog, `has_los`, `raycast`, `can_see`, auras with `los` and the line kinds follow; a condition may return a share. 1 and true stay a wall.
   - Open: 1. corners, where two cells flank the line (rec: the smaller share of the two, the permissive mode's reading); 2. a tile and a zone on one cell (rec: they add); 3. a `sight_strength` per viewer dividing the shares (rec: a var, default 1: thermal optics). #617 reads the same sums in formulas.
+  - Details to discuss before building (user).
 - **#705 Leaning around corners.** A unit beside a wall also looks from the free cells next to it.
   - Today sight starts from the cells a body covers.
   - Proposed: a rule `sight_lean` (off by default) and a per-unit override. A unit touching a cell that blocks sight adds the free orthogonal neighbours of its body as viewpoints, for fog and for `has_los(..., lean=True)`, `can_see`, `visible_entities`. A viewpoint has to be reachable: a wall between the unit and that cell rules it out.
   - Open: whether leaning exposes the unit to those it sees (rec: yes, mutual, with a rule to turn that off).
+  - Details to discuss before building (user).
 - **#706 Vars shared between units.** `!ent share <path> <eid> <eid> ...` / `var_share(path, ids)`: one value that several units read and write. Twin bosses with one hp pool, two heads with one mana pool, a crew on the ship's shield.
   - Today each sharer holds an `on_var_written` passive copying its value to every other, which works for a pair (scenario 1719). Each formula names all the other sharers, so a unit joining or leaving means editing every one, and clamps and max_hp have to be kept equal by hand.
   - Proposed: each unit keeps its copy, so every read works unchanged, and a write to one goes through to the others inside the same write: one damage packet, one line, hooks once per unit, then the death check for each. `!ent unshare`. Prefabs and templates carry a share inside one body or one save.
@@ -743,6 +745,10 @@ capabilities `!server perms` and per-role `!host access ... role=`).
   - Today `roll('1d20', 'attack')` takes a label for the dice line, and modifiers change totals only, so a blessing that gives advantage needs code in every attack.
   - Proposed: records shaped like modifier records (`dice_changes: [{when: attack, op: advantage}]`) gathered from the places modifiers come from, folded once per roll in a fixed order; the dice line names what changed it (`1d20 [4, 17] → 17 (blessed)`); `roll_odds` / `roll_mean` read the changed dice.
   - Open: 1. whose changes apply (rec: `self`'s, `by=` for another unit's; a target's "attacks against me have disadvantage" as `against=`); 2. advantage beside disadvantage (rec: a rule, `cancel` as in 5e or `count`); 3. labels as tag filters (rec: yes).
+  - Details to discuss before building (user). Recommended so far: every
+    roll with a label takes its changes automatically; order: die size,
+    extra dice, advantage (the whole expression twice, the better total),
+    rerolls, minimum face; advantage and disadvantage cancel by default.
 - **#729 Routes** (user: may consider it). A named path on a map that units and zones follow: patrols, trains, escorts, a lava front.
   - Today every mover keeps its own list of points, its place in it and the code to follow it.
   - Proposed: `!route def <name> <x,y> ... [loop|bounce] | show | list | remove`, `route_step(who, name, n=1)` walking a unit or a zone toward the next point (the straight lines of a walk; #16's path once built) and keeping the place reached with the mover. `!map` draws a route for hosts.
