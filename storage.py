@@ -2189,9 +2189,10 @@ class Storage:
                 done[no] = n
                 j.torn.discard(no)
             if not live and os.path.isdir(jdir):
-                size = _dir_size(jdir)
-                if _remove_path(jdir):
-                    grown -= size
+                grown -= _dir_size(jdir)
+                if not _remove_path(jdir):
+                    # Refused halfway: some of its files went.
+                    grown += _dir_size(jdir)
         return grown
 
     def _load_journal(self, mgr: MatchManager, m: Match) -> Optional[str]:
