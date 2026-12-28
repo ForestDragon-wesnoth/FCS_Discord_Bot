@@ -5071,8 +5071,9 @@ def _attr_write(v: Any, where: str, path: str, value: Any,
     if type(v) in _PLAIN_VALUES:
         raise _attr_miss(v, where, path, match, write=True)
     if type(value) is _IndexWrite:
+        held = v.stored() if isinstance(v, DataProxy) else v
         path, value = _place_write(
-            lambda p: _attr_read(v, where, tuple(p.split(".")), match),
+            lambda p: _attr_read(held, where, tuple(p.split(".")), match),
             path, value, charge or (lambda n: None), match)
     try:
         setattr(v, path, value)
@@ -7571,7 +7572,21 @@ _ENGINE_HELPER_NAMES = frozenset({
     "__at", "__put", "__bind_put", *_AUG_TMPS,
     "__read", "__write", "__read_match", "__write_match", "__loop_tick",
     "__index", "__fstr", "__fval", "__return", "__attr", "__set_attr",
-    _AUG_TMP, *_TEXT_TMPS})
+    "__stored", _AUG_TMP, *_TEXT_TMPS})
+
+
+# The bindings whose reads an effect on the action can change (#702).
+_STORED_ROOTS = frozenset({"source", "this_action"})
+
+
+def _stored_root(node: ast.Name) -> ast.AST:
+    """The root name of a read, as `__stored(name)` in the read half of an
+    in-place change (_SugarTransformer._read_stored)."""
+    if not getattr(node, "fcs_stored", False):
+        return node
+    return ast.copy_location(ast.Call(
+        func=ast.Name(id="__stored", ctx=ast.Load()),
+        args=[ast.Name(id=node.id, ctx=ast.Load())], keywords=[]), node)
 
 
 def _simple_who(node: ast.AST) -> bool:
@@ -7588,7 +7603,9 @@ class _SugarTransformer(ast.NodeTransformer):
       attribute); an entity[...] index that isn't a name or a constant is
       evaluated once (bound to an engine temp by `:=`), so
       `entity[pick(units)].hp -= 5` hits one unit. The read refuses a var
-      the unit lacks, as any read does.
+      the unit lacks, as any read does. A binding's is read as it is held
+      (`__stored`), without what an effect on the action changes there
+      (#702): `source.ammo -= 1` under "+2 ammo" stored one more each time.
     - `x[i]` (#351) into `__index(x, i)`, a miss refused; `entity[...]`
       keeps its meaning.
     - `T[i].n = v` (user call) into a write of T, the place before the
@@ -7650,6 +7667,16 @@ class _SugarTransformer(ast.NodeTransformer):
         self.generic_visit(node)
         return node
 
+    def _read_stored(self, load: ast.AST) -> None:
+        """Mark the root name of an in-place change's read, so it reads the
+        data a binding holds."""
+        cur = load
+        while isinstance(cur, (ast.Attribute, ast.Subscript)):
+            cur = cur.value
+        if isinstance(cur, ast.Name) and cur.id not in self.bound \
+                and cur.id in _STORED_ROOTS:
+            cur.fcs_stored = True
+
     def visit_AugAssign(self, node: ast.AugAssign) -> ast.AST:
         node.value = self.visit(node.value)
         t = node.target
@@ -7677,6 +7704,7 @@ class _SugarTransformer(ast.NodeTransformer):
             for n in ast.walk(load):
                 if hasattr(n, "ctx"):
                     n.ctx = ast.Load()
+            self._read_stored(load)
             value = ast.copy_location(ast.BinOp(
                 left=self.visit(load), op=node.op, right=node.value), node)
             return self._index_write(node, t, value)
@@ -7698,6 +7726,7 @@ class _SugarTransformer(ast.NodeTransformer):
             for n in ast.walk(load):
                 if hasattr(n, "ctx"):
                     n.ctx = ast.Load()
+            self._read_stored(load)
             load = self.visit(load)
             store = self.visit(store)
         else:
@@ -7749,9 +7778,12 @@ class _SugarTransformer(ast.NodeTransformer):
                 "`x[i] = value` is a line of its own: one target, `=` or "
                 "`+=`.")
         _one_index(node)
+        held = self.visit(node.value)
+        if isinstance(held, ast.Name):
+            held = _stored_root(held)
         return ast.copy_location(ast.Call(
             func=ast.Name(id="__index", ctx=ast.Load()),
-            args=[self.visit(node.value), self.visit(node.slice)],
+            args=[held, self.visit(node.slice)],
             keywords=[]), node)
 
     def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
@@ -8052,7 +8084,9 @@ class _EntityAccessTransformer(ast.NodeTransformer):
         if isinstance(cur, ast.Call):
             return self.visit(cur), "incoming_of(...)", names
         assert isinstance(cur, ast.Name)
-        return ast.Name(id=cur.id, ctx=ast.Load()), cur.id, names
+        root = ast.Name(id=cur.id, ctx=ast.Load())
+        root.fcs_stored = getattr(cur, "fcs_stored", False)
+        return _stored_root(root), cur.id, names
 
     def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
         # match.<path> read — rewrite to __read_match("path"). Checked
@@ -9207,6 +9241,8 @@ class FormulaEngine:
             "__index": _index,
             "__attr": lambda v, where, *names: _attr_read(
                 v, where, names, match, ns),
+            "__stored": lambda v: v.stored() if isinstance(v, DataProxy)
+            else v,
             "__set_attr": lambda value, v, where, path: _attr_write(
                 v, where, path, value, match, _charge_put),
             "__return": _raise_return,

@@ -630,6 +630,9 @@ back, load the schema with `ToolSearch` before calling
   (eligibility), `react_pick` / `react_pass` / `react_skip`, `resolve`
   (before halves, re-read, body, after window, after halves),
   `IncomingProxy`, `reactions_used`, `settle_expiry`.
+- **`action_changes.py`**: `action_changes` records (#702, §7.6): which
+  effects reach a unit's actions (`gather`), the changed action
+  (`changed`), what a record got wrong (`record_problems`).
 - **`damage.py`**: the damage pipeline (#25, §7.24): `run_packet`
   (steps in two phases, pool totals, writes, statuses that break, the
   line, the log entry, records, body-part shares, hooks, forecast), the

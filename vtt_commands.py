@@ -16,7 +16,7 @@ from logic import (CUSTOM_RULE_PREFIX, CUSTOM_RULE_TYPES, checked_custom_rule,
 from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
 from logic import _rel_get, _rel_set, _rel_del, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
 from logic import Refusal, refuse, is_refusal, Lines, REFUSAL_PREFIXES
-from logic import by_name, name_key, PASSIVE_ERRORS_KEY, modifier_op_problems, typed_data, _FORMULA_RECORD_KEYS
+from logic import by_name, name_key, PASSIVE_ERRORS_KEY, data_record_problems, ACTION_CHANGES_KEY, typed_data, _FORMULA_RECORD_KEYS
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
 from match_history import (DEFINITION_KINDS, DefinitionLog, MatchHistory,
@@ -45,7 +45,8 @@ from logic import var_schema_path_problem, parse_var_schema, checked_var_schema,
 from logic import _resolve_clamp_bound, STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, COMMAND_REASON, formula_label, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, check_path_hook, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, DEFAULT_VAR_RULES, fill_default_vars, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
-from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
+from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS, make_source
+from action_changes import apply_leaves
 import editor
 import sprite_files
 import formula_index
@@ -2483,14 +2484,14 @@ def _keyword_lines(mgr: MatchManager, scope: Tuple[Any, ...],
 
 def _modifier_lines(m: Optional[Match], path: str, value: Any) -> str:
     """The ⚠️ lines (each after a line break) for modifier records with an
-    unknown op in what a GM stored at `path` outside a unit's vars (a
-    status, team, map or match data, a template); a unit's are named by
-    data_write_warnings."""
+    unknown op and action changes (#702) the engine can't read in what a GM
+    stored at `path` outside a unit's vars (a status, team, map or match
+    data, a template); a unit's are named by data_write_warnings."""
     rules = getattr(m, "rules", None) or {}
     if not rules.get("data_warnings", True):
         return ""
     return "".join(f"\n⚠️ `{where}`: {why}."
-                   for where, why in modifier_op_problems(path, value)[:3])
+                   for where, why in data_record_problems(path, value)[:3])
 
 
 def _unit_keyword_lines(mgr: MatchManager, m: Match, eid: str, path: str,
@@ -7418,8 +7419,23 @@ def _hide_formula_fields(value: Any) -> Any:
     if not FORMULA_TEXT_HIDDEN.get():
         return value
 
+    def amounts(v: Any) -> Any:
+        """What an action change (#702) adds or multiplies by: a text is an
+        expression."""
+        if isinstance(v, dict):
+            return {k: amounts(x) for k, x in v.items()}
+        return formula_text(v) if isinstance(v, str) else v
+
     def walk(v: Any, key: Optional[str] = None) -> Any:
         if isinstance(v, dict):
+            if key == ACTION_CHANGES_KEY:
+                return {cid: {k: amounts(x) if k in ("mul", "add") else
+                              {w: amounts(y) if w in ("mul", "add")
+                               else walk(y, w) for w, y in x.items()}
+                              if k == "source" and isinstance(x, dict)
+                              else walk(x, k) for k, x in rec.items()}
+                        if isinstance(rec, dict) else walk(rec)
+                        for cid, rec in v.items()}
             if key == "line_kinds" or is_change(v):
                 return {k: walk(x, key) for k, x in v.items()}
             if key in ("hooks", FORMULAS_KEY):
@@ -14343,7 +14359,7 @@ def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
 
     def ops(at: str, held: Any) -> List[str]:
         return [f"⚠️ `{where}`: {why}." for where, why in
-                (modifier_op_problems(at, held) if on else [])]
+                (data_record_problems(at, held) if on else [])]
     if one is not None:
         return (_keyword_lines(mgr, scope, None, one[0], one[1], on=on)
                 + ops(one[0], one[1]))
@@ -41791,9 +41807,12 @@ async def _status_level_edit(ctx: ReplyContext, args: List[str], m: Any,
             sdef.pop(STATUS_LEVELS_FIELD, None)
         return Refusal(f"❌ {ex}")
     levels[spec] = entry
+    whose = (("beside the records it holds itself, whose names win"
+              if root == ACTION_CHANGES_KEY else
+              f"that doesn't hold its own `{root}`"))
     return (f"`{name}` at level `{spec}`: {field} = {value!r} (read live by "
-            f"every instance at that level that doesn't hold its own "
-            f"`{root}`)." + _modifier_lines(m, field, value))
+            f"every instance at that level {whose})."
+            + _modifier_lines(m, field, value))
 
 
 def _match_program_check(m: Match):
@@ -50401,14 +50420,94 @@ def _textless_bodies(vars_: Any, at: str = "") -> List[Tuple[str, Any]]:
     return out
 
 
-def _action_tags_text(act: Any, private_in: Optional[Match] = None) -> str:
+def _change_shown(m: Match, change: Any, pov: Optional[str]) -> bool:
+    """Whether this reader's view sees the effect that changed an action
+    (#702): its status, its container, or the team, group, map or match
+    data holding it."""
+    e = m.entities.get(change.unit)
+    if change.kind == "status":
+        return e is not None and m.status_visible_to(
+            change.name, e.status.get(change.name), pov, eid=e.id)
+    if change.kind == "var":
+        return not _path_private(m, e, f"{change.name}.{ACTION_CHANGES_KEY}"
+                                 if change.name != ACTION_CHANGES_KEY
+                                 else change.name)
+    reader = VAR_READER.get()
+    if reader is None or reader.host:
+        return True
+    if change.kind == "team":
+        mode = str(m.rules.get("team_data_visibility", "own"))
+        return mode == "all" or (mode == "own"
+                                 and pov in (None, change.name))
+    if change.kind == "group":
+        return _group_data_open(m, change.name, pov)
+    return True
+
+
+def _action_change_lines(m: Match, act: Any, pov: Optional[str],
+                         held: Dict[str, Any]) -> List[str]:
+    """`!action info`'s lines about the effects on an action (#702): what
+    each changed, and what one couldn't. `held`: a copy of what its
+    `source` holds, on which the changes there are tried. An effect the
+    view can't see stays unnamed."""
+    out: List[str] = []
+    hidden = 0
+    unfit: Dict[int, List[str]] = {}
+    for hit in act.changes:
+        apply_leaves(held, hit.source, False,
+                     unfit.setdefault(id(hit), []))
+    signs = {"set": "=", "mul": "×", "add": "+", "prepend": "before:",
+             "append": "after:"}
+
+    def value(leaf: Any) -> str:
+        v = leaf.value
+        if v is None:
+            return "none"
+        if isinstance(v, str) and leaf.word == "set" \
+                and leaf.segs[-1] in _FORMULA_FIELD_KEYS | {"cooldown"}:
+            v = formula_text(v)
+        text = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+        return text if len(text) <= 80 else text[:79] + "…"
+    for hit in act.changes:
+        if not _change_shown(m, hit.change, pov):
+            hidden += 1
+            continue
+        bits = [f"+tag `{t}`" for t in hit.tags_added]
+        bits += [f"-tag `{t}`" for t in hit.tags_removed]
+        for pre, leaves in (("", hit.own), ("source.", hit.source)):
+            for x in leaves:
+                bits.append(f"`{pre}{x.path}` " + (
+                    f"- {-x.value}" if x.word == "add" and x.value < 0
+                    else f"{signs[x.word]} {value(x)}"))
+        desc = hit.change.rec.get("description")
+        if bits or not hit.problems:
+            out.append(f"Changed by:  `{hit.change.label}`: "
+                       + ("; ".join(bits) or "nothing here")
+                       + (f" ({desc})" if isinstance(desc, str) and desc
+                          else ""))
+        out += [f"⚠️ `{hit.change.label}`: {formula_text(p)}"
+                for p in hit.problems + unfit[id(hit)]]
+    if hidden:
+        out.append("Changed by:  an effect this view can't see")
+    return out
+
+
+def _action_tags_text(act: Any, private_in: Optional[Match] = None,
+                      m: Optional[Match] = None,
+                      pov: Optional[str] = None) -> str:
     """An action's final tags, each with where it came from (a private
-    container's path as private_var_text, when `private_in` is its match)."""
+    container's path as private_var_text, when `private_in` is its match;
+    an effect the view can't see, in `m`, as `an effect`)."""
     if not act.tags:
         return "(none)"
     out = []
+    unseen = {h.change.label for h in act.changes
+              if m is not None and not _change_shown(m, h.change, pov)}
     for t in act.tags:
         src = act.tag_sources.get(t, "")
+        if src in unseen:
+            out.append(f"`{t}` (from an effect)")
+            continue
         where = ("own" if src == act.full_path
                  else (f"from `{_private_text(private_in)}`"
                        if private_in is not None else f"from `{src}`")
@@ -51243,10 +51342,11 @@ def _zone_action_far(ctx: ReplyContext, m: Match, e: Entity,
     """After "no action `open`": the nearest zone the unit's team and the
     channel's view see that grants an action of the name, when the unit
     stands past its reach ("" when none does)."""
-    from action import (zone_action_list, zone_action_reach,
-                        zone_reach_distance)
+    from action import (action_finisher, zone_action_list,
+                        zone_action_reach, zone_reach_distance)
     if not e.is_alive or e.is_glued_part or e.is_hidden_rider:
         return ""
+    finish, _ = action_finisher(e, m.rules)
     mp = m.map_of(e)
     views = {str(t) for t in (m.body_team(e), _query_pov(ctx, m))
              if t not in (None, "")}
@@ -51257,7 +51357,8 @@ def _zone_action_far(ctx: ReplyContext, m: Match, e: Entity,
             continue
         dist = zone_reach_distance(m, e, zn)
         if dist is not None and (best is None or dist < best[0]):
-            best = (dist, zn, max(zone_action_reach(m, zn, a) for a in acts))
+            best = (dist, zn, max(zone_action_reach(m, zn, finish(a))
+                                  for a in acts))
     if best is None or best[0] <= best[2]:
         return ""
     dist, zn, reach = best
@@ -51342,9 +51443,13 @@ async def _action_info(
         lines.append(f"Bare words:  fill `{act.default_arg}=` "
                      f"(`!action {actor_id} {act.name} <words ...>`)")
     lines += [
-        f"Tags:        {_action_tags_text(act, m if private else None)}",
+        f"Tags:        {_action_tags_text(act, m if private else None, m, pov)}",
         f"Description: {desc}",
     ]
+    if act.changes:
+        eff, seen, _ = _action_eval_actor(m, actor_id, act, via)
+        lines += _action_change_lines(m, act, pov, make_source(
+            m.entities[eff], seen).stored().whole())
     for key, label in (("target_requires_tags", "Target must match:"),
                        ("target_refuses_tags", "Target can't match:"),
                        ("actor_requires_tags", "Actor must match:"),

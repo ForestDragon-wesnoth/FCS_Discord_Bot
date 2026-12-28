@@ -25,7 +25,7 @@ import re
 from typing import (Any, Callable, Dict, Iterable, Iterator, List,
                     NamedTuple, Optional, Set, Tuple)
 
-from logic import (Match, RULES_REGISTRY, STATUS_UNLESS_FIELDS,
+from logic import (ACTION_CHANGES_KEY, Match, RULES_REGISTRY, STATUS_UNLESS_FIELDS,
                    UNLESS_SUFFIX, STATUS_LEVELS_FIELD, PASSIVES_KEY,
                    PASSIVE_DATA_ROOTS, STATUS_VISIBILITY_FIELD,
                    normalize_zone_def, VTTError, FormulaFunction,
@@ -439,6 +439,42 @@ def action_record_slots(label: str, rec: Any, path: Tuple[str, ...],
                                    path + (FORMULAS_KEY,), setter)
 
 
+def action_change_slots(label: str, rec: Any, path: Tuple[str, ...],
+                        setter: Optional[Setter]) -> Iterator[Slot]:
+    """The formulas of an action change (#702): its condition, the amounts
+    written as expressions, and the expression fields of the action it
+    sets."""
+    if not isinstance(rec, dict):
+        return
+
+    def amounts(node: Any, at: Tuple[str, ...]) -> Iterator[Slot]:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                yield from amounts(v, at + (str(k),))
+        elif _str(node):
+            yield Slot(f"{label} {'.'.join(at[len(path):])}", node, "eval",
+                       action_mode=True, write=_w(setter, at))
+    if _str(rec.get("condition")):
+        yield Slot(f"{label} condition", rec["condition"], "eval",
+                   action_mode=True, write=_w(setter, path + ("condition",)))
+    for word in ("mul", "add"):
+        yield from amounts(rec.get(word), path + (word,))
+        if isinstance(rec.get("source"), dict):
+            yield from amounts(rec["source"].get(word),
+                               path + ("source", word))
+    fields = rec.get("set")
+    for key, mode, am, _suffix in _ACTION_KEYS:
+        if mode == "eval" and isinstance(fields, dict) \
+                and _str(fields.get(key)):
+            yield Slot(f"{label} set.{key}", fields[key], mode,
+                       action_mode=am, write=_w(setter, path + ("set", key)))
+    if isinstance(rec.get("source"), dict):
+        # Plain data under a formula field's name, as any container's.
+        yield from walk_data(label, rec["source"].get("set"),
+                             path + ("source", "set"), setter=setter,
+                             root_tag=None)
+
+
 def passive_binding_kinds(when: Any) -> Tuple[str, ...]:
     """The HOOK_BINDINGS kinds of a passive firing on `when` (a hook, a
     comma list of hooks, `event:<name>`); () when it can't be read."""
@@ -557,6 +593,12 @@ def walk_data(owner: str, node: Any, path: Tuple[str, ...] = (), *,
                 yield from watcher_record_slots(
                     f"{owner} watcher `{wname}`{cont_of()}", rec,
                     p + (str(wname),), setter)
+            continue
+        if ks == ACTION_CHANGES_KEY and isinstance(v, (dict, list)):
+            for rk, rec in _records(v):
+                yield from action_change_slots(
+                    f"{owner} action change `{dotted}.{rk}`", rec, p + (rk,),
+                    setter)
             continue
         if ks == "modifiers" and isinstance(v, (dict, list)):
             for rk, rec in _records(v):

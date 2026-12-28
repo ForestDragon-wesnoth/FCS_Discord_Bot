@@ -58815,6 +58815,7 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 !ent set_var hero modifiers.m1.stat str
 !ent set_var hero modifiers.m1.op add
 !ent set_var hero modifiers.m1.value "len('mk_modifier')"
+!ent set_var hero equipped.oil.action_changes.c1 {"condition": "'mk_ccond' == ''", "add": {"cooldown": "len('mk_cadd')"}, "set": {"target_condition": "'mk_cset' != ''"}, "source": {"mul": {"reach": "len('mk_csource')"}}}
 !ent set_var ogre slots.deck.capacity 1
 !ent set_var ogre slots.deck.condition "'mk_seat' != ''"
 !ent set_var ogre __death_condition "entity[self].hp <= 0 and 'mk_death' != ''"
@@ -58839,7 +58840,7 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 !passive add rat pr on_turn_start "say('mk_corpse')"
 !ent kill rat
 !search mk_
-?? 🔎 `mk_` in match `fx`: 27 hit(s)
+?? 🔎 `mk_` in match `fx`: 31 hit(s)
 ?? - function `f1` line 1: `say('mk_func')`
 ?? - global passive `g1` line 1:
 ?? - team `red` passive `t1` line 1:
@@ -58850,6 +58851,10 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 ?? - `hero` passive `r1` (`equipped.ring`) line 1:
 ?? - `hero` passive `a1` (`bag.amulet`) line 1:
 ?? - `hero` modifier `modifiers.m1` value line 1:
+?? - `hero` action change `equipped.oil.action_changes.c1` condition line 1:
+?? - `hero` action change `equipped.oil.action_changes.c1` add.cooldown line 1:
+?? - `hero` action change `equipped.oil.action_changes.c1` set.target_condition line 1:
+?? - `hero` action change `equipped.oil.action_changes.c1` source.mul.reach line 1:
 ?? - `ogre` seat `deck` condition line 1:
 ?? - `ogre` `__death_condition` line 1:
 ?? - schedule `
@@ -58891,7 +58896,7 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 !search mk_gsq prefabs
 ?? - prefab `camp` group `squad` passive `sq` line 1:
 !search mk_ limit=3
-?? (+24 more)
+?? (+28 more)
 Expected: one formula, command or table text in each kind of place the
 match stores one: a `!func`, a global, team, group, unit and body-part passive,
 a unit action, held passives in an equipped item and in a bag (outside
@@ -73359,3 +73364,289 @@ whole: a key added, changed or removed under it reaches everyone, held to
 Bob's clamp wherever it is written, and replacing it replaces it for all.
 Naming a unit that already shares brings its sharers along. A player under a
 fogged view reads the sharers that view sees, and can't share anything.
+
+SCENARIO 1830 — An item changes its holder's actions while worn; the stored action and weapon stay as written (#702)
+----------------------------------------------------------------------
+`action_changes.<id>` on something under `equipped` (rule
+action_change_sources) gives matching actions tags, changes fields of the
+action and what it reads as `source`. A read gives the changed value; a
+write, `source.ammo -= 1` and a copy work on what the weapon holds.
+!match new k K 12 8
+!match use k
+!ent add hero Hero 30 2 2 5 team=red
+!ent add ogre Ogre 40 4 2 4 team=blue footprint_w=2 footprint_h=2
+!ent set_var hero inventory.sword {"damage": 6, "range": 1, "ammo": 3, "stats": {"crit": 5}, "action_tags": "melee"}
+!ent set_var hero inventory.sword.actions.slash {"target": "entity", "cooldown": 1, "description": "A cut."}
+!ent set_var hero inventory.sword.actions.slash.target_condition "entity_distance(self, target) <= source.range"
+!ent set_var hero inventory.sword.actions.slash.body "deal_damage(target, source.damage, tags=action_tags)\nsource.ammo -= 1\nsource['stats']['crit'] += 1\nsay('range', source.range, 'crit', source.stats.crit, 'ammo', source.ammo, 'tags', action_tags)"
+!action hero slash ogre
+?? ❌ action `slash`: [target_condition]
+!ent set_var hero equipped.oil.action_changes.fire {"filter": "melee", "add_tags": "fire", "description": "Flaming oil", "add": {"cooldown": 1}, "source": {"add": {"range": 1, "ammo": 2, "damage": "entity[self].hp // 10"}, "mul": {"stats": {"crit": 2}}}}
+!action info hero slash
+?? Tags:        `melee` (from `inventory.sword`), `cooldown` (from `rule action_cooldown_tags`), `fire` (from `equipped.oil.fire`)
+?? Changed by:  `equipped.oil.fire`: +tag `fire`; `cooldown` + 1; `source.stats.crit` × 2; `source.range` + 1; `source.ammo` + 2; `source.damage` + 3 (Flaming oil)
+?? Cooldown:    2
+!action hero slash ogre
+?? range 2 crit 12 ammo 4 tags ['melee', 'cooldown', 'fire']
+?? takes 9 damage
+!assert "entity[hero].inventory.sword.ammo == 2 and entity[hero].inventory.sword.range == 1"
+!assert "entity[hero].inventory.sword.stats.crit == 6 and entity[hero].inventory.sword.damage == 6"
+!assert "entity[hero].inventory.sword.actions.slash.cooldown == 1 and entity[hero].inventory.sword.actions.slash.cooldown_left == 2"
+!assert "action_tags_of('hero', 'slash') == ['melee', 'cooldown', 'fire'] and action_get('hero', 'slash', 'cooldown') == 2"
+!ent unset_var hero equipped.oil
+!action info hero slash
+?! Changed by
+?! fire
+?? Cooldown:    1
+
+SCENARIO 1831 — A status slows every cooldown, forbids by a changed tag, and the highest priority is worked out last (#702)
+----------------------------------------------------------------------
+Silence doubles the cooldown of `magic` actions, one written as an
+expression too. Filters read an action's own tags only, so a tag one effect
+adds brings in no other effect; the restrictions of a status read the
+changed ones.
+!match new k K 12 8
+!match use k
+!ent add mage Mage 30 2 2 5 team=red int=2
+!ent add foe Foe 40 4 2 4 team=blue
+!ent set_var mage actions.bolt {"target": "entity", "tags": "magic", "cooldown": "entity[self].int + 1", "description": "A bolt.", "body": "deal_damage(target, 5, tags=action_tags)"}
+!ent set_var mage actions.nap {"tags": "rest", "body": "say('zzz', action_tags)"}
+!status def silence
+!status data silence action_changes.slow {"filter": "magic", "mul": {"cooldown": 2}}
+!status def hex
+!status data hex action_changes.a {"filter": "magic", "set": {"description": "First."}, "add": {"cooldown": -20}}
+!status data hex action_changes.b {"filter": "magic", "priority": 3, "set": {"description": "Last.", "cooldown": 4}, "add_tags": "hexed"}
+!status data hex action_changes.c {"filter": "hexed", "add_tags": "never"}
+!status data hex action_changes.d {"filter": "rest", "remove_tags": "rest", "add_tags": ["sleep", "sleep"]}
+!status apply mage silence
+!action mage bolt foe
+?? takes 5 damage
+!assert "action_get('mage', 'bolt', 'cooldown_left') == 6"
+!action info mage bolt
+?? Cooldown:    (entity[self].int + 1) * 2 (⏳ 6 more turns)
+!undo command 1
+!status apply mage hex
+!action info mage bolt
+?? Description: Last.
+?? Changed by:  `status:hex.a`: `description` = First.; `cooldown` - 20
+?? Changed by:  `status:hex.b`: +tag `hexed`; `description` = Last.; `cooldown` = 4
+?! never
+?! status:hex.c
+!eval "[action_get('mage', 'bolt', 'cooldown'), action_tags_of('mage', 'bolt')]"
+?? = `[4, ['magic', 'cooldown', 'hexed']]`
+!status def ward
+!status immune_to_actions_with_tag ward hexed
+!status apply foe ward
+!action mage bolt foe
+?? ❌
+!assert "entity[foe].hp == 40"
+!status def gag
+!status forbids_actions_with_tag gag sleep
+!status apply mage gag
+!action mage nap
+?? ❌
+?? gag
+!status suspended_by hex tag:calm
+!status def calm
+!status tags calm calm
+!status apply mage calm
+!action mage nap
+?? zzz ['rest']
+
+SCENARIO 1832 — Seat actions and body parts take the effects of the units behind them (#702)
+----------------------------------------------------------------------
+A seat action takes the rider's and the vehicle's effects, a limb its
+body's too; `self` in a record's formulas is the acting unit and
+`record_holder` the unit holding the record.
+!match new k K 14 10
+!match use k
+!ent add tank Tank 60 5 5 5 team=red footprint_w=2 footprint_h=2 spot=1
+!ent add rid Rider 20 2 2 4 team=red spot=2 range=5
+!ent add foe Foe 40 9 5 3 team=blue
+!ent set_var tank mount_action_actor vehicle
+!ent set_var tank slots.gunner.capacity 1
+!ent set_var tank gun {"range": 2, "action_tags": "gun"}
+!ent set_var tank gun.actions.fire {"target": "entity", "allowed_slots": ["gunner"], "cooldown": 1}
+!ent set_var tank gun.actions.fire.target_condition "entity_distance(self, target) <= source.range"
+!ent set_var tank gun.actions.fire.body "say(self, source.range, action_tags)\nsource.range += 1"
+!mount rid tank gunner
+!action rid fire foe
+?? ❌
+!status def focus
+!status data focus action_changes.far {"filter": "gun", "add_tags": "focused", "source": {"add": {"range": "entity[self].spot + entity[record_holder].spot"}}}
+!status apply rid focus
+!action list rid
+?? tags: gun, cooldown, focused
+!action info tank fire
+?! focused
+!action rid fire foe
+?? Tank 5 ['gun', 'cooldown', 'focused']
+!assert "entity[tank].gun.range == 3 and entity[tank].gun.actions.fire.cooldown_left == 1"
+!undo command 1
+!ent set_var tank mount_action_actor rider
+!action info rid fire
+?? Changed by:  `rid:status:focus.far`: +tag `focused`; `source.range` + 4
+!action rid fire foe
+?? Rider 9 ['gun', 'cooldown', 'focused']
+!assert "entity[rid].range == 6 and entity[tank].gun.range == 2"
+!part add tank arm arm 10 10
+!ent set_var arm spot 7
+!ent set_var arm claw {"action_tags": "gun", "range": 1, "actions": {"grab": {"body": "say(source.range, action_tags)"}}}
+!action arm grab
+?? 1 ['gun']
+!status apply tank focus
+!action arm grab
+?? 9 ['gun', 'focused']
+!action info arm grab
+?? `focused` (from `tank:status:focus.far`)
+
+SCENARIO 1833 — Team, group, map and match data change actions; a zone's action comes into reach; a level entry adds its records (#702)
+----------------------------------------------------------------------
+!match new k K 14 10
+!match use k
+!ent add ann Ann 30 2 2 5 team=red
+!ent add big Big 60 10 6 4 team=blue footprint_w=2 footprint_h=2
+!ent add bob Bob 30 1 9 4 team=blue
+!ent set_var ann actions.jab {"tags": "melee", "body": "say(action_tags)"}
+!ent set_var big actions.jab {"tags": "melee", "body": "say(action_tags)"}
+!match var set action_changes.m {"filter": "melee", "add_tags": "war"}
+!team set red action_changes.t {"filter": "melee", "add_tags": "drilled"}
+!ent group add squad ann
+!ent group set squad action_changes.g {"filter": "melee", "add_tags": "tight"}
+!eval "map_var_set('action_changes.f', {'filter': 'melee', 'add_tags': 'cold'})"
+!action ann jab
+?? ['melee', 'war', 'cold', 'drilled', 'tight']
+!action big jab
+?? ['melee', 'war', 'cold']
+!zone add altar 6 2 7 3
+!zone set altar power 4
+!zone action altar pray body "say(source.power, this_action.cooldown, action_tags)\nsource.power -= 1\nthis_action.n = 1"
+!zone action altar pray reach 1
+!zone action altar pray cooldown 3
+!zone action altar tags holy
+!action list big
+?! pray
+!team set blue action_changes.pious {"filter": "holy", "add": {"reach": 2, "cooldown": -9}, "source": {"mul": {"power": 3}}, "description": "The pious pray from afar"}
+!action list big
+?? `pray`
+!action big pray
+?? 12 0 ['holy']
+!action big pray
+?? 9 0 ['holy']
+!assert "zone_get('altar', 'power') == 2 and zone_get('altar', 'action_data')['pray']['n'] == 1"
+!action bob pray
+?? ❌ no action `pray` on `bob`. Zone `altar` offers `pray` within 3 cells; `bob` is 6 away.
+!action ann pray
+?? ❌ no action `pray` on `ann`. Available: `jab`. Zone `altar` offers `pray` within 1 cell; `ann` is 4 away.
+!status def oiled
+!status data oiled action_changes.base {"add_tags": "oily"}
+!status level oiled 2 action_changes.more {"add_tags": "soaked"}
+!status apply bob oiled
+!ent set_var bob actions.dash.body "say(action_tags)"
+!action bob dash
+?? ['oily']
+!status apply bob oiled 2
+!action bob dash
+?? 'soaked'
+!as restart
+!eval "action_tags_of('bob', 'dash')"
+?? = `['soaked', 'oily']`
+
+SCENARIO 1834 — What an action change can't do is named where a GM looks; a view that can't see the effect learns only that there is one (#702)
+----------------------------------------------------------------------
+!match new k K 12 8
+!match use k
+!ent add ann Ann 30 2 2 5 team=red
+!ent add bob Bob 30 4 2 4 team=blue
+!ent set_var ann sw {"power": 5, "parts": {"hilt": 1}, "actions": {"cut": {"target": "entity", "tags": "blade", "cooldown": 2, "body": "say(source.power, action_tags)"}}}
+!ent set_var ann action_changes.a {"fliter": "blade", "add_tag": "x", "add": {"cooldown": true}}
+?? ⚠️ `ann`.action_changes.a: an action change has no field `fliter`; `filter` may be meant (data_warnings).
+?? an action change has no field `add_tag`; `add_tags` may be meant
+?? add `cooldown` takes a number or an expression giving one, got True
+!ent set_var ann action_changes {"b": {"set": {"body": "say(1)", "tags": "y", "target": "nope"}, "condition": "1 +"}, "c": 5}
+?? condition: wouldn't parse
+?? set `body`: `body` is a program, which an effect can't replace
+?? set `tags`: an action's tags change with add_tags / remove_tags
+!team set red action_changes.t {"add": {"cooldown": "no_such("}, "priority": "high"}
+?? ⚠️ `action_changes.t`: priority is a number, got 'high'
+?? ⚠️ `action_changes.t`: add `cooldown`: wouldn't parse
+!team clear red action_changes
+!ent set_var ann action_changes {"b": {"set": {"body": "say(1)", "target": "nope", "description": "Kept out"}, "add_tags": "odd"}, "c": {"condition": "entity[self].nope > 1", "add_tags": "never"}, "d": {"source": {"add": {"power": 1, "parts": 2, "missing": 4}, "append": {"power": "x"}}}}
+!action info ann cut
+?? Tags:        `blade` (own), `cooldown` (from `rule action_cooldown_tags`), `odd` (from `action_changes.b`)
+?? Description: (no description)
+?? ⚠️ `action_changes.b`: set `body`: `body` is a program, which an effect can't replace
+?? ⚠️ `action_changes.b`: action 'cut' at `sw.actions.cut`: `target` must be one of
+?? ⚠️ `action_changes.c`: its condition failed: Variable 'nope' is not defined
+?? ⚠️ `action_changes.d`: source add: `parts` holds {'hilt': 1}, and `add` changes a number
+?? ⚠️ `action_changes.d`: source append: `power` holds 6, and `append` with 'x' needs a list or a text there
+!action ann cut bob
+?? 6 ['blade', 'cooldown', 'odd']
+?! never
+!ent unset_var ann action_changes
+!undo command 1
+!ent set_var ann action_changes {"e": {"add": {"cooldown": "len('mk_change')"}, "source": {"mul": {"power": "2 + 1"}}}}
+!search mk_change
+?? - `ann` action change `action_changes.e` add.cooldown line 1: `len('mk_change')`
+!ent set_var ann action_changes.e.add.cooldown "no_such_func(1)"
+!system lint default
+?? no_such_func
+!ent set_var ann action_changes.e.add.cooldown "1 + 1"
+!ent info ann
+?! 1 + 1
+!status def hex
+!status data hex action_changes.h {"filter": "blade", "add_tags": "hexed", "description": "Bob's hex", "source": {"add": {"power": 1}}}
+!status visibility hex "pov_team == 'blue'"
+!status apply ann hex
+!action info ann cut
+?? Changed by:  `status:hex.h`: +tag `hexed`; `source.power` + 1 (Bob's hex)
+!as player pat
+!as view red
+!action info ann cut
+?? `hexed` (from an effect)
+?? Changed by:  an effect this view can't see
+?! status:hex
+?! Bob's hex
+
+SCENARIO 1835 — Reactions, template layers, clones and undo with changed actions (#702)
+----------------------------------------------------------------------
+A status turns a parry against blades into one against fire too, and
+lengthens its cooldown. A partial template's change words work out what a
+record holds when it is laid; the record's own words when an action is read.
+!match new k K 12 8
+!match use k
+!ent add ann Ann 30 2 2 5 team=red
+!ent add bob Bob 30 4 2 4 team=blue
+!ent set_var ann actions.cut {"target": "entity", "tags": "blade", "body": "deal_damage(target, 6, tags=action_tags)"}
+!ent set_var ann actions.burn {"target": "entity", "tags": "fire", "body": "deal_damage(target, 6, tags=action_tags)"}
+!ent set_var bob kit.shield {"block": 2, "actions": {"parry": {"tags": "guard", "cooldown": 1, "reacts_to": "blade", "before": "incoming.damage = 0\nsay('blocks', source.block)\nsource.block -= 1"}}}
+!action ann burn bob
+?? takes 6 damage
+!status def wetted
+!status data wetted action_changes.w {"filter": "guard", "set": {"reacts_to": "blade or fire"}, "add": {"cooldown": 2}, "source": {"add": {"block": 5}}}
+!status apply bob wetted
+!action ann burn bob
+?? Bob can react: `!react b
+!react bob parry
+?? blocks 7
+!assert "entity[bob].kit.shield.block == 1 and entity[bob].kit.shield.actions.parry.reacts_to == 'blade'"
+!assert "action_get('bob', 'parry', 'cooldown_left') == 3"
+!template import oil {"kind": "partial", "path": "equipped.oil", "data": {"action_changes": {"f": {"filter": "blade", "add_tags": "oily", "add": {"cooldown": 1}}}}}
+!template import potent {"kind": "partial", "path": "equipped.oil", "data": {"action_changes": {"f": {"add": {"cooldown": {"__add": 2}}}}}}
+!template give oil ann
+!template give potent ann equipped.oil add
+!assert "action_get('ann', 'cut', 'cooldown') == 3 and action_tags_of('ann', 'cut') == ['blade', 'cooldown', 'oily']"
+!ent clone ann ann2 6 6
+!assert "action_get('ann2', 'cut', 'cooldown') == 3"
+!template take ann equipped.oil potent
+!assert "action_get('ann', 'cut', 'cooldown') == 1 and action_get('ann2', 'cut', 'cooldown') == 3"
+!undo command 1
+!as restart
+!assert "action_get('ann', 'cut', 'cooldown') == 3"
+!eval "has_action('ann', 'cut')"
+!ent set_var ann equipped.oil.action_changes.f.condition "len(action_tags_of('ann', 'cut')) == 1"
+!assert "action_tags_of('ann', 'cut') == ['blade', 'cooldown', 'oily']"
+!ent set_var ann equipped.oil.action_changes.g {"add": {"n": "roll('1d1000')"}}
+!assert "action_get('ann', 'cut', 'n') == action_get('ann', 'cut', 'n') and action_get('ann', 'cut', 'n') == action_get('ann', 'burn', 'n')"
+!match rng
+?? 0 word(s) in

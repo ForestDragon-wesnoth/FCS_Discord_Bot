@@ -1,7 +1,7 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Gamerules
 
-476 rules, as `!help rule <rule>` describes them. `!system set <system> <rule> <value>` changes one for a game system.
+477 rules, as `!help rule <rule>` describes them. `!system set <system> <rule> <value>` changes one for a game system.
 
 ### action_actor_gone_message_format
 
@@ -23,6 +23,13 @@ Allowed: int, 1-100000 (capped by the bot owner's ceiling)
 Default: `500`
 
 Max actions one top-level action may start in all: the use_action() calls of its programs, those of the actions they start, and the actions its hooks start meanwhile. action_recursion_limit bounds how deep they nest, but an action that starts itself three times ran 3280 actions within a depth of 8, with the bot frozen for every server. Past this count the whole action is refused and rolled back.
+
+### action_change_sources
+
+Allowed: str  
+Default: `'equipped'`
+
+Comma-separated vars roots walked for `action_changes`: a container under one of them changes the actions its holder has while it is there. Beside them the unit's own `action_changes` var, its statuses', its team's, groups', map's and match's data always count, and for a body part its body's too. A record is `{filter, add_tags, remove_tags, set, mul, add, prepend, append, source, condition, priority, description}`: `!ent set_var hero equipped.oil.action_changes.fire {"filter": "melee", "add_tags": "fire", "add": {"cooldown": 1}, "source": {"add": {"range": 2}}}` gives every action of the hero tagged `melee` the tag `fire` and a cooldown 1 turn longer, and it reads its container's `range` 2 higher. `set`, `mul`, `add`, `prepend` and `append` name fields of the action (`source` holds the same five for the action's container); a text under `mul` / `add` is an expression giving the number. `filter` reads the tags an action has by itself; `condition` is an expression with self = the acting unit, `record_holder` the unit holding the record and the names the action's own conditions read. The highest `priority` is worked out last. An action's programs (body, prepare, cost, reaction halves) stay its own, and the stored action and container stay as written: `!action info` names what changed one. Per-entity override: the `__action_change_sources` var (replaces this list) and/or `__action_change_sources_add` var (extends it).
 
 ### action_choice_limit
 
@@ -897,7 +904,7 @@ The description's first section. Same syntax and placeholders as entity_info_for
 ### entity_description_hidden_vars
 
 Allowed: str  
-Default: `'@engine, description, slots, modifiers, overlays, *.watchers, *.modifiers, *.action_tags, *.exclude_inherited_action_tags, *.inner_tags, *.exclude_inherited_tags, *.glyph, *.glyphs, *.color, *.ascii_color, *.looks, *.sprite, *.sprites, *.sprite_variants, *.sprite_effects, *.sprite_mirror, *.sprite_mode, *.sprite_layer, *.corpse_sprite, *.corpse_sprites, *.legend, *.allowed_slots, *.sprite_label, *.sprite_fallback, *.sprite_label_color, *.sprite_label_background_color, *.sprite_label_per_line_size, *.sprite_label_split_after, *.sprite_label_split_min_length, *.sprite_label_split_scales_with_width, *.passives, *.grants, *.grants_unit_tags, mount_action_actor'`
+Default: `'@engine, description, slots, modifiers, overlays, action_changes, *.watchers, *.modifiers, *.action_changes, *.action_tags, *.exclude_inherited_action_tags, *.inner_tags, *.exclude_inherited_tags, *.glyph, *.glyphs, *.color, *.ascii_color, *.looks, *.sprite, *.sprites, *.sprite_variants, *.sprite_effects, *.sprite_mirror, *.sprite_mode, *.sprite_layer, *.corpse_sprite, *.corpse_sprites, *.legend, *.allowed_slots, *.sprite_label, *.sprite_fallback, *.sprite_label_color, *.sprite_label_background_color, *.sprite_label_per_line_size, *.sprite_label_split_after, *.sprite_label_split_min_length, *.sprite_label_split_scales_with_width, *.passives, *.grants, *.grants_unit_tags, mount_action_actor'`
 
 A blacklist for the description's data section, comma-separated: a var path (`stats.secret_dc`) hides it and what lies under it; `*.<key>` hides that key at any depth; `@engine` hides every var a var-name rule names (hp, max_hp, initiative, team, tags, the footprint, the size vars, ...: the vitals, size and tag sections show those). `__` keys never show. The default hides how a unit is drawn and the records the engine reads (watchers, modifiers, held passives, grants, ...).
 

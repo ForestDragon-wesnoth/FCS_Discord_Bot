@@ -39,7 +39,10 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
   (`this_action['charges'] -= 1`, `components[0].amount = 5`),
   `__bind_put`: the write by attribute. An index past the end is refused;
   one worked out in place (`xs[roll('1d3')] += 1`) is worked out once
-  (`_AUG_TMPS`).
+  (`_AUG_TMPS`). The read half of an in-place change on `source` or
+  `this_action` reads the held value (`__stored(source)`, marked by
+  `_read_stored`), without what an effect on the action changes there
+  (#702, §7.6).
 - f"..." (#352) becomes `__fstr(...)` with `__fval(value, spec)` per
   field: the spec is fmt()'s `_FMT_SPEC` (alignment, sign, width up to 3
   digits, precision up to 2, a type; user call: number and alignment

@@ -463,7 +463,7 @@ def _condition_bindings(m: Any, ex: Dict[str, Any], uid: str, act: Any,
     return {"args": ArgsProxy(dict(ex.get("args") or {})),
             "target": zone_targets(ex["target_type"], target_from_json(
                 ex["target_type"], jcopy(ex.get("target"))), m),
-            "source": make_source(e, ract.container_path),
+            "source": make_source(e, ract),
             "source_zone": zone_of_action(act),
             "this_action": ActionDataProxy(m, act)}
 

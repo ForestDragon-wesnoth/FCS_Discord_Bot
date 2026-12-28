@@ -3875,6 +3875,36 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "`__modifier_sources_add` var (extends it)."
         ),
     },
+    "action_change_sources": {
+        "default": "equipped",
+        "schema": {"type": "str", "var_roots": True},
+        "desc": (
+            "Comma-separated vars roots walked for `action_changes`: a "
+            "container under one of them changes the actions its holder has "
+            "while it is there. Beside them the unit's own `action_changes` "
+            "var, its statuses', its team's, groups', map's and match's data "
+            "always count, and for a body part its body's too. A record is "
+            "`{filter, add_tags, remove_tags, set, mul, add, prepend, "
+            "append, source, condition, priority, description}`: `!ent "
+            "set_var hero equipped.oil.action_changes.fire {\"filter\": "
+            "\"melee\", \"add_tags\": \"fire\", \"add\": {\"cooldown\": 1}, "
+            "\"source\": {\"add\": {\"range\": 2}}}` gives every action of "
+            "the hero tagged `melee` the tag `fire` and a cooldown 1 turn "
+            "longer, and it reads its container's `range` 2 higher. `set`, "
+            "`mul`, `add`, `prepend` and `append` name fields of the action "
+            "(`source` holds the same five for the action's container); a "
+            "text under `mul` / `add` is an expression giving the number. "
+            "`filter` reads the tags an action has by itself; `condition` "
+            "is an expression with self = the acting unit, `record_holder` "
+            "the unit holding the record and the names the action's own "
+            "conditions read. The highest `priority` is worked out last. An "
+            "action's programs (body, prepare, cost, reaction halves) stay "
+            "its own, and the stored action and container stay as written: "
+            "`!action info` names what changed one. Per-entity override: the "
+            "`__action_change_sources` var (replaces this list) and/or "
+            "`__action_change_sources_add` var (extends it)."
+        ),
+    },
     "watcher_sources": {
         "default": "equipped",
         "schema": {"type": "str", "var_roots": True},
@@ -5729,7 +5759,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "entity_description_hidden_vars": {
         "default": ("@engine, description, slots, modifiers, overlays, "
-                    "*.watchers, *.modifiers, *.action_tags, "
+                    "action_changes, *.watchers, *.modifiers, "
+                    "*.action_changes, *.action_tags, "
                     "*.exclude_inherited_action_tags, *.inner_tags, "
                     "*.exclude_inherited_tags, *.glyph, *.glyphs, *.color, "
                     "*.ascii_color, *.looks, *.sprite, *.sprites, "
@@ -12266,6 +12297,13 @@ def modifier_op_problems(path: str, value: Any) -> List[Tuple[str, str]]:
     return sorted(out)
 
 
+def data_record_problems(path: str, value: Any) -> List[Tuple[str, str]]:
+    """(path, problem) of the records the engine reads in `value`, stored at
+    `path` outside a unit's vars: modifiers and action changes (#702)."""
+    from action_changes import stored_problems
+    return modifier_op_problems(path, value) + stored_problems(path, value)
+
+
 # -------------------------
 # Passive hooks & Passive dataclass
 # -------------------------
@@ -13963,6 +14001,12 @@ class DataProxy:
     def whole(self) -> Dict[str, Any]:
         raise NotImplementedError
 
+    def stored(self) -> "DataProxy":
+        """The same data as it is held: `source` and `this_action` read the
+        values an effect changes (#702), and a write works on the held
+        ones."""
+        return self
+
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """`get(incoming, 'a.b', default)` and `args['a']`: a dotted path of
         the dict, a key of that very name first."""
@@ -14192,6 +14236,9 @@ ENGINE_TAGS = ("corpse", "part", "segment", "rider", "vehicle", "map_carrier")
 # The key, in a status definition / instance, a var container or team data,
 # whose tags the unit holding it carries.
 GRANTS_UNIT_TAGS = "grants_unit_tags"
+# Records changing the actions of whoever holds them (#702,
+# action_changes.py).
+ACTION_CHANGES_KEY = "action_changes"
 # The status definition field: a tag filter; the status can't be applied to
 # a unit whose tags match it (fear on `mindless`).
 STATUS_UNIT_TAG_BLOCK = "cannot_affect_units_with_tag"
@@ -14207,7 +14254,7 @@ TAG_FIELD_KEYS = frozenset({
     "tags", "inner_tags", "exclude_inherited_tags", "action_tags",
     "exclude_inherited_action_tags", GRANTS_UNIT_TAGS, "not_tags",
     "target_requires_tags", "target_refuses_tags",
-    "actor_requires_tags", "actor_refuses_tags",
+    "actor_requires_tags", "actor_refuses_tags", "add_tags", "remove_tags",
     "forbids_actions_with_tag", "immune_to_actions_with_tag",
     STATUS_UNIT_TAG_BLOCK})
 _TAG_TOKEN_KEYS = frozenset({"removes", "blocked_by", "status_immune",
@@ -14239,7 +14286,8 @@ ENGINE_UNIT_VAR_KEYS: "frozenset[str]" = frozenset("__" + k for k in (
     "status_grant_sources", "status_grant_sources_add",
     "sprite_effect_sources", "sprite_effect_sources_add",
     "passive_sources", "passive_sources_add", "modifier_sources",
-    "modifier_sources_add", "roster_show", "source", "layers",
+    "modifier_sources_add", "action_change_sources",
+    "action_change_sources_add", "roster_show", "source", "layers",
     "zone_grant", "zone_linger", "zone_lingering", "zone_spec",
     "delete_when_empty", "home_team", "turns_with_body",
     "turns_with_mount",
@@ -14425,6 +14473,20 @@ def _field_tag_words(value: Any, key: str) -> Set[str]:
     return out
 
 
+def _tag_key(parent: Optional[str], key: Any) -> str:
+    """The name a dict's value is read under when tags are looked for: the
+    `filter` of an action change (#702, `action_changes.<id>.filter`) is a
+    tag field, a `filter` anywhere else a GM's own data."""
+    if parent == ACTION_CHANGES_KEY:
+        return _CHANGE_RECORD
+    if parent == _CHANGE_RECORD and key == "filter":
+        return "tags"
+    return str(key)
+
+
+_CHANGE_RECORD = "action_changes.<id>"
+
+
 def tag_words(node: Any, key: Optional[str] = None,
               extra_keys: Iterable[str] = ()) -> Set[str]:
     """Every tag a stored value names: under `key` (the field the value is
@@ -14443,7 +14505,7 @@ def tag_words(node: Any, key: Optional[str] = None,
             return
         if isinstance(n, dict):
             for ck, cv in n.items():
-                walk(cv, str(ck), depth + 1)
+                walk(cv, _tag_key(k, ck), depth + 1)
         elif isinstance(n, list):
             for cv in n:
                 if isinstance(cv, (dict, list)):
@@ -14469,7 +14531,7 @@ def written_tag_words(old: Any, new: Any, key: Optional[str] = None,
         elif isinstance(n, dict):
             for ck, cv in n.items():
                 walk(o.get(ck) if isinstance(o, dict) else None, cv,
-                     str(ck), depth + 1)
+                     _tag_key(k, ck), depth + 1)
         elif isinstance(n, list):
             out.update(tag_words(n, None, extra_keys))
     walk(old, new, key, 0)
@@ -28271,21 +28333,22 @@ class Match:
     # record aggregated live from its source and combined on demand. See
     # the modifier_sources / modifier_op_priority / modifier_op_order rules
     # and the apply_mods / list_mods formula primitives.
+    def scan_roots(self, e: "Entity", rule: str) -> List[str]:
+        """The vars roots a *_sources rule names for `e`: its `__<rule>` var
+        (replaces the rule) or the rule, plus `__<rule>_add` (extends)."""
+        override = e.vars.get(f"__{rule}")
+        roots = ([str(r) for r in override] if isinstance(override, list)
+                 else [r.strip() for r in str(self.rules.get(
+                     rule, "equipped")).split(",") if r.strip()])
+        add = e.vars.get(f"__{rule}_add")
+        return roots + ([str(r) for r in add] if isinstance(add, list)
+                        else [])
+
     def _effective_modifier_sources(self, e: "Entity") -> List[str]:
         """The vars roots to scan for `modifiers` bundles on `e`: the
         per-entity `__modifier_sources` var (replaces the default) or the
         modifier_sources rule, plus `__modifier_sources_add` (extends)."""
-        override = e.vars.get("__modifier_sources")
-        if isinstance(override, list):
-            roots = [str(r) for r in override]
-        else:
-            roots = [r.strip() for r in
-                     str(self.rules.get("modifier_sources", "equipped")).split(",")
-                     if r.strip()]
-        add = e.vars.get("__modifier_sources_add")
-        if isinstance(add, list):
-            roots = roots + [str(r) for r in add]
-        return roots
+        return self.scan_roots(e, "modifier_sources")
 
     @staticmethod
     def _bundle_items(bundle: Any) -> List[Tuple[str, dict]]:
@@ -38863,7 +38926,10 @@ class Match:
                 leaves.append((segs, v))
 
         walk(path.split("."), value, 0)
-        out: List[str] = []
+        from action_changes import stored_problems
+        out: List[str] = [
+            f"⚠️ `{e.id}`.{at}: {why} (data_warnings)."
+            for at, why in stored_problems(path, value)[:3]]
         sim = self._similarity()
         for k in dict.fromkeys(keys):
             if k in ENGINE_UNIT_VAR_KEYS:

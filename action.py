@@ -58,6 +58,7 @@ from logic import (SHARE_HITS, typed_data, say_plain_text, EVERY_ACTION_WORDS, D
                    ACTIONS_USED_MAX,
                    check_tag_filter, tag_filter_matches, tag_filter_empty,
                    RULES_REGISTRY)
+import action_changes as _changes
 
 # The other-matches guards of the action levels running now, outermost
 # first (each a run_action's `cross`): a level that changes another match
@@ -941,6 +942,20 @@ class Action:
     # Set when the action is a reaction (it holds a `before` and / or
     # `after` half).
     reaction: Optional["ReactionSpec"] = None
+    # What it was built from, for building it again with an effect's changes
+    # (#702): its dict (shared with the store: read only), what its
+    # containers handed down and the cooldown rule's tags.
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+    inherited: List[Tuple[str, str]] = field(default_factory=list,
+                                             repr=False)
+    inherited_problems: List[str] = field(default_factory=list, repr=False)
+    cooldown_tags: List[str] = field(default_factory=list, repr=False)
+    # The effects that changed it (action_changes.Applied) and their changed
+    # values: of its own dict (`this_action` reads them) and of its
+    # container (`source` does).
+    changes: List[Any] = field(default_factory=list, repr=False)
+    own_changes: Tuple[Any, ...] = ()
+    source_changes: Tuple[Any, ...] = ()
 
     @staticmethod
     def from_dict(
@@ -1129,6 +1144,8 @@ class Action:
             target_condition_message=target_condition_message,
             list_note=list_note, cooldown=cooldown,
             faces_target=faces_target,
+            raw=raw, inherited=list(inherited or []),
+            inherited_problems=list(inherited_problems or []),
         )
 
 
@@ -1358,8 +1375,11 @@ def _top_container_allowed(top_key: str, rules: Dict[str, Any]) -> bool:
 
 def discover_actions(
     entity: "Entity", rules: Dict[str, Any],
+    rider: Optional["Entity"] = None,
 ) -> Dict[str, List[Action]]:
-    """Walk `entity.vars` and return every action keyed by name.
+    """Walk `entity.vars` and return every action keyed by name, as the
+    effects on the unit change them (#702, action_changes.py; `rider`: the
+    unit using them from a seat, whose effects count too).
 
     Result shape: `{action_name: [Action, ...]}` — the list is per-
     name because two containers can both declare an action of the
@@ -1445,26 +1465,72 @@ def discover_actions(
                            if v is not None}
             chain = _inherit_tags([], holder_dict, base, probs)
             _add_actions(acts, base, chain, probs, out)
+    finish, reach_changes = action_finisher(entity, rules, rider)
+    for acts in out.values():
+        acts[:] = [finish(a) for a in acts]
     # Actions the zones in reach offer (#338).
     if m is not None:
-        for n, acts in zone_actions_offered(m, entity).items():
+        for n, acts in zone_actions_offered(m, entity, finish,
+                                            reach_changes).items():
             out.setdefault(n, []).extend(acts)
-    holder = getattr(entity, "id", None)
-    cd_tags = cooldown_tags(rules)
-    for acts in out.values():
-        for act in acts:
-            act.holder = holder
-            if cd_tags and act.cooldown not in (None, 0):
-                # #22: the action_cooldown_tags rule's tags, after its own
-                # and inherited ones; ordinary tag words.
-                for t in cd_tags:
-                    if t not in act.tag_sources:
-                        act.tags.append(t)
-                        act.tag_sources[t] = COOLDOWN_TAGS_SOURCE
     return out
 
 
+def action_finisher(entity: "Entity", rules: Dict[str, Any],
+                    rider: Optional["Entity"] = None
+                    ) -> Tuple[Callable[[Action], Action], bool]:
+    """(what makes an action read from a store the one `entity` has: its
+    holder, the cooldown rule's tags and the effects reaching it (#702),
+    whether one of those effects changes a `reach`)."""
+    m = getattr(entity, "_match", None)
+    holder = getattr(entity, "id", None)
+    cd_tags = cooldown_tags(rules)
+    effects: List[Any] = []
+    seen: Dict[Tuple[str, str], Any] = {}
+    actor, extra = entity, None
+    if m is not None and not _changes.working():
+        effects = _changes.gather(m, m.action_forbid_units(
+            entity.id, None, rider.id if rider is not None else None))
+        if rider is not None and effects:
+            extra = {"vehicle": entity.id, "rider": rider.id,
+                     "slot": rider.mount_slot}
+            mode = entity.vars.get("mount_action_actor") \
+                or rules.get("mount_action_actor", "rider")
+            actor = entity if str(mode) == "vehicle" else rider
+
+    def finish(act: Action) -> Action:
+        act.holder = holder
+        add_cooldown_tags(act, cd_tags)
+        if effects:
+            who = act
+            if rider is not None and actor is rider:
+                # A seat action the rider itself acts with reads its own
+                # vars as `source`, as the run does.
+                who = copy.copy(act)
+                who.container_path = ""
+            got = _changes.changed(m, who, effects, actor.id, extra, seen)
+            if got is not who:
+                got.container_path = act.container_path
+                return got
+        return act
+    return finish, any(
+        leaf.segs[0] == "reach" for c in effects
+        for leaf in _changes.record_leaves(c.rec))
+
+
 COOLDOWN_TAGS_SOURCE = "rule action_cooldown_tags"
+
+
+def add_cooldown_tags(act: Action, cd_tags: List[str]) -> None:
+    """#22: the action_cooldown_tags rule's tags on an action with a
+    cooldown, after its own and inherited ones; ordinary tag words."""
+    act.cooldown_tags = cd_tags
+    if act.cooldown in (None, 0):
+        return
+    for t in cd_tags:
+        if t not in act.tag_sources:
+            act.tags.append(t)
+            act.tag_sources[t] = COOLDOWN_TAGS_SOURCE
 
 
 def zone_action_list(match: "Match", zname: str) -> Dict[str, List[Action]]:
@@ -1526,18 +1592,21 @@ def zone_reach_distance(match: "Match", e: "Entity", zname: str,
 def zone_action_reach(match: "Match", zname: str, action: "Action") -> int:
     """How far from zone `zname` its action may be used: the action's own
     `reach`, else the zone's (or its definition's) `action_reach`."""
-    raw = match.zone_actions(zname).get(action.name) or {}
-    v = raw.get("reach")
+    v = action.raw.get("reach")
     if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
         return v
     return match.zone_action_setting(zname, "action_reach")
 
 
-def zone_actions_offered(match: "Match", e: "Entity"
+def zone_actions_offered(match: "Match", e: "Entity",
+                         finish: Callable[[Action], Action] = lambda a: a,
+                         reach_changes: bool = False
                          ) -> Dict[str, List[Action]]:
     """The actions the zones on `e`'s map offer it (#338): each zone its
     body team's view sees, whose action's reach takes in `e`'s body. A
-    dead unit, a glued part and a hidden rider are offered none."""
+    dead unit, a glued part and a hidden rider are offered none. `finish`
+    makes each action the one `e` has (#702): with `reach_changes` before
+    the reach is judged, else only those in reach."""
     out: Dict[str, List[Action]] = {}
     if not e.is_alive or e.is_glued_part or e.is_hidden_rider \
             or e.id not in match.entities:
@@ -1552,6 +1621,9 @@ def zone_actions_offered(match: "Match", e: "Entity"
                 zn, str(team), mp):
             continue
         listed = zone_action_list(match, zn)
+        if reach_changes:
+            listed = {n: [finish(a) for a in acts]
+                      for n, acts in listed.items()}
         reach = max((zone_action_reach(match, zn, a)
                      for acts in listed.values() for a in acts), default=0)
         dist = zone_reach_distance(match, e, zn, within=reach)
@@ -1560,7 +1632,8 @@ def zone_actions_offered(match: "Match", e: "Entity"
         for n, acts in listed.items():
             for a in acts:
                 if dist <= zone_action_reach(match, zn, a):
-                    out.setdefault(n, []).append(a)
+                    out.setdefault(n, []).append(
+                        a if reach_changes else finish(a))
     return out
 
 
@@ -1656,7 +1729,7 @@ def discover_mount_actions(
     slot = rider.mount_slot
     slot_container = f"slots.{slot}"
     out: Dict[str, List[Action]] = {}
-    for name, acts in discover_actions(veh, rules).items():
+    for name, acts in discover_actions(veh, rules, rider).items():
         for act in acts:
             cp = act.container_path
             if cp == slot_container or cp.startswith(slot_container + "."):
@@ -1723,7 +1796,46 @@ def action_menu_path(act: Action, via: Optional[str],
 _MISS = object()
 
 
-class SourceProxy(DataProxy):
+class _ActionSource(DataProxy):
+    """What an action reads as `source`. `_changes` holds the values an
+    effect changes there (#702, action_changes.Leaf): a read gives the
+    changed one, while a write, `source.ammo -= 1` and a copy stored in a
+    var work on what the container holds (`stored()`)."""
+
+    __slots__ = ("_changes",)
+
+    def _stored_top(self, key: str) -> Any:
+        """The container's own value at `key`, or _MISS."""
+        raise NotImplementedError
+
+    def _changed(self, key: str) -> Tuple[bool, Any]:
+        """(whether an effect touches the dotted `key`, its value there or
+        _MISS)."""
+        if not self._changes:
+            return False, _MISS
+        hit, v = _changes.read(
+            self._changes, key,
+            lambda k: _changes.MISSING if self._stored_top(k) is _MISS
+            else self._stored_top(k))
+        return hit, _MISS if v is _changes.MISSING else v
+
+    def _changed_attr(self, attr: str) -> Any:
+        """The changed value `source.<attr>` reads; _MISS where no effect
+        touches it (or nothing is there to change)."""
+        hit, got = self._changed(attr)
+        if hit and got is _MISS and self._stored_top(attr) is not _MISS:
+            raise AttributeError(f"an effect on the action removed "
+                                 f"'{attr}' (via source).")
+        return got
+
+    def _with(self, d: Dict[str, Any]) -> Dict[str, Any]:
+        return _changes.apply_leaves(d, self._changes)
+
+    def store_value(self) -> Dict[str, Any]:
+        return self.stored().whole()
+
+
+class SourceProxy(_ActionSource):
     """Body-language binding that mirrors `entity[self]` reads/writes
     but rooted at a fixed sub-path of the entity's vars.
 
@@ -1748,9 +1860,17 @@ class SourceProxy(DataProxy):
 
     __slots__ = ("_entity", "_base_path")
 
-    def __init__(self, entity: "Entity", base_path: str):
+    def __init__(self, entity: "Entity", base_path: str,
+                 changes: Tuple[Any, ...] = ()):
         object.__setattr__(self, "_entity", entity)
         object.__setattr__(self, "_base_path", base_path)
+        object.__setattr__(self, "_changes", changes)
+
+    def stored(self) -> "SourceProxy":
+        return SourceProxy(self._entity, self._base_path)
+
+    def _stored_top(self, key: str) -> Any:
+        return _dig(self._entity.vars, self._full(key))
 
     def _full(self, attr: str) -> str:
         if self._base_path:
@@ -1763,6 +1883,9 @@ class SourceProxy(DataProxy):
         if attr.startswith("_"):
             raise AttributeError(attr)
         path = self._full(attr)
+        got = self._changed_attr(attr)
+        if got is not _MISS:
+            return got
         cur: Any = self._entity.vars
         for seg in path.split("."):
             if not isinstance(cur, dict) or seg not in cur:
@@ -1779,12 +1902,16 @@ class SourceProxy(DataProxy):
     def whole(self) -> Dict[str, Any]:
         cur = _dig(self._entity.vars, self._base_path) if self._base_path \
             else self._entity.vars
-        return copy.deepcopy(cur) if isinstance(cur, dict) else {}
+        return self._with(copy.deepcopy(cur) if isinstance(cur, dict)
+                          else {})
 
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, 'a.b', default): a dotted path under the container,
         any key name (one starting with `_` too, which attribute syntax
         refuses, F25)."""
+        hit, got = self._changed(str(key))
+        if hit:
+            return default if got is _MISS else got
         cur: Any = self._entity.vars
         for seg in self._full(str(key)).split("."):
             if not isinstance(cur, dict) or seg not in cur:
@@ -1805,7 +1932,7 @@ class SourceProxy(DataProxy):
             m.surface_log(log)
 
 
-class StatusSourceProxy(DataProxy):
+class StatusSourceProxy(_ActionSource):
     """`source` of an action a status grants (#412): its status instance
     on the holder. `source.charges` reads the instance's field, else the
     definition's at its level (as status_get); `source.charges -= 1`
@@ -1814,9 +1941,17 @@ class StatusSourceProxy(DataProxy):
 
     __slots__ = ("_entity", "_status")
 
-    def __init__(self, entity: "Entity", sname: str):
+    def __init__(self, entity: "Entity", sname: str,
+                 changes: Tuple[Any, ...] = ()):
         object.__setattr__(self, "_entity", entity)
         object.__setattr__(self, "_status", sname)
+        object.__setattr__(self, "_changes", changes)
+
+    def stored(self) -> "StatusSourceProxy":
+        return StatusSourceProxy(self._entity, self._status)
+
+    def _stored_top(self, key: str) -> Any:
+        return self.stored().proxy_get(key, _MISS)
 
     def _inst(self) -> Dict[str, Any]:
         inst = self._entity.status.get(self._status)
@@ -1830,6 +1965,9 @@ class StatusSourceProxy(DataProxy):
         if attr.startswith("_"):
             raise AttributeError(attr)
         inst = self._inst()
+        got = self._changed_attr(attr)
+        if got is not _MISS:
+            return got
         if attr in inst:
             return copy.deepcopy(inst[attr])
         m = self._entity._match
@@ -1848,8 +1986,9 @@ class StatusSourceProxy(DataProxy):
         m = self._entity._match
         view = m.status_level_data(self._status, m.status_level(inst))[0] \
             if m is not None else {}
-        return {k: copy.deepcopy(v) for k, v in {**view, **inst}.items()
-                if not str(k).startswith("__")}
+        return self._with({
+            k: copy.deepcopy(v) for k, v in {**view, **inst}.items()
+            if not str(k).startswith("__")})
 
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, key, default): a field of the status instance, else
@@ -1858,6 +1997,9 @@ class StatusSourceProxy(DataProxy):
             inst = self._inst()
         except AttributeError:
             return default
+        hit, got = self._changed(str(key))
+        if hit:
+            return default if got is _MISS else got
         segs = str(key).split(".")
         m = self._entity._match
         top = inst if segs[0] in inst else (
@@ -1894,20 +2036,31 @@ class StatusSourceProxy(DataProxy):
             written=attr in ("level", "duration")))
 
 
-class ZoneSourceProxy(DataProxy):
+class ZoneSourceProxy(_ActionSource):
     """`source` of an action a zone grants (#338): the zone's data.
     `source.open` reads it; `source.open = true` writes through the zone
     store (its clamps, #364)."""
 
     __slots__ = ("_m", "_zone")
 
-    def __init__(self, match: "Match", zname: str):
+    def __init__(self, match: "Match", zname: str,
+                 changes: Tuple[Any, ...] = ()):
         object.__setattr__(self, "_m", match)
         object.__setattr__(self, "_zone", zname)
+        object.__setattr__(self, "_changes", changes)
+
+    def stored(self) -> "ZoneSourceProxy":
+        return ZoneSourceProxy(self._m, self._zone)
+
+    def _stored_top(self, key: str) -> Any:
+        return self.stored().proxy_get(key, _MISS)
 
     def __getattr__(self, attr: str) -> Any:
         if attr.startswith("_"):
             raise AttributeError(attr)
+        got = self._changed_attr(attr)
+        if got is not _MISS:
+            return got
         try:
             found, v = self._m.store_read("zone", self._zone, attr)
         except VTTError as ex:
@@ -1918,10 +2071,13 @@ class ZoneSourceProxy(DataProxy):
         return copy.deepcopy(v)
 
     def whole(self) -> Dict[str, Any]:
-        return _store_dict(self._m, "zone", self._zone, "")
+        return self._with(_store_dict(self._m, "zone", self._zone, ""))
 
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, key, default): a path of the zone's data."""
+        hit, got = self._changed(str(key))
+        if hit:
+            return default if got is _MISS else got
         try:
             found, v = self._m.store_read("zone", self._zone, str(key))
         except VTTError:
@@ -1935,7 +2091,7 @@ class ZoneSourceProxy(DataProxy):
         self._m.store_write("zone", self._zone, attr, value)
 
 
-class StoreSourceProxy(DataProxy):
+class StoreSourceProxy(_ActionSource):
     """`source` of a formula kept in a store's data (#656): a container of
     team data, a zone's data, a map's vars or the match vars. Reads and
     writes go through the store's own reader and writer (its clamps,
@@ -1944,10 +2100,17 @@ class StoreSourceProxy(DataProxy):
     __slots__ = ("_m", "_ref", "_base_path")
 
     def __init__(self, match: "Match", ref: Tuple[str, str],
-                 base_path: str = ""):
+                 base_path: str = "", changes: Tuple[Any, ...] = ()):
         object.__setattr__(self, "_m", match)
         object.__setattr__(self, "_ref", ref)
         object.__setattr__(self, "_base_path", base_path)
+        object.__setattr__(self, "_changes", changes)
+
+    def stored(self) -> "StoreSourceProxy":
+        return StoreSourceProxy(self._m, self._ref, self._base_path)
+
+    def _stored_top(self, key: str) -> Any:
+        return self.stored().proxy_get(key, _MISS)
 
     def _full(self, attr: str) -> str:
         return f"{self._base_path}.{attr}" if self._base_path else attr
@@ -1966,10 +2129,14 @@ class StoreSourceProxy(DataProxy):
         return got
 
     def whole(self) -> Dict[str, Any]:
-        return _store_dict(self._m, *self._ref, self._base_path)
+        return self._with(_store_dict(self._m, *self._ref,
+                                      self._base_path))
 
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, key, default): a dotted path under the container."""
+        hit, got = self._changed(str(key))
+        if hit:
+            return default if got is _MISS else got
         try:
             found, v = self._m.store_read(*self._ref, self._full(str(key)))
         except VTTError:
@@ -1993,18 +2160,20 @@ def _store_dict(m: "Match", kind: str, name: str, path: str
     return copy.deepcopy(v) if isinstance(v, dict) else {}
 
 
-def make_source(entity: "Entity", container_path: str) -> Any:
-    """`source` for an action at `container_path` on `entity`: its var
-    container (SourceProxy), its status instance for an action a status
-    grants (#412), or the zone's data for a zone's action (#338)."""
-    if container_path.startswith(ZONE_SOURCE_PREFIX) \
+def make_source(entity: "Entity", action: "Action") -> Any:
+    """`source` for `action` used by `entity`: its var container
+    (SourceProxy), its status instance for an action a status grants
+    (#412), or the zone's data for a zone's action (#338), with what the
+    effects on the action change there (#702)."""
+    path, changes = action.container_path, action.source_changes
+    if path.startswith(ZONE_SOURCE_PREFIX) \
             and getattr(entity, "_match", None) is not None:
         return ZoneSourceProxy(entity._match,
-                               container_path[len(ZONE_SOURCE_PREFIX):])
-    if container_path.startswith(STATUS_SOURCE_PREFIX):
-        return StatusSourceProxy(entity,
-                                 container_path[len(STATUS_SOURCE_PREFIX):])
-    return SourceProxy(entity, container_path)
+                               path[len(ZONE_SOURCE_PREFIX):], changes)
+    if path.startswith(STATUS_SOURCE_PREFIX):
+        return StatusSourceProxy(entity, path[len(STATUS_SOURCE_PREFIX):],
+                                 changes)
+    return SourceProxy(entity, path, changes)
 
 
 def sub_source(proxy: Any, cont: str) -> Any:
@@ -2014,11 +2183,14 @@ def sub_source(proxy: Any, cont: str) -> Any:
     if not cont:
         return proxy
     if isinstance(proxy, SourceProxy):
-        return SourceProxy(proxy._entity, proxy._full(cont))
+        return SourceProxy(proxy._entity, proxy._full(cont),
+                           _changes.under(proxy._changes, cont))
     if isinstance(proxy, StoreSourceProxy):
-        return StoreSourceProxy(proxy._m, proxy._ref, proxy._full(cont))
+        return StoreSourceProxy(proxy._m, proxy._ref, proxy._full(cont),
+                                _changes.under(proxy._changes, cont))
     if isinstance(proxy, ZoneSourceProxy):
-        return StoreSourceProxy(proxy._m, ("zone", proxy._zone), cont)
+        return StoreSourceProxy(proxy._m, ("zone", proxy._zone), cont,
+                                _changes.under(proxy._changes, cont))
     return None
 
 
@@ -2071,7 +2243,22 @@ def action_holder(match: "Match", action: "Action") -> Optional["Entity"]:
 
 def action_value(match: "Match", action: "Action", key: str,
                  default: Any = _MISS) -> Any:
-    """The value at `key` (a dotted path) in the action's own dict, read
+    """The value at `key` (a dotted path) in the action's own dict, as the
+    effects on it change it (#702); `default` (else _MISS) when it holds
+    nothing there."""
+    if action.own_changes:
+        def stored(k: str) -> Any:
+            v = stored_action_value(match, action, k)
+            return _changes.MISSING if v is _MISS else v
+        hit, got = _changes.read(action.own_changes, key, stored, True)
+        if hit:
+            return default if got is _changes.MISSING else got
+    return stored_action_value(match, action, key, default)
+
+
+def stored_action_value(match: "Match", action: "Action", key: str,
+                        default: Any = _MISS) -> Any:
+    """The value at `key` (a dotted path) the action's own dict holds, read
     live; for a status's action the instance's action_data first, then
     the definition's action (at the instance's level). `default` (else
     _MISS) when it holds nothing there."""
@@ -2150,7 +2337,7 @@ def action_write(match: "Match", action: "Action", key: str,
         # nested write starts from what the definition gives, or
         # `cfg.n = 1` took `cfg.m` away.
         top = key.split(".")[0]
-        whole = action_value(match, action, top)
+        whole = stored_action_value(match, action, top)
         if isinstance(whole, dict) and value is not None:
             box = {top: copy.deepcopy(whole)}
             _set_in(box, key, value, f"action `{action.name}`'s data")
@@ -2212,6 +2399,17 @@ class ActionDataProxy(DataProxy):
         object.__setattr__(self, "_match", match)
         object.__setattr__(self, "_action", action)
 
+    def stored(self) -> "ActionDataProxy":
+        """The dict as it is held, without the effects on it (#702)."""
+        if not self._action.own_changes:
+            return self
+        act = copy.copy(self._action)
+        act.own_changes = ()
+        return ActionDataProxy(self._match, act)
+
+    def store_value(self) -> Dict[str, Any]:
+        return self.stored().whole()
+
     def __getattr__(self, attr: str) -> Any:
         if attr.startswith("_"):
             raise AttributeError(attr)
@@ -2230,8 +2428,10 @@ class ActionDataProxy(DataProxy):
                                              attr, value))
 
     def whole(self) -> Dict[str, Any]:
-        """The action's fields with what was written over them."""
-        return _action_dict(self._match, self._action)
+        """The action's fields with what was written over them, as the
+        effects on the action change them (#702)."""
+        return _changes.apply_leaves(_action_dict(self._match, self._action),
+                                     self._action.own_changes, True)
 
     def proxy_get(self, key: str, default: Any = None) -> Any:
         """get(this_action, key, default)."""
@@ -3663,7 +3863,7 @@ async def _run_action_impl(
     # Build the action's eval bindings. SourceProxy/ArgsProxy
     # implement the body-side magic; cmd/fail are closure-built so
     # they can see this runner's match + buffer + allowlist.
-    source = make_source(actor, action.container_path)
+    source = make_source(actor, action)
     source_before = source_fields(match, action, actor_id, action.say_format)
     args_proxy = ArgsProxy(args)
     cmd_allowlist = parse_cmd_allowlist(match.rules)
@@ -4824,7 +5024,7 @@ def expression_bindings(action: Action, actor_id: str, match: "Match",
                            "source_zone": zone_of_action(action)}
     actor = match.entities.get(actor_id)
     if actor is not None:
-        out["source"] = make_source(actor, action.container_path)
+        out["source"] = make_source(actor, action)
     return out
 
 
@@ -4840,7 +5040,7 @@ def source_field(match: "Match", action: Action, actor_id: str,
     actor = match.entities.get(actor_id)
     if actor is None:
         return False, None
-    src = make_source(actor, action.container_path)
+    src = make_source(actor, action)
     reader = VAR_READER.get()
     if reader is not None:
         hidden = False
