@@ -2,11 +2,11 @@
 
 The open idea list, kept in the repo so it survives between sessions. Numbers
 stay fixed so the user can pick by number; new ideas take the next free number
-(the highest so far is #734). #264-#615 come from review passes by
+(the highest so far is #735). #264-#615 come from review passes by
 another model; #264-#348 share their numbers with the GitHub issues filed for them. #656-#687 are new ideas the
 user picked from a list of 37; their "today" statements were tried or read in
 the code on `e160e4d`. #688-#714 are the user's picks from a second list of 30,
-their "today" statements tried or read on `5d21fcc`. #715-#734 are the user's picks
+their "today" statements tried or read on `5d21fcc`. #715-#735 are the user's picks
 from a third list of 32, tried or read on `ff1c595`. Items marked (§8) come from CLAUDE.md's deferred
 list. #200-#255 come from the audit fork's review of three tabletop combat
 systems built inside the bot (Solis Hunting Lodge 2, FCS1 and the New Combat
@@ -31,10 +31,10 @@ capabilities `!server perms` and per-role `!host access ... role=`).
 - Proposed beside #656-#687 and left out by the user: letter coordinates (`C7`), team sketches on a board, practice copies of a match as one team sees it, emoji maps, matches across two Discord servers. The full army-list feature became #684's building blocks.
 - Rejected beside #688-#714: plain-language commands, a language model turning a typed sentence into commands (user: too expensive per use; the bot is developed with language models and has to run on a normal computer without one).
 - Left out beside #688-#714 (user): nightly copies of every match; charts of a var over the rounds or of `!simulate` results.
-- Left out beside #715-#734 (user): distance counted in areas (cells are how the bot measures; `zone_route`, #662, gives the number of areas between two units where a system wants it); speech bubbles on the map; replying to a bot message as a command argument; long replies as pages with buttons (several messages are easier to copy); templates read from pasted stat blocks; a match exported as one web page (the bot is open source and has a local GUI); battles played to the end many times for win rates.
+- Left out beside #715-#735 (user): distance counted in areas (cells are how the bot measures; `zone_route`, #662, gives the number of areas between two units where a system wants it); speech bubbles on the map; replying to a bot message as a command argument; long replies as pages with buttons (several messages are easier to copy); templates read from pasted stat blocks; a match exported as one web page (the bot is open source and has a local GUI); battles played to the end many times for win rates.
 - Covered by what shipped, from the same list: several turns a round (a global `on_turn_end` passive with a condition and `grant_turn` puts a dragon's further turns after chosen units, most statuses don't tick on them); gamerules changed for a while (what a GM's own formulas read is a match var a schedule takes back; an engine rule is changed by an administrator, since an action body never acts as one, and #295 / #511 stay the per-match and per-map layers); rule packs switched per match (a rule of one's own, #715, read in the conditions of the pack's passives, statuses and damage steps).
 - Left to formulas (user): a trade command. Any var could be traded, stats included, so the GM's action names what may change hands; the other player's yes comes with #530.
-- Undecided beside #715-#734 (user: unsure for now): `it` and `them`, words for what a person's last command was about (`!foreach them ; ...` after a `!find`, `!ent face it left` after a spawn).
+- Undecided beside #715-#735 (user: unsure for now): `it` and `them`, words for what a person's last command was about (`!foreach them ; ...` after a `!find`, `!ent face it left` after a spawn).
 - Merged into another entry: #563 (layer-aware status writes, into #625), #517 (non-stacking modifier groups, into #640's stack groups, user design W41).
 - Covered by what shipped: #251 (template values worked out at spawn: a `level` spawn arg and on_spawn code writing the stats from it, #627, scenario 1525), #129 (`!ent export` / `import`: `!template save` + `!template show` on one server, `!template import` + `!template spawn` on the other, scenario 1526), #6 (a map marker is a zone of a definition with a glyph, a legend, `expires_in` and a visibility condition), #462 (a one-shot passive is a condition on `this_passive` / `this_passive_unit` plus a formula setting it, scenario 1358), #23 (range, sight and relation are a `target_condition` reading the action's own data, scenario 1357), #287 (a list target's count limit is a `condition` on `len(target)`, scenario 1357), #247, #420, #421 (hp change lines, hp following max hp, spawn / despawn / mount / transform lines are global passives with `say()`, scenario 1358), #73 (a rest is a `!func` run by `!foreach`, scenario 1359), #35 (a preset is a parent system), #85 (`!history
   export` + `!history import` into a new match), #137 (a reach aura: a zone
@@ -395,6 +395,15 @@ capabilities `!server perms` and per-role `!host access ... role=`).
   - Today the way back to one function's old text is undoing everything done since: `!system undo` takes back server-wide edits newest first (probe: a table defined between two versions of `dmg` goes with them), and on a match `!undo`. A redefinition prints the old and new text once.
   - Proposed: the replaced record kept with its author and time, the newest n per definition (an owner limit, counted in the server's storage); `history <name> [<n>]` lists them or prints one beside the current text; `revert <name> [<n>]` stores the old version as a new edit through the ordinary `def` path, so it is undoable, journaled and checked. A rename keeps the history; a removed definition can be brought back while its versions last.
   - Open: 1. match copies as well as system ones (rec: both, the match's kept in its own state file apart from undo snapshots); 2. entity and partial templates, whose old versions already wait 24 hours for `!template restore` (rec: the same commands there later).
+- **#735 Editing stored code in a form** (user: Discord and the local GUI both get it). `!func edit dmg` opens the body as it stands, with its real line breaks, to change and save.
+  - Today `!func edit` is no command: the body is copied from `!func info`, its quotes fixed and the whole `!func def` sent again, or `!search <text> replace=<new>` changes every formula holding the text.
+  - Proposed: one optional surface capability (`offer_editor`, beside `prompt_choice`), so every surface shares the command, the checks and the saving:
+    - Discord: a reply with an Edit button (a form opens only from a click or a slash command), then a text box holding the body;
+    - GUI: an editor window with the body, Save and Cancel, the syntax error shown under the text while it stays open;
+    - CLI and the harness: the `def` line with the body, ready to change.
+  - Saving runs the ordinary `def` path as the person who saves: access, undo step, journal. On Discord a refused text comes back with the error and an "Edit again" button that still holds it.
+  - Where: functions, macros, tables, action bodies and conditions, passives, status and zone hooks, on_spawn code. The formula index's slot registry (§7.25) names each place and holds its writer, so one `!edit <kind>:<name>` can reach them all.
+  - Open: 1. a body longer than Discord's text box, 4,000 characters (rec: refused there with the length; the GUI has no such limit); 2. the text changed by someone else since the form opened (rec: refused, both versions shown); 3. `!edit <kind>:<name>` or an `edit` on each command (rec: both, the second an alias).
 
 ## Medium (a subsystem slice)
 
@@ -1076,11 +1085,11 @@ From the user's picks out of 30 new ideas (#688-#714):
 - **For whoever hosts the bot:** #699, #700, #712
 - **To discuss first:** #691, #703, #707, #709, #711, #713
 
-From the user's picks out of a third list of 32 (#715-#734):
+From the user's picks out of a third list of 32 (#715-#735):
 
 - **Systems that carry their own rules:** #715, #716, #717, #734; with #295
 - **Choices and dice:** #719, #726, #728; with #692
 - **Typing and reading:** #720, #721, #722, #723, #724, #718
-- **Surfaces:** #725, #727
+- **Surfaces:** #725, #727, #735
 - **Maps in motion:** #730, #729; with #661 and #628
 - **To design first:** #731 (with #18), #732, #733
