@@ -72027,3 +72027,83 @@ HARNESS-ALLOWS-ERRORS
 ?? 200
 
 Expected: the oldest versions go first.
+
+SCENARIO 1805 — !system tryout plays the board and names the mistakes (#712)
+------------------------------------------------------------------------
+Every unit uses its actions on suitable targets, turns pass between, and
+everything goes back. The 2x2 ogre's action calls a function whose second line
+reads a var nobody has; the hero's choice breaks on one of its answers.
+
+!match new tries Tries 8 6
+!match use tries
+!ent add hero Hero 20 2 2 12 team=red ap=3
+!ent add ogre Ogre 30 5 3 8 team=blue footprint_w=2 footprint_h=2
+!func def dmg t "deal_damage(t, 1)\nentity[t].armour -= 1"
+!ent set_vars hero actions={"slash": {"target": "entity", "target_condition": "entity_distance(self, target) <= 6", "condition": "entity[self].ap > 0", "body": "entity[self].ap -= 1\ndeal_damage(target, roll('1d6'))"}, "pick": {"target": "none", "body": "x = choose('which', ['a','b'])\nif x == 'b':\n    entity[self].nope += 1"}, "bend": {"target": "location", "body": "say(args.n + 1)"}}
+!ent set_vars ogre actions={"smash": {"target": "entity", "body": "dmg(target)"}, "never": {"target": "none", "condition": "False", "body": "say('x')"}}
+!status def burn
+!status hook burn on_removed "say('done')"
+!passive add hero p on_turn_start "entity[self].seen = 1"
+!system tryout 60 seed=a
+?? 🧪 Tried `Tries` out (seed `a`): 60 action use(s) >> Nothing was kept.
+?? 2 mistake(s) found >> function `dmg`: Variable 'armour' is not defined (in `dmg`, line 2: `entity[t].armour -= 1`) >> first by `ogre` using `smash`
+?? `hero` action `actions.pick`: Variable 'nope' is not defined
+?? Refusals, by reason >> `never` × >> [condition] `ogre` can't use `never` now.
+?? 2 of 11 stored formulas never ran >> `ogre` action `actions.never` >> status `burn` on_removed hook
+?! args has no
+!assert "entity['hero'].hp == 20 and entity['hero'].ap == 3 and entity['ogre'].hp == 30"
+!assert "not var_has('hero', 'seen') and turns_elapsed() == 0"
+
+Expected: two mistakes with where they stand, one refusal, two formulas that
+never ran; hp, ap and turns as before.
+
+SCENARIO 1806 — !system tryout: the board starts over, corpses, actions out of reach (#712)
+------------------------------------------------------------------------
+A side that dies ends a play of the board: the corpse action is used then, and
+the board starts over with a unit whose actions weren't tried. An action with
+nothing to use it on is listed.
+
+!match new over Over 8 6
+!match use over
+!ent add mage Mage 9 2 2 12 team=red
+!ent add imp Imp 1 4 2 8 team=blue
+!ent add rat Rat 1 6 2 6 team=blue
+!ent set_vars mage actions={"zap": {"target": "entity", "target_condition": "entity[target].team != entity[self].team", "body": "deal_damage(target, 5)"}, "loot": {"target": "corpse", "body": "entity[self].gold = 1"}, "open": {"target": "zone", "body": "say('open')"}}
+!ent set_vars rat actions={"gnaw": {"target": "entity", "body": "entity[target].teeth += 1"}}
+!system tryout 30 seed=b
+?? play(s) of the board >> 1 mistake(s) found >> `rat` action `actions.gnaw`: Variable 'teeth' is not defined
+?? Actions with nothing to use them on >> `mage` `open`: the board has no zone
+?! `mage` `loot`: the board has no corpse
+?? 1 of 5 stored formulas never ran >> `mage` action `actions.open`
+!assert "is_alive('imp') and is_alive('rat') and not var_has('mage', 'gold')"
+!system tryout 2 seed=b
+?? weren't reached in 2 uses
+
+Expected: every action the board can serve was used; both rats live.
+
+SCENARIO 1807 — !system tryout: what it refuses, a board with nobody alive (#712)
+------------------------------------------------------------------------
+HARNESS-ALLOWS-ERRORS
+
+!match new none None 5 5
+!match use none
+!system tryout 10
+?? 0 action use(s) and 0 turn(s) passed >> No unit on the board is alive >> No formula failed
+!ent add a A 5 1 1 5 team=red
+!system tryout 0
+?? The count must be at least 1
+!system tryout 1001
+?? The number of action uses is 1 to 1000
+!system tryout ten
+?? ten
+!dry !system tryout 5
+?? can't run
+!as view red
+!system tryout 5
+?? this channel shows team `red`'s view
+!as view off
+!as player pat
+!system tryout 5
+?? needs host approval
+
+Expected: an empty board answers at once.

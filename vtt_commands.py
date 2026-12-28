@@ -599,7 +599,7 @@ def _systems_capability(name: str, sub: str, args: List[str]) -> bool:
             return len(args) >= 2 and args[1].lower() != "list"
         return bool(args) and sub != "list"
     if name == "system":
-        if not args or sub in ("list", "info", "rules", "diff"):
+        if not args or sub in ("list", "info", "rules", "diff", "tryout"):
             return False
         if sub == "access":                 # !system access <sys> <action>
             return len(args) < 3 or args[2].lower() != "list"
@@ -19562,6 +19562,8 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "system", "lint"):
             return
         return await ctx.send(_system_lint(mgr, mgr.get_system(args[1])))
+    if sub == "tryout":
+        return await _system_tryout(ctx, args, mgr)
     if sub == "history":
         return await _system_history(ctx, args, mgr)
     if sub == "undo":
@@ -22504,6 +22506,19 @@ registry.annotate_sub(
           "call to a function the system's library lacks is a ⚠️ at system "
           "level (a match may define it); anything else is a ❌. "
           "Administrators only: it lists every match's units."))
+registry.annotate_sub(
+    "system", "tryout", usage="!system tryout [<n>] [seed=<text>] [full]",
+    desc=("Play the channel's match to find mistakes only play shows, then "
+          "put everything back: every unit uses its actions on suitable "
+          "targets (n uses, default 100, up to the owner limit "
+          "simulate_step_limit), turns pass between, and the board starts "
+          "over when a side is gone. Choices are answered at random and "
+          "reaction windows passed. The report names each formula that "
+          "failed once with the use that led to it, the refusals by reason, "
+          "the actions nothing on the board fits, and the match's stored "
+          "formulas that never ran (`full` lists every one). `seed=` "
+          "repeats a play. It says nothing about balance; `!system lint` "
+          "reads the formulas without running them. Hosts only."))
 registry.annotate_sub(
     "system", "unset",
     usage="!system unset <name> <rule|rule:entry|library:name>",
@@ -44807,6 +44822,93 @@ async def _sim_pass_windows(sctx: Any, mgr: MatchManager, mid: str) -> bool:
             await refuse(sctx, f"❌ {e}")
             break
     return did
+
+
+class _Sandbox:
+    """Play on every match of the server that is put back at the end
+    (`!simulate`, `!system tryout`): the states, the RNGs and the undo
+    counters as they were. `start(seed)` begins a run with its own rolls,
+    `restore()` puts back the matches the run reached."""
+
+    def __init__(self, mgr: MatchManager, mid: str):
+        self.mgr, self.mid = mgr, mid
+        self.touched: Set[str] = set()
+        self.dirty = False
+
+    def __enter__(self) -> "_Sandbox":
+        mgr = self.mgr
+        self.snap = _snapshot_all_matches(mgr)
+        self.rngs = {k: (x._rng.getstate() if x._rng is not None else None,
+                         x._rng_seed, x.rng_position())
+                     for k, x in mgr.matches.items()}
+        self.seqs = {k: x.history._seq for k, x in mgr.matches.items()}
+        self.tokens = [(_DRY_ACTIVE, _DRY_ACTIVE.set("simulate")),
+                       (STORED_TAGS, STORED_TAGS.set(None)),
+                       (MATCHES_TOUCHED, MATCHES_TOUCHED.set(self.touched))]
+        return self
+
+    def start(self, seed: str) -> None:
+        for k, x in self.mgr.matches.items():
+            x._rng = CountingRandom(f"{seed}/{k}")
+            x._rng_seed = effective_seed(x)
+        self.dirty = True
+        self.touched.clear()
+        self.touched.add(self.mid)
+
+    def restore(self) -> None:
+        # Only the matches this run reached; __exit__ puts every match back
+        # once at the end.
+        _restore_all_matches(self.mgr, self.snap, only=self.touched)
+
+    def __exit__(self, *exc: Any) -> None:
+        for var, token in reversed(self.tokens):
+            var.reset(token)
+        mgr = self.mgr
+        if self.dirty:  # a run's changes (or the untouched matches' check)
+            _restore_all_matches(mgr, self.snap)
+        for k, sq in self.seqs.items():
+            if k in mgr.matches:
+                mgr.matches[k].history._seq = sq
+        for k, (state, gen_seed, pos) in self.rngs.items():
+            x = mgr.matches.get(k)
+            if x is None:
+                continue
+            if state is None:
+                x._rng, x._rng_seed, x.rng_pos = None, None, pos
+            else:
+                x._rng = CountingRandom(gen_seed)
+                x._rng.setstate(state)
+                x._rng_seed = gen_seed
+
+
+async def _sim_command(name: str, rest: List[str], sctx: Any,
+                       mgr: MatchManager, mid: str, passes: bool) -> bool:
+    """One command of a sandboxed run with everything that follows a typed
+    one (auras, sizes, grants, watchers). `passes`: a reaction window it
+    leaves waiting closes as if its units passed; True when one did."""
+    cur = mgr.matches.get(mid)
+    if cur is not None:
+        cur._summon_count = 0
+    sink = FORMULA_LOG_SINK.set([])
+    try:
+        await registry.dispatch_no_snapshot(name, rest, sctx, mgr)
+        passed = passes and await _sim_pass_windows(sctx, mgr, mid)
+        cur = mgr.matches.get(mid)
+        if cur is not None:
+            _release_holds(cur)
+            cur.surface_log(cur.redraw_los_auras()[0])
+            cur.surface_log(cur.sync_touched_sizes())
+            if cur._grants_present():
+                cur.surface_log(cur.sync_zone_grants())
+            if cur.has_watchers():
+                for line in cur.fire_watchers():
+                    sctx.replies.append(str(line))
+                _release_holds(cur)
+        return passed
+    finally:
+        FORMULA_LOG_SINK.reset(sink)
+
+
 _SIM_LIST_CAP = 8           # values shown per distribution
 _SIM_LINE_CAP = 40          # unit / var / status lines shown
 
@@ -45076,33 +45178,18 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
     pre_outcome = m.outcome
     unread: Dict[str, str] = {}     # tally -> why its first miss couldn't
 
-    snap = _snapshot_all_matches(mgr)
-    rngs = {k: (x._rng.getstate() if x._rng is not None else None,
-                x._rng_seed, x.rng_position())
-            for k, x in mgr.matches.items()}
-    seqs = {k: x.history._seq for k, x in mgr.matches.items()}
     runs: List[Dict[str, Any]] = []
-    dirty = False
     budget = limit
     stopped = False
     errors: List[str] = []
     error_runs = 0
-    token = _DRY_ACTIVE.set("simulate")
-    tags_token = STORED_TAGS.set(None)
-    touched: Set[str] = set()
-    touch_token = MATCHES_TOUCHED.set(touched)
-    try:
+    with _Sandbox(mgr, mid) as box:
         for run in range(n):
             if budget <= 0:
                 stopped = True
                 break
-            for k, x in mgr.matches.items():
-                x._rng = CountingRandom(f"{seed}/{run}/{k}")
-                x._rng_seed = effective_seed(x)
+            box.start(f"{seed}/{run}")
             sctx = _SimCtx(ctx)
-            dirty = True
-            touched.clear()
-            touched.add(mid)
             rec: Dict[str, Any] = {"steps": 0, "met": False}
             failed = None
             for _step in range(steps):
@@ -45111,28 +45198,9 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
                     break
                 budget -= 1
                 rec["steps"] += 1
-                cur = mgr.matches.get(mid)
-                if cur is not None:
-                    cur._summon_count = 0
-                sink = FORMULA_LOG_SINK.set([])
-                try:
-                    await registry.dispatch_no_snapshot(name, rest, sctx, mgr)
-                    if react_mode == "pass" and await _sim_pass_windows(
-                            sctx, mgr, mid):
-                        rec["passed"] = True
-                    cur = mgr.matches.get(mid)
-                    if cur is not None:
-                        _release_holds(cur)
-                        cur.surface_log(cur.redraw_los_auras()[0])
-                        cur.surface_log(cur.sync_touched_sizes())
-                        if cur._grants_present():
-                            cur.surface_log(cur.sync_zone_grants())
-                        if cur.has_watchers():
-                            for line in cur.fire_watchers():
-                                sctx.replies.append(str(line))
-                            _release_holds(cur)
-                finally:
-                    FORMULA_LOG_SINK.reset(sink)
+                if await _sim_command(name, rest, sctx, mgr, mid,
+                                      react_mode == "pass"):
+                    rec["passed"] = True
                 cur = mgr.matches.get(mid)
                 if cur is None:
                     break
@@ -45157,8 +45225,6 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
                         break
             if stopped:
                 # Cut by the step limit part-way: the run isn't counted.
-                _restore_all_matches(mgr, snap)
-                dirty = False
                 break
             cur = mgr.matches.get(mid)
             if failed is None and cur is not None:
@@ -45197,33 +45263,12 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
                 error_runs += 1
                 if len(errors) < 3 and bad[0] not in errors:
                     errors.append(bad[0])
-            # Only the matches this run reached go back now; the finally
-            # below puts every match back once at the end.
-            _restore_all_matches(mgr, snap, only=touched)
+            box.restore()
             if failed is not None:
                 return await refuse(ctx, f"{failed} Nothing was kept.")
             runs.append(rec)
             # Other servers' commands get a turn between runs.
             await asyncio.sleep(0)
-    finally:
-        MATCHES_TOUCHED.reset(touch_token)
-        STORED_TAGS.reset(tags_token)
-        _DRY_ACTIVE.reset(token)
-        if dirty:       # a run's changes (or the untouched matches' check)
-            _restore_all_matches(mgr, snap)
-        for k, sq in seqs.items():
-            if k in mgr.matches:
-                mgr.matches[k].history._seq = sq
-        for k, (state, gen_seed, pos) in rngs.items():
-            x = mgr.matches.get(k)
-            if x is None:
-                continue
-            if state is None:
-                x._rng, x._rng_seed, x.rng_pos = None, None, pos
-            else:
-                x._rng = CountingRandom(gen_seed)
-                x._rng.setstate(state)
-                x._rng_seed = gen_seed
     for k, src in enumerate(opts["tally"]):
         if src in unread and all(r["tally"][k] == _SIM_UNREAD for r in runs
                                  if len(r.get("tally", [])) > k):
@@ -45233,6 +45278,37 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
     return await ctx.send(_sim_report(
         name, rest, runs, n, seed, steps, until, opts["tally"], pre,
         units, var_filter, errors, error_runs, stopped, limit, unread))
+
+
+async def _system_tryout(ctx: ReplyContext, args: List[str],
+                         mgr: MatchManager) -> Any:
+    """`!system tryout [<n>] [seed=<text>] [full]` (#712, tryout.py)."""
+    usage = "!system tryout [<n>] [seed=<text>] [full]"
+    limit = owner_limit("simulate_step_limit")
+    n, seed, full = min(100, limit), "", False
+    for w in args[1:]:
+        if w.lower().startswith("seed=") and len(w) > 5:
+            seed = w[5:]
+        elif w.lower() == "full":
+            full = True
+        else:
+            n = _parse_count(w, usage)
+            if not 1 <= n <= limit:
+                raise VTTError(f"The number of action uses is 1 to {limit} "
+                               f"(the owner limit simulate_step_limit).")
+    if _DRY_ACTIVE.get():
+        raise VTTError("`!system tryout` can't run inside `!"
+                       f"{_DRY_ACTIVE.get()}`.")
+    m = active_match(mgr, ctx)
+    pov = _view_pov(ctx, m, [])
+    if pov is not None:
+        raise VTTError(f"`!system tryout` prints formulas and unit ids, and "
+                       f"this channel shows team `{pov}`'s view, which "
+                       f"players read: run it in a channel without a team "
+                       f"view.")
+    from tryout import tryout
+    return await ctx.send(await tryout(ctx, mgr, m, n,
+                                       seed or new_rng_seed()[:8], full))
 
 
 def _sim_report(name: str, rest: List[str], runs: List[Dict[str, Any]],

@@ -628,6 +628,8 @@ back, load the schema with `ToolSearch` before calling
   parameters), the queries (`find`, `data_matches`), the rewrites
   (`plan_rename`, `plan_var_rename`, `plan_replace`, `apply_plan`) and
   the lints (`lint_slot`, `arity_specs`, `var_typo_findings`).
+- **`tryout.py`**: `!system tryout` (§7.16): plays the channel's match in
+  `!simulate`'s sandbox and reports the formulas that failed or never ran.
 - **`working.py`**: `!eval show`: notes the values a formula computes and
   prints it worked out step by step (§7.7).
 - **`completion.py`**: Tab completion for a typed line, shared by gui.py and

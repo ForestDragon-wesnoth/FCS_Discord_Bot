@@ -8544,6 +8544,35 @@ def _read_entity_path(e: Any, path: str) -> Any:
         return getattr(e, seg0)
     return _get_path(e.vars, path)
 
+class FormulaTrace:
+    """What `!system tryout` (#712) notes while it plays: the text of every
+    formula that ran (`ran`) and of every one that failed with why
+    (`failed`: text, message; an error passing through the formulas that
+    called it counts once, for the innermost)."""
+
+    def __init__(self) -> None:
+        self.ran: Set[str] = set()
+        self.failed: List[Tuple[str, str]] = []
+
+    def run(self, text: Any, call: Callable[[], Any]) -> Any:
+        body = normalize_body_source(str(text))
+        self.ran.add(body)
+        try:
+            return call()
+        except FormulaError as ex:
+            seen: Optional[BaseException] = ex
+            while seen is not None and not hasattr(seen, "_traced"):
+                seen = seen.__cause__ or seen.__context__
+            if seen is None:
+                self.failed.append((body, str(ex)))
+            ex._traced = True       # type: ignore[attr-defined]
+            raise
+
+
+FORMULA_TRACE: "contextvars.ContextVar[Optional[FormulaTrace]]" = \
+    contextvars.ContextVar("FORMULA_TRACE", default=None)
+
+
 class FormulaEngine:
     """Parses and evaluates formulas against a Match."""
 
@@ -18526,6 +18555,8 @@ class FormulaEngine:
                 kwargs = {documented_keyword(fn, k): v
                           for k, v in kwargs.items()}
             refused[0] = ""
+            trace = FORMULA_TRACE.get()
+            noted = len(trace.failed) if trace is not None else 0
             writes = own or fn in ARG_MUTATING_MATCH_FUNCS \
                 or fn in _ACTION_BUILTINS
             mgr_local = getattr(match, "_runtime_mgr", None) \
@@ -18539,6 +18570,8 @@ class FormulaEngine:
                     if not _refuses(ex):
                         raise
                     refused[0] = _refusal_text(ex)
+                    if trace is not None:
+                        del trace.failed[noted:]
                     return None
             buf = getattr(match, "_runtime_buffer", None)
             said = len(buf.out) if fn == "cmd" and buf is not None else 0
@@ -18561,6 +18594,8 @@ class FormulaEngine:
                     if not _refuses(ex):
                         raise
                     refused[0] = _refusal_text(ex)
+                    if trace is not None:
+                        del trace.failed[noted:]
                     was.undo()
                     return None
 
@@ -18654,6 +18689,15 @@ class FormulaEngine:
             return bound
 
         def _run_body(codes: Tuple[Any, Any], bound: Dict[str, Any],
+                      src: str, name: str) -> Any:
+            """_run_code, noted by FORMULA_TRACE."""
+            trace = FORMULA_TRACE.get()
+            if trace is not None:
+                return trace.run(src, lambda: _run_code(codes, bound, src,
+                                                        name))
+            return _run_code(codes, bound, src, name)
+
+        def _run_code(codes: Tuple[Any, Any], bound: Dict[str, Any],
                       src: str, name: str) -> Any:
             """Run a compiled `!func` body or stored formula with its
             arguments bound; its value. The caller checked the recursion
@@ -19268,6 +19312,15 @@ class FormulaEngine:
         `!func` it calls would change are refused (READ_ONLY_EVAL), unless
         `writes` (the engine's own calls of a writer, a host's command
         built on one)."""
+        trace = FORMULA_TRACE.get()
+        if trace is not None:
+            return trace.run(src, lambda: self._read_expression(
+                src, ctx, attr_bindings, writes))
+        return self._read_expression(src, ctx, attr_bindings, writes)
+
+    def _read_expression(self, src: str, ctx: EvalCtx,
+                         attr_bindings: Optional[Dict[str, Any]],
+                         writes: bool) -> Any:
         if writes or READ_ONLY_EVAL.get():
             return self._eval_expression(src, ctx, attr_bindings)
         token = READ_ONLY_EVAL.set(EXPRESSION_READ)
@@ -19331,7 +19384,14 @@ class FormulaEngine:
         tree = _guard_arith(tree)
         return tree if self.working is None else self.working.wrap(tree, ns)
 
-    def eval_program(self, src: str, ctx: EvalCtx,
+    def eval_program(self, src: str, ctx: EvalCtx, **kw: Any) -> Any:
+        """Run a program (see _eval_program_impl)."""
+        trace = FORMULA_TRACE.get()
+        if trace is not None:
+            return trace.run(src, lambda: self._run_program(src, ctx, **kw))
+        return self._run_program(src, ctx, **kw)
+
+    def _run_program(self, src: str, ctx: EvalCtx,
                      *, action_mode: bool = False, **kw: Any) -> Any:
         """eval_program_impl with ACTION_PROGRAM set to whether the program
         is an action's (a body, a half, a damage step): a use_action it
